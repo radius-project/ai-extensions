@@ -126,6 +126,7 @@ const harnessTest = base.extend<CloudCanvasFixtures>({
               process.env.GH_TOKEN,
               process.env.GITHUB_TOKEN,
               process.env.GH_PACKAGES_TOKEN,
+              process.env.COPILOT_GITHUB_TOKEN,
               process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
               process.env.AZURE_CLIENT_SECRET
             ]);
@@ -210,6 +211,7 @@ const appTest = copilotAppTest.extend<
             process.env.GH_TOKEN,
             process.env.GITHUB_TOKEN,
             process.env.GH_PACKAGES_TOKEN,
+            process.env.COPILOT_GITHUB_TOKEN,
             process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
             process.env.AZURE_CLIENT_SECRET
           ]);

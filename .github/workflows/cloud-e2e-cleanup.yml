@@ -90,7 +90,7 @@ jobs:
     permissions:
       contents: read # actions/checkout
     outputs:
-      configured: ${{ steps.pin.outputs.provisioned == 'true' && steps.verify-scope.outputs.configured == 'true' }}
+      configured: ${{ steps.pin.outputs.provisioned == 'true' && steps.verify-scope.outputs.configured == 'true' && steps.package-access.outcome == 'success' }}
       repository: ${{ steps.pin.outputs.repository }}
       owner: ${{ steps.pin.outputs.owner }}
       name: ${{ steps.pin.outputs.name }}
@@ -190,6 +190,20 @@ jobs:
           fi
           echo "configured=true" >>"$GITHUB_OUTPUT"
 
+      - name: Verify package inventory access
+        id: package-access
+        if: steps.pin.outputs.provisioned == 'true' && steps.verify-scope.outputs.configured == 'true'
+        env:
+          FIXTURE_REPOSITORY: ${{ steps.pin.outputs.repository }}
+          VERIFIED_PACKAGE_ACCESS: ${{ vars.AIEXT_CLOUD_E2E_PACKAGE_ACCESS_REPOSITORY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${FIXTURE_REPOSITORY:-}" || "${VERIFIED_PACKAGE_ACCESS:-}" != "$FIXTURE_REPOSITORY" ]]; then
+            echo "::error::A package owner must confirm this workflow repository has Actions admin access to every fixture state package, including legacy packages, then set AIEXT_CLOUD_E2E_PACKAGE_ACCESS_REPOSITORY to the fixture repository. A filtered package list cannot prove absence. See docs/eng/CLOUD_E2E_RUNBOOK.md."
+            exit 1
+          fi
+
       - name: Report that there is nothing to reclaim
         if: steps.pin.outputs.provisioned != 'true' || steps.verify-scope.outputs.configured != 'true'
         env:
@@ -211,6 +225,7 @@ jobs:
       actions: read # gh run view for CI-owned resource-group terminal checks
       contents: read # actions/checkout
       id-token: write # OIDC token exchanged for an Azure token by azure/login
+      packages: write # Remove GHCR state packages with package admin access
     env:
       # Azure environments only. AWS environment names extend this prefix, and
       # the selectors in cloud-cleanup.ts leave them to the AWS job.
@@ -452,16 +467,14 @@ jobs:
             printf '  - %s\n' "${failures[@]}" >&2
             exit 1
           fi
-      # The package credential is deliberately separate from the installation
-      # token. cloud-e2e.yml mints its journey token without permission inputs,
-      # so it inherits the App's whole installation grant - granting the App
-      # Packages write here would hand package-write to the journey token too.
+      # Package operations use the workflow token. Fixture repository calls
+      # keep the separate installation token.
       - name: Purge stale GHCR deployment state
         id: stale-ghcr-state-cleanup
         if: always() && steps.app-token.outcome == 'success' && steps.radius-app-cleanup.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
           FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
           FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
         shell: bash
@@ -507,7 +520,7 @@ jobs:
             )"
             package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
             package="$RUNNER_TEMP/state-package-$environment.json"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
+            if ! GH_TOKEN="$GITHUB_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
               if grep -q "HTTP 404" "$package.stderr"; then
                 continue
               fi
@@ -525,17 +538,17 @@ jobs:
               continue
             fi
             delete_stderr="$package.stderr"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
+            if ! GH_TOKEN="$GITHUB_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
               ! grep -q "HTTP 404" "$delete_stderr"; then
               cleanup_fail_if_terminal "$delete_stderr" "Deleting GHCR package $package_name for $environment" \
-                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
+                "Check that GITHUB_TOKEN has packages: write and package admin access in $FIXTURE_OWNER."
               failures+=("delete GHCR package $package_name for $environment")
               continue
             fi
             absent=0
             verification_failed=0
             for _ in {1..6}; do
-              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
+              if GH_TOKEN="$GITHUB_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
                 sleep 2
                 continue
               fi
@@ -587,7 +600,7 @@ jobs:
         id: ghcr-state-cleanup
         if: always() && steps.app-token.outcome == 'success'
         env:
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
           FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
           FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
         shell: bash
@@ -603,7 +616,7 @@ jobs:
           # repository, whose shape the selector below re-checks in full.
           repository_name="${FIXTURE_REPOSITORY##*/}"
           package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"
-          GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --paginate --slurp \
+          GH_TOKEN="$GITHUB_TOKEN" gh api --paginate --slurp \
             "orgs/$FIXTURE_OWNER/packages?package_type=container" >"$packages"
 
           node --input-type=module - \
@@ -626,7 +639,7 @@ jobs:
             [[ -n "$package_name" ]] || continue
             package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
             package="$RUNNER_TEMP/orphan-state-$package_name.json"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
+            if ! GH_TOKEN="$GITHUB_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
               if grep -q "HTTP 404" "$package.stderr"; then
                 continue
               fi
@@ -644,17 +657,17 @@ jobs:
               continue
             fi
             delete_stderr="$package.stderr"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
+            if ! GH_TOKEN="$GITHUB_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
               ! grep -q "HTTP 404" "$delete_stderr"; then
               cleanup_fail_if_terminal "$delete_stderr" "Deleting orphaned GHCR package $package_name" \
-                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
+                "Check that GITHUB_TOKEN has packages: write and package admin access in $FIXTURE_OWNER."
               failures+=("delete orphaned GHCR package $package_name")
               continue
             fi
             absent=0
             verification_failed=0
             for _ in {1..6}; do
-              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
+              if GH_TOKEN="$GITHUB_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
                 sleep 2
                 continue
               fi
@@ -1563,6 +1576,7 @@ jobs:
     permissions:
       contents: read # actions/checkout
       id-token: write # OIDC token exchanged for AWS credentials by configure-aws-credentials
+      packages: write # Remove GHCR state packages with package admin access
     env:
       AWS_TEST_ROLE_ARN: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
       AWS_MAIN_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
@@ -1660,7 +1674,7 @@ jobs:
         if: steps.aws-config.outputs.configured == 'true' && steps.bundle.outcome == 'success' && steps.aws-login.outcome == 'success' && steps.app-token.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
           # The sweep can outlast the hour an installation token lives, so it
           # renews the token with these, as the Cloud E2E journey does. Child
           # processes never see the private key.
@@ -1706,6 +1720,7 @@ jobs:
     permissions:
       actions: read # gh run view for the lease owner
       contents: read # actions/checkout
+      packages: read # Check for state packages before resetting the fixture
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1891,7 +1906,7 @@ jobs:
         if: always() && steps.app-token.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          GITHUB_TOKEN: ${{ github.token }}
           FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
           FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
           AZURE_ENVIRONMENT_PREFIX: ${{ needs.scope.outputs.environment-prefix }}
@@ -1906,7 +1921,7 @@ jobs:
 
           # Each call has a time limit, so a stalled call cannot use the job budget.
           timeout 120 gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments?per_page=100" >"$environments"
-          GH_TOKEN="$GH_PACKAGES_TOKEN" timeout 120 gh api --paginate --slurp \
+          GH_TOKEN="$GITHUB_TOKEN" timeout 120 gh api --paginate --slurp \
             "orgs/$FIXTURE_OWNER/packages?package_type=container" >"$packages"
           repository_name="${FIXTURE_REPOSITORY##*/}"
           state_prefix="${repository_name,,}-radius-state-"

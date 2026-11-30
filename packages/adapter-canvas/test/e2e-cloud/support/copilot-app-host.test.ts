@@ -23,6 +23,7 @@ const OPTIONS = {
   profileDir: "C:\\tmp\\profile",
   azureConfigDir: "C:\\runner\\.azure",
   signInToken: "test-sign-in",
+  signInUser: "radius-bot",
   packagesToken: "test-packages",
   packagesUser: "radius-bot"
 };
@@ -76,6 +77,7 @@ describe("buildCopilotAppEnvironment", () => {
       TEMP: "C:\\tmp\\profile\\temp",
       TMP: "C:\\tmp\\profile\\temp",
       COPILOT_GITHUB_TOKEN: "test-sign-in",
+      COPILOT_GITHUB_USER: "radius-bot",
       GH_TOKEN: "test-sign-in",
       GITHUB_TOKEN: "test-sign-in",
       GH_PACKAGES_TOKEN: "test-packages",
@@ -113,6 +115,7 @@ describe("buildCopilotAppEnvironment", () => {
     "profileDir",
     "azureConfigDir",
     "signInToken",
+    "signInUser",
     "packagesToken",
     "packagesUser"
   ] as const)("refuses an empty %s", (name) => {
@@ -156,7 +159,7 @@ describe("prepareCopilotAppGhAuth", () => {
   const token = "fixture-sign-in-value";
   const env = buildCopilotAppEnvironment(
     { GH_DEBUG: "api", GH_HOST: "other.example", PATH: "C:\\bin" },
-    { ...OPTIONS, signInToken: token }
+    { ...OPTIONS, signInToken: token, packagesUser: "workflow-actor" }
   );
 
   it("stores the token through stdin and verifies the stored account", async () => {
@@ -224,7 +227,7 @@ describe("prepareCopilotAppGhAuth", () => {
     expect(env.GH_DEBUG).toBe("api");
   });
 
-  it.each(["GH_TOKEN", "GH_PACKAGES_USER", "GH_CONFIG_DIR"])(
+  it.each(["GH_TOKEN", "COPILOT_GITHUB_USER", "GH_CONFIG_DIR"])(
     "rejects a missing %s before calling gh",
     async (name) => {
       let calls = 0;
