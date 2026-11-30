@@ -3,20 +3,114 @@ import type {
   WorkflowTarget
 } from "./workflow-observation.js";
 import { confirmedWorkflowConclusion } from "./workflow-observation.js";
+import { WorkflowReadInterruptedError } from "./workflow-read-policy.js";
+import { redactCredentials } from "./credential-redaction.js";
 
 // Must match the step in .github/extension/actions/run-rad-commands/action.yml.
 export const DEPLOY_RAD_COMMANDS_STEP = "Run rad commands";
 
+// Waits before each retry of the run-log read. One brief network drop must not
+// erase the Radius error, but status polling waits on this collection before it
+// publishes the failure, so the retries stay few and short.
+const RUN_LOG_READ_RETRY_DELAYS_MS: readonly number[] = [1000, 2000];
+
+const RAD_DEPLOY_ERROR_MAX_CHARS = 4000;
+
+function failedPostDeploymentTeardown(
+  run: Pick<WorkflowRunDetail, "steps"> &
+    Partial<Pick<WorkflowRunDetail, "jobs">>
+): string | null {
+  const relevant = (steps: WorkflowRunDetail["steps"]) =>
+    steps.filter(
+      (step) =>
+        step.name === DEPLOY_RAD_COMMANDS_STEP || step.name === "Teardown"
+    );
+  const matches = (steps: WorkflowRunDetail["steps"]) => {
+    const selected = relevant(steps);
+    return (
+      selected.length === 2 &&
+      steps.every(
+        (step) =>
+          step.name === "Teardown" ||
+          step.conclusion === "success" ||
+          step.conclusion === "skipped"
+      ) &&
+      selected.every((step) => step.status === "completed") &&
+      selected.filter(
+        (step) =>
+          step.name === DEPLOY_RAD_COMMANDS_STEP &&
+          step.conclusion === "success"
+      ).length === 1 &&
+      selected.filter(
+        (step) => step.name === "Teardown" && step.conclusion === "failure"
+      ).length === 1
+    );
+  };
+  const jobs = run.jobs;
+  if (!jobs || !matches(run.steps)) return null;
+  const candidates = jobs
+    .map((job) => ({ ...job, steps: job.steps ?? [] }))
+    .filter((job) => relevant(job.steps).length > 0);
+  if (candidates.length !== 1) return null;
+  const job = candidates[0];
+  if (
+    !job.name ||
+    jobs.filter((other) => other.name === job.name).length !== 1 ||
+    !matches(job.steps)
+  )
+    return null;
+  return job.name;
+}
+
 export interface WorkflowFailureReads {
   readLog(repo: string, runId: number | string): Promise<string | null>;
   readControlPlaneLog(): Promise<string | null>;
+  /**
+   * Masks host-known opaque credentials before mandatory core credential rules.
+   * Invoked sanitizer errors propagate; unconfirmed and fixed auth-drift outputs
+   * do not necessarily invoke this callback.
+   */
+  redactDiagnostic(value: string): string;
+  /** Waits between run-log read attempts. A rejection ends the retries. */
+  sleep(milliseconds: number): Promise<void>;
+}
+
+export interface RadDeployResourceError {
+  target: string;
+  message: string;
 }
 
 export interface WorkflowFailure {
   message: string;
   radiusError: string;
+  /** Each failed resource's own innermost error, parsed from the full rad error. */
+  resourceErrors: RadDeployResourceError[];
   authDriftMessage: string;
   narration: string[];
+}
+
+async function readRunLogWithRetry(
+  target: WorkflowTarget,
+  reads: WorkflowFailureReads
+): Promise<{ log: string | null; failed: boolean }> {
+  for (let attempt = 0; ; attempt++) {
+    let failed = false;
+    let interrupted = false;
+    try {
+      const log = await reads.readLog(target.repo, target.runId);
+      if (log?.trim()) return { log, failed: false };
+    } catch (error) {
+      failed = true;
+      interrupted = error instanceof WorkflowReadInterruptedError;
+    }
+    const delay = RUN_LOG_READ_RETRY_DELAYS_MS[attempt];
+    if (interrupted || delay === undefined) return { log: null, failed };
+    try {
+      await reads.sleep(delay);
+    } catch {
+      return { log: null, failed };
+    }
+  }
 }
 
 export async function collectWorkflowFailure(
@@ -29,6 +123,14 @@ export async function collectWorkflowFailure(
   >,
   reads: WorkflowFailureReads
 ): Promise<WorkflowFailure> {
+  if (typeof reads.redactDiagnostic !== "function") {
+    throw new Error("Workflow diagnostics require a credential redactor.");
+  }
+  if (typeof reads.sleep !== "function") {
+    throw new Error("Workflow diagnostics require a sleep for log retries.");
+  }
+  const redact = (value: string): string =>
+    redactCredentials(reads.redactDiagnostic(value));
   const { conclusion, steps } = run;
   const url =
     "https://github.com/" + target.repo + "/actions/runs/" + target.runId;
@@ -36,6 +138,7 @@ export async function collectWorkflowFailure(
     return {
       message: "Workflow outcome is unconfirmed. View the full run: " + url,
       radiusError: "",
+      resourceErrors: [],
       authDriftMessage: "",
       narration: []
     };
@@ -53,25 +156,32 @@ export async function collectWorkflowFailure(
         failedStepNames: failedSteps.map((step) => step.name)
       })
     : "";
-  const lead = "Deployment failed (" + conclusion + ").";
+  const teardownJob =
+    conclusion === "failure" ? failedPostDeploymentTeardown(run) : null;
+  const lead =
+    teardownJob ?
+      "Deployment commands completed successfully, but post-deployment teardown, which saves Radius state, failed. Resources may have changed. Radius state may not have been saved. The next deployment could restore older state that no longer matches the cloud resources. Review the Teardown logs and verify saved state before retrying."
+    : "Deployment failed (" + conclusion + ").";
   const narration: string[] = [];
   let message = lead;
   if (failedSteps.length) {
     message +=
       " Failed step: " + failedSteps.map((step) => step.name).join(", ") + ".";
   }
-  let log: string | null = null;
+  // Sanitize raw fields before composing already-sanitized excerpts. A clipped
+  // quoted value must not consume the following diagnostics on another pass.
+  message = redact(message);
+  const runLink = redact("\n\nView the full run: " + url);
   const unavailable: string[] = [];
-  try {
-    log = await reads.readLog(target.repo, target.runId);
-  } catch {
-    unavailable.push("The workflow log could not be read.");
-  }
-  const claimHelp = explainOidcEnterpriseClaim(
-    extractGitHubActionsStepLog(log, "Azure Login (OIDC)")
+  const { log, failed: logFailed } = await readRunLogWithRetry(target, reads);
+  if (logFailed) unavailable.push("The workflow log could not be read.");
+  const claimHelp = redact(
+    explainOidcEnterpriseClaim(
+      redact(extractGitHubActionsStepLog(log, "Azure Login (OIDC)"))
+    )
   );
   if (claimHelp)
-    message = claimHelp + "\n\n\u2014 raw error \u2014\n" + message;
+    message = claimHelp + redact("\n\n\u2014 raw error \u2014\n") + message;
   const deploySteps = steps.filter(
     (step) => step.name === DEPLOY_RAD_COMMANDS_STEP
   );
@@ -94,16 +204,38 @@ export async function collectWorkflowFailure(
           step.conclusion === "failure"
       )
     ) ?
-      extractRadDeployError(deployLog)
+      extractFullRadDeployError(redact(deployLog))
     : "";
-  const detail = primary || extractRadDeployError(log);
+  const teardownLog = extractGitHubActionsStepLog(log, "Teardown");
+  const teardownJobs = new Set(
+    teardownLog.split("\n").map((line) => line.split("\t")[0])
+  );
+  const teardownDetail =
+    teardownJob && teardownJobs.size === 1 && teardownJobs.has(teardownJob) ?
+      extractFullRadDeployError(redact(teardownLog))
+    : "";
+  // Per-resource errors are parsed before the published detail is shortened,
+  // because a larger application's error JSON outgrows that limit.
+  const fullDetail =
+    teardownJob ? teardownDetail : (
+      primary || extractFullRadDeployError(redact(log || ""))
+    );
+  const detail = fullDetail.slice(0, RAD_DEPLOY_ERROR_MAX_CHARS);
+  // Parsing decodes JSON escapes, so the decoded text is sanitized again.
+  const resourceErrors =
+    teardownJob ?
+      []
+    : extractRadDeployResourceErrors(fullDetail).map((error) => ({
+        target: redact(error.target),
+        message: redact(error.message)
+      }));
   if (detail) {
     message += "\n\n" + detail;
     narration.push(
       "",
-      "──────── failure details ────────",
+      redact("──────── failure details ────────"),
       ...detail.split("\n").map((line) => "  " + line),
-      "─────────────────────────────────"
+      redact("─────────────────────────────────")
     );
   }
   let controlPlaneLog: string | null = null;
@@ -113,27 +245,34 @@ export async function collectWorkflowFailure(
     unavailable.push("The control-plane log could not be read.");
   }
   if (controlPlaneLog) {
-    const tail = controlPlaneLog
+    const tail = redact(controlPlaneLog)
       .replace(/\s+$/, "")
       .split("\n")
       .slice(-40)
       .join("\n");
     if (tail.trim()) {
-      message += "\n\n— control-plane log —\n" + tail;
+      message += redact("\n\n— control-plane log —\n") + tail;
       narration.push(
         "",
-        "──────── control-plane log ────────",
+        redact("──────── control-plane log ────────"),
         ...tail.split("\n").map((line) => "  " + line),
-        "───────────────────────────────────"
+        redact("───────────────────────────────────")
       );
     }
   }
   for (const note of unavailable) {
-    message += "\n\n" + note;
-    narration.push(note);
+    const safeNote = redact(note);
+    message += "\n\n" + safeNote;
+    narration.push(safeNote);
   }
-  message += "\n\nView the full run: " + url;
-  return { message, radiusError: detail, authDriftMessage, narration };
+  message += runLink;
+  return {
+    message,
+    radiusError: detail,
+    resourceErrors,
+    authDriftMessage,
+    narration
+  };
 }
 
 export function extractErrorLines(logText?: string | null, max = 12): string[] {
@@ -355,7 +494,7 @@ export function classifyDeployCloudAuthDrift(
 
 export function extractRadDeployError(
   logText?: string | null,
-  maxChars = 4000
+  maxChars = RAD_DEPLOY_ERROR_MAX_CHARS
 ): string {
   if (!logText) return "";
   // Strip the "job\tstep\ttimestamp " prefix `gh run view --log` adds, if present,
@@ -386,6 +525,120 @@ export function extractRadDeployError(
     const out = block.join("\n").trim();
     return out.slice(0, maxChars);
   }
-  // Fallback: collect trailing error-ish lines.
-  return extractErrorLines(lines.join("\n"), 20).join("\n").slice(0, maxChars);
+  // Fallback: error annotations first, then trailing error-ish lines. A step
+  // that stops a run says why in an annotation, and the steps that always run
+  // after it can write more error-ish lines than the excerpt keeps.
+  const annotations = lines.filter(isFailureAnnotation).map((l) => l.trim());
+  const room = FALLBACK_ERROR_LINES - annotations.length;
+  const trailing =
+    room > 0 ?
+      extractErrorLines(
+        lines.filter((l) => !isFailureAnnotation(l)).join("\n"),
+        room
+      )
+    : [];
+  return [...annotations.slice(0, FALLBACK_ERROR_LINES), ...trailing]
+    .join("\n")
+    .slice(0, maxChars);
+}
+
+const FALLBACK_ERROR_LINES = 20;
+
+// GitHub writes each `::error::` workflow command as a `##[error]` line. Its own
+// "Process completed with exit code" annotation names no cause.
+function isFailureAnnotation(line: string): boolean {
+  return (
+    /^\s*##\[error\]/.test(line) &&
+    !/^\s*##\[error\]Process completed with exit code\b/.test(line)
+  );
+}
+
+function extractFullRadDeployError(logText: string): string {
+  return extractRadDeployError(logText, Number.POSITIVE_INFINITY);
+}
+
+interface RadErrorNode {
+  code: string;
+  message: string;
+  target: string;
+  details: RadErrorNode[];
+}
+
+function radErrorNodes(values: unknown): RadErrorNode[] {
+  if (!Array.isArray(values)) return [];
+  const text = (field: unknown) =>
+    typeof field === "string" ? field.trim() : "";
+  return values.flatMap((value: unknown) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value))
+      return [];
+    const record = value as Record<string, unknown>;
+    return [
+      {
+        code: text(record.code),
+        message: text(record.message),
+        target: text(record.target),
+        details: radErrorNodes(record.details)
+      }
+    ];
+  });
+}
+
+function radErrorFailed(node: RadErrorNode): boolean {
+  return node.code !== "OK" && !!(node.code || node.message);
+}
+
+// The deepest failed entries under a node: the cause rather than the wrappers
+// ("ResourceDeploymentFailure", "RecipeDeploymentFailed", "DeploymentFailed")
+// that `rad deploy` reports around it.
+function innermostRadErrors(node: RadErrorNode): string[] {
+  if (!radErrorFailed(node)) return [];
+  const nested = node.details.flatMap(innermostRadErrors);
+  if (nested.length) return nested;
+  return [
+    node.code && node.message ?
+      node.code + ": " + node.message
+    : node.message || node.code
+  ];
+}
+
+/**
+ * extractRadDeployResourceErrors - each failed resource's own error from a
+ * `rad deploy` error block ("Error: { ... }"), keyed by the resource's `target`.
+ *
+ * The run-level error leads with the outer DeploymentFailed wrapper, so a short
+ * copy of it never reaches the resource's real cause. This walks `details`,
+ * and for every targeted entry that failed returns the innermost failure
+ * messages beneath it. The first entry wins for a repeated target. Returns []
+ * when the text holds no parseable error JSON.
+ */
+export function extractRadDeployResourceErrors(
+  radError?: string | null
+): RadDeployResourceError[] {
+  if (!radError) return [];
+  const start = radError.indexOf("{");
+  const end = radError.lastIndexOf("}");
+  if (start < 0 || end < start) return [];
+  let roots: RadErrorNode[];
+  try {
+    roots = radErrorNodes([JSON.parse(radError.slice(start, end + 1))]);
+  } catch {
+    return [];
+  }
+  const errors: RadDeployResourceError[] = [];
+  const seen = new Set<string>();
+  const visit = (node: RadErrorNode): void => {
+    for (const detail of node.details) {
+      const key = detail.target.toLowerCase();
+      if (key && !seen.has(key)) {
+        const messages = [...new Set(innermostRadErrors(detail))];
+        if (messages.length) {
+          seen.add(key);
+          errors.push({ target: detail.target, message: messages.join("\n") });
+        }
+      }
+      visit(detail);
+    }
+  };
+  roots.forEach(visit);
+  return errors;
 }

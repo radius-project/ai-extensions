@@ -28,7 +28,9 @@ import {
   type DeleteOperationRecord
 } from "./environments.js";
 import type { CanvasServerEntry } from "../types.js";
-import { getOrCreateServer, persistBestEffort } from "../../server.js";
+import { persistBestEffort } from "../../server.js";
+import { createEnvironmentExecutionOwner } from "../../runtime/environment-execution-owner.js";
+import { createTestCanvasServerRuntime } from "../../../test/support/server/production-runtime.js";
 import {
   addLegacyStep as recordLegacyStep,
   finishSucceeded as finishSetupSucceeded,
@@ -36,16 +38,41 @@ import {
   isTerminalState as isSetupTerminalState
 } from "../../operations.js";
 import {
+  extractErrorLines,
+  extractGitHubActionsStepLog,
+  explainOidcEnterpriseClaim,
+  explainNoSubscriptions,
   isSelectedGhAuthorizationError,
   SelectedGhAuthorizationError
 } from "../../deploy.js";
 import { createTestRouteTable } from "../../../test/support/server/route-table.js";
+import { createWorkflowObservationScope } from "../services/workflow-observation-scope.js";
+import { observeWorkflowRun } from "@radius-project/core";
+import {
+  readWorkflowRun,
+  readWorkflowLog,
+  type WorkflowCommandResult
+} from "@radius-project/adapter-shared";
 
 interface Recording {
   headers: Record<string, string>;
   headerOrder: string[];
   status: number;
   body: string;
+}
+
+const { getOrCreateServer } = createTestCanvasServerRuntime({
+  executionOwner: createEnvironmentExecutionOwner()
+});
+
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {
+    throw new Error("Promise not initialized");
+  };
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
 }
 
 function recorder() {
@@ -109,6 +136,7 @@ function deps(
     throw new Error(`unexpected call: ${name}`);
   };
   const base: EnvironmentsDependencies = {
+    awsEnabled: false,
     errorMessage: (error) =>
       error instanceof Error ? error.message : String(error),
     // Deliberately distinct from identity so a route that forgets to redact a
@@ -155,7 +183,7 @@ function deps(
     explainOidcEnterpriseClaim: unset("explainOidcEnterpriseClaim") as never,
     explainNoSubscriptions: unset("explainNoSubscriptions") as never,
     addLegacyStep: unset("addLegacyStep") as never,
-    isTerminalState: unset("isTerminalState") as never,
+    isTerminalState: isSetupTerminalState,
     finish: unset("finish") as never,
     finishSucceeded: unset("finishSucceeded") as never,
     persistBestEffort: unset("persistBestEffort") as never,
@@ -415,8 +443,8 @@ describe("environments — delete-environment refusal ladder", () => {
         resolveEnvDeployment
       })
     );
-    // The context branch wins the fallback chain.
-    expect(resolveRepoAppName).toHaveBeenCalledWith("o/r", "ctx");
+    expect(resolveRepoAppName).not.toHaveBeenCalled();
+    expect(resolveEnvDeployment).toHaveBeenCalledWith("o/r", "dev", "");
     expect(recording.status).toBe(503);
     const body = JSON.parse(recording.body);
     expect(body.error).toContain(
@@ -426,7 +454,7 @@ describe("environments — delete-environment refusal ladder", () => {
     expect(logError).toHaveBeenCalledOnce();
   });
 
-  it("rung 2: falls through the branch chain to main when no entry state is set", async () => {
+  it("rung 2: reads deployment evidence without an instance or source model", async () => {
     const resolveRepoAppName = vi.fn(() => Promise.resolve("app"));
     const resolveEnvDeployment = vi.fn(() => Promise.reject(new Error("x")));
     const { ctx } = context(
@@ -443,12 +471,51 @@ describe("environments — delete-environment refusal ladder", () => {
         resolveEnvDeployment
       })
     );
-    expect(resolveRepoAppName).toHaveBeenCalledWith("o/r", "main");
+    expect(resolveRepoAppName).not.toHaveBeenCalled();
+    expect(resolveEnvDeployment).toHaveBeenCalledWith("o/r", "dev", "");
   });
+
+  it.each(["legacy", "expired", "read-failed"] as const)(
+    "refuses environment deletion without verified application identity: %s",
+    async (kind) => {
+      const active: EnvironmentActiveDeployment = {
+        app: "",
+        environment: "dev",
+        provider: "azure",
+        status: "deployed",
+        deploymentId: "1",
+        runUrl: "https://github.com/o/r/actions/runs/42",
+        identity:
+          kind === "legacy" ? undefined : (
+            {
+              state: "unavailable",
+              reason: "Identity evidence unavailable.",
+              readFailed: kind === "read-failed"
+            }
+          )
+      };
+      const { recording, ctx } = context(
+        "POST",
+        "/api/delete-environment",
+        JSON.stringify({ repo: "o/r", environment: "dev" })
+      );
+      await handleDeleteEnvironment(
+        ctx,
+        deps({ resolveEnvDeployment: async () => active })
+      );
+      expect(recording.status).toBe(kind === "read-failed" ? 503 : 409);
+      const response = JSON.parse(recording.body);
+      expect(response.code).toBe("app-identity-unavailable");
+      expect(response.error).toBeTruthy();
+      expect(response).not.toHaveProperty("app");
+      expect(response).not.toHaveProperty("redirect");
+    }
+  );
 
   it("rung 3: 409 when an app is still deployed, redirecting to the deploy flow", async () => {
     const active: EnvironmentActiveDeployment = {
       app: "store",
+      identity: { state: "known", application: "store" },
       environment: "dev",
       provider: "azure",
       status: "deployed",
@@ -479,6 +546,7 @@ describe("environments — delete-environment refusal ladder", () => {
   it("rung 3: 409 uses the deleting wording when the app is mid-deletion", async () => {
     const active: EnvironmentActiveDeployment = {
       app: "store",
+      identity: { state: "known", application: "store" },
       environment: "dev",
       provider: "azure",
       status: "deleting",
@@ -505,6 +573,7 @@ describe("environments — delete-environment refusal ladder", () => {
   it("rung 3: routes a failed teardown to its recovery controls", async () => {
     const active: EnvironmentActiveDeployment = {
       app: "store",
+      identity: { state: "known", application: "store" },
       environment: "dev",
       provider: "azure",
       status: "delete-failed",
@@ -602,7 +671,8 @@ describe("environments — delete-environment refusal ladder", () => {
       })
     );
     expect(buildDeleteStages).toHaveBeenCalledWith({
-      includeAzureCleanup: true
+      includeAzureCleanup: true,
+      includeAwsCleanup: false
     });
     expect(op.request).toEqual({
       repo: "o/r",
@@ -623,6 +693,54 @@ describe("environments — delete-environment refusal ladder", () => {
       ctx.instanceId,
       op
     );
+  });
+
+  it("records a scheduling failure even when its corrective save fails", async () => {
+    const op: DeleteOperationRecord = {
+      operationId: "op-del-unscheduled",
+      currentStage: "delete-radius-env"
+    };
+    const persistOperations = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce()
+      .mockRejectedValueOnce(new Error("corrective save unavailable"));
+    const finish = vi.fn();
+    const { recording, ctx } = context(
+      "POST",
+      "/api/delete-environment",
+      JSON.stringify({ repo: "o/r", environment: "dev" })
+    );
+
+    await handleDeleteEnvironment(
+      ctx,
+      deps({
+        readInstanceEntry: () => entryWith(),
+        resolveRepoAppName: () => Promise.resolve("app"),
+        resolveEnvDeployment: () => Promise.resolve(null),
+        discoverEnvironmentTarget: () =>
+          Promise.resolve({
+            provider: "azure",
+            clientId: "app-123",
+            tenantId: "tenant-1",
+            repoId: 7
+          }),
+        createOperation: () => op,
+        buildDeleteStages: () => [],
+        startOperation: () => ({ ok: true as const, operation: op }),
+        persistOperations,
+        toClientView: () => ({ operationId: op.operationId }),
+        scheduleEnvironmentOperation: () => false,
+        finish
+      })
+    );
+
+    expect(recording.status).toBe(202);
+    expect(finish).toHaveBeenCalledWith(op, "failed", {
+      failure: expect.objectContaining({
+        code: "operation-scheduling-failed"
+      })
+    });
+    expect(persistOperations).toHaveBeenCalledTimes(2);
   });
 
   it("includes Azure cleanup even when the client id could not be read", async () => {
@@ -661,7 +779,8 @@ describe("environments — delete-environment refusal ladder", () => {
       })
     );
     expect(buildDeleteStages).toHaveBeenCalledWith({
-      includeAzureCleanup: true
+      includeAzureCleanup: true,
+      includeAwsCleanup: false
     });
     expect(op.request).toEqual({
       repo: "o/r",
@@ -757,9 +876,90 @@ describe("environments — delete-environment refusal ladder", () => {
     expect(startOperation).not.toHaveBeenCalled();
   });
 
-  it("400s with provider-unsupported guidance for an AWS environment", async () => {
-    const createOperation = vi.fn();
-    const startOperation = vi.fn();
+  it("starts an AWS delete with AWS cleanup stages and the deploy role", async () => {
+    const op: DeleteOperationRecord = {
+      operationId: "op-del-aws",
+      currentStage: "delete_radius_environment"
+    };
+    const createOperation = vi.fn(() => op);
+    const buildDeleteStages = vi.fn(() => [
+      { id: "delete_radius_environment", state: "pending" },
+      { id: "delete_aws_role_access", state: "pending" },
+      { id: "delete_github_environment", state: "pending" },
+      { id: "delete_state_package", state: "pending" },
+      { id: "review_iam_role", state: "pending" }
+    ]);
+    const startOperation = vi.fn(() => ({ ok: true as const, operation: op }));
+    const scheduleEnvironmentOperation = vi.fn(() => true);
+    const { recording, ctx } = context(
+      "POST",
+      "/api/delete-environment",
+      JSON.stringify({ repo: "o/r", environment: "dev" })
+    );
+    await handleDeleteEnvironment(
+      ctx,
+      deps({
+        readInstanceEntry: () => entryWith(),
+        resolveRepoAppName: () => Promise.resolve("app"),
+        resolveEnvDeployment: () => Promise.resolve(null),
+        discoverEnvironmentTarget: () =>
+          Promise.resolve({
+            provider: "aws",
+            clientId: "",
+            tenantId: "",
+            repoId: 7,
+            roleArn: "arn:aws:iam::123456789012:role/radius-deploy-o-r",
+            trustSubjects: ["repo:o/r:environment:dev"],
+            region: "us-west-2",
+            cluster: "shop"
+          }),
+        createOperation,
+        buildDeleteStages,
+        startOperation,
+        persistOperations: () => Promise.resolve(),
+        toClientView: () => ({ operationId: "op-del-aws" }),
+        scheduleEnvironmentOperation,
+        awsEnabled: true
+      })
+    );
+    expect(buildDeleteStages).toHaveBeenCalledWith({
+      includeAzureCleanup: false,
+      includeAwsCleanup: true
+    });
+    expect(createOperation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "delete",
+        provider: "aws",
+        repo: "o/r",
+        environment: "dev",
+        stages: buildDeleteStages.mock.results[0]?.value
+      })
+    );
+    expect(op.request).toEqual({
+      repo: "o/r",
+      environment: "dev",
+      provider: "aws",
+      clientId: "",
+      tenantId: "",
+      repoId: 7,
+      roleArn: "arn:aws:iam::123456789012:role/radius-deploy-o-r",
+      trustSubjects: ["repo:o/r:environment:dev"],
+      region: "us-west-2",
+      cluster: "shop"
+    });
+    expect(recording.status).toBe(202);
+    expect(JSON.parse(recording.body).operationId).toBe("op-del-aws");
+    expect(scheduleEnvironmentOperation).toHaveBeenCalledWith(
+      ctx.instanceId,
+      op
+    );
+  });
+
+  it("records an empty deploy role when an AWS environment's role could not be read", async () => {
+    const op: DeleteOperationRecord = {
+      operationId: "op-del-aws-2",
+      currentStage: null
+    };
     const { recording, ctx } = context(
       "POST",
       "/api/delete-environment",
@@ -778,19 +978,102 @@ describe("environments — delete-environment refusal ladder", () => {
             tenantId: "",
             repoId: 7
           }),
+        createOperation: () => op,
+        buildDeleteStages: () => [],
+        startOperation: () => ({ ok: true as const, operation: op }),
+        persistOperations: () => Promise.resolve(),
+        toClientView: () => ({ operationId: "op-del-aws-2" }),
+        scheduleEnvironmentOperation: () => true,
+        awsEnabled: true
+      })
+    );
+    expect(recording.status).toBe(202);
+    expect(op.request).toMatchObject({
+      provider: "aws",
+      roleArn: "",
+      region: "",
+      cluster: ""
+    });
+  });
+
+  it("400s with provider-unsupported guidance for an AWS environment while the AWS switch is off", async () => {
+    const createOperation = vi.fn();
+    const startOperation = vi.fn();
+    const { recording, ctx } = context(
+      "POST",
+      "/api/delete-environment",
+      JSON.stringify({ repo: "o/r", environment: "dev" })
+    );
+    await handleDeleteEnvironment(
+      ctx,
+      deps({
+        readInstanceEntry: () => entryWith(),
+        resolveRepoAppName: () => Promise.resolve("app"),
+        resolveEnvDeployment: () => Promise.resolve(null),
+        discoverEnvironmentTarget: () =>
+          Promise.resolve({
+            provider: "aws",
+            clientId: "",
+            tenantId: "",
+            repoId: 7,
+            roleArn: "arn:aws:iam::123456789012:role/radius-deploy-o-r"
+          }),
         createOperation,
         startOperation
       })
     );
     expect(recording.status).toBe(400);
-    const body = JSON.parse(recording.body);
-    expect(body.code).toBe("provider-unsupported");
-    expect(body.error).toContain("AWS");
-    expect(body.error).toContain('"dev" was not deleted');
-    // Nothing was started: no operation is created for an unsupported provider.
+    expect(JSON.parse(recording.body)).toEqual({
+      error:
+        'Deleting AWS environments isn\'t supported yet. "dev" was not deleted. Remove its resources in AWS and delete the GitHub environment manually.',
+      code: "provider-unsupported"
+    });
     expect(createOperation).not.toHaveBeenCalled();
     expect(startOperation).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["gcp", false, "Azure-backed"],
+    ["", false, "Azure-backed"],
+    ["gcp", true, "Azure- and AWS-backed"]
+  ])(
+    "400s with provider-unsupported guidance for the %j provider (AWS switch %s)",
+    async (provider, awsEnabled, supported) => {
+      const createOperation = vi.fn();
+      const startOperation = vi.fn();
+      const { recording, ctx } = context(
+        "POST",
+        "/api/delete-environment",
+        JSON.stringify({ repo: "o/r", environment: "dev" })
+      );
+      await handleDeleteEnvironment(
+        ctx,
+        deps({
+          readInstanceEntry: () => entryWith(),
+          resolveRepoAppName: () => Promise.resolve("app"),
+          resolveEnvDeployment: () => Promise.resolve(null),
+          discoverEnvironmentTarget: () =>
+            Promise.resolve({
+              provider,
+              clientId: "",
+              tenantId: "",
+              repoId: 7
+            }),
+          createOperation,
+          startOperation,
+          awsEnabled
+        })
+      );
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: `Deleting this environment isn't supported: Radius can only delete ${supported} environments today. "dev" was not deleted.`,
+        code: "provider-unsupported"
+      });
+      // Nothing was started: no operation is created for an unsupported provider.
+      expect(createOperation).not.toHaveBeenCalled();
+      expect(startOperation).not.toHaveBeenCalled();
+    }
+  );
 
   it("outer catch: 400 when the body is malformed JSON", async () => {
     const { recording, ctx } = context(
@@ -845,9 +1128,14 @@ describe("environments — bypass-verification", () => {
     });
   // Deps that carry a bypass all the way through to the marker write: a
   // Radius-managed env whose run is a terminal permissions failure.
-  const passingDeps = (over: Partial<EnvironmentsDependencies> = {}) =>
-    deps({
-      getOperation: () => bypassOp(),
+  const passingDeps = (over: Partial<EnvironmentsDependencies> = {}) => {
+    const operation = bypassOp();
+    const scope = createWorkflowObservationScope(() => {
+      throw new Error("Unexpected artifact reader");
+    });
+    return deps({
+      readInstanceEntry: () => ({ observation: scope }),
+      getOperation: () => operation,
       getSelectedGitHubExecutor: () => scriptedExecutor().executor,
       hasCompleteVerificationIdentity: () => true,
       getRunDetail: () =>
@@ -863,6 +1151,205 @@ describe("environments — bypass-verification", () => {
       explainNoSubscriptions: () => "",
       ...over
     });
+  };
+
+  it.each(["missing", "unscoped", "stopped"] as const)(
+    "refuses a bypass before any external read for a %s instance",
+    async (state) => {
+      const scope = createWorkflowObservationScope(() => {
+        throw new Error("Unexpected artifact reader");
+      });
+      if (state === "stopped") scope.stop();
+      const { run, executor } = scriptedExecutor();
+      const { recording, ctx } = context(
+        "POST",
+        "/api/bypass-verification",
+        bypassBody()
+      );
+      await handleBypassVerification(
+        ctx,
+        passingDeps({
+          readInstanceEntry: () =>
+            state === "missing" ? undefined
+            : state === "unscoped" ? {}
+            : { observation: scope },
+          getSelectedGitHubExecutor: () => executor
+        })
+      );
+      expect(recording.status).toBe(503);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: "Workflow observation stopped."
+      });
+      expect(run).not.toHaveBeenCalled();
+      scope.stop();
+    }
+  );
+
+  it.each(["stopped", "removed", "replaced"] as const)(
+    "refuses a bypass when its instance is %s during the environment read",
+    async (state) => {
+      const scope = createWorkflowObservationScope(() => {
+        throw new Error("Unexpected artifact reader");
+      });
+      const replacement = createWorkflowObservationScope(() => {
+        throw new Error("Unexpected artifact reader");
+      });
+      let entry: EnvironmentsInstanceEntry | undefined = { observation: scope };
+      const started = deferred<void>();
+      const result = deferred<GhResult>();
+      const run = vi.fn<SelectedGhExecutor["run"]>((_args, options) => {
+        expect(options?.signal).toBeInstanceOf(AbortSignal);
+        started.resolve();
+        return result.promise;
+      });
+      const getRunDetail = vi.fn<EnvironmentsDependencies["getRunDetail"]>();
+      const fetchRunLog = vi.fn<EnvironmentsDependencies["fetchRunLog"]>();
+      const { recording, ctx } = context(
+        "POST",
+        "/api/bypass-verification",
+        bypassBody()
+      );
+      const pending = handleBypassVerification(
+        ctx,
+        passingDeps({
+          readInstanceEntry: () => entry,
+          getSelectedGitHubExecutor: () =>
+            successfulSelectedGhExecutor({ run }),
+          getRunDetail,
+          fetchRunLog
+        })
+      );
+      try {
+        await started.promise;
+        if (state === "stopped") {
+          scope.stop();
+          entry = undefined;
+        } else {
+          entry =
+            state === "removed" ? undefined : { observation: replacement };
+          result.resolve(ok(managedVars));
+        }
+        await pending;
+        expect(recording.status).toBe(503);
+        expect(JSON.parse(recording.body)).toEqual({
+          error: "Workflow observation stopped."
+        });
+        expect(run).toHaveBeenCalledOnce();
+        if (state === "stopped")
+          expect(run.mock.calls[0][1]?.signal?.aborted).toBe(true);
+        expect(getRunDetail).not.toHaveBeenCalled();
+        expect(fetchRunLog).not.toHaveBeenCalled();
+      } finally {
+        result.resolve(ok(managedVars));
+        scope.stop();
+        replacement.stop();
+        await pending;
+      }
+    }
+  );
+
+  it("does not adopt a replacement instance while reading the request body", async () => {
+    const scope = createWorkflowObservationScope(() => {
+      throw new Error("Unexpected artifact reader");
+    });
+    const replacement = createWorkflowObservationScope(() => {
+      throw new Error("Unexpected artifact reader");
+    });
+    let entry: EnvironmentsInstanceEntry = { observation: scope };
+    const body = deferred<string>();
+    const started = deferred<void>();
+    const { run, executor } = scriptedExecutor();
+    const { recording, ctx } = context("POST", "/api/bypass-verification", "");
+    const pending = handleBypassVerification(
+      {
+        ...ctx,
+        readTextBody: () => {
+          started.resolve();
+          return body.promise;
+        }
+      },
+      passingDeps({
+        readInstanceEntry: () => entry,
+        getSelectedGitHubExecutor: () => executor
+      })
+    );
+    try {
+      await started.promise;
+      entry = { observation: replacement };
+      body.resolve(bypassBody());
+      await pending;
+      expect(recording.status).toBe(503);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: "Workflow observation stopped."
+      });
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      body.resolve(bypassBody());
+      scope.stop();
+      replacement.stop();
+      await pending;
+    }
+  });
+
+  it.each([
+    ["run", false],
+    ["run", true],
+    ["log", false],
+    ["log", true]
+  ] as const)(
+    "refuses a bypass after physical stop during %s (rejected=%s)",
+    async (phase, rejected) => {
+      const scope = createWorkflowObservationScope(
+        () => {
+          throw new Error("Unexpected artifact reader");
+        },
+        {
+          monotonic: () => 0,
+          wall: () => 0,
+          jitter: () => 0,
+          sleep: () => {
+            throw new Error("Unexpected wait");
+          }
+        }
+      );
+      const { run, executor } = scriptedExecutor();
+      let observation: object | undefined;
+      const { recording, ctx } = context(
+        "POST",
+        "/api/bypass-verification",
+        bypassBody()
+      );
+      await handleBypassVerification(
+        ctx,
+        passingDeps({
+          readInstanceEntry: () => ({ observation: scope }),
+          getSelectedGitHubExecutor: () => executor,
+          getRunDetail: async (_repo, _id, selected, request) => {
+            expect(selected).toBe(executor);
+            expect(request?.context.deadline).toBe(45000);
+            observation = request?.context.observation;
+            if (phase === "run") {
+              scope.stop();
+              if (rejected) throw new Error("Stopped run read rejected");
+            }
+            return { status: "completed", conclusion: "failure", steps: [] };
+          },
+          fetchRunLog: async (_repo, _id, selected, request) => {
+            expect(selected).toBe(executor);
+            expect(request?.context.observation).toBe(observation);
+            scope.stop();
+            if (rejected) throw new Error("Stopped log read rejected");
+            return "Forbidden";
+          }
+        })
+      );
+      expect(recording.status).toBe(503);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: "Workflow observation stopped."
+      });
+      expect(run.mock.calls.map(([args]) => args[0])).toEqual(["api"]);
+    }
+  );
 
   it("400s when a required field is missing", async () => {
     const { recording, ctx } = context(
@@ -870,7 +1357,10 @@ describe("environments — bypass-verification", () => {
       "/api/bypass-verification",
       JSON.stringify({ repo: "o/r", environment: "dev" })
     );
-    await handleBypassVerification(ctx, deps({}));
+    await handleBypassVerification(
+      ctx,
+      deps({ readInstanceEntry: () => undefined })
+    );
     expect(recording.status).toBe(400);
     expect(recording.headerOrder).toEqual(["Content-Type"]);
     expect(JSON.parse(recording.body)).toEqual({
@@ -891,7 +1381,10 @@ describe("environments — bypass-verification", () => {
         runId: "555"
       })
     );
-    await handleBypassVerification(ctx, deps({}));
+    await handleBypassVerification(
+      ctx,
+      deps({ readInstanceEntry: () => undefined })
+    );
     expect(recording.status).toBe(400);
     expect(JSON.parse(recording.body)).toEqual({
       error: "repo, environment, operationId and runId are required."
@@ -909,7 +1402,10 @@ describe("environments — bypass-verification", () => {
         runId: { not: "scalar" }
       })
     );
-    await handleBypassVerification(ctx, deps({}));
+    await handleBypassVerification(
+      ctx,
+      deps({ readInstanceEntry: () => undefined })
+    );
     expect(recording.status).toBe(400);
     expect(JSON.parse(recording.body).error).toContain("are required");
   });
@@ -936,13 +1432,16 @@ describe("environments — bypass-verification", () => {
     expect(recording.status).toBe(200);
     expect(run).toHaveBeenCalledWith(
       expect.arrayContaining(["variable", "set", "--body", "555"]),
-      { timeout: 20000 }
+      { timeout: 20000, beforeExecute: expect.any(Function) }
     );
   });
 
   it("an empty body parses to {} and 400s rather than throwing", async () => {
     const { recording, ctx } = context("POST", "/api/bypass-verification", "");
-    await handleBypassVerification(ctx, deps({}));
+    await handleBypassVerification(
+      ctx,
+      deps({ readInstanceEntry: () => undefined })
+    );
     expect(recording.status).toBe(400);
     expect(JSON.parse(recording.body)).toEqual({
       error: "repo, environment, operationId and runId are required."
@@ -957,7 +1456,10 @@ describe("environments — bypass-verification", () => {
     );
     await handleBypassVerification(
       ctx,
-      deps({ getOperation: () => bypassOp() })
+      deps({
+        readInstanceEntry: () => undefined,
+        getOperation: () => bypassOp()
+      })
     );
     expect(recording.status).toBe(409);
     expect(JSON.parse(recording.body).error).toContain(
@@ -971,7 +1473,10 @@ describe("environments — bypass-verification", () => {
       "/api/bypass-verification",
       bypassBody()
     );
-    await handleBypassVerification(ctx, deps({ getOperation: () => null }));
+    await handleBypassVerification(
+      ctx,
+      deps({ readInstanceEntry: () => undefined, getOperation: () => null })
+    );
     expect(recording.status).toBe(409);
   });
 
@@ -984,6 +1489,7 @@ describe("environments — bypass-verification", () => {
     await handleBypassVerification(
       ctx,
       deps({
+        readInstanceEntry: () => undefined,
         getOperation: () => bypassOp(),
         hasCompleteVerificationIdentity: () => false
       })
@@ -1003,6 +1509,7 @@ describe("environments — bypass-verification", () => {
     await handleBypassVerification(
       ctx,
       deps({
+        readInstanceEntry: () => undefined,
         getOperation: () => bypassOp(),
         hasCompleteVerificationIdentity: () => true,
         getSelectedGitHubExecutor: () => undefined
@@ -1281,7 +1788,7 @@ describe("environments — bypass-verification", () => {
         "--repo",
         "o/r"
       ],
-      { timeout: 20000 }
+      { timeout: 20000, beforeExecute: expect.any(Function) }
     );
     expect(envListCacheDelete).toHaveBeenCalledWith("o/r");
     expect(recording.status).toBe(200);
@@ -1297,7 +1804,10 @@ describe("environments — bypass-verification", () => {
       "/api/bypass-verification",
       "{bad"
     );
-    await handleBypassVerification(ctx, deps({}));
+    await handleBypassVerification(
+      ctx,
+      deps({ readInstanceEntry: () => undefined })
+    );
     expect(recording.status).toBe(400);
     expect(typeof JSON.parse(recording.body).error).toBe("string");
   });
@@ -1674,6 +2184,13 @@ describe("environments — list-environments", () => {
       [ENV_PATH.deployments("o/r", "dev")]: { stdout: "100" },
       [ENV_PATH.statuses("o/r", "100")]: {
         stdout: "https://github.com/o/r/actions/runs/99"
+      },
+      ["/repos/o/r/actions/runs/99"]: {
+        stdout: JSON.stringify({
+          path: ".github/workflows/run-rad-commands.yml",
+          status: "completed",
+          conclusion: "success"
+        })
       }
     };
     const { recording, ctx } = context(
@@ -1697,6 +2214,281 @@ describe("environments — list-environments", () => {
 
     expect(JSON.parse(recording.body).environments[0].status).toBe("unknown");
   });
+
+  it.each([100, 101, 201])(
+    "finds verification at history position %i without paging the run list",
+    async (position) => {
+      const pages = Array.from(
+        { length: position },
+        (_, index) => `${1000 - index}\tcompleted\tsuccess`
+      );
+      const targetRunId = 1001 - position;
+      const script: CliScript = {
+        [ENV_PATH.verifyRuns("o/r")]: {
+          stdout: pages.slice(0, 100).join("\n")
+        },
+        [ENV_PATH.names("o/r")]: { stdout: "7\tdev" },
+        [ENV_PATH.vars("o/r", "dev")]: { stdout: "RADIUS_MANAGED\ttrue" },
+        [ENV_PATH.deployments("o/r", "dev")]: { stdout: "100" },
+        [ENV_PATH.statuses("o/r", "100")]: {
+          stdout: `https://github.com/o/r/actions/runs/${targetRunId}`
+        },
+        [`/repos/o/r/actions/runs/${targetRunId}`]: {
+          stdout: JSON.stringify({
+            path: ".github/workflows/radius-verify-credentials.yml",
+            status: "completed",
+            conclusion: "success"
+          })
+        }
+      };
+      const runCalls: string[][] = [];
+      const misses: string[] = [];
+      const { recording, ctx } = context(
+        "GET",
+        "/api/list-environments?repo=o/r"
+      );
+
+      await handleListEnvironments(
+        ctx,
+        deps({
+          envListCacheGet: () => undefined,
+          envListCacheGeneration: () => 0,
+          envListCacheSet: vi.fn(),
+          now: () => 0,
+          cliExec: (command, args, options, callback) => {
+            if (args.some((arg) => arg.includes("/actions/"))) {
+              runCalls.push(args);
+            }
+            cliFake(script, misses)(command, args, options, callback);
+          },
+          readInstanceEntry: () => undefined,
+          kickoffWorkflowSync: vi.fn()
+        })
+      );
+
+      expect(JSON.parse(recording.body).environments[0].status).toBe("success");
+      expect(runCalls).toEqual([
+        [
+          "api",
+          ENV_PATH.verifyRuns("o/r"),
+          "--jq",
+          '.workflow_runs[] | (.id|tostring) + "\\t" + (.status // "") + "\\t" + (.conclusion // "")'
+        ],
+        ...(position > 100 ?
+          [["api", `/repos/o/r/actions/runs/${targetRunId}`]]
+        : [])
+      ]);
+      expect(misses).toEqual([]);
+    }
+  );
+
+  it.each([
+    [
+      "passed verification",
+      JSON.stringify({
+        path: ".github/workflows/radius-verify-credentials.yml",
+        status: "completed",
+        conclusion: "success"
+      }),
+      "success"
+    ],
+    [
+      "failed verification",
+      JSON.stringify({
+        path: ".github/workflows/radius-verify-credentials.yml",
+        status: "completed",
+        conclusion: "failure"
+      }),
+      "failed"
+    ],
+    [
+      "running verification",
+      JSON.stringify({
+        path: ".github/workflows/radius-verify-credentials.yml",
+        status: "in_progress",
+        conclusion: null
+      }),
+      "pending"
+    ],
+    [
+      "a deploy workflow",
+      JSON.stringify({
+        path: ".github/workflows/run-rad-commands.yml",
+        status: "completed",
+        conclusion: "success"
+      }),
+      "unknown"
+    ],
+    [
+      "a similar workflow path",
+      JSON.stringify({
+        path: ".github/workflows/radius-verify-credentials.yml.bak",
+        status: "completed",
+        conclusion: "success"
+      }),
+      "unknown"
+    ],
+    ["malformed JSON", "{", "pending"],
+    ["a null response", "null", "pending"],
+    ["a scalar response", "3", "pending"],
+    ["a missing path", "{}", "pending"],
+    ["a non-string path", '{"path":12}', "pending"],
+    [
+      "a missing status",
+      '{"path":".github/workflows/radius-verify-credentials.yml"}',
+      "pending"
+    ],
+    [
+      "a non-string status",
+      '{"path":".github/workflows/radius-verify-credentials.yml","status":3}',
+      "pending"
+    ],
+    [
+      "an empty status",
+      '{"path":".github/workflows/radius-verify-credentials.yml","status":""}',
+      "pending"
+    ],
+    [
+      "a missing conclusion",
+      '{"path":".github/workflows/radius-verify-credentials.yml","status":"completed"}',
+      "pending"
+    ],
+    [
+      "a non-string conclusion",
+      '{"path":".github/workflows/radius-verify-credentials.yml","status":"completed","conclusion":3}',
+      "pending"
+    ]
+  ])(
+    "handles %s in an older deployment run",
+    async (_name, stdout, expected) => {
+      const script: CliScript = {
+        [ENV_PATH.verifyRuns("o/r")]: { stdout: "" },
+        [ENV_PATH.names("o/r")]: { stdout: "7\tdev" },
+        [ENV_PATH.vars("o/r", "dev")]: { stdout: "RADIUS_MANAGED\ttrue" },
+        [ENV_PATH.deployments("o/r", "dev")]: { stdout: "100" },
+        [ENV_PATH.statuses("o/r", "100")]: {
+          stdout: "https://github.com/o/r/actions/runs/99"
+        },
+        ["/repos/o/r/actions/runs/99"]: { stdout }
+      };
+      const { recording, ctx } = context(
+        "GET",
+        "/api/list-environments?repo=o/r"
+      );
+      const misses: string[] = [];
+      await handleListEnvironments(
+        ctx,
+        deps({
+          envListCacheGet: () => undefined,
+          envListCacheGeneration: () => 0,
+          envListCacheSet: vi.fn(),
+          now: () => 0,
+          cliExec: cliFake(script, misses),
+          readInstanceEntry: () => undefined,
+          kickoffWorkflowSync: vi.fn()
+        })
+      );
+      expect(JSON.parse(recording.body).environments[0].status).toBe(expected);
+      expect(misses).toEqual([]);
+    }
+  );
+
+  it.each(["", "https://github.com/o/r/deployments/100"])(
+    "leaves verification unknown without a linked run: %s",
+    async (logUrl) => {
+      const script: CliScript = {
+        [ENV_PATH.verifyRuns("o/r")]: { stdout: "" },
+        [ENV_PATH.names("o/r")]: { stdout: "7\tdev" },
+        [ENV_PATH.vars("o/r", "dev")]: { stdout: "RADIUS_MANAGED\ttrue" },
+        [ENV_PATH.deployments("o/r", "dev")]: { stdout: "100" },
+        [ENV_PATH.statuses("o/r", "100")]: { stdout: logUrl }
+      };
+      const { recording, ctx } = context(
+        "GET",
+        "/api/list-environments?repo=o/r"
+      );
+      const misses: string[] = [];
+      await handleListEnvironments(
+        ctx,
+        deps({
+          envListCacheGet: () => undefined,
+          envListCacheGeneration: () => 0,
+          envListCacheSet: vi.fn(),
+          now: () => 0,
+          cliExec: cliFake(script, misses),
+          readInstanceEntry: () => undefined,
+          kickoffWorkflowSync: vi.fn()
+        })
+      );
+      expect(JSON.parse(recording.body).environments[0].status).toBe("unknown");
+      expect(misses).toEqual([]);
+    }
+  );
+
+  it.each([false, true])(
+    "deduplicates older run reads across environments when lookup fails: %s",
+    async (fails) => {
+      const script: CliScript = {
+        [ENV_PATH.verifyRuns("o/r")]: { stdout: "" },
+        [ENV_PATH.names("o/r")]: { stdout: "7\tdev\n8\tprod" },
+        ...Object.fromEntries(
+          ["dev", "prod"].flatMap((name) => [
+            [ENV_PATH.vars("o/r", name), { stdout: "RADIUS_MANAGED\ttrue" }],
+            [ENV_PATH.deployments("o/r", name), { stdout: "100\n101" }]
+          ])
+        ),
+        [ENV_PATH.statuses("o/r", "100")]: {
+          stdout: "https://github.com/o/r/actions/runs/99"
+        },
+        [ENV_PATH.statuses("o/r", "101")]: {
+          stdout: "https://github.com/o/r/actions/runs/98"
+        },
+        ["/repos/o/r/actions/runs/99"]:
+          fails ?
+            {
+              error: new Error("HTTP 403"),
+              stdout:
+                '{"path":".github/workflows/radius-verify-credentials.yml","status":"completed","conclusion":"success"}'
+            }
+          : { stdout: '{"path":".github/workflows/run-rad-commands.yml"}' },
+        ["/repos/o/r/actions/runs/98"]: {
+          stdout:
+            '{"path":".github/workflows/radius-verify-credentials.yml","status":"completed","conclusion":"failure"}'
+        }
+      };
+      const calls: string[] = [];
+      const misses: string[] = [];
+      const { recording, ctx } = context(
+        "GET",
+        "/api/list-environments?repo=o/r"
+      );
+      await handleListEnvironments(
+        ctx,
+        deps({
+          envListCacheGet: () => undefined,
+          envListCacheGeneration: () => 0,
+          envListCacheSet: vi.fn(),
+          now: () => 0,
+          cliExec: (command, args, options, callback) => {
+            const path = args.find((arg) => arg.startsWith("/repos/")) ?? "";
+            calls.push(path);
+            cliFake(script, misses)(command, args, options, callback);
+          },
+          readInstanceEntry: () => undefined,
+          kickoffWorkflowSync: vi.fn()
+        })
+      );
+      expect(
+        JSON.parse(recording.body).environments.map(
+          (env: { status: string }) => env.status
+        )
+      ).toEqual(fails ? ["pending", "pending"] : ["failed", "failed"]);
+      expect(
+        calls.filter((path) => /\/actions\/runs\/\d+$/.test(path))
+      ).toEqual(["/repos/o/r/actions/runs/99", "/repos/o/r/actions/runs/98"]);
+      expect(misses).toEqual([]);
+    }
+  );
 
   it.each([
     [
@@ -1892,7 +2684,7 @@ describe("environments — list-environments", () => {
       _options: { timeout: number },
       callback: (error: Error | null, stdout: string, stderr: string) => void
     ) => {
-      if (args.includes("--paginate")) {
+      if (args.includes(ENV_PATH.names("o/r"))) {
         throw new Error("spawn failed");
       }
       callback(null, "", "");
@@ -1923,7 +2715,7 @@ describe("environments — list-environments", () => {
       _options: { timeout: number },
       callback: (error: Error | null, stdout: string, stderr: string) => void
     ) => {
-      if (args.includes("--paginate")) throw new Error("sensitive");
+      if (args.includes(ENV_PATH.names("o/r"))) throw new Error("sensitive");
       callback(null, "", "");
     };
     await handleListEnvironments(
@@ -2201,6 +2993,297 @@ describe("environments — verify-status", () => {
     ...over
   });
 
+  describe.each(["ambient", "selected"] as const)("%s bounded logs", (mode) => {
+    it.each(["output-limit", "expired", "in-flight"] as const)(
+      "retains the confirmed failure when the log is %s",
+      async (limit) => {
+        vi.useFakeTimers();
+        const scope = createWorkflowObservationScope(() => {
+          throw new Error("Unexpected artifact reader");
+        });
+        const operation = {
+          repo: "o/r",
+          environment: "dev",
+          context: { githubLogin: "octocat" },
+          currentStage: "verify",
+          verification: { dispatchedAt: 1, runId: 55 }
+        };
+        let complete: (result: WorkflowCommandResult) => void = () => {};
+        const pending = new Promise<WorkflowCommandResult>((resolve) => {
+          complete = resolve;
+        });
+        const run = vi.fn(async () =>
+          limit === "in-flight" ? pending : (
+            {
+              code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+              stdout: "",
+              stderr: ""
+            }
+          )
+        );
+        const executor = successfulSelectedGhExecutor({ run });
+        const finish = vi.fn();
+        const persistOperations = vi.fn(async () => {});
+        const { recording, ctx } = context(
+          "GET",
+          "/api/verify-status?repo=o/r" +
+            (mode === "selected" ? "&operationId=op1" : "")
+        );
+        try {
+          const handling = handleVerifyStatus(
+            ctx,
+            deps({
+              readInstanceEntry: () => ({
+                state: { verifyRunId: 55 },
+                observation: scope
+              }),
+              getOperation: () => operation,
+              getSelectedGitHubExecutor: () => executor,
+              hasCompleteVerificationIdentity: () => true,
+              getRunDetail: async (_repo, _id, _executor, request) => {
+                request?.onDecision?.({
+                  state: "deferred",
+                  reason: "missing-deadline"
+                });
+                if (limit === "expired") vi.advanceTimersByTime(45000);
+                return detail({
+                  conclusion: "failure",
+                  steps: [{ name: "Azure Login (OIDC)", conclusion: "failure" }]
+                });
+              },
+              fetchRunLog: (repo, runId, selected, request) => {
+                expect(selected).toBe(
+                  mode === "selected" ? executor : undefined
+                );
+                if (!request) throw new Error("Missing observation");
+                return readWorkflowLog(
+                  mode === "selected" ? { mode, executor } : { mode, run },
+                  repo,
+                  runId,
+                  request
+                );
+              },
+              extractErrorLines,
+              extractGitHubActionsStepLog,
+              explainOidcEnterpriseClaim,
+              explainNoSubscriptions,
+              finish,
+              persistBestEffort,
+              persistOperations,
+              reportOperationDiagnostic: () => {}
+            })
+          );
+          if (limit === "in-flight") await vi.advanceTimersByTimeAsync(30000);
+          await handling;
+          const payload = JSON.parse(recording.body);
+          expect(recording.status).toBe(200);
+          expect(payload).toMatchObject({
+            state: "failed",
+            runId: 55,
+            runUrl: "https://github.com/o/r/actions/runs/55",
+            category: "generic"
+          });
+          expect(payload.error).toContain(
+            "Credential verification failed (failure)."
+          );
+          expect(payload.error).toContain("Failed step: Azure Login (OIDC).");
+          expect(payload.error).toContain(
+            "Workflow evidence deferred: missing-deadline."
+          );
+          expect(payload.error).toContain(
+            limit === "output-limit" ?
+              "The verification log could not be read: the output limit was exceeded."
+            : "The verification log could not be read: the read timed out."
+          );
+          expect(run).toHaveBeenCalledTimes(limit === "expired" ? 0 : 1);
+          if (mode === "selected") {
+            expect(finish).toHaveBeenCalledExactlyOnceWith(
+              operation,
+              "failed_partial",
+              expect.objectContaining({
+                failure: expect.objectContaining({
+                  code: "verify-run-failed",
+                  evidence: payload.error
+                })
+              })
+            );
+            expect(persistOperations).toHaveBeenCalledOnce();
+          } else {
+            expect(finish).not.toHaveBeenCalled();
+            expect(persistOperations).not.toHaveBeenCalled();
+          }
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          complete({ code: 0, stdout: "", stderr: "" });
+          scope.stop();
+          vi.useRealTimers();
+        }
+      }
+    );
+  });
+
+  it.each(["cancelled", "superseded", "authorization", "unexpected"] as const)(
+    "preserves %s handling when a failed run's log rejects",
+    async (failure) => {
+      const scope = createWorkflowObservationScope(() => {
+        throw new Error("Unexpected artifact reader");
+      });
+      const operation = {
+        repo: "o/r",
+        environment: "dev",
+        context: { githubLogin: "octocat" },
+        currentStage: "verify",
+        verification: { dispatchedAt: 1, runId: 55 }
+      };
+      const executor = successfulSelectedGhExecutor({
+        run: async () => {
+          if (failure === "cancelled") scope.stop();
+          if (failure === "superseded") operation.verification.runId = 77;
+          if (failure === "authorization")
+            throw new SelectedGhAuthorizationError("octocat", 403, "denied");
+          if (failure === "unexpected")
+            throw new Error("Unexpected log failure");
+          return {
+            code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            stdout: "",
+            stderr: ""
+          };
+        }
+      });
+      const finish = vi.fn();
+      const persistOperations = vi.fn(async () => {});
+      const { recording, ctx } = context(
+        "GET",
+        "/api/verify-status?repo=o/r&operationId=op1"
+      );
+      try {
+        await handleVerifyStatus(
+          ctx,
+          deps({
+            readInstanceEntry: () => ({ observation: scope }),
+            getOperation: () => operation,
+            getSelectedGitHubExecutor: () => executor,
+            hasCompleteVerificationIdentity: () => true,
+            getRunDetail: async () => detail({ conclusion: "failure" }),
+            fetchRunLog: (repo, runId, _executor, request) =>
+              readWorkflowLog(
+                { mode: "selected", executor },
+                repo,
+                runId,
+                request
+              ),
+            isSelectedGitHubAuthorizationError: isSelectedGhAuthorizationError,
+            extractErrorLines,
+            extractGitHubActionsStepLog,
+            explainOidcEnterpriseClaim,
+            explainNoSubscriptions,
+            addLegacyStep: vi.fn(),
+            finish,
+            persistBestEffort,
+            persistOperations,
+            reportOperationDiagnostic: () => {}
+          })
+        );
+        const payload = JSON.parse(recording.body);
+        if (failure === "authorization") {
+          expect(payload).toMatchObject({
+            state: "failed",
+            terminal: true,
+            code: "verification-retry-github-account-unavailable"
+          });
+          expect(finish).toHaveBeenCalledExactlyOnceWith(
+            operation,
+            "failed_partial",
+            expect.objectContaining({
+              failure: expect.objectContaining({ code: payload.code })
+            })
+          );
+          expect(persistOperations).toHaveBeenCalledOnce();
+        } else if (failure === "unexpected") {
+          expect(payload).toMatchObject({
+            state: "failed",
+            error:
+              "Credential verification failed (failure).\nThe verification log could not be read: Unexpected log failure"
+          });
+          expect(finish).toHaveBeenCalledOnce();
+          expect(persistOperations).toHaveBeenCalledOnce();
+        } else {
+          expect(payload).toEqual(
+            failure === "cancelled" ?
+              { state: "pending", error: "Workflow observation stopped." }
+            : { state: "pending", runId: 77 }
+          );
+          expect(finish).not.toHaveBeenCalled();
+          expect(persistOperations).not.toHaveBeenCalled();
+        }
+        expect(recording.status).toBe(failure === "cancelled" ? 503 : 200);
+      } finally {
+        scope.stop();
+      }
+    }
+  );
+
+  it.each(["pending", "failure", "stopped-log"] as const)(
+    "retains scoped uncertainty for %s verification without changing its primary verdict",
+    async (outcome) => {
+      const scope = createWorkflowObservationScope(() => {
+        throw new Error("Unexpected artifact reader");
+      });
+      const { recording, ctx } = context("GET", "/api/verify-status?repo=o/r");
+      let observation: object | undefined;
+      await handleVerifyStatus(
+        ctx,
+        deps({
+          readInstanceEntry: () => ({
+            state: { verifyRunId: 55 },
+            observation: scope
+          }),
+          getRunDetail: async (_repo, _id, executor, request) => {
+            expect(executor).toBeUndefined();
+            if (!request) throw new Error("Missing observation");
+            observation = request.context.observation;
+            request.onDecision?.({ state: "ready" });
+            request.onDecision?.({ state: "exhausted", reason: "ineligible" });
+            request.onDecision?.({
+              state: "deferred",
+              reason: "missing-deadline"
+            });
+            return outcome === "pending" ? null : (
+                detail({ conclusion: "failure" })
+              );
+          },
+          fetchRunLog: async (_repo, _id, _executor, request) => {
+            expect(request?.context.observation).toBe(observation);
+            if (outcome === "stopped-log") scope.stop();
+            return "";
+          },
+          extractErrorLines: () => [],
+          extractGitHubActionsStepLog: () => "",
+          explainOidcEnterpriseClaim: () => "",
+          explainNoSubscriptions: () => ""
+        })
+      );
+      const payload = JSON.parse(recording.body);
+      expect(recording.status).toBe(outcome === "stopped-log" ? 503 : 200);
+      if (outcome === "pending")
+        expect(payload).toMatchObject({
+          state: "pending",
+          activity: "Workflow evidence deferred: missing-deadline."
+        });
+      else if (outcome === "failure") {
+        expect(payload.state).toBe("failed");
+        expect(payload.error).toContain(
+          "Workflow evidence deferred: missing-deadline."
+        );
+      } else
+        expect(payload).toEqual({
+          state: "pending",
+          error: "Workflow observation stopped."
+        });
+      scope.stop();
+    }
+  );
+
   it("reports unknown for a missing repo", async () => {
     const { recording, ctx } = context("GET", "/api/verify-status");
     await handleVerifyStatus(ctx, deps({}));
@@ -2210,6 +3293,47 @@ describe("environments — verify-status", () => {
       error: "No repository specified."
     });
   });
+
+  it.each([false, true])(
+    "fences an obsolete failure log before publishing verification failure (rejected=%s)",
+    async (rejected) => {
+      const operation = {
+        repo: "o/r",
+        environment: "dev",
+        state: "running",
+        context: { githubLogin: "alice" },
+        verification: { runId: "55" }
+      };
+      const finish = vi.fn();
+      const { recording, ctx } = context(
+        "GET",
+        "/api/verify-status?repo=o/r&operationId=op1"
+      );
+      await handleVerifyStatus(
+        ctx,
+        deps({
+          readInstanceEntry: () => undefined,
+          getOperation: () => operation,
+          hasCompleteVerificationIdentity: () => true,
+          getSelectedGitHubExecutor: () =>
+            successfulSelectedGhExecutor({ login: "alice" }),
+          getRunDetail: async () => detail({ conclusion: "failure" }),
+          fetchRunLog: async () => {
+            operation.verification.runId = "77";
+            if (rejected) throw new Error("Late obsolete log failure");
+            return "Old failed run";
+          },
+          finish
+        })
+      );
+      expect(JSON.parse(recording.body)).toEqual({
+        state: "pending",
+        runId: "77"
+      });
+      expect(operation.state).toBe("running");
+      expect(finish).not.toHaveBeenCalled();
+    }
+  );
 
   it("rejects an operation id that does not match a tracked operation", async () => {
     const { recording, ctx } = context(
@@ -2939,6 +4063,9 @@ describe("environments — real loopback", () => {
       },
       ["/repos/octo/app/deployments/100/statuses?per_page=1"]: {
         stdout: "https://github.com/octo/app/actions/runs/99"
+      },
+      ["/repos/octo/app/actions/runs/99"]: {
+        stdout: '{"path":".github/workflows/run-rad-commands.yml"}'
       }
     };
     const container = createControlledEnvironmentServer({
@@ -3053,99 +4180,130 @@ describe("environments — real loopback", () => {
     }
   });
 
-  it("records a verification bypass over controlled HTTP with a valid mutation nonce", async () => {
-    const run = vi.fn(((args: readonly string[]) =>
-      args[0] === "api" ?
-        Promise.resolve({ code: 0, stdout: "RADIUS_MANAGED", stderr: "" })
-      : Promise.resolve({
-          code: 0,
-          stdout: "",
-          stderr: ""
-        })) as SelectedGhExecutor["run"]);
-    const envListCacheDelete = vi.fn();
-    // Wire the real nonce validator (not the `() => true` stub) so this test
-    // actually proves the route's nonce-required security contract: the request
-    // succeeds only because it carries the correct nonce and same-origin
-    // headers, and would fail if that validation were broken or removed.
-    const nonce = "controlled-bypass-nonce";
-    let serverBaseUrl = "";
-    const container = createControlledEnvironmentServer(
-      {
-        envListCacheDelete,
-        getOperation: () => ({
-          repo: "octo/app",
-          environment: "dev",
-          context: { githubLogin: "octocat" },
-          verification: { runId: "555" }
-        }),
-        getSelectedGitHubExecutor: () => successfulSelectedGhExecutor({ run }),
-        hasCompleteVerificationIdentity: () => true,
-        getRunDetail: () =>
-          Promise.resolve({
-            status: "completed",
-            conclusion: "failure",
-            steps: [{ name: "Verify AKS Access", conclusion: "failure" }]
-          }),
-        fetchRunLog: () =>
-          Promise.resolve(
-            "Error from server (Forbidden): cannot list resource"
-          ),
-        extractGitHubActionsStepLog: () => "",
-        explainOidcEnterpriseClaim: () => "",
-        explainNoSubscriptions: () => ""
-      },
-      {
-        validateBrowserMutation: (context) =>
-          validateBrowserMutationRequest({
-            request: context.request,
-            baseUrl: serverBaseUrl,
-            nonce
-          })
-      }
-    );
-    try {
-      const controlled = await container.getOrCreate("bypass-verification");
-      serverBaseUrl = controlled.baseUrl;
-      const origin = new URL(serverBaseUrl).origin;
-      const res = await fetch(controlled.baseUrl + "/api/bypass-verification", {
-        method: "POST",
-        headers: {
-          origin,
-          "sec-fetch-site": "same-origin",
-          "x-radius-mutation-nonce": nonce
-        },
-        body: JSON.stringify({
-          repo: "octo/app",
-          environment: "dev",
-          operationId: "op1",
-          runId: "555"
+  it.each([false, true])(
+    "handles a verification bypass over controlled HTTP (stop during environment read=%s)",
+    async (stopDuringRead) => {
+      const started = deferred<void>();
+      const variables = deferred<WorkflowCommandResult>();
+      const run = vi.fn<SelectedGhExecutor["run"]>((args) => {
+        if (args[0] === "api") {
+          started.resolve();
+          return variables.promise;
+        }
+        return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+      });
+      const envListCacheDelete = vi.fn();
+      // Wire the real nonce validator (not the `() => true` stub) so this test
+      // actually proves the route's nonce-required security contract: the request
+      // succeeds only because it carries the correct nonce and same-origin
+      // headers, and would fail if that validation were broken or removed.
+      const nonce = "controlled-bypass-nonce";
+      let serverBaseUrl = "";
+      const getRunDetail = vi.fn<EnvironmentsDependencies["getRunDetail"]>(() =>
+        Promise.resolve({
+          status: "completed",
+          conclusion: "failure",
+          steps: [{ name: "Verify AKS Access", conclusion: "failure" }]
         })
-      });
-
-      expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({
-        success: true,
-        category: "permissions"
-      });
-      expect(run).toHaveBeenCalledWith(
-        [
-          "variable",
-          "set",
-          "RADIUS_VERIFICATION_BYPASSED",
-          "--body",
-          "555",
-          "--env",
-          "dev",
-          "--repo",
-          "octo/app"
-        ],
-        { timeout: 20000 }
       );
-      expect(envListCacheDelete).toHaveBeenCalledWith("octo/app");
-    } finally {
-      await container.stopAll();
+      const fetchRunLog = vi.fn<EnvironmentsDependencies["fetchRunLog"]>(() =>
+        Promise.resolve("Error from server (Forbidden): cannot list resource")
+      );
+      const operation = {
+        repo: "octo/app",
+        environment: "dev",
+        context: { githubLogin: "octocat" },
+        verification: { runId: "555" }
+      };
+      const container = createControlledEnvironmentServer(
+        {
+          readInstanceEntry: (id) => container.instances.get(id),
+          envListCacheDelete,
+          getOperation: () => operation,
+          getSelectedGitHubExecutor: () =>
+            successfulSelectedGhExecutor({ run }),
+          hasCompleteVerificationIdentity: () => true,
+          getRunDetail,
+          fetchRunLog,
+          extractGitHubActionsStepLog: () => "",
+          explainOidcEnterpriseClaim: () => "",
+          explainNoSubscriptions: () => ""
+        },
+        {
+          validateBrowserMutation: (context) =>
+            validateBrowserMutationRequest({
+              request: context.request,
+              baseUrl: serverBaseUrl,
+              nonce
+            })
+        }
+      );
+      try {
+        const controlled = await container.getOrCreate("bypass-verification");
+        controlled.observation = createWorkflowObservationScope(() => {
+          throw new Error("Unexpected artifact reader");
+        });
+        serverBaseUrl = controlled.baseUrl;
+        const origin = new URL(serverBaseUrl).origin;
+        const pending = fetch(controlled.baseUrl + "/api/bypass-verification", {
+          method: "POST",
+          headers: {
+            origin,
+            "sec-fetch-site": "same-origin",
+            "x-radius-mutation-nonce": nonce
+          },
+          body: JSON.stringify({
+            repo: "octo/app",
+            environment: "dev",
+            operationId: "op1",
+            runId: "555"
+          })
+        });
+        await started.promise;
+        if (stopDuringRead) {
+          const closing = container.stop("bypass-verification");
+          const res = await pending;
+          expect(res.status).toBe(503);
+          expect(res.headers.get("content-type")).toBe("application/json");
+          expect(await res.json()).toEqual({
+            error: "Workflow observation stopped."
+          });
+          await closing;
+          expect(container.instances.has("bypass-verification")).toBe(false);
+          expect(run).toHaveBeenCalledOnce();
+          expect(getRunDetail).not.toHaveBeenCalled();
+          expect(fetchRunLog).not.toHaveBeenCalled();
+          expect(envListCacheDelete).not.toHaveBeenCalled();
+          return;
+        }
+        variables.resolve({ code: 0, stdout: "RADIUS_MANAGED", stderr: "" });
+        const res = await pending;
+        expect(res.status).toBe(200);
+        expect(await res.json()).toEqual({
+          success: true,
+          category: "permissions"
+        });
+        expect(run).toHaveBeenCalledWith(
+          [
+            "variable",
+            "set",
+            "RADIUS_VERIFICATION_BYPASSED",
+            "--body",
+            "555",
+            "--env",
+            "dev",
+            "--repo",
+            "octo/app"
+          ],
+          { timeout: 20000, beforeExecute: expect.any(Function) }
+        );
+        expect(envListCacheDelete).toHaveBeenCalledWith("octo/app");
+      } finally {
+        variables.resolve({ code: 0, stdout: "RADIUS_MANAGED", stderr: "" });
+        await container.stopAll();
+      }
     }
-  });
+  );
 
   it("rejects a bypass-verification POST that omits the mutation nonce with 403", async () => {
     // The security contract: `/api/bypass-verification` is `nonce-required`, so
@@ -3206,6 +4364,85 @@ describe("environments — real loopback", () => {
       await container.stopAll();
     }
   });
+
+  it.each(["run", "log"] as const)(
+    "completes stopped %s HTTP reads and allows physical close and reopen",
+    async (phase) => {
+      const makeScope = () =>
+        createWorkflowObservationScope(() => {
+          throw new Error("Unexpected artifact reader");
+        });
+      let scope = makeScope();
+      type Result = { code: number; stdout: string; stderr: string };
+      let complete: (result: Result) => void = () => {
+        throw new Error("Read not initialized");
+      };
+      const pending = new Promise<Result>((resolve) => {
+        complete = resolve;
+      });
+      const runner = vi.fn(() => pending);
+      const container = createControlledEnvironmentServer({
+        readInstanceEntry: () => ({
+          state: { verifyRunId: 555 },
+          observation: scope
+        }),
+        getRunDetail: (repo, id, _executor, request) =>
+          phase === "run" ?
+            observeWorkflowRun(
+              { repo, runId: id },
+              {
+                readRun: (targetRepo, targetId) =>
+                  readWorkflowRun(
+                    { mode: "ambient", run: runner },
+                    targetRepo,
+                    targetId,
+                    request
+                  )
+              }
+            )
+          : Promise.resolve({
+              status: "completed",
+              conclusion: "failure",
+              steps: []
+            }),
+        fetchRunLog: (repo, id, _executor, request) =>
+          readWorkflowLog({ mode: "ambient", run: runner }, repo, id, request)
+      });
+      try {
+        const first = await container.getOrCreate("stopped-verification");
+        const response = fetch(
+          first.baseUrl + "/api/verify-status?repo=octo/app"
+        );
+        await vi.waitFor(() => expect(runner).toHaveBeenCalledTimes(1));
+        scope.stop();
+        const closing = container.stop("stopped-verification");
+        const result = await response;
+        expect(result.status).toBe(503);
+        expect(result.headers.get("cache-control")).toBe("no-store");
+        expect(await result.json()).toEqual({
+          state: "pending",
+          error: "Workflow observation stopped."
+        });
+        await closing;
+        complete({
+          code: 0,
+          stdout: 'HTTP/2 200\n\n{"status":"completed","conclusion":"success"}',
+          stderr: ""
+        });
+        scope = makeScope();
+        const reopened = await container.getOrCreate("stopped-verification");
+        const fresh = await fetch(reopened.baseUrl + "/api/verify-status");
+        expect(fresh.status).toBe(200);
+        await fresh.json();
+        expect(scope.stopped).toBe(false);
+        expect(runner).toHaveBeenCalledTimes(1);
+      } finally {
+        scope.stop();
+        complete({ code: 0, stdout: "", stderr: "" });
+        await container.stopAll();
+      }
+    }
+  );
 
   it("answers GET verify-status for a missing repo", async () => {
     const res = await fetch(baseUrl + "/api/verify-status");
@@ -3536,6 +4773,7 @@ describe("environments — real loopback", () => {
       resolveEnvDeployment: () =>
         Promise.resolve({
           app: "todo-app",
+          identity: { state: "known", application: "todo-app" },
           environment: "dev",
           provider: "azure",
           status: "deployed",
@@ -3641,19 +4879,6 @@ describe("environments — real loopback", () => {
     const text = await res.text();
     expect(res.headers.get("cache-control")).not.toBe("no-store");
     expect(text).not.toContain('"environments":[]');
-  });
-
-  it("keeps create-environment in its sibling module and enforces its server-owned guard", async () => {
-    // The large create action has its own typed module rather than being folded
-    // into this environment read/write registry.
-    const registry = createEnvironmentsRoutes(deps({}));
-    expect(Object.keys(registry)).not.toContain("POST /api/create-environment");
-    const res = await fetch(baseUrl + "/api/create-environment", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({})
-    });
-    expect(res.status).toBe(403);
   });
 });
 

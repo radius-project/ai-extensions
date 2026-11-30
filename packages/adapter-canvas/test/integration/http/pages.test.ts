@@ -5,7 +5,8 @@
 //
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { getOrCreateServer, stopServer } from "../../../src/server.js";
+import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
+import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
 import { deployedGraphPage } from "../../../src/pages/deployed-graph-page.js";
 import { deployingPage } from "../../../src/pages/deploying-page.js";
 import { environmentPage } from "../../../src/pages/environment-page.js";
@@ -16,6 +17,7 @@ import type { CanvasServerEntry } from "../../../src/server/types.js";
 import type { CanvasState } from "../../../src/shared.js";
 import { browserEntryMarker } from "../../../src/browser/scripts.js";
 import { pageStateCases } from "../../support/pages/page-state-cases.js";
+import { ENVIRONMENT_PAGE_STATE_ID } from "../../../src/pages/browser-state-ids.js";
 import { readBrowserPageState } from "../../support/pages/browser-state.js";
 import {
   HOSTILE_STATE,
@@ -23,6 +25,9 @@ import {
 } from "../../support/pages/hostile-state.js";
 
 const INSTANCE_ID = "pages-http-test";
+const { getOrCreateServer, stopServer } = createTestCanvasServerRuntime({
+  executionOwner: createEnvironmentExecutionOwner()
+});
 
 let entry: CanvasServerEntry;
 
@@ -115,6 +120,39 @@ describe("canvas pages over real loopback HTTP", () => {
     }
   );
 
+  it("serves the hidden native retry control and its visibility style on graph-diff", async () => {
+    resetState({ contextRepo: "octo/app", contextBranch: "feature/x" });
+    const response = await get("/?page=graph-diff");
+    expect(response.body).toContain(
+      '<button id="modeling-refresh" type="button" class="rad-btn rad-btn--primary" style="margin-top:0;" hidden>Refresh</button>'
+    );
+    expect(response.body).toContain(
+      "#modeling-refresh[hidden] { display: none; }"
+    );
+    expect(response.body).toContain(browserEntryMarker("graph-diff-page"));
+  });
+
+  it("serves graph with a hidden Refresh beside Create Environment", async () => {
+    resetState({ contextRepo: "octo/app", contextBranch: "feature/x" });
+    const response = await get("/?page=graph");
+    expect(response.body).toContain(
+      '<button id="modeling-refresh" type="button" class="rad-btn rad-btn--neutral" style="margin-top:0;" hidden>Refresh</button>'
+    );
+    expect(response.body).toContain(
+      "#modeling-refresh[hidden] { display: none; }"
+    );
+    expect(response.body).toContain('id="deploy-app-btn"');
+    expect(response.body).toContain(browserEntryMarker("graph-page"));
+  });
+
+  it("serves planned with its primary button as the only retry control", async () => {
+    resetState({ contextRepo: "octo/app", contextBranch: "feature/x" });
+    const response = await get("/?page=planned");
+    expect(response.body).not.toContain('id="modeling-refresh"');
+    expect(response.body).toContain('id="plan-btn"');
+    expect(response.body).toContain(browserEntryMarker("planned-graph-page"));
+  });
+
   it.each(pageStateCases())(
     "delivers the existing hidden-state contract for $name",
     async ({ page, id, state, expected, marker }) => {
@@ -200,7 +238,7 @@ describe("canvas pages over real loopback HTTP", () => {
     const response = await get("/?page=environment");
 
     expect(response.body).toContain(
-      "Select an existing Azure resource group and AKS cluster, then choose the Kubernetes namespace for this environment. To use a new namespace, enter its name and Radius will create it during environment setup."
+      "Select an existing Azure resource group and AKS cluster, then choose the Kubernetes namespace for this environment. To use a new namespace, enter its name. It is created on the first deploy."
     );
     expect(response.body).not.toContain('id="azure-rg-custom"');
     expect(response.body).not.toContain('id="azure-cluster-custom"');
@@ -320,7 +358,7 @@ describe("canvas pages over real loopback HTTP", () => {
     expect(entry.state.activeSubtab).toBe("environments");
   });
 
-  it("serves the AWS credential provider as visible but disabled", async () => {
+  it("serves the AWS credential provider as visible but disabled while the AWS switch is off", async () => {
     resetState({ contextRepo: "octo/app" });
 
     const response = await get("/?page=credentials");
@@ -328,6 +366,38 @@ describe("canvas pages over real loopback HTTP", () => {
     expect(response.body).toContain(
       '<option value="aws" disabled>AWS (coming soon)</option>'
     );
+    expect(
+      readBrowserPageState(response.body, ENVIRONMENT_PAGE_STATE_ID)
+    ).toMatchObject({ awsEnabled: false });
+  });
+
+  it("serves the AWS credential provider as an enabled option with the AWS switch on", async () => {
+    const aws = createTestCanvasServerRuntime({
+      executionOwner: createEnvironmentExecutionOwner(),
+      awsEnabled: true
+    });
+    const awsEntry = await aws.getOrCreateServer("pages-http-aws", "graph");
+    try {
+      Object.assign(awsEntry.state, { contextRepo: "octo/app" });
+      const response = await fetch(awsEntry.baseUrl + "/?page=credentials");
+      const body = await response.text();
+
+      expect(body).toContain('<option value="aws">AWS</option>');
+      expect(body).not.toContain("coming soon");
+      expect(
+        readBrowserPageState(body, ENVIRONMENT_PAGE_STATE_ID)
+      ).toMatchObject({ awsEnabled: true });
+    } finally {
+      await aws.stopServer("pages-http-aws", true);
+    }
+  });
+
+  it("keeps the deploy role out of the AWS credential profile form", async () => {
+    resetState({ contextRepo: "octo/app" });
+
+    const response = await get("/?page=credentials");
+
+    expect(response.body).not.toContain('id="aws-role-arn"');
     expect(response.body).toContain(
       '<div id="cred-panel-aws" class="rad-section" style="display:none;">'
     );

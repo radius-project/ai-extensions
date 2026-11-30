@@ -1,5 +1,10 @@
-export const RADIUS_EXTENSION_REGISTRY =
+export const RADIUS_EXTENSION_REGISTRY = "br:biceptypes.azurecr.io/radius";
+export const RADIUS_GHCR_EXTENSION_REGISTRY =
   "br:ghcr.io/radius-project/bicep-types-radius";
+
+// Releases through v0.62.0 published their versioned types to ACR. Later
+// releases must publish the matching GHCR channel before the CLI pin advances.
+const LAST_ACR_RELEASE = [0, 62, 0];
 
 const SEMVER =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;
@@ -56,7 +61,7 @@ export function radiusExtensionRefForRelease(
 ): string | null {
   const value = release?.trim() ?? "";
   if (isRadiusEdgeRelease(value)) {
-    return `${RADIUS_EXTENSION_REGISTRY}:edge`;
+    return `${RADIUS_GHCR_EXTENSION_REGISTRY}:edge`;
   }
   if (isRadiusPullRequestRelease(value)) return null;
 
@@ -68,5 +73,31 @@ export function radiusExtensionRefForRelease(
     match[4] === undefined ?
       `${match[1]}.${match[2]}`
     : `${match[1]}.${match[2]}.${match[3]}-${match[4]}`;
-  return `${RADIUS_EXTENSION_REGISTRY}:${tag}`;
+  const version = match.slice(1, 4).map(Number);
+  const difference = version.findIndex(
+    (part, index) => part !== LAST_ACR_RELEASE[index]
+  );
+  const legacy =
+    difference === -1 || version[difference] < LAST_ACR_RELEASE[difference];
+  const registry =
+    legacy ? RADIUS_EXTENSION_REGISTRY : RADIUS_GHCR_EXTENSION_REGISTRY;
+  return `${registry}:${tag}`;
+}
+
+// The Radius version part of a Radius Bicep extension reference: `0.60` for
+// `br:biceptypes.azurecr.io/radius:0.60`. This is the form the origin record
+// saves as `radiusVersion`. Returns "" for a reference outside the Radius
+// registry, such as a local package, since it names no Radius version.
+export function radiusVersionFromExtensionRef(
+  ref: string | null | undefined
+): string {
+  const value = ref?.trim() ?? "";
+  for (const registry of [
+    RADIUS_EXTENSION_REGISTRY,
+    RADIUS_GHCR_EXTENSION_REGISTRY
+  ]) {
+    const prefix = `${registry}:`;
+    if (value.startsWith(prefix)) return value.slice(prefix.length);
+  }
+  return "";
 }

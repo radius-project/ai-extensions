@@ -19,11 +19,12 @@
 //   - The binaries live in the extension-owned ~/.radius/ai-extensions/bin
 //     directory, never relative to import.meta (adapters bundle this file).
 //   - Windows: `.exe` suffix, no chmod.
-//   - The first resolution per process verifies the installed rad is at least
-//     as new as the latest published release and upgrades it if it is older.
-//     This is best-effort: any failure (offline, unreadable version) keeps the
-//     existing binary. It is skipped entirely via RADIUS_RAD_SKIP_VERSION_CHECK,
-//     and a RADIUS_RAD_BINARY override is never replaced.
+//   - The first resolution per process verifies the installed rad is the
+//     release this plugin pins (RADIUS_RELEASE_TAG) and replaces it with that
+//     release when it differs. This is best-effort: any failure (offline,
+//     unreadable version) keeps the existing binary. It is skipped entirely via
+//     RADIUS_RAD_SKIP_VERSION_CHECK. A RADIUS_RAD_BINARY override is never
+//     replaced; a differing version only produces a warning.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import https from "node:https";
@@ -38,9 +39,11 @@ import {
   projectSafeApplicationGraph
 } from "@radius-project/core";
 import {
+  isRadProcessExitUnconfirmed,
   killChildTree,
   managedBicepEnv as processManagedBicepEnv,
   RadProcessError,
+  RadProcessExitUnconfirmedError,
   radSpawnOptions,
   spawnRad
 } from "./rad-process.mjs";
@@ -51,10 +54,20 @@ import {
   isRadiusPullRequestRelease,
   radiusEdgeAuthorizationError,
   radiusCliIdentity,
-  radiusExtensionRefForRelease
+  radiusExtensionRefForRelease,
+  radiusVersionFromExtensionRef
 } from "./rad-release.js";
+import { RADIUS_RELEASE_TAG } from "./radius-release.js";
+import { isNonFileExtensionReference } from "./bicep-extension-reference.js";
+import { readBicepConfigJsonc } from "./bicep-config-jsonc.js";
 
-export { killChildTree, RadProcessError, spawnRad };
+export {
+  isRadProcessExitUnconfirmed,
+  killChildTree,
+  RadProcessError,
+  RadProcessExitUnconfirmedError,
+  spawnRad
+};
 export type { ProcessResult, SpawnRadOptions };
 export { RADIUS_EXTENSION_REGISTRY };
 
@@ -75,6 +88,8 @@ export type Logger = (message: string) => void;
 
 interface SpawnManagedRadOptions extends SpawnRadOptions {
   log?: Logger;
+  prepareSpawn?: () => Promise<void>;
+  beforeSpawn?: () => void;
 }
 
 /**
@@ -104,7 +119,7 @@ export interface RadReleaseAsset {
   digest?: string;
 }
 
-/** The latest-release metadata `ensureRadBinary`/`downloadRad` act on. */
+/** The pinned-release metadata `ensureRadBinary`/`downloadRad` act on. */
 export interface RadReleaseInfo {
   tag: string;
   assets: RadReleaseAsset[];
@@ -177,6 +192,8 @@ export interface RunRadBicepPublishExtensionOptions {
   target: string;
   log?: Logger;
   timeout?: number;
+  prepareSpawn?: () => Promise<void>;
+  beforeSpawn?: () => void;
 }
 
 /** Options for {@link runRadBicepPublish}. */
@@ -186,6 +203,8 @@ export interface RunRadBicepPublishOptions {
   env?: NodeJS.ProcessEnv;
   log?: Logger;
   timeout?: number;
+  prepareSpawn?: () => Promise<void>;
+  beforeSpawn?: () => void;
 }
 
 // Narrows an unknown catch binding to a human-readable message without ever
@@ -206,6 +225,7 @@ function isErrnoException(value: unknown): value is NodeJS.ErrnoException {
 // preferring stderr, then stdout (rad prints BCP* errors there), then the
 // error's own message.
 function radErrorDetail(err: unknown): string {
+  if (err instanceof RadProcessExitUnconfirmedError) return err.message;
   if (err instanceof RadProcessError) {
     const stderr = err.stderr.trim();
     const stdout = err.stdout.trim();
@@ -216,8 +236,7 @@ function radErrorDetail(err: unknown): string {
 
 const IS_WIN = process.platform === "win32";
 const EXE = IS_WIN ? ".exe" : "";
-const RELEASES_API =
-  "https://api.github.com/repos/radius-project/radius/releases/latest";
+const PINNED_RELEASE_API = `https://api.github.com/repos/radius-project/radius/releases/tags/${RADIUS_RELEASE_TAG}`;
 // Stable extension-owned location. This intentionally does not use PATH or the
 // official ~/.rad/bin install, so automatic updates never replace a user's CLI.
 export const MANAGED_RAD_BIN = path.join(
@@ -421,22 +440,6 @@ function isSelectedExecutableRadOverride(radPath: string): boolean {
   }
 }
 
-export function parseRadVersionOutput(stdout: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(stdout);
-    const version =
-      isPlainObject(parsed) ?
-        (parsed.version ??
-        (isPlainObject(parsed.cli) ? parsed.cli.version : undefined))
-      : undefined;
-    return typeof version === "string" && version.trim() ?
-        version.trim()
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 function parseRadReleaseOutput(stdout: string): string | null {
   try {
     return radiusCliIdentity(JSON.parse(stdout)).release;
@@ -471,7 +474,7 @@ function readRadBinaryIdentity(
       resolve(value);
     };
     const timer = setTimeout(() => {
-      killChildTree(child);
+      void killChildTree(child);
       finish(null);
     }, timeout);
 
@@ -487,76 +490,15 @@ function readRadBinaryIdentity(
 }
 
 /**
- * radBinaryVersion - best-effort read of a rad binary's own CLI version by
- * running `rad version --cli --output json` and returning its `version` string
- * (e.g. "v0.44.0", or an edge build like "v0.60.0-rc1-1-gdeadbee"), or null when
- * it can't be determined. `rad version --cli` skips the control-plane check but
- * still shells out to Bicep (getCliVersionInfo -> bicep.Version() ->
- * `bicep --version`), so BICEP is pinned to the managed path even during version
- * checks. A timeout plus process-tree kill is a hard backstop so a
- * wedged rad can never stall binary resolution beyond `timeout`. (If bicep isn't
- * installed, rad returns fast with a "bicep not installed" note and still emits
- * `version`.) Never throws — a null result means "version unknown", which callers
- * treat as "leave the existing binary in place".
+ * radBinaryRelease - best-effort read of the Radius release a rad binary was
+ * stamped with (the same release field modeling uses). Returns null when it
+ * cannot be determined; never throws.
  */
-export function radBinaryVersion(
+export function radBinaryRelease(
   radPath: string,
   options: { timeout?: number } = {}
 ): Promise<string | null> {
-  return readRadBinaryIdentity(radPath, parseRadVersionOutput, options);
-}
-
-// Parses the numeric major.minor.patch core out of a version string
-// ("v1.2.3", "1.2.3-rc1-1-gdeadbee", "1.2.3+build") into [major, minor, patch].
-// Any prerelease/build suffix is intentionally ignored — only the core drives
-// precedence here. Returns null when the string has no numeric major.minor.patch.
-export function parseVersion(
-  value: string | null | undefined
-): [number, number, number] | null {
-  const m =
-    /^v?(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(
-      (value || "").trim()
-    );
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3])];
-}
-
-/**
- * compareVersions - compare the major.minor.patch core of two rad versions.
- * Returns -1 when a < b, 1 when a > b, and 0 when equal. When either string is
- * unparseable it returns 0, so callers fall back to leaving the current binary
- * in place rather than churning on an unexpected format. Prerelease and build
- * suffixes are intentionally ignored: a developer build with the same core
- * version as the latest release must not be replaced.
- */
-export function compareVersions(
-  a: string | null | undefined,
-  b: string | null | undefined
-): -1 | 0 | 1 {
-  const pa = parseVersion(a);
-  const pb = parseVersion(b);
-  if (!pa || !pb) return 0;
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
-  }
-  return 0;
-}
-
-/**
- * radiusExtensionRefForVersion - compatibility entry point for mapping a
- * Git-derived rad CLI version to its stable Radius Bicep release channel.
- *
- * Prerelease, Git-describe, and build suffixes are intentionally ignored. The
- * canonical stamped release path uses {@link radiusExtensionRefForRelease}
- * directly so exact published prerelease tags and edge retain their own policy.
- */
-export function radiusExtensionRefForVersion(
-  version: string | null | undefined
-): string | null {
-  const parsed = parseVersion(version);
-  return parsed ?
-      `${RADIUS_EXTENSION_REGISTRY}:${parsed[0]}.${parsed[1]}`
-    : null;
+  return readRadBinaryIdentity(radPath, parseRadReleaseOutput, options);
 }
 
 /**
@@ -624,6 +566,35 @@ export async function resolveRadiusExtensionRef({
   return ref;
 }
 
+/**
+ * resolveInstalledRadiusVersion - the Radius version (for example `0.60`) the
+ * extension-managed `rad` compiles with, in the form an app model's origin
+ * record saves it. Returns "" when the binary's release maps to no Radius
+ * registry reference, and throws when no binary can be resolved or the release
+ * is refused (a pull-request build, or edge without the developer override).
+ *
+ * Reads the release on every call. The managed binary lives in a directory
+ * every plugin process on the machine shares, and another process's load-time
+ * reconciliation can replace it at any time, so a remembered answer can go
+ * stale. Graph builds read it per compile for the same reason.
+ *
+ * Resolves the binary with ensureRadBinary, not resolveRadForGraph, so the
+ * answer describes the binary AFTER this process's load-time reconciliation.
+ * resolveRadForGraph only waits for a reconciliation that has already started,
+ * and the extension starts its warm-up after the session is attached, so a
+ * graph opened in between would read the release that is about to be
+ * replaced. ensureRadBinary starts the reconciliation itself when nothing has
+ * yet, and shares it when the warm-up got there first.
+ */
+export async function resolveInstalledRadiusVersion({
+  log = noop
+}: { log?: Logger } = {}): Promise<string> {
+  const radPath = await ensureRadBinary({ log });
+  return radiusVersionFromExtensionRef(
+    await resolveRadiusExtensionRef({ log, radPath })
+  );
+}
+
 function githubAuthHeaders(): Record<string, string> {
   // The GitHub Releases API is rate-limited hard for unauthenticated callers,
   // which can make first-run downloads flaky on shared/CI IP addresses. If a
@@ -671,14 +642,14 @@ function httpGet(
   });
 }
 
-async function latestRelease(): Promise<RadReleaseInfo> {
-  const body = await httpGet(RELEASES_API, {
+async function pinnedRelease(): Promise<RadReleaseInfo> {
+  const body = await httpGet(PINNED_RELEASE_API, {
     Accept: "application/vnd.github+json",
     ...githubAuthHeaders()
   });
   const parsed: unknown = JSON.parse(body.toString("utf8"));
   if (!isPlainObject(parsed) || typeof parsed.tag_name !== "string") {
-    throw new Error("Could not determine latest rad release tag");
+    throw new Error(`Could not read rad release ${RADIUS_RELEASE_TAG}`);
   }
   const assets: RadReleaseAsset[] =
     Array.isArray(parsed.assets) ?
@@ -743,23 +714,32 @@ function verifyChecksum(
   }
 }
 
+// The stamped release is the identity modeling uses to pick Bicep types, so the
+// pin matches it exactly (only an optional "v" prefix is ignored). Prerelease,
+// build and developer suffixes are therefore not the pinned release.
+function isPinnedRelease(release: string | null, tag: string): boolean {
+  return (
+    release != null &&
+    release.trim().replace(/^v/u, "") === tag.trim().replace(/^v/u, "")
+  );
+}
 async function downloadRad(
   log: Logger,
   { releaseInfo = null }: { releaseInfo?: RadReleaseInfo | null } = {}
 ): Promise<string> {
-  const { tag, assets } = releaseInfo || (await latestRelease());
+  const { tag, assets } = releaseInfo || (await pinnedRelease());
   const asset = releaseAsset();
   const url = `https://github.com/radius-project/radius/releases/download/${tag}/${asset}`;
   const dest = MANAGED_RAD_PATH;
   const expected = expectedDigest(assets, asset, tag);
   fs.mkdirSync(MANAGED_RAD_BIN, { recursive: true });
 
-  // True when the managed binary already exists and its core version is at least
-  // the target release — the signal that no (further) download is needed.
+  // True when the managed binary is stamped with exactly the pinned release —
+  // the signal that no (further) download is needed. Any other release (newer,
+  // older, prerelease or developer build) is replaced.
   const upToDate = async (): Promise<boolean> => {
     if (!isExecutableFile(dest)) return false;
-    const current = await radBinaryVersion(dest);
-    return current != null && compareVersions(current, tag) >= 0;
+    return isPinnedRelease(await radBinaryRelease(dest), tag);
   };
   if (await upToDate()) return dest;
 
@@ -819,62 +799,53 @@ async function downloadRad(
 }
 
 /**
- * reconcileWithLatest - given an already-installed rad, make sure it is at least
- * as new as the latest published release. Returns the path to use: the existing
- * binary when it is up to date (or when the check can't run), or a freshly
- * downloaded latest binary when the existing one is older.
+ * reconcileWithPinned - given an already-installed rad, make sure it is the
+ * release this plugin pins. Returns the path to use: the existing binary when it
+ * already matches (or when the check can't run), or a freshly downloaded pinned
+ * binary when the managed one differs.
  *
- * Best-effort by design — any failure to reach the releases API or read the
- * local version leaves the existing binary in place, so offline/air-gapped use
+ * Best-effort by design — a failure to read the local release or download the
+ * pinned release leaves the existing binary in place, so offline/air-gapped use
  * keeps working. Set RADIUS_RAD_SKIP_VERSION_CHECK to skip the check entirely.
+ * An explicit RADIUS_RAD_BINARY override is developer-owned: any version is
+ * accepted, a mismatch only warns, and no network call is made.
  */
-async function reconcileWithLatest(
+async function reconcileWithPinned(
   existing: string,
   log: Logger
 ): Promise<string> {
   if (process.env.RADIUS_RAD_SKIP_VERSION_CHECK) return existing;
 
-  let latest: RadReleaseInfo;
-  try {
-    latest = await latestRelease();
-  } catch (err) {
+  const localVersion = await radBinaryRelease(existing);
+  if (!localVersion) {
     log(
-      `Could not check the latest rad release (${errorMessage(err)}); using the installed binary.`
+      `Could not determine the Radius release of ${existing}; using it as-is.`
     );
     return existing;
   }
-
-  const localVersion = await radBinaryVersion(existing);
-  if (!localVersion) {
-    log(`Could not determine the version of ${existing}; using it as-is.`);
+  if (isPinnedRelease(localVersion, RADIUS_RELEASE_TAG)) {
     return existing;
   }
-  if (compareVersions(localVersion, latest.tag) >= 0) {
-    return existing; // already equal to or newer than the latest release
-  }
 
-  // An explicit override is developer-owned and is never updated in place.
-  const overridden = isSelectedExecutableRadOverride(existing);
-  if (overridden) {
+  if (isSelectedExecutableRadOverride(existing)) {
     log(
-      `Warning: RADIUS_RAD_BINARY rad ${localVersion} is older than the latest release ${latest.tag}; using it anyway. Unset RADIUS_RAD_BINARY to auto-upgrade.`
+      `Warning: RADIUS_RAD_BINARY rad ${localVersion} differs from the pinned release ${RADIUS_RELEASE_TAG}; using it anyway. Unset RADIUS_RAD_BINARY to use the pinned release.`
     );
     return existing;
   }
 
   log(
-    `Installed rad ${localVersion} is older than the latest release ${latest.tag}; upgrading...`
+    `Installed rad ${localVersion} differs from the pinned release ${RADIUS_RELEASE_TAG}; installing the pinned release...`
   );
   try {
-    return await downloadRad(log, { releaseInfo: latest });
+    return await downloadRad(log);
   } catch (err) {
     log(
-      `Could not upgrade rad to ${latest.tag} (${errorMessage(err)}); using ${localVersion}.`
+      `Could not install rad ${RADIUS_RELEASE_TAG} (${errorMessage(err)}); using ${localVersion}.`
     );
     return existing;
   }
 }
-
 /**
  * ensureRadBinary - return a path to a runnable `rad`, downloading it and its
  * paired Bicep CLI into the extension-owned bin directory when needed.
@@ -904,9 +875,9 @@ export function ensureRadBinary({
           /* best-effort */
         }
       }
-      // Use the installed rad only if it is at least as new as the latest
-      // release; otherwise reconcileWithLatest upgrades it (best-effort).
-      cachedRadPath = await reconcileWithLatest(existing, log);
+      // Use the installed rad only if it is the pinned release; otherwise
+      // reconcileWithPinned replaces it (best-effort).
+      cachedRadPath = await reconcileWithPinned(existing, log);
       await ensureManagedBicep(cachedRadPath, { log });
       return cachedRadPath;
     }
@@ -1038,15 +1009,20 @@ async function spawnManagedRad(
     env = {},
     timeout = 120000,
     label = "rad",
-    log = noop
+    log = noop,
+    prepareSpawn,
+    beforeSpawn
   }: SpawnManagedRadOptions = {}
 ): Promise<ProcessResult> {
   const radPath = await ensureRadBinary({ log });
+  if (prepareSpawn) await prepareSpawn();
+  beforeSpawn?.();
   return await spawnRad(radPath, args, {
     cwd,
     env: managedBicepEnv(env),
     timeout,
-    label
+    label,
+    drainOnTimeout: true
   });
 }
 
@@ -1084,7 +1060,9 @@ export async function runRadBicepPublishExtension({
   fromFile,
   target,
   log = noop,
-  timeout = 120000
+  timeout = 120000,
+  prepareSpawn,
+  beforeSpawn
 }: RunRadBicepPublishExtensionOptions): Promise<string> {
   const from = path.resolve(fromFile);
   const to = path.resolve(target);
@@ -1093,7 +1071,9 @@ export async function runRadBicepPublishExtension({
       cwd: path.dirname(to),
       timeout,
       label: "rad bicep publish-extension",
-      log
+      log,
+      prepareSpawn,
+      beforeSpawn
     });
     return to;
   } catch (err) {
@@ -1118,7 +1098,9 @@ export async function runRadBicepPublish({
   target,
   env = {},
   log = noop,
-  timeout = 120000
+  timeout = 120000,
+  prepareSpawn,
+  beforeSpawn
 }: RunRadBicepPublishOptions): Promise<string> {
   const src = path.resolve(file);
   try {
@@ -1127,7 +1109,9 @@ export async function runRadBicepPublish({
       env,
       timeout,
       label: "rad bicep publish",
-      log
+      log,
+      prepareSpawn,
+      beforeSpawn
     });
     return target;
   } catch (err) {
@@ -1182,7 +1166,7 @@ export async function resolveRadForGraph({
  * runRadAppGraph - run
  * `rad app graph <file>.bicep --include-icons` in a throwaway working dir and
  * return the parsed app-graph.json it writes there. The modeled command must not
- * use `--preview`, which switches rad to the deployed-application API path.
+ * pass `--application`, which switches rad to the enriched deployed-graph path.
  *
  * When `saveGraphJsonTo` is an absolute path, a safety-projected app-graph.json
  * replaces any existing artifact (parent directories created as needed) so
@@ -1264,7 +1248,7 @@ export async function runRadAppGraph(
         settled = true;
         if (graceTimer) clearTimeout(graceTimer);
         if (artifactTimer) clearInterval(artifactTimer);
-        killChildTree(child, processPlatform);
+        void killChildTree(child, processPlatform);
         reject(
           new RadProcessError(
             `rad app graph timed out after ${timeout}ms`,
@@ -1333,7 +1317,7 @@ export async function runRadAppGraph(
             return;
           }
           complete();
-          killChildTree(child, processPlatform);
+          void killChildTree(child, processPlatform);
           resolve();
         }, artifactPollIntervalMs);
       }
@@ -1406,12 +1390,6 @@ export function saveGraphJson(
   }
 }
 
-// isOciExtensionRef - true when a bicepconfig extension alias points at an OCI
-// registry (br:/oci:) rather than a local artifact file.
-function isOciExtensionRef(ref: string): boolean {
-  return /^(br|oci):/i.test(ref);
-}
-
 // copyLocalExtensionArtifact - copy a local extension artifact (e.g. the
 // custom-types .tgz a bicepconfig alias references) from the workspace `.radius/`
 // into the compile dir, preserving its relative path so bicep resolves it next
@@ -1471,7 +1449,7 @@ function readRepositoryBicepConfig(
   const wsConfigPath = path.join(radArtifactsDir, "bicepconfig.json");
   try {
     if (!fs.existsSync(wsConfigPath)) return { kind: "absent" };
-    const parsed: unknown = JSON.parse(fs.readFileSync(wsConfigPath, "utf8"));
+    const parsed = readBicepConfigJsonc(fs.readFileSync(wsConfigPath, "utf8"));
     if (isPlainObject(parsed)) return { kind: "parsed", config: parsed };
     return { kind: "unreadable", detail: "its root is not a JSON object" };
   } catch (err) {
@@ -1581,7 +1559,7 @@ export function writeBicepCompileConfig(
       // artifacts: `path.resolve(root, "")` is the workspace directory itself,
       // which the copier would report as an unreadable artifact.
       if (typeof ref !== "string" || !ref.trim()) continue;
-      if (!isOciExtensionRef(ref))
+      if (!isNonFileExtensionReference(ref))
         copyLocalExtensionArtifact(radArtifactsDir, dir, ref, log);
     }
 

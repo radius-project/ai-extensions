@@ -1,4 +1,6 @@
+import { resolve } from "node:path";
 import { describe, it, expect, vi } from "vitest";
+import { WorkspaceGraphBranchChanged } from "@radius-project/adapter-shared";
 import {
   appModelHandoffKey,
   createAppModelHandoff,
@@ -21,7 +23,12 @@ import {
   createMissingModelHandoffClaims,
   MISSING_MODEL_HANDOFF_CLAIM_TTL_MS
 } from "./missing-model-handoff-claims.js";
-import { GRAPH_APP_BICEP_IDLE_TIMEOUT_MS } from "../graph-progress-contract.js";
+import {
+  GRAPH_APP_BICEP_IDLE_TIMEOUT_MS,
+  GRAPH_APP_BICEP_MAX_WAIT_MS
+} from "../graph-progress-contract.js";
+import { createModelingActivity } from "./modeling-activity.js";
+import { createDeferred } from "../../test/support/browser/fakes.js";
 
 interface StatusOverrides {
   status?: AppModelFreshnessStatus;
@@ -29,6 +36,7 @@ interface StatusOverrides {
   requiresConfirmation?: boolean;
   reason?: string;
   sourceCommit?: string;
+  radiusVersion?: string;
 }
 
 function modelStatus(
@@ -40,10 +48,21 @@ function modelStatus(
   return {
     repo,
     branch,
+    source: {
+      kind: "workspace",
+      repo,
+      ref: branch,
+      definitionPath: ".radius/app.bicep",
+      workspacePath: "/workspace"
+    },
     refreshable: overrides.refreshable ?? true,
+    identity: outputIdentity(overrides.sourceCommit),
     freshness: {
       status,
-      stale: status !== "up-to-date" && status !== "missing",
+      stale:
+        status !== "up-to-date" &&
+        status !== "missing" &&
+        status !== "radius-cli-outdated",
       requiresConfirmation:
         overrides.requiresConfirmation ??
         (status === "unrecorded" || status === "manually-edited"),
@@ -56,9 +75,17 @@ function modelStatus(
             generatedAt: "2026-08-11T05:32:32.000Z",
             sourceCommit: overrides.sourceCommit,
             skillVersion: "0.1.0-test",
+            radiusVersion: overrides.radiusVersion ?? "0.60",
             appBicepHash: "sha256:abc"
           }
     }
+  };
+}
+
+function outputIdentity(commit?: string) {
+  return {
+    definitionHash: "fixture-definition",
+    originHash: commit ?? "fixture-origin"
   };
 }
 
@@ -67,6 +94,16 @@ const MODELABLE: AppSourceEvaluation = {
   dockerfiles: ["Dockerfile"]
 };
 const UNMODELABLE: AppSourceEvaluation = { status: "none", dockerfiles: [] };
+// Stands in for the skill bootstrap each handoff embeds.
+const SKILL_HANDOFF = '{"skill":"radius-app-bicep","skillBase":"/plugin"}';
+const NODE_UNAVAILABLE_HANDOFF = JSON.stringify({
+  nodeCommand: null,
+  instruction: "Tell the user to install Node.js."
+});
+const NODE_AVAILABLE_HANDOFF = JSON.stringify({
+  nodeCommand: resolve("fixture-node"),
+  skillBase: resolve("fixture-skill")
+});
 
 function progressRecord(
   view: GraphProgressView,
@@ -112,11 +149,24 @@ function harness(
       overrides.sources?.[branch] ?? MODELABLE
   );
   const modelingInFlight = vi.fn(async () => false);
+  const announced: Array<{ repo: string; branches: string[] }> = [];
   const deps: AppModelHandoffDependencies = {
+    beginManaged: vi.fn(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    ),
+    cancelManaged: vi.fn(),
+    currentManaged: vi.fn(() => undefined),
     resolveContext,
     resolveStatus,
+    assertWorkspaceSource: vi.fn(async () => {}),
+    isCurrentManagedWorkspace: vi.fn(async () => true),
+    authorizeMissingModel: vi.fn(),
     evaluateSource,
     modelingInFlight,
+    announceModelingRun: (repo, branches) => {
+      announced.push({ repo, branches: [...branches] });
+      return () => {};
+    },
     // Resolves immediately: the grace window's duration is expressed in the
     // recorded waits, so no test has to spend real time on it.
     wait: async (ms: number) => {
@@ -125,16 +175,17 @@ function harness(
     send: async (message) => {
       sent.push(message);
     },
+    skillHandoff: async () => SKILL_HANDOFF,
+    readSourceRevision: async (_repo, branch) => `remote:${branch}-sha`,
     log: (message) => {
       logged.push(message);
     },
-    shouldRequestRefresh: (key: string) => {
-      if (requested.has(key)) return false;
+    claimRefreshMemo: (key: string) => {
+      if (requested.has(key)) return undefined;
       requested.add(key);
-      return true;
-    },
-    releaseRefreshMemo: (key: string) => {
-      requested.delete(key);
+      return () => {
+        requested.delete(key);
+      };
     },
     missingModelHandoffs: createMissingModelHandoffClaims(() => nowMs),
     ...overrides
@@ -142,6 +193,7 @@ function harness(
   return {
     handOff: createAppModelHandoff(deps),
     sent,
+    announced,
     logged,
     waits,
     modelingInFlight,
@@ -217,6 +269,26 @@ describe("appModelHandoffKey", () => {
     expect(before).not.toBe(after);
   });
 
+  // After one Radius upgrade regenerates the model, its record saves the new
+  // version. The next upgrade has to read as a new situation, or it is never
+  // reported.
+  it("changes when the recorded Radius version changes", () => {
+    const key = (radiusVersion: string) =>
+      appModelHandoffKey(
+        "a/b",
+        ["feat"],
+        [
+          modelStatus("a/b", "feat", {
+            status: "radius-version-changed",
+            sourceCommit: "aaa",
+            radiusVersion
+          })
+        ]
+      );
+
+    expect(key("0.60")).not.toBe(key("0.61"));
+  });
+
   it("names every branch it covers", () => {
     const key = appModelHandoffKey(
       "a/b",
@@ -229,6 +301,583 @@ describe("appModelHandoffKey", () => {
 });
 
 describe("createAppModelHandoff", () => {
+  it("releases claims, announcements and attempt evidence after missing-model cancellation", async () => {
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const releaseAnnouncement = vi.fn();
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+      beginManaged,
+      announceModelingRun: () => releaseAnnouncement
+    });
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+
+    await handOff(request);
+    const first = beginManaged.mock.calls[0];
+    expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(first[3]);
+    first[7]?.(false);
+    expect(releaseAnnouncement).toHaveBeenCalledOnce();
+    expect(state.appModelAttemptTokens).toEqual({});
+    expect(state.appModelAttemptClaims).toEqual({});
+    expect(state.appModelAttemptEnvironments).toEqual({});
+    expect(state.appModelAttemptSourceRevisions).toEqual({});
+
+    await handOff(request);
+    const replacement = beginManaged.mock.calls[1][3];
+    expect(replacement).not.toBe(first[3]);
+    first[7]?.(false);
+    expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(replacement);
+    expect(releaseAnnouncement).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(2);
+  });
+
+  it("preserves a recorded missing-model failure when its owner settles", async () => {
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff } = harness({
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+      beginManaged
+    });
+
+    await handOff({ repo: "a/b", branches: ["main"], page: "graph", state });
+    const attempt = beginManaged.mock.calls[0];
+    const failure = { attemptToken: attempt[3], error: "Unsupported input" };
+    state.appModelFailures = { "a/b::main": failure };
+    attempt[7]?.(false);
+
+    expect(state.appModelFailures["a/b::main"]).toBe(failure);
+    expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(attempt[3]);
+    expect(state.appModelAttemptClaims).toEqual({});
+  });
+
+  it.each(["missing", "source-changed"] as const)(
+    "notifies once when Node is missing for a %s model, then immediately retries when it appears",
+    async (status) => {
+      const state: CanvasState = { canvasInstanceId: "model-panel" };
+      const claim = createMissingModelHandoffClaims(() => 0);
+      const markDelivered = vi.spyOn(claim, "markDelivered");
+      const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+        (_state, _repo, _branch, _token, _revision, handoff) => handoff
+      );
+      const skillHandoff = vi.fn(async () => NODE_UNAVAILABLE_HANDOFF);
+      const { handOff, sent, announced } = harness({
+        statuses: { main: modelStatus("a/b", "main", { status }) },
+        beginManaged,
+        skillHandoff,
+        missingModelHandoffs: claim
+      });
+      const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+
+      await handOff(request);
+      await handOff(request);
+      expect(skillHandoff).toHaveBeenCalledTimes(2);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].prompt).toContain("install Node.js");
+      expect(sent[0].prompt).not.toContain("radius_report_modeling_failure");
+      expect(state.appModelAttemptTokens).toEqual({});
+      expect(claim.current("a/b::main")).toBeNull();
+      expect(beginManaged).not.toHaveBeenCalled();
+      expect(markDelivered).not.toHaveBeenCalled();
+      expect(announced).toEqual([]);
+
+      skillHandoff.mockResolvedValue(NODE_AVAILABLE_HANDOFF);
+      await handOff(request);
+      expect(sent).toHaveLength(2);
+      const started = beginManaged.mock.calls[0];
+      expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(started[3]);
+      expect(started[4]).toBe("remote:main-sha");
+      expect(markDelivered).toHaveBeenCalledTimes(status === "missing" ? 1 : 0);
+      expect(announced).toHaveLength(status === "missing" ? 1 : 0);
+
+      started[7]?.(false);
+      skillHandoff.mockResolvedValue(NODE_UNAVAILABLE_HANDOFF);
+      await handOff(request);
+      expect(sent).toHaveLength(3);
+      expect(sent[2].prompt).toContain("install Node.js");
+    }
+  );
+
+  it("suppresses only the exact saved revision that was promoted", async () => {
+    let revision = "workspace:first";
+    let origin = "old-head";
+    let status: AppModelFreshnessStatus = "source-changed";
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      beginManaged,
+      readSourceRevision: async () => revision,
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, {
+          status,
+          sourceCommit: origin
+        })
+    });
+    const request = { repo: "a/b", branches: ["main"], page: "graph" };
+    await handOff({ ...request, state: { canvasInstanceId: "original" } });
+    beginManaged.mock.calls[0][7]?.(true, outputIdentity("promoted-head"));
+
+    origin = "promoted-head";
+    const reopened = { canvasInstanceId: "reopened" };
+    await handOff({ ...request, state: reopened });
+    expect(sent).toHaveLength(1);
+
+    revision = "workspace:next";
+    await handOff({ ...request, state: reopened });
+    expect(sent).toHaveLength(2);
+    expect(beginManaged.mock.calls[1][4]).toBe(revision);
+
+    beginManaged.mock.calls[1][7]?.(false);
+    revision = "workspace:first";
+    await handOff({ ...request, state: reopened });
+    expect(sent).toHaveLength(3);
+    expect(beginManaged.mock.calls[2][4]).toBe(revision);
+
+    beginManaged.mock.calls[2][7]?.(true);
+    status = "generator-changed";
+    await handOff({ ...request, state: reopened });
+    expect(sent).toHaveLength(4);
+  });
+
+  it("keeps a live missing-model owner after the claim and activity windows expire", async () => {
+    let active: ReturnType<AppModelHandoffDependencies["currentManaged"]>;
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, token, _revision, handoff) => {
+        active = { token, mode: "missing", branch: "main" };
+        return handoff;
+      }
+    );
+    const { handOff, sent, advance } = harness({
+      beginManaged,
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+      currentManaged: () => active
+    });
+
+    const request = {
+      repo: "a/b",
+      branches: ["main"],
+      page: "graph",
+      state: { canvasInstanceId: "model-panel", workspacePath: "/workspace" }
+    };
+    await handOff(request);
+    advance(GRAPH_APP_BICEP_MAX_WAIT_MS + MISSING_MODEL_HANDOFF_CLAIM_TTL_MS);
+    await handOff(request);
+    expect(beginManaged).toHaveBeenCalledOnce();
+    expect(sent).toHaveLength(1);
+    active = undefined;
+    await handOff(request);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("does not stage into a different checkout after the saved revision read", async () => {
+    const reading = createDeferred<void>();
+    const revision = createDeferred<string>();
+    const state = {
+      canvasInstanceId: "model-panel",
+      workspacePath: "/checkout-a",
+      workspaceRepo: "a/b",
+      workspaceBranch: "main"
+    };
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      beginManaged,
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+      readSourceRevision: vi
+        .fn(async () => "source-b")
+        .mockImplementationOnce(() => {
+          reading.resolve();
+          return revision.promise;
+        })
+    });
+
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+    const first = handOff(request);
+    await reading.promise;
+    state.workspacePath = "/checkout-b";
+    revision.resolve("source-a");
+    await first;
+    expect(beginManaged).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+    await handOff(request);
+    expect(beginManaged).toHaveBeenCalledOnce();
+    expect(beginManaged.mock.calls[0][4]).toBe("source-b");
+  });
+
+  it("retires the observed missing-model attempt only when its worktree model exists", async () => {
+    const active = {
+      token: "original",
+      branch: "main",
+      mode: "missing" as const
+    };
+    let mainExists = false;
+    const retire = vi.fn();
+    const state = {
+      canvasInstanceId: "model-panel",
+      workspacePath: "/workspace"
+    };
+    const { handOff } = harness({
+      currentManaged: () => active,
+      resolveContext: async () => ({
+        ...state,
+        workspaceRepo: "a/b",
+        workspaceBranch: "main"
+      }),
+      cancelManaged: retire,
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, {
+          status: branch === "main" && !mainExists ? "missing" : "up-to-date"
+        })
+    });
+    await handOff({
+      repo: "a/b",
+      branches: ["main", "other"],
+      page: "graph-diff",
+      state
+    });
+    expect(retire).not.toHaveBeenCalled();
+    mainExists = true;
+    await handOff({ repo: "a/b", branches: ["main"], page: "graph", state });
+    expect(retire).toHaveBeenCalledExactlyOnceWith("original");
+  });
+
+  it("refreshes a restored older origin at the same saved source revision", async () => {
+    let origin = "old";
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      beginManaged,
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, {
+          status: "source-changed",
+          sourceCommit: origin
+        })
+    });
+
+    const poll = () =>
+      handOff({
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel" }
+      });
+    await poll();
+    beginManaged.mock.calls[0][7]?.(true, outputIdentity("new"));
+    origin = "new";
+    await poll();
+    expect(sent).toHaveLength(1);
+    origin = "old";
+    await poll();
+    expect(sent).toHaveLength(2);
+  });
+
+  it("does not replace a live refresh when another panel reads a stale model", async () => {
+    const active = {
+      token: "original",
+      branch: "main",
+      mode: "refresh" as const
+    };
+    const cancelManaged = vi.fn();
+    const { handOff, sent } = harness({
+      currentManaged: () => active,
+      cancelManaged,
+      statuses: {
+        main: modelStatus("a/b", "main", { status: "source-changed" })
+      }
+    });
+
+    await handOff({
+      repo: "a/b",
+      branches: ["main"],
+      page: "graph",
+      state: {
+        canvasInstanceId: "another-panel",
+        workspacePath: "/workspace"
+      }
+    });
+
+    expect(cancelManaged).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  });
+
+  it("releases the oldest promoted revision so that branch can refresh again", async () => {
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      beginManaged,
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, { status: "source-changed" })
+    });
+    const poll = (index: number) =>
+      handOff({
+        repo: "a/b",
+        branches: [`feature/${index}`],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel" }
+      });
+
+    for (let index = 0; index <= 100; index++) {
+      await poll(index);
+      beginManaged.mock.calls[index][7]?.(true, outputIdentity());
+    }
+
+    await poll(100);
+    expect(sent).toHaveLength(101);
+    await poll(0);
+    expect(sent).toHaveLength(102);
+    expect(beginManaged.mock.lastCall?.[2]).toBe("feature/0");
+  });
+
+  it("releases a refresh memo when the selection changes during skill preparation", async () => {
+    const preparing = createDeferred<void>();
+    const prepared = createDeferred<string>();
+    const { handOff, sent } = harness({
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, { status: "source-changed" }),
+      skillHandoff: vi
+        .fn(async () => SKILL_HANDOFF)
+        .mockImplementationOnce(() => {
+          preparing.resolve();
+          return prepared.promise;
+        })
+    });
+    let current = true;
+    const request = {
+      repo: "a/b",
+      branches: ["main"],
+      page: "graph",
+      state: {},
+      isCurrent: () => current
+    };
+    const stale = handOff(request);
+    await preparing.promise;
+    current = false;
+    prepared.resolve(SKILL_HANDOFF);
+    await stale;
+
+    expect(sent).toHaveLength(0);
+    current = true;
+    await handOff(request);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("preserves the newer refresh when its reservation replaces one preparing the skill", async () => {
+    const preparing = createDeferred<void>();
+    const prepared = createDeferred<string>();
+    const sending = createDeferred<void>();
+    const delivered = createDeferred<void>();
+    let sourceCommit = "old";
+    const send = vi.fn(() => {
+      sending.resolve();
+      return delivered.promise;
+    });
+    const { handOff } = harness({
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, { status: "source-changed", sourceCommit }),
+      skillHandoff: vi
+        .fn(async () => SKILL_HANDOFF)
+        .mockImplementationOnce(() => {
+          preparing.resolve();
+          return prepared.promise;
+        }),
+      send
+    });
+    const state: CanvasState = {};
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+    const stale = handOff(request);
+    await preparing.promise;
+    sourceCommit = "new";
+    const replacement = handOff(request);
+    await sending.promise;
+    try {
+      const replacementKey = state.appBicepHandoffKey;
+      expect(replacementKey).toBeDefined();
+      prepared.resolve(SKILL_HANDOFF);
+      await stale;
+      expect(send).toHaveBeenCalledOnce();
+      expect(state.appBicepHandoffKey).toBe(replacementKey);
+    } finally {
+      delivered.resolve();
+      await replacement;
+    }
+  });
+
+  it.each(["cancelled", "expired"] as const)(
+    "does not announce a missing-model request %s while delivery is pending",
+    async (outcome) => {
+      const sending = createDeferred<void>();
+      const delivery = createDeferred<void>();
+      const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+        (_state, _repo, _branch, _token, _revision, handoff) => handoff
+      );
+      const { handOff, announced, advance } = harness({
+        beginManaged,
+        resolveStatus: async (repo, branch) =>
+          modelStatus(repo, branch, { status: "missing" }),
+        send: vi
+          .fn(async () => {})
+          .mockImplementationOnce(() => {
+            sending.resolve();
+            return delivery.promise;
+          })
+      });
+      const state: CanvasState = { canvasInstanceId: "model-panel" };
+      const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+      const pending = handOff(request);
+      await sending.promise;
+      try {
+        expect(beginManaged).toHaveBeenCalledOnce();
+        if (outcome === "cancelled") beginManaged.mock.calls[0][7]?.(false);
+        else advance(MISSING_MODEL_HANDOFF_CLAIM_TTL_MS + 1);
+      } finally {
+        delivery.resolve();
+        await pending;
+      }
+
+      expect(announced).toEqual([]);
+      await handOff(request);
+      expect(announced).toEqual([{ repo: "a/b", branches: ["main"] }]);
+    }
+  );
+
+  it("does not refresh an authoring result that still looks stale at the same saved revision", async () => {
+    let status: AppModelFreshnessStatus = "missing";
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      beginManaged,
+      readSourceRevision: async () => "workspace:saved",
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, { status })
+    });
+    const state = { canvasInstanceId: "model-panel" };
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+
+    await handOff(request);
+    beginManaged.mock.calls[0][7]?.(true, outputIdentity());
+    status = "source-changed";
+    await handOff(request);
+
+    expect(sent).toHaveLength(1);
+    expect(beginManaged).toHaveBeenCalledOnce();
+  });
+
+  it("does not erase a newer successful promotion when an earlier revision read returns", async () => {
+    const reading = createDeferred<void>();
+    const earlierRevision = createDeferred<string>();
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    const { handOff, sent } = harness({
+      beginManaged,
+      readSourceRevision: vi
+        .fn<AppModelHandoffDependencies["readSourceRevision"]>()
+        .mockResolvedValueOnce("workspace:first")
+        .mockImplementationOnce(() => {
+          reading.resolve();
+          return earlierRevision.promise;
+        })
+        .mockResolvedValue("workspace:newest"),
+      resolveStatus: async (repo, branch, context) =>
+        modelStatus(repo, branch, {
+          status: "source-changed",
+          sourceCommit:
+            context.canvasInstanceId === "reopened" ?
+              "newest"
+            : context.canvasInstanceId
+        })
+    });
+    const run = (canvasInstanceId: string) =>
+      handOff({
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId }
+      });
+    await run("original");
+    beginManaged.mock.calls[0][7]?.(true, outputIdentity("original"));
+
+    const earlier = run("earlier");
+    await reading.promise;
+    await run("newest");
+    beginManaged.mock.calls[1][7]?.(true, outputIdentity("newest"));
+
+    earlierRevision.resolve("workspace:earlier");
+    await earlier;
+    expect(beginManaged.mock.calls[2][4]).toBe("workspace:earlier");
+    beginManaged.mock.calls[2][7]?.(false);
+    await run("reopened");
+    expect(sent).toHaveLength(3);
+    expect(beginManaged).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(["outdated", "unrecorded", "missing"] as const)(
+    "does not act on a %s model after the final workspace assertion detects drift",
+    async (status) => {
+      const memo = vi.fn(() => () => {});
+      const assertWorkspaceSource = vi.fn(async () => {
+        throw new WorkspaceGraphBranchChanged("checkout moved");
+      });
+      const { handOff, sent } = harness({
+        statuses: {
+          feat: modelStatus("a/b", "feat", {
+            status: status === "outdated" ? "source-changed" : status
+          })
+        },
+        assertWorkspaceSource,
+        claimRefreshMemo: memo
+      });
+      const state: CanvasState = { canvasInstanceId: "panel" };
+      await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
+      expect(assertWorkspaceSource).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "workspace", ref: "feat" })
+      );
+      expect(sent).toHaveLength(0);
+      expect(memo).not.toHaveBeenCalled();
+      expect(state.appBicepHandoffKeys).toEqual({});
+      expect(state.appModelAttemptTokens).toBeUndefined();
+    }
+  );
+
+  it("releases the missing-model claim and reservation when the final workspace assertion errors", async () => {
+    const failure = new Error("Unable to read the current Git branch");
+    const assertWorkspaceSource = vi
+      .fn(async () => {})
+      .mockRejectedValueOnce(failure);
+    const missingModelHandoffs = createMissingModelHandoffClaims(() => 0);
+    const { handOff, sent } = harness({
+      statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) },
+      assertWorkspaceSource,
+      missingModelHandoffs
+    });
+    const state: CanvasState = { canvasInstanceId: "panel" };
+    const request = {
+      repo: "a/b",
+      branches: ["feat"],
+      page: "graph" as const,
+      state
+    };
+
+    await expect(handOff(request)).rejects.toBe(failure);
+    expect(missingModelHandoffs.current("a/b::feat")).toBeNull();
+    expect(state.appBicepHandoffKeys).toEqual({});
+    expect(state.appModelAttemptTokens).toBeUndefined();
+    expect(sent).toHaveLength(0);
+
+    await handOff(request);
+    await handOff(request);
+    expect(state.appModelAttemptTokens?.["a/b::feat"]).toBeDefined();
+    expect(sent).toHaveLength(1);
+  });
+
   it("reads against the live workspace context when no panel state is supplied", async () => {
     const { handOff, resolveContext, resolveStatus, sent } = harness({
       statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) }
@@ -258,21 +907,76 @@ describe("createAppModelHandoff", () => {
     await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
 
     expect(resolveContext).not.toHaveBeenCalled();
-    expect(resolveStatus).toHaveBeenCalledWith("a/b", "feat", state);
+    expect(resolveStatus).toHaveBeenCalledWith("a/b", "feat", {
+      workspaceRepo: state.workspaceRepo,
+      workspaceBranch: state.workspaceBranch
+    });
   });
 
   it("asks the agent to author a model when no branch has one", async () => {
-    const { handOff, sent } = harness({
+    const { handOff, sent, announced } = harness({
       statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) }
     });
 
     await handOff({ repo: "a/b", branches: ["feat"], page: "graph" });
 
+    expect(announced).toEqual([{ repo: "a/b", branches: ["feat"] }]);
     expect(sent).toHaveLength(1);
-    expect(sent[0].prompt).toContain("radius_generate_app");
+    expect(sent[0].prompt).toContain(SKILL_HANDOFF);
     expect(sent[0].prompt).toContain("`feat`");
     expect(sent[0].displayPrompt).toContain("Generating the application model");
   });
+
+  it.each([
+    {
+      name: "a diff that includes the requested branch waits for its run",
+      second: ["main", "feat"],
+      page: "graph-diff",
+      expected: 1
+    },
+    {
+      name: "a view of an unrelated branch still asks",
+      second: ["release"],
+      page: "graph",
+      expected: 2
+    }
+  ])(
+    "after the Canvas requests a model, $name",
+    async ({ second, page, expected }) => {
+      // The agent never calls radius_generate_app for a run the Canvas
+      // requests, so the delivered handoff is the only record of that run
+      // until it creates its staging directory.
+      let nowMs = 1_000_000;
+      const activity = createModelingActivity({
+        now: () => nowMs,
+        observeStagedRun: async () => null
+      });
+      const workspace = { repo: "a/b", branch: "feat" };
+      const { handOff, sent } = harness({
+        statuses: {
+          main: modelStatus("a/b", "main", { status: "missing" }),
+          feat: modelStatus("a/b", "feat", { status: "missing" }),
+          release: modelStatus("a/b", "release", { status: "missing" })
+        },
+        modelingInFlight: (repo, branches) =>
+          activity.inFlight(repo, branches, workspace),
+        announceModelingRun: (repo, branches) => {
+          const releases = branches.map((branch) =>
+            activity.announce({ repo, branch })
+          );
+          return () => releases.forEach((release) => release());
+        },
+        wait: async (ms) => {
+          nowMs += ms;
+        }
+      });
+
+      await handOff({ repo: "a/b", branches: ["feat"], page: "graph" });
+      await handOff({ repo: "a/b", branches: second, page });
+
+      expect(sent).toHaveLength(expected);
+    }
+  );
 
   it("watches for a run starting before it asks, and abandons the handoff when one does", async () => {
     const state: CanvasState = {};
@@ -282,7 +986,7 @@ describe("createAppModelHandoff", () => {
       // radius_generate_app, so the first probe legitimately sees nothing.
       .mockResolvedValueOnce(false)
       .mockResolvedValue(true);
-    const { handOff, sent, waits } = harness({
+    const { handOff, sent, waits, announced } = harness({
       statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) },
       modelingInFlight
     });
@@ -290,6 +994,7 @@ describe("createAppModelHandoff", () => {
     await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
 
     expect(sent).toHaveLength(0);
+    expect(announced).toEqual([]);
     expect(waits).toEqual([MODELING_GRACE_POLL_MS]);
   });
 
@@ -354,12 +1059,15 @@ describe("createAppModelHandoff", () => {
       repo: "a/b",
       branches: ["feat"],
       page: "graph",
-      state
+      state,
+      environmentKey: '["azure","dev"]'
     });
 
     const token = state.appModelAttemptTokens?.["a/b::feat"];
     expect(token).toBeTruthy();
-    expect(state.appModelAttemptGeneration).toBe(1);
+    expect(state.appModelAttemptEnvironments?.["a/b::feat"]).toBe(
+      '["azure","dev"]'
+    );
     expect(sent[0].prompt).toContain("radius_report_modeling_failure");
     expect(sent[0].prompt).toContain(`attemptToken \`${token}\``);
     expect(sent[0].prompt).toContain("instanceId `radius-app`");
@@ -384,7 +1092,10 @@ describe("createAppModelHandoff", () => {
     const token = state.appModelAttemptTokens?.["a/b::main"];
     expect(token).toBeTruthy();
     expect(state.appModelAttemptTokens?.["a/b::feat"]).toBe(token);
-    expect(state.appModelAttemptGeneration).toBe(1);
+    expect(state.appModelAttemptEnvironments).toEqual({
+      "a/b::main": "",
+      "a/b::feat": ""
+    });
     expect(sent[0].prompt).toContain("radius_report_modeling_failure");
     expect(sent[0].prompt).toContain(`attemptToken \`${token}\``);
     expect(sent[0].prompt).toContain("(`main`, `feat`) — one call per branch");
@@ -413,6 +1124,60 @@ describe("createAppModelHandoff", () => {
 
     expect(state.appModelAttemptTokens?.["a/b::main"]).toBeUndefined();
     expect(state.appModelAttemptTokens?.["a/b::feat"]).toBeUndefined();
+    expect(state.appModelAttemptEnvironments).toEqual({});
+    expect(state.appModelAttemptSourceRevisions).toEqual({});
+  });
+
+  it("captures each branch's source baseline when the attempt starts", async () => {
+    const state: CanvasState = {
+      canvasInstanceId: "radius-app",
+      appModelAttemptSourceRevisions: { "a/b::feat": "remote:older" }
+    };
+    const { handOff } = harness({
+      statuses: {
+        main: modelStatus("a/b", "main", { status: "missing" }),
+        feat: modelStatus("a/b", "feat", { status: "missing" })
+      },
+      readSourceRevision: async (_repo, branch) => {
+        if (branch === "feat") throw new Error("unreadable");
+        return "workspace:main-1";
+      }
+    });
+
+    await handOff({
+      repo: "a/b",
+      branches: ["main", "feat"],
+      page: "graph-diff",
+      state
+    });
+
+    expect(state.appModelAttemptSourceRevisions).toEqual({
+      "a/b::main": "workspace:main-1"
+    });
+  });
+
+  it("starts no attempt when the selection changes while the baseline is read", async () => {
+    const state: CanvasState = { canvasInstanceId: "radius-app" };
+    let current = true;
+    const { handOff, sent } = harness({
+      statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) },
+      readSourceRevision: async () => {
+        current = false;
+        return "remote:feat-sha";
+      }
+    });
+
+    await handOff({
+      repo: "a/b",
+      branches: ["feat"],
+      page: "graph",
+      state,
+      isCurrent: () => current
+    });
+
+    expect(sent).toEqual([]);
+    expect(state.appModelAttemptTokens).toBeUndefined();
+    expect(state.appModelAttemptSourceRevisions).toBeUndefined();
   });
 
   it("leaves a superseding attempt's tokens in place when an older diff send fails", async () => {
@@ -554,6 +1319,26 @@ describe("createAppModelHandoff", () => {
     expect(sent).toEqual([]);
     expect(state.appBicepHandoffKeys?.["a/b::feat"]).toBe("newer-request");
     expect(state.appBicepHandoffKey).toBe("newer-request");
+  });
+
+  it("starts no attempt when a newer reservation replaces it while the baseline is read", async () => {
+    const state: CanvasState = { canvasInstanceId: "radius-app" };
+    const { handOff, sent } = harness({
+      statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) },
+      readSourceRevision: async () => {
+        state.appBicepHandoffKeys = {
+          ...state.appBicepHandoffKeys,
+          "a/b::feat": "newer-request"
+        };
+        return "remote:feat-sha";
+      }
+    });
+
+    await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
+
+    expect(sent).toEqual([]);
+    expect(state.appModelAttemptTokens).toBeUndefined();
+    expect(state.appBicepHandoffKeys?.["a/b::feat"]).toBe("newer-request");
   });
 
   // The handoff keeps probing and waiting long after the route responded, so a
@@ -1129,7 +1914,7 @@ describe("createAppModelHandoff", () => {
   });
 
   it("asks for a refresh when a worktree model no longer matches its source", async () => {
-    const { handOff, sent } = harness({
+    const { handOff, sent, announced } = harness({
       statuses: {
         feat: modelStatus("a/b", "feat", {
           status: "source-changed",
@@ -1139,10 +1924,13 @@ describe("createAppModelHandoff", () => {
     });
 
     await handOff({ repo: "a/b", branches: ["feat"], page: "graph" });
-
     expect(sent).toHaveLength(1);
     expect(sent[0].prompt).toContain("the branch moved to commit deadbeef");
     expect(sent[0].prompt).toContain("Do not commit or push");
+    expect(sent[0].prompt).toContain(SKILL_HANDOFF);
+    // A refresh replaces a model that exists, so no missing-model render can
+    // be waiting on it.
+    expect(announced).toEqual([]);
   });
 
   it("asks the user before regenerating a model it cannot verify", async () => {
@@ -1156,11 +1944,12 @@ describe("createAppModelHandoff", () => {
 
     expect(sent).toHaveLength(1);
     expect(sent[0].prompt).toContain("ask whether they want the model");
+    expect(sent[0].prompt).toContain(SKILL_HANDOFF);
     expect(sent[0].displayPrompt).toContain("Asking before regenerating");
   });
 
-  it("prefers the confirmation conversation over a plain refresh when both apply", async () => {
-    const { handOff, sent } = harness({
+  it("does not start either automatic or confirmation refresh from a comparison", async () => {
+    const { handOff, sent, logged } = harness({
       statuses: {
         main: modelStatus("a/b", "main", { status: "source-changed" }),
         feat: modelStatus("a/b", "feat", { status: "manually-edited" })
@@ -1173,8 +1962,98 @@ describe("createAppModelHandoff", () => {
       page: "graph-diff"
     });
 
+    expect(sent).toHaveLength(0);
+    expect(logged).toContainEqual(
+      expect.stringContaining(
+        "The comparison does not regenerate either branch."
+      )
+    );
+  });
+
+  it("asks for a refresh when the installed Radius CLI is newer than the model's", async () => {
+    const { handOff, sent, logged } = harness({
+      statuses: {
+        feat: modelStatus("a/b", "feat", {
+          status: "radius-version-changed",
+          sourceCommit: "aaa",
+          reason:
+            "The model was generated with Radius 0.60, but the installed Radius CLI uses 0.61, so it may no longer compile."
+        })
+      }
+    });
+
+    await handOff({ repo: "a/b", branches: ["feat"], page: "graph" });
+
     expect(sent).toHaveLength(1);
-    expect(sent[0].prompt).toContain("would discard content");
+    expect(sent[0].prompt).toContain("the installed Radius CLI uses 0.61");
+    expect(logged).toEqual([]);
+  });
+
+  // An older CLI cannot regenerate the model, so the user gets a note telling
+  // them to update the plugin instead of a refresh that would fail.
+  it.each([
+    ["the workspace branch", true],
+    ["another branch", false]
+  ])(
+    "notes an older Radius CLI on %s without asking for a refresh",
+    async (_label, refreshable) => {
+      const { handOff, sent, logged } = harness({
+        statuses: {
+          feat: modelStatus("a/b", "feat", {
+            status: "radius-cli-outdated",
+            sourceCommit: "aaa",
+            refreshable,
+            reason: "Update the Radius plugin to keep working with this model."
+          })
+        }
+      });
+
+      await handOff({ repo: "a/b", branches: ["feat"], page: "graph" });
+
+      expect(sent).toEqual([]);
+      expect(logged).toEqual([
+        "Radius: the application model for a/b on branch `feat` was not refreshed. Update the Radius plugin to keep working with this model."
+      ]);
+    }
+  );
+
+  it("notes both the older Radius CLI and the stale comparison branch without refreshing", async () => {
+    const { handOff, sent, logged } = harness({
+      statuses: {
+        main: modelStatus("a/b", "main", {
+          status: "radius-cli-outdated",
+          sourceCommit: "aaa"
+        }),
+        feat: modelStatus("a/b", "feat", { status: "source-changed" })
+      }
+    });
+
+    await handOff({
+      repo: "a/b",
+      branches: ["main", "feat"],
+      page: "graph-diff"
+    });
+
+    expect(sent).toHaveLength(0);
+    expect(logged).toHaveLength(2);
+    expect(logged[0]).toContain("on branch `main` was not refreshed");
+  });
+
+  it("notes an older Radius CLI once for a panel that renders again", async () => {
+    const { handOff, logged } = harness({
+      statuses: {
+        feat: modelStatus("a/b", "feat", {
+          status: "radius-cli-outdated",
+          sourceCommit: "aaa"
+        })
+      }
+    });
+    const state: CanvasState = {};
+
+    await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
+    await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
+
+    expect(logged).toHaveLength(1);
   });
 
   it("only notes a stale model on a branch modeling may not rewrite", async () => {
@@ -1316,7 +2195,7 @@ describe("createAppModelHandoff", () => {
   it("releases the panel key when the stale-model memo suppresses the message", async () => {
     const state: CanvasState = {};
     const { handOff, sent } = harness({
-      shouldRequestRefresh: () => false,
+      claimRefreshMemo: () => undefined,
       statuses: {
         feat: modelStatus("a/b", "feat", { status: "source-changed" })
       }
@@ -1331,7 +2210,7 @@ describe("createAppModelHandoff", () => {
   it("releases the panel key when an unverified-model memo suppresses the message", async () => {
     const state: CanvasState = {};
     const { handOff, sent } = harness({
-      shouldRequestRefresh: () => false,
+      claimRefreshMemo: () => undefined,
       statuses: {
         feat: modelStatus("a/b", "feat", { status: "manually-edited" })
       }
@@ -1380,7 +2259,8 @@ describe("createAppModelHandoff", () => {
 
     await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
 
-    expect(seen).toEqual([state]);
+    expect(seen).toEqual([{ workspaceRepo: "a/b", workspaceBranch: "feat" }]);
+    expect(seen[0]).not.toBe(state);
   });
 
   it("propagates a broken reader rather than acting on a half-resolved picture", async () => {
@@ -1422,7 +2302,7 @@ describe("createAppModelHandoff", () => {
   it("releases the panel reservation when send fails for a missing model, allowing retry", async () => {
     const state: CanvasState = { canvasInstanceId: "radius-panel" };
     let sendAttempt = 0;
-    const { handOff, sent } = harness({
+    const { handOff, sent, announced } = harness({
       statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) },
       send: async (message) => {
         sendAttempt++;
@@ -1440,10 +2320,11 @@ describe("createAppModelHandoff", () => {
     await expect(handOff(request)).rejects.toThrow("session closed");
     expect(state.appBicepHandoffKey).toBeUndefined();
     expect(state.appModelAttemptTokens?.["a/b::feat"]).toBeUndefined();
+    expect(announced).toEqual([]);
 
     await handOff(request);
     expect(sent).toHaveLength(1);
-    expect(sent[0].prompt).toContain("radius_generate_app");
+    expect(sent[0].prompt).toContain(SKILL_HANDOFF);
   });
 
   it("does not release a superseding panel reservation when an older send fails for a missing model", async () => {
@@ -1506,7 +2387,145 @@ describe("createAppModelHandoff", () => {
     expect(sent[0].prompt).toContain("needs to be regenerated");
   });
 
-  it("retries a superseding stale-model handoff after the shared delivery fails", async () => {
+  it("abandons a generated-model refresh if the model changes before staging", async () => {
+    const original = modelStatus("a/b", "main", { status: "source-changed" });
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const beginManaged = vi.fn();
+    const { handOff, sent } = harness({
+      beginManaged,
+      resolveStatus: vi
+        .fn()
+        .mockResolvedValueOnce(original)
+        .mockResolvedValueOnce({
+          ...original,
+          freshness: { ...original.freshness, appBicepHash: "replacement" }
+        })
+    });
+
+    await handOff({ repo: "a/b", branches: ["main"], page: "graph", state });
+
+    expect(beginManaged).not.toHaveBeenCalled();
+    expect(sent).toEqual([]);
+    expect(state.appBicepHandoffKey).toBeUndefined();
+  });
+
+  it("releases a managed refresh if staging throws and retries the same source", async () => {
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const beginManaged = vi
+      .fn<AppModelHandoffDependencies["beginManaged"]>(
+        (_state, _repo, _branch, _token, _revision, handoff) => handoff
+      )
+      .mockImplementationOnce(() => {
+        throw new Error("staging unavailable");
+      });
+    const { handOff, sent } = harness({
+      statuses: {
+        main: modelStatus("a/b", "main", { status: "source-changed" })
+      },
+      beginManaged
+    });
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+
+    await expect(handOff(request)).rejects.toThrow("staging unavailable");
+    expect(state.appModelAttemptTokens).toEqual({});
+    expect(state.appBicepHandoffKey).toBeUndefined();
+    expect(sent).toEqual([]);
+
+    await handOff(request);
+    expect(beginManaged).toHaveBeenCalledTimes(2);
+    expect(beginManaged.mock.calls[0][3]).not.toBe(
+      beginManaged.mock.calls[1][3]
+    );
+    expect(sent).toHaveLength(1);
+  });
+
+  it("releases a failed Node-install notice for the same target", async () => {
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const send = vi
+      .fn<AppModelHandoffDependencies["send"]>()
+      .mockRejectedValueOnce(new Error("SDK delivery failed"))
+      .mockResolvedValue(undefined);
+    const { handOff } = harness({
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+      send,
+      skillHandoff: async () => NODE_UNAVAILABLE_HANDOFF
+    });
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+
+    await expect(handOff(request)).rejects.toThrow("SDK delivery failed");
+    await handOff(request);
+    await handOff(request);
+
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(state.appModelAttemptTokens).toEqual({});
+  });
+
+  it("does not release a replacement Node-install notice when an earlier send fails late", async () => {
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const stopDelivery = createDeferred<void>();
+    const stopStarted = createDeferred<void>();
+    const skillHandoff = vi.fn(async () => NODE_UNAVAILABLE_HANDOFF);
+    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+      (_state, _repo, _branch, _token, _revision, handoff) => handoff
+    );
+    let sendCount = 0;
+    const { handOff } = harness({
+      statuses: {
+        main: modelStatus("a/b", "main", { status: "source-changed" })
+      },
+      beginManaged,
+      skillHandoff,
+      send: async () => {
+        if (++sendCount !== 1) return;
+        stopStarted.resolve();
+        await stopDelivery.promise;
+      }
+    });
+    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+
+    const first = handOff(request);
+    await stopStarted.promise;
+    await handOff(request);
+    expect(sendCount).toBe(1);
+
+    skillHandoff.mockResolvedValue(NODE_AVAILABLE_HANDOFF);
+    await handOff(request);
+    const started = beginManaged.mock.calls[0];
+    expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(started[3]);
+    started[7]?.(false);
+
+    skillHandoff.mockResolvedValue(NODE_UNAVAILABLE_HANDOFF);
+    await handOff(request);
+    expect(sendCount).toBe(3);
+
+    stopDelivery.reject(new Error("SDK failed to deliver stop instruction"));
+    await expect(first).rejects.toThrow(
+      "SDK failed to deliver stop instruction"
+    );
+    await handOff(request);
+    expect(sendCount).toBe(3);
+    expect(state.appModelAttemptTokens).toEqual({});
+  });
+
+  it("recovers old Node notice slots instead of growing the cache indefinitely", async () => {
+    const state: CanvasState = { canvasInstanceId: "model-panel" };
+    const { handOff, sent } = harness({
+      resolveStatus: async (repo, branch) =>
+        modelStatus(repo, branch, { status: "source-changed" }),
+      skillHandoff: async () => NODE_UNAVAILABLE_HANDOFF
+    });
+    const poll = (branch: string) =>
+      handOff({ repo: "a/b", branches: [branch], page: "graph", state });
+
+    for (let index = 0; index <= 100; index++) await poll(`feature/${index}`);
+    expect(sent).toHaveLength(101);
+    await poll("feature/100");
+    expect(sent).toHaveLength(101);
+    await poll("feature/0");
+    expect(sent).toHaveLength(102);
+  });
+
+  it("deduplicates a pending single-branch refresh and retries after delivery fails", async () => {
     const state: CanvasState = {};
     let rejectFirstSend!: (error: Error) => void;
     let sendAttempt = 0;
@@ -1515,8 +2534,7 @@ describe("createAppModelHandoff", () => {
         main: modelStatus("a/b", "main", {
           status: "source-changed",
           sourceCommit: "aaa"
-        }),
-        feature: modelStatus("a/b", "feature", { status: "up-to-date" })
+        })
       },
       send: (message) => {
         sendAttempt++;
@@ -1540,19 +2558,20 @@ describe("createAppModelHandoff", () => {
 
     await handOff({
       repo: "a/b",
-      branches: ["main", "feature"],
-      page: "graph-diff",
+      branches: ["main"],
+      page: "graph",
       state
     });
-    expect(state.appBicepHandoffKey).toBeUndefined();
+    expect(state.appBicepHandoffKey).toBeDefined();
 
     rejectFirstSend(new Error("session closed"));
     await expect(first).rejects.toThrow("session closed");
+    expect(state.appBicepHandoffKey).toBeUndefined();
 
     await handOff({
       repo: "a/b",
-      branches: ["main", "feature"],
-      page: "graph-diff",
+      branches: ["main"],
+      page: "graph",
       state
     });
     expect(sent).toHaveLength(1);
@@ -1587,5 +2606,115 @@ describe("createAppModelHandoff", () => {
     await handOff(request);
     expect(sent).toHaveLength(1);
     expect(sent[0].prompt).toContain("would discard content");
+  });
+
+  it("sends nothing and frees the missing-model handoff for a retry when the skill handoff cannot be built", async () => {
+    const state: CanvasState = { canvasInstanceId: "radius-panel" };
+    const skillHandoff = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error("no usable radius-app-bicep skill"))
+      .mockResolvedValue(SKILL_HANDOFF);
+    const { handOff, sent, logged } = harness({
+      statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) },
+      skillHandoff
+    });
+    const request = {
+      repo: "a/b",
+      branches: ["feat"],
+      page: "graph",
+      state
+    };
+
+    await expect(handOff(request)).rejects.toThrow(
+      "no usable radius-app-bicep skill"
+    );
+    expect(sent).toEqual([]);
+    expect(logged).toEqual([
+      "Radius could not start application modeling. no usable radius-app-bicep skill"
+    ]);
+    expect(state.appBicepHandoffKey).toBeUndefined();
+    expect(state.appModelAttemptTokens?.["a/b::feat"]).toBeUndefined();
+
+    await handOff(request);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].prompt).toContain(SKILL_HANDOFF);
+  });
+
+  it.each([
+    ["stale", "source-changed", "needs to be regenerated"],
+    ["unverified", "manually-edited", "would discard content"]
+  ] as const)(
+    "sends nothing and frees the %s-model refresh for a retry when the skill handoff cannot be built",
+    async (_name, status, expected) => {
+      const state: CanvasState = {};
+      const skillHandoff = vi
+        .fn<() => Promise<string>>()
+        .mockRejectedValueOnce(new Error("no usable radius-app-bicep skill"))
+        .mockResolvedValue(SKILL_HANDOFF);
+      const { handOff, sent, logged } = harness({
+        statuses: {
+          feat: modelStatus("a/b", "feat", { status, sourceCommit: "aaa" })
+        },
+        skillHandoff
+      });
+      const request = {
+        repo: "a/b",
+        branches: ["feat"],
+        page: "graph",
+        state
+      };
+
+      await expect(handOff(request)).rejects.toThrow(
+        "no usable radius-app-bicep skill"
+      );
+      expect(sent).toEqual([]);
+      expect(logged).toEqual([
+        "Radius could not start application modeling. no usable radius-app-bicep skill"
+      ]);
+      expect(state.appBicepHandoffKey).toBeUndefined();
+
+      // The refresh memo was released too, or this retry would be suppressed.
+      await handOff(request);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].prompt).toContain(expected);
+      expect(sent[0].prompt).toContain(SKILL_HANDOFF);
+    }
+  );
+
+  it("shows a repeated skill handoff failure once, and again after it recovers", async () => {
+    const skillHandoff = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error("skill files missing"))
+      .mockRejectedValueOnce(new Error("skill files missing"))
+      .mockRejectedValueOnce(new Error("no Node.js"))
+      .mockResolvedValueOnce(SKILL_HANDOFF)
+      .mockRejectedValueOnce(new Error("skill files missing"));
+    const { handOff, logged } = harness({
+      statuses: {
+        feat: modelStatus("a/b", "feat", { status: "missing" }),
+        main: modelStatus("a/b", "main", { status: "missing" })
+      },
+      skillHandoff
+    });
+    const poll = async () => {
+      await handOff({ repo: "a/b", branches: ["feat"], page: "graph" }).catch(
+        () => undefined
+      );
+    };
+
+    await poll();
+    await poll();
+    expect(logged).toHaveLength(1);
+
+    await poll();
+    expect(logged).toHaveLength(2);
+    expect(logged[1]).toContain("no Node.js");
+
+    await poll();
+    await handOff({ repo: "a/b", branches: ["main"], page: "graph" }).catch(
+      () => undefined
+    );
+    expect(logged).toHaveLength(3);
+    expect(logged[2]).toContain("skill files missing");
   });
 });

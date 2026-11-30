@@ -6,7 +6,10 @@ import { radiusMark } from "../ui.js";
 import { browserScriptTag } from "../browser/scripts.js";
 import { DEPLOYING_PAGE_STATE_ID } from "./browser-state-ids.js";
 import { pageShell } from "./shell.js";
-import { DELETE_DEPLOYMENT_DIALOG_HTML } from "./fragments.js";
+import {
+  ABANDON_DEPLOYMENT_DIALOG_HTML,
+  DELETE_DEPLOYMENT_DIALOG_HTML
+} from "./fragments.js";
 import { confirmDialogMarkup } from "./environment/confirm-dialog.js";
 import { renderPageState } from "./page-state.js";
 
@@ -57,7 +60,7 @@ function deployLandingView(state: CanvasState): string {
   <button id="deploy-now-btn" class="rad-btn rad-btn--primary" style="margin:0;" disabled>Deploy</button>
 </div>
 
-<div id="deploy-inline-status" class="rad-inline" style="display:none; margin:0 0 14px; padding:10px 14px; border-radius:8px; font-size:14px;"></div>
+<div id="deploy-inline-status" class="rad-inline" role="status" aria-live="polite" style="display:none; margin:0 0 14px; padding:10px 14px; border-radius:8px; font-size:14px;"></div>
 
 <div class="rad-table-wrap">
   <table class="rad-table">
@@ -70,12 +73,12 @@ function deployLandingView(state: CanvasState): string {
 
 <!-- Deploying (transition) modal -->
 <div id="deploy-progress-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:60; align-items:center; justify-content:center;">
-  <div class="rad-card" style="max-width:520px; width:90%; margin:0; display:flex; align-items:flex-start; gap:18px;">
+  <div class="rad-card" style="max-width:520px; width:90%; max-height:calc(100vh - 32px); box-sizing:border-box; overflow-y:auto; margin:0; display:flex; align-items:flex-start; gap:18px;">
     <div id="deploy-progress-spinner" class="rad-spinner-lg" aria-hidden="true"></div>
     <div id="deploy-progress-failicon" style="display:none; flex:none; font-size:26px; line-height:1;" aria-hidden="true">❌</div>
     <div style="min-width:0; flex:1;">
       <div id="deploy-progress-title" style="font-size:15px; font-weight:600; color:var(--rad-text); margin-bottom:4px;"></div>
-      <div id="deploy-progress-subtitle" style="font-size:13px; color:var(--rad-text-secondary);">This may take a few minutes…</div>
+      <div id="deploy-progress-subtitle" style="font-size:13px; color:var(--rad-text-secondary); overflow-wrap:anywhere;">This may take a few minutes…</div>
       <div id="deploy-progress-fail-actions" style="display:none; margin-top:16px;">
         <button id="deploy-fail-back" class="rad-btn rad-btn--neutral" style="margin:0;">Back to Deployments</button>
         <div id="deploy-fail-repair-note" style="display:none; margin-top:10px; font-size:12px; color:var(--rad-text-secondary);"></div>
@@ -88,6 +91,7 @@ function deployLandingView(state: CanvasState): string {
      "deleting" transition is shown inline on the row (status → Deleting…),
      not as a blocking modal. -->
 ${DELETE_DEPLOYMENT_DIALOG_HTML}
+${ABANDON_DEPLOYMENT_DIALOG_HTML}
 
 <!-- The lighter shared confirmation, used to ask whether a delete the control
      plane refused should be forced. Forcing follows a delete the user already
@@ -126,6 +130,8 @@ ${confirmDialogMarkup()}
   .rad-inline--success .rad-inline__icon { color:var(--rad-success); font-weight:700; }
   .rad-inline--error { background:var(--rad-danger-bg); border:1px solid var(--rad-danger); color:var(--rad-text); }
   .rad-inline--error .rad-inline__icon { color:var(--rad-danger); }
+  .rad-inline--info { background:var(--rad-info-bg); border:1px solid var(--rad-info); color:var(--rad-text); }
+  .rad-inline--info .rad-inline__icon { color:var(--rad-info); }
   /* Delete confirmation dialog styling now lives in the global pageShell CSS
      so the Deployed graph page shares this exact dialog. */
   .rad-spinner-lg { flex:0 0 auto; width:34px; height:34px; border:4px solid var(--rad-stroke); border-top-color:var(--rad-info); border-radius:50%; animation:spin 0.8s linear infinite; }

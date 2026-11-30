@@ -26,7 +26,8 @@ const VALID_PARAMS: Readonly<Record<RemediationId, Record<string, string>>> = {
   "azure-cli-install": { tenantId: TENANT },
   "azure-cli-login": { tenantId: TENANT },
   "azure-subscription-set": { subscriptionId: SUBSCRIPTION },
-  "aws-cli-login": {},
+  "aws-cli-login": { nextStep: "refresh-discovery" },
+  "aws-cli-install": {},
   "github-cli-login": {},
   "github-packages-scope": { login: "octocat" },
   "github-workflow-scope": {},
@@ -445,13 +446,71 @@ describe("github remediations", () => {
 });
 
 describe("aws remediation", () => {
-  it("offers SSO login and mentions the static-credential alternative", () => {
+  it("offers SSO login without replacing another credential provider", () => {
     const remediation = build("aws-cli-login", {});
 
     expect(remediation.displayCommand).toBe("aws sso login");
     expect(remediation.argv).toEqual([["aws", "sso", "login"]]);
-    expect(remediation.confirmBody).toContain("aws configure");
+    expect(remediation.confirmBody).toContain("refresh that provider");
+    expect(remediation.confirmBody).toContain(
+      "Radius will not change your AWS profiles."
+    );
     expect(remediation.impact).toBe("low");
+    expect(remediation.params).toEqual({});
+    expect(remediation.followUp).toBe(
+      "After the login finishes, return to the Radius canvas and click Verify again."
+    );
+  });
+
+  it("uses the discovery follow-up without changing the login command", () => {
+    const remediation = build("aws-cli-login", {
+      nextStep: "refresh-discovery"
+    });
+
+    expect(remediation.params).toEqual({ nextStep: "refresh-discovery" });
+    expect(remediation.argv).toEqual([["aws", "sso", "login"]]);
+    expect(remediation.followUp).toBe(
+      "After the login finishes, return to the Radius canvas and refresh resource discovery."
+    );
+  });
+
+  it.each(["verify-credentials", "run arbitrary text", 17])(
+    "drops an unsupported login follow-up value %j",
+    (nextStep) => {
+      const remediation = build("aws-cli-login", { nextStep });
+
+      expect(remediation.params).toEqual({});
+      expect(remediation.followUp).toBe(
+        "After the login finishes, return to the Radius canvas and click Verify again."
+      );
+    }
+  );
+
+  it("describes the discovery-specific login to the agent", () => {
+    const message = remediationSessionMessage(
+      build("aws-cli-login", { nextStep: "refresh-discovery" })
+    );
+
+    expect(message.prompt).toContain(
+      "The Radius canvas needs an active AWS CLI session before it can discover AWS resources."
+    );
+    expect(message.prompt).toContain(
+      "Then tell the user: After the login finishes, return to the Radius canvas and refresh resource discovery."
+    );
+    expect(message.displayPrompt).toBe(
+      "Signing in to AWS CLI so the Radius canvas can refresh AWS resource discovery."
+    );
+  });
+
+  it("keeps the credential verification login prompt", () => {
+    const message = remediationSessionMessage(build("aws-cli-login", {}));
+
+    expect(message.prompt).toContain(
+      "The Radius canvas needs an active AWS CLI session before it can verify these credentials."
+    );
+    expect(message.displayPrompt).toBe(
+      "Signing in to AWS CLI so the Radius canvas can verify these AWS credentials."
+    );
   });
 });
 
@@ -518,8 +577,19 @@ describe("git push remediation", () => {
       const directory = await fs.mkdtemp(
         path.join(os.tmpdir(), "radius-remediation-")
       );
+      // Ignore the developer's global and system git config (for example
+      // commit signing or hooks) so the result depends only on this repository.
+      const env = {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: path.join(directory, ".gitconfig-global"),
+        GIT_CONFIG_NOSYSTEM: "1"
+      };
       const git = (...args: readonly string[]) =>
-        execFileSync("git", args, { cwd: directory, encoding: "utf8" }).trim();
+        execFileSync("git", args, {
+          cwd: directory,
+          encoding: "utf8",
+          env
+        }).trim();
 
       try {
         git("init", "--quiet", "--initial-branch", "feature/login");
@@ -545,8 +615,8 @@ describe("git push remediation", () => {
           paths: "app.bicep"
         });
         const [add, commit] = remediation.argv;
-        execFileSync(add[0], add.slice(1), { cwd: directory });
-        execFileSync(commit[0], commit.slice(1), { cwd: directory });
+        execFileSync(add[0], add.slice(1), { cwd: directory, env });
+        execFileSync(commit[0], commit.slice(1), { cwd: directory, env });
 
         expect(git("show", "--format=", "--name-only", "HEAD")).toBe(
           "app.bicep"
@@ -555,7 +625,7 @@ describe("git push remediation", () => {
       } finally {
         await fs.rm(directory, { recursive: true, force: true });
       }
-    });
+    }, 15_000);
 
     it("accepts an array of paths", () => {
       const remediation = build("git-push-branch", {

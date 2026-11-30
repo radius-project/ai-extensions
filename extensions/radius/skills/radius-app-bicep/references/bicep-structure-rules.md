@@ -1,6 +1,6 @@
 # Bicep Structure Rules
 
-These rules apply to all generated `app.bicep` files. Resolve property names and types from the exact extension configured by the target repository and the matching registered schema/recipe contract. This file covers structural patterns only.
+These rules apply to all generated `app.bicep` files. Resolve property names and types from the exact extension configured by the target repository and the matching resolved schema and selected Recipe contract. This file covers structural patterns only.
 
 ## General
 
@@ -10,7 +10,7 @@ These rules apply to all generated `app.bicep` files. Resolve property names and
 - Exactly ONE `Radius.Core/applications` resource using the matching `resources[].apiVersion` returned by `show-radius-type.mjs`
 - The `@<apiVersion>` shown in the examples below (e.g. `2025-08-01-preview`) is illustrative; replace it with the matching `resources[].apiVersion` returned by `show-radius-type.mjs`
 - All output files go in `.radius/` directory
-- Compile with an extension compatible with the exact target Environment schema and Recipe contract; stale mutable metadata never overrides deployment-required wiring
+- Compile with an extension compatible with the resolved schema and the selected Recipe contract (a named target Environment's contract when one is supplied); stale mutable metadata never overrides deployment-required wiring
 - Emit every exact type, workload role, native key/value, secret binding, and relationship required by the selected compatible deployment profile
 
 ## Radius.Compute/containers structure
@@ -288,7 +288,7 @@ resource mysqlDb 'Radius.Data/mySqlDatabases@2025-08-01-preview' = {
     application: app.id
     database: 'todos'      // derived from source (e.g. MYSQL_DATABASE)
     version: '8.0'         // derived from source (e.g. image tag mysql:8.0)
-    username: 'myadmin'    // administrator you author for the provisioned DB
+    username: 'myadmin'    // default username (see Provisioned service usernames in secrets-handling.md)
     password: password     // from a @secure() param
   }
 }
@@ -309,6 +309,8 @@ Rules:
 - A selected resource is incomplete until a workload's primary feature consumes its exact subresource, endpoint, protocol/TLS/auth settings, and secret contract
 
 ## Radius.Security/secrets structure
+
+This example puts a username in a Secret, which applies only when the consuming schema reads the username from that Secret. When the resource takes the username as a plain property, follow [One username, one source](secrets-handling.md#one-username-one-source) instead.
 
 ```bicep
 @secure()
@@ -343,7 +345,7 @@ Rules:
 - Every `value` in an authored Secret's `data` is a sensitive schema node, so each one comes from a `@secure() param` — including a value that is not itself a credential, such as an administrator or registry username. Never hardcode any of them. The node is sensitive because of where the value is stored, not because of what it identifies
 - `data` is an object map, NOT an array
 - Keys in `data` must match their exact consumer or schema contract; do not impose universal casing
-- `USERNAME` is the database administrator you author — it is not derived from the source. Author it as a `@secure() param` here even though the same administrator name is a plain literal on the backing resource's own `username` property (`mySqlDatabases.username`, `rabbitMQ.username`). That is not a contradiction: the resource property is a plain non-sensitive `string`, while every `data.<key>.value` in a Secret is a sensitive node. The same name takes a literal in one position and a `@secure() param` in the other, so decide from the position, not the word
+- Put a username in a Secret only when the consuming schema reads it from that Secret. Never copy a username that a resource takes as a literal (`mySqlDatabases.username`, `rabbitMQ.username`) into a Secret: its `@secure() param` would be a separate input that could differ. See [One username, one source](secrets-handling.md#one-username-one-source)
 - A developer-supplied credential consumed through connection projection belongs in an authored `Radius.Security/secrets`; connect the workload to `<secret>.id` so Radius injects a secret-backed `CONNECTION_<CONNECTION>_<SECRETKEY>` variable
 - For Recipe-generated credentials, connect only to `<producer>.id`. Use `valueFrom.secretKeyRef` with `<producer>.properties.secrets.name` and the declared Recipe `result.secrets` key only when an explicit custom Kubernetes environment variable name is required
 - Never use `<producer>.properties.secrets.name` as a connection source or author a secret to wrap a Recipe output

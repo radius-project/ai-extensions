@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   DELETE_APP_DISPATCHER_FILE,
@@ -8,9 +8,11 @@ import {
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
+import { DELETE_FAILED_STATUS } from "../../../src/server/services/delete-conflict.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
 import {
   deploymentNamespace,
+  classifyDeploymentDeletion,
   classifyDeploymentPresence,
   createTolerantProbe,
   DELETE_DEPLOYMENT_WORKFLOW,
@@ -19,8 +21,8 @@ import {
   describeProblems,
   findDeleteEnvironmentRefusalProblems,
   findDeployedApplicationProblems,
-  findNewWorkflowRunId,
   findSurvivingArtifactProblems,
+  isDeploymentDeletionSettled,
   isKubernetesWorkloadReady,
   RADIUS_APPLICATION_LABEL,
   radiusApplicationSelector,
@@ -30,15 +32,16 @@ import {
   readKubernetesResourceNames,
   readKubernetesWorkloads,
   readOptionalDispatchedWorkflowRunId,
-  readWorkflowRunIds,
   readWorkflowRunStatus,
   quiesceOwnedWorkflowRuns,
+  acceptWorkflowCancellation,
   REQUIRED_DELETE_WORKFLOWS,
   REQUIRED_DEPLOY_WORKFLOWS,
   REQUIRED_ENVIRONMENT_VARIABLES,
   REQUIRED_LIFECYCLE_WORKFLOWS,
   REQUIRED_STATE_VARIABLES,
   repositoryListingPath,
+  requireDeploymentDeleted,
   requireWorkflowRunId,
   requireSingleApplication,
   SUCCESSFUL_DEPLOY_STATE,
@@ -190,40 +193,6 @@ describe("workflow run ownership", () => {
     );
   });
 
-  it("reads exact positive workflow run database ids", () => {
-    expect(
-      readWorkflowRunIds([{ databaseId: 11 }, { databaseId: 12 }])
-    ).toEqual(new Set(["11", "12"]));
-  });
-
-  it.each([
-    null,
-    {},
-    [null],
-    [{}],
-    [{ databaseId: 0 }],
-    [{ databaseId: -1 }],
-    [{ databaseId: 1.5 }],
-    [{ databaseId: "11" }]
-  ])("rejects malformed workflow run listing %#", (payload) => {
-    expect(() => readWorkflowRunIds(payload)).toThrow();
-  });
-
-  it("finds the only run added after dispatch", () => {
-    expect(findNewWorkflowRunId(new Set(["10"]), new Set(["12", "10"]))).toBe(
-      "12"
-    );
-    expect(
-      findNewWorkflowRunId(new Set(["10"]), new Set(["10"]))
-    ).toBeUndefined();
-  });
-
-  it("rejects ambiguous concurrent workflow dispatches", () => {
-    expect(() =>
-      findNewWorkflowRunId(new Set(["10"]), new Set(["12", "11", "10"]))
-    ).toThrow(/cannot prove/);
-  });
-
   it("exposes the exact delete dispatcher used for run discovery", () => {
     expect(DELETE_DEPLOYMENT_WORKFLOW).toBe(DELETE_APP_DISPATCHER_FILE);
     expect(DELETE_ENVIRONMENT_WORKFLOW).toBe(DELETE_ENV_DISPATCHER_FILE);
@@ -242,6 +211,86 @@ describe("workflow run ownership", () => {
       }
     });
     expect(calls).toEqual(["cancel:12", "wait:12"]);
+  });
+
+  it("waits for a run that GitHub has not queued before allowing cleanup", async () => {
+    const calls: string[] = [];
+    await expect(
+      quiesceOwnedWorkflowRuns(new Set(["16"]), {
+        readStatus: async () => "requested",
+        cancel: async () => {
+          acceptWorkflowCancellation(
+            {
+              code: 1,
+              stdout: "",
+              stderr:
+                "gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)"
+            },
+            "cancel 16"
+          );
+          calls.push("not queued");
+        },
+        waitUntilCompleted: async () => {
+          calls.push("wait for completion");
+          throw new Error("still requested");
+        }
+      })
+    ).rejects.toThrow("still requested");
+    expect(calls).toEqual(["not queued", "wait for completion"]);
+  });
+
+  it("allows cleanup only after the pre-queue run reaches completion", async () => {
+    const wait = vi.fn(async () => {});
+    await quiesceOwnedWorkflowRuns(new Set(["17"]), {
+      readStatus: async () => "requested",
+      cancel: async () =>
+        acceptWorkflowCancellation(
+          {
+            code: 1,
+            stdout: "",
+            stderr:
+              "gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)"
+          },
+          "cancel 17"
+        ),
+      waitUntilCompleted: wait
+    });
+    expect(wait).toHaveBeenCalledWith("17");
+  });
+
+  it("accepts a successful cancellation response", () => {
+    expect(() =>
+      acceptWorkflowCancellation({ code: 0, stdout: "", stderr: "" }, "cancel")
+    ).not.toThrow();
+  });
+
+  it("rejects a timed-out cancellation even with a zero exit code", () => {
+    expect(() =>
+      acceptWorkflowCancellation(
+        { code: 0, stdout: "", stderr: "", timedOut: true },
+        "cancel"
+      )
+    ).toThrow(/cancel/);
+  });
+
+  it.each([
+    ["HTTP 403: cancellation denied", false],
+    ["HTTP 409: a different conflict", false],
+    [
+      "Cannot cancel a workflow run that has not been queued yet. (HTTP 403)",
+      false
+    ],
+    [
+      "Cannot cancel a workflow run that has not been queued yet. (HTTP 409)",
+      true
+    ]
+  ])("rejects cancellation failure %s (timedOut=%s)", (stderr, timedOut) => {
+    expect(() =>
+      acceptWorkflowCancellation(
+        { code: 1, stdout: "", stderr, timedOut },
+        "cancel"
+      )
+    ).toThrow(/cancel/);
   });
 
   it("accepts a cancellation race only after confirming completion", async () => {
@@ -503,7 +552,57 @@ describe("readDeploymentRows", () => {
 
   it("returns an empty list for a listing with no deployments", () => {
     expect(readDeploymentRows({ deployments: [] })).toEqual([]);
+    expect(
+      readDeploymentRows({ deployments: [], environmentDiagnostics: [] })
+    ).toEqual([]);
   });
+
+  it("keeps polling after an environment lookup failure instead of declaring deletion complete", async () => {
+    const responses = [
+      {
+        deployments: [],
+        environmentDiagnostics: [
+          {
+            environment: "radtest-env",
+            kind: "error",
+            message: "Could not identify GitHub deployment 7990692706."
+          }
+        ]
+      },
+      {
+        deployments: [
+          { app: "demo", environment: "radtest-env", status: "deleting" }
+        ]
+      },
+      { deployments: [] }
+    ];
+    const probe = createTolerantProbe(async () =>
+      isDeploymentDeletionSettled(
+        classifyDeploymentDeletion(
+          classifyDeploymentPresence(
+            readDeploymentRows(responses.shift()),
+            "demo",
+            "radtest-env"
+          )
+        )
+      )
+    );
+    expect(await probe.read()).toBeUndefined();
+    expect(probe.lastFailure()).toContain(
+      "Could not identify GitHub deployment"
+    );
+    expect(await probe.read()).toBe(false);
+    expect(await probe.read()).toBe(true);
+  });
+
+  it.each([null, {}, [{ kind: "incomplete" }]])(
+    "rejects malformed or incomplete environment diagnostics %#",
+    (environmentDiagnostics) => {
+      expect(() =>
+        readDeploymentRows({ deployments: [], environmentDiagnostics })
+      ).toThrow(/environment diagnostics/);
+    }
+  );
 
   it.each([
     [null, /must be an object/],
@@ -600,6 +699,102 @@ describe("classifyDeploymentPresence", () => {
   it("does not match the same application in a different environment", () => {
     expect(classifyDeploymentPresence(rows, "demo", "other-env").present).toBe(
       false
+    );
+  });
+});
+
+describe("classifyDeploymentDeletion", () => {
+  const runUrl = "https://example.invalid/run";
+
+  it("settles as deleted once the row is gone", () => {
+    const deletion = classifyDeploymentDeletion({ present: false });
+    expect(deletion).toEqual({ state: "deleted" });
+    expect(isDeploymentDeletionSettled(deletion)).toBe(true);
+  });
+
+  it("settles as failed with the run url when the product reports delete-failed", () => {
+    const deletion = classifyDeploymentDeletion({
+      present: true,
+      status: DELETE_FAILED_STATUS,
+      runUrl
+    });
+    expect(deletion).toEqual({
+      state: "failed",
+      status: "delete-failed",
+      runUrl
+    });
+    expect(isDeploymentDeletionSettled(deletion)).toBe(true);
+  });
+
+  it.each(["deleting", "success", "in_progress", "", "Delete-Failed"])(
+    "keeps waiting while the row reports %j",
+    (status) => {
+      const deletion = classifyDeploymentDeletion({
+        present: true,
+        status,
+        runUrl
+      });
+      expect(deletion).toEqual({ state: "deleting", status });
+      expect(isDeploymentDeletionSettled(deletion)).toBe(false);
+    }
+  );
+});
+
+describe("requireDeploymentDeleted", () => {
+  it("accepts a completed delete", () => {
+    expect(() =>
+      requireDeploymentDeleted({ state: "deleted" }, "demo", "dev")
+    ).not.toThrow();
+  });
+
+  it("fails a delete-failed row with its status and run url", () => {
+    expect(() =>
+      requireDeploymentDeleted(
+        {
+          state: "failed",
+          status: "delete-failed",
+          runUrl: "https://github.com/owner/repo/actions/runs/42"
+        },
+        "demo",
+        "dev"
+      )
+    ).toThrow(
+      'The delete of deployment "demo" in environment "dev" failed: the deployment listing reports status "delete-failed". ' +
+        "Workflow run: https://github.com/owner/repo/actions/runs/42"
+    );
+  });
+
+  it("says so when a failed row carries no run url", () => {
+    expect(() =>
+      requireDeploymentDeleted(
+        { state: "failed", status: "delete-failed", runUrl: "" },
+        "demo",
+        "dev"
+      )
+    ).toThrow(/Workflow run: <the listing reported no run URL>$/);
+  });
+
+  it("refuses a delete that has not settled", () => {
+    expect(() =>
+      requireDeploymentDeleted(
+        { state: "deleting", status: "deleting" },
+        "demo",
+        "dev"
+      )
+    ).toThrow(
+      /had not settled: the deployment listing still reports status "deleting"/
+    );
+  });
+
+  it("names an empty status rather than printing nothing", () => {
+    expect(() =>
+      requireDeploymentDeleted({ state: "deleting", status: "" }, "demo", "dev")
+    ).toThrow(/still reports status "<empty>"/);
+  });
+
+  it("refuses when the listing was never read successfully", () => {
+    expect(() => requireDeploymentDeleted(undefined, "demo", "dev")).toThrow(
+      'The delete of deployment "demo" in environment "dev" was never observed in the deployment listing.'
     );
   });
 });

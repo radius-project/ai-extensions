@@ -45,7 +45,7 @@ resource mysql 'Radius.Data/mySqlDatabases@2025-08-01-preview' = {
   properties: {
     environment: environment
     application: app.id
-    username: 'myadmin'
+    username: 'myadmin'   // default username (see Provisioned service usernames)
     password: password
   }
 }
@@ -114,8 +114,34 @@ resource rabbitmq 'Radius.Messaging/rabbitMQ@2025-08-01-preview' = {
     environment: environment
     application: app.id
     queue: 'orders'          // derived from source (e.g. ORDER_QUEUE_NAME)
-    username: 'myadmin'      // authored broker administrator; consumers authenticate as this same value
+    username: 'myadmin'      // default username (see Provisioned service usernames)
     password: rabbitmqCredentials.id
+  }
+}
+
+resource orderContainer 'Radius.Compute/containers@2025-08-01-preview' = {
+  name: 'order-service'
+  properties: {
+    environment: environment
+    application: app.id
+    containers: {
+      order: {
+        image: orderImage.properties.imageReference
+        env: {
+          ORDER_QUEUE_USERNAME: {
+            value: rabbitmq.properties.username   // read from the broker, never a second literal
+          }
+          ORDER_QUEUE_PASSWORD: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: rabbitmqCredentials.name
+                key: 'password'
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 ```
@@ -196,6 +222,46 @@ resource credentials 'Radius.Security/secrets@2025-08-01-preview' = {
 
 The compiler enforces this for predefined and generated custom types alike: Bicep reports `use-secure-value-for-secure-inputs` for any value it cannot prove secure. Radius emits that finding with no severity, so `validate-bicep.mjs` prints it as a `warning` and still **fails** the build — it is not advisory, and it spends a repair attempt. It is also not optional: turning the rule off in `bicepconfig.json` or suppressing it with a `#disable-next-line` or `#disable-diagnostics` directive does not make the model pass, because `validate-bicep.mjs` fails the compile and names the setting instead (see [bicepconfig.json](../SKILL.md#bicepconfigjson)). The same applies to every rule named in this paragraph. Two related rules apply to the parameter itself. `secure-parameter-default` rejects a hardcoded default on a secure parameter. `secure-secrets-in-params` is a **name** heuristic — it reports that a parameter *may* be a credential "according to its name" — so it has two different repairs: add `@secure()` when the parameter really carries the credential, but rename it when it carries a `Radius.Security/secrets` resource ID instead. Adding `@secure()` to a reference parameter trades this warning for a `secure-parameter-target` failure, because a reference property is not sensitive and must not receive a secure parameter.
 
+## Provisioned service usernames
+
+A data store or broker that Radius provisions is created with the username you give it, such as `username` on `Radius.Data/mySqlDatabases` or `Radius.Messaging/rabbitMQ`. Every consumer must then authenticate as that exact value. The username is not a secret, but getting it wrong fails the same way a wrong password does: the model compiles and deploys, and the application is refused at login.
+
+### Choosing the value
+
+**When a model already exists, keep the username it already has.** This applies to every run that writes over an existing `.radius/app.bicep`, whether the canvas asked for a refresh or the user asked to regenerate. If that model sets `username` on the same resource (same type and `name`), keep that value instead of choosing one with the rules below. Azure and AWS do not allow renaming a database's administrator login, so a changed username fails the next deploy against the existing server. If the user asks to change it, keep the existing value, tell them the change may require replacing the service, and change it only after they confirm. Still trace every consumer: re-bind each one to the kept value as [One username, one source](#one-username-one-source) requires, and if rule 3 below finds a consumer that fixes a different literal, stop and report the conflict instead of changing either one.
+
+For a new resource, use `myadmin` unless the user asks for a username or the application fixes one. To decide, trace every consumer: find the username its authentication call receives (or the user part of its URI) and follow it back through the checked-in source. Then apply these rules to the resource as a whole:
+
+1. **The user asks for a username.** Use it. Compose, `.env`, Helm, and Kubernetes files are not a request.
+2. **The trace reaches something a container can set:** an environment variable (even with a fallback such as `process.env.QUEUE_USER || 'guest'`), a command-line argument, or a framework setting that environment variables override, such as ASP.NET Core `RabbitMQ__UserName` or Spring Boot `SPRING_RABBITMQ_USERNAME`. If the read can't be traced, for example inside a prebuilt library, the environment variable the selected profile sets counts; if the profile sets none either, stop and report that the username source could not be found. Use `myadmin`, and on each consumer set the input that consumer's trace reached: its environment variable, command-line argument, or framework setting.
+3. **The trace ends at a literal nothing can override:** a string in the connection code, or a checked-in config file read with no environment override. The application fixes this login. Use that exact value. If the type's schema description or the [Azure provider value rules](azure-provider-value-rules.md) for the selected Recipe rule it out, such as RabbitMQ `guest`, which works only over loopback, stop and report the conflict. Do not rename it.
+
+When one consumer's trace ends at a fixed literal (rule 3), the resource uses that literal, and every other consumer's variable is set to it. Stop and report the conflict when two consumers fix different literals, or when the user asks for a username that differs from a fixed literal.
+
+| What the authentication call receives                                              | Rule | Username                                  |
+|------------------------------------------------------------------------------------|------|-------------------------------------------|
+| `process.env.ORDER_QUEUE_USERNAME`, which Compose sets to `username`               | 2    | `myadmin`; set `ORDER_QUEUE_USERNAME`     |
+| `process.env.QUEUE_USER \|\| 'guest'`                                              | 2    | `myadmin`; set `QUEUE_USER`               |
+| `builder.Configuration["RabbitMQ:UserName"]`; `appsettings.json` sets `shop`       | 2    | `myadmin`; set `RabbitMQ__UserName`       |
+| Read inside a prebuilt library; Compose sets `QUEUE_USER=orders`                   | 2    | `myadmin`; set `QUEUE_USER`               |
+| `amqp.connect('amqp://shop:' + password + '@' + host)`                             | 3    | `shop`                                    |
+| `amqp.connect('amqp://guest:guest@' + host)`                                       | 3    | stop and report: schema rules out `guest` |
+| `config['queue']['user']` from a checked-in `config.ini`, with no environment read | 3    | the value in `config.ini`                 |
+
+`myadmin` fits the Azure PostgreSQL, MySQL, and SQL username rules and avoids `guest`, which RabbitMQ restricts to loopback connections. Record the rule and the file and line the trace ended at in the requirement ledger, so a regeneration reaches the same answer. Do not add a username to a type whose schema defines none.
+
+### One username, one source
+
+Write the username once and give every consumer that same value. Two copies that happen to match today are not a binding: nothing checks that they stay equal.
+
+- When the schema documents the username as readable by consumers, as `Radius.Messaging/rabbitMQ` does ("exposed as a read-only connection value"), bind each consumer's native setting to `<resource>.properties.username`, as `ORDER_QUEUE_USERNAME` does in the [RabbitMQ example](#the-same-property-name-the-opposite-form). When the application reads the generated connection variable (`CONNECTION_<CONNECTION>_USERNAME`) instead, the connection supplies it.
+- Otherwise, declare the value once as `var <resourceSymbolicName>Username` (for example `var mysqlDbUsername = 'myadmin'`), assign that `var` to the resource's `username`, and bind every consumer to the same `var`. Place it with the other `var` declarations in the order [Deterministic output](../SKILL.md#deterministic-output) sets.
+- Always set `username` on the resource when a consumer reads it. Do not rely on a schema default such as RabbitMQ's `radius`: the consumer's binding must name a value the model states.
+- Give consumers the username through plain `env.value`, never through a copy in an authored Secret. A Secret value comes from its own `@secure()` parameter, so the two could differ. If the application can read the username only from a Secret, report it and stop.
+- When the schema takes the username from an authored Secret instead of a resource property, that Secret is the one source. Its value is a deploy-time `@secure()` input with no default that the deployer supplies, so the rules in [Choosing the value](#choosing-the-value) do not apply. Consumers read it through `secretKeyRef` with the same data key, and nothing else authors the username. If a consumer cannot read that Secret, for example because its username is a fixed literal, stop and report it.
+
+`validate-bicep.mjs` reports a consumer that repeats a resource's username as `username-copy`. It checks only container variables whose name contains `user` or `login`, and only string literals and `var` references in the same template, so a clean result does not prove every consumer is bound to one source.
+
 ## Recipe-generated secret results
 
 Some Recipes generate sensitive values such as access keys, URLs, or connection strings through `result.secrets`. Their contract varies:
@@ -240,7 +306,7 @@ If the exact contract cannot deliver a required secret by reference, report the 
 Applications often require one URL or config value that embeds a secret. Bicep interpolation would materialize the combined value before the container starts, so prefer runtime composition:
 
 1. Bind the secret into a helper environment variable: through an authored-secret connection for a developer-supplied credential, through a producer connection for a Recipe-generated standard `CONNECTION_*` variable, or through `secretKeyRef` from `<producer>.properties.secrets.name` for an explicit custom Kubernetes environment name.
-2. Bind nonsecret host, port, database, and username values from verified outputs or literals.
+2. Bind nonsecret host, port, and database values from verified outputs or literals. Bind a username the way [One username, one source](#one-username-one-source) requires, never as a separate literal.
 3. Make sure the helper actually reaches the container's environment before the value that reads it. Authoring order does not decide this — see below.
 4. Compose the final app-native value in the container runtime or let the application construct it. The final key and syntax must exactly match the selected pinned-source contract.
 
@@ -296,7 +362,7 @@ If neither path exists, report the schema/application contract gap and do not em
 
 A resource type being available does not prove its credential fits the client. Before wiring any dependency that authenticates, resolve both sides:
 
-- **What the contract exposes.** Use the batched resolver's exact `resources[].schema` for nonsecret read-only outputs and managed-secret metadata. Then inspect the selected Recipe that maps those values. Use `resources[].recipe.definition` for the managed-default Azure profile; when explicit target evidence selects an override, inspect that exact target Recipe instead. Prove target-Environment registration separately. `host` and `port` are an address, not a credential.
+- **What the contract exposes.** Use the batched resolver's exact `resources[].schema` for nonsecret read-only outputs and managed-secret metadata. Then inspect the selected Recipe that maps those values. Use `resources[].recipe.definition`, `packDefinition`, and the available `implementation.template` for the managed-default Azure profile; registration alone does not establish credentials. When explicit target evidence selects an override, inspect that exact target Recipe instead. Target-Environment registration is deployment readiness, not authoring evidence, unless the user named that Environment or supplied its contract. `host` and `port` are an address, not a credential.
 - **What the application consumes.** The exact native key and the exact value format the pinned client parses. Record literal examples from the selected manifest, chart, Compose file, or configuration alongside the source read and client constructor. A configured `host:port` value proves an address shape; do not replace it directly with a Recipe `url` or `connectionString` unless their aggregate syntax matches. A package name without a checked-in consumer is not evidence, but an exact pinned dependency plus the checked-in call site that passes the value to that client's configuration API identifies the parser contract and permits using that client's documented syntax. Combine that evidence with checked-in parser code, selected-profile literals, and the selected Recipe's auth and output mappings.
 
 Trace every app-native environment or configuration value from the source read to the API that consumes it. Determine the exact syntax that parser accepts, including separators, option names, encoding, TLS flags, and whether it expects one aggregate value or discrete fields. Bind a Recipe output directly only when it matches that exact format. If it does not, inspect schema-declared parts and compose the native value only through a safe runtime path already supported by the checked-in application or pinned image. A matching variable name, string type, or protocol does not prove compatibility; when no proven conversion exists, report the gap and stop before publishing the model.
@@ -309,7 +375,7 @@ First look for a direct match: aggregate to aggregate or part to part. If an agg
 
 ### The Recipe decides whether there is a credential
 
-Managed-secret metadata on a type says an aggregate output may carry a credential, not that one exists: a Recipe can map that same key to an unauthenticated value. The selected exact Recipe establishes whether the backend requires a credential and what the value's syntax is. Perform this check before authoring. For the managed-default Azure profile, inspect `resources[].recipe.definition` from the resolver without following its provenance links. For an override selected by explicit target evidence, inspect that exact Recipe from the supplied modeling context or target repository. Target-Environment registration is a separate requirement that must match the selected Recipe; do not defer the credential-shape check until registration or deployment readiness.
+Managed-secret metadata on a type says an aggregate output may carry a credential, not that one exists: a Recipe can map that same key to an unauthenticated value. The selected exact Recipe establishes whether the backend requires a credential and what the value's syntax is. Perform this check before authoring. For the managed-default Azure profile, inspect `resources[].recipe.definition` together with `packDefinition` and the available digest-identified `implementation.template` from the resolver without following their provenance links. For an override selected by explicit target evidence, inspect that exact Recipe from the supplied modeling context or target repository. Target-Environment registration is a separate deployment-readiness check that must match the selected Recipe when an Environment is named; do not defer the credential-shape check until registration or deployment readiness.
 
 - **The Recipe generates a credential.** Bind it. Inspect every credential representation the Recipe exposes. If the client cannot consume one directly, use schema-declared discrete outputs for safe client-native composition or a proven runtime decomposition path. If none exists, report the gap; never fall back to wiring `host`/`port` alone. That yields a model that deploys and silently cannot authenticate, the worst available outcome, because neither the model nor the deploy says the credential was dropped.
 - **The Recipe provably generates no credential.** Address-only wiring is complete for that Environment, since there is nothing to drop. Say so in the reply: name the Recipe and state that a Recipe generating a credential would require rewiring.
@@ -337,7 +403,7 @@ Establish that from the pinned image itself, not from its base's reputation: a `
 
 When neither shape matches and no proven decomposition path exists, this is a verified incompatibility: stop before the origin record and do not publish the run. Report, in the user's terms:
 
-- the resource type and API version, the Recipe it resolves to in the target Environment, and the credential keys that Recipe actually exposes;
+- the resource type and API version, the selected Recipe it resolves to, and the credential keys that Recipe actually exposes;
 - the app-native key that needs a different shape, the source file and line that reads it, and the format that client accepts;
 - why runtime decomposition is unavailable — naming the pinned image and what it lacks when that is the reason; and
 - what would unblock it: the application consuming the exposed shape, or a Recipe/schema that exposes the values the client needs.
@@ -355,6 +421,7 @@ Do not return the definition as deployable with the dependency unwired, silently
 - No authored secret `data.value` references a recipe resource output or guessed convenience property.
 - No authored secret `data.value` interpolates an aggregate credential-bearing URL/config.
 - No secret is hardcoded, assumed URL-safe, or assumed to appear in generic connection variables.
+- Every consumer of a provisioned service username reads it from one source, in one of the forms [One username, one source](#one-username-one-source) allows: `<resource>.properties.username`, the generated `CONNECTION_<CONNECTION>_USERNAME`, one shared `var`, or the schema's authored Secret through `secretKeyRef`. No consumer has its own copy.
 - An explicit `env` entry takes precedence over a generated connection variable of the same name. `disableDefaultEnvVars: true` suppresses all generated variables for that connection, so it is absent whenever the workload relies on a generated secret-backed value.
 - A managed `result.secrets` reference wins over an ordinary generated connection value with the same normalized name; Secret-derived keys that normalize to the same uppercase variable name fail validation.
 - `properties.secrets.name` remains the public Kubernetes Secret name for Recipe outputs; connections use the producer resource ID instead.

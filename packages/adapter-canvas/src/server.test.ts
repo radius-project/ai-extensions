@@ -1,5 +1,7 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
+import * as gh from "./gh.js";
 import {
+  assertSetupExecutionActive,
   remediationView,
   DEPLOY_RAD_COMMANDS_STEP as CORE_DEPLOY_RAD_COMMANDS_STEP
 } from "@radius-project/core";
@@ -23,13 +25,12 @@ import {
   canReuseModeledGraph,
   DEPLOY_RAD_COMMANDS_STEP,
   deleteNewlyCreatedGitHubEnvironment,
-  deploymentStatusBlocksMutation,
   DEPLOYMENT_MUTATION_LEASE_MS,
   deployHandoffStatus,
   DEPLOY_HANDOFF_MAX_ATTEMPTS,
   DEPLOY_HANDOFF_RETRY_DELAY_MS,
   endChildInput,
-  ensureServicePrincipal,
+  ensureServicePrincipal as ensureServicePrincipalWithClock,
   finalizeSetupFailure,
   graphDefinitionHash,
   isCrossSiteMutation,
@@ -51,7 +52,6 @@ import {
   resolveDeploymentEnvironment,
   resolveDeployStatus,
   resolveDeployRepairLoop,
-  onEnvironmentTasksSettled,
   setDeployRepairHandoff,
   triggerDeployRepairHandoff,
   setDeployFailureNotice,
@@ -64,7 +64,9 @@ import {
   DEPLOY_RUN_UNCONFIRMED_KIND,
   preflightRepoAdmin
 } from "./server.js";
-import { DEPLOY_REPAIR_ATTEMPT_CAP } from "./runtime/hooks.js";
+import { createEnvironmentExecutionOwner } from "./runtime/environment-execution-owner.js";
+import { createEnvironmentAccountContext } from "./runtime/environment-account-context.js";
+import { DEPLOY_REPAIR_ATTEMPT_CAP } from "@radius-project/core";
 import { gitHubAppAccessProbePaths } from "./github-app-installation.js";
 import {
   createOperation,
@@ -554,6 +556,20 @@ function newAzureOp() {
 }
 
 describe("ensureServicePrincipal", () => {
+  const ensureServicePrincipal: typeof ensureServicePrincipalWithClock = (
+    clientId,
+    runAz,
+    recovery,
+    beforeCreate,
+    sleep = async () => {}
+  ) =>
+    ensureServicePrincipalWithClock(
+      clientId,
+      runAz,
+      recovery,
+      beforeCreate,
+      sleep
+    );
   it("reuses an existing Service Principal without creating a new one", async () => {
     const calls: string[][] = [];
     const result = await ensureServicePrincipal("app-1", async (args) => {
@@ -602,6 +618,49 @@ describe("ensureServicePrincipal", () => {
   // before: this operation may have made it and crashed before the ledger
   // caught up. Reading that as pre-existing leaves it behind at rollback.
   describe("a principal found again after a crash", () => {
+    it("does not send a principal create after shutdown during intent persistence", async () => {
+      const operation = createOperation({ operationId: "held-principal" });
+      let stopped = false;
+      let entered = () => {};
+      let release = () => {};
+      const prepared = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const statuses: string[] = [];
+      const run = vi.fn(async () => ({
+        code: 1,
+        stdout: "",
+        stderr: "Request_ResourceNotFound"
+      }));
+      const pending = ensureServicePrincipal("app-1", run, {
+        operation,
+        isStopped: () => stopped,
+        persist: async () => {
+          const status = operation.providerRecovery.mutations.at(-1)?.status;
+          statuses.push(String(status));
+          if (status === "prepared") {
+            entered();
+            await gate;
+          }
+        }
+      });
+      const rejected = expect(pending).rejects.toMatchObject({
+        code: "setup-execution-interrupted"
+      });
+      await prepared;
+      stopped = true;
+      release();
+      await rejected;
+      expect(run).toHaveBeenCalledOnce();
+      expect(statuses).toEqual(["prepared", "not_applied"]);
+      expect(operation.setupArtifacts.servicePrincipal.state).toBe(
+        "not_started"
+      );
+    });
+
     const NOT_FOUND = {
       code: 1,
       stdout: "",
@@ -630,7 +689,7 @@ describe("ensureServicePrincipal", () => {
               { code: 0, stdout: createStdout, stderr: "" }
             );
         },
-        { operation, persist: async () => {} }
+        { isStopped: () => false, operation, persist: async () => {} }
       );
       return operation;
     }
@@ -644,6 +703,7 @@ describe("ensureServicePrincipal", () => {
           return { code: 0, stdout: `${objectId}\n`, stderr: "" };
         },
         {
+          isStopped: () => false,
           operation: operation as object & { operationId: string },
           persist: async () => {}
         }
@@ -889,7 +949,7 @@ describe("ensureServicePrincipal", () => {
       const operation = createOperation({ operationId: "op_sp" });
       return {
         operation,
-        port: { operation, persist: async () => {} }
+        port: { operation, persist: async () => {}, isStopped: () => false }
       };
     }
 
@@ -898,6 +958,380 @@ describe("ensureServicePrincipal", () => {
       stdout: "",
       stderr: "Request_ResourceNotFound: Resource 'app-1' does not exist"
     };
+
+    it.each([1, 5])(
+      "waits through %i stale absence reads without repeating an uncertain create",
+      async (staleReads) => {
+        const { operation, port } = recovery();
+        let creates = 0;
+        let readsAfterCreate = 0;
+        const sleep = vi.fn(async () => {});
+        const result = await ensureServicePrincipal(
+          "app-1",
+          async (args) => {
+            if (args[2] === "create") {
+              creates += 1;
+              return { code: 1, stderr: "HTTP 503: Service Unavailable" };
+            }
+            if (creates === 0 || readsAfterCreate++ < staleReads) return absent;
+            return { code: 0, stdout: "sp-object-1" };
+          },
+          port,
+          async () => true,
+          sleep
+        );
+
+        expect(result).toMatchObject({
+          ok: true,
+          state: "created_candidate",
+          origin: "unknown",
+          objectId: "sp-object-1"
+        });
+        expect(creates).toBe(1);
+        expect(sleep.mock.calls).toEqual(
+          Array.from({ length: staleReads }, (_, index) => [2000 * (index + 1)])
+        );
+        expect(operation.providerRecovery.mutations[0].status).toBe(
+          "confirmed"
+        );
+      }
+    );
+
+    it.each([
+      { code: 1, stderr: "HTTP 503: Service Unavailable" },
+      { code: 1, stderr: "HTTP 429: Too Many Requests\nRetry-After: 1" },
+      { code: 0, stdout: "untrusted-object", timedOut: true }
+    ])(
+      "retries temporary reconciliation read failures: %j",
+      async (failure) => {
+        const { port } = recovery();
+        let calls = 0;
+        const sleep = vi.fn(async () => {});
+
+        const result = await ensureServicePrincipal(
+          "app-1",
+          async () => {
+            calls += 1;
+            if (calls === 1) return absent;
+            if (calls === 2) return { code: 1, stderr: "HTTP 503" };
+            if (calls === 3) return failure;
+            return { code: 0, stdout: "sp-object-1" };
+          },
+          port,
+          async () => true,
+          sleep
+        );
+
+        expect(result).toMatchObject({ ok: true, objectId: "sp-object-1" });
+        expect(calls).toBe(4);
+        expect(sleep).toHaveBeenCalledOnce();
+      }
+    );
+
+    it.each([
+      "Request_ResourceNotFound: Application is not visible yet.",
+      "Directory_ObjectNotFound: Application is not visible yet.",
+      "HTTP 429: Too Many Requests\nRetry-After: 1"
+    ])("retries a definite temporary create rejection: %s", async (stderr) => {
+      const { operation, port } = recovery();
+      const sleep = vi.fn(async () => {});
+      let creates = 0;
+      const persisted: string[] = [];
+      port.persist = async () => {
+        persisted.push(
+          operation.providerRecovery.mutations[0]?.status || "missing"
+        );
+      };
+
+      const result = await ensureServicePrincipal(
+        "app-1",
+        async (args) => {
+          if (args[2] === "show") return absent;
+          creates += 1;
+          return creates === 1 ?
+              { code: 1, stderr }
+            : { code: 0, stdout: JSON.stringify({ id: "sp-object-1" }) };
+        },
+        port,
+        async () => true,
+        sleep
+      );
+
+      expect(result).toMatchObject({
+        ok: true,
+        state: "created",
+        origin: "this_operation"
+      });
+      expect(creates).toBe(2);
+      expect(persisted).toEqual([
+        "prepared",
+        "not_applied",
+        "prepared",
+        "confirmed"
+      ]);
+      expect(sleep).toHaveBeenCalledOnce();
+    });
+
+    it("reads a rejection from stdout when stderr is blank", async () => {
+      const { port } = recovery();
+      const sleep = vi.fn(async () => {});
+      let creates = 0;
+
+      const retried = await ensureServicePrincipal(
+        "app-1",
+        async (args) => {
+          if (args[2] === "show") return absent;
+          creates += 1;
+          return creates === 1 ?
+              {
+                code: 1,
+                stderr: " \n",
+                stdout: "HTTP 429: Too Many Requests\nRetry-After: 1"
+              }
+            : { code: 0, stdout: JSON.stringify({ id: "sp-object-1" }) };
+        },
+        port,
+        async () => true,
+        sleep
+      );
+
+      expect(retried).toMatchObject({ ok: true, state: "created" });
+      expect(creates).toBe(2);
+
+      const denied = await ensureServicePrincipal(
+        "app-2",
+        async (args) =>
+          args[2] === "show" ?
+            absent
+          : { code: 1, stderr: " \n", stdout: "HTTP 403: Forbidden" },
+        recovery().port,
+        async () => true,
+        sleep
+      );
+
+      expect(denied).toEqual({ ok: false, stderr: "HTTP 403: Forbidden" });
+    });
+
+    it("bounds definite rejection retries and preserves the final provider error", async () => {
+      const { operation, port } = recovery();
+      let creates = 0;
+      const sleep = vi.fn(async () => {});
+
+      const result = await ensureServicePrincipal(
+        "app-1",
+        async (args) => {
+          if (args[2] === "show") return absent;
+          creates += 1;
+          return {
+            code: 1,
+            stderr: `Request_ResourceNotFound: attempt ${creates}`
+          };
+        },
+        port,
+        async () => true,
+        sleep
+      );
+
+      expect(result).toEqual({
+        ok: false,
+        stderr: "Request_ResourceNotFound: attempt 6"
+      });
+      expect(creates).toBe(6);
+      expect(sleep.mock.calls).toEqual([
+        [2000],
+        [4000],
+        [6000],
+        [8000],
+        [10000]
+      ]);
+      expect(operation.providerRecovery.mutations[0].status).toBe(
+        "not_applied"
+      );
+    });
+
+    it.each([
+      "Authorization_RequestDenied: Application does not exist or cannot be accessed.",
+      "HTTP 403: Forbidden",
+      "Request_BadRequest: Invalid request.",
+      "HTTP 429: Too Many Requests\nRetry-After: 60"
+    ])(
+      "does not retry a permanent refusal or excessive delay: %s",
+      async (stderr) => {
+        const { port } = recovery();
+        let creates = 0;
+        const sleep = vi.fn(async () => {});
+
+        const result = await ensureServicePrincipal(
+          "app-1",
+          async (args) => {
+            if (args[2] === "show") return absent;
+            creates += 1;
+            return { code: 1, stderr };
+          },
+          port,
+          async () => true,
+          sleep
+        );
+
+        expect(result).toEqual({ ok: false, stderr });
+        expect(creates).toBe(1);
+        expect(sleep).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each(["before-backoff", "after-backoff"])(
+      "honors Stop %s without another create",
+      async (boundary) => {
+        const { port } = recovery();
+        let creates = 0;
+        let slept = false;
+        const sleep = vi.fn(async () => {
+          slept = true;
+        });
+
+        const result = await ensureServicePrincipal(
+          "app-1",
+          async (args) => {
+            if (args[2] === "show") return absent;
+            creates += 1;
+            return absent;
+          },
+          port,
+          async () => creates === 0 || (boundary === "after-backoff" && !slept),
+          sleep
+        );
+
+        expect(result).toEqual({ ok: false, stopped: true });
+        expect(creates).toBe(1);
+        expect(sleep).toHaveBeenCalledTimes(
+          boundary === "before-backoff" ? 0 : 1
+        );
+      }
+    );
+
+    it("keeps absence unresolved across restarts and eventually requires manual review", async () => {
+      const { operation, port } = recovery();
+      let creates = 0;
+      const runAz = vi.fn(async (args: string[]) => {
+        if (args[2] === "create") {
+          creates += 1;
+          return { code: 1, stderr: "HTTP 503" };
+        }
+        return absent;
+      });
+      let current = operation;
+      for (let attempt = 1; attempt <= 12; attempt++) {
+        await expect(
+          ensureServicePrincipal("app-1", runAz, {
+            ...port,
+            operation: current
+          })
+        ).rejects.toMatchObject({
+          code:
+            attempt === 12 ?
+              "provider-mutation-manual-required"
+            : "provider-mutation-outcome-unknown"
+        });
+        current = fromPersistedOperation(toPersistedOperation(current));
+      }
+      expect(creates).toBe(1);
+      expect(current.providerRecovery.mutations[0]).toMatchObject({
+        status: "manual_required",
+        reconcileAttempts: 12
+      });
+    });
+
+    it("does not wait longer than the read retry budget permits", async () => {
+      const { operation, port } = recovery();
+      let calls = 0;
+      const sleep = vi.fn(async () => {});
+      await expect(
+        ensureServicePrincipal(
+          "app-1",
+          async () => {
+            calls += 1;
+            if (calls === 1) return absent;
+            return {
+              code: 1,
+              stderr: "HTTP 503: Service Unavailable\nRetry-After: 60"
+            };
+          },
+          port,
+          async () => true,
+          sleep
+        )
+      ).rejects.toMatchObject({ code: "provider-mutation-outcome-unknown" });
+      expect(calls).toBe(3);
+      expect(sleep).not.toHaveBeenCalled();
+      expect(operation.providerRecovery.mutations[0].status).toBe(
+        "outcome_unknown"
+      );
+    });
+
+    it("honors Stop at the journal boundary before sending the create", async () => {
+      const { operation, port } = recovery();
+      port.persist = async () => {
+        requestStop(operation);
+      };
+      const runAz = vi.fn(async () => absent);
+      let checks = 0;
+      const result = await ensureServicePrincipal(
+        "app-1",
+        runAz,
+        port,
+        async () => ++checks === 1
+      );
+      expect(result).toEqual({ ok: false, stopped: true });
+      expect(runAz).toHaveBeenCalledOnce();
+      expect(runAz.mock.calls[0]).toEqual([
+        ["ad", "sp", "show", "--id", "app-1", "--query", "id", "-o", "tsv"]
+      ]);
+    });
+
+    it("keeps a read with no provider detail unresolved with a useful error", async () => {
+      const { port } = recovery();
+      let calls = 0;
+      await expect(
+        ensureServicePrincipal(
+          "app-1",
+          async () => {
+            calls += 1;
+            if (calls === 1) return absent;
+            return { code: 1, stdout: "", stderr: "" };
+          },
+          port
+        )
+      ).rejects.toMatchObject({
+        code: "provider-mutation-outcome-unknown",
+        message: expect.stringContaining(
+          "The Service Principal state could not be read."
+        )
+      });
+      expect(calls).toBe(3);
+    });
+
+    it("uses a definite rejection on stdout for bounded retries", async () => {
+      const { port } = recovery();
+      let creates = 0;
+      const result = await ensureServicePrincipal(
+        "app-1",
+        async (args) => {
+          if (args[2] === "show") return absent;
+          creates += 1;
+          return {
+            code: 1,
+            stdout:
+              creates === 1 ?
+                "HTTP 429: Too Many Requests"
+              : "HTTP 403: Forbidden",
+            stderr: ""
+          };
+        },
+        port
+      );
+      expect(creates).toBe(2);
+      expect(result).toEqual({ ok: false, stderr: "HTTP 403: Forbidden" });
+    });
 
     it("records the create before issuing it and confirms it afterwards", async () => {
       const { operation, port } = recovery();
@@ -1007,22 +1441,81 @@ describe("ensureServicePrincipal", () => {
       );
     });
 
-    it("settles as not applied when Entra proves no principal exists", async () => {
+    it("keeps a timed-out create unknown when bounded reads still find no principal", async () => {
       const { operation, port } = recovery();
 
-      const result = await ensureServicePrincipal(
-        "app-1",
-        async (args) =>
-          args[2] === "create" ?
-            { code: 1, stdout: "", stderr: "", timedOut: true }
-          : absent,
-        port
+      await expect(
+        ensureServicePrincipal(
+          "app-1",
+          async (args) =>
+            args[2] === "create" ?
+              { code: 1, stdout: "", stderr: "", timedOut: true }
+            : absent,
+          port
+        )
+      ).rejects.toMatchObject({
+        code: "provider-mutation-outcome-unknown",
+        message: expect.stringContaining(
+          "Provider command exit code: 1 (timed out)."
+        )
+      });
+      expect(operation.providerRecovery.mutations[0].status).toBe(
+        "outcome_unknown"
+      );
+    });
+
+    it("reports the original redacted create failure after Entra finds no principal", async () => {
+      const { operation, port } = recovery();
+      const runAz = vi.fn(async (args: string[]) =>
+        args[2] === "create" ?
+          {
+            code: 1,
+            stdout: "Request reached the directory.",
+            stderr: "HTTP 503: Service Unavailable; password=fixture-value"
+          }
+        : absent
       );
 
-      expect(result.ok).toBe(false);
-      expect(operation.providerRecovery.mutations[0].status).toBe(
-        "not_applied"
-      );
+      await expect(
+        ensureServicePrincipal("app-1", runAz, port)
+      ).rejects.toMatchObject({
+        code: "provider-mutation-outcome-unknown",
+        message: expect.stringContaining(
+          "Provider command exit code: 1.\nHTTP 503: Service Unavailable; password=[REDACTED]\nRequest reached the directory."
+        )
+      });
+      expect(runAz.mock.calls.map(([args]) => args[2])).toEqual([
+        "show",
+        "create",
+        "show",
+        "show",
+        "show",
+        "show",
+        "show",
+        "show"
+      ]);
+      expect(JSON.stringify(operation)).not.toContain("fixture-value");
+    });
+
+    it("keeps an interrupted legacy create unresolved without issuing another write", async () => {
+      const { operation, port } = recovery();
+      prepareProviderMutation(operation, {
+        kind: "azure_service_principal.create",
+        target: "app-1"
+      });
+      const runAz = vi.fn(async (args: string[]) => {
+        if (args[2] !== "show") {
+          throw new Error("An interrupted create must not be repeated.");
+        }
+        return absent;
+      });
+
+      await expect(
+        ensureServicePrincipal("app-1", runAz, port)
+      ).rejects.toMatchObject({
+        code: "provider-mutation-outcome-unknown"
+      });
+      expect(runAz).toHaveBeenCalledTimes(7);
     });
 
     it("refuses to create a principal once reconciliation demanded a rollback", async () => {
@@ -1835,6 +2328,22 @@ function answersFederatedCredentialIdentity(
 }
 
 describe("cleanupAzureSetupArtifacts", () => {
+  it("refuses to start an Azure cleanup pass after shutdown", async () => {
+    const op = newAzureOp();
+    recordAzureApp(op, { state: "created", appId: "app-1" });
+    const before = JSON.stringify(op);
+    const runAz = vi.fn(async () => {
+      throw new Error("Unexpected Azure cleanup");
+    });
+    expect(
+      await cleanupAzureSetupArtifacts(op, { runAz, isStopped: () => true })
+    ).toMatchObject({
+      state: "interrupted",
+      results: []
+    });
+    expect(runAz).not.toHaveBeenCalled();
+    expect(JSON.stringify(op)).toBe(before);
+  });
   it("removes a Service Principal this operation added to somebody else's app", async () => {
     const op = newAzureOp();
     // The customer already had the App Registration; Radius only added the
@@ -2949,6 +3458,29 @@ describe("cleanupAzureSetupArtifacts", () => {
 });
 
 describe("cleanupGitHubEnvironmentArtifact", () => {
+  it("refuses to start an environment cleanup pass after shutdown", async () => {
+    const op = newAzureOp();
+    recordGitHubEnvironment(op, {
+      state: "created",
+      repo: "octo/app",
+      name: "dev",
+      providerId: "env-1"
+    });
+    const before = JSON.stringify(op);
+    const run = vi.fn(async () => {
+      throw new Error("Unexpected GitHub cleanup");
+    });
+    expect(
+      await cleanupGitHubEnvironmentArtifact(op, {
+        attempt: 1,
+        runDeleteEnvironment: run,
+        readEnvironment: run,
+        isStopped: () => true
+      })
+    ).toMatchObject({ interrupted: true, attempted: false, results: [] });
+    expect(run).not.toHaveBeenCalled();
+    expect(JSON.stringify(op)).toBe(before);
+  });
   it("deletes an environment this attempt proved it created and records it as gone", async () => {
     const op = newAzureOp();
     recordGitHubEnvironment(op, {
@@ -4551,22 +5083,6 @@ describe("isCrossSiteMutation", () => {
   });
 });
 
-describe("deploymentStatusBlocksMutation", () => {
-  it.each(["pending", "in_progress", "deleting"])(
-    "blocks the non-terminal status %s",
-    (status) => {
-      expect(deploymentStatusBlocksMutation(status)).toBe(true);
-    }
-  );
-
-  it.each(["success", "failed", "unknown", "", undefined])(
-    "allows the terminal status %s",
-    (status) => {
-      expect(deploymentStatusBlocksMutation(status)).toBe(false);
-    }
-  );
-});
-
 describe("deployment mutation reservations", () => {
   it("allows one mutation at a time and releases its owner", () => {
     const state: CanvasState = {};
@@ -5997,6 +6513,7 @@ describe("environment deletion session reporting coordinator", () => {
       persistedFailures.push(structuredClone(operation.failure));
     });
     const log = vi.fn();
+    const executionOwner = createEnvironmentExecutionOwner();
     const coordinator = createInstanceRequestCoordinator(
       instanceId,
       () => "http://127.0.0.1:0",
@@ -6004,6 +6521,15 @@ describe("environment deletion session reporting coordinator", () => {
         deleteRadiusEnvironment: vi.fn(async () => ({
           outcome: "deleted" as const
         })),
+        removeAwsDeployIdentityLock: async () => {
+          throw new Error("Unexpected lock removal");
+        },
+        removeAwsEnvironmentAccess: async () => {
+          throw new Error("unexpected AWS role cleanup");
+        },
+        readRepositoryId: async () => {
+          throw new Error("unexpected repository read");
+        },
         runAz: vi.fn(async () => ({ code: 0, stdout: "", stderr: "" })),
         readAzureIdentity: vi.fn(async () => ({
           tenantId: "tenant-1",
@@ -6023,11 +6549,49 @@ describe("environment deletion session reporting coordinator", () => {
         errorMessage: (error) =>
           error instanceof Error ? error.message : String(error),
         log
+      },
+      {
+        awsEnabled: false,
+        awsEnvironmentAccess: {
+          setup: async () => {
+            throw new Error("unexpected AWS setup");
+          },
+          release: async () => {
+            throw new Error("unexpected AWS lock release");
+          },
+          rollback: async () => {
+            throw new Error("unexpected AWS rollback");
+          }
+        },
+        executionOwner,
+        accountContext: createEnvironmentAccountContext("runtime", {
+          createReadOnlyExecutor: async () => {
+            throw new Error("Unexpected account read during deletion");
+          },
+          withSelectedAccount: async () => {
+            throw new Error("Unexpected account lease during deletion");
+          }
+        }),
+        setupServices: {
+          authorizeAzure: async () => {
+            throw new Error("Unexpected Azure setup during deletion");
+          },
+          configureEnvironment: async () => {
+            throw new Error("Unexpected configuration during deletion");
+          }
+        },
+        verificationStatus: async () => {
+          throw new Error("Unexpected verification during deletion");
+        },
+        operationControl: async () => {
+          throw new Error("Unexpected setup control during deletion");
+        },
+        servers: new Map()
       }
     );
     const settled = new Promise<void>((resolve) => {
       let stop = (): void => {};
-      stop = onEnvironmentTasksSettled(instanceId, () => {
+      stop = executionOwner.onEnvironmentTasksSettled(instanceId, () => {
         stop();
         resolve();
       });
@@ -6255,6 +6819,60 @@ describe("deploy failures that may leave a run in flight", () => {
 });
 
 describe("GitHub App repository preflight", () => {
+  it.each([false, true])(
+    "retains ambient fallback identity behavior with optional shutdown guard (stopped=%s)",
+    async (stopDuringIdentity) => {
+      let stopped = false;
+      const read = vi
+        .spyOn(gh, "ghApiJson")
+        .mockImplementation(async (path) => {
+          if (path === "user")
+            return { ok: false, status: 401, json: null, text: "", stderr: "" };
+          expect(path).toBe("repos/octo/app");
+          return {
+            ok: true,
+            status: 200,
+            json: { permissions: { admin: true } },
+            text: "",
+            stderr: ""
+          };
+        });
+      vi.spyOn(gh, "getGitHubIdentity").mockImplementation(async () => {
+        stopped = stopDuringIdentity;
+        return {
+          actingLogin: "fixture-user",
+          displayLogin: "fixture-user",
+          mismatch: false,
+          actingHasWorkflow: true,
+          actingHasPackages: true,
+          packagesLogin: "fixture-user",
+          packagesHasWrite: true,
+          packagesCredentialSource: "keyring",
+          reason: "",
+          accounts: []
+        };
+      });
+      try {
+        const pending = preflightRepoAdmin(
+          "octo/app",
+          undefined,
+          undefined,
+          stopDuringIdentity ?
+            () => assertSetupExecutionActive(() => stopped)
+          : undefined
+        );
+        if (stopDuringIdentity)
+          await expect(pending).rejects.toMatchObject({
+            code: "setup-execution-interrupted"
+          });
+        else await expect(pending).resolves.toBe("");
+        expect(read).toHaveBeenCalledTimes(stopDuringIdentity ? 1 : 2);
+      } finally {
+        vi.restoreAllMocks();
+      }
+    }
+  );
+
   function appExecutor(
     responses: Record<string, { code: number; stdout: string; stderr: string }>
   ) {
@@ -6301,6 +6919,58 @@ describe("GitHub App repository preflight", () => {
       path,
       { code: 0, stdout: "[]", stderr: "" }
     ])
+  );
+
+  it.each(["user", "repos/octo/app", ...gitHubAppAccessProbePaths("octo/app")])(
+    "stops nested repository preflight after held %s settlement",
+    async (heldPath) => {
+      for (const outcome of ["success", "denied", "rejected"] as const) {
+        const { executor, calls } = appExecutor({
+          user: {
+            code: 0,
+            stdout: '{"login":"radius-cloud-e2e[bot]"}',
+            stderr: ""
+          },
+          "repos/octo/app": REPO_OK,
+          ...PROBES_OK
+        });
+        let enter = () => {};
+        let release = () => {};
+        const entered = new Promise<void>((resolve) => {
+          enter = resolve;
+        });
+        const released = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let stopped = false;
+        const run = executor.run;
+        executor.run = async (args) => {
+          const result = await run(args);
+          if (args[1] !== heldPath) return result;
+          enter();
+          await released;
+          if (outcome === "rejected") throw new Error("read rejected");
+          return outcome === "denied" ?
+              { code: 1, stdout: "", stderr: "HTTP 403" }
+            : result;
+        };
+        const pending = preflightRepoAdmin(
+          "octo/app",
+          executor,
+          undefined,
+          () => assertSetupExecutionActive(() => stopped)
+        );
+        const rejected = expect(pending).rejects.toMatchObject({
+          code: "setup-execution-interrupted"
+        });
+        await entered;
+        const issued = [...calls];
+        stopped = true;
+        release();
+        await rejected;
+        expect(calls).toEqual(issued);
+      }
+    }
   );
 
   it("clears an installation that can read every resource it will configure", async () => {

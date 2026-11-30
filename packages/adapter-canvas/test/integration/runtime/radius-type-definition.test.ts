@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,7 +45,7 @@ const identity = {
   release: "v0.60.0",
   version: "v0.60.0",
   commit,
-  extension: "br:ghcr.io/radius-project/bicep-types-radius:0.60"
+  extension: "br:biceptypes.azurecr.io/radius:0.60"
 };
 const managedVersion = {
   release: identity.release,
@@ -76,6 +77,11 @@ const recipePackPath = "recipe-packs/azure/aks-recipepack.bicep";
 const azureAksRecipePackPath = "recipe-packs/azure-aks/azure-aks.bicep";
 const defaultsCachePath = "managed-recipes/defaults.json";
 const recipePackCachePath = `managed-recipes/azure/${resourceTypesContribCommit}/aks-recipepack.json`;
+const avmManifestUrl =
+  "https://mcr.microsoft.com/v2/bicep/avm/res/db-for-postgre-sql/flexible-server/manifests/0.15.2";
+const offlineNetwork = `data:text/javascript,${encodeURIComponent(
+  "globalThis.fetch = async () => { throw new Error('Offline test: network disabled'); };"
+)}`;
 
 assert.ok(fs.existsSync(script), `resolver script not found: ${script}`);
 
@@ -265,10 +271,10 @@ describe("resource selection and release identity", () => {
 
   it("uses the shared canonical release policy", () => {
     expect(resolver.deriveExtensionReference("0.60.0")).toBe(
-      "br:ghcr.io/radius-project/bicep-types-radius:0.60"
+      "br:biceptypes.azurecr.io/radius:0.60"
     );
     expect(resolver.deriveExtensionReference("v0.61.0-rc.1")).toBe(
-      "br:ghcr.io/radius-project/bicep-types-radius:0.61.0-rc.1"
+      "br:biceptypes.azurecr.io/radius:0.61.0-rc.1"
     );
     expect(() => resolver.deriveExtensionReference("pr-720")).toThrow(
       /pull-request.*no Radius Bicep types.*published/iu
@@ -296,7 +302,7 @@ describe("resource selection and release identity", () => {
           commit
         })
       ).extension
-    ).toBe("br:ghcr.io/radius-project/bicep-types-radius:0.61.0-rc.1");
+    ).toBe("br:biceptypes.azurecr.io/radius:0.61.0-rc.1");
     expect(
       resolver.parseRadiusIdentity(
         JSON.stringify({
@@ -750,7 +756,7 @@ describe("network and cache behavior", () => {
     expect(attempts).toBe(1);
   });
 
-  it("uses a valid cache without network access", async () => {
+  it("keeps cached schemas and registration when implementation evidence is offline", async () => {
     const cacheRoot = temporaryDirectory();
     seedCache(cacheRoot);
     const contract = await resolver.resolveRadiusTypes(
@@ -772,7 +778,12 @@ describe("network and cache behavior", () => {
       repository: "radius-project/resource-types-contrib",
       commit: resourceTypesContribCommit,
       path: recipePackPath,
-      definition: fixturePostgreSqlRecipeDefinition
+      definition: fixturePostgreSqlRecipeDefinition,
+      packDefinition: fixtureRecipePack,
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("supply the exact implementation")
+      }
     });
   });
 
@@ -807,7 +818,12 @@ describe("network and cache behavior", () => {
       repository: "radius-project/resource-types-contrib",
       commit: resourceTypesContribCommit,
       path: azureAksRecipePackPath,
-      definition: fixturePostgreSqlRecipeDefinition
+      definition: fixturePostgreSqlRecipeDefinition,
+      packDefinition: fixtureRecipePack,
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("HTTP 404")
+      }
     });
     expect(
       fs.existsSync(
@@ -834,8 +850,47 @@ describe("network and cache behavior", () => {
       }
     );
 
-    expect(calls).toEqual([`${generatedRoot}/${commit}/${defaultsPath}`]);
+    expect(calls).toEqual([
+      `${generatedRoot}/${commit}/${defaultsPath}`,
+      avmManifestUrl
+    ]);
     expect(contract.resources[0].recipe.status).toBe("available");
+  });
+
+  it("resolves definitions when an unreadable cache entry cannot be removed", async () => {
+    const cacheRoot = temporaryDirectory();
+    seedCache(cacheRoot);
+    const indexPath = cacheFile(cacheRoot, "index.json");
+    fs.rmSync(indexPath);
+    fs.mkdirSync(indexPath);
+    const sentinel = path.join(indexPath, "keep.txt");
+    fs.writeFileSync(sentinel, "keep");
+    const calls: string[] = [];
+    const warnings: string[] = [];
+
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Core/applications"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot,
+        fetchImpl: fixtureFetch(calls),
+        warn: (warning: string) => warnings.push(warning)
+      }
+    );
+
+    expect(contract.resources[0].type).toBe("Radius.Core/applications");
+    expect(calls).toEqual([
+      `${generatedRoot}/${commit}/hack/bicep-types-radius/generated/index.json`
+    ]);
+    expect(warnings).toEqual([
+      expect.stringContaining("could not cache Radius definitions")
+    ]);
+    expect(fs.readFileSync(sentinel, "utf8")).toBe("keep");
+    expect(
+      fs
+        .readdirSync(path.dirname(indexPath))
+        .filter((name) => name.endsWith(".tmp"))
+    ).toEqual([]);
   });
 
   it("replaces a malformed Azure Recipe-pack cache entry", async () => {
@@ -857,7 +912,8 @@ describe("network and cache behavior", () => {
     );
 
     expect(calls).toEqual([
-      `https://raw.githubusercontent.com/radius-project/resource-types-contrib/${resourceTypesContribCommit}/${recipePackPath}`
+      `https://raw.githubusercontent.com/radius-project/resource-types-contrib/${resourceTypesContribCommit}/${recipePackPath}`,
+      avmManifestUrl
     ]);
     expect(contract.resources[0].recipe.status).toBe("available");
   });
@@ -1079,13 +1135,18 @@ describe("network and cache behavior", () => {
     const options = {
       ...managedIdentityOptions(),
       cacheRoot,
-      fetchImpl: fixtureFetch(calls)
+      fetchImpl: fixtureFetch(calls, {
+        defaults: fixtureDefaults.replace(
+          "recipePacks:",
+          `  - name: Radius.Compute\n    ref: ${"b".repeat(40)}\nrecipePacks:`
+        )
+      })
     };
     const contract = await resolver.resolveRadiusTypes(
       ["Radius.Compute/containers", "Radius.Core/applications"],
       options
     );
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(5);
     expect(
       contract.resources.map((resource: { type: string }) => resource.type)
     ).toEqual(["Radius.Compute/containers", "Radius.Core/applications"]);
@@ -1095,7 +1156,7 @@ describe("network and cache behavior", () => {
       )
     ).toEqual(["available", "notFound"]);
     await resolver.resolveRadiusTypes(["Radius.Compute/containers"], options);
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(6);
   });
 
   it("returns selectors that resolve to the same API version only once", async () => {
@@ -1152,9 +1213,140 @@ describe("network and cache behavior", () => {
       repository: "radius-project/resource-types-contrib",
       commit: resourceTypesContribCommit,
       path: recipePackPath,
-      definition: fixturePostgreSqlRecipeDefinition
+      definition: fixturePostgreSqlRecipeDefinition,
+      packDefinition: fixtureRecipePack,
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("HTTP 404")
+      }
     });
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(5);
+  });
+
+  it("returns OCI implementation evidence separately from missing registration and unavailable implementation", async () => {
+    const calls: string[] = [];
+    const namespaceCommit = "b".repeat(40);
+    const defaults = fixtureDefaults.replace(
+      "recipePacks:",
+      `  - name: Radius.Compute\n    ref: ${namespaceCommit}\nrecipePacks:`
+    );
+    const sourceFetch = fixtureFetch(calls, { defaults });
+    const artifactCalls: string[] = [];
+    const template = {
+      $schema:
+        "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+      parameters: {
+        registry: { type: "string" },
+        registrySecretName: { type: "string", defaultValue: "" }
+      },
+      variables: {
+        tag: "[coalesce(tryGet(parameters('context').resource.properties, 'tag'), 'latest')]"
+      },
+      resources: { build: { type: "batch/Job@v1" } },
+      outputs: {
+        result: {
+          value: { values: { image: "[variables('image')]" }, secrets: {} }
+        }
+      }
+    };
+    const text = JSON.stringify(template);
+    const digest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+    const manifest = JSON.stringify({
+      schemaVersion: 2,
+      layers: [
+        {
+          mediaType: "application/vnd.ms.bicep.module.layer.v1+json",
+          digest,
+          size: Buffer.byteLength(text)
+        }
+      ]
+    });
+    const manifestDigest = `sha256:${createHash("sha256").update(manifest).digest("hex")}`;
+    const contract = await resolver.resolveRadiusTypes(
+      [
+        "Radius.Compute/containerImages",
+        "Radius.Core/applications",
+        "Radius.Data/postgreSqlDatabases"
+      ],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        fetchImpl: async (url: string) => {
+          artifactCalls.push(url);
+          if (url.startsWith("https://ghcr.io/token?"))
+            return Response.json({ token: "anonymous-fixture" });
+          if (
+            url ===
+            `https://ghcr.io/v2/radius-project/kube-recipes/containerimages/manifests/${namespaceCommit}`
+          )
+            return new Response(manifest);
+          if (
+            url ===
+            `https://ghcr.io/v2/radius-project/kube-recipes/containerimages/blobs/${digest}`
+          )
+            return new Response(text);
+          return sourceFetch(url);
+        }
+      }
+    );
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      definition: expect.stringContaining("containerimages:latest"),
+      packDefinition: fixtureRecipePack,
+      implementation: {
+        status: "available",
+        source: "ghcr.io/radius-project/kube-recipes/containerimages:latest",
+        selectedSource: `ghcr.io/radius-project/kube-recipes/containerimages:${namespaceCommit}`,
+        resolvedSource: `ghcr.io/radius-project/kube-recipes/containerimages@${manifestDigest}`,
+        sourceIsDigest: false,
+        manifestDigest,
+        templateDigest: digest,
+        template
+      }
+    });
+    expect(contract.resources[1].recipe.status).toBe("notFound");
+    expect(contract.resources[1].recipe).not.toHaveProperty("implementation");
+    expect(contract.resources[2].recipe).toMatchObject({
+      status: "available",
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("HTTP 404")
+      }
+    });
+    expect(contract.notFound).toEqual([]);
+    expect(artifactCalls).toContain(
+      `https://ghcr.io/v2/radius-project/kube-recipes/containerimages/manifests/${namespaceCommit}`
+    );
+    expect(artifactCalls.some((url) => url.endsWith("/manifests/latest"))).toBe(
+      false
+    );
+    expect(artifactCalls).not.toContain(
+      `https://ghcr.io/v2/radius-project/kube-recipes/containerimages/manifests/${resourceTypesContribCommit}`
+    );
+    expect(artifactCalls).toContain(avmManifestUrl);
+  });
+
+  it("keeps registration but refuses implementation when a latest Recipe has no namespace pin", async () => {
+    const calls: string[] = [];
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Compute/containerImages"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        fetchImpl: fixtureFetch(calls)
+      }
+    );
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      definition: expect.stringContaining("containerimages:latest"),
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining(
+          'resourceTypes entry for "Radius.Compute"'
+        )
+      }
+    });
+    expect(calls.some((url) => url.includes("ghcr.io"))).toBe(false);
   });
 
   it("returns an all-missing batch without loading Recipe data", async () => {
@@ -1404,7 +1596,7 @@ describe("network and cache behavior", () => {
     );
 
     expect(contract.resources[0].recipe.status).toBe("available");
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(5);
     expect(warnings).toEqual(
       expect.arrayContaining([
         expect.stringMatching(/could not cache Radius definitions/u),
@@ -1538,6 +1730,64 @@ describe("network and cache behavior", () => {
 });
 
 describe("command boundary", () => {
+  it.each([
+    { platform: "win32", mode: 0o644, executable: true },
+    { platform: "linux", mode: 0o755, executable: true },
+    { platform: "linux", mode: 0o644, executable: false }
+  ])(
+    "checks executable permissions for $platform with mode $mode",
+    async ({ platform, mode, executable }) => {
+      const cacheRoot = temporaryDirectory();
+      seedCache(cacheRoot);
+      const options = managedIdentityOptions();
+      const binary = path.join(options.home, "custom-rad");
+      const resolve = resolver.resolveRadiusTypes(
+        ["Radius.Core/applications"],
+        {
+          ...options,
+          env: { RADIUS_RAD_BINARY: binary },
+          platform,
+          statSyncImpl: (file: string) => {
+            if (file !== binary) {
+              throw Object.assign(new Error("missing executable"), {
+                code: "ENOENT"
+              });
+            }
+            return { isFile: () => true, mode };
+          },
+          cacheRoot,
+          fetchImpl: async () => {
+            throw new Error("network should not be used");
+          }
+        }
+      );
+
+      if (!executable) {
+        await expect(resolve).rejects.toThrow("binary not found");
+        expect(options.runRadImpl).not.toHaveBeenCalled();
+        return;
+      }
+      await expect(resolve).resolves.toMatchObject({
+        extension: identity.extension
+      });
+      expect(options.runRadImpl).toHaveBeenCalledExactlyOnceWith(
+        binary,
+        ["version", "--cli", "--output", "json"],
+        expect.objectContaining({
+          env: expect.objectContaining({
+            BICEP: path.join(
+              options.home,
+              ".radius",
+              "ai-extensions",
+              "bin",
+              platform === "win32" ? "bicep.exe" : "bicep"
+            )
+          })
+        })
+      );
+    }
+  );
+
   it("queries managed identity through the injected process boundary", async () => {
     const cacheRoot = temporaryDirectory();
     seedCache(cacheRoot);
@@ -2188,6 +2438,105 @@ describe("command boundary", () => {
     );
   });
 
+  it.each([false, true])(
+    "resolves a legacy pin upgrade and can abort without publishing (staged evidence invalid: %s)",
+    async (invalidEvidence) => {
+      const workspace = fs.realpathSync(temporaryDirectory());
+      const staging = stagingDirectory(workspace);
+      const current = path.join(workspace, ".radius", "bicepconfig.json");
+      const originPath = path.join(workspace, ".radius", "app.origin.json");
+      const config = JSON.stringify({
+        extensions: {
+          radius: "br:biceptypes.azurecr.io/radius:0.61",
+          customTypes: "./custom-types.tgz"
+        }
+      });
+      const originText = JSON.stringify({ skillVersion: "0.1.1" });
+      fs.writeFileSync(current, config);
+      fs.writeFileSync(originPath, originText);
+      expect(
+        spawnSync("git", ["init", "--quiet"], { cwd: workspace }).status
+      ).toBe(0);
+      expect(
+        spawnSync(
+          "git",
+          ["add", ".radius/bicepconfig.json", ".radius/app.origin.json"],
+          {
+            cwd: workspace
+          }
+        ).status
+      ).toBe(0);
+      const indexPath = path.join(workspace, ".git", "index");
+      const indexBefore = fs.readFileSync(indexPath);
+      if (invalidEvidence) {
+        fs.writeFileSync(path.join(staging, "resolved-types.json"), "{");
+      }
+      const calls: string[] = [];
+      let stdout = "";
+      let stderr = "";
+
+      const status = await resolver.main(
+        ["--staging", staging, "Radius.Core/applications"],
+        {
+          stdout: { write: (value: string) => (stdout += value) },
+          stderr: { write: (value: string) => (stderr += value) },
+          resolve: (
+            selectors: unknown[],
+            options: { warn: (warning: string) => void }
+          ) =>
+            resolver.resolveRadiusTypes(selectors, {
+              ...options,
+              ...managedIdentityOptions({
+                radiusIdentity: {
+                  release: "v0.62.0",
+                  version: "v0.62.0",
+                  commit
+                }
+              }),
+              cacheRoot: temporaryDirectory(),
+              fetchImpl: fixtureFetch(calls)
+            })
+        }
+      );
+
+      expect(status).toBe(invalidEvidence ? 1 : 0);
+      if (invalidEvidence) {
+        expect(stdout).toBe("");
+        expect(stderr).toContain("Could not parse staged resolved types");
+      } else {
+        expect(JSON.parse(stdout).resources).toEqual([
+          expect.objectContaining({ type: "Radius.Core/applications" })
+        ]);
+        expect(stderr).toBe("");
+      }
+      expect(
+        JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        ).extensions
+      ).toEqual({
+        radius: "br:biceptypes.azurecr.io/radius:0.62",
+        customTypes: "./custom-types.tgz"
+      });
+      expect(fs.readFileSync(current, "utf8")).toBe(config);
+      expect(fs.readFileSync(originPath, "utf8")).toBe(originText);
+      const aborted = spawnSync(
+        process.execPath,
+        [
+          path.join(path.dirname(script), "promote-app-model.mjs"),
+          "--abort",
+          "--staging",
+          staging
+        ],
+        { cwd: workspace, encoding: "utf8", timeout: 5_000 }
+      );
+      expect(aborted.status, aborted.stderr).toBe(0);
+      expect(fs.existsSync(staging)).toBe(false);
+      expect(fs.readFileSync(current, "utf8")).toBe(config);
+      expect(fs.readFileSync(originPath, "utf8")).toBe(originText);
+      expect(fs.readFileSync(indexPath)).toEqual(indexBefore);
+    }
+  );
+
   it("rejects an invalid staging directory before resolution", async () => {
     let stdout = "";
     let stderr = "";
@@ -2291,6 +2640,8 @@ describe("command boundary", () => {
     const result = spawnSync(
       process.execPath,
       [
+        "--import",
+        offlineNetwork,
         script,
         "--staging",
         staging,
@@ -2362,6 +2713,8 @@ describe("command boundary", () => {
     const result = spawnSync(
       process.execPath,
       [
+        "--import",
+        offlineNetwork,
         script,
         "--staging",
         staging,
@@ -2385,7 +2738,7 @@ describe("command boundary", () => {
     );
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout.trim()).not.toContain("\n");
-    expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(20 * 1024);
+    expect(Buffer.byteLength(result.stdout, "utf8")).toBeLessThan(128 * 1024);
     const contract = JSON.parse(result.stdout);
     expect(contract.radius).toBeUndefined();
     expect(contract.extension).toBeUndefined();
@@ -2412,6 +2765,10 @@ describe("command boundary", () => {
     expect(contract.resources[0].recipe.definition).toContain(
       "'Radius.Data/postgreSqlDatabases': {"
     );
+    expect(contract.resources[0].recipe.implementation).toMatchObject({
+      status: "unavailable",
+      message: expect.stringContaining("supply the exact implementation")
+    });
     expect(
       JSON.parse(
         fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
@@ -2523,14 +2880,12 @@ describe("staged Bicep configuration", () => {
     fs.writeFileSync(
       config,
       JSON.stringify({
-        extensions: {
-          radius: "br:ghcr.io/radius-project/bicep-types-radius:0.59"
-        }
+        extensions: { radius: "br:biceptypes.azurecr.io/radius:latest" }
       })
     );
     await expect(
       resolver.writeStagedBicepConfig(staging, identity.extension)
-    ).rejects.toThrow(/does not match managed Radius extension/u);
+    ).rejects.toThrow(/cannot be updated automatically/u);
     expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
 
     fs.writeFileSync(config, "{");
@@ -2544,7 +2899,7 @@ describe("staged Bicep configuration", () => {
     ).rejects.toThrow(/Invalid Radius staging/u);
   });
 
-  it("rejects a legacy ACR Radius pin without rewriting the current config", async () => {
+  it("preserves a compatible released ACR Radius pin without rewriting the current config", async () => {
     const root = temporaryDirectory();
     const staging = stagingDirectory(root);
     const config = path.join(root, ".radius", "bicepconfig.json");
@@ -2553,12 +2908,14 @@ describe("staged Bicep configuration", () => {
     });
     fs.writeFileSync(config, original);
 
-    await expect(
-      resolver.writeStagedBicepConfig(staging, identity.extension)
-    ).rejects.toThrow(/does not match managed Radius extension/u);
+    await resolver.writeStagedBicepConfig(staging, identity.extension);
 
     expect(fs.readFileSync(config, "utf8")).toBe(original);
-    expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions.radius
+    ).toBe("br:biceptypes.azurecr.io/radius:0.60");
   });
 
   it("rejects malformed config sections, aliases, and staging records", async () => {
@@ -2633,6 +2990,219 @@ describe("staged Bicep configuration", () => {
     );
     await resolver.writeStagedBicepConfig(staging, identity.extension);
     expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(true);
+  });
+});
+
+describe("updating Radius-owned release pins", () => {
+  const registry = "br:biceptypes.azurecr.io/radius";
+  const edge = "br:ghcr.io/radius-project/bicep-types-radius:edge";
+
+  interface PinCase {
+    pin: string;
+    // Raw text of .radius/app.origin.json, or null for no record.
+    origin: string | null;
+    cli?: string;
+  }
+
+  function origin(radiusVersion: unknown): string {
+    return `${JSON.stringify({
+      generatedAt: "2026-01-01T00:00:00.000Z",
+      sourceCommit: "a".repeat(40),
+      skillVersion: "1",
+      radiusVersion,
+      appBicepHash: "sha256:model"
+    })}\n`;
+  }
+
+  function arrange({ pin, origin: originText }: PinCase) {
+    const root = temporaryDirectory();
+    const staging = stagingDirectory(root);
+    const current = path.join(root, ".radius", "bicepconfig.json");
+    const currentText = `${JSON.stringify(
+      {
+        analyzers: { core: { enabled: true } },
+        experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
+        extensions: { radius: pin, customTypes: "./custom-types.tgz" }
+      },
+      null,
+      2
+    )}\n`;
+    fs.writeFileSync(current, currentText);
+    if (originText !== null) {
+      fs.writeFileSync(
+        path.join(root, ".radius", "app.origin.json"),
+        originText
+      );
+    }
+    return { staging, current, currentText };
+  }
+
+  it.each([
+    ["a stable pin", `${registry}:0.59`, origin("0.59"), identity.extension],
+    ["an edge pin", edge, origin("edge"), identity.extension],
+    [
+      "a legacy edge pin",
+      `${registry}:latest`,
+      origin("latest"),
+      identity.extension
+    ],
+    [
+      "a prerelease pin",
+      `${registry}:0.61.0-rc1`,
+      origin("0.61.0-rc1"),
+      `${registry}:0.61`
+    ]
+  ])(
+    "moves %s the last run saved to the newer managed extension",
+    async (_label, pin, originText, cli) => {
+      const { staging, current, currentText } = arrange({
+        pin,
+        origin: originText
+      });
+
+      await resolver.writeStagedBicepConfig(staging, cli);
+
+      expect(
+        JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        )
+      ).toEqual({
+        analyzers: { core: { enabled: true } },
+        experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
+        extensions: { radius: cli, customTypes: "./custom-types.tgz" }
+      });
+      // The move is staged like every other file in the run. `.radius/` stays
+      // byte-identical until the run publishes.
+      expect(fs.readFileSync(current, "utf8")).toBe(currentText);
+    }
+  );
+
+  it.each([
+    ["no origin record", null],
+    [
+      "a legacy origin record",
+      JSON.stringify({ skillVersion: "0.1.1", appBicepHash: "sha256:model" })
+    ],
+    ["an empty saved version", origin("")],
+    ["a different saved version", origin("0.60")],
+    ["a non-string saved version", origin(61)],
+    ["invalid origin JSON", "{"],
+    ["a non-object origin record", "[]"]
+  ])(
+    "updates a legacy 0.61 pin to 0.62 with %s and preserves published files",
+    async (_label, originText) => {
+      const { staging, current, currentText } = arrange({
+        pin: `${registry}:0.61`,
+        origin: originText
+      });
+      const cli = `${registry}:0.62`;
+
+      await resolver.writeStagedBicepConfig(staging, cli);
+      await resolver.writeStagedBicepConfig(staging, cli);
+
+      expect(
+        JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        )
+      ).toEqual({
+        analyzers: { core: { enabled: true } },
+        experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
+        extensions: { radius: cli, customTypes: "./custom-types.tgz" }
+      });
+      expect(fs.readFileSync(current, "utf8")).toBe(currentText);
+      const originPath = path.join(path.dirname(current), "app.origin.json");
+      if (originText === null) {
+        expect(fs.existsSync(originPath)).toBe(false);
+      } else {
+        expect(fs.readFileSync(originPath, "utf8")).toBe(originText);
+      }
+    }
+  );
+
+  it.each([
+    ["numeric minor ordering", "0.9", "0.10"],
+    ["a prerelease becoming stable", "0.62.0-rc1", "0.62"],
+    ["numeric prerelease ordering", "0.62.0-rc.9", "0.62.0-rc.10"]
+  ])("updates without origin metadata using %s", async (_label, pin, cli) => {
+    const { staging } = arrange({
+      pin: `${registry}:${pin}`,
+      origin: null
+    });
+
+    await resolver.writeStagedBicepConfig(staging, `${registry}:${cli}`);
+
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions.radius
+    ).toBe(`${registry}:${cli}`);
+  });
+
+  it.each([
+    ["an edge pin has a different saved version", edge, origin("0.58")],
+    ["an edge pin has no origin record", edge, null],
+    ["an edge origin record is not JSON", edge, "{"],
+    ["an edge origin record is not an object", edge, "[]"],
+    ["an edge saved version is not a string", edge, origin(59)],
+    ["an edge pin has no saved version", edge, origin("")],
+    ["the pin is a local package", "./radius.tgz", origin("")],
+    [
+      "the pin has an unrecognized version",
+      `${registry}:custom`,
+      origin("custom")
+    ],
+    [
+      "the pin names another registry",
+      "br:example.invalid/radius:0.59",
+      origin("0.59")
+    ]
+  ])(
+    "leaves a pin unchanged and fails when %s",
+    async (_label, pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
+
+      await expect(
+        resolver.writeStagedBicepConfig(staging, identity.extension)
+      ).rejects.toThrow(
+        /cannot be updated automatically to managed Radius extension "br:biceptypes\.azurecr\.io\/radius:0\.60", so it was left unchanged\. Ask the user to set extensions\.radius/u
+      );
+      expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    }
+  );
+
+  it.each([
+    ["the last run saved it", origin("0.61")],
+    ["no version was saved", origin("")],
+    ["there is no origin record", null]
+  ])(
+    "never moves a pin newer than the managed extension back, even when %s",
+    async (_label, originText) => {
+      const { staging } = arrange({
+        pin: `${registry}:0.61`,
+        origin: originText
+      });
+
+      await expect(
+        resolver.writeStagedBicepConfig(staging, identity.extension)
+      ).rejects.toThrow(
+        /is newer than the managed Radius CLI's .* Update the Radius plugin and run modeling again\. Do not change extensions\.radius\./u
+      );
+      expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    }
+  );
+
+  // An edge CLI resolves the mutable `edge` tag. Writing it over a released
+  // pin would commit a value that names no real version.
+  it("never moves a released pin to an edge extension", async () => {
+    const { staging } = arrange({
+      pin: identity.extension,
+      origin: origin("0.60")
+    });
+
+    await expect(
+      resolver.writeStagedBicepConfig(staging, edge)
+    ).rejects.toThrow(/cannot be updated automatically/u);
+    expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
   });
 });
 

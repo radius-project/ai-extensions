@@ -13,9 +13,10 @@ import {
   type Dirent
 } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   runArtifactSmoke,
@@ -28,6 +29,8 @@ import {
   compileBrowserStyle
 } from "../../../src/browser/build.js";
 import { browserEntryMarker } from "../../../src/browser/scripts.js";
+import { RADIUS_SESSION_START_CONTEXT } from "../../../src/runtime/declarations.js";
+import { createPluginUpdatePreferences } from "../../../src/runtime/plugin-update-preferences.js";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(TEST_DIR, "../../../../..");
@@ -104,6 +107,36 @@ function expectMatchingFile(source: string, destination: string): void {
   expect(actual.equals(expected), destination).toBe(true);
 }
 
+// Resolves a dependency the way the bundler does from `fromRoot` and returns
+// the installed package root, so notice expectations follow the lockfile.
+function installedPackageRoot(fromRoot: string, name: string): string {
+  let directory = dirname(
+    createRequire(join(fromRoot, "package.json")).resolve(name)
+  );
+  for (;;) {
+    const manifestPath = join(directory, "package.json");
+    if (
+      existsSync(manifestPath) &&
+      (JSON.parse(readFileSync(manifestPath, "utf8")) as { name?: unknown })
+        .name === name
+    ) {
+      return directory;
+    }
+    const parent = dirname(directory);
+    if (parent === directory) {
+      throw new Error(`Unable to locate the installed ${name} package.`);
+    }
+    directory = parent;
+  }
+}
+
+function bundledNoticeMarker(root: string): string {
+  const { name, version } = JSON.parse(
+    readFileSync(join(root, "package.json"), "utf8")
+  ) as { name: string; version: string };
+  return `===== ${name}@${version} =====`;
+}
+
 function prepareBuildWorkspace(
   workspaceRoot: string,
   missingAsset: readonly string[] = []
@@ -131,7 +164,7 @@ function prepareBuildWorkspace(
     join(workspaceAdapter, "node_modules"),
     "junction"
   );
-  for (const packageName of ["adapter-shared", "core"]) {
+  for (const packageName of ["adapter-shared", "core", "graph-react"]) {
     symlinkSync(
       join(REPO_ROOT, "packages", packageName),
       join(workspaceRoot, "packages", packageName),
@@ -278,6 +311,112 @@ describe("packaged Bicep literal credential detector", () => {
   });
 });
 
+describe("JSONC module compatibility", () => {
+  it.each(["playwright.config.ts", "playwright.visual.config.ts"])(
+    "loads production sources during native %s discovery",
+    (config) => {
+      const result = spawnSync(
+        process.execPath,
+        [
+          createRequire(import.meta.url).resolve("@playwright/test/cli"),
+          "test",
+          "--config",
+          join(REPO_ROOT, "packages", "adapter-canvas", config),
+          "--list",
+          "--reporter=line"
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8", timeout: 15_000 }
+      );
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toMatch(/Total: [1-9]\d* tests in [1-9]\d* files?/);
+    }
+  );
+
+  it("stages and compiles JSONC configuration through the production Node bundle", () => {
+    const workspaceRoot = mkdtempSync(
+      join(tmpdir(), "radius-canvas-jsonc-bundle-")
+    );
+    try {
+      const buildDirectory = prepareBuildWorkspace(workspaceRoot);
+      writeFileSync(
+        join(buildDirectory, "src", "extension.ts"),
+        'export { stageGraphArtifacts } from "@radius-project/adapter-shared";\n' +
+          'export { writeBicepCompileConfig } from "../../adapter-shared/src/rad.js";\n'
+      );
+      const built = spawnSync(process.execPath, ["build.mjs"], {
+        cwd: buildDirectory,
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { ...process.env, RADIUS_SOURCE_REF: SOURCE_REF }
+      });
+      expect(built.error).toBeUndefined();
+      expect(built.status, built.stderr).toBe(0);
+
+      const artifact = pathToFileURL(
+        join(workspaceRoot, ".artifacts", "radius", ARTIFACT_RELATIVE_PATH)
+      ).href;
+      const config = `{
+        // Keep repository configuration and trailing commas.
+        "extensions": { "radius": "br:registry.example/radius:v1", },
+        "analyzers": { "core": { "enabled": false, }, },
+      }`;
+      const executed = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+            import assert from "node:assert/strict";
+            import fs from "node:fs";
+            import path from "node:path";
+            import { stageGraphArtifacts, writeBicepCompileConfig } from ${JSON.stringify(artifact)};
+            const config = ${JSON.stringify(config)};
+            const staged = await stageGraphArtifacts({
+              status: "present",
+              content: "model",
+              source: {
+                kind: "github",
+                repo: "owner/repository",
+                ref: "feature",
+                revision: "a".repeat(40),
+                definitionPath: ".radius/app.bicep"
+              }
+            }, {
+              readBytes: async () => ({ status: "present", bytes: Buffer.from(config) }),
+              stagingRoot: ".",
+              redactDiagnostic: (message) => message
+            });
+            try {
+              assert.equal(fs.readFileSync(path.join(staged.dir, "bicepconfig.json"), "utf8"), config);
+              const compiled = writeBicepCompileConfig(".", staged.dir);
+              assert.equal(compiled.extensions.radius, "br:registry.example/radius:v1");
+              assert.deepEqual(compiled.analyzers, { core: { enabled: false } });
+              assert.equal(compiled.experimentalFeaturesEnabled.extensibility, true);
+            } finally {
+              await staged.dispose();
+            }
+          `
+        ],
+        {
+          cwd: workspaceRoot,
+          encoding: "utf8",
+          timeout: 5_000,
+          env: {
+            ...process.env,
+            HOME: workspaceRoot,
+            USERPROFILE: workspaceRoot
+          }
+        }
+      );
+      expect(executed.error).toBeUndefined();
+      expect(executed.status, executed.stderr).toBe(0);
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("P0-C built Radius extension artifact", () => {
   let smoke: ArtifactSmokeResult;
 
@@ -286,9 +425,75 @@ describe("P0-C built Radius extension artifact", () => {
     smoke = await runArtifactSmoke(ARTIFACT, 20_000, DIST);
   }, 30_000);
 
+  it("wires readiness admission and settlement through the shipped registered setup tool", async () => {
+    const result = await runArtifactSmoke(ARTIFACT, 20_000, DIST, "readiness");
+    expect(result.readiness).toEqual({
+      code: "github-account-stopped",
+      calls: ["GET"]
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.closeCount).toBe(1);
+    expect(result.stderr).not.toMatch(
+      /unhandledRejection|uncaughtException|shutdown incomplete/
+    );
+  });
+
+  it.each([
+    "readiness-restoration-failed",
+    "readiness-external-change"
+  ] as const)(
+    "runs the composition-root restoration diagnostic exactly once for %s",
+    async (behavior) => {
+      const result = await runArtifactSmoke(ARTIFACT, 20_000, DIST, behavior);
+      expect(result.readiness).toEqual({
+        code: "github-account-stopped",
+        calls: ["GET"]
+      });
+      expect(result.closeCount).toBe(1);
+      expect(result.exitCode).toBe(
+        behavior === "readiness-restoration-failed" ? 1 : 0
+      );
+      const diagnostics = result.stderr
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("[radius readiness]"));
+      expect(diagnostics).toHaveLength(1);
+      expect(diagnostics[0]).toContain("original-account");
+      expect(result.stderr).not.toContain("fixture-value");
+      expect(
+        result.stderr.includes(
+          "Radius setup drain failed: GitHub account restoration failed"
+        )
+      ).toBe(behavior === "readiness-restoration-failed");
+      expect(result.stderr).not.toMatch(/unhandledRejection|uncaughtException/);
+    }
+  );
+  it.each(["hung-session", "failed-session"] as const)(
+    "exits nonzero on incomplete %s teardown despite repeated signals",
+    async (behavior) => {
+      const failed = await runArtifactSmoke(ARTIFACT, 20_000, DIST, behavior);
+      expect(failed.exitCode).toBe(1);
+      expect(failed.closeCount).toBe(1);
+      expect(failed.stderr).toContain(
+        behavior === "hung-session" ?
+          "Radius session teardown incomplete after 2000ms"
+        : "session teardown error: Controlled session teardown failure"
+      );
+      expect(failed.stderr).not.toMatch(/unhandledRejection|uncaughtException/);
+    }
+  );
+
   it("registers the retained SDK surface exactly once and shuts down cleanly", () => {
     expect(smoke.registration).toEqual(EXPECTED_REGISTRATION);
     expect(smoke.closeCount).toBe(1);
+    expect(smoke.pluginUpdateEvents).toEqual([
+      {
+        stage: "approval",
+        detail:
+          "Update radius@radius-plugins to the latest version available from this marketplace? Installed changes will load in a new session; this session keeps its current code. After any answer, including cancellation, Radius waits 7 days before asking again for this marketplace."
+      },
+      { stage: "update", detail: "radius@radius-plugins" }
+    ]);
+    expect(smoke.exitCode).toBe(0);
     // `extension.ts` deliberately swallows uncaughtException/unhandledRejection
     // and reports them only on stderr. The harness already requires exit code 0;
     // here we require graceful shutdown and reject crash-shaped diagnostics
@@ -306,6 +511,105 @@ describe("P0-C built Radius extension artifact", () => {
         )
       ])
     );
+  });
+
+  it.each(["decline", "unavailable"] as const)(
+    "leaves the shipped plugin unchanged when approval is %s",
+    async (approval) => {
+      const result = await runArtifactSmoke(
+        ARTIFACT,
+        20_000,
+        DIST,
+        "clean",
+        approval
+      );
+      expect(result.pluginUpdateEvents.map((event) => event.stage)).toEqual(
+        approval === "decline" ? ["approval"] : []
+      );
+      expect(result.registration).toEqual(EXPECTED_REGISTRATION);
+      expect(result.closeCount).toBe(1);
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr).not.toMatch(
+        /unhandledRejection|uncaughtException|shutdown incomplete/
+      );
+      if (approval === "unavailable") {
+        expect(result.stderr).toContain(
+          "Radius skipped its plugin update request"
+        );
+        expect(result.stderr).not.toContain(
+          "could not complete its plugin update"
+        );
+      }
+    }
+  );
+
+  it.each(["decline", "approve"] as const)(
+    "retains the cooldown after %s across processes and workspaces, then expires it",
+    async (answer) => {
+      const profile = mkdtempSync(join(tmpdir(), "radius-artifact-profile-"));
+      try {
+        const first = await runArtifactSmoke(
+          ARTIFACT,
+          20_000,
+          DIST,
+          "clean",
+          answer,
+          profile
+        );
+        expect(first.pluginUpdateEvents.map((event) => event.stage)).toEqual([
+          ...(answer === "approve" ? ["approval", "update"] : ["approval"])
+        ]);
+        expect(first.exitCode).toBe(0);
+        const preferences = createPluginUpdatePreferences(
+          join(profile, ".copilot", "radius", "plugin-update-responses")
+        );
+        expect(
+          await preferences.lastAnsweredAt("radius-plugins")
+        ).toBeGreaterThan(0);
+        const next = await runArtifactSmoke(
+          ARTIFACT,
+          20_000,
+          DIST,
+          "clean",
+          "approve",
+          profile
+        );
+        expect(next.pluginUpdateEvents).toEqual([]);
+        expect(next.registration).toEqual(EXPECTED_REGISTRATION);
+        expect(next.exitCode).toBe(0);
+        expect(next.closeCount).toBe(1);
+        await preferences.rememberAnswer(
+          "radius-plugins",
+          Date.now() - 7 * 24 * 60 * 60 * 1000
+        );
+        const expired = await runArtifactSmoke(
+          ARTIFACT,
+          20_000,
+          DIST,
+          "clean",
+          "decline",
+          profile
+        );
+        expect(expired.pluginUpdateEvents.map((event) => event.stage)).toEqual([
+          "approval"
+        ]);
+        expect(expired.exitCode).toBe(0);
+        expect(expired.closeCount).toBe(1);
+      } finally {
+        rmSync(profile, { recursive: true, force: true });
+      }
+    }
+  );
+  it("registers flat object tool parameters without provider-rejected root unions", () => {
+    for (const tool of smoke.registration.tools) {
+      expect(tool.parameters).toMatchObject({
+        type: "object",
+        properties: expect.any(Object)
+      });
+      expect(tool.parameters.properties).not.toEqual({});
+      for (const keyword of ["oneOf", "anyOf", "allOf", "enum", "not"])
+        expect(tool.parameters).not.toHaveProperty(keyword);
+    }
   });
 
   it("keeps the SDK external and packages production modules and skill assets only", () => {
@@ -384,8 +688,12 @@ describe("P0-C built Radius extension artifact", () => {
       "skills/radius-app-bicep/references/custom-resource-types.md",
       "skills/radius-app-bicep/references/source-code-references.md",
       "skills/radius-app-bicep/scripts/show-radius-type.mjs",
+      "skills/radius-app-bicep/scripts/promote-app-model.mjs",
+      "skills/radius-app-bicep/scripts/app-model-staging.mjs",
       "skills/radius-app-bicep/scripts/validate-bicep.mjs",
-      "skills/radius-app-bicep/scripts/bicep-security-rules.mjs"
+      "skills/radius-app-bicep/scripts/bicep-security-rules.mjs",
+      "skills/radius-report-issue/SKILL.md",
+      "skills/radius-report-issue/references/bug-report.md"
     ];
     if (existsSync(SOURCE_CHANGELOG)) packagedPaths.push("CHANGELOG.md");
     for (const packagedPath of packagedPaths) {
@@ -405,6 +713,9 @@ describe("P0-C built Radius extension artifact", () => {
     expect(radiusTypeResolver).not.toContain("@radius-project/adapter-shared");
     expect(radiusTypeResolver).not.toContain("packages/adapter-shared");
     expect(radiusTypeResolver).toContain("Managed Radius version query");
+    expect(radiusTypeResolver).toContain(
+      "Recipe template does not match its OCI size and digest."
+    );
     // The installed plugin has no workspace packages beside it, so every
     // surviving import must be a Node builtin or the script fails at runtime.
     const specifiers = [
@@ -520,20 +831,97 @@ describe("P0-C built Radius extension artifact", () => {
     );
     expectMatchingFile(SOURCE_CODE_REFERENCE, DIST_CODE_REFERENCE);
     const notices = readFileSync(join(DIST, "THIRD-PARTY-NOTICES.txt"), "utf8");
-    for (const marker of [
-      "===== react@19.3.0 =====",
-      "===== react-dom@19.3.0 =====",
-      "===== @xyflow/react@12.11.6 =====",
-      "===== @xyflow/system@0.0.82 =====",
-      "===== dagre@0.8.5 =====",
-      "===== graphlib@2.1.8 =====",
-      "===== lodash@4.18.1 =====",
-      "===== yaml@2.9.1 ====="
+    const canvasRoot = join(REPO_ROOT, "packages", "adapter-canvas");
+    const graphRoot = join(REPO_ROOT, "packages", "graph-react");
+    const flow = installedPackageRoot(graphRoot, "@xyflow/react");
+    const dagre = installedPackageRoot(graphRoot, "dagre");
+    const graphlib = installedPackageRoot(dagre, "graphlib");
+    for (const root of [
+      installedPackageRoot(canvasRoot, "react"),
+      installedPackageRoot(canvasRoot, "react-dom"),
+      flow,
+      installedPackageRoot(flow, "@xyflow/system"),
+      dagre,
+      graphlib,
+      installedPackageRoot(graphlib, "lodash"),
+      installedPackageRoot(canvasRoot, "yaml")
     ]) {
-      expect(notices).toContain(marker);
+      expect(notices).toContain(bundledNoticeMarker(root));
     }
     expect(notices).not.toContain("===== reactflow@");
     expect(notices).not.toContain("===== @reactflow/");
+  });
+
+  it("starts and aborts staged modeling using only the packaged skill assets", () => {
+    const workspace = mkdtempSync(join(tmpdir(), "radius-packaged-staging-"));
+    try {
+      const script = join(DIST_SKILL, "scripts", "promote-app-model.mjs");
+      const radius = join(workspace, ".radius");
+      const run = (args: string[]) =>
+        spawnSync(process.execPath, [script, "--radius-dir", radius, ...args], {
+          cwd: workspace,
+          encoding: "utf8",
+          timeout: 5_000
+        });
+      const started = run(["--begin", "--run-id", "artifact"]);
+      expect(started.stderr).toBe("");
+      expect(started.status).toBe(0);
+      const staging = started.stdout.trim();
+      expect(existsSync(join(staging, "run.json"))).toBe(true);
+      expect(run(["--abort", "--staging", staging]).status).toBe(0);
+      expect(existsSync(staging)).toBe(false);
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("packages environment-independent authoring so a missing deploy Environment cannot block modeling", () => {
+    assertCurrentArtifact();
+    const readGuidance = (relativePath: string): string =>
+      readFileSync(join(DIST_SKILL, relativePath), "utf8");
+    const skillGuidance = readGuidance("SKILL.md");
+    const runtimeGuidance = readGuidance("references/runtime-contract.md");
+
+    // Regression guard for #962: #637 made target-Environment registration a
+    // pre-authoring stop, which blocked every graph opened before deployment.
+    for (const guidance of filesUnder(DIST_SKILL)
+      .filter((path) => path.endsWith(".md"))
+      .map((path) => readFileSync(path, "utf8"))) {
+      expect(guidance).not.toContain(
+        "target-Environment registration required by the model is unavailable"
+      );
+      expect(guidance).not.toContain(
+        "Also prove that the target Environment registers every emitted type"
+      );
+    }
+    expect(skillGuidance).toContain(
+      "### Authoring evidence and deployment readiness"
+    );
+    expect(skillGuidance).toContain(
+      "When no Environment is named and no contract is supplied, a missing, unselected, or unprovisioned deployment Environment is not a permanent modeling failure."
+    );
+    expect(skillGuidance).toContain(
+      "Only when no deployment Environment is named and no Environment contract is supplied, missing Environment-registration evidence is not a failure of either kind."
+    );
+    expect(runtimeGuidance).toContain(
+      "Only when no Environment is named and no contract is supplied, a missing or unselected deployment Environment is not a reason to reject the model."
+    );
+    expect(skillGuidance).toContain(
+      "Missing evidence for that named target remains an authoring blocker"
+    );
+    expect(skillGuidance).toContain(
+      "it does not establish AWS Recipe behavior"
+    );
+    expect(skillGuidance).toContain("do not substitute Azure evidence");
+    expect(skillGuidance).toContain(
+      "For generated custom types, inspect the authored Recipe and its pack"
+    );
+    expect(runtimeGuidance).toContain(
+      "registration of a required Recipe in a named target Environment cannot be proved"
+    );
+    expect(runtimeGuidance).toContain(
+      "an explicit target profile still requires its own exact Recipe behavior"
+    );
   });
 
   it("packages the managed-secret modeling contract in executable examples and platform rules", () => {
@@ -741,6 +1129,36 @@ describe("P0-C built Radius extension artifact", () => {
     }
   });
 
+  it("keeps continuation and missing-model ownership consistent across shipped graph instructions", () => {
+    assertCurrentArtifact();
+    const bundle = readFileSync(ARTIFACT, "utf8");
+    const graphGuidance = readFileSync(
+      join(DIST, "skills", "radius-app-graph", "SKILL.md"),
+      "utf8"
+    );
+    const continuation =
+      "Continue with any other part of the user's request, or end the turn.";
+    const stopReferenceCheck =
+      "stop the reference check without waiting or retrying";
+
+    expect(bundle).toContain(continuation);
+    expect(bundle).toContain(stopReferenceCheck);
+    for (const guidance of [RADIUS_SESSION_START_CONTEXT, graphGuidance]) {
+      expect(guidance).toContain(continuation);
+      expect(guidance).toContain(stopReferenceCheck);
+      expect(guidance).not.toMatch(
+        /(?<!or )\bend (?:the current|the) turn\b/iu
+      );
+      expect(guidance).toMatch(
+        /do not start missing-model generation independently/iu
+      );
+      expect(guidance).toMatch(/canvas[^\n]*authoring handoff/iu);
+    }
+    expect(graphGuidance).toContain(
+      "run the `radius-app-bicep` skill as a repair of the existing model"
+    );
+  });
+
   it("packages fail-closed guidance for developer rad resolution failures", () => {
     assertCurrentArtifact();
     const skillGuidance = readFileSync(join(DIST_SKILL, "SKILL.md"), "utf8");
@@ -750,7 +1168,7 @@ describe("P0-C built Radius extension artifact", () => {
     );
 
     expect(skillGuidance).toMatch(
-      /show-radius-type\.mjs` fails while locating, querying, or validating.*stop the modeling run.*promote-app-model\.mjs.*--abort.*report the exact error/su
+      /show-radius-type\.mjs` fails while locating, querying, or validating[^\n]*stop the modeling run, report the exact error, and follow \[When a step fails\]/u
     );
     expect(skillGuidance).toMatch(
       /This includes a missing binary, invalid or incomplete version JSON, a missing or unsupported stamped release identity, a noncanonical commit, and a pull-request release, for which no Radius Bicep types are published\./u
@@ -800,10 +1218,18 @@ describe("P0-C built Radius extension artifact", () => {
       "Only exit `1` permits a model edit in response to checker output."
     );
     expect(exitTwoRow).toContain(
-      '"<loaded-node>" "<loaded-skill-base>/scripts/promote-app-model.mjs" --abort --staging "<staging-dir>"'
+      "Stop the run and follow [When a step fails](#when-a-step-fails)."
+    );
+    expect(exitTwoRow).not.toContain("--abort");
+    const failureGuidance = skillGuidance.split("### When a step fails")[1];
+    expect(failureGuidance).toMatch(
+      /For a standalone run only, discard the run with:\n\n```text\n[^\n]*promote-app-model\.mjs" --abort --staging "<staging-dir>"/u
+    );
+    expect(failureGuidance).toMatch(
+      /radius_report_modeling_failure[^\n]*while the token is live, before any cancellation/u
     );
     expect(exitTwoRow).toContain(
-      "report the exact checker failure, and state that no application model was written."
+      "Report the exact checker failure and state that no application model was written."
     );
     expect(exitTwoRow).toContain(
       "Do not edit the model based on this result, write `app.origin.json`, publish, or claim that the model compiled."
@@ -891,12 +1317,101 @@ describe("P0-C built Radius extension artifact", () => {
     expect(rabbitmqExample).not.toMatch(
       /^\s*password:\s*rabbitmqPassword\s*$/mu
     );
-    // `username` is the administrator the broker is provisioned with, not a
-    // value copied from the application's existing deployment.
+    // `username` is the default the broker is provisioned with, not a value
+    // copied from the application's existing deployment.
     expect(rabbitmqExample).toMatch(
-      /username:\s*'myadmin'\s*\/\/ authored broker administrator/u
+      /username:\s*'myadmin'\s*\/\/ default username/u
     );
     expect(rabbitmqExample).not.toMatch(/username:[^\n]*derived from source/u);
+    // Every consumer must authenticate as the broker's username, so the
+    // example binds consumers to the resource rather than to a second copy.
+    expect(rabbitmqExample).toMatch(
+      /ORDER_QUEUE_USERNAME:\s*\{\s*value:\s*rabbitmq\.properties\.username\b/u
+    );
+    expect(rabbitmqExample?.match(/'myadmin'/gu)).toHaveLength(1);
+    // A username set by Compose and read from an environment variable is the
+    // case that looked like a requirement; the rule table pins it to myadmin.
+    expect(secretsGuidance).toMatch(
+      /\|\s*`process\.env\.ORDER_QUEUE_USERNAME`, which Compose sets to `username`\s*\|\s*2\s*\|\s*`myadmin`; set `ORDER_QUEUE_USERNAME`\s*\|/u
+    );
+    // A cloud database admin login can't be renamed, so any run that writes
+    // over an existing model, refresh or regenerate, must keep its username.
+    expect(secretsGuidance).toContain(
+      "This applies to every run that writes over an existing `.radius/app.bicep`, whether the canvas asked for a refresh or the user asked to regenerate."
+    );
+    expect(skillGuidance).toContain(
+      "When an existing `.radius/app.bicep` already sets it on the same resource, keep that value, whether the run is a refresh or a regenerate."
+    );
+    expect(secretsGuidance).toContain(
+      "If the user asks to change it, keep the existing value, tell them the change may require replacing the service, and change it only after they confirm."
+    );
+    expect(secretsGuidance).not.toContain("unless the user asks to change it");
+    // A refresh skips choosing a new username but still traces consumers, so a
+    // fixed literal that differs from the kept value stops the run.
+    expect(secretsGuidance).toContain(
+      "Still trace every consumer: re-bind each one to the kept value"
+    );
+    expect(secretsGuidance).not.toContain("skip the rules below");
+    // Every one-source form the rule allows must pass the checklists, or a
+    // valid model would be rejected.
+    for (const guidance of [secretsGuidance, skillGuidance]) {
+      expect(guidance).toContain(
+        "`<resource>.properties.username`, the generated `CONNECTION_<CONNECTION>_USERNAME`, one shared `var`, or the schema's authored Secret through `secretKeyRef`"
+      );
+    }
+    // The SKILL.md refresh rule and checklist must allow the same confirmed
+    // change as the detailed rule.
+    expect(skillGuidance).toContain(
+      "Keep every provisioned service username the existing model sets, unless the user confirms a change after being told it may require replacing the service."
+    );
+    expect(skillGuidance).toContain(
+      "A model generated over an existing one keeps the username the existing model set, unless the user confirmed a change."
+    );
+    // Neither the generic Secret example nor runtime composition may read as
+    // permission for a second username copy.
+    expect(structureGuidance).toContain(
+      "This example puts a username in a Secret, which applies only when the consuming schema reads the username from that Secret."
+    );
+    expect(secretsGuidance).toContain(
+      "Bind a username the way [One username, one source](#one-username-one-source) requires, never as a separate literal."
+    );
+    expect(secretsGuidance).not.toContain(
+      "Bind nonsecret host, port, database, and username values from verified outputs or literals."
+    );
+    expect(secretsGuidance).toContain(
+      "if the profile sets none either, stop and report that the username source could not be found"
+    );
+    expect(secretsGuidance).toMatch(
+      /\|\s*`amqp\.connect\('amqp:\/\/guest:guest@' \+ host\)`\s*\|\s*3\s*\|\s*stop and report/u
+    );
+    // A fixed literal on one consumer decides the resource's username, and a
+    // conflicting request or second literal stops the run.
+    expect(secretsGuidance).toContain(
+      "Stop and report the conflict when two consumers fix different literals, or when the user asks for a username that differs from a fixed literal."
+    );
+    expect(secretsGuidance).toContain(
+      "If a consumer cannot read that Secret, for example because its username is a fixed literal, stop and report it."
+    );
+    // A shared username var must land in the same place with the same name
+    // on every regeneration.
+    expect(secretsGuidance).toContain(
+      "declare the value once as `var <resourceSymbolicName>Username`"
+    );
+    expect(skillGuidance).toContain(
+      "then `param` declarations, then `var` declarations, then the `Radius.Core/applications` resource"
+    );
+    const azureGuidance = readGuidance(
+      "references/azure-provider-value-rules.md"
+    );
+    expect(skillGuidance).toContain(
+      "(references/secrets-handling.md#provisioned-service-usernames)"
+    );
+    expect(azureGuidance).toContain(
+      "(secrets-handling.md#provisioned-service-usernames)"
+    );
+    expect(structureGuidance).toContain(
+      "(secrets-handling.md#one-username-one-source)"
+    );
     expect(secretsGuidance).toContain(
       "Writing `password: rabbitmqPassword` here deploys a broken application"
     );
@@ -1012,16 +1527,20 @@ describe("P0-C built Radius extension artifact", () => {
     expect(rabbitmqExample).toMatch(
       /data:\s*\{\s*password:\s*\{\s*value:\s*rabbitmqPassword\s*\}/u
     );
-    expect(rabbitmqExample).not.toContain("PASSWORD:");
+    expect(rabbitmqExample).not.toMatch(/^\s*PASSWORD:/mu);
 
-    const rabbitmqConsumer = bicepBlocks.find(
+    const rabbitmqConsumers = bicepBlocks.filter(
       (block) =>
         block.includes("secretName: rabbitmqCredentials.name") &&
         block.includes("secretKeyRef")
     );
-    expect(rabbitmqConsumer).toBeDefined();
-    expect(rabbitmqConsumer).toMatch(/key:\s*'password'/u);
-    expect(rabbitmqConsumer).not.toMatch(/key:\s*'PASSWORD'/u);
+    // The broker example and the standalone consumer snippet both read this
+    // Secret, so every reader is checked rather than the first one found.
+    expect(rabbitmqConsumers.length).toBeGreaterThanOrEqual(2);
+    for (const consumer of rabbitmqConsumers) {
+      expect(consumer).toMatch(/key:\s*'password'/u);
+      expect(consumer).not.toMatch(/key:\s*'PASSWORD'/u);
+    }
   });
 
   it("packages the staged type-sensitivity contract both credential scripts share", () => {
@@ -1059,6 +1578,78 @@ describe("P0-C built Radius extension artifact", () => {
       "the data-key contract below is not verified anywhere"
     );
   });
+
+  it.each([
+    [
+      "br:biceptypes.azurecr.io/radius:0.61",
+      "br:biceptypes.azurecr.io/radius:0.62"
+    ],
+    [
+      "br:ghcr.io/radius-project/bicep-types-radius:0.63",
+      "br:ghcr.io/radius-project/bicep-types-radius:0.64"
+    ]
+  ])(
+    "updates %s with the packaged resolver without changing published files",
+    (pinned, target) => {
+      assertCurrentArtifact();
+      const workspace = mkdtempSync(join(tmpdir(), "radius-legacy-pin-"));
+      try {
+        const radiusDir = join(workspace, ".radius");
+        const staging = join(radiusDir, ".staging-legacy");
+        mkdirSync(staging, { recursive: true });
+        writeFileSync(
+          join(staging, "run.json"),
+          JSON.stringify({ baseline: {} })
+        );
+        const current = join(radiusDir, "bicepconfig.json");
+        const origin = join(radiusDir, "app.origin.json");
+        const config = JSON.stringify({
+          extensions: {
+            radius: pinned,
+            customTypes: "./custom-types.tgz"
+          }
+        });
+        const originText = JSON.stringify({ skillVersion: "0.1.1" });
+        writeFileSync(current, config);
+        writeFileSync(origin, originText);
+
+        const result = spawnSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "--eval",
+            `import { pathToFileURL } from "node:url";
+const resolver = await import(pathToFileURL(process.argv[2]).href);
+await resolver.writeStagedBicepConfig(
+  process.argv[3], ${JSON.stringify(target)}
+);`,
+            "packaged-resolver-test",
+            join(DIST_SKILL, "scripts", "show-radius-type.mjs"),
+            staging
+          ],
+          { cwd: workspace, encoding: "utf8", timeout: 10_000 }
+        );
+
+        expect(result.status, result.stderr).toBe(0);
+        expect(
+          JSON.parse(readFileSync(join(staging, "bicepconfig.json"), "utf8"))
+        ).toEqual({
+          experimentalFeaturesEnabled: {
+            extensibility: true,
+            ociEnabled: true
+          },
+          extensions: {
+            radius: target,
+            customTypes: "./custom-types.tgz"
+          }
+        });
+        expect(readFileSync(current, "utf8")).toBe(config);
+        expect(readFileSync(origin, "utf8")).toBe(originText);
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    }
+  );
 
   it("packages the checker's secure-value remedies", () => {
     assertCurrentArtifact();
@@ -1332,12 +1923,53 @@ describe("P0-C built Radius extension artifact", () => {
     }
   });
 
+  it("builds and installs from an isolated workspace with all required assets", () => {
+    const workspaceRoot = mkdtempSync(
+      join(tmpdir(), "radius-canvas-complete-install-assets-")
+    );
+    const installDir = join(workspaceRoot, "installed");
+    const installPath = join(installDir, "extension.mjs");
+    try {
+      const buildDirectory = prepareBuildWorkspace(workspaceRoot);
+      const result = spawnSync(process.execPath, ["build.mjs", "--install"], {
+        cwd: buildDirectory,
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          RADIUS_SOURCE_REF: SOURCE_REF,
+          RADIUS_CANVAS_INSTALL_PATH: installPath
+        }
+      });
+
+      expect(result.error).toBeUndefined();
+      expect(result.signal).toBeNull();
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout).toContain("[canvas] installed");
+      expect(existsSync(installPath)).toBe(true);
+      expectMatchingFile(
+        SOURCE_CODE_REFERENCE,
+        join(
+          installDir,
+          "skills",
+          "radius-app-bicep",
+          "references",
+          "source-code-references.md"
+        )
+      );
+      expect(existsSync(join(workspaceRoot, ".artifacts", "radius"))).toBe(
+        true
+      );
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     {
       asset: "radius-app-bicep skill",
       missingAsset: ["radius-app-bicep"],
       expectedError: "Could not resolve",
-      expectedPath: "show-radius-type.mjs"
+      expectedPath: "app-model-staging.mjs"
     },
     {
       asset: "source-reference guide",

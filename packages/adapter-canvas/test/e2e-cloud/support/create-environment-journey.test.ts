@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { TERMINAL_STATES } from "../../../src/operations.js";
 import {
+  awaitRequestOrRefusal,
   classifyWorkflowPublication,
   cloudCanvasState,
   describeWorkflowPublication,
+  environmentVariablesApiPath,
   environmentSubjectSuffix,
   evaluateCreateEnvironmentGate,
   expectedFederatedCredentialSubjects,
@@ -27,6 +29,7 @@ import {
 } from "./create-environment-journey.js";
 
 const PROVISIONED = {
+  githubSignIn: "github-app" as const,
   fixtureProvisioned: true,
   unprovisionedReason: "The fixture repository is provisioned.",
   githubAppClientId: "Iv1.example",
@@ -73,6 +76,7 @@ describe("evaluateCreateEnvironmentGate", () => {
   it("fails preflight with the fixture repository's own reason before looking at credentials", () => {
     const gate = evaluateCreateEnvironmentGate({
       cloudE2eFlag: "1",
+      githubSignIn: "github-app",
       fixtureProvisioned: false,
       unprovisionedReason: "FIXTURE_BASELINE_SHA still holds a placeholder.",
       subscriptionId: "",
@@ -121,6 +125,58 @@ describe("evaluateCreateEnvironmentGate", () => {
     });
     expect(gate.enabled === false && gate.disposition).toBe("fail");
     expect(gate.enabled === false && gate.reason).toContain(variable);
+    // The hint names the only case a local run may skip the App.
+    expect(gate.enabled === false && gate.reason).toContain(
+      "only against your own fixture copy outside radius-project"
+    );
+  });
+
+  it("does not need the GitHub App for a gh session run", () => {
+    expect(
+      evaluateCreateEnvironmentGate({
+        cloudE2eFlag: "1",
+        ...PROVISIONED,
+        githubSignIn: "gh-session",
+        githubAppClientId: undefined,
+        githubAppPrivateKey: undefined,
+        subscriptionId: "sub-1",
+        githubToken: "gho_session"
+      })
+    ).toEqual({ enabled: true });
+  });
+
+  it("still needs the token a gh session run signs in with", () => {
+    const gate = evaluateCreateEnvironmentGate({
+      cloudE2eFlag: "1",
+      ...PROVISIONED,
+      githubSignIn: "gh-session",
+      subscriptionId: "sub-1",
+      githubToken: ""
+    });
+    expect(gate.enabled === false && gate.reason).toContain("GH_TOKEN");
+  });
+
+  it("fails preflight with the preparation failure before anything else", () => {
+    expect(
+      evaluateCreateEnvironmentGate({
+        cloudE2eFlag: "1",
+        ...PROVISIONED,
+        preparationFailure: "Set all four together.",
+        fixtureProvisioned: false
+      })
+    ).toEqual({
+      enabled: false,
+      disposition: "fail",
+      reason: "Set all four together."
+    });
+  });
+
+  it("skips without opt-in even when preparation failed", () => {
+    const gate = evaluateCreateEnvironmentGate({
+      ...PROVISIONED,
+      preparationFailure: "Set all four together."
+    });
+    expect(gate.enabled === false && gate.disposition).toBe("skip");
   });
 });
 
@@ -484,6 +540,37 @@ describe("readEnvironmentVariables", () => {
   it("rejects a payload with no variables array", () => {
     expect(() => readEnvironmentVariables({ variables: {} })).toThrow(
       /no "variables" array/
+    );
+  });
+
+  it("flattens paginated responses before indexing Radius state variables", () => {
+    const variables = readEnvironmentVariables([
+      {
+        variables: Array.from({ length: 30 }, (_, index) => ({
+          name: `AZURE_VALUE_${index}`,
+          value: String(index)
+        }))
+      },
+      {
+        variables: [
+          { name: "RADIUS_STATE_BACKEND", value: "oci" },
+          { name: "RADIUS_STATE_REGISTRY", value: "ghcr.io/state" }
+        ]
+      }
+    ]);
+
+    expect(variables.size).toBe(32);
+    expect(variables.get("RADIUS_STATE_BACKEND")).toBe("oci");
+    expect(variables.get("RADIUS_STATE_REGISTRY")).toBe("ghcr.io/state");
+  });
+});
+
+describe("environmentVariablesApiPath", () => {
+  it("requests every supported Environment variable in one page", () => {
+    expect(
+      environmentVariablesApiPath("owner/repo", "radtest/name with spaces")
+    ).toBe(
+      "repos/owner/repo/environments/radtest%2Fname%20with%20spaces/variables?per_page=30"
     );
   });
 });
@@ -871,6 +958,60 @@ describe("readOperationHttpResponse", () => {
     ).toThrow(
       /operation status request returned output that is not valid JSON/
     );
+  });
+});
+
+describe("awaitRequestOrRefusal", () => {
+  const pending = <T>(): Promise<T> => new Promise<T>(() => undefined);
+
+  it("returns the response when the request is sent", async () => {
+    await expect(
+      awaitRequestOrRefusal(
+        Promise.resolve("response"),
+        pending<string>(),
+        "Create Environment"
+      )
+    ).resolves.toBe("response");
+  });
+
+  // Run 39901220095 waited 30 minutes for a request the wizard never sent.
+  it("fails at once with the page's error when the click is refused", async () => {
+    await expect(
+      awaitRequestOrRefusal(
+        pending<string>(),
+        Promise.resolve(
+          '  Namespace "default" on cluster "aks" already belongs to environment "radtest-old".  '
+        ),
+        "Create Environment"
+      )
+    ).rejects.toThrow(
+      'Create Environment was refused before any request was sent: Namespace "default" on cluster "aks" already belongs to environment "radtest-old".'
+    );
+  });
+
+  it("describes an empty refusal message", async () => {
+    await expect(
+      awaitRequestOrRefusal(pending<string>(), Promise.resolve(" "), "Save")
+    ).rejects.toThrow(
+      "Save was refused before any request was sent: the page showed an empty error."
+    );
+  });
+
+  it("lets the response decide when the refusal cannot be read", async () => {
+    await expect(
+      awaitRequestOrRefusal(
+        Promise.resolve("response"),
+        Promise.reject(new Error("page closed")),
+        "Create Environment"
+      )
+    ).resolves.toBe("response");
+    await expect(
+      awaitRequestOrRefusal(
+        Promise.reject(new Error("request failed")),
+        Promise.reject(new Error("page closed")),
+        "Create Environment"
+      )
+    ).rejects.toThrow("request failed");
   });
 });
 

@@ -20,6 +20,7 @@
 import type { CanvasState } from "../../../src/shared.js";
 import { TERMINAL_STATES } from "../../../src/operations.js";
 import { describeError, isGitHubApiNotFound } from "./cloud-command-port.js";
+import type { GitHubSignIn } from "./github-sign-in.js";
 
 /** The verify workflow the product publishes, named as a stable anchor. */
 export const VERIFY_WORKFLOW_PATH =
@@ -48,6 +49,10 @@ export type JourneyGate =
 export interface JourneyGateInput {
   /** `RADIUS_CLOUD_E2E`, as read from the environment. */
   readonly cloudE2eFlag?: string;
+  /** Why the fixture selection or `gh` session sign-in failed, if it did. */
+  readonly preparationFailure?: string;
+  /** A `gh` session run doesn't renew a GitHub App token. */
+  readonly githubSignIn: GitHubSignIn;
   readonly fixtureProvisioned: boolean;
   /** What `describeUnprovisionedFixtureRepository()` reported. */
   readonly unprovisionedReason: string;
@@ -60,6 +65,10 @@ export interface JourneyGateInput {
   /** `CLOUD_E2E_BOT_PRIVATE_KEY`. */
   readonly githubAppPrivateKey?: string;
 }
+
+const LOCAL_SIGN_IN_HINT =
+  "A local run signs in with your own gh session only against your own fixture copy outside radius-project; " +
+  "see the Cloud E2E runbook.";
 
 function isSet(value: string | undefined): boolean {
   return typeof value === "string" && value.trim() !== "";
@@ -82,6 +91,12 @@ export function evaluateCreateEnvironmentGate(
       reason:
         "RADIUS_CLOUD_E2E is not set, so the cloud create-environment journey is opt-out by default."
     };
+  if (isSet(input.preparationFailure))
+    return {
+      enabled: false,
+      disposition: "fail",
+      reason: input.preparationFailure ?? ""
+    };
   if (!input.fixtureProvisioned)
     return {
       enabled: false,
@@ -102,19 +117,22 @@ export function evaluateCreateEnvironmentGate(
       reason:
         "GH_TOKEN is not set; the cloud harness needs a token for the fixture repository."
     };
+  if (input.githubSignIn === "gh-session") return { enabled: true };
   if (!isSet(input.githubAppClientId))
     return {
       enabled: false,
       disposition: "fail",
       reason:
-        "CLOUD_E2E_BOT_CLIENT_ID is not set; the journey cannot renew its GitHub App token between lifecycle stages."
+        "CLOUD_E2E_BOT_CLIENT_ID is not set; the journey cannot renew its GitHub App token between lifecycle stages. " +
+        LOCAL_SIGN_IN_HINT
     };
   if (!isSet(input.githubAppPrivateKey))
     return {
       enabled: false,
       disposition: "fail",
       reason:
-        "CLOUD_E2E_BOT_PRIVATE_KEY is not set; the journey cannot renew its GitHub App token between lifecycle stages."
+        "CLOUD_E2E_BOT_PRIVATE_KEY is not set; the journey cannot renew its GitHub App token between lifecycle stages. " +
+        LOCAL_SIGN_IN_HINT
     };
   return { enabled: true };
 }
@@ -465,17 +483,33 @@ export function readEnvironmentVariables(
   payload: unknown
 ): ReadonlyMap<string, string> {
   const context = "the GitHub environment's variables";
-  const record = asRecord(payload);
-  const list = record?.variables;
-  if (!Array.isArray(list))
-    throw new Error(`${context} response carried no "variables" array.`);
   const variables = new Map<string, string>();
-  for (const entry of list) {
-    const item = asRecord(entry);
-    if (!item || typeof item.name !== "string") continue;
-    variables.set(item.name, typeof item.value === "string" ? item.value : "");
+  const pages = Array.isArray(payload) ? payload : [payload];
+  for (const page of pages) {
+    const list = asRecord(page)?.variables;
+    if (!Array.isArray(list))
+      throw new Error(`${context} response carried no "variables" array.`);
+    for (const entry of list) {
+      const item = asRecord(entry);
+      if (!item || typeof item.name !== "string") continue;
+      variables.set(
+        item.name,
+        typeof item.value === "string" ? item.value : ""
+      );
+    }
   }
   return variables;
+}
+
+/** Builds the paginated GitHub API path for every variable in an Environment. */
+export function environmentVariablesApiPath(
+  repository: string,
+  environmentName: string
+): string {
+  return (
+    `repos/${repository}/environments/${encodeURIComponent(environmentName)}/variables` +
+    "?per_page=30"
+  );
 }
 
 /** Narrows `az ad sp show --id <appId> -o json`. */
@@ -623,6 +657,36 @@ export function readOperationId(payload: unknown): string {
       'The create operation response carried no usable "operationId".'
     );
   return operationId.trim();
+}
+
+/**
+ * Waits for the request a click should send, or fails at once when the page
+ * refuses the click instead.
+ *
+ * The wizard checks the form before it sends anything. A refusal such as "the
+ * namespace already belongs to environment X" shows an error and sends no
+ * request, so a plain wait for the response hangs until the test timeout. That
+ * refusal is terminal: nothing changes it while the test waits. `refusal`
+ * resolves with the error text the page shows. When it cannot be read (for
+ * example, the page closed), only the response decides the result.
+ */
+export async function awaitRequestOrRefusal<T>(
+  response: Promise<T>,
+  refusal: Promise<string>,
+  action: string
+): Promise<T> {
+  const outcome = await Promise.race([
+    response.then((value) => ({ kind: "response" as const, value })),
+    refusal.then(
+      (message) => ({ kind: "refusal" as const, message }),
+      () => new Promise<never>(() => undefined)
+    )
+  ]);
+  if (outcome.kind === "refusal")
+    throw new Error(
+      `${action} was refused before any request was sent: ${outcome.message.trim() || "the page showed an empty error."}`
+    );
+  return outcome.value;
 }
 
 /**

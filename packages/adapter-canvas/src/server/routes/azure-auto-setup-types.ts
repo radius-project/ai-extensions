@@ -1,4 +1,3 @@
-import type { IncomingMessage } from "node:http";
 import type { SelectedGhExecutor } from "../../gh.js";
 import type {
   CallerIdentity,
@@ -50,6 +49,11 @@ export interface AzureAutoSetupFailureInput {
   steps?: string[];
   runAz?:
     ((args: string[]) => Promise<Partial<AzureAutoSetupCommandResult>>) | null;
+  runGitHubVariable?:
+    ((args: string[]) => Promise<AzureAutoSetupCommandResult>) | null;
+  runDeleteEnvironment?: ((args: string[]) => Promise<unknown>) | null;
+  readEnvironment?:
+    ((args: string[]) => Promise<AzureAutoSetupCommandResult>) | null;
 }
 
 export interface AzureAutoSetupOperationLifecyclePort {
@@ -163,7 +167,8 @@ export interface AzureAutoSetupExternalPort {
   } | null>;
   preflightRepoAdmin(
     repo: string,
-    executor?: SelectedGhExecutor
+    executor?: SelectedGhExecutor,
+    assertActive?: () => void
   ): Promise<string>;
   preflightGhcrPackageWriteAccess(
     executor?: SelectedGhExecutor
@@ -172,7 +177,8 @@ export interface AzureAutoSetupExternalPort {
   >;
   runGitHubJson(
     apiPath: string,
-    executor?: SelectedGhExecutor
+    executor?: SelectedGhExecutor,
+    assertActive?: () => void
   ): Promise<GitHubJsonResponse>;
   runAz(args: string[]): Promise<AzureAutoSetupCommandResult>;
 }
@@ -184,7 +190,7 @@ export interface AzureAutoSetupTempFilePort {
 }
 
 export interface AzureAutoSetupDependencies {
-  isServerOwnedRequest(instanceId: string, request: IncomingMessage): boolean;
+  isStopped(): boolean;
   operations: AzureAutoSetupOperationPort;
   external: AzureAutoSetupExternalPort;
   tempFile: AzureAutoSetupTempFilePort;
@@ -194,10 +200,12 @@ export interface AzureAutoSetupDependencies {
     mutationRecovery:
       | {
           operation: object & { operationId: string };
+          isStopped(): boolean;
           persist(): Promise<void>;
         }
       | undefined,
-    beforeCreate: () => Promise<boolean>
+    beforeCreate: () => Promise<boolean>,
+    sleep?: (milliseconds: number) => Promise<void>
   ): Promise<
     | {
         ok: true;
@@ -229,9 +237,10 @@ export interface AzureAutoSetupDependencies {
 }
 
 export interface AzureAutoSetupWorkflow {
+  isStopped(): boolean;
   operation: AzureAutoSetupOperation;
   steps: string[];
-  respond(status: number, payload: unknown): void;
+  respond(status: number, payload: Record<string, unknown>): void;
   runAz(args: string[]): Promise<AzureAutoSetupCommandResult>;
   runGitHubJson(apiPath: string): Promise<GitHubJsonResponse>;
   fail(

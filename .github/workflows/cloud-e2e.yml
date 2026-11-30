@@ -34,6 +34,25 @@ on:
     # do not contend. Runs share one precreated AKS cluster and remain serialized.
     - cron: "23 4 * * *"
   workflow_dispatch:
+    inputs:
+      radius-version:
+        description: Published Radius tag (for example v0.62.0 or v0.63.0-rc.1); blank uses the checked-in pin
+        type: string
+        required: false
+        default: ""
+      # Where the journey drives the Radius canvas. "harness" is the production
+      # path: this checkout's canvas in headless Chromium on Linux.
+      # "copilot-app" is opt-in: the GitHub Copilot desktop app on Windows,
+      # where the Radius agent first models the clean fixture. A scheduled run
+      # has no inputs, so it reads the optional repository variable
+      # AIEXT_CLOUD_E2E_CANVAS_HOST and otherwise uses "harness".
+      canvas-host:
+        description: Canvas host for the journey
+        type: choice
+        options:
+          - harness
+          - copilot-app
+        default: harness
 
 permissions: {}
 
@@ -71,7 +90,9 @@ jobs:
     # build.yml uses for the Chromium tier. That container ships browsers but
     # not `az`, `gh`, or `kubectl`, and cloud mode runs the real ones - the
     # whole point of the tier. Browsers are installed explicitly below instead.
-    runs-on: ubuntu-24.04
+    # The opt-in Copilot app host needs Windows: the app is Tauri + WebView2,
+    # and only WebView2 exposes a CDP port.
+    runs-on: ${{ (inputs.canvas-host || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') == 'copilot-app' && 'windows-2025' || 'ubuntu-24.04' }}
     # Strictly greater than Playwright's aggregate serial-stage timeout in
     # packages/adapter-canvas/playwright.cloud.config.ts. The
     # ordering is the requirement: Playwright must be the thing that gives up
@@ -79,7 +100,9 @@ jobs:
     # job first, the single most useful diagnostic for a run nobody can reproduce
     # locally is exactly what would be lost. The remaining headroom covers
     # dependency install, browser download, teardown, and artifact upload.
-    timeout-minutes: 235
+    # One value covers both canvas hosts; the Copilot app host has the longer
+    # suite budget, because it adds the app start and modeling stages.
+    timeout-minutes: 340
     permissions:
       contents: read # actions/checkout
       id-token: write # OIDC token exchanged for an Azure token by azure/login
@@ -87,6 +110,11 @@ jobs:
       # Turns the suite on. Without it the journey skips rather than fails, so
       # an ordinary `pnpm test` is never broken by absent credentials.
       RADIUS_CLOUD_E2E: "1"
+      # Read by playwright.cloud.config.ts and the spec. See the input above.
+      RADIUS_CLOUD_E2E_CANVAS_HOST: ${{ (inputs.canvas-host || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') }}
+      # Remote workflow actions must come from the same source as either host,
+      # including support for the selected Radius release.
+      RADIUS_SOURCE_REF: ${{ github.sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,11 +160,11 @@ jobs:
 
       - name: Install pnpm
         if: steps.fixture.outputs.configured == 'true'
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
         if: steps.fixture.outputs.configured == 'true'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -167,14 +195,68 @@ jobs:
         if: steps.fixture.outputs.configured == 'true'
         run: pnpm install --frozen-lockfile
 
+      - name: Select the Radius release
+        if: steps.fixture.outputs.configured == 'true' && inputs.radius-version != ''
+        shell: bash
+        env:
+          REQUESTED_RADIUS_VERSION: ${{ inputs.radius-version }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          output="$(mktemp)"
+          trap 'rm -f "$output"' EXIT
+          GITHUB_OUTPUT="$output" bash build/scripts/update-radius-installer.sh --version "$REQUESTED_RADIUS_VERSION"
+          release="$(sed -n 's/^release=//p' "$output")"
+          test -n "$release"
+          echo "RADIUS_CLOUD_E2E_RELEASE=$release" >>"$GITHUB_ENV"
+          echo "Radius release: $release" >>"$GITHUB_STEP_SUMMARY"
+
       - name: Install the Chromium browser
-        if: steps.fixture.outputs.configured == 'true'
+        if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'harness'
         run: pnpm exec playwright install --with-deps chromium
+
+      # The Copilot app host drives the real desktop app, not a browser that
+      # Playwright downloads. A user-scope install puts github.exe where the
+      # suite looks for it.
+      - name: Install the GitHub Copilot app
+        if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app'
+        shell: pwsh
+        run: |
+          winget install --exact --id GitHub.CopilotApp --scope user --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\GitHub Copilot\github.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Output "::error::The GitHub Copilot app was not installed at $exe."
+            exit 1
+          }
+
+      # WebView2 150+ ignores debugging environment variables in elevated
+      # processes. Hosted Windows runners need an app-scoped machine policy.
+      - name: Enable Copilot app browser debugging
+        id: copilot-cdp
+        if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'The browser debugging policy is only allowed on disposable GitHub-hosted Windows runners.'
+          }
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          if (Test-Path -LiteralPath $policy) {
+            if ((Get-Item -LiteralPath $policy).GetValueNames().Contains('github.exe')) {
+              throw 'A browser debugging policy for github.exe already exists. Refusing to replace it.'
+            }
+          } else {
+            New-Item -Path $policy -Force | Out-Null
+          }
+          New-ItemProperty -LiteralPath $policy -Name 'github.exe' -Value '--remote-debugging-port=9222' -PropertyType String | Out-Null
+          'configured=true' >> $env:GITHUB_OUTPUT
 
       # No stored Azure secret exists. The runner's OIDC token is exchanged for
       # an Azure token scoped to the dedicated bootstrap identity, which holds
       # subscription Contributor, RBAC administration, and Graph
-      # `Application.ReadWrite.OwnedBy` - and is federated on this repository's
+      # `Application.ReadWrite.OwnedBy` (plus `Application.Read.All` with admin
+      # consent before enabling seeded-app probes; see CLOUD_E2E_RUNBOOK.md).
+      # It is federated on this repository's
       # default branch only, so no pull request can mint a token for it.
       - name: Sign in to Azure
         if: steps.fixture.outputs.configured == 'true'
@@ -194,7 +276,7 @@ jobs:
       - name: Create a GitHub App token for the fixture repository
         id: app-token
         if: steps.fixture.outputs.configured == 'true'
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
           private-key: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
@@ -218,9 +300,16 @@ jobs:
           AIEXT_CLOUD_E2E_RESOURCE_GROUP: ${{ vars.AIEXT_CLOUD_E2E_RESOURCE_GROUP }}
           AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME }}
           AIEXT_CLOUD_E2E_FIXTURE_REPOSITORY: ${{ steps.fixture.outputs.full-name }}
+          # Optional. Each names an Entra application an administrator seeded
+          # once and that the CI identity does not own. Without a value, the
+          # matching refusal probe skips and says why.
+          AIEXT_CLOUD_E2E_FOREIGN_APP_NAME: ${{ vars.AIEXT_CLOUD_E2E_FOREIGN_APP_NAME }}
+          AIEXT_CLOUD_E2E_ORPHAN_APP_NAME: ${{ vars.AIEXT_CLOUD_E2E_ORPHAN_APP_NAME }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           # Playwright captures and removes the private key from its environment
-          # before starting Canvas or any CLI child command.
+          # before starting Canvas or any CLI child command. With the Copilot
+          # app host, the bot PAT also signs in to the app, because the app
+          # cannot renew the one-hour installation token.
           GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
           GH_PACKAGES_USER: ${{ secrets.CLOUD_E2E_PACKAGES_USER }}
           CLOUD_E2E_BOT_CLIENT_ID: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
@@ -228,11 +317,19 @@ jobs:
           CLOUD_E2E_BOT_PRIVATE_KEY: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
         run: pnpm run test:cloud
 
+      - name: Remove Copilot app browser debugging policy
+        if: always() && steps.fixture.outputs.configured == 'true' && steps.copilot-cdp.outputs.configured == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          Remove-ItemProperty -LiteralPath $policy -Name 'github.exe'
+
       - name: Create a fresh read-only GitHub App token for diagnostics
         id: diagnostics-token
         if: always() && steps.fixture.outputs.configured == 'true'
         continue-on-error: true
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
           client-id: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
           private-key: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
@@ -243,12 +340,11 @@ jobs:
           permission-contents: read
           permission-pull-requests: read
 
-      # Collected on success as well as failure, and never allowed to fail the
-      # job: a diagnostics step that breaks the run it is diagnosing is worse
-      # than no diagnostics. `az` output here is deliberately identifier-level
-      # only - no credentials, no secret values.
+      # Preserve the journey's result while surfacing diagnostic capture errors
+      # as a failed, non-blocking step. Azure output remains identifier-level.
       - name: Collect az and gh diagnostics
         if: always() && steps.fixture.outputs.configured == 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.diagnostics-token.outputs.token }}
           FIXTURE_REPOSITORY: ${{ steps.fixture.outputs.full-name }}
@@ -258,10 +354,11 @@ jobs:
           set -uo pipefail
           out="$RUNNER_TEMP/cloud-e2e-artifact"
           mkdir -p "$out"
+          capture_failed=0
 
           redact_azure() {
             node --input-type=module -e '
-              import { redactCredentials } from "./packages/adapter-canvas/src/credential-redaction.ts";
+              import { redactCredentials } from "./packages/core/src/credential-redaction.ts";
               let input = "";
               for await (const chunk of process.stdin) input += chunk;
               process.stdout.write(redactCredentials(input, [
@@ -277,14 +374,22 @@ jobs:
             '
           }
 
-          az version 2>&1 | redact_azure >"$out/az-version.json" || true
-          az account show --query '{tenantId:tenantId,subscriptionId:id,type:user.type}' \
-            2>&1 | redact_azure >"$out/az-account.json" || true
-          az group list --query "[?starts_with(name, '$RESOURCE_GROUP_PREFIX')].{name:name,location:location,tags:tags}" \
-            2>&1 | redact_azure >"$out/az-leftover-resource-groups.json" || true
-          az ad app list --filter "startswith(displayName, 'radius-deploy-')" \
-            --query '[].{appId:appId,displayName:displayName,createdDateTime:createdDateTime}' \
-            2>&1 | redact_azure >"$out/az-leftover-applications.json" || true
+          capture_azure() {
+            local file="$1"
+            shift
+            if ! "$@" 2>&1 | redact_azure >"$out/$file"; then
+              echo "::error::Azure diagnostic capture failed: $file"
+              printf '\nAzure diagnostic capture failed; output may be incomplete.\n' >>"$out/$file"
+              capture_failed=1
+            fi
+          }
+
+          capture_azure az-version.json az version
+          capture_azure az-account.json az account show --query '{tenantId:tenantId,subscriptionId:id,type:user.type}'
+          capture_azure az-leftover-resource-groups.json az group list \
+            --query "[?starts_with(name, '$RESOURCE_GROUP_PREFIX')].{name:name,location:location,tags:tags}"
+          capture_azure az-leftover-applications.json az ad app list --filter "startswith(displayName, 'radius-deploy-')" \
+            --query '[].{appId:appId,displayName:displayName,createdDateTime:createdDateTime}'
 
           gh --version >"$out/gh-version.txt" 2>&1 || true
           if [[ -n "${FIXTURE_REPOSITORY:-}" ]]; then
@@ -307,6 +412,7 @@ jobs:
             echo "AIEXT_CLOUD_E2E_FIXTURE_REPOSITORY is unset; no fixture repository to inspect." \
               >"$out/gh-fixture-repository.txt"
           fi
+          exit "$capture_failed"
 
       - name: Stage Playwright traces and report
         if: always() && steps.fixture.outputs.configured == 'true'
@@ -324,7 +430,7 @@ jobs:
 
       - name: Upload traces, reports, and cloud diagnostics
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cloud-e2e-diagnostics
           path: ${{ runner.temp }}/cloud-e2e-artifact

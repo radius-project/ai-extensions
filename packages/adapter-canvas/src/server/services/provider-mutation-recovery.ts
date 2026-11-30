@@ -1,8 +1,10 @@
-import { createHash } from "node:crypto";
+export { deterministicProviderUuid } from "@radius-project/adapter-shared";
 import {
+  boundedProviderDiagnostic,
   prepareProviderMutation,
   providerMutationId,
   providerMutationRecord,
+  recordProviderMutationDiagnostics,
   requestStop,
   settleProviderMutation,
   shouldStop,
@@ -33,20 +35,19 @@ export type ProviderMutationReconciliation<T> =
 
 export type RecoverableMutationResult<T> =
   | { state: "applied"; value: T; recovered: boolean }
-  | { state: "not_applied"; result?: ProviderMutationCommandResult }
+  | {
+      state: "not_applied";
+      result?: ProviderMutationCommandResult;
+      // An inconclusive command's diagnostic must not become a retryable result.
+      diagnostic?: string;
+    }
   | { state: "cancelled" };
 
-export class ProviderMutationRecoveryError extends Error {
-  readonly code: string;
-
-  constructor(message: string, code = "provider-mutation-recovery-failed") {
-    super(message);
-    this.name = "ProviderMutationRecoveryError";
-    this.code = code;
-  }
-}
+import { ProviderMutationRecoveryError } from "@radius-project/core";
+export { ProviderMutationRecoveryError } from "@radius-project/core";
 
 type RecoveringOperation = {
+  provider?: string;
   recoveryState?: string | null;
   providerRecovery?: { state?: string; guidance?: string | null };
 };
@@ -64,6 +65,16 @@ function requireRecoveryRollback(
     mutation.kind.endsWith(".cleanup_delete") ||
     unresolvedProviderMutations(operation).length > 0
   ) {
+    return;
+  }
+  // AWS setup stops instead: the customer decides between Continue setup and
+  // Delete setup. A rollback nobody asked for would delete work a retry could
+  // reuse, and would have to wait in the background for the deploy identity
+  // lock. Decided by the setup, not by the write that settled: a GitHub write
+  // left by Configure environment settles the same way, and a rollback then
+  // would remove the role and access entry too.
+  if (operation.provider === "aws") {
+    requestStop(operation);
     return;
   }
   if (operation.providerRecovery) {
@@ -210,26 +221,13 @@ const CONCLUSIVE_REJECTION = new RegExp(
     String.raw`added object references already exist|object reference already exists`,
     // Service Management Reference identifiers, matched as the tenant emits them.
     String.raw`serviceManagementReference|serviceTreeNullValueProvided|serviceTreeInvalid`,
-    String.raw`Please run 'az login'|az login --|Please run 'az account set'`
+    String.raw`Please run 'az login'|az login --|Please run 'az account set'`,
+    // AWS CLI service errors name the code AWS returned for a request it saw
+    // and refused. Throttling and service failures are not listed.
+    String.raw`An error occurred \((?:AccessDenied|AccessDeniedException|EntityAlreadyExists|NoSuchEntity|LimitExceeded|MalformedPolicyDocument|InvalidInput|ValidationError|ValidationException|ResourceInUseException|InvalidParameterException|InvalidRequestException|ResourceNotFoundException|ResourceLimitExceededException|UnmodifiableEntity|DeleteConflict)\)`
   ].join("|"),
   "i"
 );
-
-export function deterministicProviderUuid(seed: string): string {
-  const bytes = Buffer.from(
-    createHash("sha256").update(seed).digest().subarray(0, 16)
-  );
-  bytes[6] = (bytes[6] & 0x0f) | 0x50;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return [
-    hex.slice(0, 8),
-    hex.slice(8, 12),
-    hex.slice(12, 16),
-    hex.slice(16, 20),
-    hex.slice(20)
-  ].join("-");
-}
 
 async function persistOrThrow(
   persist: () => Promise<void>,
@@ -319,8 +317,10 @@ async function reconcileMutation<T>(
   reconcile: () => Promise<ProviderMutationReconciliation<T>>,
   persist: () => Promise<void>,
   onConfirmed?: (value: T, recovered: boolean) => void,
-  rethrowReconciliationError?: (error: unknown) => boolean
+  rethrowReconciliationError?: (error: unknown) => boolean,
+  assertActive?: () => void
 ): Promise<RecoverableMutationResult<T>> {
+  assertActive?.();
   // `settleProviderMutation` normalizes the whole recovery record, so the entry
   // it leaves behind is a different object from the one passed in here. The
   // attempt counter has to be written to that live entry or it is discarded.
@@ -339,6 +339,7 @@ async function reconcileMutation<T>(
     outcome = await reconcile();
   } catch (error) {
     if (rethrowReconciliationError?.(error)) throw error;
+    assertActive?.();
     return recordProviderReconciliationFailure(
       operation,
       mutation,
@@ -347,6 +348,7 @@ async function reconcileMutation<T>(
       recordAttempts
     );
   }
+  if (outcome.state !== "applied") assertActive?.();
   if (outcome.state === "manual_required") {
     settleProviderMutation(
       operation,
@@ -381,7 +383,16 @@ async function reconcileMutation<T>(
   );
   requireRecoveryRollback(operation, mutation);
   await persistOrThrow(persist, "after reconciliation");
-  return { state: "not_applied" };
+  const recorded = providerMutationRecord(
+    operation,
+    mutation.kind,
+    mutation.target
+  );
+  const diagnostic = recorded?.finalDiagnostic || recorded?.initialDiagnostic;
+  return {
+    state: "not_applied",
+    ...(diagnostic ? { diagnostic } : {})
+  };
 }
 
 export async function recordProviderReconciliationFailure(
@@ -391,7 +402,19 @@ export async function recordProviderReconciliationFailure(
   error: unknown,
   recordAttempts?: (attempts: number) => void
 ): Promise<never> {
-  const detail = error instanceof Error ? error.message : String(error);
+  const detail =
+    boundedProviderDiagnostic(
+      error instanceof Error ? error.message : String(error)
+    ) || "No provider error detail was returned.";
+  const recorded = providerMutationRecord(
+    operation,
+    mutation.kind,
+    mutation.target
+  );
+  const commandDiagnostic =
+    recorded?.finalDiagnostic || recorded?.initialDiagnostic;
+  const diagnosticSuffix =
+    commandDiagnostic ? ` Command diagnostic: ${commandDiagnostic}` : "";
   const attempts = (Number(mutation.reconcileAttempts) || 0) + 1;
   const saveAttempts =
     recordAttempts ??
@@ -408,7 +431,8 @@ export async function recordProviderReconciliationFailure(
   if (attempts >= MAX_RECONCILE_ATTEMPTS) {
     const guidance =
       `Radius could not read provider state for ${mutation.kind} on ${mutation.target} after ${attempts} attempts, most recently: ${detail}. ` +
-      "It will not repeat that request or delete anything on a guess. Review that resource yourself, remove it if it is unwanted, then start a new setup.";
+      "It will not repeat that request or delete anything on a guess. Review that resource yourself, remove it if it is unwanted, then start a new setup." +
+      diagnosticSuffix;
     settleProviderMutation(
       operation,
       mutation.mutationId,
@@ -431,7 +455,7 @@ export async function recordProviderReconciliationFailure(
   saveAttempts(attempts);
   await persistOrThrow(persist, "after reconciliation failed");
   throw new ProviderMutationRecoveryError(
-    `Radius could not confirm the outcome of ${mutation.kind} for ${mutation.target}. It will not retry that mutation until provider state can be read safely.`,
+    `Radius could not confirm the outcome of ${mutation.kind} for ${mutation.target}. It will not retry that mutation until provider state can be read safely. Last provider read: ${detail}.${diagnosticSuffix}`,
     "provider-mutation-outcome-unknown"
   );
 }
@@ -463,6 +487,7 @@ type RecoverableMutationInput<T> = {
   intent?: Record<string, string | number | boolean | null> | null;
   persist(): Promise<void>;
   beforeMutation?(): Promise<boolean>;
+  assertActive?(): void;
   /**
    * Revalidate provider identity after intent is durable but before the request
    * is sent. A rejection proves the provider mutation was not attempted.
@@ -509,6 +534,13 @@ type RecoverableMutationInput<T> = {
    */
   rejectionGuidance?(result: ProviderMutationCommandResult): string;
   rethrowReconciliationError?(error: unknown): boolean;
+  /**
+   * A refusal that, for this write, may answer a resend of a request that
+   * already landed: a CLI that retries a create after a lost reply hears
+   * "already exists" about its own first try. Such a refusal is settled by
+   * reading the provider, like a lost answer.
+   */
+  ambiguousRejection?(result: ProviderMutationCommandResult): boolean;
 };
 
 type NonCancelledMutationResult<T> = Exclude<
@@ -525,6 +557,7 @@ export function executeRecoverableMutation<T>(
 export async function executeRecoverableMutation<T>(
   input: RecoverableMutationInput<T>
 ): Promise<RecoverableMutationResult<T>> {
+  input.assertActive?.();
   const mutationId = providerMutationId(
     input.operation.operationId,
     input.kind,
@@ -608,9 +641,11 @@ export async function executeRecoverableMutation<T>(
       }
       return { state: "cancelled" };
     }
-    if (input.validateBeforeMutation) {
+    if (input.validateBeforeMutation || input.assertActive) {
       try {
-        await input.validateBeforeMutation();
+        input.assertActive?.();
+        await input.validateBeforeMutation?.();
+        input.assertActive?.();
       } catch (error) {
         settleProviderMutation(
           input.operation,
@@ -628,7 +663,12 @@ export async function executeRecoverableMutation<T>(
     let result: ProviderMutationCommandResult;
     try {
       result = await input.mutate();
-    } catch {
+    } catch (error) {
+      const diagnostic = `The provider command threw: ${error instanceof Error ? error.message : String(error)}`;
+      recordProviderMutationDiagnostics(input.operation, mutation.mutationId, {
+        initial: diagnostic,
+        final: diagnostic
+      });
       settleProviderMutation(
         input.operation,
         mutation.mutationId,
@@ -645,13 +685,32 @@ export async function executeRecoverableMutation<T>(
         input.reconcile,
         input.persist,
         input.onConfirmed,
-        input.rethrowReconciliationError
+        input.rethrowReconciliationError,
+        input.assertActive
       );
     }
     // Ambiguity is read before success. A command that timed out, was killed,
     // or died on a signal can still exit 0 on some runners, and accepting that
     // as an acknowledgement records a mutation nobody saw the provider answer.
-    if (providerMutationOutcomeUnknown(result, input.target)) {
+    const outcomeUnknown =
+      providerMutationOutcomeUnknown(result, input.target) ||
+      (result.code !== 0 &&
+        result.code !== "0" &&
+        input.ambiguousRejection?.(result) === true);
+    if (outcomeUnknown || (result.code !== 0 && result.code !== "0")) {
+      const diagnostic = [
+        `Provider command exit code: ${result.code}${result.timedOut === true ? " (timed out)" : ""}.`,
+        result.stderr.trim(),
+        result.stdout.trim()
+      ]
+        .filter(Boolean)
+        .join("\n");
+      recordProviderMutationDiagnostics(input.operation, mutation.mutationId, {
+        initial: diagnostic,
+        final: diagnostic
+      });
+    }
+    if (outcomeUnknown) {
       settleProviderMutation(
         input.operation,
         mutation.mutationId,
@@ -668,7 +727,8 @@ export async function executeRecoverableMutation<T>(
         input.reconcile,
         input.persist,
         input.onConfirmed,
-        input.rethrowReconciliationError
+        input.rethrowReconciliationError,
+        input.assertActive
       );
     }
     if (result.code === 0 || result.code === "0") {
@@ -732,7 +792,8 @@ export async function executeRecoverableMutation<T>(
       input.reconcile,
       input.persist,
       input.onConfirmed,
-      input.rethrowReconciliationError
+      input.rethrowReconciliationError,
+      input.assertActive
     );
   }
   if (mutation.status === "manual_required") {

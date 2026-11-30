@@ -69,7 +69,6 @@ describe("Azure auto-setup dependency composition", () => {
       write: vi.fn(),
       remove: vi.fn()
     };
-    const isServerOwnedRequest = vi.fn(() => true);
     const ensureServicePrincipal = vi.fn(async () => ({
       ok: true as const,
       state: "reused" as const,
@@ -83,9 +82,11 @@ describe("Azure auto-setup dependency composition", () => {
     const persistMutationCheckpoint = vi.fn(async () => true);
     const honorStopBoundary = vi.fn(async () => true);
     const sleep = vi.fn(async () => {});
+    let stopped = false;
+    const isStopped = () => stopped;
 
     const composed = composeAzureAutoSetupDependencies({
-      isServerOwnedRequest,
+      isStopped,
       lifecycle,
       progress,
       artifacts,
@@ -104,7 +105,11 @@ describe("Azure auto-setup dependency composition", () => {
       ...progress,
       ...artifacts
     });
-    expect(composed.isServerOwnedRequest).toBe(isServerOwnedRequest);
+    expect(composed).not.toHaveProperty("isServerOwnedRequest");
+    expect(composed.isStopped).toBe(isStopped);
+    expect(composed.isStopped()).toBe(false);
+    stopped = true;
+    expect(composed.isStopped()).toBe(true);
     expect(composed.external).toBe(external);
     expect(composed.tempFile).toBe(tempFile);
     expect(composed.ensureServicePrincipal).toBe(ensureServicePrincipal);

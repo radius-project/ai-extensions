@@ -14,14 +14,15 @@ import type {
   CanvasState,
   GraphProgressView
 } from "../shared.js";
-import type {
-  DeployServerEntry,
-  DeployToolArgs,
-  DeployPayload,
-  DeployStatusInput,
-  DeployStatusSummary
-} from "../deploy-tools.js";
 import type { SessionHolder } from "./session.js";
+import type { EnvironmentExecutionOwner } from "./environment-execution-owner.js";
+import type { EnvironmentTools } from "./environment-tools.js";
+import type { PluginUpdatePreferences } from "./plugin-update-preferences.js";
+import type {
+  DeploymentRuntime,
+  GraphSourceBindings
+} from "@radius-project/adapter-shared";
+import type { DeploymentToolsPorts } from "./deployment-tools.js";
 
 export interface WorkspaceContext {
   workspacePath: string;
@@ -43,11 +44,6 @@ export interface WorkspaceDependencies {
     repo: string | null | undefined,
     branch: string | null | undefined
   ): boolean;
-  fetchWorkspaceBicep(
-    state: CanvasState,
-    repo: string,
-    branch: string
-  ): Promise<string | null>;
   // Repo-relative paths in the local worktree, or null when the selection is not
   // the workspace or the tree could not be walked. Null is distinct from an
   // empty list on purpose: a listing that failed proves nothing about the
@@ -79,24 +75,9 @@ export interface CoreGraphDependencies {
     base: CanvasGraphResource[],
     head: CanvasGraphResource[]
   ): CanvasGraphResource[];
-  fetchBicepFromRepo(
-    github: GitHubContentReader,
-    repo: string,
-    branch: string
-  ): Promise<string | null>;
   filterGraphVisualizationResources(
     resources: CanvasGraphResource[]
   ): CanvasGraphResource[];
-}
-
-export interface RadArtifactsSelection {
-  isLocal: boolean;
-  state?: CanvasState;
-  github?: GitHubContentReader;
-  repo?: string;
-  branch?: string;
-  bicepRepoPath: string;
-  log?: (message: string) => void;
 }
 
 export interface RadDependencies {
@@ -116,40 +97,17 @@ export interface RadDependencies {
     fromFile: string;
     target: string;
     log?: (message: string) => void;
+    prepareSpawn?: () => Promise<void>;
+    beforeSpawn?: () => void;
   }): Promise<unknown>;
   runRadBicepPublish(options: {
     file: string;
     target: string;
     env?: Record<string, string>;
     log?: (message: string) => void;
+    prepareSpawn?: () => Promise<void>;
+    beforeSpawn?: () => void;
   }): Promise<unknown>;
-  radArtifactsDirForSelection(
-    selection: RadArtifactsSelection
-  ): Promise<{ dir: string; remote: boolean }>;
-}
-
-export interface DeployToolsDependencies {
-  selectDeployEntry(
-    servers: ReadonlyMap<string, CanvasServerEntry>,
-    attemptId?: string
-  ): DeployServerEntry | null;
-  buildDeployPayload(args: DeployToolArgs, state: CanvasState): DeployPayload;
-  validateDeployPayload(payload: {
-    targetRepo?: unknown;
-    environment?: unknown;
-  }): string | null;
-  validateDeployAttempt(
-    args: DeployToolArgs,
-    state: CanvasState
-  ): string | null;
-  summarizeDeployStatus(
-    input: DeployStatusInput,
-    logLines?: number
-  ): DeployStatusSummary;
-  describeDeployStarted(
-    payload: { targetRepo?: string; branch?: string; environment?: string },
-    result: { repairAttempt?: unknown; repairAttemptCap?: unknown }
-  ): string;
 }
 
 export interface SourceRefsDependencies {
@@ -215,12 +173,22 @@ export interface PublishTargetsDependencies {
 }
 
 export interface HostCallbackDependencies {
+  setAuthoringLifecycle(lifecycle: {
+    liveStage(
+      state: CanvasState,
+      repo: string,
+      branches: readonly string[]
+    ): string | undefined;
+    selectionChanged(state: CanvasState): void;
+  }): void;
   setAppBicepHandoff(
     fn: (input: {
       repo: string;
       branches: string[];
       page: string;
       progressView?: GraphProgressView;
+      isCurrent?: () => boolean;
+      environmentKey?: string;
       // The canvas instance's state, so the runtime resolves each branch's model
       // against the same workspace context the route rendered from and can
       // deduplicate against this panel's last handoff.
@@ -235,6 +203,7 @@ export interface HostCallbackDependencies {
           error: string;
           deployRunUrl: string;
           attemptId: string;
+          appFile?: string;
           instanceId: string;
         }) => unknown)
       | null
@@ -263,16 +232,22 @@ export interface HostCallbackDependencies {
   ): void;
 }
 
-export interface DeployRunnerDependencies {
-  fetch: typeof globalThis.fetch;
-}
-
 export interface ProcessDependencies {
   existsSync(path: string): boolean;
+  runValidator(
+    cmd: string,
+    args: string[],
+    options: {
+      cwd: string;
+      timeout: number;
+      signal: AbortSignal;
+      label: string;
+    }
+  ): Promise<{ stdout: string; stderr: string }>;
   execFile(
     cmd: string,
     args: string[],
-    options: { timeout?: number; encoding?: BufferEncoding }
+    options: { cwd?: string; timeout?: number; encoding?: BufferEncoding }
   ): Promise<{ stdout: string; stderr: string }>;
 }
 
@@ -285,13 +260,19 @@ export interface ClockDependencies {
 
 // Facts needed to decide whether an existing application model still describes
 // the branch it sits on. Grouped into one narrow port so the freshness check has
-// a single seam: a graph open reads an origin record, a head commit, and the installed
-// generator version, and nothing else.
+// a single seam: a graph open reads an origin record, a head commit, the installed
+// generator version, and the installed Radius version, and nothing else.
 export interface AppModelDependencies {
   // Installed generator (radius-app-bicep) version, or "" when unresolvable.
   generatorVersion(): string;
+  // Radius version the installed Radius CLI compiles with, in the form the
+  // origin record saves it (`0.60`), or "" when it cannot be resolved.
+  radiusVersion(): Promise<string>;
   // Commit the local worktree is on. "" when it cannot be resolved.
   workspaceHeadCommit(
+    workspacePath: string | null | undefined
+  ): Promise<string>;
+  workspaceSourceRevision(
     workspacePath: string | null | undefined
   ): Promise<string>;
   // Whether application source (excluding the model's own directory) changed
@@ -314,7 +295,8 @@ export interface AppModelDependencies {
   // it publishes or aborts. Consumers must apply an inactivity limit because
   // an interrupted run can leave its staging directory behind.
   modelingRunLastActivityAtMs(
-    workspacePath: string | null | undefined
+    workspacePath: string | null | undefined,
+    liveManagedStage?: string
   ): Promise<number | null>;
   // Repo-relative file read from the local worktree, when the selection is it.
   fetchWorkspaceFile(
@@ -333,12 +315,6 @@ export interface AppModelDependencies {
 
 export interface OperationsDependencies {
   setupInFlight(): boolean;
-  hasActiveEnvironmentTasks(instanceId: string): boolean;
-  markEnvironmentInstanceShuttingDown(instanceId: string): void;
-  onEnvironmentTasksSettled(
-    instanceId: string,
-    listener: () => void
-  ): () => void;
 }
 
 // The single dependency object shared by createRadiusCanvas, createRadiusTools,
@@ -347,26 +323,33 @@ export interface OperationsDependencies {
 // module (server.ts/gh.ts/workspace.ts/...) or performing real I/O.
 export interface RadiusExtensionDependencies {
   logError(message: string): void;
+  automaticPluginUpdates: boolean;
+  pluginUpdatePreferences: PluginUpdatePreferences;
   session: SessionHolder;
+  executionOwner: EnvironmentExecutionOwner;
+  environment: EnvironmentTools;
   clock: ClockDependencies;
   servers: Map<string, CanvasServerEntry>;
   getOrCreateServer(
     instanceId: string,
     page?: string
   ): Promise<CanvasServerEntry>;
+  stopServer(instanceId: string, force?: boolean): Promise<void>;
   getLastWebviewActivityAt(): number;
   workspace: WorkspaceDependencies;
   github: GitHubContentReader;
+  graphSources: GraphSourceBindings;
   core: CoreGraphDependencies;
   rad: RadDependencies;
-  deployTools: DeployToolsDependencies;
+  deployment: DeploymentRuntime;
+  readDeploymentModel: DeploymentToolsPorts["readModel"];
   sourceRefs: SourceRefsDependencies;
   publishTargets: PublishTargetsDependencies;
   hostCallbacks: HostCallbackDependencies;
   process: ProcessDependencies;
-  deploy: DeployRunnerDependencies;
   operations: OperationsDependencies;
   appModel: AppModelDependencies;
+  beginManagedModel: typeof import("../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs").beginManagedRun;
   radiusAppBicepSkill(repoPath?: string, brief?: string): string;
   renderPrDiffMarkdown(
     resources: CanvasGraphResource[],

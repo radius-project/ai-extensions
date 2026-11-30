@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { createWorkflowReadSession } from "./workflow-read-budget.js";
 import { observeWorkflowRun } from "@radius-project/core";
 import type {
   WorkflowCommandResult,
@@ -6,13 +7,16 @@ import type {
 } from "./index.js";
 import {
   readWorkflowRun,
+  readWorkflowRunWithMetadata,
   readWorkflowLog,
+  readWorkflowLogWithMetadata,
   selectedWorkflowJson,
   SelectedGhAuthorizationError,
   isGitHubRateLimitError,
   isSelectedGhAuthorizationError,
   selectedCommandAuthorizationError,
-  type SelectedWorkflowExecutor
+  type SelectedWorkflowExecutor,
+  type WorkflowRunner
 } from "./workflow-reads.js";
 
 function successfulSelectedGhExecutor(
@@ -50,6 +54,177 @@ function fetchRunLog(
   return readWorkflowLog({ mode: "selected", executor }, repo, runId);
 }
 describe("selected-account workflow reads", () => {
+  it.each(["before-log", "during-log", "during-probe"] as const)(
+    "cancels %s without leaking work or starting another command",
+    async (when) => {
+      vi.useFakeTimers();
+      try {
+        const controller = new AbortController();
+        const context = createWorkflowReadSession().observe(
+          1000,
+          controller.signal
+        );
+        const run = vi.fn<WorkflowRunner>(async (args) => {
+          if (when === "during-probe" && args[0] === "run")
+            return { code: 1, stdout: "", stderr: "HTTP 404" };
+          controller.abort();
+          return new Promise(() => {});
+        });
+        if (when === "before-log") controller.abort();
+        await expect(
+          readWorkflowLog(
+            {
+              mode: "selected",
+              executor: successfulSelectedGhExecutor({ run })
+            },
+            "org/app",
+            41,
+            { context, identity: "alice" }
+          )
+        ).rejects.toMatchObject({ reason: "cancelled" });
+        expect(run).toHaveBeenCalledTimes(
+          when === "before-log" ? 0
+          : when === "during-log" ? 1
+          : 2
+        );
+        if (when !== "before-log")
+          expect(run.mock.calls.at(-1)?.[1].signal?.aborted).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  describe.each(["returned", "rejected"] as const)("%s log 404", (missing) => {
+    it("does not give an uncooperative legacy permission probe a fresh deadline", async () => {
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout"]
+      });
+      try {
+        const run = vi.fn<WorkflowRunner>(async (args) => {
+          if (args[0] !== "run") return new Promise(() => {});
+          vi.advanceTimersByTime(29500);
+          if (missing === "rejected") throw new Error("HTTP 404");
+          return { code: 1, stdout: "", stderr: "HTTP 404" };
+        });
+        const result = expect(
+          readWorkflowLog(
+            {
+              mode: "selected",
+              executor: successfulSelectedGhExecutor({ run })
+            },
+            "org/app",
+            41
+          )
+        ).rejects.toMatchObject({ reason: "timeout" });
+        await vi.advanceTimersByTimeAsync(500);
+        await result;
+        expect(run).toHaveBeenCalledTimes(2);
+        expect(run.mock.calls[1][1].timeout).toBe(500);
+        expect(run.mock.calls[1][1].signal?.aborted).toBe(true);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each(["timeout", "cancelled", "authorized", "denied"] as const)(
+      "shares the remaining log deadline and cancellation with a %s permission probe",
+      async (outcome) => {
+        vi.useFakeTimers();
+        try {
+          let now = 0;
+          const controller = new AbortController();
+          const context = createWorkflowReadSession({
+            monotonic: () => now,
+            wall: () => 0,
+            sleep: async () => {
+              throw new Error("Unexpected retry");
+            },
+            jitter: () => 0
+          }).observe(1000, controller.signal);
+          const run = vi.fn<WorkflowRunner>(async (args, options) => {
+            if (args[0] === "run") {
+              now = 400;
+              if (missing === "rejected") throw new Error("HTTP 404");
+              return { code: 1, stdout: "", stderr: "HTTP 404" };
+            }
+            expect(args).toEqual([
+              "api",
+              "repos/org/app",
+              "--jq",
+              ".full_name"
+            ]);
+            expect(options.timeout).toBe(600);
+            expect(options.signal).toBeInstanceOf(AbortSignal);
+            if (outcome === "cancelled") controller.abort();
+            if (outcome === "timeout") now = 1000;
+            if (missing === "rejected" && outcome !== "authorized")
+              throw new Error("HTTP 403");
+            return outcome === "authorized" ?
+                { code: 0, stdout: "org/app", stderr: "" }
+              : { code: 1, stdout: "", stderr: "HTTP 403" };
+          });
+          const result = readWorkflowLog(
+            {
+              mode: "selected",
+              executor: successfulSelectedGhExecutor({ run })
+            },
+            "org/app",
+            41,
+            { context, identity: "alice" }
+          );
+          if (outcome === "authorized")
+            await expect(result).resolves.toBeNull();
+          else if (outcome === "denied")
+            await expect(result).rejects.toMatchObject({
+              name: "SelectedGhAuthorizationError",
+              login: "alice",
+              status: 403
+            });
+          else await expect(result).rejects.toMatchObject({ reason: outcome });
+          expect(run).toHaveBeenCalledTimes(2);
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          vi.useRealTimers();
+        }
+      }
+    );
+  });
+  it("retains deferred run evidence across polls without another GET", async () => {
+    const session = createWorkflowReadSession();
+    const run = vi.fn(async () => ({
+      code: 1,
+      stdout: 'HTTP/2 429\nRetry-After: 60\n\n{"message":"rate limit"}',
+      stderr: ""
+    }));
+    const onDecision = vi.fn();
+    await readWorkflowRunWithMetadata({ mode: "ambient", run }, "org/app", 41, {
+      context: session.observe(15000),
+      identity: "ambient",
+      onDecision
+    });
+    const result = await readWorkflowRunWithMetadata(
+      { mode: "ambient", run },
+      "org/app",
+      41,
+      {
+        context: session.observe(15000),
+        identity: "ambient",
+        onDecision
+      }
+    );
+    expect(result.value).toBeNull();
+    expect(result.evidence).toContainEqual({
+      phase: "run",
+      response: { source: "unavailable", reason: "deferred" }
+    });
+    expect(onDecision).toHaveBeenLastCalledWith(
+      expect.objectContaining({ state: "deferred", reason: "not-before" })
+    );
+    expect(run).toHaveBeenCalledTimes(1);
+  });
   it.each([
     ["gh: Forbidden (HTTP 403)", 403],
     [
@@ -77,6 +252,73 @@ describe("selected-account workflow reads", () => {
 });
 
 describe("workflow execution failure boundaries", () => {
+  it("returns missing JSON when a returned 404 has accessible repository evidence", async () => {
+    const executor = successfulSelectedGhExecutor({
+      run: async (args) =>
+        args[1] === "repos/org/app" ?
+          { code: 0, stdout: "org/app", stderr: "" }
+        : { code: 1, stdout: "", stderr: "HTTP 404" }
+    });
+    await expect(
+      selectedWorkflowJson(executor, "org/app", ["api", "fixture"])
+    ).resolves.toEqual({ state: "missing" });
+  });
+  it("retains a masked returned JSON 404 authorization error", async () => {
+    const executor = successfulSelectedGhExecutor({
+      run: async () => ({ code: 1, stdout: "", stderr: "HTTP 404" })
+    });
+    await expect(
+      selectedWorkflowJson(executor, "org/app", ["api", "fixture"])
+    ).rejects.toMatchObject({ status: 404, login: "alice" });
+  });
+  it.each([
+    "HTTP 401",
+    "HTTP 403",
+    "Resource protected by organization SAML enforcement"
+  ])(
+    "preserves selected JSON helper returned authorization: %s",
+    async (stderr) => {
+      const executor = successfulSelectedGhExecutor({
+        run: async () => ({ code: 1, stdout: "", stderr })
+      });
+      await expect(
+        selectedWorkflowJson(executor, "org/app", ["api", "fixture"])
+      ).rejects.toBeInstanceOf(SelectedGhAuthorizationError);
+    }
+  );
+  it.each(["{", "[]"])(
+    "preserves the legacy selected JSON helper for %s",
+    async (stdout) => {
+      const executor = successfulSelectedGhExecutor({
+        run: async () => ({ code: 0, stdout, stderr: "" })
+      });
+      expect(
+        await selectedWorkflowJson(executor, "org/app", ["api", "fixture"])
+      ).toEqual(
+        stdout === "{" ? { state: "fallback" } : { state: "value", value: [] }
+      );
+    }
+  );
+
+  it("explicitly marks formatted log transport metadata unavailable", async () => {
+    expect(
+      await readWorkflowLogWithMetadata(
+        {
+          mode: "ambient",
+          run: async () => ({
+            code: 0,
+            stdout: "Retry-After: 1\nHTTP 429",
+            stderr: ""
+          })
+        },
+        "org/app",
+        41
+      )
+    ).toEqual({
+      value: "Retry-After: 1\nHTTP 429",
+      metadata: { source: "unavailable", reason: "opaque-command" }
+    });
+  });
   it("keeps returned rate-limit responses pollable and returned masked 404 authorization explicit", async () => {
     for (const stderr of ["HTTP 429", "HTTP 403 Retry-After: 60"]) {
       const executor = successfulSelectedGhExecutor({
@@ -269,21 +511,21 @@ describe("workflow execution failure boundaries", () => {
     expect(await fetchRunLog(repo, 41, log)).toBeNull();
   });
 
-  it("does not retry status-only missing or malformed evidence", async () => {
-    for (const final of ["null", "[]", "{}"]) {
+  it("does not repeat a run GET with missing or malformed evidence", async () => {
+    for (const final of ["null", "[]"]) {
       const executor = scripted(
-        [ok("[]"), ok(final)],
+        [ok(`HTTP/2 200\n\n${final}`)],
         [
-          commandArgs,
-          ["run", "view", "41", "--json", "status,conclusion", "--repo", repo]
+          [
+            "api",
+            "repos/org/app/actions/runs/41",
+            "--include",
+            "--method",
+            "GET"
+          ]
         ]
       );
-      const result = await getRunDetail(repo, 41, executor);
-      expect(result).toEqual(
-        final === "{}" ?
-          { status: undefined, conclusion: undefined, jobs: [], steps: [] }
-        : null
-      );
+      expect(await getRunDetail(repo, 41, executor)).toBeNull();
     }
   });
 
@@ -349,8 +591,8 @@ describe("selected-account workflow reads", () => {
       login: "alice",
       run: async (args) => {
         calls.push(args);
-        return args[0] === "api" ?
-            { code: 0, stdout: "contoso/store", stderr: "" }
+        return args[1] === "repos/contoso/store" ?
+            { code: 0, stdout: "HTTP/2 200\n\n{}", stderr: "" }
           : { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       }
     });
@@ -358,7 +600,10 @@ describe("selected-account workflow reads", () => {
     await expect(
       getRunDetail("contoso/store", "41", executor)
     ).resolves.toBeNull();
-    expect(calls.map((args) => args[0])).toEqual(["run", "api"]);
+    expect(calls.map((args) => args[1])).toEqual([
+      "repos/contoso/store/actions/runs/41",
+      "repos/contoso/store"
+    ]);
   });
 
   it.each([["run detail", 403, "detail"]])(
@@ -385,7 +630,7 @@ describe("selected-account workflow reads", () => {
     }
   );
 
-  it("keeps transient selected-account run detail pollable after its fallback", async () => {
+  it("keeps transient selected-account run detail pollable without an immediate retry", async () => {
     let calls = 0;
     const executor = successfulSelectedGhExecutor({
       login: "alice",
@@ -402,7 +647,7 @@ describe("selected-account workflow reads", () => {
     await expect(
       getRunDetail("contoso/store", "41", executor)
     ).resolves.toBeNull();
-    expect(calls).toBe(2);
+    expect(calls).toBe(1);
   });
 
   it("surfaces selected-account authorization failure while reading a failed run log", async () => {

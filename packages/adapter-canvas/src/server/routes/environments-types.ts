@@ -1,5 +1,7 @@
 import type { CanvasState } from "../../shared.js";
 import type { SelectedGhExecutor } from "../../gh.js";
+import type { WorkflowReadRequest } from "@radius-project/adapter-shared";
+import type { WorkflowObservationScope } from "../services/workflow-observation-scope.js";
 
 // Type surface for the `environments` route module (see `environments.ts`).
 // These are declarations only — erased at compile time — extracted so the
@@ -13,6 +15,7 @@ import type { SelectedGhExecutor } from "../../gh.js";
 // mutates the live `state.verifyRunId` in place.
 export interface EnvironmentsInstanceEntry {
   state?: CanvasState;
+  observation?: WorkflowObservationScope;
 }
 
 // The delete OperationRecord as this route sees it. Typed as broadly as
@@ -42,6 +45,7 @@ export interface EnvironmentVerifyRun {
 // the handler only reads `app` and `status`, but pinning the full contract keeps
 // a real `DeploymentRow` representable in tests.
 export interface EnvironmentActiveDeployment {
+  identity?: import("@radius-project/core").DeploymentApplicationIdentity;
   app: string;
   environment: string;
   provider: string;
@@ -84,6 +88,8 @@ export interface EnvironmentsCliExec {
 }
 
 export interface EnvironmentsDependencies {
+  // The developer-only AWS switch. Off, AWS environments are not deleted.
+  awsEnabled: boolean;
   // --- shared ---
   errorMessage(error: unknown): string;
   // `list-environments` reports genuine listing failures to the browser, which
@@ -130,6 +136,8 @@ export interface EnvironmentsDependencies {
     clientId: string;
     tenantId: string;
     repoId: number;
+    // AWS only: the shared deploy role the environment's trust lives on.
+    roleArn?: string;
   }>;
   // Async delete-operation lifecycle (issue #303). Shares the create flow's
   // OperationRecord registry, persistence, and server-owned task scheduler.
@@ -138,7 +146,10 @@ export interface EnvironmentsDependencies {
     environment: string
   ): DeleteOperationRecord | null;
   createOperation(input: unknown): DeleteOperationRecord;
-  buildDeleteStages(options: { includeAzureCleanup: boolean }): unknown;
+  buildDeleteStages(options: {
+    includeAzureCleanup: boolean;
+    includeAwsCleanup?: boolean;
+  }): unknown;
   startOperation(op: DeleteOperationRecord): DeleteStartResult;
   toClientView(op: DeleteOperationRecord): unknown;
   scheduleEnvironmentOperation(
@@ -201,12 +212,14 @@ export interface EnvironmentsDependencies {
   getRunDetail(
     repo: string,
     runId: number | string,
-    executor?: SelectedGhExecutor
+    executor?: SelectedGhExecutor,
+    request?: WorkflowReadRequest
   ): Promise<EnvironmentRunDetail | null>;
   fetchRunLog(
     repo: string,
     runId: number | string,
-    executor?: SelectedGhExecutor
+    executor?: SelectedGhExecutor,
+    request?: WorkflowReadRequest
   ): Promise<string | null>;
   extractErrorLines(logText?: string | null, max?: number): string[];
   extractGitHubActionsStepLog(

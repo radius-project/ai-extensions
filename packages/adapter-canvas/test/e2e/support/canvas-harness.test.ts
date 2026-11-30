@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import path from "node:path";
+import { promises as fs } from "node:fs";
+import { tmpdir } from "node:os";
 import {
   discoverResources,
   type DiscoveryDependencies
@@ -12,12 +14,17 @@ import {
 } from "../../support/azure-discovery-contract.js";
 import {
   applyHarnessProcessPlan,
+  armCleanupHistory,
   assertCloudWorkspaceClone,
   assertFakeModeAvailable,
   azureDiscoveryCommands,
   CREDENTIAL_STORE_PATH,
+  cleanupHistoryScenario,
   E2E_TMP_ROOT,
+  REPOSITORY,
   fakeCliArgsMatch,
+  fakeCliCommandAvailable,
+  fakeCliWriteDirectory,
   FAKE_CLI_TOOLS,
   PLACEHOLDER_SECRET,
   planHarnessProcess,
@@ -25,10 +32,303 @@ import {
   replaceSharedCredentials,
   resolveHarnessWorkspace,
   stopHarnessServer,
+  stopAndDrainHarnessDeployment,
+  harnessDeploymentSettled,
   unwindHarnessConstruction,
+  writeFakeCliFile,
   type FakeCliCommand,
+  type FakeCliScenario,
   type HarnessProcessPlanInput
 } from "./canvas-harness.js";
+
+describe("cleanup history CLI fixture", () => {
+  const marker = `Radius cleanup v1 run:42 attempt:1 rev:${"a".repeat(64)}`;
+  const command = (scenario: FakeCliScenario, id: string, post = false) => {
+    const found = scenario.commands.find(
+      (candidate) =>
+        candidate.args?.some((arg) =>
+          arg.includes(`/deployments/${id}/statuses`)
+        ) &&
+        (post ?
+          candidate.args.includes("POST")
+        : candidate.args.at(-1) === '.[0].description // ""')
+    );
+    if (!found) throw new Error("Missing test fixture command");
+    return found;
+  };
+  const transition = (
+    scenario: FakeCliScenario,
+    id: string
+  ): FakeCliScenario => {
+    const content = command(scenario, id, true).writeFiles?.[0].content;
+    if (!content) throw new Error("Missing test fixture transition");
+    return JSON.parse(content);
+  };
+  it.each([false, true])(
+    "advances only accepted writes with stable indexes; partial: %s",
+    (partial) => {
+      const initial = cleanupHistoryScenario(false);
+      const armed = armCleanupHistory(initial, marker, partial);
+      expect(command(initial, "8", true).exitCode).toBe(1);
+      expect(command(armed, "8").stdout).toBe("");
+      const first = transition(armed, "8");
+      expect(command(first, "8").stdout).toBe(marker);
+      expect(command(first, "7").stdout).toBe("");
+      expect(command(first, "8", true).writeFiles).toBeUndefined();
+      const states = [armed, first];
+      if (partial) {
+        expect(command(first, "7", true).exitCode).toBe(1);
+        expect(command(first, "7", true).writeFiles).toBeUndefined();
+      } else {
+        const final = transition(first, "7");
+        states.push(final);
+        expect(command(final, "7").stdout).toBe(marker);
+        expect(command(final, "7", true).writeFiles).toBeUndefined();
+      }
+      for (const state of states) {
+        expect(state.commands.map((item) => [item.tool, item.args])).toEqual(
+          armed.commands.map((item) => [item.tool, item.args])
+        );
+        expect(command(state, "8", true).times).toBeUndefined();
+        expect(command(state, "8", true).args).toContain(
+          `description=${marker}`
+        );
+        expect(
+          state.commands.find(
+            (item) =>
+              item.args?.includes(
+                `/repos/${REPOSITORY}/deployments/8/statuses?per_page=1`
+              ) && item.args.at(-1) === '.[0].log_url // .[0].target_url // ""'
+          )?.stdout
+        ).toBe(`https://github.com/${REPOSITORY}/actions/runs/42`);
+      }
+      expect(command(cleanupHistoryScenario(true), "8").stdout).toBe("");
+    }
+  );
+  it("rejects a missing transition instead of silently constructing a successful fixture", () => {
+    expect(() => armCleanupHistory({ commands: [] }, marker, false)).toThrow(
+      "Missing cleanup transition"
+    );
+  });
+  it.skipIf(process.platform === "win32")(
+    "keeps an existing reader on the original file during atomic replacement on POSIX",
+    async () => {
+      const directory = await fs.mkdtemp(
+        path.join(tmpdir(), "radius-cli-scenario-")
+      );
+      const scenario = path.join(directory, "scenario.json");
+      try {
+        await fs.writeFile(scenario, "old");
+        const reader = await fs.open(scenario, "r");
+        try {
+          await writeFakeCliFile(scenario, '{"commands":[]}', scenario);
+          expect(await reader.readFile("utf8")).toBe("old");
+        } finally {
+          await reader.close();
+        }
+      } finally {
+        await fs.rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
+  it("replaces scenario files, preserves ordinary writes, and cleans failed replacements", async () => {
+    const directory = await fs.mkdtemp(
+      path.join(tmpdir(), "radius-cli-scenario-")
+    );
+    const scenario = path.join(directory, "scenario.json");
+    try {
+      await fs.writeFile(scenario, "old");
+      await writeFakeCliFile(scenario, '{"commands":[]}', scenario);
+      expect(await fs.readFile(scenario, "utf8")).toBe('{"commands":[]}');
+      const artifact = path.join(directory, "artifact.json");
+      await writeFakeCliFile(artifact, "artifact", scenario);
+      expect(await fs.readFile(artifact, "utf8")).toBe("artifact");
+      const invalid = path.join(directory, "invalid");
+      await fs.mkdir(invalid);
+      await expect(writeFakeCliFile(invalid, "new", invalid)).rejects.toThrow();
+      expect(await fs.readdir(directory)).toEqual(
+        expect.arrayContaining(["scenario.json", "artifact.json", "invalid"])
+      );
+      expect(
+        (await fs.readdir(directory)).some((name) => name.includes(".next-"))
+      ).toBe(false);
+    } finally {
+      await fs.rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fake CLI artifact output directories", () => {
+  it("defaults ordinary fixture files to the command working directory", () => {
+    expect(fakeCliWriteDirectory({}, [], "workspace")).toBe("workspace");
+  });
+  it("uses the explicitly requested download directory", () => {
+    expect(
+      fakeCliWriteDirectory(
+        { writeFilesDirectoryArg: "--dir" },
+        ["run", "download", "1", "--dir", "artifact"],
+        "workspace"
+      )
+    ).toBe("artifact");
+  });
+  it.each([{ args: [] }, { args: ["--dir"] }])(
+    "rejects a missing output argument %j",
+    ({ args }) => {
+      expect(() =>
+        fakeCliWriteDirectory(
+          { writeFilesDirectoryArg: "--dir" },
+          args,
+          "workspace"
+        )
+      ).toThrow("Missing fake CLI output directory");
+    }
+  );
+});
+
+describe("harness deployment cleanup", () => {
+  function restorationSpies() {
+    return {
+      processEnvironment: vi.fn(),
+      sharedCredentials: vi.fn(),
+      fetchGuard: vi.fn(),
+      fixture: vi.fn()
+    };
+  }
+
+  it("invalidates the server, waits for the monitor, then clears the host port", async () => {
+    const calls: string[] = [];
+    let release: (() => void) | undefined;
+    const idle = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const cleanup = stopAndDrainHarnessDeployment(
+      async () => {
+        calls.push("stop");
+      },
+      async () => {
+        calls.push("drain");
+        await idle;
+      },
+      () => {
+        calls.push("clear");
+      },
+      []
+    );
+    await vi.waitFor(() => expect(calls).toEqual(["stop", "drain"]));
+    release?.();
+    await cleanup;
+    expect(calls).toEqual(["stop", "drain", "clear"]);
+  });
+
+  describe("harnessDeploymentSettled", () => {
+    const lease = {
+      repo: "fixture/radius-app",
+      environment: "fixture-environment",
+      kind: "deploy" as const,
+      expiresAt: 1
+    };
+
+    it("waits for the exact cancelled monitor lease even after its deadline", () => {
+      expect(
+        harnessDeploymentSettled({ deploymentMutation: lease }, lease)
+      ).toBe(false);
+      expect(harnessDeploymentSettled({}, lease)).toBe(true);
+      expect(
+        harnessDeploymentSettled({ deploymentMutation: { ...lease } }, lease)
+      ).toBe(true);
+    });
+
+    it("waits for accepted asynchronous delivery after monitor release", () => {
+      expect(
+        harnessDeploymentSettled({ deployHandoffState: "pending" }, lease)
+      ).toBe(false);
+      expect(
+        harnessDeploymentSettled({ deployHandoffState: "delivered" }, lease)
+      ).toBe(true);
+      expect(
+        harnessDeploymentSettled({ deployHandoffState: "failed" }, lease)
+      ).toBe(true);
+      expect(harnessDeploymentSettled({}, undefined)).toBe(true);
+    });
+  });
+
+  it("drains and clears even when shutdown reports an error", async () => {
+    const failure = new Error("shutdown failed");
+    const errors: unknown[] = [];
+    const drain = vi.fn(async () => {});
+    const clear = vi.fn();
+    const restoration = restorationSpies();
+    await stopAndDrainHarnessDeployment(
+      async () => {
+        throw failure;
+      },
+      drain,
+      clear,
+      errors
+    );
+    for (const restore of Object.values(restoration)) restore();
+    expect(errors).toEqual([failure]);
+    expect(drain).toHaveBeenCalledOnce();
+    expect(clear).toHaveBeenCalledOnce();
+    for (const restore of Object.values(restoration))
+      expect(restore).toHaveBeenCalledOnce();
+  });
+
+  it("propagates an undrained monitor failure without clearing the live port", async () => {
+    const failure = new Error("monitor did not settle");
+    const clear = vi.fn();
+    const errors: unknown[] = [];
+    const restoration = restorationSpies();
+    await expect(
+      stopAndDrainHarnessDeployment(
+        async () => {},
+        async () => {
+          throw failure;
+        },
+        clear,
+        errors
+      ).then(() => {
+        for (const restore of Object.values(restoration)) restore();
+      })
+    ).rejects.toMatchObject({
+      errors: [failure],
+      message: expect.stringContaining("retaining the host port")
+    });
+    expect(clear).not.toHaveBeenCalled();
+    for (const restore of Object.values(restoration))
+      expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("preserves earlier cleanup, shutdown and drain failures without restoring isolation", async () => {
+    const earlier = new Error("page close failed");
+    const shutdown = new Error("shutdown failed");
+    const drain = new Error("monitor did not settle");
+    const errors: unknown[] = [earlier];
+    const clear = vi.fn();
+    const restoration = restorationSpies();
+    await expect(
+      stopAndDrainHarnessDeployment(
+        async () => {
+          throw shutdown;
+        },
+        async () => {
+          throw drain;
+        },
+        clear,
+        errors
+      ).then(() => {
+        for (const restore of Object.values(restoration)) restore();
+      })
+    ).rejects.toMatchObject({
+      errors: [earlier, shutdown, drain],
+      cause: drain,
+      message: expect.stringContaining("fixture isolation")
+    });
+    expect(clear).not.toHaveBeenCalled();
+    for (const restore of Object.values(restoration))
+      expect(restore).not.toHaveBeenCalled();
+  });
+});
 
 describe("fake CLI isolation", () => {
   it("intercepts every cloud command used by environment discovery", () => {
@@ -65,6 +365,17 @@ describe("fakeCliArgsMatch", () => {
     );
     expect(fakeCliArgsMatch({}, [])).toBe(true);
     expect(fakeCliArgsMatch({}, ["version"])).toBe(false);
+  });
+});
+
+describe("fakeCliCommandAvailable", () => {
+  it("answers every call without a limit", () => {
+    expect(fakeCliCommandAvailable({}, 100)).toBe(true);
+  });
+
+  it("answers only as many calls as its limit", () => {
+    expect(fakeCliCommandAvailable({ times: 1 }, 0)).toBe(true);
+    expect(fakeCliCommandAvailable({ times: 1 }, 1)).toBe(false);
   });
 });
 

@@ -72,6 +72,52 @@ if run_source_check "${TEST_ROOT}/policy" 2>/dev/null; then
 fi
 rm "${TEST_ROOT}/policy/bad.yml"
 
+# The modeling CLI pin, the control-plane installer pin, and the catalog ref
+# must name one Radius release.
+mkdir -p "${TEST_ROOT}/pins/actions/setup-control-plane" "${TEST_ROOT}/pins/actions/load-contrib-catalog"
+write_pin_fixture() {
+    local install_ref="$1" release_tag="$2" catalog_default="$3" install_commit="${4:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}" release_commit="${5:-${4:-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb}}"
+    printf '%s\n' '---' 'name: cp' 'runs:' '  using: composite' '  steps:' \
+        '    - shell: bash' '      env:' "        RADIUS_INSTALL_REF: ${install_ref}" "        RADIUS_INSTALL_COMMIT: ${install_commit}" \
+        '      run: echo ok' >"${TEST_ROOT}/pins/actions/setup-control-plane/action.yml"
+    printf '%s\n' '---' 'name: catalog' 'inputs:' '  catalog-ref:' '    required: false' \
+        "    default: \"${catalog_default}\"" 'runs:' '  using: composite' '  steps:' \
+        '    - shell: bash' '      run: echo ok' >"${TEST_ROOT}/pins/actions/load-contrib-catalog/action.yml"
+    printf '{"tag":"%s","commit":"%s"}\n' "${release_tag}" "${release_commit}" >"${TEST_ROOT}/pins/release.json"
+}
+run_pin_check() {
+    EXTENSION_DIR="${TEST_ROOT}/pins" RELEASE_FILE="${TEST_ROOT}/pins/release.json" \
+        bash "${VERIFIER}" --source-of-truth-only >/dev/null
+}
+
+write_pin_fixture v1.2.3 v1.2.3 ""
+run_pin_check || fail "pin check rejected matching release pins"
+
+write_pin_fixture v1.2.3 v1.2.2 ""
+if run_pin_check 2>/dev/null; then
+    fail "pin check accepted a modeling CLI pin that differs from the control plane"
+fi
+
+write_pin_fixture v1.2.3 v1.2.3 "9cdf55cdddec5ff5d382ca49877606e2b9fff3e8"
+if run_pin_check 2>/dev/null; then
+    fail "pin check accepted a separately pinned catalog-ref"
+fi
+
+write_pin_fixture v1.2.3 v1.2.3 "" "v1.2.3"
+if run_pin_check 2>/dev/null; then
+    fail "pin check accepted a non-SHA release commit"
+fi
+
+write_pin_fixture v1.2.3 v1.2.3 "" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb cccccccccccccccccccccccccccccccccccccccc
+if run_pin_check 2>/dev/null; then
+    fail "pin check accepted a release commit that differs from the control plane"
+fi
+
+write_pin_fixture main v1.2.3 ""
+if run_pin_check 2>/dev/null; then
+    fail "pin check accepted a mutable control-plane release"
+fi
+
 mkdir -p "${TEST_ROOT}/extension" "${TEST_ROOT}/bin" "${TEST_ROOT}/tmp"
 cat >"${TEST_ROOT}/extension/workflow.yml" <<'YAML'
 ---
@@ -133,8 +179,11 @@ recipePacks:
   - name: sample
     repo: github.com/example/resource-types
     ref: cccccccccccccccccccccccccccccccccccccccc
+  - name: azure-aks
+    repo: github.com/example/resource-types
+    ref: cccccccccccccccccccccccccccccccccccccccc
 YAML
-else
+elif [[ "${url}" == https://raw.githubusercontent.com/example/resource-types/cccccccccccccccccccccccccccccccccccccccc/recipe-packs/sample/pack.bicep ]]; then
     cat >"${output}" <<BICEP
 param ${PACK_DECLARED_PARAMETER:-routesGatewayName} string
 param ${PACK_APPENDED_PARAMETER:-appendedParam} string
@@ -153,6 +202,25 @@ resource pack 'Radius.Core/recipePacks@2025-08-01-preview' = {
   }
 }
 BICEP
+elif [[ "${url}" == https://raw.githubusercontent.com/example/resource-types/cccccccccccccccccccccccccccccccccccccccc/recipe-packs/azure-aks/azure-aks.bicep ]]; then
+    cat >"${output}" <<'BICEP'
+extension radius
+
+param routesGatewayName string
+param routesGatewayNamespace string = 'default'
+param containerImagesRegistry string
+param containerImagesRegistrySecretName string = ''
+
+resource azureAksRecipePack 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'azure-aks'
+  properties: {
+    recipes: {}
+  }
+}
+BICEP
+else
+    echo "Unexpected download: ${url}" >&2
+    exit 22
 fi
 BASH
 
@@ -208,6 +276,7 @@ PATH="${TEST_ROOT}/bin:${PATH}" \
 
 grep -Fq "radius-project/radius/${REF}/deploy/manifest/defaults.yaml" "${CURL_LOG}" ||
     fail "verifier did not fetch defaults.yaml at the immutable catalog ref"
+
 grep -Fq "manifest inspect ghcr.io/radius-project/kube-recipes/widgets:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" "${DOCKER_LOG}" ||
     fail "verifier did not inspect the catalog-pinned OCI recipe"
 [[ "$(grep -c '/recipe-packs/sample/pack.bicep' "${CURL_LOG}")" -eq 1 ]] ||
@@ -215,6 +284,40 @@ grep -Fq "manifest inspect ghcr.io/radius-project/kube-recipes/widgets:bbbbbbbbb
 if find "${TEST_ROOT}/tmp" -mindepth 1 -print -quit | grep -q .; then
     fail "verifier leaked its temporary checkout or catalog"
 fi
+
+# A workflow set with no Git recipe consumer is valid, but one that calls the
+# Git helper in a form the parser cannot read is not.
+mkdir -p "${TEST_ROOT}/no-git" "${TEST_ROOT}/unparsed-git"
+grep -v 'radius_contrib_resource_git_source' "${TEST_ROOT}/extension/workflow.yml" \
+    >"${TEST_ROOT}/no-git/workflow.yml"
+# shellcheck disable=SC2016 # The literal "${resource_type}" is the fixture.
+sed 's|radius_contrib_resource_git_source Radius.Test/widgets|radius_contrib_resource_git_source "${resource_type}"|' \
+    "${TEST_ROOT}/extension/workflow.yml" >"${TEST_ROOT}/unparsed-git/workflow.yml"
+PATH="${TEST_ROOT}/bin:${PATH}" \
+    CATALOG_REF="${REF}" \
+    CATALOG_HELPER="${HELPER_PATH}" \
+    EXTENSION_DIR="${TEST_ROOT}/no-git" \
+    bash "${VERIFIER}" >/dev/null ||
+    fail "verifier rejected workflows with no Git recipe consumer"
+if PATH="${TEST_ROOT}/bin:${PATH}" \
+    CATALOG_REF="${REF}" \
+    CATALOG_HELPER="${HELPER_PATH}" \
+    EXTENSION_DIR="${TEST_ROOT}/unparsed-git" \
+    bash "${VERIFIER}" >/dev/null 2>&1; then
+    fail "verifier accepted a Git recipe consumer it could not parse"
+fi
+
+# Without an explicit CATALOG_REF the verifier fetches the catalog at the
+# immutable commit of the release the control plane pins.
+write_pin_fixture v1.2.3 v1.2.3 ""
+: >"${CURL_LOG}"
+PATH="${TEST_ROOT}/bin:${PATH}" \
+    CATALOG_HELPER="${HELPER_PATH}" \
+    EXTENSION_DIR="${TEST_ROOT}/pins" \
+    RELEASE_FILE="${TEST_ROOT}/pins/release.json" \
+    bash "${VERIFIER}" >/dev/null 2>&1 || true
+grep -Fq "radius-project/radius/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/deploy/manifest/defaults.yaml" "${CURL_LOG}" ||
+    fail "verifier did not default the catalog ref to the control-plane release commit"
 
 # A pack that no longer declares the name the workflow attaches would otherwise
 # only fail at deploy time, when `rad recipe-pack show` cannot resolve it.
@@ -313,5 +416,20 @@ if PATH="${TEST_ROOT}/bin:${PATH}" \
     bash "${VERIFIER}" >/dev/null 2>&1; then
     fail "verifier skipped a --parameters whose name it could not read"
 fi
+
+# Exercise the shipped Azure workflow against the Radius 0.62 pack contract.
+# The catalog intentionally has no legacy 'azure' entry, and curl accepts only
+# the new artifact path. The verifier also checks the name attached after deploy.
+cp "${REPO_ROOT}/.github/extension/run-rad-commands-azure.yml" "${TEST_ROOT}/extension/azure.yml"
+: >"${CURL_LOG}"
+PATH="${TEST_ROOT}/bin:${PATH}" \
+    CATALOG_REF="${REF}" \
+    CATALOG_HELPER="${HELPER_PATH}" \
+    EXTENSION_DIR="${TEST_ROOT}/extension" \
+    bash "${VERIFIER}" >"${TEST_ROOT}/azure.log"
+grep -Fq "/recipe-packs/azure-aks/azure-aks.bicep" "${CURL_LOG}" ||
+    fail "Azure workflow did not download the catalog-pinned AKS recipe pack"
+grep -Fq "Verified recipe pack azure-aks/azure-aks.bicep declares 'azure-aks'" "${TEST_ROOT}/azure.log" ||
+    fail "Azure workflow did not attach the declared AKS recipe pack"
 
 echo "contrib consumer verifier tests passed"

@@ -100,7 +100,7 @@ describe("fetchRecipePack", () => {
     expect(secrets?.concreteResources[0].type).toBe("core/Secret");
   });
 
-  it("reads the kubernetes default pack for aws and kubernetes providers", async () => {
+  it("reads the kubernetes default pack for the kubernetes provider", async () => {
     const KUBE_PACK = `
 resource kubernetesRecipePack 'Radius.Core/recipePacks@2025-08-01-preview' = {
   name: 'default'
@@ -114,17 +114,42 @@ resource kubernetesRecipePack 'Radius.Core/recipePacks@2025-08-01-preview' = {
   }
 }
 `;
-    // Both providers resolve to recipe-packs/kubernetes/default.bicep.
-    expect(recipePackContentPath("aws")).toBe(
-      recipePackContentPath("kubernetes")
-    );
     const gh = fakeGitHub({
-      content: { [recipePackContentPath("aws")]: KUBE_PACK }
+      content: { [recipePackContentPath("kubernetes")]: KUBE_PACK }
     });
-    const recipes = await fetchRecipePack(gh, "aws");
+    const recipes = await fetchRecipePack(gh, "kubernetes");
     expect(recipes).toHaveLength(1);
     expect(recipes[0].resourceType).toBe("Radius.Data/redisCaches");
     expect(recipes[0].concreteResources[0].type).toBe("apps/Deployment");
+  });
+
+  it("reads the pinned aws-eks pack for the aws provider", async () => {
+    const AWS_PACK = `
+resource awsEksRecipePack 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'aws-eks'
+  properties: {
+    recipes: {
+      'Radius.Data/mySqlDatabases': {
+        kind: 'bicep'
+        source: 'ghcr.io/radius-project/aws-eks-recipes/mysqldatabases:latest'
+      }
+    }
+  }
+}
+`;
+    expect(recipePackContentPath("aws")).not.toBe(
+      recipePackContentPath("kubernetes")
+    );
+    const gh = fakeGitHub({
+      content: { [recipePackContentPath("aws")]: AWS_PACK }
+    });
+    const recipes = await fetchRecipePack(gh, "aws");
+    expect(recipes).toHaveLength(1);
+    expect(recipes[0].concreteResources[0]).toMatchObject({
+      type: "AWS.RDS/DBInstance",
+      displayType: "Amazon RDS for MySQL",
+      provider: "aws"
+    });
   });
 
   it("yields an entry with no concrete resource when the source is unrecognized", async () => {
@@ -181,7 +206,7 @@ describe("resolveRecipeOutputs", () => {
     expect(resolved[0].outputResources[0].type).toBe("core/Service");
   });
 
-  it("normalizes legacy Applications.* types before matching", async () => {
+  it("annotates a Kubernetes Deployment output with the AKS cluster service name", async () => {
     const gh = fakeGitHub();
     const recipes = [
       {
@@ -199,9 +224,7 @@ describe("resolveRecipeOutputs", () => {
         ]
       }
     ];
-    const appResources = [
-      { name: "api", type: "Applications.Core/containers" }
-    ];
+    const appResources = [{ name: "api", type: "Radius.Compute/containers" }];
     const resolved = await resolveRecipeOutputs(
       gh,
       appResources,
@@ -212,7 +235,7 @@ describe("resolveRecipeOutputs", () => {
     expect(resolved[0].outputResources[0].displayType).toBe("Deployment (AKS)");
   });
 
-  it("normalizes Applications.Datastores/sqlDatabases to Radius.Data/sqlServerDatabases", async () => {
+  it("resolves Radius.Data/sqlServerDatabases to its Azure concrete resource", async () => {
     const gh = fakeGitHub();
     const recipes = [
       {
@@ -231,7 +254,7 @@ describe("resolveRecipeOutputs", () => {
       }
     ];
     const appResources = [
-      { name: "db", type: "Applications.Datastores/sqlDatabases" }
+      { name: "db", type: "Radius.Data/sqlServerDatabases" }
     ];
     const resolved = await resolveRecipeOutputs(
       gh,
@@ -243,7 +266,7 @@ describe("resolveRecipeOutputs", () => {
     expect(resolved[0].outputResources[0].type).toBe("Microsoft.Sql/servers");
   });
 
-  it("normalizes Applications.Messaging/rabbitMQQueues to Radius.Messaging/rabbitMQ", async () => {
+  it("resolves Radius.Messaging/rabbitMQ to its Azure concrete resource", async () => {
     const gh = fakeGitHub();
     const recipes = [
       {
@@ -261,9 +284,7 @@ describe("resolveRecipeOutputs", () => {
         ]
       }
     ];
-    const appResources = [
-      { name: "queue", type: "Applications.Messaging/rabbitMQQueues" }
-    ];
+    const appResources = [{ name: "queue", type: "Radius.Messaging/rabbitMQ" }];
     const resolved = await resolveRecipeOutputs(
       gh,
       appResources,
@@ -285,14 +306,45 @@ describe("resolveRecipeOutputs", () => {
     expect(resolved[0].outputResources).toEqual([]);
   });
 
-  it("falls back to the raw type when a pack keys a legacy Applications.* type", async () => {
-    // The pack still lists the pre-rename type, so normalization finds nothing
-    // and the raw lookup has to resolve it.
+  it("annotates a Kubernetes Deployment output with the EKS cluster service name", async () => {
     const gh = fakeGitHub();
     const recipes = [
       {
         name: "containers",
-        resourceType: "Applications.Core/containers",
+        resourceType: "Radius.Compute/containers",
+        templateKind: "bicep",
+        templatePath: "ghcr.io/radius-project/kube-recipes/containers:latest",
+        concreteResources: [
+          {
+            name: "deployment",
+            type: "apps/Deployment",
+            provider: "kubernetes",
+            displayType: "Deployment"
+          }
+        ]
+      }
+    ];
+
+    const resolved = await resolveRecipeOutputs(
+      gh,
+      [{ name: "api", type: "Radius.Compute/containers" }],
+      recipes,
+      "aws"
+    );
+
+    expect(resolved[0].recipe?.name).toBe("containers");
+    expect(resolved[0].outputResources[0].displayType).toBe("Deployment (EKS)");
+  });
+
+  it("produces no outputs for a retired Applications.* resource type", async () => {
+    // Only Radius.* types are supported. A pre-rename type is not translated to
+    // its Radius equivalent, so it resolves to nothing rather than silently
+    // borrowing the Radius recipe.
+    const gh = fakeGitHub();
+    const recipes = [
+      {
+        name: "containers",
+        resourceType: "Radius.Compute/containers",
         templateKind: "bicep",
         templatePath: "ghcr.io/radius-project/kube-recipes/containers:latest",
         concreteResources: [
@@ -313,8 +365,40 @@ describe("resolveRecipeOutputs", () => {
       "aws"
     );
 
-    expect(resolved[0].recipe?.name).toBe("containers");
-    expect(resolved[0].outputResources[0].displayType).toBe("Deployment (EKS)");
+    expect(resolved[0].recipe).toBeNull();
+    expect(resolved[0].outputResources).toEqual([]);
+  });
+
+  it("refuses a retired Applications.* type even when a pack still keys it", async () => {
+    const gh = fakeGitHub();
+    const recipes = [
+      {
+        name: "containers",
+        resourceType: "Applications.Core/containers",
+        templateKind: "bicep",
+        templatePath: "ghcr.io/radius-project/kube-recipes/containers:latest",
+        concreteResources: [
+          {
+            name: "deployment",
+            type: "apps/Deployment",
+            provider: "kubernetes",
+            displayType: "Deployment"
+          }
+        ]
+      }
+    ];
+
+    const resolved = await resolveRecipeOutputs(
+      gh,
+      [
+        { name: "api", type: "Applications.Core/containers@2023-10-01-preview" }
+      ],
+      recipes,
+      "aws"
+    );
+
+    expect(resolved[0].recipe).toBeNull();
+    expect(resolved[0].outputResources).toEqual([]);
   });
 
   it("leaves a Deployment display type alone when it already names a cluster service", async () => {

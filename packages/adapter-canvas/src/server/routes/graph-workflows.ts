@@ -1,12 +1,31 @@
+import { randomUUID } from "node:crypto";
 import {
+  createGraphOrchestrator,
+  enrichPlannedGraph,
   evaluateAppSource,
   UNSUPPORTED_NO_DOCKERFILE_MESSAGE
 } from "@radius-project/core";
+import {
+  graphArtifactHandle,
+  graphSourceForSelection,
+  GraphRequestSuperseded,
+  BlankModelAuthoringFailed,
+  type AppBicepSelection
+} from "./graph-pipeline.js";
 import {
   expireGraphProgressWait,
   recordGraphBuildEvent
 } from "../../shared.js";
 import { evaluateAppBicepWait } from "../../graph-progress-contract.js";
+import {
+  ownsWorkspaceGraphOutput,
+  recordModeledGraphSave,
+  stageWorkspaceGraphOutput
+} from "./workspace-graph-output.js";
+import {
+  clearGraphSaveWarningForSelection,
+  modeledGraphSaveWarning
+} from "../../graph-save-warning.js";
 import {
   asGraphModelingFailure,
   GraphModelingFailure
@@ -25,15 +44,22 @@ import type {
   GraphView,
   SourceRefContext
 } from "../../shared.js";
-import type { GraphInstanceEntry, GraphPipeline } from "./graph-pipeline.js";
+import type {
+  GraphInstanceEntry,
+  GraphPipeline,
+  StagedRadArtifacts
+} from "./graph-pipeline.js";
 import type {
   ResolvedWorkspaceBranch,
   WorkspaceBranchResolution
 } from "../../workspace.js";
 import {
   appModelAuthoringFailure,
-  clearAppModelAuthoringFailure
+  clearAppModelAuthoringFailure,
+  reconcileAppModelAuthoringFailure,
+  type AppModelAuthoringFailure
 } from "../../app-model-authoring-failure.js";
+import { captureSourceRefSelection } from "../../source-refs.js";
 
 // The use-case layer behind the three `graphs-planning` write routes.
 //
@@ -57,27 +83,22 @@ const MISSING_ENTRY_PAYLOAD = {
 const GENERATING_APP_BICEP_MESSAGE =
   "Copilot is generating .radius/app.bicep with the Radius app-bicep skill.";
 
-// The terminal text every view shows once modeling has permanently failed. An
-// explicit Canvas refresh is the only retry path, because the failure is fenced
-// by the attempt token that produced it and only a refresh mints a new one.
-function appModelAuthoringFailureDetail(error: string): string {
-  return `Application model generation stopped: ${error} Fix the reported issue, then refresh the Radius Canvas to try modeling again.`;
-}
-
-// The explicit-refresh unfence. `clearAppModelAuthoringFailure` also drops the
-// branch's attempt token, which is only safe once that attempt has reported.
-// Dropping a token no failure is recorded against would strand a modeling run
-// that is still in flight: its eventual report is rejected as stale, so the
-// real error never reaches the view and the wait runs to its timeout instead.
-// A diff makes that reachable from a second view, because it clears both of
-// its branches, either of which another view may already be modeling.
-function retryRecordedAuthoringFailure(
-  state: CanvasState,
-  repo: string,
-  branch: string
-): void {
-  if (!appModelAuthoringFailure(state, repo, branch)) return;
-  clearAppModelAuthoringFailure(state, repo, branch);
+// Reloading unchanged source never requests another attempt.
+function appModelAuthoringFailureDetail(
+  failure: AppModelAuthoringFailure,
+  sourceUnavailable = false
+): string {
+  // Only planned attempts record an environment, so only they retry on an
+  // environment change.
+  const update =
+    failure.environmentKey ?
+      "update the branch or target environment"
+    : "update the branch";
+  const recovery =
+    failure.sourceRevision && !sourceUnavailable ?
+      `To retry, change saved source files, ${update}, or click Refresh.`
+    : "The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.";
+  return `Application model generation failed: ${failure.error} ${recovery}`;
 }
 
 // `bare` responses are written without a `Content-Type` header, exactly as the
@@ -131,7 +152,11 @@ export interface GraphWorkflowDependencies<
     progressView: GraphProgressView,
     // Re-checked inside the handoff, immediately before it mints attempt tokens
     // and speaks, because it probes and waits long after this route responded.
-    isCurrent?: () => boolean
+    // It follows the selection, not the request, so the page's own automatic
+    // polls for the same repo and branches do not end the handoff.
+    isCurrent?: () => boolean,
+    environmentKey?: string,
+    onFailure?: (message: string) => void
   ): void;
   triggerGraphRepairHandoff(
     entry: TEntry,
@@ -198,6 +223,13 @@ export interface GraphWorkflowDependencies<
     repo: string,
     branches: string[]
   ): Promise<number | null>;
+  // Saved workspace source fingerprint or remote branch commit. An unavailable
+  // read throws or returns an empty string; neither proves a source change.
+  readBranchSourceRevision(
+    entry: TEntry,
+    repo: string,
+    branch: string
+  ): Promise<string>;
   record(value: unknown): Record<string, unknown>;
   optionalString(value: unknown): string;
   errorMessage(error: unknown): string;
@@ -238,9 +270,11 @@ const MISSING_ENTRY_OUTCOME = bare(503, MISSING_ENTRY_PAYLOAD);
 
 interface GraphProgressHandle {
   view: GraphProgressView;
+  key: string;
   generation: number;
   owner: number;
   record: GraphProgressRecord;
+  selectionEpoch: string;
 }
 
 function graphProgressRecord(
@@ -256,7 +290,8 @@ function beginGraphProgress(
   key: string,
   target: { repo: string; branches: string[] },
   nowMs: number,
-  restartExpired: boolean
+  restartExpired: boolean,
+  retryModeling: boolean
 ): GraphProgressHandle {
   const existing = graphProgressRecord(state, view);
   // A build that is already in flight for this view is continued rather than
@@ -265,15 +300,22 @@ function beginGraphProgress(
   // stages already reported — exactly the reset a user sees when they leave the
   // page and come back.
   const sameKey = existing?.graphProgressKey === key;
+  const selectionEpoch =
+    (sameKey && existing.graphProgressSelectionEpoch) || randomUUID();
+  const handoffFailed =
+    typeof existing?.graphProgressHandoffFailure === "string";
   const continuing =
     sameKey &&
+    !retryModeling &&
+    !(handoffFailed && restartExpired) &&
     !(
       restartExpired &&
       typeof existing.graphProgressWaitExpiredMessage === "string"
     ) &&
     ((existing.graphProgressActive === true &&
       existing.graphProgressAwaitingModel === true) ||
-      typeof existing.graphProgressWaitExpiredMessage === "string");
+      typeof existing.graphProgressWaitExpiredMessage === "string" ||
+      handoffFailed);
   const record: GraphProgressRecord =
     continuing && existing ? existing : (
       {
@@ -290,7 +332,7 @@ function beginGraphProgress(
       }
     );
   record.graphProgressActive = true;
-  record.graphProgressAwaitingModel = false;
+  record.graphProgressSelectionEpoch = selectionEpoch;
   record.graphProgressRepo = target.repo;
   record.graphProgressBranches = target.branches;
   record.graphProgressOwner += 1;
@@ -298,9 +340,11 @@ function beginGraphProgress(
   state.graphProgressRecords[view] = record;
   return {
     view,
+    key,
     generation: record.graphProgressGeneration,
     owner: record.graphProgressOwner,
-    record
+    record,
+    selectionEpoch
   };
 }
 
@@ -312,6 +356,14 @@ function isCurrentGraphProgress(
   return (
     record?.graphProgressGeneration === handle.generation &&
     record.graphProgressOwner === handle.owner
+  );
+}
+
+function ownsGraphSelection(state: CanvasState, handle: GraphProgressHandle) {
+  const record = graphProgressRecord(state, handle.view);
+  return (
+    record?.graphProgressKey === handle.key &&
+    record.graphProgressSelectionEpoch === handle.selectionEpoch
   );
 }
 
@@ -331,6 +383,7 @@ function endGraphProgress(
   delete record.graphProgressWaitStartedAtMs;
   delete record.graphProgressLastActivityAtMs;
   delete record.graphProgressWaitExpiredMessage;
+  delete record.graphProgressHandoffFailure;
 }
 
 // Close the record for every outcome except the app.bicep handoff. That build
@@ -352,7 +405,27 @@ function settleGraphProgress(
   if (!handle || !isCurrentGraphProgress(state, handle)) return outcome;
   const record = graphProgressRecord(state, handle.view);
   if (!record) return outcome;
+  if (
+    outcome.payload.needsAppBicep === true &&
+    record.graphProgressHandoffFailure
+  ) {
+    record.graphProgressActive = false;
+    record.graphProgressAwaitingModel = false;
+    const payload = {
+      ...outcome.payload,
+      error: record.graphProgressHandoffFailure
+    };
+    Reflect.deleteProperty(payload, "needsAppBicep");
+    return { ...outcome, payload };
+  }
   if (outcome.payload.needsAppBicep !== true) {
+    if (
+      outcome.payload.error === record.graphProgressHandoffFailure &&
+      record.graphProgressHandoffFailure
+    ) {
+      record.graphProgressActive = false;
+      return outcome;
+    }
     endGraphProgress(state, handle);
     return outcome;
   }
@@ -442,8 +515,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
   async function settleWorkflow(
     run: () => Promise<GraphWorkflowOutcome>,
     hooks: {
+      stagedArtifacts: StagedRadArtifacts[];
       state: () => CanvasState | undefined;
       progressHandle: () => GraphProgressHandle | undefined;
+      errorOwner?: () =>
+        | {
+            isCurrent: () => boolean;
+            verifyBranches: Array<(() => Promise<boolean>) | undefined>;
+          }
+        | undefined;
       onError: (error: string) => void;
       repair: () =>
         | { entry: TEntry; request: Omit<GraphRepairRequest, "diagnostic"> }
@@ -454,35 +534,80 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       modelingTarget: () => { repo: string; branches: string[] };
     }
   ): Promise<GraphWorkflowOutcome> {
-    let outcome: GraphWorkflowOutcome;
+    let result:
+      | { ok: true; outcome: GraphWorkflowOutcome }
+      | { ok: false; error: unknown };
     try {
-      outcome = await run();
-    } catch (e) {
-      const error = dependencies.errorMessage(e);
+      result = { ok: true, outcome: await run() };
+    } catch (error) {
+      result = { ok: false, error };
+    } finally {
+      for (const staged of hooks.stagedArtifacts) {
+        if (!staged.remote || !staged.dir) continue;
+        try {
+          await pipeline.discardStagedArtifacts(staged);
+        } catch (error) {
+          dependencies.logError(
+            `[radius graph] could not remove staged artifacts: ${dependencies.errorMessage(error)}`
+          );
+        }
+      }
+    }
+
+    let outcome: GraphWorkflowOutcome;
+    if (result.ok) {
+      outcome = result.outcome;
+    } else {
+      const { error: failure } = result;
+      const owner = hooks.errorOwner?.();
+      const blankFailure = failure instanceof BlankModelAuthoringFailed;
+      if (
+        failure instanceof GraphRequestSuperseded ||
+        (owner &&
+          (!(await ownsWorkspaceGraphOutput(
+            owner.isCurrent,
+            ...owner.verifyBranches,
+            blankFailure ? failure.verifyWorkspaceBranch : undefined
+          )) ||
+            !owner.isCurrent()))
+      ) {
+        if (!blankFailure)
+          endGraphProgress(hooks.state(), hooks.progressHandle());
+        return json(409, STALE_PAYLOAD);
+      }
+      const error = dependencies.errorMessage(failure);
       hooks.onError(error);
       const repair = hooks.repair();
-      if (e instanceof GraphModelingFailure && repair && hooks.shouldRepair()) {
-        const attempt = dependencies.triggerGraphRepairHandoff(repair.entry, {
-          ...repair.request,
-          diagnostic: e.diagnostic
-        });
-        outcome = json(400, {
+      if (blankFailure) {
+        outcome = json(200, {
           error,
           modelingFailed: true,
-          ...attempt
+          appModelAuthoringFailed: true
         });
+      } else if (
+        failure instanceof GraphModelingFailure &&
+        repair &&
+        hooks.shouldRepair()
+      ) {
+        const attempt = dependencies.triggerGraphRepairHandoff(repair.entry, {
+          ...repair.request,
+          diagnostic: failure.diagnostic
+        });
+        outcome = json(400, { error, modelingFailed: true, ...attempt });
       } else {
         outcome = json(400, { error });
       }
     }
-
     const state = hooks.state();
     if (!state) return outcome;
     // Only an answer that asks the page to keep waiting needs the liveness
     // probe, so the ordinary success and failure paths pay nothing for it.
     const target = hooks.modelingTarget();
     const modelingActivityAtMs =
-      outcome.payload.needsAppBicep === true ?
+      (
+        outcome.payload.needsAppBicep === true &&
+        !hooks.progressHandle()?.record.graphProgressHandoffFailure
+      ) ?
         await dependencies.observeModelingRun(
           state,
           target.repo,
@@ -548,26 +673,66 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     return headReason;
   }
 
+  function recordHandoffFailure(
+    handle: GraphProgressHandle,
+    isCurrent: () => boolean
+  ) {
+    return (message: string): void => {
+      const record = handle.record;
+      if (
+        !isCurrent() ||
+        !record.graphProgressActive ||
+        !modelCreationIsRunning(record)
+      )
+        return;
+      record.graphProgressHandoffFailure = message;
+      record.graphProgressActive = false;
+      record.graphProgressAwaitingModel = false;
+      delete record.graphProgressWaitStartedAtMs;
+      delete record.graphProgressLastActivityAtMs;
+      appendGraphEvent(record, "creating_model", "failed", message);
+    };
+  }
+
   async function appBicepHandoffOutcome(
     entry: TEntry,
     repo: string,
     branch: string,
     progressView: Extract<GraphProgressView, "graph" | "planned">,
     reportRefusal: (detail: string) => void,
-    retryAuthoring: boolean,
-    isCurrent?: () => boolean
+    isCurrent: () => boolean,
+    // Forwarded to the handoff, which probes and waits long after this request
+    // is replaced by the page's next automatic poll for the same selection.
+    selectionIsCurrent: () => boolean,
+    retry: { userRequested?: boolean; environmentKey?: string },
+    handle: GraphProgressHandle
   ): Promise<GraphWorkflowOutcome> {
-    if (isCurrent && !isCurrent()) return json(409, STALE_PAYLOAD);
-    if (retryAuthoring) {
-      retryRecordedAuthoringFailure(entry.state, repo, branch);
-    }
+    if (!isCurrent()) return json(409, STALE_PAYLOAD);
+    if (handle.record.graphProgressHandoffFailure)
+      return json(200, {
+        error: handle.record.graphProgressHandoffFailure,
+        repo,
+        branch
+      });
+    const sourceCheck = await reconcileAppModelAuthoringFailure(
+      entry.state,
+      repo,
+      branch,
+      () => dependencies.readBranchSourceRevision(entry, repo, branch),
+      isCurrent,
+      retry
+    );
+    if (!isCurrent()) return json(409, STALE_PAYLOAD);
     const authoringFailure = appModelAuthoringFailure(
       entry.state,
       repo,
       branch
     );
     if (authoringFailure) {
-      const detail = appModelAuthoringFailureDetail(authoringFailure.error);
+      const detail = appModelAuthoringFailureDetail(
+        authoringFailure,
+        sourceCheck === "unavailable"
+      );
       reportRefusal(detail);
       return json(200, {
         error: detail,
@@ -578,7 +743,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       });
     }
     const refusal = await branchRefusalReason(entry, repo, branch);
-    if (isCurrent && !isCurrent()) return json(409, STALE_PAYLOAD);
+    if (!isCurrent()) return json(409, STALE_PAYLOAD);
+    if (handle.record.graphProgressHandoffFailure)
+      return json(200, {
+        error: handle.record.graphProgressHandoffFailure,
+        repo,
+        branch
+      });
     if (refusal) {
       reportRefusal(refusal);
       return json(200, {
@@ -597,7 +768,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       repo,
       branch,
       "graph",
-      progressView
+      progressView,
+      selectionIsCurrent,
+      retry.environmentKey,
+      recordHandoffFailure(handle, selectionIsCurrent)
     );
     return json(200, {
       error: GENERATING_APP_BICEP_MESSAGE,
@@ -615,12 +789,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     instanceId,
     body
   }: GraphWorkflowRequest): Promise<GraphWorkflowOutcome> {
+    const stagedArtifacts: StagedRadArtifacts[] = [];
     let activeState: CanvasState | undefined;
     let activeRepair:
       { entry: TEntry; repo: string; branch: string } | undefined;
     let activeGeneration: number | undefined;
     let activeProgressHandle: GraphProgressHandle | undefined;
     let activeSourceToken: string | undefined;
+    let ownsGraphRequest: (() => boolean) | undefined;
+    let output: ReturnType<typeof stageWorkspaceGraphOutput>;
     const run = async (): Promise<GraphWorkflowOutcome> => {
       const data = dependencies.record(JSON.parse(body));
       const repo = dependencies.optionalString(data.repo);
@@ -665,16 +842,39 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         "graph",
         { repo, branch }
       );
+      clearGraphSaveWarningForSelection(state, repo, branch);
       activeSourceToken = sourceRefContext.token;
+      const progressKey = JSON.stringify({ repo, branch });
       const progressHandle = beginGraphProgress(
         state,
         "graph",
-        JSON.stringify({ repo, branch }),
+        progressKey,
         { repo, branches: [branch] },
         dependencies.now(),
-        data.restartWait === true
+        data.restartWait === true,
+        data.retryModeling === true
       );
       activeProgressHandle = progressHandle;
+      const isCurrentSourceRef = (): boolean =>
+        dependencies.isCurrentSourceRefToken(
+          state,
+          "graph",
+          sourceRefContext.token
+        );
+      const sourceSelectionCurrent = captureSourceRefSelection(state, "graph");
+      const isCurrentSelection = (): boolean =>
+        dependencies.readInstanceEntry(instanceId) === entry &&
+        ownsGraphSelection(state, progressHandle) &&
+        sourceSelectionCurrent() &&
+        isCurrentSourceRef();
+      const workspacePath = state.workspacePath;
+      const isCurrentOutput = () =>
+        dependencies.readInstanceEntry(instanceId) === entry &&
+        state.graphBuildGeneration === requestGeneration &&
+        isCurrentSourceRef() &&
+        state.workspacePath === workspacePath;
+      ownsGraphRequest = () =>
+        isCurrentOutput() && isCurrentGraphProgress(state, progressHandle);
 
       // Every event is gated on the generation, so a superseded request stops
       // writing to the event stream the page is polling.
@@ -700,8 +900,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         `Checking ${repo} for .radius/app.bicep.`
       );
       const selection = await pipeline.selectAppBicep(entry, repo, branch);
+      if (
+        state.graphBuildGeneration !== requestGeneration ||
+        !isCurrentSourceRef()
+      ) {
+        return json(409, STALE_PAYLOAD);
+      }
       const content = selection.content;
       if (content) {
+        delete progressHandle.record.graphProgressHandoffFailure;
         clearAppModelAuthoringFailure(state, repo, branch);
         if (modelCreationIsRunning(progressHandle.record)) {
           addEvent(
@@ -719,7 +926,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           repo,
           branch,
           "graph",
-          "graph"
+          "graph",
+          isCurrentSelection
         );
       } else {
         addEvent(
@@ -738,7 +946,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           branch,
           "graph",
           (detail) => addEvent("creating_model", "failed", detail),
-          data.restartWait === true
+          () =>
+            state.graphBuildGeneration === requestGeneration &&
+            isCurrentGraphProgress(state, progressHandle) &&
+            isCurrentSourceRef(),
+          isCurrentSelection,
+          { userRequested: data.retryModeling === true },
+          progressHandle
         );
         return withResolvedBranch(outcome, resolvedBranch);
       }
@@ -751,25 +965,27 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch,
         log: addBuildDetail
       });
+      stagedArtifacts.push(staged);
       const definitionHash = pipeline.definitionHashFor(selection, staged);
       const modelRevision = pipeline.modelRevisionFor(selection);
-      if (state.graphBuildGeneration !== requestGeneration) {
-        // Best-effort: a superseded request must still answer 409 even if the
-        // temp directory cannot be removed.
-        try {
-          pipeline.discardStagedArtifacts(staged);
-        } catch {
-          /* best-effort */
-        }
+      if (
+        state.graphBuildGeneration !== requestGeneration ||
+        !isCurrentSourceRef()
+      ) {
         return bare(409, STALE_PAYLOAD);
       }
       if (
         data.refresh &&
         dependencies.canReuseModeledGraph(state, repo, branch, definitionHash)
       ) {
-        // Deliberately *not* best-effort, unlike the stale exit above: a failure
-        // here falls into the catch and answers 400. Preserved as-is.
-        pipeline.discardStagedArtifacts(staged);
+        if (
+          !(await ownsWorkspaceGraphOutput(
+            isCurrentOutput,
+            selection.verifyWorkspaceBranch
+          )) ||
+          !isCurrentOutput()
+        )
+          return json(409, STALE_PAYLOAD);
         // Keep persisted provenance in step with what this response reports, so
         // a later page render cannot disagree with the page it just answered.
         state.graphFollowsWorkspaceBranch =
@@ -781,7 +997,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
             reload: false,
             resources: state.graphResources,
             fromWorkspace: selection.fromWorkspace,
-            cached: true
+            cached: true,
+            ...modeledGraphSaveWarning(state, repo, branch)
           }),
           resolvedBranch
         );
@@ -792,15 +1009,30 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         "running",
         "Compiling the application model and building the resource graph."
       );
-      const resources = await compileResources(
-        {
-          selection,
-          staged,
-          log: addBuildDetail,
-          saveGraphJsonTo: graphJsonPath
-        },
-        { repo, branch }
-      );
+      if (!isCurrentOutput()) return json(409, STALE_PAYLOAD);
+      output = stageWorkspaceGraphOutput(graphJsonPath, dependencies.logError);
+      let resources: CanvasGraphResource[];
+      try {
+        resources = await compileResources(
+          {
+            selection,
+            staged,
+            log: addBuildDetail,
+            saveGraphJsonTo: output?.compilerPath
+          },
+          { repo, branch }
+        );
+      } catch (error) {
+        if (
+          !(await ownsWorkspaceGraphOutput(
+            isCurrentOutput,
+            selection.verifyWorkspaceBranch
+          ))
+        )
+          throw new GraphRequestSuperseded();
+        output?.invalidate();
+        throw error;
+      }
       addEvent(
         "building_graph",
         "succeeded",
@@ -818,7 +1050,12 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         // mutant, so this branch is structurally unreachable in coverage.
         // Re-checked after the compile, which is the slow stage: the generation
         // can have moved on while `rad` was running.
-        if (state.graphBuildGeneration !== requestGeneration) {
+        if (
+          !(await ownsWorkspaceGraphOutput(
+            isCurrentOutput,
+            selection.verifyWorkspaceBranch
+          ))
+        ) {
           return json(409, STALE_PAYLOAD);
         }
         if (
@@ -832,6 +1069,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         ) {
           return json(409, STALE_PAYLOAD);
         }
+        recordModeledGraphSave(
+          state,
+          repo,
+          branch,
+          definitionHash,
+          output?.publish()
+        );
         state.graphTargetRepo = repo;
         state.graphBranch = branch;
         state.graphFollowsWorkspaceBranch =
@@ -854,44 +1098,54 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         json(200, {
           reload: !data.refresh,
           resources,
-          fromWorkspace: selection.fromWorkspace
+          fromWorkspace: selection.fromWorkspace,
+          ...modeledGraphSaveWarning(state, repo, branch)
         }),
         resolvedBranch
       );
     };
-    return await settleWorkflow(run, {
-      state: () => activeState,
-      progressHandle: () => activeProgressHandle,
-      onError: (error) => {
-        if (activeState?.graphBuildGeneration === activeGeneration) {
-          failRunningGraphEvent(activeState, activeProgressHandle, error);
-        }
-      },
-      repair: () =>
-        activeRepair ?
-          {
-            entry: activeRepair.entry,
-            request: {
-              view: "graph",
-              repo: activeRepair.repo,
-              branches: [activeRepair.branch]
-            }
+    try {
+      return await settleWorkflow(run, {
+        stagedArtifacts,
+        state: () => activeState,
+        progressHandle: () => activeProgressHandle,
+        errorOwner: () =>
+          ownsGraphRequest ?
+            { isCurrent: ownsGraphRequest, verifyBranches: [] }
+          : undefined,
+        onError: (error) => {
+          if (activeState?.graphBuildGeneration === activeGeneration) {
+            failRunningGraphEvent(activeState, activeProgressHandle, error);
           }
-        : undefined,
-      shouldRepair: () =>
-        activeState !== undefined &&
-        activeState.graphBuildGeneration === activeGeneration &&
-        activeSourceToken !== undefined &&
-        dependencies.isCurrentSourceRefToken(
-          activeState,
-          "graph",
-          activeSourceToken
-        ),
-      modelingTarget: () => ({
-        repo: activeRepair?.repo || "",
-        branches: activeRepair ? [activeRepair.branch] : []
-      })
-    });
+        },
+        repair: () =>
+          activeRepair ?
+            {
+              entry: activeRepair.entry,
+              request: {
+                view: "graph",
+                repo: activeRepair.repo,
+                branches: [activeRepair.branch]
+              }
+            }
+          : undefined,
+        shouldRepair: () =>
+          activeState !== undefined &&
+          activeState.graphBuildGeneration === activeGeneration &&
+          activeSourceToken !== undefined &&
+          dependencies.isCurrentSourceRefToken(
+            activeState,
+            "graph",
+            activeSourceToken
+          ),
+        modelingTarget: () => ({
+          repo: activeRepair?.repo || "",
+          branches: activeRepair ? [activeRepair.branch] : []
+        })
+      });
+    } finally {
+      output?.dispose();
+    }
   }
 
   // The planned graph: the modeled application projected through a provider's
@@ -901,12 +1155,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     instanceId,
     body
   }: GraphWorkflowRequest): Promise<GraphWorkflowOutcome> {
+    const stagedArtifacts: StagedRadArtifacts[] = [];
     let activeState: CanvasState | undefined;
     let activeRepair:
       { entry: TEntry; repo: string; branch: string } | undefined;
     let activeGeneration: number | undefined;
     let activeProgressHandle: GraphProgressHandle | undefined;
     let activeSourceToken: string | undefined;
+    let ownsPlanRequest: (() => boolean) | undefined;
+    let verifyPlanBranch: AppBicepSelection["verifyWorkspaceBranch"];
     const run = async (): Promise<GraphWorkflowOutcome> => {
       const data = dependencies.record(JSON.parse(body));
       const repo = dependencies.optionalString(data.repo);
@@ -957,28 +1214,56 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       } else if (data.refresh !== true) {
         state.plannedEnvironment = "";
       }
+      const environmentKey = JSON.stringify([
+        provider,
+        state.plannedEnvironment || ""
+      ]);
       const sourceRefContext = dependencies.prepareSourceRefResources(
         entry,
         "planned",
         { repo, branch }
       );
       activeSourceToken = sourceRefContext.token;
+      const progressKey = JSON.stringify({
+        repo,
+        branch,
+        provider,
+        environment: state.plannedEnvironment
+      });
       const progressHandle = beginGraphProgress(
         state,
         "planned",
-        JSON.stringify({
-          repo,
-          branch,
-          provider,
-          environment: state.plannedEnvironment
-        }),
+        progressKey,
         { repo, branches: [branch] },
         dependencies.now(),
-        data.restartWait === true
+        data.restartWait === true,
+        data.retryModeling === true
       );
       activeProgressHandle = progressHandle;
       const isCurrentPlan = (): boolean =>
         dependencies.isCurrentPlannedGraphRequest(state, planGeneration);
+      const isCurrentSourceRef = (): boolean =>
+        dependencies.isCurrentSourceRefToken(
+          state,
+          "planned",
+          sourceRefContext.token
+        );
+      const sourceSelectionCurrent = captureSourceRefSelection(
+        state,
+        "planned"
+      );
+      const isCurrentSelection = (): boolean =>
+        dependencies.readInstanceEntry(instanceId) === entry &&
+        ownsGraphSelection(state, progressHandle) &&
+        sourceSelectionCurrent() &&
+        isCurrentSourceRef();
+      const workspacePath = state.workspacePath;
+      const ownsPlan = () =>
+        isCurrentSelection() &&
+        isCurrentPlan() &&
+        isCurrentGraphProgress(state, progressHandle) &&
+        state.workspacePath === workspacePath;
+      ownsPlanRequest = ownsPlan;
 
       const addEvent = (
         stage: GraphBuildStage,
@@ -1003,7 +1288,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         `Checking ${repo} for .radius/app.bicep.`
       );
       const selection = await pipeline.selectAppBicep(entry, repo, branch);
-      if (!isCurrentPlan()) return json(409, STALE_PAYLOAD);
+      verifyPlanBranch = selection.verifyWorkspaceBranch;
+      if (!isCurrentPlan() || !isCurrentSourceRef())
+        return json(409, STALE_PAYLOAD);
       const content = selection.content;
       if (!content) {
         addEvent(
@@ -1022,11 +1309,20 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           branch,
           "planned",
           (detail) => addEvent("creating_model", "failed", detail),
-          data.restartWait === true,
-          isCurrentPlan
+          () =>
+            isCurrentPlan() &&
+            isCurrentGraphProgress(state, progressHandle) &&
+            isCurrentSourceRef(),
+          isCurrentSelection,
+          {
+            userRequested: data.retryModeling === true,
+            environmentKey
+          },
+          progressHandle
         );
         return withResolvedBranch(outcome, resolvedBranch);
       }
+      delete progressHandle.record.graphProgressHandoffFailure;
       clearAppModelAuthoringFailure(state, repo, branch);
       if (modelCreationIsRunning(progressHandle.record)) {
         addEvent(
@@ -1044,7 +1340,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         repo,
         branch,
         "graph",
-        "planned"
+        "planned",
+        isCurrentSelection,
+        environmentKey
       );
 
       const staged = await pipeline.stageArtifacts({
@@ -1054,13 +1352,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch,
         log: addBuildDetail
       });
+      stagedArtifacts.push(staged);
       const definitionHash = pipeline.definitionHashFor(selection, staged);
-      if (!isCurrentPlan()) {
-        try {
-          pipeline.discardStagedArtifacts(staged);
-        } catch {
-          /* best-effort */
-        }
+      if (!isCurrentPlan() || !isCurrentSourceRef()) {
         return json(409, STALE_PAYLOAD);
       }
       const canReusePlannedGraph =
@@ -1072,7 +1366,14 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         previousPlanSelection.environment === state.plannedEnvironment &&
         state.plannedDefinitionHash === definitionHash;
       if (canReusePlannedGraph) {
-        pipeline.discardStagedArtifacts(staged);
+        if (
+          !(await ownsWorkspaceGraphOutput(
+            ownsPlan,
+            selection.verifyWorkspaceBranch
+          )) ||
+          !ownsPlan()
+        )
+          return json(409, STALE_PAYLOAD);
         state.plannedResources = previousPlannedResources;
         state.plannedFollowsWorkspaceBranch =
           branchResolution.followsWorkspaceBranch;
@@ -1110,36 +1411,67 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         "running",
         `Resolving ${provider} recipes for the planned resources.`
       );
-      const recipes: unknown[] = await dependencies.fetchRecipePack(provider);
-
-      // Surface pack recipes we couldn't map to a concrete resource so the gap
-      // is visible (rather than silently rendering the abstract type). Empty
-      // today for the Azure pack; fires if the pack adds a recipe source the
-      // curated map doesn't yet cover.
-      const unmappedRecipes = recipes.filter((recipe) => {
-        const concrete = dependencies.record(recipe).concreteResources;
-        return !Array.isArray(concrete) || concrete.length === 0;
-      });
-      if (unmappedRecipes.length) {
-        addEvent(
-          "resolving_recipes",
-          "running",
-          `Note: ${
-            unmappedRecipes.length
-          } pack recipe(s) have no concrete-resource mapping yet (${unmappedRecipes
-            .map((recipe) =>
-              dependencies.optionalString(
-                dependencies.record(recipe).resourceType
+      const enriched = await enrichPlannedGraph(
+        resources,
+        provider,
+        {
+          fetchRecipePack: async (selectedProvider) => {
+            const recipes =
+              await dependencies.fetchRecipePack(selectedProvider);
+            // Surface pack recipes we couldn't map to a concrete resource so the gap
+            // is visible (rather than silently rendering the abstract type). Empty
+            // today for the Azure pack; fires if the pack adds a recipe source the
+            // curated map doesn't yet cover.
+            const unmappedRecipes = recipes.filter((recipe) => {
+              const concrete = dependencies.record(recipe).concreteResources;
+              return !Array.isArray(concrete) || concrete.length === 0;
+            });
+            if (unmappedRecipes.length) {
+              addEvent(
+                "resolving_recipes",
+                "running",
+                `Note: ${
+                  unmappedRecipes.length
+                } pack recipe(s) have no concrete-resource mapping yet (${unmappedRecipes
+                  .map((recipe) =>
+                    dependencies.optionalString(
+                      dependencies.record(recipe).resourceType
+                    )
+                  )
+                  .join(", ")}); those nodes show their abstract Radius type.`
+              );
+            }
+            return recipes;
+          },
+          resolveRecipeOutputs: async (
+            authoredResources,
+            recipes,
+            selectedProvider
+          ) =>
+            pipeline.toCanvasResources(
+              await dependencies.resolveRecipeOutputs(
+                authoredResources,
+                recipes,
+                selectedProvider
               )
             )
-            .join(", ")}); those nodes show their abstract Radius type.`
-        );
-      }
-
-      // For each abstract resource, resolve its recipe and concrete outputs.
-      const plannedResources = pipeline.toCanvasResources(
-        await dependencies.resolveRecipeOutputs(resources, recipes, provider)
+        },
+        {
+          checkCancelled: () => {
+            if (!isCurrentPlan() || !isCurrentSourceRef())
+              throw new GraphRequestSuperseded();
+          }
+        }
       );
+      const { recipes, resources: plannedResources } = enriched;
+      if (
+        !(await ownsWorkspaceGraphOutput(
+          ownsPlan,
+          selection.verifyWorkspaceBranch
+        )) ||
+        !ownsPlan()
+      )
+        return json(409, STALE_PAYLOAD);
       addEvent(
         "resolving_recipes",
         "succeeded",
@@ -1153,9 +1485,6 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
 
       if (sourceRefContext) {
         // Equivalent mutant, as in load-graph: retained verbatim, unreachable.
-        if (!isCurrentPlan()) {
-          return json(409, STALE_PAYLOAD);
-        }
         if (
           !dependencies.setSourceRefResources(
             entry,
@@ -1200,8 +1529,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       );
     };
     return await settleWorkflow(run, {
+      stagedArtifacts,
       state: () => activeState,
       progressHandle: () => activeProgressHandle,
+      errorOwner: () =>
+        ownsPlanRequest ?
+          { isCurrent: ownsPlanRequest, verifyBranches: [verifyPlanBranch] }
+        : undefined,
       onError: (error) => {
         if (
           activeState &&
@@ -1253,6 +1587,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     instanceId,
     body
   }: GraphWorkflowRequest): Promise<GraphWorkflowOutcome> {
+    const stagedArtifacts: StagedRadArtifacts[] = [];
     // Declared outside the `try` so the catch can tell whether the failure
     // belongs to the selection still on screen before it writes `diffError`.
     let sourceRefContext: SourceRefContext | null = null;
@@ -1260,6 +1595,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     let activeRepair:
       { entry: TEntry; repo: string; base: string; head: string } | undefined;
     let activeProgressHandle: GraphProgressHandle | undefined;
+    let ownsDiffRequest: (() => boolean) | undefined;
+    const verifyDiffBranches: Array<
+      AppBicepSelection["verifyWorkspaceBranch"]
+    > = [];
     const run = async (): Promise<GraphWorkflowOutcome> => {
       const data = JSON.parse(body);
       const repo = data.repo || "";
@@ -1279,13 +1618,19 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         base: data.base,
         head: data.head
       };
+      const progressKey = JSON.stringify({
+        repo,
+        base: data.base,
+        head: data.head
+      });
       const progressHandle = beginGraphProgress(
         state,
         "diff",
-        JSON.stringify({ repo, base: data.base, head: data.head }),
+        progressKey,
         { repo, branches: [data.base, data.head] },
         dependencies.now(),
-        data.restartWait === true
+        data.restartWait === true,
+        data.retryModeling === true
       );
       activeProgressHandle = progressHandle;
       // True while this request is still the comparison on screen. A selector
@@ -1293,7 +1638,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       // source-reference token; anything this one writes afterwards — progress
       // events, authoring-failure state, a handoff — would belong to a
       // comparison the user already left.
+      const workspacePath = state.workspacePath;
       const isCurrentRequest = (): boolean =>
+        dependencies.readInstanceEntry(instanceId) === entry &&
+        state.workspacePath === workspacePath &&
         isCurrentGraphProgress(state, progressHandle) &&
         dependencies.isCurrentSourceRefToken(
           state,
@@ -1313,6 +1661,14 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         baseBranch: data.base,
         headBranch: data.head
       });
+      const { token: handoffSourceToken } = sourceRefContext;
+      const sourceSelectionCurrent = captureSourceRefSelection(state, "diff");
+      const isCurrentSelection = (): boolean =>
+        dependencies.readInstanceEntry(instanceId) === entry &&
+        ownsGraphSelection(state, progressHandle) &&
+        sourceSelectionCurrent() &&
+        dependencies.isCurrentSourceRefToken(state, "diff", handoffSourceToken);
+      ownsDiffRequest = isCurrentRequest;
       state.diffBase = data.base;
       state.diffHead = data.head;
       state.diffTargetRepo = repo;
@@ -1327,10 +1683,20 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         "running",
         `Checking ${data.base} and ${data.head} for application models.`
       );
-      const [baseSelection, headSelection] = await Promise.all([
-        pipeline.selectAppBicep(entry, repo, data.base),
-        pipeline.selectAppBicep(entry, repo, data.head)
+      const [baseResult, headResult] = await Promise.allSettled([
+        pipeline.selectAppBicep(entry, repo, data.base).then((selection) => {
+          verifyDiffBranches[0] = selection.verifyWorkspaceBranch;
+          return selection;
+        }),
+        pipeline.selectAppBicep(entry, repo, data.head).then((selection) => {
+          verifyDiffBranches[1] = selection.verifyWorkspaceBranch;
+          return selection;
+        })
       ]);
+      if (baseResult.status === "rejected") throw baseResult.reason;
+      if (headResult.status === "rejected") throw headResult.reason;
+      const baseSelection = baseResult.value;
+      const headSelection = headResult.value;
 
       // The selections were awaited, so a newer comparison may now own the
       // fencing state for these branches. Writing to it from here would clear
@@ -1338,17 +1704,35 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       // legitimate failure report as stale or promote an abandoned handoff.
       if (!isCurrentRequest()) return json(409, STALE_PAYLOAD);
 
-      // An explicit refresh is the retry path the failure text names, so it
-      // clears BOTH sides: the user is asking for the whole comparison again,
-      // and leaving either side fenced would end the retry immediately. This
-      // runs before the both-missing check so a refresh still unfences the
-      // missing side of a half-modeled comparison.
-      if (data.restartWait === true) {
-        retryRecordedAuthoringFailure(state, repo, data.base);
-        retryRecordedAuthoringFailure(state, repo, data.head);
-      }
+      // Source changes or an explicit retry can release a concluded failure.
+      // This runs before the both-missing check so a half-modeled comparison
+      // still frees the missing side when that branch has moved.
+      const sourceChecks = await Promise.all([
+        reconcileAppModelAuthoringFailure(
+          state,
+          repo,
+          data.base,
+          () => dependencies.readBranchSourceRevision(entry, repo, data.base),
+          isCurrentRequest,
+          { userRequested: data.retryModeling === true }
+        ),
+        reconcileAppModelAuthoringFailure(
+          state,
+          repo,
+          data.head,
+          () => dependencies.readBranchSourceRevision(entry, repo, data.head),
+          isCurrentRequest,
+          { userRequested: data.retryModeling === true }
+        )
+      ]);
+      if (!isCurrentRequest()) return json(409, STALE_PAYLOAD);
 
       if (!baseSelection.content && !headSelection.content) {
+        if (progressHandle.record.graphProgressHandoffFailure)
+          return json(200, {
+            error: progressHandle.record.graphProgressHandoffFailure,
+            repo
+          });
         addEvent(
           "checking_model",
           "succeeded",
@@ -1370,7 +1754,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           appModelAuthoringFailure(state, repo, data.base) ??
           appModelAuthoringFailure(state, repo, data.head);
         if (authoringFailure) {
-          const detail = appModelAuthoringFailureDetail(authoringFailure.error);
+          const detail = appModelAuthoringFailureDetail(
+            authoringFailure,
+            sourceChecks.some((check) => check === "unavailable")
+          );
           addEvent("creating_model", "failed", detail);
           return json(200, {
             error: detail,
@@ -1395,17 +1782,24 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         }
         // Re-checked after the refusal probe: the handoff mints the attempt
         // tokens that fence both branches, so a superseded request must not
-        // start one and overwrite the current comparison's attempt. The
-        // predicate goes with it, because the handoff keeps probing and waiting
-        // after this response is written.
+        // start one and overwrite the current comparison's attempt. The handoff
+        // keeps probing and waiting after this response is written, through the
+        // page's next automatic polls, so it ends only on a selection change.
         if (!isCurrentRequest()) return json(409, STALE_PAYLOAD);
+        if (progressHandle.record.graphProgressHandoffFailure)
+          return json(200, {
+            error: progressHandle.record.graphProgressHandoffFailure,
+            repo
+          });
         dependencies.triggerAppBicepHandoff(
           entry,
           repo,
           [data.base, data.head],
           "graph-diff",
           "diff",
-          isCurrentRequest
+          isCurrentSelection,
+          undefined,
+          recordHandoffFailure(progressHandle, isCurrentSelection)
         );
         // No `branch` key here, unlike the other two routes: the diff spans two.
         return json(200, {
@@ -1416,6 +1810,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       }
       // A model that arrived retires the failure recorded for its own branch,
       // exactly as the single-branch routes do for theirs.
+      delete progressHandle.record.graphProgressHandoffFailure;
       if (baseSelection.content) {
         clearAppModelAuthoringFailure(state, repo, data.base);
       }
@@ -1442,75 +1837,106 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         repo,
         [data.base, data.head],
         "graph-diff",
-        "diff"
+        "diff",
+        isCurrentSelection
       );
 
-      // Ordering is load-bearing and matches legacy exactly: BOTH sides are
-      // staged before EITHER is compiled. Interleaving stage/compile per side
-      // would let the base side's staged temp directory be cleaned up before the
-      // head side is staged, which is observable in the artifacts on disk.
-      const baseStaged = await pipeline.stageArtifacts({
-        entry,
-        selection: baseSelection,
+      const baseSource = graphSourceForSelection(
+        baseSelection,
         repo,
-        branch: data.base
-      });
-      const headStaged = await pipeline.stageArtifacts({
-        entry,
-        selection: headSelection,
+        data.base
+      );
+      const headSource = graphSourceForSelection(
+        headSelection,
         repo,
-        branch: data.head
+        data.head
+      );
+      let compilingSide: "base" | "head" = "base";
+      const graph = createGraphOrchestrator<
+        CanvasGraphResource,
+        CanvasGraphResource[]
+      >({
+        stage: async (selected) => {
+          const side = selected.source === baseSource.source ? "base" : "head";
+          const selection = side === "base" ? baseSelection : headSelection;
+          const staged = await pipeline.stageArtifacts({
+            entry,
+            selection,
+            repo,
+            branch: side === "base" ? data.base : data.head
+          });
+          return graphArtifactHandle(staged, () =>
+            pipeline.discardStagedArtifacts(staged)
+          );
+        },
+        compile: async (_content, _definitionPath, options) => {
+          const branch = compilingSide === "base" ? data.base : data.head;
+          const resources = await compileResources(
+            {
+              selection:
+                compilingSide === "base" ? baseSelection : headSelection,
+              staged: { dir: options.radArtifactsDir, remote: false }
+            },
+            { repo, branch }
+          );
+          addEvent(
+            compilingSide === "base" ?
+              "building_base_graph"
+            : "building_head_graph",
+            "succeeded",
+            `Built ${resources.length} resource(s) from ${branch}.`
+          );
+          return resources;
+        },
+        diff: (base, head) => {
+          const resources = dependencies.computeGraphDiff(base, head);
+          addEvent(
+            "comparing_graphs",
+            "succeeded",
+            `Compared ${resources.length} resource(s).`
+          );
+          return resources;
+        },
+        diagnostic: (message) =>
+          dependencies.logError(`[radius graph] ${message}`)
       });
-      addEvent(
-        "building_base_graph",
-        "running",
-        `Building the graph for ${data.base}.`
-      );
-      const baseResources = await compileResources(
-        {
-          selection: baseSelection,
-          staged: baseStaged
+      const compared = await graph.compare(baseSource, headSource, {
+        checkCancelled: () => {
+          if (!isCurrentRequest()) throw new GraphRequestSuperseded();
         },
-        { repo, branch: data.base }
-      );
-      addEvent(
-        "building_base_graph",
-        "succeeded",
-        `Built ${baseResources.length} resource(s) from ${data.base}.`
-      );
-      addEvent(
-        "building_head_graph",
-        "running",
-        `Building the graph for ${data.head}.`
-      );
-      const headResources = await compileResources(
-        {
-          selection: headSelection,
-          staged: headStaged
-        },
-        { repo, branch: data.head }
-      );
-      addEvent(
-        "building_head_graph",
-        "succeeded",
-        `Built ${headResources.length} resource(s) from ${data.head}.`
-      );
-
-      // Compute diff using the shared algorithm (see computeGraphDiff).
-      addEvent(
-        "comparing_graphs",
-        "running",
-        `Comparing ${data.base} with ${data.head}.`
-      );
-      const diffResources = dependencies.computeGraphDiff(
-        baseResources,
-        headResources
-      );
-      addEvent(
-        "comparing_graphs",
-        "succeeded",
-        `Compared ${diffResources.length} resource(s).`
-      );
+        onPhase: (phase, side) => {
+          if (phase === "compiling" && side) {
+            compilingSide = side;
+            addEvent(
+              side === "base" ? "building_base_graph" : "building_head_graph",
+              "running",
+              `Building the graph for ${side === "base" ? data.base : data.head}.`
+            );
+          }
+          if (phase === "comparing")
+            addEvent(
+              "comparing_graphs",
+              "running",
+              `Comparing ${data.base} with ${data.head}.`
+            );
+        }
+      });
+      if (
+        !(await ownsWorkspaceGraphOutput(
+          isCurrentRequest,
+          baseSelection.verifyWorkspaceBranch,
+          headSelection.verifyWorkspaceBranch
+        )) ||
+        !isCurrentRequest()
+      )
+        throw new GraphRequestSuperseded();
+      if (compared.status === "definitions-absent")
+        return json(200, {
+          error: GENERATING_APP_BICEP_MESSAGE,
+          needsAppBicep: true,
+          repo
+        });
+      const diffResources = compared.diff;
       addEvent(
         "rendering_graph",
         "running",
@@ -1558,8 +1984,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       });
     };
     return await settleWorkflow(run, {
+      stagedArtifacts,
       state: () => activeState,
       progressHandle: () => activeProgressHandle,
+      errorOwner: () =>
+        ownsDiffRequest ?
+          { isCurrent: ownsDiffRequest, verifyBranches: verifyDiffBranches }
+        : undefined,
       onError: (error) => {
         // The entry is re-read rather than reused: the failure may have
         // happened before one was ever resolved.

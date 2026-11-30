@@ -14,6 +14,7 @@ import {
   type LoadGraphStreamBicepSelection
 } from "./graphs-planning.js";
 import { GRAPH_MODELING_FAILURE_MESSAGE } from "../../graph-progress-contract.js";
+import { prepareSourceRefResources } from "../../source-refs.js";
 
 // ── Recorder ─────────────────────────────────────────────────────────────────
 // The stream handler writes SSE frames through `response.write` and terminates
@@ -215,6 +216,8 @@ function fakes(options: Options = {}): Fakes {
       calls.push(`workspaceGraphJsonPath(${bicepRepoPath})`);
       return `/ws/${bicepRepoPath}.graph.json`;
     },
+    graphDefinitionHash: (content, fingerprint) =>
+      JSON.stringify([content, fingerprint]),
     radArtifactsDirForSelection: (opts) => {
       calls.push(
         `radArtifactsDirForSelection(${opts.isLocal}|${opts.repo}|${opts.branch}|${opts.bicepRepoPath})`
@@ -236,6 +239,9 @@ function fakes(options: Options = {}): Fakes {
         ...(value as CanvasGraphResource),
         normalized: true
       }));
+    },
+    removeDirectory: (dir) => {
+      calls.push(`removeDirectory(${dir})`);
     },
     // Distinct from the raw message so a handler that formats the error itself
     // instead of using the injected formatter is detectable.
@@ -283,6 +289,26 @@ function frames(stream: string): { event: string; data: unknown }[] {
 }
 
 describe("graphs-planning load-graph-stream route", () => {
+  it("keeps a handoff current across identical streams but not across a selection round trip", async () => {
+    const { deps } = fakes();
+    deps.prepareSourceRef = (entry, selection) =>
+      prepareSourceRefResources(entry, "graph", selection);
+    deps.isCurrentSourceRef = (entry, token) =>
+      entry.state.sourceRefContexts?.graph?.token === token;
+    const handoff = vi.spyOn(deps, "triggerAppBicepHandoff");
+    const load = (branch: string) =>
+      run(`/api/load-graph-stream?repo=${REPO}&branch=${branch}`, deps);
+
+    await load("main");
+    const current = handoff.mock.calls[0]?.[3];
+    if (!current) throw new Error("Missing stream handoff");
+    await load("main");
+    expect(current()).toBe(true);
+    await load("alternate");
+    await load("main");
+    expect(current()).toBe(false);
+  });
+
   it("declares exactly the one route it owns", () => {
     const routes = createGraphsPlanningStreamRoutes(fakes().deps);
     expect(Object.keys(routes)).toEqual(["GET /api/load-graph-stream"]);
@@ -423,6 +449,11 @@ describe("graphs-planning load-graph-stream route", () => {
 
   it("hands off app.bicep generation and streams a needsAppBicep done frame when no bicep exists", async () => {
     const { deps, calls } = fakes({
+      state: {
+        workspacePath: "/workspace",
+        workspaceRepo: REPO,
+        workspaceBranch: DEFAULT_BRANCH
+      },
       selection: selection({ content: null })
     });
     const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
@@ -450,6 +481,11 @@ describe("graphs-planning load-graph-stream route", () => {
 
   it("refuses a missing model when the source has no usable Dockerfile", async () => {
     const { deps, calls } = fakes({
+      state: {
+        workspacePath: "/workspace",
+        workspaceRepo: REPO,
+        workspaceBranch: DEFAULT_BRANCH
+      },
       selection: selection({ content: null }),
       paths: ["README.md", ".devcontainer/Dockerfile"]
     });
@@ -489,7 +525,13 @@ describe("graphs-planning load-graph-stream route", () => {
       event: "progress",
       data: { message: "Mapped 1 resource(s) — rendering graph..." }
     });
-    expect(parsed[3]).toEqual({ event: "done", data: { reload: true } });
+    expect(parsed[3]).toEqual({
+      event: "done",
+      data: {
+        reload: true,
+        saveWarning: expect.stringContaining("may be stale")
+      }
+    });
 
     // Provenance mutations on the captured entry's state.
     expect(entry?.state.graphTargetRepo).toBe(REPO);
@@ -530,6 +572,7 @@ describe("graphs-planning load-graph-stream route", () => {
       event: "done",
       data: {
         reload: true,
+        saveWarning: expect.stringContaining("may be stale"),
         resolvedBranch: "renamed-worktree"
       }
     });
@@ -589,7 +632,82 @@ describe("graphs-planning load-graph-stream route", () => {
     expect(calls).toContain(`fetchBicepSelection(${REPO}|${QUERY_BRANCH})`);
   });
 
-  it("passes the empty graph-json path and skips workspace derivation for a remote selection", async () => {
+  it.each([
+    "selection",
+    "eligibility",
+    "staging",
+    "compilation",
+    "failure"
+  ] as const)(
+    "fences generation-only supersession during %s with an unchanged source token",
+    async (stage) => {
+      const { deps, entry, calls } = fakes({
+        selection: selection({
+          content: stage === "eligibility" ? null : "model"
+        })
+      });
+      if (!entry) throw new Error("Expected entry");
+      const supersede = () => {
+        entry.state.graphBuildGeneration =
+          (entry.state.graphBuildGeneration ?? 0) + 1;
+        entry.state.graphBranch = "newer";
+      };
+      const clearRepair = vi.spyOn(deps, "clearGraphRepairAttempt");
+      if (stage === "selection") {
+        deps.fetchBicepSelection = async () => {
+          supersede();
+          return selection();
+        };
+      } else if (stage === "eligibility") {
+        Object.assign(entry.state, {
+          workspacePath: "/workspace",
+          workspaceRepo: REPO,
+          workspaceBranch: DEFAULT_BRANCH
+        });
+        deps.listBranchPaths = async () => {
+          supersede();
+          return ["Dockerfile"];
+        };
+      } else if (stage === "staging") {
+        deps.radArtifactsDirForSelection = async () => {
+          supersede();
+          return { dir: "/tmp/old-generation", remote: true };
+        };
+      } else {
+        deps.buildGraphViaRad = async () => {
+          supersede();
+          if (stage === "failure")
+            throw new RadProcessError(
+              "rad failed",
+              "BCP035: invalid model",
+              ""
+            );
+          return RESOURCES;
+        };
+      }
+      const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+      expect(frames(recording.stream).at(-1)?.data).toEqual({ stale: true });
+      expect(recording.steps.filter((step) => step === "end")).toHaveLength(1);
+      expect(calls.some((call) => call.startsWith("commitSourceRef"))).toBe(
+        false
+      );
+      expect(calls).not.toContain("triggerGraphRepairHandoff");
+      expect(clearRepair).not.toHaveBeenCalled();
+      expect(entry.state.graphBranch).toBe("newer");
+      if (stage === "selection" || stage === "eligibility")
+        expect(
+          calls.some((call) => call.startsWith("triggerAppBicepHandoff"))
+        ).toBe(false);
+      if (stage === "staging")
+        expect(
+          calls.filter(
+            (call) => call === "removeDirectory(/tmp/old-generation)"
+          )
+        ).toHaveLength(1);
+    }
+  );
+
+  it("omits a graph-json destination and workspace derivation for a remote selection", async () => {
     const { deps, calls } = fakes({
       selection: selection({ fromWorkspace: false, bicepPath: "" })
     });
@@ -604,7 +722,7 @@ describe("graphs-planning load-graph-stream route", () => {
       `radArtifactsDirForSelection(false|${REPO}|${DEFAULT_BRANCH}|${BICEP_PATH})`
     );
     expect(calls).toContain(
-      `buildGraphViaRad(${BICEP_PATH}|save=|dir=/tmp/rad|cleanup=true)`
+      `buildGraphViaRad(${BICEP_PATH}|save=undefined|dir=/tmp/rad|cleanup=false)`
     );
     expect(frames(recording.stream).at(-1)).toEqual({
       event: "done",
@@ -633,6 +751,184 @@ describe("graphs-planning load-graph-stream route", () => {
       event: "done",
       data: { error: "formatted:boom" }
     });
+  });
+
+  it("does not author a missing model when its source changes during eligibility lookup", async () => {
+    const { deps, calls } = fakes({
+      state: {
+        workspacePath: "/workspace",
+        workspaceRepo: REPO,
+        workspaceBranch: DEFAULT_BRANCH
+      },
+      selection: selection({ content: null })
+    });
+    let current = true;
+    deps.isCurrentSourceRef = () => current;
+    deps.listBranchPaths = async () => {
+      current = false;
+      return ["Dockerfile"];
+    };
+    const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+    expect(frames(recording.stream).at(-1)?.data).toEqual({ stale: true });
+    expect(
+      calls.some((call) => call.startsWith("triggerAppBicepHandoff"))
+    ).toBe(false);
+  });
+
+  it("reports a missing model as read-only if the checkout changes during eligibility lookup", async () => {
+    const { deps, entry, calls } = fakes({
+      state: {
+        workspacePath: "/workspace",
+        workspaceRepo: REPO,
+        workspaceBranch: DEFAULT_BRANCH
+      },
+      selection: selection({ content: null })
+    });
+    if (!entry) throw new Error("Expected entry");
+    deps.listBranchPaths = async () => {
+      entry.state.workspaceBranch = "another-branch";
+      return ["Dockerfile"];
+    };
+
+    const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+    expect(
+      frames(recording.stream).filter(({ event }) => event === "done")
+    ).toEqual([
+      {
+        event: "done",
+        data: {
+          error: expect.stringContaining("read-only"),
+          repo: REPO,
+          branch: DEFAULT_BRANCH
+        }
+      }
+    ]);
+    expect(
+      calls.some((call) => call.startsWith("triggerAppBicepHandoff"))
+    ).toBe(false);
+  });
+
+  it.each(["", " \n\t"])(
+    "rejects a present blank model before staging or authoring",
+    async (content) => {
+      const { deps, calls } = fakes({ selection: selection({ content }) });
+      const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+      expect(frames(recording.stream).at(-1)).toEqual({
+        event: "done",
+        data: {
+          error: `formatted:${REPO}@${DEFAULT_BRANCH}:${BICEP_PATH} is empty; the graph is unavailable.`
+        }
+      });
+      expect(
+        calls.some((call) => call.startsWith("radArtifactsDirForSelection"))
+      ).toBe(false);
+      expect(
+        calls.some((call) => call.startsWith("triggerAppBicepHandoff"))
+      ).toBe(false);
+    }
+  );
+
+  it.each(["current", "checkout", "superseded"] as const)(
+    "publishes one terminal blank model outcome for the owning stream (%s)",
+    async (ownership) => {
+      let current = true;
+      const verify = vi.fn(async () => {
+        if (ownership === "superseded") current = false;
+        return ownership !== "checkout";
+      });
+      const { deps, calls } = fakes({
+        state: {
+          appModelAttemptTokens: { [`${REPO}::${DEFAULT_BRANCH}`]: "attempt" },
+          appModelFailures: {
+            [`${REPO}::${DEFAULT_BRANCH}`]: {
+              attemptToken: "attempt",
+              error: "Authoring failed."
+            }
+          }
+        },
+        selection: selection({ content: " ", verifyWorkspaceBranch: verify })
+      });
+      deps.isCurrentSourceRef = () => current;
+      const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+      expect(verify).toHaveBeenCalledOnce();
+      expect(
+        frames(recording.stream).filter(({ event }) => event === "done")
+      ).toEqual([
+        {
+          event: "done",
+          data:
+            ownership === "current" ?
+              {
+                error: `Model generation failed and left ${BICEP_PATH} empty. Fix or remove the file, then select Refresh. Diagnostic: Authoring failed.`,
+                modelingFailed: true,
+                appModelAuthoringFailed: true
+              }
+            : { stale: true }
+        }
+      ]);
+      expect(recording.steps.filter((step) => step === "end")).toHaveLength(1);
+      expect(
+        calls.some((call) => call.startsWith("triggerAppBicepHandoff"))
+      ).toBe(false);
+    }
+  );
+
+  it("disposes staging when its source becomes stale before compilation", async () => {
+    const { deps, calls } = fakes();
+    let current = true;
+    deps.isCurrentSourceRef = () => current;
+    deps.radArtifactsDirForSelection = async () => {
+      current = false;
+      return { dir: "/tmp/stale", remote: true };
+    };
+    const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+    expect(frames(recording.stream).at(-1)?.data).toEqual({ stale: true });
+    expect(calls).toContain("removeDirectory(/tmp/stale)");
+    expect(calls.some((call) => call.startsWith("buildGraphViaRad"))).toBe(
+      false
+    );
+  });
+
+  it("keeps a successful stream result when staging cleanup fails", async () => {
+    const { deps, calls } = fakes();
+    deps.removeDirectory = () => {
+      throw new Error("EBUSY");
+    };
+    const recording = await run(`/api/load-graph-stream?repo=${REPO}`, deps);
+    expect(frames(recording.stream).at(-1)?.data).toEqual({
+      reload: true,
+      saveWarning: expect.stringContaining("may be stale")
+    });
+    expect(calls).toContain(
+      "logError([radius graph] could not remove staged artifacts: Graph artifact cleanup failed: EBUSY)"
+    );
+  });
+
+  it("waits for an in-flight compiler before disposing a superseded stream's artifacts", async () => {
+    const { deps, calls } = fakes();
+    let finish: ((resources: unknown[]) => void) | undefined;
+    let started = false;
+    let current = true;
+    deps.buildGraphViaRad = () => {
+      started = true;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    };
+    deps.isCurrentSourceRef = () => current;
+    deps.commitSourceRef = () => current;
+    const pending = run(`/api/load-graph-stream?repo=${REPO}`, deps);
+    await vi.waitFor(() => {
+      expect(started).toBe(true);
+    });
+    current = false;
+    expect(calls).not.toContain("removeDirectory(/tmp/rad)");
+    finish?.(RESOURCES);
+    const recording = await pending;
+    expect(
+      calls.filter((call) => call === "removeDirectory(/tmp/rad)")
+    ).toHaveLength(1);
+    expect(frames(recording.stream).at(-1)?.data).toEqual({ stale: true });
   });
 
   it("keeps compile diagnostics out of the terminal done frame", async () => {

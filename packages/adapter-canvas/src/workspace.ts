@@ -3,7 +3,19 @@
 // checkout for generated app model files on the active branch.
 
 import { execFile } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { isManagedRun } from "../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
+import {
+  safeWorkspacePath,
+  readWorkspaceFile,
+  runWorkspaceGit as runGitResult
+} from "@radius-project/adapter-shared";
+export {
+  toSafeRepoRelPath,
+  readWorkspaceFile,
+  uncommittedGeneratedPaths
+} from "@radius-project/adapter-shared";
+import { createHash } from "node:crypto";
+import { createReadStream, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -48,29 +60,6 @@ function runGit(
       { timeout: 5000, encoding: "utf8" },
       (err, stdout) => {
         resolve(err ? "" : stdout.trim());
-      }
-    );
-  });
-}
-
-// runGit collapses "git failed" and "git printed nothing" into the same empty
-// string, which is fine for a value read but not for a question whose honest
-// answer can be "nothing". This variant keeps the two apart.
-function runGitResult(
-  workspacePath: string | null | undefined,
-  args: readonly string[]
-): Promise<{ ok: boolean; stdout: string }> {
-  return new Promise((resolve) => {
-    if (!workspacePath) {
-      resolve({ ok: false, stdout: "" });
-      return;
-    }
-    execFile(
-      "git",
-      ["-C", workspacePath, ...args],
-      { timeout: 5000, encoding: "utf8" },
-      (err, stdout) => {
-        resolve({ ok: !err, stdout: err ? "" : stdout.trim() });
       }
     );
   });
@@ -378,6 +367,9 @@ function repoMatches(
   return !!workspaceRepo && repo === workspaceRepo;
 }
 
+export const READ_ONLY_MODEL_SELECTION =
+  "This graph selection is read-only. To create .radius/app.bicep, open the modeled graph for the branch checked out in this workspace.";
+
 export function isWorkspaceSelection(
   state: CanvasState | null | undefined,
   repo: string | null | undefined,
@@ -410,27 +402,6 @@ export function defaultBranchForState(
   return state?.contextBranch || state?.workspaceBranch || "main";
 }
 
-// Validate and normalize a repo-relative path that arrived from the webview
-// before it is used to open a file in the editor canvas. Returns a forward-slash,
-// repo-relative path, or throws on anything that is not safely repo-relative.
-// OS-independent by design (pure string checks, no process.platform): it rejects
-// Windows drive ("C:\\x", "C:/x", "C:x") and UNC ("\\\\srv", "//srv") forms plus
-// parent traversal ("..") and NUL on EVERY platform, and neutralizes leading
-// slashes to repo-root-relative. A path with no ".." always resolves inside the
-// repo root, so a Windows-style absolute path is rejected even on macOS/Linux.
-export function toSafeRepoRelPath(input: unknown): string {
-  const raw = String(input == null ? "" : input);
-  if (!raw || raw.indexOf("\0") !== -1) throw new Error("invalid path");
-  if (/^[A-Za-z]:/.test(raw) || /^[\\/]{2}/.test(raw)) {
-    throw new Error("absolute path not allowed");
-  }
-  const rel = raw.replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!rel || rel.split("/").some((seg) => seg === "..")) {
-    throw new Error("invalid path");
-  }
-  return rel;
-}
-
 // Whether a caller-supplied path denotes the worktree or something inside it.
 //
 // Used to decide whether a worktree listing is evidence about the target a
@@ -458,35 +429,6 @@ export function isWorkspacePath(
   }
 }
 
-function safeWorkspacePath(
-  workspacePath: string | null | undefined,
-  repoPath: string | null | undefined
-): string {
-  if (!workspacePath || !repoPath) return "";
-  const normalizedRel = repoPath.replace(/\\/g, "/").replace(/^\/+/, "");
-  const resolvedRoot = path.resolve(workspacePath);
-  const resolved = path.resolve(resolvedRoot, normalizedRel);
-  if (
-    resolved !== resolvedRoot &&
-    !resolved.startsWith(resolvedRoot + path.sep)
-  ) {
-    throw new Error(`Path escapes workspace: ${repoPath}`);
-  }
-  return resolved;
-}
-
-export async function readWorkspaceFile(
-  workspacePath: string | null | undefined,
-  repoPath: string | null | undefined
-): Promise<string | null> {
-  try {
-    const filePath = safeWorkspacePath(workspacePath, repoPath);
-    return await fs.readFile(filePath, "utf8");
-  } catch {
-    return null;
-  }
-}
-
 // True when a repo-relative path resolves to an existing entry inside the given
 // workspace checkout. Used to decide whether an "open in editor canvas" can
 // actually succeed (the editor open silently no-ops for a file that isn't on the
@@ -509,18 +451,18 @@ export async function workspaceFileExists(
 const WORKSPACE_BICEP_PATHS = [".radius/app.bicep", "app.bicep"];
 
 // A root app.bicep is a common Azure convention, so its filename alone cannot
-// activate Radius. Accept the current extension declaration or either supported
-// Radius application resource type used by legacy models.
+// activate Radius. Accept the current extension declaration or the Radius
+// application resource type. Retired `Applications.Core` types are not Radius
+// models and never activate the canvas.
 function isLegacyRadiusAppModel(content: string): boolean {
   return (
     /^\s*extension\s+radius\b/im.test(content) ||
-    /^\s*resource\s+\w+\s+['"](?:Radius|Applications)\.Core\/applications@/im.test(
-      content
-    )
+    /^\s*resource\s+\w+\s+['"]Radius\.Core\/applications@/im.test(content)
   );
 }
 
-// The newest filesystem activity from a modeling run in the workspace checkout.
+// The newest filesystem activity from a standalone modeling run. Managed runs
+// have a live request owner; an old directory is not evidence that one exists.
 //
 // A run creates `.radius/.staging-<runId>/` before it writes anything and
 // removes it when it finishes. The newest mtime proves that the run existed and
@@ -530,14 +472,21 @@ function isLegacyRadiusAppModel(content: string): boolean {
 // Any read failure answers null. This decides whether to keep waiting, so an
 // unreadable `.radius/` must let the wait end rather than renew it forever.
 export async function modelingRunLastActivityAtMs(
-  workspacePath: string | null | undefined
+  workspacePath: string | null | undefined,
+  liveManagedStage?: string
 ): Promise<number | null> {
   if (!workspacePath) return null;
   try {
     const dir = safeWorkspacePath(workspacePath, ".radius");
     const entries = await fs.readdir(dir, { withFileTypes: true });
+    const managedName =
+      liveManagedStage &&
+      path.relative(await fs.realpath(dir), liveManagedStage);
     const stagingDirs = entries.filter(
-      (entry) => entry.isDirectory() && isStagingDirName(entry.name)
+      (entry) =>
+        entry.isDirectory() &&
+        isStagingDirName(entry.name) &&
+        (!isManagedRun(entry.name) || entry.name === managedName)
     );
     const activityTimes = await Promise.all(
       stagingDirs.map(async (entry): Promise<number | null> => {
@@ -652,38 +601,156 @@ export async function workspaceHeadCommit(
 // push commits can never drift from the paths a freshness check discounts.
 const GENERATED_PATHS: readonly string[] = GENERATED_MODEL_PATHS;
 
+// Bounds one fingerprint of saved source edits. A large untracked dataset or a
+// slow disk must not hold a graph request open. Over budget, the read throws:
+// the revision is then unknown, never a hash of only part of the edits.
+export interface SourceRevisionBudget {
+  readonly maxFiles: number;
+  readonly maxBytes: number;
+  readonly maxMs: number;
+  readonly now?: () => number;
+}
+
+export const SOURCE_REVISION_BUDGET: SourceRevisionBudget = {
+  maxFiles: 5_000,
+  maxBytes: 256 * 1024 * 1024,
+  maxMs: 10_000
+};
+
 /**
- * Which generator-owned paths have changes that are not committed yet — staged,
- * unstaged, or untracked.
- *
- * Returns allowlisted tokens from `GENERATED_MODEL_PATHS`, never raw git output,
- * so the result can be handed straight to the `git-push-branch` remediation.
- * Resolves to an empty list when there is no workspace, no git, or nothing
- * pending; callers treat that as "a plain push publishes everything it needs".
+ * Identifies HEAD and saved source edits, excluding generated model files.
+ * An unreadable, changing, or over-budget checkout throws rather than proving
+ * a change.
  */
-export async function uncommittedGeneratedPaths(
-  workspacePath: string | null | undefined
-): Promise<readonly string[]> {
-  const pending: string[] = [];
-  for (const generated of GENERATED_PATHS) {
-    // Asked one path at a time on purpose. Porcelain lines are `XY <path>` with
-    // a significant leading space for an unstaged change, and `runGitResult`
-    // trims, so parsing a combined listing by column silently loses the first
-    // entry's path prefix. A per-path question needs no parsing at all: any
-    // output means that root has something uncommitted.
-    //
-    // `git status` also tolerates a pathspec matching nothing, unlike `git add`,
-    // so an absent member of the allowlist is simply empty rather than an error.
-    const result = await runGitResult(workspacePath, [
-      "status",
-      "--porcelain",
-      "-uall",
-      "--",
-      generated
-    ]);
-    if (result.ok && result.stdout) pending.push(generated);
+export async function workspaceSourceRevision(
+  workspacePath: string | null | undefined,
+  budget: SourceRevisionBudget = SOURCE_REVISION_BUDGET
+): Promise<string> {
+  const now = budget.now ?? Date.now;
+  const deadline = now() + budget.maxMs;
+  let bytesRead = 0;
+  const overBudget = (): Error =>
+    new Error("Saved workspace source changes exceed the read budget.");
+  const head = await workspaceHeadCommit(workspacePath);
+  if (!head || !workspacePath) {
+    throw new Error("The workspace source revision could not be read.");
   }
-  return pending;
+  const sourcePaths = [
+    "--",
+    ".",
+    ...GENERATED_PATHS.map((generated) => `:(exclude)${generated}`)
+  ];
+  const [diff, untracked] = await Promise.all([
+    runGitResult(
+      workspacePath,
+      [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        head,
+        ...sourcePaths
+      ],
+      false,
+      16 * 1024 * 1024
+    ),
+    runGitResult(
+      workspacePath,
+      ["ls-files", "--others", "--exclude-standard", "-z", ...sourcePaths],
+      false,
+      16 * 1024 * 1024
+    )
+  ]);
+  if (!diff.ok || !untracked.ok) {
+    throw new Error("Saved workspace source changes could not be read.");
+  }
+  const hash = createHash("sha256");
+  hash.update(head);
+  const canonicalWorkspace = await fs.realpath(workspacePath);
+  const trackedChanges = new Set(diff.stdout.split("\0").filter(Boolean));
+  const files = new Set([
+    ...trackedChanges,
+    ...untracked.stdout.split("\0").filter(Boolean)
+  ]);
+  if (files.size > budget.maxFiles) throw overBudget();
+  for (const relative of [...files].sort()) {
+    if (now() > deadline) throw overBudget();
+    const file = path.resolve(workspacePath, relative);
+    if (!isWorkspacePath(workspacePath, file)) {
+      throw new Error("A source file is outside the workspace.");
+    }
+    let stat;
+    try {
+      const parent = await fs.realpath(path.dirname(file));
+      if (!isWorkspacePath(canonicalWorkspace, parent)) {
+        throw new Error("A source file is outside the workspace.");
+      }
+      stat = await fs.lstat(file);
+    } catch (error) {
+      if (
+        trackedChanges.has(relative) &&
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "ENOENT"
+      ) {
+        hash.update(JSON.stringify([relative, "deleted"]));
+        continue;
+      }
+      throw error;
+    }
+    if (stat.isDirectory()) {
+      // Git lists nested repositories and submodules as directories. Their
+      // commits count as source changes; uncommitted nested edits need Refresh.
+      const nestedHead = await runGitResult(file, [
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}"
+      ]);
+      const nestedRevision =
+        nestedHead.ok ? nestedHead : (
+          await runGitResult(file, ["symbolic-ref", "HEAD"])
+        );
+      if (!nestedRevision.ok)
+        throw new Error("A nested source repository could not be read.");
+      hash.update(
+        JSON.stringify([relative, "repository", nestedRevision.stdout])
+      );
+      continue;
+    }
+    hash.update(
+      JSON.stringify([
+        relative,
+        stat.isSymbolicLink(),
+        stat.mode & 0o111,
+        stat.size
+      ])
+    );
+    // Read link text, never an external target. Regular files are streamed so
+    // a dataset or binary cannot require one file-sized allocation.
+    if (stat.isSymbolicLink()) {
+      hash.update(await fs.readlink(file));
+    } else if (stat.isFile()) {
+      bytesRead += stat.size;
+      if (bytesRead > budget.maxBytes) throw overBudget();
+      const stream = createReadStream(file);
+      try {
+        for await (const chunk of stream) {
+          if (now() > deadline) throw overBudget();
+          hash.update(chunk);
+        }
+      } finally {
+        stream.destroy();
+      }
+    } else {
+      throw new Error("A source path is not a file.");
+    }
+  }
+  if ((await workspaceHeadCommit(workspacePath)) !== head) {
+    throw new Error("The workspace commit changed while source was read.");
+  }
+  return `workspace:${hash.digest("hex")}`;
 }
 
 // Whether application source changed between `sinceCommit` and the current

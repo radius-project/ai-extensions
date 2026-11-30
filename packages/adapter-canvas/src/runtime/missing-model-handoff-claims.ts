@@ -16,13 +16,24 @@ export interface MissingModelHandoffClaim {
 // `a,b` ambiguous between one branch and a two-branch diff.
 const BRANCH_SEPARATOR = ":";
 
-// The single encoder for claim targets. Decoding lives beside it in
-// `releaseForBranch` so the two can never drift apart.
+// Keep target encoding and branch membership together so they cannot drift.
 export function missingModelHandoffTarget(
   repo: string,
   branches: ReadonlyArray<string>
 ): string {
   return `${repo}::${branches.join(BRANCH_SEPARATOR)}`;
+}
+
+export function missingModelHandoffIncludesBranch(
+  target: string,
+  repo: string,
+  branch: string
+): boolean {
+  const prefix = `${repo}::`;
+  return (
+    target.startsWith(prefix) &&
+    target.slice(prefix.length).split(BRANCH_SEPARATOR).includes(branch)
+  );
 }
 
 export interface MissingModelHandoffClaims {
@@ -35,12 +46,6 @@ export interface MissingModelHandoffClaims {
   owns(claim: MissingModelHandoffClaim): boolean;
   markDelivered(claim: MissingModelHandoffClaim): void;
   release(claim: MissingModelHandoffClaim): void;
-  // Releases every claim whose target covers this repo+branch, including the
-  // two-branch diff claim. A diff mints one attempt token per branch under the
-  // single-branch key, so a failure recorded against one side has to free the
-  // diff's claim as well — otherwise the refresh the failure message tells the
-  // user to make is dropped until the claim's TTL expires.
-  releaseForBranch(repo: string, branch: string): void;
 }
 
 const CLAIM_LIMIT = 100;
@@ -117,16 +122,6 @@ export function createMissingModelHandoffClaims(
     release(claim) {
       if (entries.get(claim.target)?.claim === claim) {
         entries.delete(claim.target);
-      }
-    },
-
-    releaseForBranch(repo, branch) {
-      const prefix = `${repo}::`;
-      for (const target of [...entries.keys()]) {
-        if (!target.startsWith(prefix)) continue;
-        const branches = target.slice(prefix.length).split(BRANCH_SEPARATOR);
-        if (!branches.includes(branch)) continue;
-        entries.delete(target);
       }
     }
   };

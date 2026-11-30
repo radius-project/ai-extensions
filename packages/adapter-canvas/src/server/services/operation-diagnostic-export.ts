@@ -29,6 +29,7 @@ const STAGES = new Set([
 const STAGE_STATES = new Set([
   "pending",
   "running",
+  "paused",
   "succeeded",
   "warning",
   "failed",
@@ -66,6 +67,11 @@ const CLEANUP_ARTIFACT_TYPES = new Set([
   "workflow_file",
   "github_environment_variable",
   "github_environment",
+  "aws_access_entry",
+  "aws_app_boundary",
+  "aws_role_policy",
+  "aws_trust_subject",
+  "aws_role",
   "role_assignment",
   "federated_credential",
   "service_principal",
@@ -99,7 +105,7 @@ const VERIFICATION_WORKFLOW_STATES = new Set([
   "cancelling",
   "unknown"
 ]);
-const PROVIDERS = new Set(["azure"]);
+const PROVIDERS = new Set(["azure", "aws"]);
 const OPERATION_ID =
   /^op_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const PRODUCT_VERSION = /^[0-9A-Za-z][0-9A-Za-z.+-]*$/u;

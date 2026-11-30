@@ -17,6 +17,7 @@ import {
   RADIUS_WORKLOAD_RESOURCES
 } from "./deploy-journey.js";
 import {
+  FIXTURE_AWS_BASELINE_SHA,
   FIXTURE_BASELINE_SHA,
   FIXTURE_REPO_DEFAULT_BRANCH,
   FIXTURE_REPOSITORY
@@ -49,6 +50,9 @@ const APP_NAME = "radius-deploy-fixture-owner-fixture-repo";
 // the paths it queries surfaces as an unstubbed command instead of silently
 // following the test along.
 const ENVIRONMENT_PATH = `repos/${REPOSITORY}/environments/${ENVIRONMENT}`;
+const PROBE_NAME = "radtest-orphan?probe";
+const PROBE_DEPLOYMENTS_PATH = `repos/${REPOSITORY}/deployments?environment=${encodeURIComponent(PROBE_NAME)}&per_page=100`;
+const ENVIRONMENTS_LIST_PATH = `repos/${REPOSITORY}/environments?per_page=100`;
 const COMMITS_PATH = `repos/${REPOSITORY}/commits/${BRANCH}`;
 const MATCHING_REFS_PATH = `repos/${REPOSITORY}/git/matching-refs/heads/radius/setup-`;
 const PULLS_PATH = `repos/${REPOSITORY}/pulls?state=open&per_page=100`;
@@ -59,8 +63,6 @@ const STATE_PACKAGE =
   "ghcr.io/fixture-owner/fixture-repo-radius-state-radtest-run0000000a-a6da9329f444";
 const PACKAGE_PATH =
   "orgs/fixture-owner/packages/container/fixture-repo-radius-state-radtest-run0000000a-a6da9329f444";
-const USER_PACKAGE_PATH =
-  "users/fixture-owner/packages/container/fixture-repo-radius-state-radtest-run0000000a-a6da9329f444";
 const DELETE_RUN_LIST: readonly string[] = [
   "run",
   "list",
@@ -79,6 +81,14 @@ const DELETE_RUN_LIST: readonly string[] = [
 const pullPages = (...pages: readonly unknown[][]): string =>
   JSON.stringify(pages);
 
+const environmentPages = (names: readonly string[]): string =>
+  JSON.stringify([
+    {
+      total_count: names.length,
+      environments: names.map((name) => ({ name }))
+    }
+  ]);
+
 const NOT_FOUND = {
   code: 1,
   stderr: "gh: Not Found (HTTP 404)"
@@ -91,6 +101,22 @@ const APP_LIST: readonly string[] = [
   "list",
   "--filter",
   EXACT_NAME_FILTER
+];
+const graphApplicationUrl = (objectId: string): string =>
+  `https://graph.microsoft.com/v1.0/applications/${objectId}`;
+const graphApplicationDelete = (objectId: string): readonly string[] => [
+  "rest",
+  "--method",
+  "DELETE",
+  "--url",
+  graphApplicationUrl(objectId)
+];
+const graphApplicationGet = (objectId: string): readonly string[] => [
+  "rest",
+  "--method",
+  "GET",
+  "--url",
+  graphApplicationUrl(objectId)
 ];
 const SP_LIST: readonly string[] = [
   "ad",
@@ -158,6 +184,11 @@ function requiredRoleAssignments(principalId = "sp-1"): RoleAssignmentRecord[] {
  */
 function baselineStubs(): FakeCommandStub[] {
   return [
+    {
+      tool: "gh",
+      match: ["api", "--paginate", "--slurp", PROBE_DEPLOYMENTS_PATH],
+      respond: { stdout: "[[]]" }
+    },
     {
       tool: "gh",
       match: [
@@ -240,6 +271,11 @@ function baselineStubs(): FakeCommandStub[] {
     { tool: "az", match: FIC_LIST, respond: { stdout: "[]" } },
     { tool: "az", match: ROLE_LIST, respond: { stdout: "[]" } },
     { tool: "gh", match: ["api", ENVIRONMENT_PATH], respond: NOT_FOUND },
+    {
+      tool: "gh",
+      match: ["api", "--paginate", "--slurp", ENVIRONMENTS_LIST_PATH],
+      respond: { stdout: environmentPages([]) }
+    },
     {
       tool: "gh-package",
       match: ["api", "users/fixture-owner", "--jq", ".type"],
@@ -339,6 +375,16 @@ describe("createCloudFixture", () => {
         "non-finite timeout",
         { assertionTimeoutMs: Number.POSITIVE_INFINITY },
         "Assertion timeout"
+      ],
+      [
+        "zero Entra app deletion timeout",
+        { entraAppDeletionTimeoutMs: 0 },
+        "Entra app deletion timeout"
+      ],
+      [
+        "non-finite Entra app deletion timeout",
+        { entraAppDeletionTimeoutMs: Number.POSITIVE_INFINITY },
+        "Entra app deletion timeout"
       ],
       [
         "zero poll interval",
@@ -659,70 +705,6 @@ describe("createCloudFixture", () => {
       }
     );
 
-    it("releases the lease when its owner marker cannot be created", async () => {
-      const { fake, attempt } = expectConstructionToFail(
-        [
-          {
-            tool: "gh",
-            match: [
-              "api",
-              "--method",
-              "POST",
-              `repos/${REPOSITORY}/git/commits`
-            ],
-            respond: { code: 1, stderr: "commit rejected" }
-          }
-        ],
-        {},
-        { githubRunId: "123456" }
-      );
-
-      await expect(attempt).rejects.toThrow(/commit rejected/);
-      expect(fake.commands.commandLines("gh").at(-1)).toBe(
-        `api --method DELETE ${LEASE_REF_PATH}`
-      );
-    });
-
-    it.each([
-      [
-        "baseline tree lookup",
-        {
-          tool: "gh" as const,
-          match: ["api", `repos/${REPOSITORY}/git/commits/${BASELINE}`],
-          respond: { stdout: "not-an-object-id" }
-        },
-        "baseline tree lookup returned an invalid Git object id"
-      ],
-      [
-        "marker commit response",
-        {
-          tool: "gh" as const,
-          match: ["api", "--method", "POST", `repos/${REPOSITORY}/git/commits`],
-          respond: { stdout: "not-an-object-id" }
-        },
-        "lease marker creation returned an invalid Git object id"
-      ],
-      [
-        "marker ref update",
-        failing("gh", ["api", "--method", "PATCH", LEASE_REF_PATH], "conflict"),
-        "conflict"
-      ]
-    ])(
-      "releases the lease after an invalid %s",
-      async (_label, override, expected) => {
-        const { fake, attempt } = expectConstructionToFail(
-          [override],
-          {},
-          { githubRunId: "123456" }
-        );
-
-        await expect(attempt).rejects.toThrow(expected);
-        expect(fake.commands.commandLines("gh").at(-1)).toBe(
-          `api --method DELETE ${LEASE_REF_PATH}`
-        );
-      }
-    );
-
     it("formats creation time for cleanup's integer comparison", () => {
       const sixHoursAgo = Math.floor(NOW.getTime() / 1_000) - 6 * 60 * 60;
       const creationTime = radiusPurgeCreationTime(
@@ -925,15 +907,209 @@ describe("createCloudFixture", () => {
     });
   });
 
-  describe("assertCleanSlate", () => {
+  describe("prepareCleanSlate", () => {
     it("resolves when every product-created artifact is absent", async () => {
       const { fixture } = await createHarness();
-      await expect(fixture.assertCleanSlate()).resolves.toBeUndefined();
+      await expect(fixture.prepareCleanSlate()).resolves.toBeUndefined();
+    });
+
+    // The design's start order: take the lease, check the default branch and
+    // everything else, and only then move the branch to this run's baseline.
+    describe("start order", () => {
+      const OTHER_BASELINE = FIXTURE_AWS_BASELINE_SHA;
+      const headAt = (sha: string): FakeCommandStub => ({
+        tool: "gh",
+        match: ["api", COMMITS_PATH],
+        respond: { stdout: sha }
+      });
+      const moveStub: FakeCommandStub = {
+        tool: "gh",
+        match: ["api", "--method", "PATCH", DEFAULT_REF_PATH],
+        respond: { stdout: BASELINE }
+      };
+      const branchWrites = (fake: FakeFixturePorts) =>
+        fake.commands
+          .commandLines("gh")
+          .filter((line) => line.includes(`PATCH ${DEFAULT_REF_PATH}`));
+
+      it("moves a default branch at the other cloud's pinned baseline to this run's", async () => {
+        const { fixture, fake } = await createHarness([
+          headAt(OTHER_BASELINE),
+          moveStub
+        ]);
+        const leaseIndex = fake.commands
+          .commandLines("gh")
+          .indexOf(
+            `api --method POST repos/${REPOSITORY}/git/refs -f ref=${LEASE_REF} -f sha=${BASELINE}`
+          );
+
+        await fixture.prepareCleanSlate();
+
+        const lines = fake.commands.commandLines("gh");
+        expect(branchWrites(fake)).toEqual([
+          `api --method PATCH ${DEFAULT_REF_PATH} -f sha=${BASELINE} -F force=true --jq .object.sha`
+        ]);
+        // The lease came first, and the move came after every probe.
+        expect(leaseIndex).toBe(0);
+        expect(lines.at(-1)).toContain(`PATCH ${DEFAULT_REF_PATH}`);
+        expect(lines.slice(0, -1)).toContain(
+          `api --paginate --slurp ${PULLS_PATH}`
+        );
+      });
+
+      it("leaves a default branch already at this run's baseline alone", async () => {
+        const { fixture, fake } = await createHarness();
+
+        await fixture.prepareCleanSlate();
+
+        expect(branchWrites(fake)).toEqual([]);
+      });
+
+      it("fails and leaves a default branch at neither baseline where it is", async () => {
+        const { fixture, fake } = await createHarness([
+          headAt("e".repeat(40)),
+          moveStub
+        ]);
+
+        await expect(fixture.prepareCleanSlate()).rejects.toThrow(
+          `is at ${"e".repeat(40)}, not a pinned baseline (${BASELINE} or ${OTHER_BASELINE})`
+        );
+        expect(branchWrites(fake)).toEqual([]);
+      });
+
+      // Anything else the check finds fails the run with the branch where it
+      // is, even at the other cloud's baseline: its workflows are what the
+      // retry needs to remove the leftover.
+      it.each<[string, FakeCommandStub]>([
+        [
+          "an app registration",
+          {
+            tool: "az",
+            match: APP_LIST,
+            respond: {
+              stdout: JSON.stringify([
+                { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+              ])
+            }
+          }
+        ],
+        [
+          "a service principal",
+          { tool: "az", match: SP_LIST, respond: { stdout: '[{"id":"sp-1"}]' } }
+        ],
+        [
+          "a role assignment",
+          {
+            tool: "az",
+            match: ROLE_LIST,
+            respond: { stdout: JSON.stringify([roleAssignment()]) }
+          }
+        ],
+        [
+          "this run's GitHub environment",
+          {
+            tool: "gh",
+            match: ["api", ENVIRONMENT_PATH],
+            respond: { stdout: "{}" }
+          }
+        ],
+        [
+          "an earlier run's GitHub environment",
+          {
+            tool: "gh",
+            match: ["api", "--paginate", "--slurp", ENVIRONMENTS_LIST_PATH],
+            respond: { stdout: environmentPages(["radtest-aws-0123456789ab"]) }
+          }
+        ],
+        [
+          "a GHCR state package",
+          {
+            tool: "gh-package",
+            match: ["api", PACKAGE_PATH],
+            respond: {
+              stdout: JSON.stringify({
+                visibility: "private",
+                repository: { full_name: REPOSITORY }
+              })
+            }
+          }
+        ],
+        [
+          "a workflow fallback branch",
+          {
+            tool: "gh",
+            match: ["api", MATCHING_REFS_PATH],
+            respond: { stdout: '[{"ref":"refs/heads/radius/setup-x"}]' }
+          }
+        ],
+        [
+          "an open pull request",
+          {
+            tool: "gh",
+            match: ["api", PULLS_PATH],
+            respond: {
+              stdout: pullPages([{ number: 3, title: "t", head: { ref: "r" } }])
+            }
+          }
+        ]
+      ])(
+        "fails on %s and leaves the default branch at the other baseline",
+        async (_label, leftover) => {
+          const { fixture, fake } = await createHarness([
+            leftover,
+            headAt(OTHER_BASELINE),
+            moveStub
+          ]);
+
+          await expect(fixture.prepareCleanSlate()).rejects.toThrow(
+            "Leaked state from a previous run"
+          );
+          expect(branchWrites(fake)).toEqual([]);
+        }
+      );
+
+      it("fails when a probe can't run, before any write", async () => {
+        const { fixture, fake } = await createHarness([
+          headAt(OTHER_BASELINE),
+          moveStub,
+          failing("gh", ["api", PULLS_PATH], "HTTP 502")
+        ]);
+
+        await expect(fixture.prepareCleanSlate()).rejects.toThrow(/HTTP 502/);
+        expect(branchWrites(fake)).toEqual([]);
+      });
+
+      it("accepts the caller's own baseline set", async () => {
+        const custom = "f".repeat(40);
+        const { fixture, fake } = await createHarness(
+          [headAt(custom), moveStub],
+          {},
+          { otherBaselineShas: [custom] }
+        );
+
+        await fixture.prepareCleanSlate();
+
+        expect(branchWrites(fake)).toHaveLength(1);
+      });
+
+      it("teardown leaves the default branch at this run's baseline, not the one it started at", async () => {
+        const { fixture, fake } = await createHarness([
+          headAt(OTHER_BASELINE),
+          { tool: "gh", match: ["api", "--method", "PATCH"], respond: {} }
+        ]);
+
+        await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual([
+          `${BRANCH} reset to ${BASELINE}`
+        ]);
+        expect(branchWrites(fake)).toEqual([
+          `api --method PATCH ${DEFAULT_REF_PATH} -f sha=${BASELINE} -F force=true`
+        ]);
+      });
     });
 
     it("queries the exact app and service-principal name the product would choose", async () => {
       const { fixture, fake } = await createHarness();
-      await fixture.assertCleanSlate();
+      await fixture.prepareCleanSlate();
 
       const lines = fake.commands.commandLines("az");
       expect(lines).toContain(
@@ -964,7 +1140,7 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /app registration "radius-deploy-fixture-owner-fixture-repo" \(appId app-1, object obj-1\)/
       );
     });
@@ -974,7 +1150,7 @@ describe("createCloudFixture", () => {
         { tool: "az", match: SP_LIST, respond: { stdout: '[{"id":"sp-1"}]' } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /Leaked state from a previous run, not a product regression/
       );
     });
@@ -984,7 +1160,7 @@ describe("createCloudFixture", () => {
         { tool: "az", match: SP_LIST, respond: { stdout: '[{"id":"sp-9"}]' } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /service principal sp-9 for "radius-deploy-fixture-owner-fixture-repo"/
       );
     });
@@ -1014,14 +1190,14 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /federated credential "gh-main" \(subject "repo:owner\/repo:ref:refs\/heads\/main"\) on app app-1/
       );
     });
 
     it("does not probe federated credentials when no app registration survived", async () => {
       const { fixture, fake } = await createHarness();
-      await fixture.assertCleanSlate();
+      await fixture.prepareCleanSlate();
 
       expect(
         fake.commands
@@ -1041,13 +1217,8 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        new RegExp(
-          `role assignment "Contributor" for principal sp-1 at ${SCOPE.replace(
-            /\//g,
-            "\\/"
-          )}`
-        )
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
+        `role assignment "Contributor" for principal sp-1 at ${SCOPE}`
       );
     });
 
@@ -1068,13 +1239,8 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        new RegExp(
-          `role assignment "Azure Kubernetes Service RBAC Cluster Admin" for principal sp-cluster at ${CLUSTER_SCOPE.replace(
-            /\//g,
-            "\\/"
-          )}`
-        )
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
+        `role assignment "Azure Kubernetes Service RBAC Cluster Admin" for principal sp-cluster at ${CLUSTER_SCOPE}`
       );
     });
 
@@ -1108,7 +1274,7 @@ describe("createCloudFixture", () => {
         }
       );
 
-      await expect(fixture.assertCleanSlate()).resolves.toBeUndefined();
+      await expect(fixture.prepareCleanSlate()).resolves.toBeUndefined();
       expect(
         fake.commands
           .commandLines("az")
@@ -1133,301 +1299,8 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /role assignment "\(unnamed role\)" for principal sp-1/
-      );
-    });
-
-    it("reports a leaked GitHub environment", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: { stdout: '{"name":"radtest"}' }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        new RegExp(`GitHub environment "${ENVIRONMENT}" in ${REPOSITORY}`)
-      );
-    });
-
-    it("reports a leaked GHCR state package", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: {
-            stdout: JSON.stringify({
-              visibility: "private",
-              repository: { full_name: REPOSITORY }
-            })
-          }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        `GHCR state package "${STATE_PACKAGE}" (private visibility, linked to "${REPOSITORY}")`
-      );
-    });
-
-    it("fails when the GHCR state package cannot be probed", async () => {
-      const { fixture } = await createHarness([
-        failing("gh-package", ["api", PACKAGE_PATH], "HTTP 403")
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /read GHCR package .*HTTP 403/
-      );
-    });
-
-    it("uses the user package endpoint for a user-owned fixture repository", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", "users/fixture-owner", "--jq", ".type"],
-          respond: { stdout: "User" },
-          times: 1
-        },
-        {
-          tool: "gh-package",
-          match: ["api", USER_PACKAGE_PATH],
-          respond: NOT_FOUND
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).resolves.toBeUndefined();
-      expect(fake.commands.commandLines("gh-package")).toContain(
-        `api ${USER_PACKAGE_PATH}`
-      );
-    });
-
-    it("rejects an unsupported package-owner type", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", "users/fixture-owner", "--jq", ".type"],
-          respond: { stdout: "Enterprise" },
-          times: 1
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /unsupported type "Enterprise"/
-      );
-    });
-
-    it.each([
-      ["invalid JSON", "{not-json", /returned invalid JSON/],
-      ["a non-object response", "[]", /returned a non-object response/]
-    ])("rejects %s from the package API", async (_label, stdout, expected) => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: { stdout }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(expected);
-    });
-
-    it("refuses to read a non-404 environment probe failure as absence", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: { code: 1, stderr: "HTTP 401: Bad credentials" }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /Could not probe GitHub environment .* gh exited 1: HTTP 401: Bad credentials/
-      );
-    });
-
-    it("refuses to read execFile's empty-stream failure message as absence", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: {
-            code: 1,
-            stderr: `Command failed: gh api ${ENVIRONMENT_PATH}\n`
-          }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /Could not probe GitHub environment .* Command failed: gh api repos\//
-      );
-    });
-
-    it("reports an environment probe failure that gh wrote to stdout", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: { code: 1, stdout: '{"message":"Server Error"}' }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /Could not probe GitHub environment .* gh exited 1: \{"message":"Server Error"\}/
-      );
-    });
-
-    it("reports a default branch that has moved off the pinned baseline", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", COMMITS_PATH],
-          respond: { stdout: `${"b".repeat(40)}\n` }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        new RegExp(
-          `${REPOSITORY}@${BRANCH} is at ${"b".repeat(40)}, not the pinned baseline ${BASELINE}`
-        )
-      );
-    });
-
-    it("accepts a default branch head that differs only by casing or whitespace", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", COMMITS_PATH],
-          respond: { stdout: `  ${BASELINE.toUpperCase()}\n` }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).resolves.toBeUndefined();
-    });
-
-    it("fails when the default branch head cannot be read at all", async () => {
-      const { fixture } = await createHarness([
-        { tool: "gh", match: ["api", COMMITS_PATH], respond: { stdout: "  " } }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /returned no commit SHA/
-      );
-    });
-
-    // The product falls back to a pull request when its token lacks `workflow`
-    // scope, which leaves the default branch pristine. Without these two probes
-    // that path reports a clean slate while leaking a branch and a pull request.
-    it("reports a leaked workflow fallback branch even though the default branch is clean", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", MATCHING_REFS_PATH],
-          respond: {
-            stdout: JSON.stringify([
-              { ref: "refs/heads/radius/setup-radtest-abc-workflows-1a2b" }
-            ])
-          }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /workflow fallback branch "radius\/setup-radtest-abc-workflows-1a2b"/
-      );
-    });
-
-    it("reports a leaked open pull request", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: {
-            stdout: pullPages(
-              [
-                {
-                  number: 7,
-                  title: "Add Radius workflows",
-                  head: { ref: "radius/setup-radtest-abc-workflows-1a2b" }
-                }
-              ],
-              [
-                {
-                  number: 8,
-                  title: "Second page",
-                  head: { ref: "radius/setup-second" }
-                }
-              ]
-            )
-          }
-        }
-      ]);
-
-      const error = await captureError(fixture.assertCleanSlate());
-      expect(error.message).toMatch(
-        /open pull request #7 \("Add Radius workflows", head "radius\/setup-radtest-abc-workflows-1a2b"\)/
-      );
-      expect(error.message).toMatch(
-        /open pull request #8 \("Second page", head "radius\/setup-second"\)/
-      );
-    });
-
-    it("reports placeholders when an open pull request omits optional details", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: { stdout: pullPages([{ number: 7 }]) }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /open pull request #7 \("\(untitled\)", head "\(unknown\)"\)/
-      );
-    });
-
-    it.each([
-      ["a missing number", undefined],
-      ["a non-integer number", 1.5],
-      ["a non-positive number", 0]
-    ])("rejects an open pull request with %s", async (_label, number) => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: { stdout: pullPages([{ number }]) }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /open pull requests .* no usable "number"/
-      );
-    });
-
-    it("rejects an empty successful pull-request response", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: { stdout: "" }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /open pull requests .* empty response instead of JSON/
-      );
-    });
-
-    it("rejects a paginated pull-request response whose page is not an array", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: { stdout: JSON.stringify([{ number: 7 }]) }
-        }
-      ]);
-
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
-        /open pull requests .* page 0 with JSON type "object"/
       );
     });
 
@@ -1479,7 +1352,7 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      const error = await captureError(fixture.assertCleanSlate());
+      const error = await captureError(fixture.prepareCleanSlate());
 
       expect(error.message.split("\n  - ")).toHaveLength(10);
       for (const fragment of [
@@ -1488,7 +1361,7 @@ describe("createCloudFixture", () => {
         "federated credential",
         "role assignment",
         "GitHub environment",
-        "not the pinned baseline",
+        "not a pinned baseline",
         "workflow fallback branch",
         "open pull request"
       ])
@@ -1506,7 +1379,7 @@ describe("createCloudFixture", () => {
           failing(tool, match, "AADSTS700016: token expired")
         ]);
 
-        await expect(fixture.assertCleanSlate()).rejects.toThrow(
+        await expect(fixture.prepareCleanSlate()).rejects.toThrow(
           /failed with exit code 2: AADSTS700016: token expired/
         );
       }
@@ -1521,7 +1394,7 @@ describe("createCloudFixture", () => {
         { tool, match, respond: { stdout: "{not json" } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /returned output that is not valid JSON/
       );
     });
@@ -1531,7 +1404,7 @@ describe("createCloudFixture", () => {
         { tool: "az", match: APP_LIST, respond: { stdout: '{"appId":"x"}' } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /returned a JSON object where a JSON array was expected/
       );
     });
@@ -1541,7 +1414,7 @@ describe("createCloudFixture", () => {
         { tool: "az", match: APP_LIST, respond: { stdout: "null" } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /returned null where a JSON array was expected/
       );
     });
@@ -1551,7 +1424,7 @@ describe("createCloudFixture", () => {
         { tool: "az", match: APP_LIST, respond: { stdout: '["app-1"]' } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /returned a non-object entry at index 0/
       );
     });
@@ -1565,7 +1438,7 @@ describe("createCloudFixture", () => {
         }
       ]);
 
-      await expect(fixture.assertCleanSlate()).rejects.toThrow(
+      await expect(fixture.prepareCleanSlate()).rejects.toThrow(
         /entry at index 0 with no usable "id"/
       );
     });
@@ -1575,7 +1448,7 @@ describe("createCloudFixture", () => {
         { tool: "az", match: APP_LIST, respond: { stdout: "" } }
       ]);
 
-      await expect(fixture.assertCleanSlate()).resolves.toBeUndefined();
+      await expect(fixture.prepareCleanSlate()).resolves.toBeUndefined();
     });
   });
 
@@ -2004,17 +1877,97 @@ describe("createCloudFixture", () => {
       );
 
       await expect(fixture.assertRoleAssignmentExists("sp-1")).rejects.toThrow(
-        new RegExp(
-          `missing "Azure Kubernetes Service RBAC Cluster Admin" at ${CLUSTER_SCOPE.replace(
-            /\//g,
-            "\\/"
-          )}`
-        )
+        `missing "Azure Kubernetes Service RBAC Cluster Admin" at ${CLUSTER_SCOPE}`
       );
     });
   });
 
   describe("assertRoleAssignmentsExist", () => {
+    it.each(["creation", "survival"])(
+      "checks %s without resolving unused principal names",
+      async (phase) => {
+        const expected = requiredRoleAssignments();
+        const { fixture, fake } = await createHarness([
+          {
+            tool: "az",
+            match: ROLE_LIST,
+            respond: (args) => {
+              const nameFlag = args.indexOf("--fill-principal-name");
+              expect(args.slice(nameFlag, nameFlag + 2)).toEqual([
+                "--fill-principal-name",
+                "false"
+              ]);
+              const scope = args[args.indexOf("--scope") + 1];
+              return {
+                stdout: JSON.stringify(
+                  expected.filter((assignment) => assignment.scope === scope)
+                )
+              };
+            }
+          }
+        ]);
+
+        if (phase === "creation")
+          await expect(
+            fixture.assertRoleAssignmentExists("sp-1")
+          ).resolves.toEqual(expected);
+        else
+          await expect(
+            fixture.assertRoleAssignmentsExist(expected)
+          ).resolves.toBeUndefined();
+        expect(
+          fake.commands.calls.filter(
+            (call) => call.args.slice(0, 3).join(" ") === "role assignment list"
+          )
+        ).toHaveLength(2);
+      }
+    );
+
+    it.each(["first", "second"])(
+      "reports unconfirmed assignments when the %s scope lookup times out",
+      async (scope) => {
+        let now = NOW;
+        const { fixture } = await createHarness(
+          [
+            ...(scope === "second" ?
+              [
+                {
+                  tool: "az" as const,
+                  match: [...ROLE_LIST, "--scope", SCOPE],
+                  respond: {
+                    stdout: JSON.stringify([
+                      roleAssignment(),
+                      locksRoleAssignment()
+                    ])
+                  }
+                }
+              ]
+            : []),
+            {
+              tool: "az",
+              match: ROLE_LIST,
+              respond: () => {
+                now = new Date(NOW.getTime() + 2_000);
+                return { code: 1, timedOut: true };
+              }
+            }
+          ],
+          { readNow: () => now },
+          { assertionTimeoutMs: 2_000 }
+        );
+
+        const outcome = fixture.assertRoleAssignmentsExist(
+          requiredRoleAssignments()
+        );
+        await expect(outcome).rejects.toThrow(
+          /no complete scope inventory was returned; unconfirmed/
+        );
+        await expect(outcome).rejects.toMatchObject({
+          cause: { timedOut: true }
+        });
+      }
+    );
+
     it("requires every captured assignment identity, role, and scope", async () => {
       const expected = [
         roleAssignment(),
@@ -2384,6 +2337,55 @@ describe("createCloudFixture", () => {
         );
       });
 
+      it("uses the two-minute Entra deletion timeout by default", async () => {
+        const harness = await createHarness(
+          [
+            {
+              tool: "az",
+              match: APP_LIST,
+              respond: { stdout: APP_LIST_RESULT }
+            }
+          ],
+          {},
+          {
+            assertionTimeoutMs: 2_000,
+            assertionPollIntervalMs: 120_000
+          }
+        );
+        await harness.fixture.assertAppRegistrationExists();
+
+        await expect(
+          harness.fixture.assertAppRegistrationAbsent()
+        ).rejects.toThrow(/Timed out after 120000ms/);
+        expect(harness.fake.waits).toEqual([120_000]);
+      });
+
+      it("allows Entra longer than ordinary assertions to converge", async () => {
+        const harness = await createHarness(
+          [
+            {
+              tool: "az",
+              match: APP_LIST,
+              respond: { stdout: APP_LIST_RESULT },
+              times: 4
+            },
+            { tool: "az", match: APP_LIST, respond: { stdout: "[]" } }
+          ],
+          {},
+          {
+            assertionTimeoutMs: 2_000,
+            assertionPollIntervalMs: 1_000,
+            entraAppDeletionTimeoutMs: 4_000
+          }
+        );
+        await harness.fixture.assertAppRegistrationExists();
+
+        await expect(
+          harness.fixture.assertAppRegistrationAbsent()
+        ).resolves.toBeUndefined();
+        expect(harness.fake.waits).toEqual([1_000, 1_000, 1_000]);
+      });
+
       it("propagates a failing lookup rather than reading it as absence", async () => {
         const { fixture } = await observedHarness([
           failing("az", APP_LIST, "AADSTS700016")
@@ -2678,6 +2680,376 @@ describe("createCloudFixture", () => {
   });
 
   describe("reclaimLeakedProductArtifacts", () => {
+    const probeName = PROBE_NAME;
+    const probePath = `repos/${REPOSITORY}/environments/${encodeURIComponent(probeName)}`;
+
+    it.each(["present", "absent"])(
+      "clears all probe deployment pages before checking an environment that is %s",
+      async (presence) => {
+        const { fixture, fake } = await createHarness([
+          {
+            tool: "gh",
+            match: ["api", probePath],
+            respond: NOT_FOUND,
+            times: 1
+          },
+          {
+            tool: "gh",
+            match: ["api", probePath],
+            respond: presence === "present" ? { stdout: "{}" } : NOT_FOUND,
+            times: 1
+          },
+          {
+            tool: "gh",
+            match: ["api", "--paginate", "--slurp", PROBE_DEPLOYMENTS_PATH],
+            respond: { stdout: '[[{"id":41}],[{"id":42}]]' }
+          },
+          ...[41, 42].flatMap((id): FakeCommandStub[] => [
+            {
+              tool: "gh",
+              match: [
+                "api",
+                "--method",
+                "POST",
+                `repos/${REPOSITORY}/deployments/${id}/statuses`
+              ],
+              respond: {}
+            },
+            {
+              tool: "gh",
+              match: [
+                "api",
+                "--method",
+                "DELETE",
+                `repos/${REPOSITORY}/deployments/${id}`
+              ],
+              respond: {}
+            }
+          ]),
+          {
+            tool: "gh",
+            match: ["api", "--method", "DELETE", probePath],
+            respond: {}
+          }
+        ]);
+        await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+        const start = fake.commands.calls.length;
+        const reclaimed = await fixture.reclaimLeakedProductArtifacts();
+        expect(reclaimed).toContain(
+          `2 GitHub deployment record(s) for ${probeName}`
+        );
+        const calls = fake.commands.calls.slice(start);
+        const probeCalls = calls
+          .filter(
+            (call) =>
+              call.tool === "gh" &&
+              call.args.some(
+                (arg) =>
+                  arg === PROBE_DEPLOYMENTS_PATH ||
+                  arg === probePath ||
+                  arg.startsWith(`repos/${REPOSITORY}/deployments/`)
+              )
+          )
+          .map((call) => call.args.join(" "));
+        expect(probeCalls).toEqual([
+          `api --paginate --slurp ${PROBE_DEPLOYMENTS_PATH}`,
+          `api --method POST repos/${REPOSITORY}/deployments/41/statuses -f state=inactive`,
+          `api --method DELETE repos/${REPOSITORY}/deployments/41`,
+          `api --method POST repos/${REPOSITORY}/deployments/42/statuses -f state=inactive`,
+          `api --method DELETE repos/${REPOSITORY}/deployments/42`,
+          `api ${probePath}`,
+          ...(presence === "present" ?
+            [`api --method DELETE ${probePath}`]
+          : [])
+        ]);
+        expect(
+          calls.filter(
+            (call) =>
+              call.tool === "az" &&
+              call.args.some((arg) =>
+                ["delete", "DELETE", "update", "POST", "PATCH"].includes(arg)
+              )
+          )
+        ).toEqual([]);
+      }
+    );
+
+    it.each(["list", "malformed-list", "deactivate", "delete"])(
+      "reports probe record %s failure and retains the environment and seeded identity",
+      async (stage) => {
+        const { fixture, fake } = await createHarness([
+          {
+            tool: "gh",
+            match: ["api", probePath],
+            respond: NOT_FOUND,
+            times: 1
+          },
+          { tool: "gh", match: ["api", probePath], respond: { stdout: "{}" } },
+          {
+            tool: "gh",
+            match: ["api", "--paginate", "--slurp", PROBE_DEPLOYMENTS_PATH],
+            respond:
+              stage === "list" ?
+                { code: 1, stderr: "HTTP 403: Forbidden" }
+              : {
+                  stdout:
+                    stage === "malformed-list" ? '{"bad":"response"}' : (
+                      '[[{"id":41}]]'
+                    )
+                }
+          },
+          {
+            tool: "gh",
+            match: [
+              "api",
+              "--method",
+              "POST",
+              `repos/${REPOSITORY}/deployments/41/statuses`
+            ],
+            respond:
+              stage === "deactivate" ?
+                { code: 1, stderr: "HTTP 403: Forbidden" }
+              : {}
+          },
+          {
+            tool: "gh",
+            match: [
+              "api",
+              "--method",
+              "DELETE",
+              `repos/${REPOSITORY}/deployments/41`
+            ],
+            respond: { code: 1, stderr: "HTTP 403: Forbidden" }
+          }
+        ]);
+        await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+        const start = fake.commands.calls.length;
+        const error = await captureError(
+          fixture.reclaimLeakedProductArtifacts()
+        );
+        expect(error.message).toContain(
+          `preserve GitHub environment ${probeName}`
+        );
+        expect(error.message).toContain(
+          stage.endsWith("list") ?
+            `probe GitHub deployment records for ${probeName}`
+          : `gh api ${stage === "deactivate" ? "POST deployments/41/statuses" : "DELETE deployments/41"}`
+        );
+        const calls = fake.commands.calls.slice(start);
+        expect(calls.some((call) => call.args.includes(probePath))).toBe(false);
+        if (stage !== "delete")
+          expect(
+            calls.some(
+              (call) =>
+                call.args.includes("DELETE") &&
+                call.args.includes(`repos/${REPOSITORY}/deployments/41`)
+            )
+          ).toBe(false);
+        expect(
+          calls.filter(
+            (call) =>
+              call.tool === "az" &&
+              call.args.some((arg) =>
+                ["delete", "DELETE", "update", "POST", "PATCH"].includes(arg)
+              )
+          )
+        ).toEqual([]);
+      }
+    );
+
+    it("reclaims a probe leak registered absent before submission without deleting seed apps", async () => {
+      const { fixture, fake } = await createHarness([
+        {
+          tool: "gh",
+          match: ["api", probePath],
+          respond: { code: 1, stderr: "gh: Not Found (HTTP 404)" },
+          times: 1
+        },
+        {
+          tool: "gh",
+          match: ["api", probePath],
+          respond: { stdout: "{}" },
+          times: 1
+        },
+        {
+          tool: "gh",
+          match: ["api", "--method", "DELETE", probePath],
+          respond: {}
+        }
+      ]);
+      await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        `probe GitHub environment ${probeName}`
+      );
+      expect(fake.commands.commandLines("gh")).toContain(
+        `api --method DELETE ${probePath}`
+      );
+      expect(
+        fake.commands.calls.filter(
+          (call) =>
+            call.tool === "az" &&
+            call.args.some((arg) => arg === "DELETE" || arg === "delete")
+        )
+      ).toEqual([]);
+    });
+
+    it("continues cleaning other registered probes after one record listing fails", async () => {
+      const secondName = "radtest-foreign";
+      const secondPath = `repos/${REPOSITORY}/environments/${secondName}`;
+      const { fixture, fake } = await createHarness([
+        { tool: "gh", match: ["api", probePath], respond: NOT_FOUND },
+        {
+          tool: "gh",
+          match: ["api", secondPath],
+          respond: NOT_FOUND,
+          times: 1
+        },
+        {
+          tool: "gh",
+          match: ["api", secondPath],
+          respond: { stdout: "{}" },
+          times: 1
+        },
+        {
+          tool: "gh",
+          match: ["api", "--paginate", "--slurp", PROBE_DEPLOYMENTS_PATH],
+          respond: { code: 1, stderr: "HTTP 403: Forbidden" }
+        },
+        {
+          tool: "gh",
+          match: [
+            "api",
+            "--paginate",
+            "--slurp",
+            `repos/${REPOSITORY}/deployments?environment=${secondName}&per_page=100`
+          ],
+          respond: { stdout: "[[]]" }
+        },
+        {
+          tool: "gh",
+          match: ["api", "--method", "DELETE", secondPath],
+          respond: {}
+        }
+      ]);
+      await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+      await fixture.registerProbeEnvironmentCleanupTarget(secondName);
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        `preserve GitHub environment ${probeName}`
+      );
+      const lines = fake.commands.commandLines("gh");
+      expect(lines).toContain(`api --method DELETE ${secondPath}`);
+      expect(lines).not.toContain(`api --method DELETE ${probePath}`);
+    });
+
+    it.each([
+      { code: 0, stdout: "{}", stderr: "" },
+      { code: 1, stdout: "", stderr: "Forbidden (HTTP 403)" },
+      { code: 1, stdout: "rate limit exceeded", stderr: "" },
+      { code: 1, stdout: "", stderr: "Not Found while resolving host" }
+    ])(
+      "does not register a pre-existing or unreadable environment: %j",
+      async (respond) => {
+        const { fixture, fake } = await createHarness([
+          { tool: "gh", match: ["api", probePath], respond }
+        ]);
+        await expect(
+          fixture.registerProbeEnvironmentCleanupTarget(probeName)
+        ).rejects.toThrow();
+        await fixture.reclaimLeakedProductArtifacts();
+        expect(fake.commands.commandLines("gh")).not.toContain(
+          `api --method DELETE ${probePath}`
+        );
+      }
+    );
+
+    it("does not delete an environment the probe never registered", async () => {
+      const { fixture, fake } = await createHarness([
+        { tool: "gh", match: ["api", probePath], respond: { stdout: "{}" } }
+      ]);
+      await fixture.reclaimLeakedProductArtifacts();
+      expect(fake.commands.commandLines("gh")).not.toContain(
+        `api --method DELETE ${probePath}`
+      );
+    });
+
+    it("skips an absent probe during repeated teardown", async () => {
+      const { fixture, fake } = await createHarness([
+        {
+          tool: "gh",
+          match: ["api", probePath],
+          respond: { code: 1, stderr: "gh: Not Found (HTTP 404)" }
+        }
+      ]);
+      await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual(
+        []
+      );
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual(
+        []
+      );
+      expect(fake.commands.commandLines("gh")).not.toContain(
+        `api --method DELETE ${probePath}`
+      );
+    });
+
+    it.each(["probe", "delete"])(
+      "reports a probe environment %s failure",
+      async (stage) => {
+        const { fixture } = await createHarness([
+          {
+            tool: "gh",
+            match: ["api", probePath],
+            respond: { code: 1, stderr: "gh: Not Found (HTTP 404)" },
+            times: 1
+          },
+          {
+            tool: "gh",
+            match: ["api", probePath],
+            respond:
+              stage === "probe" ?
+                { code: 1, stderr: "Forbidden (HTTP 403)" }
+              : { stdout: "{}" },
+            times: 1
+          },
+          {
+            tool: "gh",
+            match: ["api", "--method", "DELETE", probePath],
+            respond: { code: 1, stderr: "Forbidden (HTTP 403)" }
+          }
+        ]);
+        await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+        await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+          "probe GitHub environment"
+        );
+      }
+    );
+
+    it("accepts a probe environment removed between the read and delete", async () => {
+      const { fixture } = await createHarness([
+        {
+          tool: "gh",
+          match: ["api", probePath],
+          respond: { code: 1, stderr: "gh: Not Found (HTTP 404)" },
+          times: 1
+        },
+        {
+          tool: "gh",
+          match: ["api", probePath],
+          respond: { stdout: "{}" },
+          times: 1
+        },
+        {
+          tool: "gh",
+          match: ["api", "--method", "DELETE", probePath],
+          respond: { code: 1, stderr: "gh: Not Found (HTTP 404)" }
+        }
+      ]);
+      await fixture.registerProbeEnvironmentCleanupTarget(probeName);
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        `probe GitHub environment ${probeName}`
+      );
+    });
+
     it("reclaims nothing when the world is already clean", async () => {
       const { fixture, fake } = await createHarness();
 
@@ -2711,7 +3083,12 @@ describe("createCloudFixture", () => {
           times: 1
         },
         { tool: "az", match: ["ad", "sp", "delete"], respond: {} },
-        { tool: "az", match: ["ad", "app", "delete"], respond: {} },
+        { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+        {
+          tool: "az",
+          match: graphApplicationGet("obj-1"),
+          respond: { code: 1, stderr: "Request_ResourceNotFound" }
+        },
         {
           tool: "gh",
           match: ["api", ENVIRONMENT_PATH],
@@ -2800,7 +3177,7 @@ describe("createCloudFixture", () => {
         "ad sp delete --id sp-1 --output none"
       );
       expect(fake.commands.commandLines("az")).toContain(
-        "ad app delete --id obj-1 --output none"
+        "rest --method DELETE --url https://graph.microsoft.com/v1.0/applications/obj-1 --output none"
       );
     });
 
@@ -2833,11 +3210,19 @@ describe("createCloudFixture", () => {
         },
         {
           tool: "az",
-          match: ["ad", "app", "delete"],
+          match: graphApplicationDelete("obj-1"),
           respond: {
             code: 1,
             stderr:
               "ERROR: Resource 'Application_obj-1' does not exist or one of its queried reference-property objects are not present."
+          }
+        },
+        {
+          tool: "az",
+          match: graphApplicationGet("obj-1"),
+          respond: {
+            code: 1,
+            stderr: "Request_ResourceNotFound"
           }
         }
       ]);
@@ -3107,6 +3492,152 @@ describe("createCloudFixture", () => {
       ).toBeLessThan(calls.findIndex((line) => line.startsWith("kubectl ")));
     });
 
+    it("deletes a registered fixture-owned namespace", async () => {
+      const { fixture, fake } = await createHarness([
+        {
+          tool: "az",
+          match: ["aks", "get-credentials"],
+          respond: {}
+        },
+        {
+          tool: "kubectl",
+          match: ["delete", "namespace", "default-cloud-e2e"],
+          respond: {}
+        },
+        {
+          tool: "kubectl",
+          match: ["get", "namespace", "default-cloud-e2e"],
+          respond: {
+            code: 1,
+            stderr:
+              'Error from server (NotFound): namespaces "default-cloud-e2e" not found'
+          }
+        }
+      ]);
+      fixture.registerNamespaceCleanupTarget("default-cloud-e2e");
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual([
+        "Kubernetes namespace default-cloud-e2e"
+      ]);
+      expect(fake.commands.commandLines("kubectl")).toContain(
+        `--kubeconfig ${WORKSPACE}/kubeconfig delete namespace default-cloud-e2e --ignore-not-found=true --wait=false`
+      );
+    });
+
+    it("polls for five minutes until the fixture-owned namespace is absent", async () => {
+      const { fixture, fake } = await createHarness(
+        [
+          {
+            tool: "az",
+            match: ["aks", "get-credentials"],
+            respond: {}
+          },
+          {
+            tool: "kubectl",
+            match: ["delete", "namespace", "default-cloud-e2e"],
+            respond: {}
+          },
+          {
+            tool: "kubectl",
+            match: ["get", "namespace", "default-cloud-e2e"],
+            respond: { stdout: "namespace/default-cloud-e2e" },
+            times: 2
+          },
+          {
+            tool: "kubectl",
+            match: ["get", "namespace", "default-cloud-e2e"],
+            respond: {
+              code: 1,
+              stderr:
+                'Error from server (NotFound): namespaces "default-cloud-e2e" not found'
+            }
+          }
+        ],
+        {},
+        { assertionPollIntervalMs: 1000 }
+      );
+      fixture.registerNamespaceCleanupTarget("default-cloud-e2e");
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual([
+        "Kubernetes namespace default-cloud-e2e"
+      ]);
+      expect(fake.waits).toEqual([1000, 1000]);
+    });
+
+    it("reports a fixture namespace deletion failure", async () => {
+      const { fixture } = await createHarness([
+        {
+          tool: "az",
+          match: ["aks", "get-credentials"],
+          respond: {}
+        },
+        failing(
+          "kubectl",
+          ["delete", "namespace", "default-cloud-e2e"],
+          "namespace is terminating"
+        )
+      ]);
+      fixture.registerNamespaceCleanupTarget("default-cloud-e2e");
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        /Kubernetes namespace default-cloud-e2e: .*namespace is terminating/
+      );
+    });
+
+    it("reports a fixture namespace absence-check failure", async () => {
+      const { fixture } = await createHarness([
+        {
+          tool: "az",
+          match: ["aks", "get-credentials"],
+          respond: {}
+        },
+        {
+          tool: "kubectl",
+          match: ["delete", "namespace", "default-cloud-e2e"],
+          respond: {}
+        },
+        failing(
+          "kubectl",
+          ["get", "namespace", "default-cloud-e2e"],
+          "Unauthorized"
+        )
+      ]);
+      fixture.registerNamespaceCleanupTarget("default-cloud-e2e");
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        /Kubernetes namespace default-cloud-e2e: .*kubectl get namespace default-cloud-e2e failed.*Unauthorized/
+      );
+    });
+
+    it("reports when the fixture-owned namespace remains after five minutes", async () => {
+      const { fixture } = await createHarness(
+        [
+          {
+            tool: "az",
+            match: ["aks", "get-credentials"],
+            respond: {}
+          },
+          {
+            tool: "kubectl",
+            match: ["delete", "namespace", "default-cloud-e2e"],
+            respond: {}
+          },
+          {
+            tool: "kubectl",
+            match: ["get", "namespace", "default-cloud-e2e"],
+            respond: { stdout: "namespace/default-cloud-e2e" }
+          }
+        ],
+        {},
+        { assertionPollIntervalMs: 5 * 60_000 }
+      );
+      fixture.registerNamespaceCleanupTarget("default-cloud-e2e");
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        /Kubernetes namespace default-cloud-e2e: Timed out after 300000ms waiting for Kubernetes namespace default-cloud-e2e to be removed/
+      );
+    });
+
     it("continues normal teardown after a verified application deletion leaked workloads", async () => {
       let workloadsDeleted = false;
       const { fixture, fake } = await createHarness(
@@ -3249,172 +3780,22 @@ describe("createCloudFixture", () => {
       }
     );
 
-    // Deleting the GitHub Environment leaves its deployment records behind,
-    // because the two are linked by name rather than id. The extension never
-    // removes one -- to the product it is history, not a resource it owns --
-    // so the run that caused them has to.
-    it("purges the deployment records the run left on its environment", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh",
-          match: [
-            "api",
-            "--paginate",
-            "--slurp",
-            `repos/${REPOSITORY}/deployments?environment=${ENVIRONMENT}&per_page=100`
-          ],
-          // Two pages: an environment can accumulate more records than a
-          // single page holds, and stopping at the first would strand the rest.
-          respond: { stdout: '[[{"id":41}],[{"id":42}]]' }
-        },
-        {
-          tool: "gh",
-          match: [
-            "api",
-            "--method",
-            "POST",
-            `repos/${REPOSITORY}/deployments/41/statuses`
-          ],
-          respond: {}
-        },
-        {
-          tool: "gh",
-          match: [
-            "api",
-            "--method",
-            "DELETE",
-            `repos/${REPOSITORY}/deployments/41`
-          ],
-          respond: {}
-        },
-        {
-          tool: "gh",
-          match: [
-            "api",
-            "--method",
-            "POST",
-            `repos/${REPOSITORY}/deployments/42/statuses`
-          ],
-          respond: {}
-        },
-        {
-          tool: "gh",
-          match: [
-            "api",
-            "--method",
-            "DELETE",
-            `repos/${REPOSITORY}/deployments/42`
-          ],
-          respond: {}
-        }
-      ]);
+    it("rejects an empty namespace cleanup target", async () => {
+      const { fixture } = await createHarness();
 
-      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
-        `2 GitHub deployment record(s) for ${ENVIRONMENT}`
-      );
-      // GitHub refuses to delete an active deployment, and a record whose job
-      // never reported a status is active, so the deactivation has to come
-      // first or the delete is rejected.
-      const lines = fake.commands.commandLines("gh");
-      expect(
-        lines.findIndex((line) => line.includes("POST") && line.includes("41"))
-      ).toBeLessThan(
-        lines.findIndex(
-          (line) => line.includes("DELETE") && line.includes("deployments/41")
-        )
+      expect(() => fixture.registerNamespaceCleanupTarget(" ")).toThrow(
+        /namespace/
       );
     });
 
-    it("reports a deployment listing it could not read instead of assuming none", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: [
-            "api",
-            "--paginate",
-            "--slurp",
-            `repos/${REPOSITORY}/deployments?environment=${ENVIRONMENT}&per_page=100`
-          ],
-          respond: { stdout: '[[{"environment":"radtest"}]]' }
-        }
-      ]);
+    it.each(["default", "radius-system", "kube-system"])(
+      "rejects cleanup of the non-fixture namespace %s",
+      async (namespace) => {
+        const { fixture } = await createHarness();
 
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /probe GitHub deployment records for radtest-run0000000a: .*no usable numeric "id"/s
-      );
-    });
-
-    // A deployment record names its environment but outlives it, so deleting
-    // the environment while a record survives strands that record behind a
-    // name nothing will ever match again -- the exact leak this step exists to
-    // prevent.
-    it.each([
-      [
-        "deactivation",
-        [
-          "api",
-          "--method",
-          "POST",
-          `repos/${REPOSITORY}/deployments/41/statuses`
-        ],
-        "POST deployments/41/statuses"
-      ],
-      [
-        "delete",
-        ["api", "--method", "DELETE", `repos/${REPOSITORY}/deployments/41`],
-        "DELETE deployments/41"
-      ]
-    ])(
-      "preserves the environment when a deployment record %s fails",
-      async (_label, match, context) => {
-        const { fixture, fake } = await createHarness([
-          {
-            tool: "gh",
-            match: [
-              "api",
-              "--paginate",
-              "--slurp",
-              `repos/${REPOSITORY}/deployments?environment=${ENVIRONMENT}&per_page=100`
-            ],
-            respond: { stdout: '[[{"id":41}]]' }
-          },
-          failing(
-            "gh",
-            match,
-            "HTTP 403: Resource not accessible by integration"
-          ),
-          {
-            tool: "gh",
-            match: [
-              "api",
-              "--method",
-              "POST",
-              `repos/${REPOSITORY}/deployments/41/statuses`
-            ],
-            respond: {}
-          }
-        ]);
-
-        const error = await captureError(
-          fixture.reclaimLeakedProductArtifacts()
+        expect(() => fixture.registerNamespaceCleanupTarget(namespace)).toThrow(
+          /restricted to the fixture-owned namespace default-cloud-e2e/
         );
-
-        expect(error.message).toContain(
-          `1 GitHub deployment record(s) for ${ENVIRONMENT}`
-        );
-        expect(error.message).toContain(context);
-        expect(error.message).toContain(
-          `preserve GitHub environment ${ENVIRONMENT}`
-        );
-        expect(
-          fake.commands
-            .commandLines("gh")
-            .some(
-              (line) =>
-                line.includes("DELETE") &&
-                line.includes(`environments/${ENVIRONMENT}`)
-            )
-        ).toBe(false);
       }
     );
 
@@ -3860,72 +4241,6 @@ describe("createCloudFixture", () => {
       ).toBe(false);
     });
 
-    it("closes an open pull request even when its branch is already gone", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: {
-            stdout: pullPages([
-              {
-                number: 9,
-                title: "Stale setup",
-                head: { ref: "radius/setup-deleted" }
-              }
-            ])
-          }
-        },
-        {
-          tool: "gh",
-          match: ["api", "--method", "PATCH", `repos/${REPOSITORY}/pulls/9`],
-          respond: {}
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual([
-        "pull request #9"
-      ]);
-      expect(fake.commands.commandLines("gh")).toContain(
-        `api --method PATCH repos/${REPOSITORY}/pulls/9 -f state=closed`
-      );
-    });
-
-    it("does not close an open pull request the product did not create", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: {
-            stdout: pullPages([
-              {
-                number: 10,
-                title: "Human change",
-                head: { ref: "feature/human" }
-              }
-            ])
-          }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual(
-        []
-      );
-      expect(
-        fake.commands
-          .commandLines("gh")
-          .some((line) => line.includes("pulls/10"))
-      ).toBe(false);
-    });
-
-    it("leaves a default branch already at the baseline alone", async () => {
-      const { fixture, fake } = await createHarness();
-
-      await fixture.reclaimLeakedProductArtifacts();
-      expect(
-        fake.commands.commandLines("gh").some((line) => line.includes("PATCH"))
-      ).toBe(false);
-    });
-
     it("continues past one stuck artifact and then reports every failure", async () => {
       const { fixture } = await createHarness([
         {
@@ -3939,23 +4254,20 @@ describe("createCloudFixture", () => {
           },
           times: 1
         },
-        // app-2's delete lands, so only the app whose delete was refused is
-        // still in the directory when the reclaim confirms the removal.
         {
           tool: "az",
-          match: APP_LIST,
-          respond: {
-            stdout: JSON.stringify([
-              { appId: "app-1", id: "obj-1", displayName: APP_NAME }
-            ])
-          }
-        },
-        {
-          tool: "az",
-          match: ["ad", "app", "delete", "--id", "obj-1"],
+          match: graphApplicationDelete("obj-1"),
           respond: { code: 3, stderr: "Insufficient privileges" }
         },
-        { tool: "az", match: ["ad", "app", "delete"], respond: {} },
+        { tool: "az", match: graphApplicationDelete("obj-2"), respond: {} },
+        {
+          tool: "az",
+          match: graphApplicationGet("obj-2"),
+          respond: {
+            code: 1,
+            stderr: "Request_ResourceNotFound"
+          }
+        },
         {
           tool: "gh",
           match: ["api", MATCHING_REFS_PATH],
@@ -3983,6 +4295,45 @@ describe("createCloudFixture", () => {
     // A run reported this step reclaimed while the app registration was still
     // live and not even in Entra's deleted items, which then wedged the next
     // run at the clean-slate check.
+    it("allows Entra longer than ordinary cleanup assertions to converge", async () => {
+      const { fixture, fake } = await createHarness(
+        [
+          {
+            tool: "az",
+            match: APP_LIST,
+            respond: {
+              stdout: JSON.stringify([
+                { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+              ])
+            }
+          },
+          { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: {},
+            times: 3
+          },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: { code: 1, stderr: "Request_ResourceNotFound" }
+          }
+        ],
+        {},
+        {
+          assertionTimeoutMs: 2_000,
+          assertionPollIntervalMs: 1_000,
+          entraAppDeletionTimeoutMs: 4_000
+        }
+      );
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        "app registration app-1"
+      );
+      expect(fake.waits).toEqual([1_000, 1_000, 1_000]);
+    });
+
     it("fails when the app registration survives a delete that reported success", async () => {
       const { fixture } = await createHarness(
         [
@@ -3995,21 +4346,55 @@ describe("createCloudFixture", () => {
               ])
             }
           },
-          { tool: "az", match: ["ad", "app", "delete"], respond: {} }
+          { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: {}
+          }
         ],
         {},
-        { assertionTimeoutMs: 2000, assertionPollIntervalMs: 1000 }
+        {
+          assertionTimeoutMs: 2000,
+          assertionPollIntervalMs: 1000,
+          entraAppDeletionTimeoutMs: 2000
+        }
       );
 
       const error = await captureError(fixture.reclaimLeakedProductArtifacts());
 
       expect(error.message).toContain("app registration app-1");
-      expect(error.message).toContain("succeeded");
-      expect(error.message).toContain("still listed after 2000ms");
+      expect(error.message).toContain(
+        "remained directly queryable through Microsoft Graph after 2000ms"
+      );
     });
 
-    it("fails when a delete reporting the app was already absent leaves it listed", async () => {
-      const { fixture } = await createHarness(
+    it("fails when exact Graph deletion verification is unavailable", async () => {
+      const { fixture } = await createHarness([
+        {
+          tool: "az",
+          match: APP_LIST,
+          respond: {
+            stdout: JSON.stringify([
+              { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+            ])
+          }
+        },
+        { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+        {
+          tool: "az",
+          match: graphApplicationGet("obj-1"),
+          respond: { code: 1, stderr: "Graph temporarily unavailable" }
+        }
+      ]);
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        /az rest GET application obj-1 failed.*Graph temporarily unavailable/
+      );
+    });
+
+    it("retries an exact Graph delete when the object remains queryable", async () => {
+      const { fixture, fake } = await createHarness(
         [
           {
             tool: "az",
@@ -4022,27 +4407,140 @@ describe("createCloudFixture", () => {
           },
           {
             tool: "az",
-            match: ["ad", "app", "delete"],
+            match: graphApplicationDelete("obj-1"),
             respond: {
               code: 1,
-              stderr:
-                "ERROR: Resource 'Application_obj-1' does not exist or one of its queried reference-property objects are not present."
-            }
+              stderr: "Request_ResourceNotFound"
+            },
+            times: 1
+          },
+          { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: {},
+            times: 1
+          },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: { code: 1, stderr: "Request_ResourceNotFound" }
           }
         ],
         {},
-        { assertionTimeoutMs: 2000, assertionPollIntervalMs: 1000 }
+        {
+          assertionTimeoutMs: 2000,
+          assertionPollIntervalMs: 1000,
+          entraAppDeletionTimeoutMs: 2000
+        }
       );
 
-      const error = await captureError(fixture.reclaimLeakedProductArtifacts());
-
-      expect(error.message).toContain(
-        "reported the object id was already absent and the client-id retry did not remove it"
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        "app registration app-1"
       );
-      expect(error.message).toContain("still listed after 2000ms");
+      expect(
+        fake.commands
+          .commandLines("az")
+          .filter((line) => line.includes("rest --method DELETE"))
+      ).toHaveLength(2);
     });
 
-    it("retries application deletion by client id when object-id deletion reports not found", async () => {
+    it("polls without repeating a DELETE that Graph already accepted", async () => {
+      // Under Application.ReadWrite.OwnedBy a repeat DELETE of the
+      // soft-deleted object answers 403, which failed scheduled runs (#974).
+      const { fixture, fake } = await createHarness(
+        [
+          {
+            tool: "az",
+            match: APP_LIST,
+            respond: {
+              stdout: JSON.stringify([
+                { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+              ])
+            }
+          },
+          {
+            tool: "az",
+            match: graphApplicationDelete("obj-1"),
+            respond: {},
+            times: 1
+          },
+          {
+            tool: "az",
+            match: graphApplicationDelete("obj-1"),
+            respond: {
+              code: 1,
+              stderr:
+                'ERROR: Forbidden({"error":{"code":"Authorization_RequestDenied"}})'
+            }
+          },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: {},
+            times: 2
+          },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: { code: 1, stderr: "Request_ResourceNotFound" }
+          }
+        ],
+        {},
+        {
+          assertionTimeoutMs: 2_000,
+          assertionPollIntervalMs: 1_000,
+          entraAppDeletionTimeoutMs: 4_000
+        }
+      );
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        "app registration app-1"
+      );
+      const graphCalls = fake.commands
+        .commandLines("az")
+        .filter((line) => line.startsWith("rest --method"));
+      expect(graphCalls.map((line) => line.split(" ")[2])).toEqual([
+        "DELETE",
+        "GET",
+        "GET",
+        "GET"
+      ]);
+    });
+
+    it("fails closed when Graph refuses the first exact-object DELETE", async () => {
+      const { fixture, fake } = await createHarness([
+        {
+          tool: "az",
+          match: APP_LIST,
+          respond: {
+            stdout: JSON.stringify([
+              { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+            ])
+          }
+        },
+        {
+          tool: "az",
+          match: graphApplicationDelete("obj-1"),
+          respond: {
+            code: 1,
+            stderr:
+              'ERROR: Forbidden({"error":{"code":"Authorization_RequestDenied"}})'
+          }
+        }
+      ]);
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        /app registration app-1: az rest DELETE application obj-1 failed.*Authorization_RequestDenied/
+      );
+      expect(
+        fake.commands
+          .commandLines("az")
+          .some((line) => line.startsWith("rest --method GET"))
+      ).toBe(false);
+    });
+
+    it("treats an exact Graph lookup not-found as verified deletion", async () => {
       const { fixture, fake } = await createHarness([
         {
           tool: "az",
@@ -4054,19 +4552,14 @@ describe("createCloudFixture", () => {
           },
           times: 1
         },
+        { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
         {
           tool: "az",
-          match: ["ad", "app", "delete", "--id", "obj-1"],
+          match: graphApplicationGet("obj-1"),
           respond: {
             code: 1,
-            stderr:
-              "ERROR: Resource 'Application_obj-1' does not exist or one of its queried reference-property objects are not present."
+            stderr: "Request_ResourceNotFound"
           }
-        },
-        {
-          tool: "az",
-          match: ["ad", "app", "delete", "--id", "app-1"],
-          respond: {}
         }
       ]);
 
@@ -4074,8 +4567,107 @@ describe("createCloudFixture", () => {
         "app registration app-1"
       );
       expect(fake.commands.commandLines("az")).toContain(
-        "ad app delete --id app-1 --output none"
+        "rest --method DELETE --url https://graph.microsoft.com/v1.0/applications/obj-1 --output none"
       );
+    });
+
+    it("treats a JSON-wrapped Graph not-found error code as verified deletion", async () => {
+      const { fixture } = await createHarness([
+        {
+          tool: "az",
+          match: APP_LIST,
+          respond: {
+            stdout: JSON.stringify([
+              { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+            ])
+          },
+          times: 1
+        },
+        { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+        {
+          tool: "az",
+          match: graphApplicationGet("obj-1"),
+          respond: {
+            code: 1,
+            stderr:
+              'ERROR: {"error":{"code":"Request_ResourceNotFound","message":"Resource does not exist."}}'
+          }
+        }
+      ]);
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        "app registration app-1"
+      );
+    });
+
+    it("does not treat a generic 'does not exist' message as verified deletion", async () => {
+      const { fixture } = await createHarness([
+        {
+          tool: "az",
+          match: APP_LIST,
+          respond: {
+            stdout: JSON.stringify([
+              { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+            ])
+          },
+          times: 1
+        },
+        { tool: "az", match: graphApplicationDelete("obj-1"), respond: {} },
+        {
+          tool: "az",
+          match: graphApplicationGet("obj-1"),
+          respond: {
+            code: 1,
+            stderr:
+              "ERROR: Resource 'Application_obj-1' does not exist or one of its queried reference-property objects are not present."
+          }
+        }
+      ]);
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
+        /az rest GET application obj-1 failed.*does not exist/
+      );
+    });
+
+    it("shares the deletion deadline between the exact-object DELETE and GET", async () => {
+      let now = NOW;
+      const { fixture, fake } = await createHarness(
+        [
+          {
+            tool: "az",
+            match: APP_LIST,
+            respond: {
+              stdout: JSON.stringify([
+                { appId: "app-1", id: "obj-1", displayName: APP_NAME }
+              ])
+            }
+          },
+          {
+            tool: "az",
+            match: graphApplicationDelete("obj-1"),
+            respond: () => {
+              now = new Date(now.getTime() + 1_500);
+              return {};
+            }
+          },
+          {
+            tool: "az",
+            match: graphApplicationGet("obj-1"),
+            respond: { code: 1, stderr: "Request_ResourceNotFound" }
+          }
+        ],
+        { readNow: () => now },
+        { entraAppDeletionTimeoutMs: 4_000 }
+      );
+
+      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toContain(
+        "app registration app-1"
+      );
+      expect(
+        fake.commands.calls
+          .filter((call) => call.tool === "az" && call.args[0] === "rest")
+          .map((call) => call.timeoutMs)
+      ).toEqual([4_000, 2_500]);
     });
 
     it("fails when a service principal outlives the application it belonged to", async () => {
@@ -4175,310 +4767,14 @@ describe("createCloudFixture", () => {
               { appId: "app-1", id: "obj-1", displayName: APP_NAME }
             ])
           }
-        },
-        { tool: "az", match: ["ad", "app", "delete"], respond: {} }
+        }
       ]);
 
       await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
         /service principal sp-1: .*principal is locked.*preserve app registration app-1/s
       );
       expect(fake.commands.commandLines("az")).not.toContain(
-        "ad app delete --id obj-1 --output none"
-      );
-    });
-
-    it("records an unreadable environment probe instead of silently skipping it", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: { code: 1, stderr: "HTTP 403: Forbidden" }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /probe GitHub environment .* gh exited 1: HTTP 403: Forbidden/
-      );
-    });
-
-    it("records an unreadable environment probe reported on stdout", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: { code: 1, stdout: '{"message":"Bad gateway"}' }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /probe GitHub environment .* gh exited 1: \{"message":"Bad gateway"\}/
-      );
-    });
-
-    it("refuses to delete a package that is not private or internal", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: {
-            stdout: JSON.stringify({
-              visibility: "public",
-              repository: { full_name: REPOSITORY }
-            })
-          }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /refuse GHCR state package .* visibility is "public"/
-      );
-      expect(
-        fake.commands
-          .commandLines("gh-package")
-          .some((line) => line.includes("--method DELETE"))
-      ).toBe(false);
-    });
-
-    it("refuses to delete a package linked to another repository", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: {
-            stdout: JSON.stringify({
-              visibility: "private",
-              repository: { full_name: "other/repository" }
-            })
-          }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /linked to "other\/repository", not "fixture-owner\/fixture-repo"/
-      );
-    });
-
-    it("refuses to delete a package that is not linked to the fixture repository", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: {
-            stdout: JSON.stringify({ visibility: "private" })
-          }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /refuse GHCR state package .* it is not linked to a repository/
-      );
-      expect(
-        fake.commands
-          .commandLines("gh-package")
-          .some((line) => line.includes("--method DELETE"))
-      ).toBe(false);
-    });
-
-    it("records a failing GHCR state package deletion", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: {
-            stdout: JSON.stringify({
-              visibility: "internal",
-              repository: { full_name: REPOSITORY }
-            })
-          },
-          times: 1
-        },
-        failing(
-          "gh-package",
-          ["api", "--method", "DELETE", PACKAGE_PATH],
-          "HTTP 403"
-        )
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /GHCR state package .*HTTP 403/
-      );
-    });
-
-    it("accepts a GHCR state package that disappeared before deletion", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: {
-            stdout: JSON.stringify({
-              visibility: "internal",
-              repository: { full_name: REPOSITORY }
-            })
-          },
-          times: 1
-        },
-        {
-          tool: "gh-package",
-          match: ["api", "--method", "DELETE", PACKAGE_PATH],
-          respond: NOT_FOUND
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).resolves.toEqual(
-        expect.arrayContaining([`GHCR state package ${STATE_PACKAGE}`])
-      );
-      expect(fake.commands.commandLines("gh-package")).toContain(
-        `api --method DELETE ${PACKAGE_PATH}`
-      );
-    });
-
-    it("rejects a delete 404 when the GHCR state package is still readable", async () => {
-      const packageBody = JSON.stringify({
-        visibility: "internal",
-        repository: { full_name: REPOSITORY }
-      });
-      const { fixture } = await createHarness([
-        {
-          tool: "gh-package",
-          match: ["api", "--method", "DELETE", PACKAGE_PATH],
-          respond: NOT_FOUND
-        },
-        {
-          tool: "gh-package",
-          match: ["api", PACKAGE_PATH],
-          respond: { stdout: packageBody },
-          times: 2
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /returned HTTP 404, but the package is still readable.*does not have effective delete access/s
-      );
-    });
-
-    it("records an unreadable GHCR state package probe and continues cleanup", async () => {
-      const { fixture, fake } = await createHarness([
-        failing("gh-package", ["api", PACKAGE_PATH], "HTTP 502"),
-        {
-          tool: "gh",
-          match: ["api", MATCHING_REFS_PATH],
-          respond: { stdout: '[{"ref":"refs/heads/radius/setup-a"}]' }
-        },
-        { tool: "gh", match: ["api", "--method", "DELETE"], respond: {} }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /probe GHCR state package .*HTTP 502.*Reclaimed before failing: branch radius\/setup-a/s
-      );
-      expect(fake.commands.commandLines("gh")).toContain(
-        `api --method DELETE repos/${REPOSITORY}/git/refs/heads/radius/setup-a`
-      );
-    });
-
-    it("records a failing branch listing", async () => {
-      const { fixture } = await createHarness([
-        failing("gh", ["api", MATCHING_REFS_PATH], "HTTP 500")
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /list workflow fallback branches: .*HTTP 500/
-      );
-    });
-
-    it("records a failing pull-request listing", async () => {
-      const { fixture } = await createHarness([
-        failing("gh", ["api", PULLS_PATH], "HTTP 500")
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /list open pull requests: .*HTTP 500/
-      );
-    });
-
-    it("records a failing pull-request close and continues cleanup", async () => {
-      const { fixture, fake } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", PULLS_PATH],
-          respond: {
-            stdout: pullPages([
-              {
-                number: 9,
-                title: "Stale setup",
-                head: { ref: "radius/setup-deleted" }
-              }
-            ])
-          }
-        },
-        {
-          tool: "gh",
-          match: ["api", "--method", "PATCH", `repos/${REPOSITORY}/pulls/9`],
-          respond: { code: 1, stderr: "HTTP 403" }
-        },
-        {
-          tool: "gh",
-          match: ["api", COMMITS_PATH],
-          respond: { stdout: "e".repeat(40) }
-        },
-        { tool: "gh", match: ["api", "--method", "PATCH"], respond: {} }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /pull request #9: .*HTTP 403/s
-      );
-      expect(
-        fake.commands
-          .commandLines("gh")
-          .some((line) => line.includes(`PATCH ${DEFAULT_REF_PATH}`))
-      ).toBe(false);
-    });
-
-    it("records a failing default branch read", async () => {
-      const { fixture } = await createHarness([
-        failing("gh", ["api", COMMITS_PATH], "HTTP 502")
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        new RegExp(`read ${BRANCH} head: .*HTTP 502`)
-      );
-    });
-
-    it("records a failing environment deletion", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", ENVIRONMENT_PATH],
-          respond: { stdout: "{}" },
-          times: 1
-        },
-        {
-          tool: "gh",
-          match: ["api", "--method", "DELETE"],
-          respond: { code: 1, stderr: "HTTP 403" }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        new RegExp(`GitHub environment ${ENVIRONMENT}: .*HTTP 403`)
-      );
-    });
-
-    it("records a failing default branch reset", async () => {
-      const { fixture } = await createHarness([
-        {
-          tool: "gh",
-          match: ["api", COMMITS_PATH],
-          respond: { stdout: "e".repeat(40) }
-        },
-        {
-          tool: "gh",
-          match: ["api", "--method", "PATCH"],
-          respond: { code: 1, stderr: "protected branch" }
-        }
-      ]);
-
-      await expect(fixture.reclaimLeakedProductArtifacts()).rejects.toThrow(
-        /main reset to .*: .*protected branch/
+        "rest --method DELETE --url https://graph.microsoft.com/v1.0/applications/obj-1 --output none"
       );
     });
   });
@@ -4754,7 +5050,7 @@ describe("createCloudFixture", () => {
     it("fetches no cluster credentials when no cluster assertion is made", async () => {
       const { fixture, fake } = await clusterHarness([]);
 
-      await fixture.assertCleanSlate();
+      await fixture.prepareCleanSlate();
 
       expect(
         fake.commands

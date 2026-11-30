@@ -4,8 +4,8 @@
 // It asks the extension-managed `rad` binary for the exact Radius commit,
 // downloads that release's generated Bicep definitions from a pinned source,
 // converts them into compact model-facing schemas, includes exact matching
-// definitions from the release-pinned Azure Recipe pack, and wires the matching
-// Radius extension into the staged bicepconfig.json.
+// registrations and digest-verified implementations from the release-pinned Azure
+// Recipe pack, and wires the matching Radius extension into staged bicepconfig.json.
 //
 // This is executable code rather than prompt guidance so release selection,
 // source confinement, cache safety, schema validation, and staged config
@@ -22,8 +22,11 @@ import {
   isRadiusPullRequestRelease,
   radiusEdgeAuthorizationError,
   radiusCliIdentity,
-  radiusExtensionRefForRelease
+  radiusExtensionRefForRelease,
+  radiusVersionFromExtensionRef
 } from "../../../../../packages/adapter-shared/src/rad-release.ts";
+import { compareRadiusVersions } from "../../../../../packages/core/src/modeling/radius-version.ts";
+import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -47,6 +50,7 @@ export {
 import {
   extractRecipeDefinition,
   parseAzureRecipePackPin,
+  parseResourceTypeCommit,
   validateAzureRecipePack
 } from "./radius-recipe-pack.mjs";
 
@@ -237,6 +241,55 @@ function validateStagingDirectory(input) {
   return stagingDir;
 }
 
+// The Radius version the last published modeling run saved in its origin
+// record, or "" when there is none or it cannot be read. Read from `.radius/`,
+// beside the bicepconfig.json whose pin it describes.
+function savedRadiusVersion(radiusDir) {
+  let origin;
+  try {
+    origin = JSON.parse(
+      fs.readFileSync(path.join(radiusDir, "app.origin.json"), "utf8")
+    );
+  } catch {
+    return "";
+  }
+  return isObject(origin) && typeof origin.radiusVersion === "string" ?
+      origin.radiusVersion.trim()
+    : "";
+}
+
+// Decides what to do with a configured Radius pin that differs from the one the
+// managed CLI needs. Returns true when the pin may move to the CLI's, and throws
+// when it may not.
+//
+// Modeling owns release pins from the Radius registry, including legacy pins
+// whose origin record has no saved version. A pin NEWER than the CLI is never
+// moved back: moving it would put the model on older types for everyone else
+// on the branch.
+function mayMoveRadiusPin(configured, extension, saved, source) {
+  const pinVersion = radiusVersionFromExtensionRef(configured);
+  const cliVersion = radiusVersionFromExtensionRef(extension);
+  const order = compareRadiusVersions(pinVersion, cliVersion);
+  if (order !== null && order > 0) {
+    throw new Error(
+      `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${extension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
+    );
+  }
+  if (order !== null && order < 0) return true;
+  // An edge pin has no order and still needs the saved origin record before
+  // it can move to a release. An edge CLI never replaces a released pin.
+  if (
+    (pinVersion === "edge" || pinVersion === "latest") &&
+    saved === pinVersion &&
+    compareRadiusVersions(cliVersion, cliVersion) !== null
+  ) {
+    return true;
+  }
+  throw new Error(
+    `Configured Radius extension "${configured}" in "${source}" cannot be updated automatically to managed Radius extension "${extension}", so it was left unchanged. Ask the user to set extensions.radius to "${extension}" or remove it, then run modeling again.`
+  );
+}
+
 export async function writeStagedBicepConfig(stagingInput, extension) {
   const stagingDir = validateStagingDirectory(stagingInput);
   const staged = path.join(stagingDir, "bicepconfig.json");
@@ -269,13 +322,21 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
   if (configuredRadius !== undefined && typeof configuredRadius !== "string") {
     throw new Error(`"extensions.radius" in "${source}" must be a string.`);
   }
-  const radius =
+  const configured =
     typeof configuredRadius === "string" ? configuredRadius.trim() : "";
-  if (radius !== "" && radius !== extension) {
-    throw new Error(
-      `Configured Radius extension "${radius}" does not match managed Radius extension "${extension}".`
-    );
-  }
+  const radius =
+    (
+      configured !== "" &&
+      configured !== extension &&
+      mayMoveRadiusPin(
+        configured,
+        extension,
+        savedRadiusVersion(path.dirname(stagingDir)),
+        source
+      )
+    ) ?
+      extension
+    : configured;
 
   const output = {
     ...config,
@@ -392,22 +453,17 @@ export async function writeStagedResolvedTypes(stagingInput, resources) {
   );
 }
 
-function isExecutable(file) {
+function isExecutable(file, platform, statSyncImpl) {
   try {
-    const stat = fs.statSync(file);
-    return (
-      stat.isFile() &&
-      (process.platform === "win32" || (stat.mode & 0o111) !== 0)
-    );
+    const stat = statSyncImpl(file);
+    return stat.isFile() && (platform === "win32" || (stat.mode & 0o111) !== 0);
   } catch {
     return false;
   }
 }
 
-function managedBinaries(home = os.homedir()) {
-  // A single coverage run cannot execute both operating-system branches.
-  /* v8 ignore next */
-  const suffix = process.platform === "win32" ? ".exe" : "";
+function managedBinaries(home, platform) {
+  const suffix = platform === "win32" ? ".exe" : "";
   const directory = path.join(home, ".radius", "ai-extensions", "bin");
   return {
     rad: path.join(directory, `rad${suffix}`),
@@ -418,15 +474,21 @@ function managedBinaries(home = os.homedir()) {
 async function queryManagedRadiusIdentity({
   env = process.env,
   home = os.homedir(),
+  platform = process.platform,
+  statSyncImpl = fs.statSync,
   processTimeoutMs = 10_000,
   runRadImpl = spawnRad,
   warn = console.error
 } = {}) {
-  const binaries = managedBinaries(home);
-  const usesExecutableOverride = isExecutable(env.RADIUS_RAD_BINARY);
+  const binaries = managedBinaries(home, platform);
+  const usesExecutableOverride = isExecutable(
+    env.RADIUS_RAD_BINARY,
+    platform,
+    statSyncImpl
+  );
   const rad =
     usesExecutableOverride ? path.resolve(env.RADIUS_RAD_BINARY) : binaries.rad;
-  if (!isExecutable(rad)) {
+  if (!isExecutable(rad, platform, statSyncImpl)) {
     throw new Error(`Extension-managed Radius binary not found at "${rad}".`);
   }
   try {
@@ -778,7 +840,7 @@ async function loadCachedText(
 }
 
 async function loadManagedAzureRecipePack(releaseCommit, options) {
-  const { validationResult: pin } = await loadCachedText(
+  const { text: defaults, validationResult: pin } = await loadCachedText(
     `${MANAGED_RECIPES_CACHE_PATH}/defaults.json`,
     releaseCommit,
     `${GENERATED_ROOT}/${releaseCommit}/${RADIUS_DEFAULTS_PATH}`,
@@ -797,6 +859,7 @@ async function loadManagedAzureRecipePack(releaseCommit, options) {
     repository: pin.repository,
     commit: pin.commit,
     path: pin.path,
+    defaults,
     source
   };
 }
@@ -915,7 +978,16 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                   repository: pack.repository,
                   commit: pack.commit,
                   path: pack.path,
-                  definition
+                  definition,
+                  packDefinition: pack.source,
+                  implementation: await resolveRecipeImplementation(
+                    definition,
+                    {
+                      ...options,
+                      resolveKubeRecipeCommit: () =>
+                        parseResourceTypeCommit(pack.defaults, resource.type)
+                    }
+                  )
                 };
           } catch (error) {
             const detail = message(error);

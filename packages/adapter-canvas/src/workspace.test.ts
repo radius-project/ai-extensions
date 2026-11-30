@@ -1,8 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import os from "node:os";
+import { beginManagedRun } from "../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import {
   commitWorkspaceBranchResolution,
   resolveWorktreePath,
@@ -19,11 +20,19 @@ import {
   isWorkspacePath,
   modelingRunLastActivityAtMs,
   workspaceHeadCommit,
+  workspaceSourceRevision,
+  SOURCE_REVISION_BUDGET,
   uncommittedGeneratedPaths,
   workspaceSourceChangedSince,
   workspaceModelRecoverable,
   currentWorkspaceBranch,
-  resolveGraphBranchForRequest
+  resolveGraphBranchForRequest,
+  workspaceRadArtifactsDir,
+  resolveWorkspaceBicep,
+  fetchWorkspaceBicep,
+  fetchWorkspaceFile,
+  createWorkspaceGitHub,
+  detectWorkspaceContext
 } from "./workspace.js";
 
 // The SDK sets session.workspacePath to the per-session STATE directory
@@ -40,6 +49,186 @@ describe("resolveWorktreePath", () => {
     // Only the real worktree is inside a git work tree.
     const probe = async (p: string) => p === WORKTREE;
     expect(await resolveWorktreePath(session, metadata, probe)).toBe(WORKTREE);
+  });
+
+  describe("detectWorkspaceContext", () => {
+    it("reads quoted session metadata and prefers live git branch and remote values", async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "radius-context-"));
+      const home = path.join(root, "home");
+      const worktree = path.join(root, "worktree");
+      const sessionDir = path.join(
+        home,
+        ".copilot",
+        "session-state",
+        "session-1"
+      );
+      const priorHome = process.env.USERPROFILE;
+      const priorSession = process.env.COPILOT_AGENT_SESSION_ID;
+      try {
+        await fs.mkdir(sessionDir, { recursive: true });
+        await fs.mkdir(worktree, { recursive: true });
+        execFileSync("git", [
+          "init",
+          "--quiet",
+          "--initial-branch",
+          "live",
+          worktree
+        ]);
+        execFileSync("git", [
+          "-C",
+          worktree,
+          "-c",
+          "user.name=Radius Test",
+          "-c",
+          "user.email=radius@example.invalid",
+          "commit",
+          "--quiet",
+          "--allow-empty",
+          "-m",
+          "initial"
+        ]);
+        execFileSync("git", [
+          "-C",
+          worktree,
+          "remote",
+          "add",
+          "origin",
+          "git@github.com:owner/repo.git"
+        ]);
+        await fs.writeFile(
+          path.join(sessionDir, "workspace.yaml"),
+          [
+            "# ignored comment",
+            `git_root: "${worktree}"`,
+            "repository: fallback/repo",
+            "branch: fallback"
+          ].join("\n")
+        );
+        process.env.USERPROFILE = home;
+        process.env.COPILOT_AGENT_SESSION_ID = "session-1";
+
+        await expect(detectWorkspaceContext({})).resolves.toEqual({
+          workspacePath: worktree,
+          repo: "owner/repo",
+          branch: "live"
+        });
+      } finally {
+        if (priorHome === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = priorHome;
+        if (priorSession === undefined)
+          delete process.env.COPILOT_AGENT_SESSION_ID;
+        else process.env.COPILOT_AGENT_SESSION_ID = priorSession;
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("uses persisted repository and branch values when the workspace is not a git checkout", async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "radius-context-"));
+      const home = path.join(root, "home");
+      const worktree = path.join(root, "worktree");
+      const sessionDir = path.join(
+        home,
+        ".copilot",
+        "session-state",
+        "session-1"
+      );
+      const priorHome = process.env.USERPROFILE;
+      const priorAgentSession = process.env.COPILOT_AGENT_SESSION_ID;
+      const priorSession = process.env.SESSION_ID;
+      try {
+        await fs.mkdir(sessionDir, { recursive: true });
+        await fs.mkdir(worktree, { recursive: true });
+        await fs.writeFile(
+          path.join(sessionDir, "workspace.yaml"),
+          [
+            "not metadata",
+            `cwd: '${worktree}'`,
+            "repository: fallback/repo",
+            "branch: fallback"
+          ].join("\n")
+        );
+        process.env.USERPROFILE = home;
+        delete process.env.COPILOT_AGENT_SESSION_ID;
+        process.env.SESSION_ID = "session-1";
+
+        await expect(detectWorkspaceContext({})).resolves.toEqual({
+          workspacePath: worktree,
+          repo: "fallback/repo",
+          branch: "fallback"
+        });
+      } finally {
+        if (priorHome === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = priorHome;
+        if (priorAgentSession === undefined)
+          delete process.env.COPILOT_AGENT_SESSION_ID;
+        else process.env.COPILOT_AGENT_SESSION_ID = priorAgentSession;
+        if (priorSession === undefined) delete process.env.SESSION_ID;
+        else process.env.SESSION_ID = priorSession;
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("returns an empty context when neither persisted metadata nor session paths exist", async () => {
+      const home = await fs.mkdtemp(
+        path.join(os.tmpdir(), "radius-context-empty-")
+      );
+      const priorHome = process.env.USERPROFILE;
+      const priorAgentSession = process.env.COPILOT_AGENT_SESSION_ID;
+      const priorSession = process.env.SESSION_ID;
+      try {
+        process.env.USERPROFILE = home;
+        delete process.env.COPILOT_AGENT_SESSION_ID;
+        delete process.env.SESSION_ID;
+
+        await expect(detectWorkspaceContext({})).resolves.toEqual({
+          workspacePath: "",
+          repo: "",
+          branch: ""
+        });
+      } finally {
+        if (priorHome === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = priorHome;
+        if (priorAgentSession === undefined)
+          delete process.env.COPILOT_AGENT_SESSION_ID;
+        else process.env.COPILOT_AGENT_SESSION_ID = priorAgentSession;
+        if (priorSession === undefined) delete process.env.SESSION_ID;
+        else process.env.SESSION_ID = priorSession;
+        await fs.rm(home, { recursive: true, force: true });
+      }
+    });
+
+    it("keeps repository and branch empty when only a non-git session directory is available", async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "radius-context-"));
+      const home = path.join(root, "home");
+      const worktree = path.join(root, "worktree");
+      const priorHome = process.env.USERPROFILE;
+      const priorAgentSession = process.env.COPILOT_AGENT_SESSION_ID;
+      const priorSession = process.env.SESSION_ID;
+      try {
+        await fs.mkdir(home, { recursive: true });
+        await fs.mkdir(worktree, { recursive: true });
+        process.env.USERPROFILE = home;
+        delete process.env.COPILOT_AGENT_SESSION_ID;
+        delete process.env.SESSION_ID;
+
+        await expect(
+          detectWorkspaceContext({ cwd: worktree })
+        ).resolves.toEqual({
+          workspacePath: worktree,
+          repo: "",
+          branch: ""
+        });
+      } finally {
+        if (priorHome === undefined) delete process.env.USERPROFILE;
+        else process.env.USERPROFILE = priorHome;
+        if (priorAgentSession === undefined)
+          delete process.env.COPILOT_AGENT_SESSION_ID;
+        else process.env.COPILOT_AGENT_SESSION_ID = priorAgentSession;
+        if (priorSession === undefined) delete process.env.SESSION_ID;
+        else process.env.SESSION_ID = priorSession;
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("resolveGraphBranchForRequest", () => {
@@ -222,6 +411,24 @@ describe("resolveWorktreePath", () => {
       ).resolves.toEqual({
         status: "resolved",
         branch: "old-name",
+        followsWorkspaceBranch: false
+      });
+    });
+
+    it("falls back to main when no branch context is available", async () => {
+      await expect(
+        resolveGraphBranchForRequest(
+          {},
+          "other/repo",
+          "",
+          undefined,
+          async () => {
+            throw new Error("The worktree branch must not be read.");
+          }
+        )
+      ).resolves.toEqual({
+        status: "resolved",
+        branch: "main",
         followsWorkspaceBranch: false
       });
     });
@@ -425,6 +632,134 @@ describe("workspaceGraphJsonPath", () => {
     expect(workspaceGraphJsonPath(state, ".radius/app.bicep")).toBe(expected);
   });
 
+  describe("workspace model paths and local GitHub adapter", () => {
+    it("resolves model and artifact paths for root and nested layouts", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "radius-workspace-"));
+      const state = {
+        workspacePath: dir,
+        workspaceRepo: "owner/repo",
+        workspaceBranch: "main"
+      };
+      try {
+        await fs.mkdir(path.join(dir, ".radius"), { recursive: true });
+        await fs.writeFile(
+          path.join(dir, ".radius", "app.bicep"),
+          "extension radius"
+        );
+
+        await expect(
+          resolveWorkspaceBicep(state, "owner/repo", "main")
+        ).resolves.toEqual({
+          content: "extension radius",
+          repoPath: ".radius/app.bicep"
+        });
+        await expect(
+          fetchWorkspaceBicep(state, "owner/repo", "main")
+        ).resolves.toBe("extension radius");
+        await expect(
+          fetchWorkspaceFile(state, "owner/repo", "main", ".radius/app.bicep")
+        ).resolves.toBe("extension radius");
+        await expect(
+          resolveWorkspaceBicep(state, "other/repo", "main")
+        ).resolves.toBeNull();
+
+        expect(workspaceRadArtifactsDir(state, ".radius\\app.bicep")).toBe(
+          path.join(dir, ".radius")
+        );
+        expect(workspaceRadArtifactsDir(state, "app.bicep")).toBe(dir);
+        expect(
+          workspaceRadArtifactsDir({ workspacePath: "" }, "app.bicep")
+        ).toBe("");
+        expect(workspaceRadArtifactsDir(state, "../app.bicep")).toBe("");
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("falls back to a root model and reports missing or unsafe model paths", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "radius-workspace-"));
+      const state = {
+        workspacePath: dir,
+        workspaceRepo: "owner/repo",
+        workspaceBranch: "main"
+      };
+      try {
+        await fs.writeFile(path.join(dir, "app.bicep"), "extension radius");
+
+        await expect(
+          resolveWorkspaceBicep(state, "owner/repo", "main")
+        ).resolves.toEqual({
+          content: "extension radius",
+          repoPath: "app.bicep"
+        });
+        await expect(
+          fetchWorkspaceBicep(state, "owner/repo", "main")
+        ).resolves.toBe("extension radius");
+        await expect(
+          fetchWorkspaceFile(state, "owner/repo", "other", "app.bicep")
+        ).resolves.toBeNull();
+        await expect(
+          fetchWorkspaceFile(state, "owner/repo", "main", "../outside.bicep")
+        ).resolves.toBeNull();
+
+        await fs.rm(path.join(dir, "app.bicep"));
+        await expect(
+          resolveWorkspaceBicep(state, "owner/repo", "main")
+        ).resolves.toBeNull();
+        await expect(
+          fetchWorkspaceBicep(state, "owner/repo", "main")
+        ).resolves.toBeNull();
+
+        expect(workspaceGraphJsonPath(state, "../app.bicep")).toBe("");
+        expect(workspaceRadArtifactsDir(state, "")).toBe("");
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("serves local content and tree paths through the workspace GitHub adapter", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "radius-workspace-"));
+      const state = {
+        workspacePath: dir,
+        workspaceRepo: "owner/repo",
+        workspaceBranch: "main"
+      };
+      try {
+        await fs.writeFile(path.join(dir, "app.txt"), "content");
+        await fs.writeFile(path.join(dir, "space name.txt"), "encoded");
+        const github = createWorkspaceGitHub(state, "owner/repo", "main");
+
+        await expect(
+          github.getContent("/repos/owner/repo/contents/app.txt?ref=main")
+        ).resolves.toBe("content");
+        await expect(
+          github.getContent(
+            "/repos/owner/repo/contents/space%20name.txt?ref=main"
+          )
+        ).resolves.toBe("encoded");
+        await expect(
+          github.getContent("/repos/other/repo")
+        ).resolves.toBeNull();
+        await expect(github.listNames()).resolves.toEqual([]);
+        await expect(github.treePaths("other/repo")).resolves.toEqual([]);
+        await expect(github.treePaths("owner/repo")).resolves.toContain(
+          "app.txt"
+        );
+
+        const missingWorkspaceGitHub = createWorkspaceGitHub(
+          { ...state, workspacePath: path.join(dir, "missing") },
+          "owner/repo",
+          "main"
+        );
+        await expect(
+          missingWorkspaceGitHub.treePaths("owner/repo")
+        ).resolves.toEqual([]);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("saves next to a root app.bicep", () => {
     const expected = path.resolve(WORKTREE, "app-graph.json");
     expect(workspaceGraphJsonPath(state, "app.bicep")).toBe(expected);
@@ -449,6 +784,8 @@ describe("parseRepoFromRemote", () => {
   it("returns empty for non-GitHub or empty remotes", () => {
     expect(parseRepoFromRemote("")).toBe("");
     expect(parseRepoFromRemote("https://example.com/foo/bar.git")).toBe("");
+    expect(parseRepoFromRemote(null)).toBe("");
+    expect(parseRepoFromRemote(42)).toBe("");
   });
 });
 
@@ -488,6 +825,7 @@ describe("toSafeRepoRelPath", () => {
     expect(() => toSafeRepoRelPath("a/../b")).toThrow();
     expect(() => toSafeRepoRelPath("")).toThrow();
     expect(() => toSafeRepoRelPath("src/db\0.js")).toThrow();
+    expect(() => toSafeRepoRelPath(null)).toThrow();
   });
 });
 
@@ -700,6 +1038,27 @@ describe("modelingRunLastActivityAtMs", () => {
     return fs.mkdtemp(path.join(os.tmpdir(), "radius-staging-"));
   }
 
+  it("does not suppress a new handoff for a managed staging directory left by a previous owner", async () => {
+    const dir = await workspaceDir();
+    try {
+      const managed = beginManagedRun(dir);
+      await fs.writeFile(
+        path.join(managed.stagingDir, "app.bicep"),
+        "// staged model\n"
+      );
+      managed.cancel();
+
+      expect(await modelingRunLastActivityAtMs(dir)).toBeNull();
+      const standalone = path.join(dir, ".radius", ".staging-standalone");
+      await fs.mkdir(standalone);
+      expect(await modelingRunLastActivityAtMs(dir)).toBe(
+        (await fs.stat(standalone)).mtimeMs
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reports when a staging directory was created", async () => {
     const dir = await workspaceDir();
     try {
@@ -826,15 +1185,23 @@ describe("hasRadiusApplicationModel", () => {
     [
       "the current Radius application type",
       "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n"
-    ],
-    [
-      "the legacy Radius application type",
-      "resource app 'Applications.Core/applications@2023-10-01-preview' = {}\n"
     ]
   ])("recognizes a root app.bicep containing %s", async (_label, content) => {
     const testWorkspace = await workspace({ "app.bicep": content });
     try {
       expect(await hasRadiusApplicationModel(testWorkspace.dir)).toBe(true);
+    } finally {
+      await testWorkspace.cleanup();
+    }
+  });
+
+  it("rejects a root app.bicep declaring a retired Applications.Core application", async () => {
+    const testWorkspace = await workspace({
+      "app.bicep":
+        "resource app 'Applications.Core/applications@2023-10-01-preview' = {}\n"
+    });
+    try {
+      expect(await hasRadiusApplicationModel(testWorkspace.dir)).toBe(false);
     } finally {
       await testWorkspace.cleanup();
     }
@@ -915,6 +1282,379 @@ describe("workspaceHeadCommit", () => {
 // The freshness check hinges on this: committing a generated model advances HEAD
 // past the commit that model recorded, so a plain commit comparison would mark
 // every committed model stale forever. Only changes OUTSIDE .radius/ count.
+describe("workspaceSourceRevision", () => {
+  async function inCheckout(
+    run: (dir: string, git: (...args: string[]) => void) => Promise<void>
+  ): Promise<void> {
+    const dir = await fs.mkdtemp(
+      path.join(os.tmpdir(), "rad-source-revision-")
+    );
+    const git = (...args: string[]) => {
+      execFileSync("git", args, { cwd: dir, stdio: "pipe" });
+    };
+    try {
+      git("init", "--quiet", "--initial-branch", "main");
+      git("config", "user.email", "radius@example.invalid");
+      git("config", "user.name", "Radius Test");
+      await fs.writeFile(path.join(dir, "app.txt"), "source\n");
+      await fs.writeFile(path.join(dir, ".gitignore"), "ignored.txt\n");
+      git("add", ".");
+      git("commit", "--quiet", "-m", "source");
+      await run(dir, git);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+
+  it.each([
+    "unstaged",
+    "staged",
+    "deleted",
+    "renamed",
+    "untracked",
+    "committed"
+  ])(
+    "detects %s source changes and keeps the new revision stable",
+    async (change) => {
+      await inCheckout(async (dir, git) => {
+        const before = await workspaceSourceRevision(dir);
+        const file = path.join(dir, "app.txt");
+        if (change === "deleted") await fs.unlink(file);
+        else if (change === "renamed") git("mv", "app.txt", "renamed.txt");
+        else if (change === "untracked") {
+          await fs.writeFile(path.join(dir, "a source.txt"), "new file\n");
+        } else {
+          await fs.writeFile(file, "edited\n");
+          if (change !== "unstaged") git("add", ".");
+          if (change === "committed") git("commit", "--quiet", "-m", "edit");
+        }
+        const after = await workspaceSourceRevision(dir);
+        expect(after).toMatch(/^workspace:[a-f0-9]{64}$/);
+        expect(after).not.toBe(before);
+        expect(await workspaceSourceRevision(dir)).toBe(after);
+        if (change === "unstaged") {
+          git("add", ".");
+          expect(await workspaceSourceRevision(dir)).toBe(after);
+        }
+      });
+    }
+  );
+
+  it("detects content edits to an already-untracked file without a status change", async () => {
+    await inCheckout(async (dir) => {
+      const file = path.join(dir, "new.txt");
+      await fs.writeFile(file, "one\n");
+      const first = await workspaceSourceRevision(dir);
+      await fs.writeFile(file, "two\n");
+      expect(await workspaceSourceRevision(dir)).not.toBe(first);
+    });
+  });
+
+  it.each(["true", "copies"])(
+    "keeps a renamed source revision stable across staging with diff.renames=%s",
+    async (renames) => {
+      await inCheckout(async (dir, git) => {
+        git("config", "diff.renames", renames);
+        await fs.rename(
+          path.join(dir, "app.txt"),
+          path.join(dir, "renamed.txt")
+        );
+        const unstaged = await workspaceSourceRevision(dir);
+        git("add", ".");
+        expect(await workspaceSourceRevision(dir)).toBe(unstaged);
+      });
+    }
+  );
+
+  it("ignores generated and ignored files and restores a revision when edits are undone", async () => {
+    await inCheckout(async (dir, git) => {
+      const before = await workspaceSourceRevision(dir);
+      await fs.mkdir(path.join(dir, ".radius"), { recursive: true });
+      await fs.writeFile(path.join(dir, ".radius", "app.bicep"), "model");
+      await fs.writeFile(path.join(dir, "app.bicep"), "legacy model");
+      await fs.writeFile(path.join(dir, "app.origin.json"), "{}");
+      await fs.writeFile(path.join(dir, "ignored.txt"), "ignored");
+      git("add", ".radius", "app.bicep", "app.origin.json");
+      expect(await workspaceSourceRevision(dir)).toBe(before);
+      await fs.writeFile(path.join(dir, "app.txt"), "edit\n");
+      expect(await workspaceSourceRevision(dir)).not.toBe(before);
+      await fs.writeFile(path.join(dir, "app.txt"), "source\n");
+      expect(await workspaceSourceRevision(dir)).toBe(before);
+    });
+  });
+
+  it("does not run an external diff program", async () => {
+    await inCheckout(async (dir, git) => {
+      const before = await workspaceSourceRevision(dir);
+      git("config", "diff.external", "command-that-does-not-exist");
+      await fs.writeFile(path.join(dir, "app.txt"), "edit\n");
+      expect(await workspaceSourceRevision(dir)).not.toBe(before);
+    });
+  });
+
+  it("rejects a failed Git diff instead of inventing a source revision", async () => {
+    await inCheckout(async (dir, git) => {
+      git("config", "diff.algorithm", "invalid-algorithm");
+      await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+        "Saved workspace source changes could not be read"
+      );
+    });
+  });
+
+  it("streams large saved source files without reading each file into memory", async () => {
+    await inCheckout(async (dir) => {
+      const first = await workspaceSourceRevision(dir);
+      await fs.writeFile(
+        path.join(dir, "app.txt"),
+        "changed line\n".repeat(100_000)
+      );
+      const readFile = vi
+        .spyOn(fs, "readFile")
+        .mockRejectedValue(new Error("Must stream file contents"));
+      try {
+        const edited = await workspaceSourceRevision(dir);
+        expect(edited).not.toBe(first);
+        expect(await workspaceSourceRevision(dir)).toBe(edited);
+      } finally {
+        readFile.mockRestore();
+      }
+    });
+  });
+
+  it("reads a changed-path listing larger than Git's default output buffer", async () => {
+    await inCheckout(async (dir, git) => {
+      const names = Array.from(
+        { length: 4800 },
+        (_, index) => `${index}-${"x".repeat(220)}.txt`
+      );
+      expect(Buffer.byteLength(names.join("\0"))).toBeGreaterThan(1024 * 1024);
+      const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: dir,
+        input: "",
+        encoding: "utf8"
+      }).trim();
+      execFileSync("git", ["update-index", "--index-info"], {
+        cwd: dir,
+        input: names.map((name) => `100644 ${blob}\t${name}\n`).join("")
+      });
+      git("commit", "--quiet", "-m", "source tree");
+      const deleted = await workspaceSourceRevision(dir);
+      expect(deleted).toMatch(/^workspace:[a-f0-9]{64}$/);
+      expect(await workspaceSourceRevision(dir)).toBe(deleted);
+    });
+  });
+
+  it("keeps an untracked nested repository readable and detects its new commits", async () => {
+    await inCheckout(async (dir) => {
+      const nested = path.join(dir, "nested");
+      await fs.mkdir(nested);
+      execFileSync("git", ["init", "--quiet"], { cwd: nested });
+      execFileSync("git", ["config", "user.email", "radius@example.invalid"], {
+        cwd: nested
+      });
+      execFileSync("git", ["config", "user.name", "Radius Test"], {
+        cwd: nested
+      });
+      await fs.writeFile(path.join(nested, "file.txt"), "nested source\n");
+      const before = await workspaceSourceRevision(dir);
+      expect(await workspaceSourceRevision(dir)).toBe(before);
+      execFileSync("git", ["add", "."], { cwd: nested });
+      execFileSync("git", ["commit", "--quiet", "-m", "nested source"], {
+        cwd: nested
+      });
+      expect(await workspaceSourceRevision(dir)).not.toBe(before);
+    });
+  });
+
+  it("reports an unreadable nested repository rather than inventing its revision", async () => {
+    await inCheckout(async (dir) => {
+      const nested = path.join(dir, "nested");
+      await fs.mkdir(nested);
+      execFileSync("git", ["init", "--quiet"], { cwd: nested });
+      await fs.writeFile(
+        path.join(nested, ".git", "HEAD"),
+        `${"f".repeat(40)}\n`
+      );
+      await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+        "nested source repository could not be read"
+      );
+    });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "hashes an untracked link without reading its external target",
+    async () => {
+      await inCheckout(async (dir) => {
+        const link = path.join(dir, "source-link");
+        await fs.symlink(path.join(dir, "..", "missing-outside-file"), link);
+        const first = await workspaceSourceRevision(dir);
+        await fs.unlink(link);
+        await fs.symlink(path.join(dir, "..", "different-outside-file"), link);
+        expect(await workspaceSourceRevision(dir)).not.toBe(first);
+      });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "rejects a non-file source entry",
+    async () => {
+      await inCheckout(async (dir) => {
+        await fs.unlink(path.join(dir, "app.txt"));
+        execFileSync("mkfifo", [path.join(dir, "app.txt")]);
+        await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+          "not a file"
+        );
+      });
+    }
+  );
+
+  it("rejects a tracked file reached through an external directory link", async () => {
+    await inCheckout(async (dir, git) => {
+      const outside = await fs.mkdtemp(
+        path.join(os.tmpdir(), "rad-source-outside-")
+      );
+      try {
+        const source = path.join(dir, "src");
+        await fs.mkdir(source);
+        await fs.writeFile(path.join(source, "app.txt"), "tracked source\n");
+        git("add", ".");
+        git("commit", "--quiet", "-m", "tracked directory");
+        await fs.writeFile(path.join(outside, "app.txt"), "external source\n");
+        await fs.rm(source, { recursive: true });
+        await fs.symlink(
+          outside,
+          source,
+          process.platform === "win32" ? "junction" : "dir"
+        );
+        await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+          "outside the workspace"
+        );
+      } finally {
+        await fs.rm(outside, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("rejects a commit that changes during an untracked file read", async () => {
+    await inCheckout(async (dir, git) => {
+      await fs.writeFile(path.join(dir, "new.txt"), "new\n");
+      const lstat = fs.lstat;
+      const spy = vi
+        .spyOn(fs, "lstat")
+        .mockImplementationOnce(async (...args) => {
+          git("commit", "--quiet", "--allow-empty", "-m", "moved");
+          return await lstat(...args);
+        });
+      try {
+        await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+          "commit changed"
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  it("rejects an untracked file that disappears during the read", async () => {
+    await inCheckout(async (dir) => {
+      const file = path.join(dir, "new.txt");
+      await fs.writeFile(file, "new\n");
+      const lstat = fs.lstat;
+      const spy = vi
+        .spyOn(fs, "lstat")
+        .mockImplementationOnce(async (...args) => {
+          await fs.unlink(file);
+          return await lstat(...args);
+        });
+      try {
+        await expect(workspaceSourceRevision(dir)).rejects.toThrow();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  });
+
+  it("propagates a stream-open failure and can read again after the file is restored", async () => {
+    await inCheckout(async (dir) => {
+      const file = path.join(dir, "new.txt");
+      await fs.writeFile(file, "source\n");
+      const lstat = fs.lstat;
+      const spy = vi
+        .spyOn(fs, "lstat")
+        .mockImplementationOnce(async (...args) => {
+          const stat = await lstat(...args);
+          await fs.unlink(file);
+          return stat;
+        });
+      try {
+        await expect(workspaceSourceRevision(dir)).rejects.toThrow("ENOENT");
+      } finally {
+        spy.mockRestore();
+      }
+      await fs.writeFile(file, "source\n");
+      expect(await workspaceSourceRevision(dir)).toMatch(
+        /^workspace:[a-f0-9]{64}$/
+      );
+    });
+  });
+
+  it.each([
+    ["file count", { maxFiles: 1 }, () => 0],
+    ["byte count", { maxBytes: 5 }, () => 0],
+    [
+      "time before a file",
+      { maxMs: 50 },
+      (calls: number) => (calls > 1 ? 100 : 0)
+    ],
+    [
+      "time while a file streams",
+      { maxMs: 50 },
+      (calls: number) => (calls > 2 ? 100 : 0)
+    ]
+  ] as const)(
+    "rejects saved edits over the %s budget instead of hashing part of them",
+    async (_limit, limit, clock) => {
+      await inCheckout(async (dir) => {
+        await fs.writeFile(path.join(dir, "a.txt"), "ten bytes\n");
+        await fs.writeFile(path.join(dir, "b.txt"), "ten bytes\n");
+        let calls = 0;
+        await expect(
+          workspaceSourceRevision(dir, {
+            ...SOURCE_REVISION_BUDGET,
+            ...limit,
+            now: () => clock(++calls)
+          })
+        ).rejects.toThrow("exceed the read budget");
+        expect(
+          await workspaceSourceRevision(dir, {
+            ...SOURCE_REVISION_BUDGET,
+            maxFiles: 2,
+            maxBytes: 20
+          })
+        ).toMatch(/^workspace:[a-f0-9]{64}$/);
+      });
+    }
+  );
+
+  it("rejects a checkout with no commit and a non-repository path", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rad-source-unknown-"));
+    try {
+      await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+        "could not be read"
+      );
+      execFileSync("git", ["init", "--quiet"], { cwd: dir });
+      await expect(workspaceSourceRevision(dir)).rejects.toThrow(
+        "could not be read"
+      );
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+    await expect(workspaceSourceRevision(undefined)).rejects.toThrow(
+      "could not be read"
+    );
+  });
+});
+
 describe("workspaceSourceChangedSince", () => {
   async function checkout(): Promise<{ dir: string; first: string }> {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rad-drift-"));
@@ -1176,7 +1916,16 @@ describe("fetchWorkspaceTree", () => {
       });
       await fs.mkdir(path.join(dir, "dist"), { recursive: true });
       await fs.mkdir(path.join(dir, ".cache"), { recursive: true });
+      await fs.mkdir(path.join(dir, ".github", "workflows"), {
+        recursive: true
+      });
+      await fs.mkdir(path.join(dir, ".radius"), { recursive: true });
       await fs.writeFile(path.join(dir, ".cache", "Dockerfile"), "FROM x\n");
+      await fs.writeFile(
+        path.join(dir, ".github", "workflows", "build.yml"),
+        "name: build\n"
+      );
+      await fs.writeFile(path.join(dir, ".radius", "app.bicep"), "// model\n");
       await fs.writeFile(path.join(dir, ".env"), "TOKEN=x\n");
       await fs.writeFile(path.join(dir, "Dockerfile"), "FROM scratch\n");
       await fs.writeFile(
@@ -1197,6 +1946,8 @@ describe("fetchWorkspaceTree", () => {
 
       expect(paths?.sort()).toEqual([
         ".env",
+        ".github/workflows/build.yml",
+        ".radius/app.bicep",
         "Dockerfile",
         "services/api/main.go"
       ]);

@@ -11,8 +11,16 @@
 // than dispatched with an empty branch the server would resolve to the
 // repository default.
 
-import { escapeBrowserHtml, hasClassToken } from "./html.js";
-import { isRecord, readArray, readString } from "./json.js";
+import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
+import { hasClassToken } from "./html.js";
+import {
+  isRecord,
+  readArray,
+  readBoolean,
+  readNumber,
+  readRecord,
+  readString
+} from "./json.js";
 import type { EntryScope } from "./lifecycle.js";
 import type {
   BrowserContext,
@@ -29,7 +37,6 @@ export const DEPLOYMENTS_PATH = "/api/list-deployments";
 export const DEPLOY_PATH = "/api/deploy";
 export const REPO_RETRY_MS = 1000;
 export const DIFF_BRANCH_TIMEOUT_MS = 8000;
-export const DEFAULT_APP_FILE = ".radius/app.bicep";
 export const WORKTREE_SHA = "worktree";
 
 export interface BranchInfo {
@@ -69,6 +76,22 @@ export interface DeploymentInfo {
   environment: string;
   status: string;
   runUrl: string;
+  deploymentId?: string;
+  cleanupSelection?: {
+    runId: number;
+    runAttempt: number;
+    deploymentId: string;
+    runUrl: string;
+  };
+  diagnostic?: string;
+  identity?: { state: "known" } | { state: "unavailable"; reason: string };
+  recovery?: {
+    runId: number;
+    runAttempt: number;
+    revision: string;
+    confirmation: string;
+    canMarkCleanupComplete: boolean;
+  };
 }
 
 export interface DeploymentListing {
@@ -85,7 +108,10 @@ export function deploymentKey(
 
 export function deploymentStatusBlocksMutation(status: string): boolean {
   return (
-    status === "pending" || status === "in_progress" || status === "deleting"
+    status === "pending" ||
+    status === "in_progress" ||
+    status === "deleting" ||
+    status === "unverified"
   );
 }
 
@@ -101,9 +127,16 @@ export interface PlanState {
   deploymentsPending: boolean;
   planPending: boolean;
   requestFailed: boolean;
+  // A plan request failed and the primary button offers Refresh instead of
+  // Deploy Application.
+  retryRecommended: boolean;
   environmentStatuses: Record<string, string>;
   deploymentStatuses: Record<string, string>;
 }
+
+export const PLAN_RETRY_LABEL = "Refresh";
+export const PLAN_RETRY_TITLE =
+  "The planned deployment could not be generated. Click Refresh to try again.";
 
 export function createPlanState(): PlanState {
   return {
@@ -114,6 +147,7 @@ export function createPlanState(): PlanState {
     deploymentsPending: false,
     planPending: false,
     requestFailed: false,
+    retryRecommended: false,
     environmentStatuses: {},
     deploymentStatuses: {}
   };
@@ -154,13 +188,128 @@ export function parseEnvironmentListing(payload: unknown): EnvironmentListing {
 
 export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
   return readArray(payload, "deployments")
+    .map((entry): DeploymentInfo => {
+      const app = readString(entry, "app");
+      const identity = readRecord(entry, "identity");
+      const known =
+        readString(identity, "state") === "known" &&
+        app.trim() !== "" &&
+        readString(identity, "application").trim().toLowerCase() ===
+          app.trim().toLowerCase();
+      const recovery = readRecord(entry, "recovery");
+      const runId = readNumber(recovery, "runId");
+      const runAttempt = readNumber(recovery, "runAttempt");
+      const revision = readString(recovery, "revision");
+      const confirmation = readString(recovery, "confirmation");
+      const parsedRecovery =
+        (
+          runId !== null &&
+          runAttempt !== null &&
+          Number.isSafeInteger(runId) &&
+          runId > 0 &&
+          Number.isSafeInteger(runAttempt) &&
+          runAttempt > 0 &&
+          /^[a-f0-9]{64}$/.test(revision) &&
+          confirmation !== ""
+        ) ?
+          {
+            runId,
+            runAttempt,
+            revision,
+            confirmation,
+            canMarkCleanupComplete: readBoolean(
+              recovery,
+              "canMarkCleanupComplete"
+            )
+          }
+        : undefined;
+      const selection = readRecord(entry, "cleanupSelection");
+      const selectedRun = readNumber(selection, "runId");
+      const selectedAttempt = readNumber(selection, "runAttempt");
+      const cleanupSelection =
+        (
+          selectedRun !== null &&
+          Number.isSafeInteger(selectedRun) &&
+          selectedRun > 0 &&
+          selectedAttempt !== null &&
+          Number.isSafeInteger(selectedAttempt) &&
+          selectedAttempt > 0 &&
+          readString(selection, "deploymentId") &&
+          readString(selection, "runUrl")
+        ) ?
+          {
+            runId: selectedRun,
+            runAttempt: selectedAttempt,
+            deploymentId: readString(selection, "deploymentId"),
+            runUrl: readString(selection, "runUrl")
+          }
+        : undefined;
+      return {
+        app: known ? app : "",
+        environment: readString(entry, "environment"),
+        status: readString(entry, "status"),
+        runUrl: readString(entry, "runUrl"),
+        deploymentId: readString(entry, "deploymentId"),
+        ...(parsedRecovery ? { recovery: parsedRecovery } : {}),
+        ...(cleanupSelection ? { cleanupSelection } : {}),
+        identity:
+          known ?
+            { state: "known" }
+          : {
+              state: "unavailable",
+              reason:
+                readString(identity, "reason") ||
+                "Application identity is unavailable."
+            }
+      };
+    })
+    .filter((entry) => entry.environment !== "");
+}
+
+export function parseDeploymentDiagnostics(payload: unknown): {
+  environment: string;
+  message: string;
+}[] {
+  return readArray(payload, "environmentDiagnostics")
     .map((entry) => ({
-      app: readString(entry, "app"),
       environment: readString(entry, "environment"),
-      status: readString(entry, "status"),
-      runUrl: readString(entry, "runUrl")
+      message:
+        readString(entry, "message") ||
+        "Deployment history could not be verified."
     }))
-    .filter((entry) => entry.app !== "" && entry.environment !== "");
+    .filter((entry) => entry.environment !== "");
+}
+
+export function parseDeploymentListingWithDiagnostics(
+  payload: unknown,
+  previous: readonly DeploymentInfo[] = []
+): DeploymentInfo[] {
+  const rows = parseDeploymentListing(payload);
+  for (const diagnostic of parseDeploymentDiagnostics(payload)) {
+    const row = rows.find(
+      (candidate) => candidate.environment === diagnostic.environment
+    );
+    if (row) {
+      row.status = "unverified";
+      row.diagnostic = diagnostic.message;
+    } else {
+      const lastKnown = previous.find(
+        (candidate) => candidate.environment === diagnostic.environment
+      );
+      rows.push({
+        app: lastKnown?.app ?? "",
+        environment: diagnostic.environment,
+        status: "unverified",
+        runUrl: lastKnown?.runUrl ?? "",
+        diagnostic: diagnostic.message,
+        identity: lastKnown?.identity ?? {
+          state: "unavailable",
+          reason: diagnostic.message
+        }
+      });
+    }
+  }
+  return rows;
 }
 
 export function parseRequiredDeploymentListing(
@@ -181,7 +330,10 @@ export function parseRequiredDeploymentListing(
   if (!recordsAreComplete) {
     return { deployments: [], error: "Invalid deployment listing." };
   }
-  return { deployments, error: readString(payload, "error") };
+  return {
+    deployments: parseDeploymentListingWithDiagnostics(payload),
+    error: readString(payload, "error")
+  };
 }
 
 // A worktree branch has no pushed commit, so it is labelled as such instead of
@@ -694,9 +846,17 @@ export function populatePlannedSelectors(
           state.deploymentsStale = false;
           state.deploymentStatuses = {};
           for (const deployment of listing.deployments) {
-            state.deploymentStatuses[
-              deploymentKey(deployment.app, deployment.environment)
-            ] = deployment.status;
+            if (deployment.app)
+              state.deploymentStatuses[
+                deploymentKey(deployment.app, deployment.environment)
+              ] = deployment.status;
+            const environmentKey = deploymentKey("", deployment.environment);
+            if (
+              !deploymentStatusBlocksMutation(
+                state.deploymentStatuses[environmentKey] ?? ""
+              )
+            )
+              state.deploymentStatuses[environmentKey] = deployment.status;
           }
         })
         .catch(() => {
@@ -773,7 +933,9 @@ export function applyPlanEnvState(
   const application = selectValue(appSelect);
   const environmentStatus = state.environmentStatuses[environment] ?? "";
   const deploymentStatus =
-    state.deploymentStatuses[deploymentKey(application, environment)] ?? "";
+    state.deploymentStatuses[deploymentKey("", environment)] ??
+    state.deploymentStatuses[deploymentKey(application, environment)] ??
+    "";
   const deploymentBlocked = deploymentStatusBlocksMutation(deploymentStatus);
 
   if (button) {
@@ -794,6 +956,12 @@ export function applyPlanEnvState(
         "title",
         "Application, branch, and environment selections are still loading."
       );
+    } else if (hasEnv && state.retryRecommended) {
+      // The retry stays disabled while its own request is pending.
+      button.dataset.mode = "retry";
+      button.textContent = PLAN_RETRY_LABEL;
+      button.disabled = state.planPending;
+      button.setAttribute("title", PLAN_RETRY_TITLE);
     } else if (hasEnv) {
       button.dataset.mode = "deploy";
       button.textContent = "Deploy Application";
@@ -863,6 +1031,9 @@ export function applyPlanEnvState(
     } else if (state.selectorsPending) {
       hint.textContent =
         " Application, branch, and environment selections are still loading, so deployment planning is temporarily unavailable.";
+    } else if (hasEnv && state.retryRecommended) {
+      hint.textContent =
+        ' The planned deployment could not be generated. To try again, click "Refresh".';
     } else if (hasEnv) {
       const appName = application || "this application";
       const envName = environment || "the selected environment";
@@ -961,8 +1132,7 @@ function dispatchDeploy(
         environment: request.environment,
         provider: request.provider,
         targetRepo: request.repo,
-        branch: request.branch,
-        appFile: DEFAULT_APP_FILE
+        branch: request.branch
       })
     })
     .then((response) =>
@@ -1218,6 +1388,19 @@ export function deployDeployedApp(
   );
 }
 
+export function modeledHintText(mode: string | undefined): string {
+  if (mode === "plan") {
+    return ' To see how this application would be deployed to one of your existing environments, click "Plan Deployment".';
+  }
+  if (mode === "create-env") {
+    return " To plan the deployment of this application, you must first create an environment.";
+  }
+  if (mode === "unavailable") {
+    return " Environments could not be loaded, so deployment planning is temporarily unavailable.";
+  }
+  return "";
+}
+
 export function applyModeledEnvState(
   context: BrowserContext,
   hasEnv: boolean
@@ -1234,13 +1417,11 @@ export function applyModeledEnvState(
       button.disabled = false;
     }
   }
-  if (hint) {
-    hint.textContent =
-      hasEnv ?
-        ' To see how this application would be deployed to one of your existing environments, click "Plan Deployment".'
-      : " To plan the deployment of this application, you must first create an environment.";
-  }
+  if (hint) hint.textContent = modeledHintText(hasEnv ? "plan" : "create-env");
 }
+
+export const MODELED_ENV_UNAVAILABLE_TITLE =
+  "Environments could not be loaded. Try again before planning a deployment.";
 
 function applyModeledEnvUnavailable(
   context: BrowserContext,
@@ -1251,16 +1432,10 @@ function applyModeledEnvUnavailable(
   if (button) {
     button.dataset.mode = "unavailable";
     button.disabled = true;
-    button.setAttribute(
-      "title",
-      "Environments could not be loaded. Try again before planning a deployment."
-    );
+    button.setAttribute("title", MODELED_ENV_UNAVAILABLE_TITLE);
   }
   const hint = context.dom.byId("modeled-subtitle-hint");
-  if (hint) {
-    hint.textContent =
-      " Environments could not be loaded, so deployment planning is temporarily unavailable.";
-  }
+  if (hint) hint.textContent = modeledHintText("unavailable");
 }
 
 export function modeledPrimaryAction(

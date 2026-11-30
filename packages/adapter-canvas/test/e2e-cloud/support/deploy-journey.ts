@@ -24,7 +24,14 @@ import {
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
+import { DELETE_FAILED_STATUS } from "../../../src/server/services/delete-conflict.js";
+import { RADIUS_WORKLOAD_KINDS } from "./radius-workload-kinds.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
+import {
+  CloudCommandError,
+  expectSuccess,
+  type CloudCommandResult
+} from "./cloud-command-port.js";
 
 /**
  * Workflow files `/api/deploy` must publish before it can dispatch.
@@ -214,6 +221,14 @@ export interface DeploymentRow {
 export function readDeploymentRows(payload: unknown): DeploymentRow[] {
   const record = asRecord(payload);
   rejectEndpointError(record, "deployment listing");
+  const diagnostics = record?.environmentDiagnostics;
+  if (
+    diagnostics !== undefined &&
+    (!Array.isArray(diagnostics) || diagnostics.length > 0)
+  )
+    throw new Error(
+      `The deployment listing carried environment diagnostics: ${JSON.stringify(diagnostics)}`
+    );
   const list = record?.deployments;
   if (!Array.isArray(list))
     throw new Error(
@@ -308,36 +323,6 @@ export function readOptionalDispatchedWorkflowRunId(
   return requireWorkflowRunId(record.runUrl, repository);
 }
 
-/** Narrows `gh run list --json databaseId` for exact pre-dispatch snapshots. */
-export function readWorkflowRunIds(payload: unknown): ReadonlySet<string> {
-  if (!Array.isArray(payload))
-    throw new Error("The workflow run listing was not a JSON array.");
-  const ids = new Set<string>();
-  for (const [index, value] of payload.entries()) {
-    const record = asRecord(value);
-    const id = record?.databaseId;
-    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)
-      throw new Error(
-        `The workflow run listing carried an invalid database id at index ${index}.`
-      );
-    ids.add(String(id));
-  }
-  return ids;
-}
-
-/** Returns the only post-dispatch run, refusing ambiguous concurrent dispatches. */
-export function findNewWorkflowRunId(
-  before: ReadonlySet<string>,
-  after: ReadonlySet<string>
-): string | undefined {
-  const added = [...after].filter((runId) => !before.has(runId));
-  if (added.length > 1)
-    throw new Error(
-      `Workflow run discovery found ${added.length} new runs and cannot prove which one this journey owns.`
-    );
-  return added[0];
-}
-
 /** Narrows `gh run view --json status` before teardown trusts it. */
 export type WorkflowRunStatus =
   "completed" | "in_progress" | "pending" | "queued" | "requested" | "waiting";
@@ -370,6 +355,24 @@ export interface WorkflowRunControlPort {
   readonly readStatus: (runId: string) => Promise<WorkflowRunStatus>;
   readonly cancel: (runId: string) => Promise<void>;
   readonly waitUntilCompleted: (runId: string) => Promise<void>;
+}
+
+export function acceptWorkflowCancellation(
+  result: CloudCommandResult,
+  context: string
+): void {
+  if (result.timedOut) throw new CloudCommandError(context, result);
+  if (
+    result.code !== 0 &&
+    result.stderr.includes("(HTTP 409)") &&
+    result.stderr.includes(
+      "Cannot cancel a workflow run that has not been queued yet."
+    )
+  ) {
+    // The caller must still wait for terminal completion before cleanup.
+    return;
+  }
+  expectSuccess(result, context);
 }
 
 /**
@@ -414,6 +417,62 @@ export function classifyDeploymentPresence(
   );
   if (!match) return { present: false };
   return { present: true, status: match.status, runUrl: match.runUrl };
+}
+
+/**
+ * Where one listing read puts a deployment delete that is in flight.
+ *
+ * Absence alone cannot drive the wait: the resolver keeps a row for a delete
+ * whose run concluded without success and reports it as `delete-failed`. That
+ * row will never disappear, so a wait on absence turns a failed delete into a
+ * full-length timeout. `failed` settles the wait as soon as the product says so.
+ */
+export type DeploymentDeletion =
+  | { readonly state: "deleting"; readonly status: string }
+  | { readonly state: "deleted" }
+  | {
+      readonly state: "failed";
+      readonly status: string;
+      readonly runUrl: string;
+    };
+
+export function classifyDeploymentDeletion(
+  presence: DeploymentPresence
+): DeploymentDeletion {
+  if (!presence.present) return { state: "deleted" };
+  if (presence.status === DELETE_FAILED_STATUS)
+    return {
+      state: "failed",
+      status: presence.status,
+      runUrl: presence.runUrl
+    };
+  return { state: "deleting", status: presence.status };
+}
+
+export function isDeploymentDeletionSettled(
+  deletion: DeploymentDeletion
+): boolean {
+  return deletion.state !== "deleting";
+}
+
+/** Fails a settled wait with the status and run that explain it. */
+export function requireDeploymentDeleted(
+  deletion: DeploymentDeletion | undefined,
+  application: string,
+  environment: string
+): void {
+  const subject = `The delete of deployment "${application}" in environment "${environment}"`;
+  if (!deletion)
+    throw new Error(`${subject} was never observed in the deployment listing.`);
+  if (deletion.state === "deleted") return;
+  if (deletion.state === "failed")
+    throw new Error(
+      `${subject} failed: the deployment listing reports status "${deletion.status}". ` +
+        `Workflow run: ${deletion.runUrl || "<the listing reported no run URL>"}`
+    );
+  throw new Error(
+    `${subject} had not settled: the deployment listing still reports status "${deletion.status || "<empty>"}".`
+  );
 }
 
 /**
@@ -506,22 +565,7 @@ export function radiusApplicationSelector(application: string): string {
   ).toLowerCase()}`;
 }
 
-/**
- * The Kubernetes kinds Radius renders for an application.
- *
- * Presence and absence are asserted over the same set on purpose. Listing
- * fewer kinds on the delete side would let a delete that removed the Deployment
- * but stranded its Service or autoscaler report success, and cleanup already
- * reclaims all of them - so the assertion would be weaker than the sweep that
- * backs it.
- */
-export const RADIUS_WORKLOAD_KINDS = [
-  "deployments",
-  "statefulsets",
-  "daemonsets",
-  "services",
-  "horizontalpodautoscalers"
-] as const;
+export { RADIUS_WORKLOAD_KINDS };
 
 /** The `kubectl get` argument covering every rendered kind. */
 export const RADIUS_WORKLOAD_RESOURCES = RADIUS_WORKLOAD_KINDS.join(",");

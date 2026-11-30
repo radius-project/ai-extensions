@@ -1,3 +1,4 @@
+import { redactCredentials } from "@radius-project/core";
 import { describe, expect, it } from "vitest";
 import {
   collectWorkflowFailure,
@@ -12,7 +13,94 @@ import {
   type WorkflowRunner
 } from "./workflow-reads.js";
 
+function restRun(args: string[], conclusion: string, jobs: WorkflowJob[]) {
+  return (
+    "HTTP/2 200\n\n" +
+    JSON.stringify(
+      args[1].includes("/jobs") ?
+        { jobs, total_count: jobs.length }
+      : { status: "completed", conclusion }
+    )
+  );
+}
+
 describe("non-Canvas workflow caller with real core and shared reads", () => {
+  it.each(["ambient", "selected"] as const)(
+    "redacts %s workflow and control-plane evidence before returning shared diagnostics",
+    async (mode) => {
+      const credential = "opaque-observation-fixture";
+      const namedCredential = "unregistered-observation-fixture";
+      const nested = JSON.stringify(
+        JSON.stringify({ client_secret: namedCredential })
+      );
+      const sanitizedNested = JSON.stringify(
+        JSON.stringify({ client_secret: "[REDACTED]" })
+      );
+      const calls: string[][] = [];
+      const runner: WorkflowRunner = async (args) => {
+        calls.push(args);
+        if (args[0] === "api")
+          return {
+            code: 0,
+            stderr: "",
+            stdout: restRun(args, "failure", [
+              {
+                name: "deploy",
+                steps: [{ name: "Run rad commands", conclusion: "failure" }]
+              }
+            ])
+          };
+        if (args.join(" ") === "run view 41 --log --repo org/app")
+          return {
+            code: 0,
+            stderr: "",
+            stdout: `deploy\tRun rad commands\t2026-01-01 Error: { quota ${credential} ${nested} }`
+          };
+        throw new Error("Unexpected mutation or diagnostic read");
+      };
+      const redactor = (value: string) =>
+        redactCredentials(value, [credential]);
+      const execution: WorkflowExecution =
+        mode === "ambient" ?
+          { mode, run: runner }
+        : {
+            mode,
+            executor: {
+              login: "fixture",
+              run: runner,
+              errorMessage: (error) => redactor(String(error))
+            }
+          };
+      const target = { repo: "org/app", runId: 41 };
+      const observed = await observeWorkflowRun(target, {
+        readRun: (repo, runId) => readWorkflowRun(execution, repo, runId)
+      });
+      if (!observed) throw new Error("Expected workflow observation");
+      const failure = await collectWorkflowFailure(
+        target,
+        observed,
+        { resourcesTouched: true },
+        {
+          redactDiagnostic: redactor,
+          readLog: (repo, runId) => readWorkflowLog(execution, repo, runId),
+          sleep: async () => {},
+          readControlPlaneLog: async () => `provisioning password=${credential}`
+        }
+      );
+      expect(failure.radiusError).toBe(
+        `Error: { quota [REDACTED] ${sanitizedNested} }`
+      );
+      expect(failure.message).toContain("provisioning password=[REDACTED]");
+      expect(JSON.stringify(failure)).not.toContain(credential);
+      expect(JSON.stringify(failure)).not.toContain(namedCredential);
+      expect(calls.map((args) => args.join(" "))).toEqual([
+        "api repos/org/app/actions/runs/41 --include --method GET",
+        "api repos/org/app/actions/runs/41/jobs?per_page=100&page=1 --include --method GET",
+        "run view 41 --log --repo org/app"
+      ]);
+    }
+  );
+
   it.each([
     { name: "in-progress", status: "in_progress", fallback: false },
     { name: "missing status", status: undefined, fallback: false },
@@ -29,13 +117,26 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
         mode: "ambient",
         run: async (args) => {
           calls.push(args.join(" "));
-          if (fallback && calls.length === 1)
-            return { code: 1, stderr: "Jobs unavailable", stdout: "" };
-          if (args[3] === "--json")
+          if (
+            args[0] === "api" &&
+            args[1].endsWith("/jobs?per_page=100&page=1")
+          ) {
+            if (fallback)
+              return { code: 1, stderr: "Jobs unavailable", stdout: "" };
             return {
               code: 0,
               stderr: "",
-              stdout: JSON.stringify({ status, conclusion: "failure" })
+              stdout:
+                "HTTP/2 200\n\n" + JSON.stringify({ jobs: [], total_count: 0 })
+            };
+          }
+          if (args[0] === "api")
+            return {
+              code: 0,
+              stderr: "",
+              stdout:
+                "HTTP/2 200\n\n" +
+                JSON.stringify({ status, conclusion: "failure" })
             };
           if (args[3] === "--log")
             return { code: 0, stderr: "", stdout: "Error: observed failure" };
@@ -53,6 +154,8 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
         { resourcesTouched: false },
         {
           readLog: (repo, runId) => readWorkflowLog(execution, repo, runId),
+          redactDiagnostic: redactCredentials,
+          sleep: async () => {},
           readControlPlaneLog: async () => {
             calls.push("control-plane");
             return null;
@@ -60,10 +163,8 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
         }
       );
       expect(calls).toEqual([
-        "run view 41 --json status,conclusion,jobs --repo org/app",
-        ...(fallback ?
-          ["run view 41 --json status,conclusion --repo org/app"]
-        : []),
+        "api repos/org/app/actions/runs/41 --include --method GET",
+        "api repos/org/app/actions/runs/41/jobs?per_page=100&page=1 --include --method GET",
         ...(status === "completed" ?
           ["run view 41 --log --repo org/app", "control-plane"]
         : [])
@@ -74,6 +175,7 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
             message:
               "Deployment failed (failure).\n\nError: observed failure\n\nView the full run: https://github.com/org/app/actions/runs/41",
             radiusError: "Error: observed failure",
+            resourceErrors: [],
             authDriftMessage: "",
             narration: [
               "",
@@ -86,6 +188,7 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
             message:
               "Workflow outcome is unconfirmed. View the full run: https://github.com/org/app/actions/runs/41",
             radiusError: "",
+            resourceErrors: [],
             authDriftMessage: "",
             narration: []
           }
@@ -101,26 +204,22 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
         mode: "ambient",
         run: async (args) => {
           calls.push(args.join(" "));
-          if (args[3] === "--json")
+          if (args[0] === "api")
             return {
               code: 0,
               stderr: "",
-              stdout: JSON.stringify({
-                status: "completed",
-                conclusion: "failure",
-                jobs: [
-                  {
-                    name: "deploy",
-                    steps: [
-                      { name: "Run rad commands", conclusion: "failure" },
-                      {
-                        name: "Persist Radius state (rad shutdown)",
-                        conclusion: "failure"
-                      }
-                    ]
-                  }
-                ]
-              })
+              stdout: restRun(args, "failure", [
+                {
+                  name: "deploy",
+                  steps: [
+                    { name: "Run rad commands", conclusion: "failure" },
+                    {
+                      name: "Persist Radius state (rad shutdown)",
+                      conclusion: "failure"
+                    }
+                  ]
+                }
+              ])
             };
           if (args[3] !== "--log") throw new Error("unexpected command");
           if (mode === "throw")
@@ -147,6 +246,8 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
         { resourcesTouched: true },
         {
           readLog: (repo, runId) => readWorkflowLog(execution, repo, runId),
+          redactDiagnostic: redactCredentials,
+          sleep: async () => {},
           readControlPlaneLog: () => {
             calls.push("control-plane");
             throw new Error("fixture-private-artifact-detail");
@@ -167,8 +268,11 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
       );
       expect(JSON.stringify(result)).not.toContain("fixture-private");
       expect(calls).toEqual([
-        "run view 41 --json status,conclusion,jobs --repo org/app",
-        "run view 41 --log --repo org/app",
+        "api repos/org/app/actions/runs/41 --include --method GET",
+        "api repos/org/app/actions/runs/41/jobs?per_page=100&page=1 --include --method GET",
+        ...Array<string>(mode === "primary" ? 1 : 3).fill(
+          "run view 41 --log --repo org/app"
+        ),
         "control-plane"
       ]);
     }
@@ -182,18 +286,11 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
         steps: [{ name: "Run rad commands", conclusion }]
       };
       const run: WorkflowRunner = async (args, options) => {
-        transcript.push([args, options]);
-        if (
-          args.join(" ") ===
-          "run view 41 --json status,conclusion,jobs --repo org/app"
-        ) {
+        transcript.push(args);
+        if (args[0] === "api") {
           return {
             code: 0,
-            stdout: JSON.stringify({
-              status: "completed",
-              conclusion,
-              jobs: [job]
-            }),
+            stdout: restRun(args, conclusion, [job]),
             stderr: ""
           };
         }
@@ -201,6 +298,14 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
           conclusion === "failure" &&
           args.join(" ") === "run view 41 --log --repo org/app"
         ) {
+          expect(options).toEqual({
+            timeout: expect.any(Number),
+            maxBuffer: 20 * 1024 * 1024,
+            signal: expect.any(AbortSignal)
+          });
+          expect(options.timeout).toBeGreaterThan(0);
+          expect(options.timeout).toBeLessThanOrEqual(30000);
+          expect(options.signal?.aborted).toBe(false);
           return { code: 0, stdout: "Error: recipe failed", stderr: "" };
         }
         throw new Error("Unexpected command: " + args.join(" "));
@@ -221,6 +326,8 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
           { resourcesTouched: true },
           {
             readLog: (repo, runId) => readWorkflowLog(execution, repo, runId),
+            redactDiagnostic: redactCredentials,
+            sleep: async () => {},
             readControlPlaneLog: async () => {
               transcript.push("control-plane");
               return null;
@@ -232,44 +339,38 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
       }
       expect(transcript).toEqual([
         [
-          [
-            "run",
-            "view",
-            "41",
-            "--json",
-            "status,conclusion,jobs",
-            "--repo",
-            "org/app"
-          ],
-          { timeout: 15000 }
+          "api",
+          "repos/org/app/actions/runs/41",
+          "--include",
+          "--method",
+          "GET"
+        ],
+        [
+          "api",
+          "repos/org/app/actions/runs/41/jobs?per_page=100&page=1",
+          "--include",
+          "--method",
+          "GET"
         ],
         ...(conclusion === "failure" ?
-          [
-            [
-              ["run", "view", "41", "--log", "--repo", "org/app"],
-              { timeout: 30000, maxBuffer: 20 * 1024 * 1024 }
-            ],
-            "control-plane"
-          ]
+          [["run", "view", "41", "--log", "--repo", "org/app"], "control-plane"]
         : [])
       ]);
     }
   );
 
   it.each(["ambient", "selected"] as const)(
-    "keeps %s combined-read fallback and normalizes only the accepted payload",
+    "leaves malformed %s run evidence unavailable without retrying",
     async (mode) => {
       for (const first of ["", "null", "[]", "{", "3"]) {
         const calls: string[][] = [];
         const run: WorkflowRunner = async (args, options) => {
           calls.push(args);
-          expect(options).toEqual({ timeout: 15000 });
+          expect(options.timeout).toBeGreaterThan(0);
+          expect(options.timeout).toBeLessThanOrEqual(15000);
           return {
             code: 0,
-            stdout:
-              calls.length === 1 ?
-                first
-              : '{"status":"completed","conclusion":"success","jobs":[{"steps":[{"name":"ignored"}]}]}',
+            stdout: `HTTP/2 200\n\n${first}`,
             stderr: ""
           };
         };
@@ -283,15 +384,15 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
             readRun: (repo, runId) => readWorkflowRun(execution, repo, runId)
           }
         );
-        expect(result).toEqual({
-          status: "completed",
-          conclusion: "success",
-          jobs: [],
-          steps: []
-        });
-        expect(calls.map((args) => args[4])).toEqual([
-          "status,conclusion,jobs",
-          "status,conclusion"
+        expect(result).toBeNull();
+        expect(calls).toEqual([
+          [
+            "api",
+            "repos/org/app/actions/runs/41",
+            "--include",
+            "--method",
+            "GET"
+          ]
         ]);
       }
     }
@@ -309,16 +410,7 @@ describe("non-Canvas workflow caller with real core and shared reads", () => {
     expect(await readWorkflowRun(execution, "org/app", 41)).toBeNull();
     expect(await readWorkflowLog(execution, "org/app", 41)).toBeNull();
     expect(calls).toEqual([
-      [
-        "run",
-        "view",
-        "41",
-        "--json",
-        "status,conclusion,jobs",
-        "--repo",
-        "org/app"
-      ],
-      ["run", "view", "41", "--json", "status,conclusion", "--repo", "org/app"],
+      ["api", "repos/org/app/actions/runs/41", "--include", "--method", "GET"],
       ["run", "view", "41", "--log", "--repo", "org/app"]
     ]);
   });

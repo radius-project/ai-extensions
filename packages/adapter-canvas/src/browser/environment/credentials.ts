@@ -6,7 +6,7 @@
 
 import { createCommandAction } from "../command-action.js";
 import type { CommandActionHandle } from "../command-action.js";
-import { escapeBrowserHtml } from "../html.js";
+import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
 import { requireSuccessfulJsonResponse, ServerResponseError } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { isRecord, readArray, readBoolean, readString } from "../json.js";
@@ -24,6 +24,7 @@ import type {
   EnvironmentFormPreset
 } from "./environments.js";
 import type { RemediationView } from "@radius-project/core/remediations";
+import { isAwsAccountId, isAwsRegion } from "@radius-project/core/platforms";
 import type { EnvironmentConfirmDialog } from "./confirm-dialog.js";
 import {
   BARE_GH_COMMAND_PRESENTATION,
@@ -64,6 +65,20 @@ export function payloadRemediation(
     ghCommandPresentation
   );
   return view.runnable ? view : null;
+}
+
+// Checked at the field, before verification runs.
+export function awsProfileFieldError(
+  accountId: string,
+  region: string
+): string {
+  if (!isAwsAccountId(accountId)) {
+    return `Account ID "${accountId}" is not valid. Enter the 12-digit AWS account ID.`;
+  }
+  if (!isAwsRegion(region)) {
+    return `Region "${region}" is not valid. Enter an AWS region such as us-west-2.`;
+  }
+  return "";
 }
 
 export interface CredentialProfile {
@@ -131,6 +146,8 @@ export interface CredentialsPaneOptions {
   /** Nonce for mutating requests; run-command hand-off is rejected without it. */
   mutationNonce: string;
   ghCommandPresentation?: GhCommandPresentation;
+  // The developer-only AWS switch; off, AWS profiles cannot create environments.
+  awsEnabled?: boolean;
   decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
@@ -165,7 +182,8 @@ export function parseCredentialProfiles(payload: unknown): CredentialProfile[] {
 }
 
 export function credentialRowsMarkup(
-  profiles: readonly CredentialProfile[]
+  profiles: readonly CredentialProfile[],
+  awsEnabled: boolean
 ): string {
   if (profiles.length === 0) {
     return '<tr><td class="rad-table__env">No credential profiles created yet.</td><td></td><td></td><td class="rad-table__actions"></td></tr>';
@@ -181,7 +199,10 @@ export function credentialRowsMarkup(
         )}</td>` +
         `<td>${environmentStatusMarkup(profile.status)}</td>` +
         '<td class="rad-table__actions">' +
-        (profile.provider !== "azure" ?
+        ((
+          profile.provider !== "azure" &&
+          (profile.provider !== "aws" || !awsEnabled)
+        ) ?
           `<button class="rad-btn rad-btn--neutral" style="margin:0;" disabled title="${profile.provider === "aws" ? "AWS environments are not yet supported" : "This credential provider is not supported"}">Create Env</button>`
         : `<button class="rad-btn rad-btn--neutral js-cred-createenv" data-name="${name}" style="margin:0;">Create Env</button>`) +
         `<button class="rad-btn rad-btn--danger-outline js-cred-delete" data-name="${name}" style="margin:0;">Delete Profile</button>` +
@@ -400,7 +421,6 @@ export function initializeCredentialsPane(
   const azSubId = context.dom.inputById("az-sub-id");
   const awsAccountId = context.dom.inputById("aws-account-id");
   const awsRegion = context.dom.inputById("aws-region");
-  const awsRoleArn = context.dom.inputById("aws-role-arn");
   const credVerifyStatus = context.dom.byId("cred-verify-status");
   const credVerifyHint = context.dom.byId("cred-verify-hint");
   const saveCredBtn = context.dom.inputById("save-cred-btn");
@@ -434,7 +454,6 @@ export function initializeCredentialsPane(
     !azSubId ||
     !awsAccountId ||
     !awsRegion ||
-    !awsRoleArn ||
     !credVerifyStatus ||
     !credVerifyHint ||
     !saveCredBtn ||
@@ -467,9 +486,29 @@ export function initializeCredentialsPane(
   let credPackagesVerified = false;
   let formContext: "standalone" | "wizard" = "standalone";
   let active = true;
+  let saving = false;
 
   const updateSaveState = (): void => {
-    saveCredBtn.disabled = !(credVerified !== null && credPackagesVerified);
+    saveCredBtn.disabled =
+      saving || !(credVerified !== null && credPackagesVerified);
+  };
+
+  const setSaving = (pending: boolean): void => {
+    saving = pending;
+    for (const control of [
+      credNameInput,
+      credProviderSelect,
+      azTenantId,
+      azSubId,
+      awsAccountId,
+      awsRegion,
+      btnVerifyAzure,
+      btnVerifyAws
+    ]) {
+      control.disabled = pending;
+    }
+    saveCredBtn.textContent = pending ? "Saving…" : saveLabel();
+    updateSaveState();
   };
 
   const applyProvider = (provider: string): void => {
@@ -504,6 +543,11 @@ export function initializeCredentialsPane(
   const resetVerification = (): void => {
     formToken += 1;
     credVerified = null;
+    btnVerifyAws.disabled = false;
+    btnVerifyAws.textContent = "Verify Credentials";
+    btnVerifyAzure.disabled = false;
+    btnVerifyAzure.textContent = "Verify Credentials";
+    envVerifyModal.style.display = "none";
     mountCommandAction(credVerifyAction, null, "cred-verify");
     credVerifyStatus.style.display = "none";
     credVerifyStatus.innerHTML = "";
@@ -595,7 +639,7 @@ export function initializeCredentialsPane(
     const request = ++tableRequest;
     release(rows);
     if (!options.repo) {
-      credTableBody.innerHTML = credentialRowsMarkup([]);
+      credTableBody.innerHTML = credentialRowsMarkup([], false);
       return;
     }
     credTableBody.innerHTML =
@@ -612,7 +656,10 @@ export function initializeCredentialsPane(
         (payload) => {
           if (!active || request !== tableRequest) return;
           const profiles = parseCredentialProfiles(payload);
-          credTableBody.innerHTML = credentialRowsMarkup(profiles);
+          credTableBody.innerHTML = credentialRowsMarkup(
+            profiles,
+            options.awsEnabled === true
+          );
           wireRows();
         },
         (error: unknown) => {
@@ -634,6 +681,7 @@ export function initializeCredentialsPane(
 
   const showLanding = (): void => {
     formToken += 1;
+    setSaving(false);
     credForm.style.display = "none";
     credLanding.style.display = "";
     loadCredentialTable();
@@ -658,6 +706,7 @@ export function initializeCredentialsPane(
     // showLanding does for the standalone form; otherwise a save that resolves
     // after Cancel still passes the token check and reports a created profile.
     formToken += 1;
+    setSaving(false);
     wizardFormHost.style.display = "none";
     wizardStepCard.style.display = "";
     moveFormTo(credForm);
@@ -668,6 +717,7 @@ export function initializeCredentialsPane(
 
   const showCredentialsForm = (mode: "standalone" | "wizard"): void => {
     formContext = mode;
+    setSaving(false);
     credSuccessBanner.style.display = "none";
     credFormTitle.textContent = "Create Credential Profile";
     saveCredBtn.textContent = saveLabel();
@@ -680,7 +730,6 @@ export function initializeCredentialsPane(
     azSubId.value = "";
     awsAccountId.value = "";
     awsRegion.value = "";
-    awsRoleArn.value = "";
     resetVerification();
     credPackagesVerified = false;
     updateSaveState();
@@ -812,6 +861,10 @@ export function initializeCredentialsPane(
     resetVerification();
   });
 
+  for (const input of [awsAccountId, awsRegion]) {
+    scope.on(input, "input", () => resetVerification());
+  }
+
   scope.on(newCredBtn, "click", () => showCredentialsForm("standalone"));
   scope.on(cancelCredBtn, "click", () => {
     if (formContext === "wizard") {
@@ -897,6 +950,11 @@ export function initializeCredentialsPane(
       verifyError("Please enter a Profile Name before verifying.");
       return;
     }
+    const fieldError = awsProfileFieldError(accountId, region);
+    if (fieldError !== "") {
+      verifyError(fieldError);
+      return;
+    }
     const token = formToken;
     btnVerifyAws.disabled = true;
     btnVerifyAws.textContent = "⏳ Verifying…";
@@ -908,7 +966,10 @@ export function initializeCredentialsPane(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ accountId, region })
       })
-      .then((response) => response.json())
+      .then((response) => {
+        if (!response.ok) throw new Error("AWS CLI verification failed.");
+        return response.json();
+      })
       .then(
         (payload) => {
           if (!active || token !== formToken) return;
@@ -924,11 +985,19 @@ export function initializeCredentialsPane(
             return;
           }
           const returnedAccountId = readString(payload, "accountId");
-          if (returnedAccountId) awsAccountId.value = returnedAccountId;
+          if (
+            !readBoolean(payload, "success") ||
+            returnedAccountId !== accountId
+          ) {
+            verifyError(
+              "The AWS CLI did not confirm this account. Verify your credentials again."
+            );
+            return;
+          }
           markVerified({
             provider: "aws",
             user: readString(payload, "user") || readString(payload, "arn"),
-            accountId: returnedAccountId || accountId,
+            accountId: returnedAccountId,
             region
           });
         },
@@ -966,12 +1035,10 @@ export function initializeCredentialsPane(
     } else {
       profile.accountId = credVerified.accountId;
       profile.region = credVerified.region;
-      profile.roleArn = awsRoleArn.value.trim();
     }
     const token = formToken;
     const wizard = formContext === "wizard";
-    saveCredBtn.disabled = true;
-    saveCredBtn.textContent = "Saving…";
+    setSaving(true);
     void context.net
       .fetch(CREDENTIAL_SAVE_PATH, {
         method: "POST",
@@ -982,8 +1049,7 @@ export function initializeCredentialsPane(
       .then(
         (payload) => {
           if (!active || token !== formToken) return;
-          saveCredBtn.disabled = false;
-          saveCredBtn.textContent = saveLabel();
+          setSaving(false);
           const error = readString(payload, "error");
           if (error !== "") {
             options.decisions.notify(`Could not save profile: ${error}`);
@@ -999,8 +1065,7 @@ export function initializeCredentialsPane(
         },
         () => {
           if (!active || token !== formToken) return;
-          saveCredBtn.disabled = false;
-          saveCredBtn.textContent = saveLabel();
+          setSaving(false);
           options.decisions.notify(
             "Could not save the credential profile. Please try again."
           );

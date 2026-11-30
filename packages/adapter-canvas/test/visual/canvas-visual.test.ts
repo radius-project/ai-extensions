@@ -347,6 +347,10 @@ async function routeDeployments(
               [
                 {
                   app: "radius-app",
+                  identity: {
+                    state: "known",
+                    application: "radius-app"
+                  },
                   environment: "fixture-environment",
                   status,
                   runUrl: `https://github.com/${REPOSITORY}/actions/runs/1`
@@ -365,9 +369,7 @@ async function routeDeployments(
 const INVENTORY_RESOURCES = Array.from({ length: 10 }, (_, index) => ({
   name: `reported-resource-${index + 1}`,
   type:
-    index % 2 === 0 ?
-      "Applications.Core/containers"
-    : "Applications.Datastores/redisCaches"
+    index % 2 === 0 ? "Radius.Compute/containers" : "Radius.Data/redisCaches"
 }));
 
 async function routeDeletionInventory(
@@ -537,7 +539,7 @@ test.describe("Radius Canvas visual baselines", () => {
     await expect(page.locator("#graph-app")).toHaveValue("radius-app");
     await expect(page.locator("#graph-branch")).toHaveValue(WORKTREE_BRANCH);
     await expectWorktreeBranchRequests(requests.loadGraph);
-    await expect(page.locator("#node-popup")).toBeHidden();
+    await expect(page.locator("[data-radius-details]")).toBeHidden();
     await expectBuiltInResourceTypeIcons(page, 3);
     await screenshot(page, "vi-01-modeled-graph-light.png");
   });
@@ -557,7 +559,7 @@ test.describe("Radius Canvas visual baselines", () => {
     await expect(page.locator("#graph-app")).toHaveValue("radius-app");
     await expect(page.locator("#graph-branch")).toHaveValue(WORKTREE_BRANCH);
     await expectWorktreeBranchRequests(requests.loadGraph);
-    await expect(page.locator("#node-popup")).toBeHidden();
+    await expect(page.locator("[data-radius-details]")).toBeHidden();
     await expectBuiltInResourceTypeIcons(page, 3);
     await screenshot(page, "vi-01-modeled-graph-dark.png");
   });
@@ -583,7 +585,7 @@ test.describe("Radius Canvas visual baselines", () => {
         .filter({ hasText: "web" })
         .getByRole("button", { name: "Show details" })
         .click();
-      await expect(page.locator("#node-popup")).toBeVisible();
+      await expect(page.locator("[data-radius-details]")).toBeVisible();
       await screenshot(page, `vi-02-modeled-graph-details-${theme}.png`);
     });
   }
@@ -629,7 +631,7 @@ test.describe("Radius Canvas visual baselines", () => {
         .filter({ hasText: "cache" })
         .getByRole("button", { name: "Show details" })
         .click();
-      await expect(page.locator("#node-popup")).toContainText(
+      await expect(page.locator("[data-radius-details]")).toContainText(
         "No recipe pack registered in this environment resolves Radius.Data/redisCaches."
       );
       await screenshot(page, `vi-03-planned-unresolved-${theme}.png`);
@@ -749,6 +751,11 @@ test.describe("Radius Canvas visual baselines", () => {
               exact: true
             })
         ).toBeVisible();
+        await expect(page.locator("#deploy-env-select")).toHaveValue(
+          "fixture-environment"
+        );
+        await expect(page.locator("#deploy-now-btn")).toHaveText("Deploy");
+        await expect(page.locator("#deploy-now-btn")).toBeEnabled();
         await screenshot(page, `vi-07-deploy-${status}-${theme}.png`);
       });
     }
@@ -834,10 +841,12 @@ test.describe("Radius Canvas visual baselines", () => {
           .click();
         await expect(
           page
-            .locator("#node-popup")
+            .locator("[data-radius-details]")
             .getByText(outcome.expectedMessage, { exact: true })
         ).toBeVisible();
-        await expect(page.locator("#node-popup")).not.toContainText("creating");
+        await expect(page.locator("[data-radius-details]")).not.toContainText(
+          "creating"
+        );
         await expect(
           successfulNode.getByAltText("Deployed", { exact: true })
         ).toBeInViewport();
@@ -913,6 +922,101 @@ test.describe("Radius Canvas visual baselines", () => {
       await expect(repair.getByRole("button", { name: "Copy" })).toBeVisible();
 
       await screenshot(page, `vi-09-wizard-github-callout-${theme}.png`);
+    });
+
+    test(`exact-run cleanup recovery and confirmation in ${theme}`, async ({
+      page,
+      canvas
+    }) => {
+      await seed(canvas);
+      const selection = {
+        runId: 42,
+        runAttempt: 1,
+        deploymentId: "7",
+        runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`
+      };
+      await page.route("**/api/deployment-cleanup-details", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            prepared: true,
+            selection,
+            deployment: {
+              app: "",
+              environment: "fixture-environment",
+              status: "failed",
+              deploymentId: "7",
+              runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+              recovery: {
+                runId: 42,
+                runAttempt: 1,
+                revision: "a".repeat(64),
+                confirmation: `${REPOSITORY}/run-42@1/fixture-environment`,
+                canMarkCleanupComplete: true
+              }
+            }
+          })
+        })
+      );
+      await page.route("**/api/list-deployments**", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            deployments: [
+              {
+                app: "",
+                environment: "fixture-environment",
+                status: "failed",
+                deploymentId: "7",
+                runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+                identity: {
+                  state: "unavailable",
+                  reason: "Application identity artifact expired."
+                },
+                cleanupSelection: selection
+              }
+            ]
+          })
+        })
+      );
+      await gotoVisual(page, canvas, "deploying", theme);
+      const action = page.getByRole("button", {
+        name: "Load cleanup details",
+        exact: true
+      });
+      await expect(action).toBeVisible();
+      const deleteBounds = await page
+        .getByRole("button", { name: "Delete Deployment", exact: true })
+        .boundingBox();
+      const cleanupBounds = await action.boundingBox();
+      if (!deleteBounds || !cleanupBounds) {
+        throw new Error("Both deployment action buttons must be visible.");
+      }
+      expect(cleanupBounds.y + cleanupBounds.height / 2).toBeCloseTo(
+        deleteBounds.y + deleteBounds.height / 2,
+        1
+      );
+      await screenshot(page, `exact-run-cleanup-deployments-${theme}.png`);
+      await action.click();
+      const dialog = page.locator("#deploy-abandon-modal");
+      await dialog
+        .getByRole("button", { name: "I completed cleanup outside Canvas" })
+        .click();
+      await dialog
+        .getByRole("button", {
+          name: "I understand Canvas did not verify or perform cleanup"
+        })
+        .click();
+      await dialog.locator("input").fill("incorrect-confirmation");
+      await expect(
+        dialog.getByRole("button", {
+          name: "Mark cleanup complete",
+          exact: true
+        })
+      ).toBeDisabled();
+      await screenshot(page, `exact-run-cleanup-confirmation-${theme}.png`);
     });
 
     test(`VI-10 delete dialog resource list in ${theme}`, async ({

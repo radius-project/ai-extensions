@@ -35,6 +35,8 @@ Both documents track their own delivery status; the test plan's phase table is t
 ### Package boundaries
 
 - `packages/core` owns UI-agnostic product logic. It must not depend on adapters, the Copilot SDK, HTTP implementations, the DOM, or browser globals. Outside behavior is represented by typed ports.
+- `packages/graph-react` owns browser-safe graph presentation: Dagre layout, React Flow nodes and edges, details, legend, and the `base.css`/`styles.css` stylesheets. It may depend only on core's browser-safe `/graph` and `/domain` subpaths, React and ReactDOM as peers, the exactly pinned `@xyflow/react`, and bundled Dagre. It must not depend on an adapter, the Copilot SDK, Node built-ins, the core root barrel, or host data fetching; hosts supply data and callbacks. Its packed `exports` are a public contract, while `./presentation` stays workspace-only for the Canvas adapter.
+- Test `packages/graph-react` with collocated unit tests (`*.test.ts`) and browser component tests (`*.browser.test.ts`, the `graph-react-component` Vitest project) for rendering, focus, lifecycle, and styling. A change to its exports, manifest, build, or stylesheets also runs `pnpm run test:integration:libraries`; a change to Canvas graph rendering also runs the owning critical journey and visual checks. Headlamp compatibility is real-host qualification: a scheduled release gate, not pull-request evidence.
 - `packages/adapter-shared` owns reusable Node adapter behavior such as managed `rad` and Bicep execution.
 - `packages/adapter-canvas` owns Copilot SDK wiring, loopback HTTP, server-rendered pages, browser behavior, and concrete external adapters.
 - Adapters may depend on core; core never depends on an adapter. Shared product behavior moves into core instead of being copied between adapters.
@@ -60,7 +62,8 @@ Both documents track their own delivery status; the test plan's phase table is t
 
 - External errors must propagate as explicit failures; never return success-shaped fallbacks.
 - Destructive environment and deployment operations fail closed whenever identity, preconditions, or external state cannot be established.
-- The session repository's graph and planned views use the current worktree branch, never an implicit `main`. Graph diff uses explicit committed base and head branches.
+- The session repository's graph and planned views use the current worktree branch, never an implicit `main`. Graph diff uses explicit base and head selections.
+- Current graph previews can read saved workspace models without a commit or push. This describes shipped behavior, not the target source policy: [Stage 4](../../../docs/design/2026-09-github-radius-migration-inventory.md#graph-reads-source-references-and-comparison) plans to separate committed PR comparisons from workspace-aware comparisons and remove silent workspace-to-remote fallback.
 - Reject stale source-reference context tokens, confine filesystem paths to the workspace, and preserve deployment repair attempt identity.
 - Bind test HTTP servers to `127.0.0.1` on OS-assigned ports. Close servers, streams, child processes, timers, browser contexts, and temporary workspaces on success and failure.
 - Rendered HTML, JavaScript strings, URLs, and serialized state must be escaped for their output context.
@@ -137,6 +140,10 @@ Every pull request must apply the following matrix using the test plan's current
 
 Documentation-only changes do not require product tests unless they change executable examples, generated inputs, test configuration, or claimed behavior. For all other pull requests, omitting required pull-request evidence from a matching row requires a written explanation that the evidence is structurally inapplicable to the change; inconvenience, implementation size, coverage at another layer, or a scheduled row is not sufficient.
 
+Required evidence must be in the same pull request as the change it covers. A test in another pull request, stacked or not, does not count, even when that pull request exercises the same code. When you split, move, or rebase changes between pull requests, apply this matrix again to each resulting pull request.
+
+List the evidence in the pull request description's **Test evidence** section: one line per matching row, naming the checked-in test or giving the written explanation for its omission.
+
 ## Coverage policy
 
 - The goal is **100% line, statement, function, and branch coverage for every new or changed production-code path that is reachable through a real seam**.
@@ -161,6 +168,7 @@ pnpm run lint
 pnpm run format:check
 pnpm run coverage
 pnpm run build
+pnpm run test:integration:libraries
 pnpm run test:integration:windows-process
 pnpm run test:integration:artifact
 pnpm run test:component

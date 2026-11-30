@@ -13,6 +13,8 @@ This design adds a twelfth test layer, **Cloud E2E**, that runs the existing bro
 
 No production code changes. The work is a mode switch in the test harness, a fixture that owns per-run cloud resources, a spec directory, and a scheduled workflow.
 
+> **Update:** The suite now has an opt-in second canvas host, the GitHub Copilot desktop app on a disposable GitHub-hosted Windows runner. Select `canvas-host=copilot-app` at dispatch, or set the optional repository host variable. Local and self-hosted app runs fail before cloud setup because full desktop storage isolation is not qualified. The test verifies the session checkout, removes the baseline model, and asks the Radius agent to generate `.radius/app.bicep`. It checks the new origin record before publication and then runs the same lifecycle tests in the app. The default remains the harness; the outer workflow timeout covers both hosts. App-mode product operations use the existing bot PAT rather than the fixture installation token. See the [runbook](../eng/CLOUD_E2E_RUNBOOK.md#run-the-journey-in-the-github-copilot-app).
+
 ## Terms and definitions
 
 | Term                       | Definition                                                                                                                                                                                   |
@@ -77,7 +79,7 @@ configuration: the product is written for a signed-in human, so a local run exer
 primary path, and CI is the one that needs the service-principal accommodation in step 4.
 The consequence to plan for is that a local run and CI are not identical environments, so
 an identity-sensitive failure can reproduce in one and not the other. The fork is selected
-through the two `RADIUS_CLOUD_E2E_FIXTURE_*` variables described under
+through the four `RADIUS_CLOUD_E2E_FIXTURE_*` variables described under
 [Two product behaviours the fixture must respect](#two-product-behaviours-the-fixture-must-respect);
 they are refused when `CI` is set, so they cannot affect the nightly run.
 
@@ -200,6 +202,8 @@ Two mechanisms enforce the boundary.
 
 **`assertCleanSlate()` runs before the journey starts.** It asserts every repository-scoped and identity-scoped right-hand item is absent. On a disposable resource group it also requires empty role-assignment scopes. On the shared cluster it does not require globally empty scopes because AKS-managed identities and other Terraform baseline assignments legitimately exist there. Later assertions instead identify the product-created service principal and require its exact three assignments.
 
+Exact role-assignment inventories disable Azure CLI principal-name resolution with `--fill-principal-name false`. They still check the assignment ID, principal ID, role name, and scope. The fixture does not use principal names, so these reads need no extra Microsoft Graph name lookup. The assertion keeps its shared time limit across scope reads. A timeout before a complete inventory returns reports unconfirmed assignments, not missing assignments; after a complete read, it reports what was missing in the last completed inventory.
+
 That places a real constraint on cleanup, because the application name is repository-scoped
 rather than per-run. [`resolveAzureAutoSetupApplication()`](../../packages/adapter-canvas/src/server/routes/azure-auto-setup-application.ts)
 derives it as `radius-deploy-<owner>-<repo>` and looks up an existing one by
@@ -232,7 +236,7 @@ Neither pattern works here:
 | KinD in the runner          | Invisible to `az aks list`. [`discoverResources()`](../../packages/adapter-canvas/src/server/services/discovery.ts) would find no cluster and the extension would have no name to record. Using KinD means stubbing the discovery code under test. |
 | An unrelated shared cluster | Long-lived state owned by another test system, contention with its workload, and residue indistinguishable from our own during deletion assertions.                                                                                                |
 
-A dedicated shared cluster tests the Azure discovery path honestly without adding 10-12 minutes of provisioning to every run. The workflow serializes all access, the journey uses a unique application name and Kubernetes labels, and deployment deletion must prove that its workloads are gone before the next run. Before dispatch, the fixture registers that exact application and namespace as its cleanup target. Reclamation may delete only deployments and pods carrying the application's Radius label; it never deletes the shared namespace or unlabeled resources. The fixture validates the configured cluster's location, `Succeeded` provisioning state, and `Running` power state at startup but never adds the shared resource group or cluster to its teardown stack.
+A dedicated shared cluster tests the Azure discovery path honestly without adding 10-12 minutes of provisioning to every run. The workflow serializes all access, the journey uses a unique application name and Kubernetes labels, and deployment deletion must prove that its workloads are gone before the next run. Before dispatch, the fixture registers that exact application and namespace as its cleanup target. Reclamation may delete only deployments and pods carrying the application's Radius label from the shared `default` workload namespace; it never deletes that namespace or unlabeled resources. After workload reclamation, it deletes the separate fixture-owned `default-cloud-e2e` namespace that Radius reserves for the `cloud-e2e` application. The fixture validates the configured cluster's location, `Succeeded` provisioning state, and `Running` power state at startup but never adds the shared resource group or cluster to its teardown stack.
 
 **The configured resource group does not isolate cluster discovery, so the journey must select by name.** [`discoverResources()`](../../packages/adapter-canvas/src/server/services/discovery.ts) builds `az aks list` with a `--query` projection and an optional `--subscription`, and **no `--resource-group`**, so it returns every cluster visible to the workflow identity. It also projects `id` from the cluster _name_ rather than the ARM resource id, so clusters are identified by name alone.
 
@@ -313,18 +317,20 @@ The dedicated App is installed on this repository alone. Its installation carrie
 
 A `concurrency` group only serializes runs _within the CI repository_, so it does nothing about a developer running `pnpm test:cloud` while the nightly is mid-flight. Two runs sharing a subscription and a fixture repository would contend for that one application name, and the likely symptom is not a clean failure — it is one run's cleanup deleting the application the other is still using, surfacing as an unrelated Entra error. This is the second reason a local run uses the developer's own subscription and their own fork of the fixture repository, alongside the credential reason above: **different repository, different derived application name, no shared state, no possible contention.**
 
-**How a developer selects their fork.** Two environment variables, which must be set together:
+**How a developer selects their fork.** Four environment variables, which must be set together. The two AWS commits were added with the [AWS Cloud E2E design](2026-11-aws-cloud-e2e.md); an Azure run needs the AWS baseline too, because the fixture branch is clean at either baseline.
 
-| Variable                                | Value                                |
-|-----------------------------------------|--------------------------------------|
-| `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY`   | `owner/name` of the developer's fork |
-| `RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA` | The baseline commit **in that fork** |
+| Variable                                         | Value                                     |
+|--------------------------------------------------|-------------------------------------------|
+| `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY`            | `owner/name` of the developer's fork      |
+| `RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA`          | The baseline commit **in that fork**      |
+| `RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA`      | The AWS baseline commit in that fork      |
+| `RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA` | The AWS failed-deploy commit in that fork |
 
-Setting one without the other is a hard failure rather than a partial override. A fork's commits are not the upstream commits, so a run pointed at a fork while still carrying the upstream pin would try to reset the fork to a SHA it does not contain — and because that pinned SHA is also the cleanup reset target, the failure would surface during cleanup, after the run had already created cloud resources. Failing at startup instead costs nothing and is unambiguous.
+Setting only some of them is a hard failure rather than a partial override. A fork's commits are not the upstream commits, so a run pointed at a fork while still carrying the upstream pin would try to reset the fork to a SHA it does not contain. Because that pinned SHA is also the cleanup reset target, the failure would surface during cleanup, after the run had already created cloud resources. Failing at startup instead costs nothing and is unambiguous.
 
 **The suite refuses these variables when `CI` is set**, and fails rather than ignoring them. Ignoring would be worse than either alternative: in CI a stray value could repoint the nightly run at somebody's fork, and locally a silently-ignored override would leave a developer believing they were testing their fork while actually operating on the shared repository — which is precisely the contention this paragraph exists to prevent.
 
-Pointing a local run at the _shared_ fixture repository is therefore unsupported. The runbook must state that and name these two variables; it lands with the CI layer rather than this note, so treat it as a requirement on that layer, not something already written down here.
+Pointing a local run at the _shared_ fixture repository is therefore unsupported. The runbook must state that and name these variables; it lands with the CI layer rather than this note, so treat it as a requirement on that layer, not something already written down here.
 
 **Workflow publication has two paths, and only one touches the default branch.** A GitHub App token missing `workflows: write` hard-fails workflow publication; it does not silently fall back. With that permission present, another protected-branch-style direct-commit failure can create a `radius/setup-<env>-workflows-<suffix>` branch and open a pull request ([`beginPrFallback()`](../../packages/adapter-canvas/src/server/routes/create-environment-workflow-committer.ts)). A clean-slate or leak check that compares only the default-branch head to the pinned baseline therefore reports clean while a branch and an open pull request leak, so those checks and cleanup cover both. The journey still requires the normal result to be workflows committed on `main`; a fallback is observable failure evidence rather than success.
 
@@ -334,13 +340,13 @@ Keeping GitHub's default OIDC subject means the product creates the immutable re
 
 #### What the product writes into the GitHub Environment
 
-Stage one asserts these, so they are recorded here rather than rediscovered per layer. [`applyProviderConfiguration()`](../../packages/adapter-canvas/src/server/routes/create-environment-workflow-publisher.ts) writes seven values from the Azure environment form: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_AKS_CLUSTER_NAME`, `AZURE_LOCATION`, and `KUBERNETES_NAMESPACE`.
+Stage one asserts these, so they are recorded here rather than rediscovered per layer. [`applySetupProviderConfiguration()`](../../packages/core/src/setup-provider-configuration.ts) writes the Azure environment form values: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_AKS_CLUSTER_NAME`, `AZURE_AKS_RESOURCE_GROUP`, `AZURE_LOCATION`, and `KUBERNETES_NAMESPACE`.
 
-The lifecycle asserts six of those seven and deliberately not `AZURE_LOCATION`. The product writes it, but the deployment workflows do not consume it, and `AIEXT_CLOUD_E2E_AZURE_LOCATION` already validates the shared cluster's region before the journey starts. Not asserting a value is different from the product not writing it, so both facts are stated here.
+The lifecycle asserts seven of those eight and deliberately not `AZURE_LOCATION`. The product writes it, but the deployment workflows do not consume it, and `AIEXT_CLOUD_E2E_AZURE_LOCATION` already validates the shared cluster's region before the journey starts. Not asserting a value is different from the product not writing it, so both facts are stated here.
 
 The cluster variable is `AZURE_AKS_CLUSTER_NAME`, not `AKS_CLUSTER_NAME`. The shorter name is an easy assumption to write and a live run is the only thing that would catch it, which is precisely the feedback this tier is slowest to give.
 
-Those seven are not the whole set, and the omission matters beyond bookkeeping. [`handleCreateEnvironment()`](../../packages/adapter-canvas/src/server/routes/create-environment.ts) writes four more unconditionally — `RADIUS_MANAGED`, `RADIUS_STATE_BACKEND`, `RADIUS_STATE_REGISTRY`, and `RADIUS_STATE_ARCHIVE` — plus `RADIUS_CREDENTIAL_PROFILE` when the environment was created from a named profile. The three `RADIUS_STATE_*` values form one backend contract and are written in a single mutation attempt for that reason: a backend selected without the registry and archive needed to read it is a broken environment, not a partially configured one.
+Those eight are not the whole set, and the omission matters beyond bookkeeping. [`configureSetupEnvironment()`](../../packages/core/src/setup-environment.ts) writes four more unconditionally — `RADIUS_MANAGED`, `RADIUS_STATE_BACKEND`, `RADIUS_STATE_REGISTRY`, and `RADIUS_STATE_ARCHIVE` — plus `RADIUS_CREDENTIAL_PROFILE` when the environment was created from a named profile. The three `RADIUS_STATE_*` values form one backend contract and are written in a single mutation attempt for that reason: a backend selected without the registry and archive needed to read it is a broken environment, not a partially configured one.
 
 ### API design (if applicable)
 

@@ -9,7 +9,7 @@
 // would prove nothing, and later asserting they are gone would prove only that
 // the fixture cleaned up after itself.
 //
-// `assertCleanSlate()` is what enforces the rule at run time. It asserts every
+// `prepareCleanSlate()` is what enforces the rule at run time. It asserts every
 // product-created artifact is absent before the journey starts, which turns the
 // later assertions from observations into proofs and catches a previous run's
 // leaked state before that state silently turns a red test green.
@@ -21,12 +21,14 @@ import {
   stateRegistryForEnvironment
 } from "@radius-project/core";
 import {
+  asRecord,
   CloudCommandError,
   describeError,
   expectSuccess,
   isGitHubApiNotFound,
   parseJsonArray,
   parseJsonObject,
+  requireString,
   type CloudCommandPort,
   type CloudCommandResult,
   type CloudFixturePorts
@@ -34,29 +36,46 @@ import {
 import {
   appRegistrationName,
   clusterName as buildClusterName,
-  cloudE2ELeaseCommitMessage,
-  CLOUD_E2E_LEASE_REF,
   environmentName as buildEnvironmentName,
+  FIXTURE_AWS_BASELINE_SHA,
   FIXTURE_BASELINE_SHA,
+  FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
   FIXTURE_REPO_DEFAULT_BRANCH,
   FIXTURE_REPOSITORY,
   resourceGroupName,
   resourceGroupScope,
-  shortenUniqueId,
-  WORKFLOW_FALLBACK_BRANCH_PREFIX
+  shortenUniqueId
 } from "./fixture-repository.js";
+import {
+  acquireFixtureLease,
+  attemptReclaim,
+  cloneFixtureAtBaseline,
+  collectGitHubLeakedState,
+  fixtureLeaseOwner,
+  moveDefaultBranchToBaseline,
+  reclaimGitHubEnvironment,
+  reclaimGitHubRunState,
+  requireProbeEnvironmentAbsent,
+  unwindAll,
+  type GitHubFixtureRepository,
+  type GitHubRunState,
+  type ReclaimLedger,
+  type UnwindStep
+} from "./github-fixture.js";
 import {
   radiusApplicationSelector,
   RADIUS_WORKLOAD_RESOURCES,
   RADIUS_RENDERED_RESOURCES,
-  findNewWorkflowRunId,
-  readWorkflowRunIds,
   readKubernetesWorkloads,
   readKubernetesResourceNames,
   isKubernetesWorkloadReady,
   type KubernetesWorkload
 } from "./deploy-journey.js";
 import { DELETE_OPERATION_TIMEOUT_MS } from "./cloud-timeout-budget.js";
+import {
+  findNewWorkflowRunId,
+  readWorkflowRunIds
+} from "./workflow-run-discovery.js";
 
 /** The Entra application the product creates, as the fixture observed it. */
 export interface AppRegistrationRecord {
@@ -71,6 +90,64 @@ function isAzureResourceNotFound(result: CloudCommandResult): boolean {
   return /Request_ResourceNotFound|Directory_ObjectNotFound|Resource '.*' does not exist|does not exist or one of its queried reference-property objects are not present/i.test(
     result.stderr || result.stdout
   );
+}
+
+/**
+ * Extracts a Microsoft Graph error's `error.code`, `az rest`'s only stable,
+ * machine-readable signal for *why* a call failed. Graph wraps failures as
+ * `ERROR: {"error":{"code":"...","message":"..."}}`; everything after the
+ * last `}` (if anything) is discarded so trailing CLI diagnostics can't break
+ * the parse. Returns `undefined` when no such envelope is present, which
+ * callers must treat as "unclassifiable" rather than "not found".
+ */
+function parseGraphErrorCode(result: CloudCommandResult): string | undefined {
+  for (const text of [result.stderr, result.stdout]) {
+    if (!text) continue;
+    const start = text.indexOf("{");
+    const end = text.lastIndexOf("}");
+    if (start === -1 || end === -1 || end < start) continue;
+    try {
+      const parsed: unknown = JSON.parse(text.slice(start, end + 1));
+      const code =
+        (
+          parsed &&
+          typeof parsed === "object" &&
+          "error" in parsed &&
+          parsed.error &&
+          typeof parsed.error === "object" &&
+          "code" in parsed.error
+        ) ?
+          (parsed.error as { code: unknown }).code
+        : undefined;
+      if (typeof code === "string") return code;
+    } catch {
+      // Not a JSON envelope; try the other stream before giving up.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether a failed `az rest` call against an exact Graph object URL proves
+ * that object is gone.
+ *
+ * Message text such as "does not exist" is not proof: Microsoft documents
+ * `error.code` as the stable contract and explicitly warns that message text
+ * can change, and — worse — that same phrase appears in errors about a
+ * *referenced* object, which is exactly the false "it's gone" this exact-object
+ * GET exists to rule out. So this accepts only a recognized not-found
+ * `error.code`, never prose. `az rest` doesn't surface the HTTP status
+ * separately from the Graph body, so the parsed envelope is the only
+ * structured signal available; a response with no parseable code is kept as
+ * an explicit cleanup error rather than assumed to be a deletion proof.
+ */
+function isExactGraphObjectNotFound(result: CloudCommandResult): boolean {
+  if (result.code === 0) return false;
+  const code = parseGraphErrorCode(result);
+  if (code !== undefined) return code === "Request_ResourceNotFound";
+  // No JSON envelope: accept only a bare, exact error code, never a code or
+  // phrase embedded in surrounding prose.
+  return (result.stderr || result.stdout).trim() === "Request_ResourceNotFound";
 }
 
 export interface RoleAssignmentRecord {
@@ -92,8 +169,13 @@ export interface CloudFixture {
   readonly defaultBranch: string;
   readonly baselineSha: string;
 
-  /** Fails when any product-created artifact is already present. */
-  assertCleanSlate(): Promise<void>;
+  /**
+   * Starts the run from a clean slate. Fails, changing nothing, when any
+   * product-created artifact is already present or the default branch is not
+   * at a pinned baseline. Only then moves the default branch to this run's
+   * baseline.
+   */
+  prepareCleanSlate(): Promise<void>;
   assertAppRegistrationExists(): Promise<AppRegistrationRecord>;
   assertFederatedCredentialExists(subject: string): Promise<void>;
   assertRoleAssignmentExists(
@@ -162,6 +244,10 @@ export interface CloudFixture {
     application: string,
     namespace: string
   ): void;
+  /** Registers a fixture-owned namespace that reclamation may remove. */
+  registerNamespaceCleanupTarget(namespace: string): void;
+  /** Registers only an environment verified absent before a refusal probe submits. */
+  registerProbeEnvironmentCleanupTarget(name: string): Promise<void>;
   /** Records that the journey verified Radius removed the application. */
   recordApplicationDeletionSucceeded(
     application: string,
@@ -188,6 +274,11 @@ export interface CloudFixtureOptions {
   readonly repository?: string;
   readonly defaultBranch?: string;
   readonly baselineSha?: string;
+  /**
+   * Other clouds' baselines the default branch may be at when the run starts.
+   * Defaults to the pinned AWS baseline.
+   */
+  readonly otherBaselineShas?: readonly string[];
   /** Existing CI resource group. Must be supplied with `clusterName`. */
   readonly resourceGroup?: string;
   /** Existing CI AKS cluster. Must be supplied with `resourceGroup`. */
@@ -197,6 +288,7 @@ export interface CloudFixtureOptions {
   readonly githubRunId?: string;
   readonly assertionTimeoutMs?: number;
   readonly assertionPollIntervalMs?: number;
+  readonly entraAppDeletionTimeoutMs?: number;
 }
 
 const DEFAULT_LOCATION = "westus3";
@@ -204,24 +296,14 @@ const DEFAULT_NODE_COUNT = 1;
 const CLUSTER_NODE_SIZE = "Standard_B2s";
 const DEFAULT_ASSERTION_TIMEOUT_MS = 30_000;
 const DEFAULT_ASSERTION_POLL_INTERVAL_MS = 1_000;
-
-function requireGitObjectId(value: string, context: string): string {
-  const normalized = value.trim();
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(normalized))
-    throw new Error(`${context} returned an invalid Git object id.`);
-  return normalized;
-}
+const DEFAULT_ENTRA_APP_DELETION_TIMEOUT_MS = 120_000;
+const FIXTURE_NAMESPACE_DELETION_TIMEOUT_MS = 5 * 60_000;
 
 export function radiusPurgeCreationTime(value: Date): string {
   const milliseconds = value.getTime();
   if (!Number.isFinite(milliseconds))
     throw new Error("The cloud fixture creation time must be a valid date.");
   return String(Math.floor(milliseconds / 1_000));
-}
-
-interface UnwindStep {
-  readonly describe: string;
-  readonly run: () => Promise<void>;
 }
 
 export async function createCloudFixture(
@@ -238,11 +320,8 @@ export async function createCloudFixture(
   const defaultBranch = options.defaultBranch ?? FIXTURE_REPO_DEFAULT_BRANCH;
   const baselineSha = options.baselineSha ?? FIXTURE_BASELINE_SHA;
   const nodeCount = options.nodeCount ?? DEFAULT_NODE_COUNT;
-  const githubRunId = options.githubRunId?.trim() || undefined;
-  const leaseMessage =
-    githubRunId === undefined ? undefined : (
-      cloudE2ELeaseCommitMessage(githubRunId)
-    );
+  const leaseOwner = fixtureLeaseOwner(options.githubRunId);
+  const githubRunId = leaseOwner?.runId;
   const tags = [
     `creationTime=${radiusPurgeCreationTime(ports.now())}`,
     "radius-canvas-e2e=true",
@@ -255,6 +334,10 @@ export async function createCloudFixture(
   const assertionPollIntervalMs = requirePositiveNumber(
     options.assertionPollIntervalMs ?? DEFAULT_ASSERTION_POLL_INTERVAL_MS,
     "Assertion poll interval"
+  );
+  const entraAppDeletionTimeoutMs = requirePositiveNumber(
+    options.entraAppDeletionTimeoutMs ?? DEFAULT_ENTRA_APP_DELETION_TIMEOUT_MS,
+    "Entra app deletion timeout"
   );
   const uniqueId = shortenUniqueId(ports.newUniqueId());
   const configuredResourceGroup = options.resourceGroup?.trim() || undefined;
@@ -283,84 +366,21 @@ export async function createCloudFixture(
   ] as const;
   const expectedAppName = appRegistrationName(repository);
   const statePackage = stateRegistryForEnvironment(repository, environmentName);
+  const githubFixture: GitHubFixtureRepository = {
+    commands,
+    repository,
+    defaultBranch,
+    baselineSha,
+    otherBaselineShas: options.otherBaselineShas ?? [FIXTURE_AWS_BASELINE_SHA]
+  };
+  const githubRunState: GitHubRunState = { environmentName, statePackage };
 
   const unwind: UnwindStep[] = [];
-  let workspacePath = "";
+  const probeEnvironmentCleanupTargets = new Set<string>();
+  let workspacePath: string;
 
   try {
-    expectSuccess(
-      await commands.runGh([
-        "api",
-        "--method",
-        "POST",
-        `repos/${repository}/git/refs`,
-        "-f",
-        `ref=${CLOUD_E2E_LEASE_REF}`,
-        "-f",
-        `sha=${baselineSha}`
-      ]),
-      `gh api create ${CLOUD_E2E_LEASE_REF}`
-    );
-    unwind.push({
-      describe: `release repository lease ${CLOUD_E2E_LEASE_REF}`,
-      run: async () => {
-        expectSuccess(
-          await commands.runGh([
-            "api",
-            "--method",
-            "DELETE",
-            `repos/${repository}/git/${CLOUD_E2E_LEASE_REF}`
-          ]),
-          `gh api delete ${CLOUD_E2E_LEASE_REF}`
-        );
-      }
-    });
-
-    if (leaseMessage) {
-      const treeSha = requireGitObjectId(
-        expectSuccess(
-          await commands.runGh([
-            "api",
-            `repos/${repository}/git/commits/${baselineSha}`,
-            "--jq",
-            ".tree.sha"
-          ]),
-          `gh api read baseline tree ${baselineSha}`
-        ).stdout,
-        "The fixture baseline tree lookup"
-      );
-      const leaseCommitSha = requireGitObjectId(
-        expectSuccess(
-          await commands.runGh([
-            "api",
-            "--method",
-            "POST",
-            `repos/${repository}/git/commits`,
-            "-f",
-            `message=${leaseMessage}`,
-            "-f",
-            `tree=${treeSha}`,
-            "-F",
-            `parents[]=${baselineSha}`,
-            "--jq",
-            ".sha"
-          ]),
-          `gh api create lease marker for workflow run ${githubRunId}`
-        ).stdout,
-        "The fixture lease marker creation"
-      );
-      expectSuccess(
-        await commands.runGh([
-          "api",
-          "--method",
-          "PATCH",
-          `repos/${repository}/git/${CLOUD_E2E_LEASE_REF}`,
-          "-f",
-          `sha=${leaseCommitSha}`
-        ]),
-        `gh api mark ${CLOUD_E2E_LEASE_REF} for workflow run ${githubRunId}`
-      );
-    }
+    await acquireFixtureLease(githubFixture, leaseOwner, unwind);
 
     if (ownsInfrastructure) {
       // The fixture tag proves the group is ours; github-run-id limits immediate
@@ -480,22 +500,11 @@ export async function createCloudFixture(
       location = actualLocation;
     }
 
-    workspacePath = await ports.makeWorkspaceDir(`radtest-canvas-${uniqueId}`);
-    unwind.push({
-      describe: `remove workspace ${workspacePath}`,
-      run: () => ports.removeDir(workspacePath)
-    });
-
-    expectSuccess(
-      await commands.runGh(["repo", "clone", repository, workspacePath]),
-      `gh repo clone ${repository}`
-    );
-    // Pin the clone to the reviewed baseline rather than trusting the branch
-    // head, so a run that starts against a repository someone left dirty fails
-    // at the clean-slate check instead of quietly testing a different app.
-    expectSuccess(
-      await commands.runGit(["reset", "--hard", baselineSha], workspacePath),
-      `git reset --hard ${baselineSha}`
+    workspacePath = await cloneFixtureAtBaseline(
+      ports,
+      githubFixture,
+      `radtest-canvas-${uniqueId}`,
+      unwind
     );
   } catch (error) {
     const cleanupFailures = await unwindAll(unwind);
@@ -720,6 +729,7 @@ export async function createCloudFixture(
     string,
     { application: string; namespace: string; deletionVerified: boolean }
   >();
+  const namespaceCleanupTargets = new Set<string>();
   const APP_REGISTRATION_KEY = "app-registration";
   const GITHUB_ENVIRONMENT_KEY = "github-environment";
   const roleAssignmentKey = (principalId: string) =>
@@ -758,26 +768,25 @@ export async function createCloudFixture(
     defaultBranch,
     baselineSha,
 
-    async assertCleanSlate() {
-      const findings = await collectLeakedState({
-        commands,
-        repository,
-        defaultBranch,
-        baselineSha,
-        environmentName,
-        expectedAppName,
-        roleAssignmentScopes:
-          ownsInfrastructure ? roleAssignmentScopes : undefined,
-        statePackage
-      });
-      if (findings.length === 0) return;
-      throw new Error(
-        "Leaked state from a previous run, not a product regression: " +
-          `the create-environment journey for ${repository} must start with none of the ` +
-          "artifacts the product is responsible for creating, but found:\n" +
-          findings.map((finding) => `  - ${finding}`).join("\n") +
-          "\nReclaim it before re-running; see the cloud E2E runbook."
-      );
+    async prepareCleanSlate() {
+      const findings = [
+        ...(await collectAzureLeakedState({
+          commands,
+          expectedAppName,
+          roleAssignmentScopes:
+            ownsInfrastructure ? roleAssignmentScopes : undefined
+        })),
+        ...(await collectGitHubLeakedState(githubFixture, githubRunState))
+      ];
+      if (findings.length > 0)
+        throw new Error(
+          "Leaked state from a previous run, not a product regression: " +
+            `the create-environment journey for ${repository} must start with none of the ` +
+            "artifacts the product is responsible for creating, but found:\n" +
+            findings.map((finding) => `  - ${finding}`).join("\n") +
+            "\nReclaim it before re-running; see the cloud E2E runbook."
+        );
+      await moveDefaultBranchToBaseline(githubFixture);
     },
 
     async assertAppRegistrationExists() {
@@ -901,6 +910,7 @@ export async function createCloudFixture(
           "Refusing to assert an empty role-assignment inventory."
         );
       let missing = [...expected];
+      let observedInventory = false;
       await pollForValue({
         ports,
         timeoutMs: assertionTimeoutMs,
@@ -912,6 +922,7 @@ export async function createCloudFixture(
             remainingMs,
             ports.now
           );
+          observedInventory = true;
           missing = expected.filter(
             (wanted) =>
               !current.some(
@@ -927,7 +938,9 @@ export async function createCloudFixture(
         },
         timeoutMessage: () =>
           `Timed out after ${assertionTimeoutMs}ms waiting for the exact role assignments observed during creation to survive; ` +
-          `missing ${missing.map((assignment) => assignment.id).join(", ")}.`
+          (observedInventory ?
+            `missing ${missing.map((assignment) => assignment.id).join(", ")} in the last completed scope inventory.`
+          : `no complete scope inventory was returned; unconfirmed ${missing.map((assignment) => assignment.id).join(", ")}.`)
       });
     },
 
@@ -990,14 +1003,14 @@ export async function createCloudFixture(
       let found: AppRegistrationRecord[] = [];
       await pollForValue({
         ports,
-        timeoutMs: assertionTimeoutMs,
+        timeoutMs: entraAppDeletionTimeoutMs,
         intervalMs: assertionPollIntervalMs,
         probe: async () => {
           found = [...(await listAppRegistrations(commands, expectedAppName))];
           return found.length === 0 ? true : undefined;
         },
         timeoutMessage: () =>
-          `Timed out after ${assertionTimeoutMs}ms waiting for app registration "${expectedAppName}" to be ` +
+          `Timed out after ${entraAppDeletionTimeoutMs}ms waiting for app registration "${expectedAppName}" to be ` +
           `deleted; ${found.length} still exist(s) (${found
             .map((app) => app.appId)
             .join(", ")}).`
@@ -1122,6 +1135,18 @@ export async function createCloudFixture(
       );
     },
 
+    registerNamespaceCleanupTarget(namespace) {
+      const target = requireValue(
+        namespace,
+        "A namespace is required to register namespace cleanup."
+      );
+      if (target !== FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE)
+        throw new Error(
+          `Namespace cleanup is restricted to the fixture-owned namespace ${FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE}.`
+        );
+      namespaceCleanupTargets.add(target);
+    },
+
     recordApplicationDeletionSucceeded(application, namespace) {
       fixture.registerApplicationCleanupTarget(application, namespace);
       const target = applicationCleanupTargets.get(
@@ -1194,21 +1219,24 @@ export async function createCloudFixture(
       });
     },
 
-    async reclaimLeakedProductArtifacts() {
-      const reclaimed: string[] = [];
-      const failures: string[] = [];
+    async registerProbeEnvironmentCleanupTarget(name) {
+      await requireProbeEnvironmentAbsent(githubFixture, githubRunState, name);
+      probeEnvironmentCleanupTargets.add(name);
+    },
 
-      const attempt = async (
-        label: string,
-        run: () => Promise<void>
-      ): Promise<void> => {
-        try {
-          await run();
-          reclaimed.push(label);
-        } catch (error) {
-          failures.push(`${label}: ${describeError(error)}`);
-        }
-      };
+    async reclaimLeakedProductArtifacts() {
+      const ledger: ReclaimLedger = { reclaimed: [], failures: [] };
+      const { reclaimed, failures } = ledger;
+      const attempt = (label: string, run: () => Promise<void>) =>
+        attemptReclaim(ledger, label, run);
+
+      for (const name of probeEnvironmentCleanupTargets)
+        await reclaimGitHubEnvironment(
+          ledger,
+          githubFixture,
+          name,
+          `probe GitHub environment ${name}`
+        );
 
       const applicationFailureStart = failures.length;
       for (const target of applicationCleanupTargets.values()) {
@@ -1298,6 +1326,49 @@ export async function createCloudFixture(
             });
           }
         );
+
+      for (const namespace of namespaceCleanupTargets)
+        await attempt(`Kubernetes namespace ${namespace}`, async () => {
+          const kubeconfig = await clusterKubeconfig(assertionTimeoutMs);
+          const deleteResult = await commands.runKubectl(
+            [
+              "--kubeconfig",
+              kubeconfig,
+              "delete",
+              "namespace",
+              namespace,
+              "--ignore-not-found=true",
+              "--wait=false"
+            ],
+            assertionTimeoutMs
+          );
+          expectSuccess(deleteResult, `kubectl delete namespace ${namespace}`);
+          await pollForValue({
+            ports,
+            timeoutMs: FIXTURE_NAMESPACE_DELETION_TIMEOUT_MS,
+            intervalMs: assertionPollIntervalMs,
+            probe: async (remainingMs) => {
+              const context = `kubectl get namespace ${namespace}`;
+              const result = await commands.runKubectl(
+                [
+                  "--kubeconfig",
+                  kubeconfig,
+                  "get",
+                  "namespace",
+                  namespace,
+                  "--output",
+                  "name"
+                ],
+                remainingMs
+              );
+              if (result.code === 0) return undefined;
+              if (isMissingNamespace(result)) return true;
+              throw new CloudCommandError(context, result);
+            },
+            timeoutMessage: () =>
+              `Timed out after ${FIXTURE_NAMESPACE_DELETION_TIMEOUT_MS}ms waiting for Kubernetes namespace ${namespace} to be removed.`
+          });
+        });
 
       if (applicationDeletionFailed)
         throw new Error(
@@ -1431,56 +1502,69 @@ export async function createCloudFixture(
           continue;
         }
         await attempt(`app registration ${app.appId}`, async () => {
-          const objectIdDeletion = await commands.runAz([
-            "ad",
-            "app",
-            "delete",
-            "--id",
-            app.objectId,
-            "--output",
-            "none"
-          ]);
-          const objectIdNotFound = isAzureResourceNotFound(objectIdDeletion);
-          if (!objectIdNotFound)
-            expectSuccess(objectIdDeletion, `az ad app delete ${app.objectId}`);
-          if (objectIdNotFound) {
-            const appIdDeletion = await commands.runAz([
-              "ad",
-              "app",
-              "delete",
-              "--id",
-              app.appId,
-              "--output",
-              "none"
-            ]);
-            if (!isAzureResourceNotFound(appIdDeletion))
-              expectSuccess(appIdDeletion, `az ad app delete ${app.appId}`);
-          }
-          // Neither a zero exit nor a not-found is proof the object is gone.
-          // A run reported this step reclaimed while the app registration was
-          // still live and absent from Entra's deleted items, which wedged the
-          // next run's clean-slate check. Entra also deletes asynchronously,
-          // so confirm absence the same way the workload step does rather than
-          // trusting the command that claimed to have done it.
-          let survivors: readonly string[] = [app.appId];
+          const applicationUrl =
+            `https://graph.microsoft.com/v1.0/applications/` +
+            encodeURIComponent(app.objectId);
+          // Once Graph accepts a DELETE, only poll. Under
+          // Application.ReadWrite.OwnedBy, a repeat DELETE that reaches the
+          // soft-deleted object answers 403 Authorization_RequestDenied,
+          // because ownership can no longer be proven (#974).
+          let deletionAccepted = false;
           await pollForValue({
             ports,
-            timeoutMs: assertionTimeoutMs,
+            timeoutMs: entraAppDeletionTimeoutMs,
             intervalMs: assertionPollIntervalMs,
-            probe: async () => {
-              const remaining = await listAppRegistrations(
-                commands,
-                expectedAppName
+            probe: async (remainingMs) => {
+              const deadline = ports.now().getTime() + remainingMs;
+              if (!deletionAccepted) {
+                const deletion = await commands.runAz(
+                  [
+                    "rest",
+                    "--method",
+                    "DELETE",
+                    "--url",
+                    applicationUrl,
+                    "--output",
+                    "none"
+                  ],
+                  remainingCommandTimeout(
+                    deadline,
+                    ports.now,
+                    `DELETE application ${app.objectId}`
+                  )
+                );
+                if (!isAzureResourceNotFound(deletion)) {
+                  expectSuccess(
+                    deletion,
+                    `az rest DELETE application ${app.objectId}`
+                  );
+                  deletionAccepted = true;
+                }
+              }
+
+              const lookup = await commands.runAz(
+                [
+                  "rest",
+                  "--method",
+                  "GET",
+                  "--url",
+                  applicationUrl,
+                  "--output",
+                  "none"
+                ],
+                remainingCommandTimeout(
+                  deadline,
+                  ports.now,
+                  `GET application ${app.objectId}`
+                )
               );
-              survivors = remaining
-                .filter((candidate) => candidate.objectId === app.objectId)
-                .map((candidate) => candidate.appId);
-              return survivors.length === 0 ? true : undefined;
+              if (isExactGraphObjectNotFound(lookup)) return true;
+              expectSuccess(lookup, `az rest GET application ${app.objectId}`);
+              return undefined;
             },
             timeoutMessage: () =>
-              `az ad app delete ${app.objectId} ` +
-              `${objectIdNotFound ? `reported the object id was already absent and the client-id retry did not remove it` : "succeeded"}, ` +
-              `but app registration ${survivors.join(", ")} was still listed after ${assertionTimeoutMs}ms.`
+              `App registration ${app.appId} (object ${app.objectId}) remained directly queryable through ` +
+              `Microsoft Graph after ${entraAppDeletionTimeoutMs}ms of exact-object deletion attempts.`
           });
         });
       }
@@ -1515,212 +1599,7 @@ export async function createCloudFixture(
         });
       }
 
-      // A deployment record names the environment it deployed to, but outlives
-      // it. Deleting the environment while its records are still present
-      // strands them behind a name nothing will ever match again, so track
-      // whether this step actually cleared them and hold the environment back
-      // if it did not.
-      const failureCountBeforeDeploymentRecords = failures.length;
-      const deploymentRecords = await listDeploymentRecordIds(
-        commands,
-        repository,
-        environmentName
-      ).catch((error: unknown) => {
-        failures.push(
-          `probe GitHub deployment records for ${environmentName}: ${describeError(error)}`
-        );
-        return null;
-      });
-      if (deploymentRecords && deploymentRecords.length > 0)
-        await attempt(
-          `${deploymentRecords.length} GitHub deployment record(s) for ${environmentName}`,
-          async () => {
-            for (const id of deploymentRecords) {
-              // GitHub refuses to delete a deployment that is still active,
-              // and a record whose job never reported a status is active by
-              // default.
-              expectSuccess(
-                await commands.runGh([
-                  "api",
-                  "--method",
-                  "POST",
-                  `repos/${repository}/deployments/${id}/statuses`,
-                  "-f",
-                  "state=inactive"
-                ]),
-                `gh api POST deployments/${id}/statuses`
-              );
-              expectSuccess(
-                await commands.runGh([
-                  "api",
-                  "--method",
-                  "DELETE",
-                  `repos/${repository}/deployments/${id}`
-                ]),
-                `gh api DELETE deployments/${id}`
-              );
-            }
-          }
-        );
-
-      if (failures.length !== failureCountBeforeDeploymentRecords)
-        failures.push(
-          `preserve GitHub environment ${environmentName}: its deployment records could not be ` +
-            "reclaimed, and deleting the environment now would strand them behind a name nothing " +
-            "will match again"
-        );
-      else {
-        const environment = await commands.runGh([
-          "api",
-          `repos/${repository}/environments/${environmentName}`
-        ]);
-        if (environment.code === 0)
-          await attempt(`GitHub environment ${environmentName}`, async () => {
-            expectSuccess(
-              await commands.runGh([
-                "api",
-                "--method",
-                "DELETE",
-                `repos/${repository}/environments/${environmentName}`
-              ]),
-              `gh api DELETE environments/${environmentName}`
-            );
-          });
-        else if (!isGitHubApiNotFound(environment))
-          failures.push(
-            `probe GitHub environment ${environmentName}: gh exited ${environment.code}: ${(
-              environment.stderr || environment.stdout
-            ).trim()}`
-          );
-      }
-
-      const packageRecord = await readStatePackage(
-        commands,
-        repository,
-        statePackage
-      ).catch((error: unknown) => {
-        failures.push(
-          `probe GHCR state package ${statePackage}: ${describeError(error)}`
-        );
-        return null;
-      });
-      if (packageRecord) {
-        const packageSafetyError = validateStatePackageForDeletion(
-          packageRecord,
-          repository
-        );
-        if (packageSafetyError) {
-          failures.push(
-            `refuse GHCR state package ${statePackage}: ${packageSafetyError}`
-          );
-        } else {
-          await attempt(`GHCR state package ${statePackage}`, async () => {
-            const deletion = await commands.runGhPackage([
-              "api",
-              "--method",
-              "DELETE",
-              packageRecord.apiPath
-            ]);
-            if (isGitHubApiNotFound(deletion)) {
-              const remaining = await readStatePackage(
-                commands,
-                repository,
-                statePackage
-              );
-              if (remaining)
-                throw new Error(
-                  `gh api DELETE ${packageRecord.apiPath} returned HTTP 404, but the package is still readable. ` +
-                    "The package credential does not have effective delete access."
-                );
-              return;
-            }
-            expectSuccess(deletion, `gh api DELETE ${packageRecord.apiPath}`);
-          });
-        }
-      }
-
-      // Close pull requests before removing their head branches so cleanup does
-      // not rely on GitHub implicitly changing pull-request state.
-      const pulls = await listOpenPullRequests(commands, repository).catch(
-        (error: unknown) => {
-          failures.push(`list open pull requests: ${describeError(error)}`);
-          return [] as OpenPullRequest[];
-        }
-      );
-      for (const pull of pulls.filter((candidate) =>
-        candidate.headRef.startsWith(WORKFLOW_FALLBACK_BRANCH_PREFIX)
-      ))
-        await attempt(`pull request #${pull.number}`, async () => {
-          expectSuccess(
-            await commands.runGh([
-              "api",
-              "--method",
-              "PATCH",
-              `repos/${repository}/pulls/${pull.number}`,
-              "-f",
-              "state=closed"
-            ]),
-            `gh api PATCH pulls/${pull.number}`
-          );
-        });
-
-      // A leaked `radius/setup-*` branch poisons the next run's clean slate the
-      // same way a leaked Entra application does.
-      const branches = await listWorkflowFallbackBranches(
-        commands,
-        repository
-      ).catch((error: unknown) => {
-        failures.push(
-          `list workflow fallback branches: ${describeError(error)}`
-        );
-        return [] as string[];
-      });
-      for (const branch of branches)
-        await attempt(`branch ${branch}`, async () => {
-          expectSuccess(
-            await commands.runGh([
-              "api",
-              "--method",
-              "DELETE",
-              `repos/${repository}/git/refs/heads/${branch}`
-            ]),
-            `gh api DELETE refs/heads/${branch}`
-          );
-        });
-
-      // The generated workflows are recovery inputs for every retained
-      // environment. Resetting the branch after an earlier cleanup failure
-      // removes the only workflow scheduled cleanup can dispatch, permanently
-      // deadlocking the fixture behind its own fail-closed preservation.
-      if (failures.length === 0) {
-        const head = await readDefaultBranchSha(
-          commands,
-          repository,
-          defaultBranch
-        ).catch((error: unknown) => {
-          failures.push(`read ${defaultBranch} head: ${describeError(error)}`);
-          return null;
-        });
-        if (head !== null && !sameSha(head, baselineSha))
-          await attempt(
-            `${defaultBranch} reset to ${baselineSha}`,
-            async () => {
-              expectSuccess(
-                await commands.runGh([
-                  "api",
-                  "--method",
-                  "PATCH",
-                  `repos/${repository}/git/refs/heads/${defaultBranch}`,
-                  "-f",
-                  `sha=${baselineSha}`,
-                  "-F",
-                  "force=true"
-                ]),
-                `gh api PATCH refs/heads/${defaultBranch}`
-              );
-            }
-          );
-      }
+      await reclaimGitHubRunState(ledger, githubFixture, githubRunState);
 
       if (failures.length > 0)
         throw new Error(
@@ -1748,41 +1627,16 @@ export async function createCloudFixture(
   return fixture;
 }
 
-async function unwindAll(steps: UnwindStep[]): Promise<string[]> {
-  const failures: string[] = [];
-  // Reverse order, and every step is attempted even after one fails: stopping
-  // at the first failure is how a subscription accumulates orphaned clusters.
-  for (let step = steps.pop(); step !== undefined; step = steps.pop()) {
-    try {
-      await step.run();
-    } catch (error) {
-      failures.push(`${step.describe}: ${describeError(error)}`);
-    }
-  }
-  return failures;
-}
-
 interface LeakProbeInput {
   readonly commands: CloudCommandPort;
-  readonly repository: string;
-  readonly defaultBranch: string;
-  readonly baselineSha: string;
-  readonly environmentName: string;
   readonly expectedAppName: string;
   readonly roleAssignmentScopes?: readonly string[];
-  readonly statePackage: string;
 }
 
 interface RoleAssignment {
   readonly principalId: string;
   readonly roleDefinitionName: string;
   readonly scope: string;
-}
-
-interface StatePackageRecord {
-  readonly apiPath: string;
-  readonly visibility: string;
-  readonly linkedRepository: string;
 }
 
 interface PollForValueOptions<T> {
@@ -1837,8 +1691,10 @@ function remainingCommandTimeout(
   return remaining;
 }
 
-async function collectLeakedState(input: LeakProbeInput): Promise<string[]> {
-  const { commands, repository } = input;
+async function collectAzureLeakedState(
+  input: LeakProbeInput
+): Promise<string[]> {
+  const { commands } = input;
   const findings: string[] = [];
 
   const apps = await listAppRegistrations(commands, input.expectedAppName);
@@ -1879,174 +1735,7 @@ async function collectLeakedState(input: LeakProbeInput): Promise<string[]> {
       );
   }
 
-  const environment = await commands.runGh([
-    "api",
-    `repos/${repository}/environments/${input.environmentName}`
-  ]);
-  if (environment.code === 0)
-    findings.push(
-      `GitHub environment "${input.environmentName}" in ${repository}`
-    );
-  else if (!isGitHubApiNotFound(environment))
-    throw new Error(
-      `Could not probe GitHub environment "${input.environmentName}" in ${repository}: ` +
-        `gh exited ${environment.code}: ${(environment.stderr || environment.stdout).trim()}`
-    );
-
-  const statePackage = await readStatePackage(
-    commands,
-    repository,
-    input.statePackage
-  );
-  if (statePackage)
-    findings.push(
-      `GHCR state package "${input.statePackage}" (${statePackage.visibility || "unknown"} visibility, linked to ` +
-        `"${statePackage.linkedRepository || "(no repository)"}")`
-    );
-
-  const head = await readDefaultBranchSha(
-    commands,
-    repository,
-    input.defaultBranch
-  );
-  if (!sameSha(head, input.baselineSha))
-    findings.push(
-      `${repository}@${input.defaultBranch} is at ${head}, not the pinned baseline ${input.baselineSha} ` +
-        "(a previous run committed workflow files to the default branch)"
-    );
-
-  // The product only commits to the default branch when its token carries
-  // `workflow` scope. Without it, it opens a pull request from a
-  // `radius/setup-*` branch instead, which leaves the default branch pristine —
-  // so the branch and pull request probes below are the only thing standing
-  // between that path and a silently green clean slate.
-  for (const branch of await listWorkflowFallbackBranches(commands, repository))
-    findings.push(`workflow fallback branch "${branch}" in ${repository}`);
-
-  for (const pull of await listOpenPullRequests(commands, repository))
-    findings.push(
-      `open pull request #${pull.number} ("${pull.title}", head "${pull.headRef}") in ${repository}`
-    );
-
   return findings;
-}
-
-async function readStatePackage(
-  commands: CloudCommandPort,
-  repository: string,
-  registry: string
-): Promise<StatePackageRecord | null> {
-  const owner = repository.slice(0, repository.indexOf("/"));
-  const packageName = registry.slice(registry.lastIndexOf("/") + 1);
-
-  const ownerType = expectSuccess(
-    await commands.runGhPackage(["api", `users/${owner}`, "--jq", ".type"]),
-    `gh api read account type for ${owner}`
-  ).stdout.trim();
-  const scope =
-    ownerType === "Organization" ? "orgs"
-    : ownerType === "User" ? "users"
-    : null;
-  if (!scope)
-    throw new Error(
-      `GitHub account "${owner}" returned unsupported type "${ownerType || "(empty)"}".`
-    );
-
-  const apiPath = `${scope}/${owner}/packages/container/${encodeURIComponent(packageName)}`;
-  const result = await commands.runGhPackage(["api", apiPath]);
-  if (isGitHubApiNotFound(result)) return null;
-  expectSuccess(result, `gh api read GHCR package ${registry}`);
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(result.stdout);
-  } catch (error) {
-    throw new Error(
-      `gh api read GHCR package ${registry} returned invalid JSON: ${describeError(error)}`,
-      { cause: error }
-    );
-  }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload))
-    throw new Error(
-      `gh api read GHCR package ${registry} returned a non-object response.`
-    );
-  const record = payload as Record<string, unknown>;
-  const linkedRepository =
-    (
-      record.repository &&
-      typeof record.repository === "object" &&
-      !Array.isArray(record.repository) &&
-      typeof (record.repository as Record<string, unknown>).full_name ===
-        "string"
-    ) ?
-      String((record.repository as Record<string, unknown>).full_name).trim()
-    : "";
-  return {
-    apiPath,
-    visibility:
-      typeof record.visibility === "string" ? record.visibility.trim() : "",
-    linkedRepository
-  };
-}
-
-function validateStatePackageForDeletion(
-  statePackage: StatePackageRecord,
-  repository: string
-): string | null {
-  if (
-    statePackage.visibility !== "private" &&
-    statePackage.visibility !== "internal"
-  )
-    return `visibility is "${statePackage.visibility || "unknown"}", not private or internal`;
-  if (!statePackage.linkedRepository)
-    return (
-      "it is not linked to a repository, so its provenance cannot be proven " +
-      `(expected "${repository}")`
-    );
-  if (statePackage.linkedRepository.toLowerCase() !== repository.toLowerCase())
-    return `it is linked to "${statePackage.linkedRepository}", not "${repository}"`;
-  return null;
-}
-
-// Deleting a GitHub Environment leaves its deployment records behind: the two
-// are linked by environment *name*, so the records outlive it. The extension
-// never deletes one, because to the product a deployment record is history
-// rather than a resource it owns, so the suite that caused them has to.
-async function listDeploymentRecordIds(
-  commands: CloudCommandPort,
-  repository: string,
-  environmentName: string
-): Promise<number[]> {
-  const context = `gh api repos/${repository}/deployments?environment=${environmentName}`;
-  // Paginated: a run creates a deployment record per deploy, and an
-  // environment can accumulate more than one page of them. Stopping at the
-  // first page would report success while stranding the rest.
-  const result = await commands.runGh([
-    "api",
-    "--paginate",
-    "--slurp",
-    `repos/${repository}/deployments?environment=${environmentName}&per_page=100`
-  ]);
-  expectSuccess(result, context);
-  if (!result.stdout.trim())
-    throw new Error(`${context} returned an empty response instead of JSON.`);
-  const pages = parseJsonArray(result, context);
-  const entries = pages.flatMap((page, index) => {
-    if (!Array.isArray(page))
-      throw new Error(
-        `${context} returned page ${index} with JSON type "${typeof page}" where an array was expected.`
-      );
-    return page;
-  });
-  return entries.map((entry, index) => {
-    const record = asRecord(entry, context, index);
-    const id = record.id;
-    if (typeof id !== "number" || !Number.isInteger(id))
-      throw new Error(
-        `${context} returned an entry at index ${index} with no usable numeric "id".`
-      );
-    return id;
-  });
 }
 
 async function listAppRegistrations(
@@ -2158,6 +1847,9 @@ async function listRoleAssignmentRecords(
         "list",
         "--scope",
         scope,
+        // Only principal IDs are used; name resolution adds an unrelated Graph read.
+        "--fill-principal-name",
+        "false",
         "--query",
         "[].{id:id,principalId:principalId,roleDefinitionName:roleDefinitionName,scope:scope}",
         "-o",
@@ -2251,141 +1943,14 @@ async function listRoleAssignmentsAtScopes(
   return [...byId.values()];
 }
 
-async function listWorkflowFallbackBranches(
-  commands: CloudCommandPort,
-  repository: string
-): Promise<string[]> {
-  const context = `gh api matching-refs ${WORKFLOW_FALLBACK_BRANCH_PREFIX} in ${repository}`;
-  // `matching-refs` answers 200 with an empty array when nothing matches, so
-  // there is no not-found case to disambiguate here.
-  const entries = parseJsonArray(
-    await commands.runGh([
-      "api",
-      `repos/${repository}/git/matching-refs/heads/${WORKFLOW_FALLBACK_BRANCH_PREFIX}`
-    ]),
-    context
-  );
-  return entries.map((entry, index) =>
-    requireString(
-      asRecord(entry, context, index).ref,
-      "ref",
-      context,
-      index
-    ).replace(/^refs\/heads\//, "")
-  );
-}
-
-interface OpenPullRequest {
-  readonly number: number;
-  readonly title: string;
-  readonly headRef: string;
-}
-
-async function listOpenPullRequests(
-  commands: CloudCommandPort,
-  repository: string
-): Promise<OpenPullRequest[]> {
-  const context = `gh api open pull requests in ${repository}`;
-  const result = await commands.runGh([
-    "api",
-    "--paginate",
-    "--slurp",
-    `repos/${repository}/pulls?state=open&per_page=100`
-  ]);
-  expectSuccess(result, context);
-  if (!result.stdout.trim())
-    throw new Error(`${context} returned an empty response instead of JSON.`);
-  const pages = parseJsonArray(result, context);
-  const entries = pages.flatMap((page, index) => {
-    if (!Array.isArray(page))
-      throw new Error(
-        `${context} returned page ${index} with JSON type "${typeof page}" where an array was expected.`
-      );
-    return page;
-  });
-  return entries.map((entry, index) => {
-    const record = asRecord(entry, context, index);
-    const head = asRecord(record.head ?? {}, context, index);
-    return {
-      number: requirePositiveInteger(record.number, "number", context, index),
-      title: typeof record.title === "string" ? record.title : "(untitled)",
-      headRef: typeof head.ref === "string" ? head.ref : "(unknown)"
-    };
-  });
-}
-
-async function readDefaultBranchSha(
-  commands: CloudCommandPort,
-  repository: string,
-  branch: string
-): Promise<string> {
-  const result = expectSuccess(
-    await commands.runGh([
-      "api",
-      `repos/${repository}/commits/${branch}`,
-      "--jq",
-      ".sha"
-    ]),
-    `gh api commits/${branch} in ${repository}`
-  );
-  const sha = result.stdout.trim();
-  if (!sha)
-    throw new Error(
-      `gh api commits/${branch} in ${repository} returned no commit SHA.`
-    );
-  return sha;
-}
-
-function sameSha(left: string, right: string): boolean {
-  return left.trim().toLowerCase() === right.trim().toLowerCase();
-}
-
 function isMissingNamespace(result: CloudCommandResult): boolean {
   return /namespaces? "[^"]*" not found/i.test(
     `${result.stderr}\n${result.stdout}`
   );
 }
 
-function asRecord(
-  value: unknown,
-  context: string,
-  index: number
-): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error(
-      `${context} returned a non-object entry at index ${index}; cannot read the result.`
-    );
-  return value as Record<string, unknown>;
-}
-
-function requireString(
-  value: unknown,
-  field: string,
-  context: string,
-  index: number
-): string {
-  if (typeof value !== "string" || value.trim() === "")
-    throw new Error(
-      `${context} returned an entry at index ${index} with no usable "${field}".`
-    );
-  return value;
-}
-
 function requireValue(value: string, message: string): string {
   if (!value || !value.trim()) throw new Error(message);
-  return value;
-}
-
-function requirePositiveInteger(
-  value: unknown,
-  field: string,
-  context: string,
-  index: number
-): number {
-  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0)
-    throw new Error(
-      `${context} returned an entry at index ${index} with no usable "${field}".`
-    );
   return value;
 }
 

@@ -1,3 +1,10 @@
+import {
+  assertSetupExecutionActive,
+  isAwsRoleName,
+  parseAwsRoleArn,
+  runSetupCoordinator,
+  type SetupCoordinatorPorts
+} from "@radius-project/core";
 import type { SelectedGhExecutor } from "../../gh.js";
 import { unresolvedProviderMutations } from "../../operations.js";
 import {
@@ -6,7 +13,6 @@ import {
 } from "../../remediation-reference.js";
 import {
   ensureGitHubEnvironment,
-  GitHubEnvironmentEnsureCancelled,
   GitHubEnvironmentEnsureError,
   readEnsuredGitHubEnvironment
 } from "./github-environment.js";
@@ -15,6 +21,11 @@ import {
   recordProviderReconciliationFailure
 } from "./provider-mutation-recovery.js";
 import type { GitHubEnvironmentReadResult } from "./github-environment.js";
+import {
+  copySetupRequest,
+  setupStageResult,
+  type SetupServices
+} from "./setup-outcome.js";
 
 export interface EnvironmentOperationRecord {
   operationId: string;
@@ -25,6 +36,7 @@ export interface EnvironmentOperationRecord {
   endedAt?: unknown;
   currentStage?: string | null;
   context?: Record<string, unknown>;
+  steps?: ReadonlyArray<{ readonly label?: unknown }>;
   request?: unknown;
   resumeRequest?: unknown;
   setupArtifacts: {
@@ -45,9 +57,11 @@ export interface EnvironmentOperationRequest {
 }
 
 export interface EnvironmentOperationWorkflowDependencies {
+  isStopped(): boolean;
   preflightRepoAdmin(
     repo: string,
-    executor: SelectedGhExecutor
+    executor: SelectedGhExecutor,
+    assertActive?: () => void
   ): Promise<string>;
   guardStopBoundary(
     operation: EnvironmentOperationRecord,
@@ -101,10 +115,28 @@ export interface EnvironmentOperationWorkflowDependencies {
     executor: SelectedGhExecutor
   ): Promise<void>;
   getOperation(operationId: string): EnvironmentOperationRecord | undefined;
-  postInternal(
-    pathname: string,
-    data: unknown
-  ): Promise<Record<string, unknown> | null>;
+  setupServices: SetupServices;
+  // AWS only: prepare the deploy identity under `Authorize deploy identity`
+  // and answer the role ARN the GitHub environment records.
+  setupAwsDeployIdentity(
+    operation: EnvironmentOperationRecord,
+    request: Record<string, unknown>,
+    executor: SelectedGhExecutor
+  ): Promise<
+    | {
+        ok: true;
+        roleArn: string;
+        subjects: readonly string[];
+        appBoundaryArn: string;
+      }
+    | { ok: false; status: number; error: string; code: string }
+    | { ok: false; stopped: true }
+  >;
+  // AWS only: release the deploy identity lock setup took. Never throws.
+  releaseAwsDeployIdentity(
+    operation: EnvironmentOperationRecord
+  ): Promise<void>;
+  instanceId?: string;
   now(): number;
 }
 
@@ -117,13 +149,40 @@ function record(value: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value));
 }
 
-function requestFrom(
-  operation: EnvironmentOperationRecord
-): EnvironmentOperationRequest {
-  return record(
-    operation.request === undefined ?
-      operation.resumeRequest
-    : operation.request
+// AWS CLI session failures: the person signs in again, or fixes the CLI, and
+// the same request then works. None says anything about a GitHub write.
+const AWS_SESSION_FAILURES: ReadonlySet<string> = new Set([
+  "aws-cli-login-required",
+  "aws-verification-failed",
+  "aws-identity-invalid",
+  "aws-account-mismatch",
+  "aws-cli-unsupported"
+]);
+
+/**
+ * Keep reconciling a restarted setup whose AWS sign-in failed.
+ *
+ * Every AWS resume authorizes first, so after a restart a sign-in failure can
+ * come before the writes the earlier run left unsettled are read. Charged to
+ * one of them, it would use up that write's retries and end the setup. It is
+ * reported once instead, and the throw leaves those writes unsettled, so the
+ * runtime tries again until the person signs in.
+ */
+async function waitForAwsSignIn(
+  operation: EnvironmentOperationRecord,
+  dependencies: EnvironmentOperationWorkflowDependencies,
+  error: unknown
+): Promise<never> {
+  const message = String(record(error).message || "AWS sign-in failed.");
+  // Saved without its "⚠️ " prefix, which is how a later try finds it.
+  const step = `Radius could not sign in to AWS to check the interrupted setup. ${message} Sign in again, and Radius continues on its own.`;
+  if (!operation.steps?.some((entry) => entry.label === step)) {
+    dependencies.addLegacyStep(operation, `⚠️ ${step}`);
+    await dependencies.persistProviderMutation();
+  }
+  throw new ProviderMutationRecoveryError(
+    message,
+    "provider-mutation-outcome-unknown"
   );
 }
 
@@ -133,13 +192,19 @@ async function failResolution(
   dependencies: EnvironmentOperationWorkflowDependencies,
   error: unknown
 ): Promise<{ shouldMonitor: false }> {
+  assertSetupExecutionActive(dependencies.isStopped);
   const unresolvedMutation = unresolvedProviderMutations(operation)[0];
   if (unresolvedMutation) {
+    // A stage failure is a plain record, which would read as
+    // "[object Object]" in the saved evidence.
+    const message = record(error).message;
     return recordProviderReconciliationFailure(
       operation,
       unresolvedMutation,
       dependencies.persistProviderMutation,
-      error
+      !(error instanceof Error) && typeof message === "string" && message ?
+        new Error(message)
+      : error
     );
   }
   const ensureError =
@@ -178,263 +243,240 @@ async function failResolution(
   return { shouldMonitor: false };
 }
 
+// Why an AWS setup cannot reuse this GitHub environment, or null when it can.
+// The deploy workflow checks Azure first, so an AWS setup on top of Azure
+// variables would keep deploying to Azure. Fails closed when the variables
+// cannot be read.
+export async function awsEnvironmentConflict(
+  repo: string,
+  environment: string,
+  executor: SelectedGhExecutor,
+  dependencies: Pick<EnvironmentOperationWorkflowDependencies, "readGitHubJson">
+): Promise<{ status: number; message: string; code: string } | null> {
+  const result = await dependencies.readGitHubJson(
+    `/repos/${repo}/environments/${encodeURIComponent(environment)}/variables?per_page=100`,
+    executor
+  );
+  if (!result.ok) {
+    return {
+      status: 502,
+      message: `Radius could not read the variables of GitHub environment "${environment}" to confirm it is not set up for Azure. Nothing was changed in AWS. Retry setup.`,
+      code: "github-environment-variables-unreadable"
+    };
+  }
+  const variables = record(result.json).variables;
+  const names =
+    Array.isArray(variables) ?
+      variables.map((variable) => record(variable).name)
+    : [];
+  if (!names.includes("AZURE_CLIENT_ID")) return null;
+  return {
+    status: 409,
+    message: `GitHub environment "${environment}" is already set up for Azure. Radius did not change it or anything in AWS. Choose a different environment name, or delete the Azure environment first.`,
+    code: "github-environment-provider-conflict"
+  };
+}
+
+export function createSetupCoordinatorPorts(
+  operation: EnvironmentOperationRecord,
+  executor: SelectedGhExecutor,
+  dependencies: EnvironmentOperationWorkflowDependencies
+): SetupCoordinatorPorts {
+  let preflightFailure: unknown;
+  return {
+    operation: () => operation,
+    currentOperation: () => dependencies.getOperation(operation.operationId),
+    unresolved: () => unresolvedProviderMutations(operation),
+    preflightRepository: async () => {
+      const message = await dependencies.preflightRepoAdmin(
+        operation.repo,
+        executor,
+        () => assertSetupExecutionActive(dependencies.isStopped)
+      );
+      if (!message) return true;
+      preflightFailure = {
+        status: 403,
+        message,
+        code: "repo-admin-required"
+      };
+      return false;
+    },
+    preflightPackages: async () => {
+      const result =
+        await dependencies.preflightGhcrPackageWriteAccess(executor);
+      if (result.ok) return true;
+      preflightFailure = {
+        status: result.status,
+        message: result.error,
+        code: result.code,
+        remediation: remediationReference(result.remediation)
+      };
+      return false;
+    },
+    stopBoundary: (boundary) =>
+      dependencies.guardStopBoundary(operation, boundary),
+    readEnsuredEnvironment: (name) =>
+      readEnsuredGitHubEnvironment(operation, operation.repo, name),
+    ensureEnvironment: (beforeCreate) =>
+      ensureGitHubEnvironment({
+        repo: operation.repo,
+        requestedName: operation.environment,
+        readGitHubJson: (path) => dependencies.readGitHubJson(path, executor),
+        runGh: (args) => executor.run(args),
+        now: dependencies.now,
+        mutationRecovery: {
+          isStopped: dependencies.isStopped,
+          operation,
+          persist: dependencies.persistProviderMutation
+        },
+        beforeCreate
+      }),
+    setCanonicalEnvironment: (name) =>
+      dependencies.setCanonicalEnvironment(operation, name),
+    recordEnvironment: (patch) =>
+      dependencies.recordGitHubEnvironment(operation, patch),
+    promoteCreatedEnvironment: (identity) =>
+      dependencies.promoteCreatedGitHubEnvironment(operation, identity),
+    report: (event) => {
+      switch (event.kind) {
+        case "environment-owned":
+          dependencies.addLegacyStep(
+            operation,
+            `✅ GitHub environment "${event.name}" created by this setup — Radius owns it and can remove it.`
+          );
+          return;
+        case "environment-unowned":
+          dependencies.addLegacyStep(
+            operation,
+            `ℹ️ Radius left GitHub environment "${event.name}" outside its cleanup scope. ${event.detail}`
+          );
+          return;
+        case "environment-resolved":
+          dependencies.addLegacyStep(
+            operation,
+            `✅ GitHub environment "${event.name}" resolved.`
+          );
+          return;
+        case "environment-canonicalized":
+          dependencies.addLegacyStep(
+            operation,
+            `✅ GitHub resolved requested environment "${event.requestedName}" as "${event.name}".`
+          );
+          return;
+      }
+    },
+    checkpoint: () => dependencies.persistEnvironmentResolution(operation),
+    finalizeFailure: async (failure) => {
+      if (
+        failure.kind === "aws-authorization" &&
+        AWS_SESSION_FAILURES.has(String(record(failure.error).code)) &&
+        unresolvedProviderMutations(operation).length > 0
+      ) {
+        assertSetupExecutionActive(dependencies.isStopped);
+        await waitForAwsSignIn(operation, dependencies, failure.error);
+      }
+      await failResolution(
+        operation,
+        executor,
+        dependencies,
+        "error" in failure ? failure.error : preflightFailure
+      );
+    },
+    reconcileFailure: (mutationId, error) => {
+      assertSetupExecutionActive(dependencies.isStopped);
+      const live = unresolvedProviderMutations(operation).find(
+        (mutation) => mutation.mutationId === mutationId
+      );
+      if (!live) throw error;
+      return recordProviderReconciliationFailure(
+        operation,
+        live,
+        dependencies.persistProviderMutation,
+        error
+      );
+    },
+    authorizeAzure: async (request) =>
+      setupStageResult(
+        await dependencies.setupServices.authorizeAzure(
+          copySetupRequest(request)
+        )
+      ),
+    authorizeAws: async ({ reused, ...request }) => {
+      if (
+        !isAwsRoleName(String(request.roleName || "")) &&
+        parseAwsRoleArn(String(request.existingRoleArn || "")) === null
+      ) {
+        return {
+          kind: "failed",
+          error: {
+            status: 400,
+            code: "invalid-aws-operation-input",
+            message:
+              "AWS setup requires a valid IAM role name or an existing role ARN. Start a new setup with roleName or existingRoleArn."
+          }
+        };
+      }
+      const conflict =
+        reused ?
+          await awsEnvironmentConflict(
+            operation.repo,
+            request.environment,
+            executor,
+            dependencies
+          )
+        : null;
+      if (conflict) return { kind: "failed", error: conflict };
+      const result = await dependencies.setupAwsDeployIdentity(
+        operation,
+        request,
+        executor
+      );
+      if ("stopped" in result) return { kind: "stopped" };
+      return result.ok ?
+          {
+            kind: "completed",
+            roleArn: result.roleArn,
+            trustSubjects: result.subjects,
+            appBoundaryArn: result.appBoundaryArn
+          }
+        : {
+            kind: "failed",
+            error: {
+              status: result.status,
+              message: result.error,
+              code: result.code
+            }
+          };
+    },
+    releaseAws: () => dependencies.releaseAwsDeployIdentity(operation),
+    configureEnvironment: async (request) =>
+      setupStageResult(
+        await dependencies.setupServices.configureEnvironment(
+          copySetupRequest(request),
+          dependencies.instanceId
+        )
+      ),
+    raiseReconciling: (stage, message) => {
+      throw new ProviderMutationRecoveryError(
+        String(
+          message ||
+            (stage === "azure" ?
+              "Azure setup is reconciling an uncertain provider mutation."
+            : "Environment setup is reconciling an uncertain provider mutation.")
+        ),
+        "provider-mutation-outcome-unknown"
+      );
+    }
+  };
+}
+
 export async function runEnvironmentOperationWorkflow(
   operation: EnvironmentOperationRecord,
   executor: SelectedGhExecutor,
   dependencies: EnvironmentOperationWorkflowDependencies
 ): Promise<{ shouldMonitor: boolean }> {
-  const outstandingProviderMutation =
-    unresolvedProviderMutations(operation)[0] ?? null;
-  const reconcilingProviderMutation = outstandingProviderMutation !== null;
-  if (!reconcilingProviderMutation) {
-    if (
-      !(await dependencies.guardStopBoundary(
-        operation,
-        "before-github-environment"
-      ))
-    ) {
-      return { shouldMonitor: false };
-    }
-    const accessMessage = await dependencies.preflightRepoAdmin(
-      operation.repo,
-      executor
-    );
-    if (accessMessage) {
-      if (
-        !(await dependencies.guardStopBoundary(
-          operation,
-          "before-setup-failure-cleanup"
-        ))
-      ) {
-        return { shouldMonitor: false };
-      }
-      return failResolution(operation, executor, dependencies, {
-        status: 403,
-        message: accessMessage,
-        code: "repo-admin-required"
-      });
-    }
-    const packageAccess =
-      await dependencies.preflightGhcrPackageWriteAccess(executor);
-    if (!packageAccess.ok) {
-      if (
-        !(await dependencies.guardStopBoundary(
-          operation,
-          "before-setup-failure-cleanup"
-        ))
-      ) {
-        return { shouldMonitor: false };
-      }
-      return failResolution(operation, executor, dependencies, {
-        status: packageAccess.status,
-        message: packageAccess.error,
-        code: packageAccess.code,
-        remediation: remediationReference(packageAccess.remediation)
-      });
-    }
-  }
-
-  const recordedCanonicalEnvironment =
-    typeof operation.context?.canonicalEnvironment === "string" ?
-      operation.context.canonicalEnvironment
-    : operation.environment;
-  let ensured =
-    reconcilingProviderMutation ?
-      readEnsuredGitHubEnvironment(
-        operation,
-        operation.repo,
-        recordedCanonicalEnvironment
-      )
-    : null;
-  if (!ensured) {
-    try {
-      ensured = await ensureGitHubEnvironment({
-        repo: operation.repo,
-        requestedName: operation.environment,
-        readGitHubJson: (apiPath) =>
-          dependencies.readGitHubJson(apiPath, executor),
-        runGh: (args) => executor.run(args),
-        now: dependencies.now,
-        mutationRecovery: {
-          operation,
-          persist: dependencies.persistProviderMutation
-        },
-        beforeCreate: () =>
-          dependencies.guardStopBoundary(
-            operation,
-            "before-github-environment-create"
-          )
-      });
-    } catch (error) {
-      if (error instanceof GitHubEnvironmentEnsureCancelled) {
-        return { shouldMonitor: false };
-      }
-      if (error instanceof ProviderMutationRecoveryError) {
-        throw error;
-      }
-      if (
-        error instanceof GitHubEnvironmentEnsureError &&
-        error.createdCandidate
-      ) {
-        dependencies.recordGitHubEnvironment(operation, {
-          state: "created_candidate",
-          origin: "unknown",
-          repo: error.createdCandidate.repo,
-          name: error.createdCandidate.name
-        });
-      }
-      if (
-        !(await dependencies.guardStopBoundary(
-          operation,
-          "after-github-environment-attempt"
-        ))
-      ) {
-        return { shouldMonitor: false };
-      }
-      return failResolution(operation, executor, dependencies, error);
-    }
-  }
-
-  const requestedName = operation.environment;
-  dependencies.setCanonicalEnvironment(operation, ensured.name);
-  dependencies.recordGitHubEnvironment(operation, {
-    state: ensured.state,
-    origin: ensured.state === "reused" ? "pre_existing" : "unknown",
-    repo: operation.repo,
-    name: ensured.name,
-    // GitHub's own id for the environment, so a rollback can tell what this
-    // request wrote from a replacement the customer created under the same
-    // name. Without it the cleanup gate has nothing to match and refuses.
-    providerId: ensured.providerId
-  });
-  // The proof is settled inside `ensureGitHubEnvironment` rather than derived
-  // here, because a reconciled mutation proves ownership from the re-read body
-  // against the journalled start time and this call site has neither.
-  if (
-    ensured.creationProof?.proven &&
-    dependencies.promoteCreatedGitHubEnvironment(operation, {
-      repo: operation.repo,
-      name: ensured.name
-    })
-  ) {
-    dependencies.addLegacyStep(
-      operation,
-      `✅ GitHub environment "${ensured.name}" created by this setup — Radius owns it and can remove it.`
-    );
-  } else if (
-    ensured.state === "created_candidate" &&
-    ensured.creationProof &&
-    !ensured.creationProof.proven
-  ) {
-    dependencies.addLegacyStep(
-      operation,
-      `ℹ️ Radius left GitHub environment "${ensured.name}" outside its cleanup scope. ${ensured.creationProof.detail}`
-    );
-  }
-  if (requestedName === ensured.name) {
-    dependencies.addLegacyStep(
-      operation,
-      `✅ GitHub environment "${ensured.name}" resolved.`
-    );
-  } else {
-    dependencies.addLegacyStep(
-      operation,
-      `✅ GitHub resolved requested environment "${requestedName}" as "${ensured.name}".`
-    );
-  }
-  if (!(await dependencies.persistEnvironmentResolution(operation))) {
-    return { shouldMonitor: false };
-  }
-  if (
-    !(await dependencies.guardStopBoundary(
-      operation,
-      "after-github-environment"
-    ))
-  ) {
-    return { shouldMonitor: false };
-  }
-
-  const request = requestFrom(operation);
-  const postInternal = async (
-    pathname: string,
-    data: Record<string, unknown>
-  ): Promise<Record<string, unknown> | null> => {
-    try {
-      return await dependencies.postInternal(pathname, data);
-    } catch (error) {
-      if (outstandingProviderMutation) {
-        const live = unresolvedProviderMutations(operation).find(
-          (mutation) =>
-            mutation.mutationId === outstandingProviderMutation.mutationId
-        );
-        if (live) {
-          return recordProviderReconciliationFailure(
-            operation,
-            live,
-            dependencies.persistProviderMutation,
-            error
-          );
-        }
-      }
-      throw error;
-    }
-  };
-  let setupResult: Record<string, unknown> | null = null;
-  const reconcilingAzureMutation =
-    outstandingProviderMutation?.kind.startsWith("azure_") === true;
-  if (
-    operation.provider === "azure" &&
-    request.needsAzureCredentials &&
-    (!reconcilingProviderMutation || reconcilingAzureMutation)
-  ) {
-    setupResult = await postInternal("/api/azure-auto-setup", {
-      ...record(request.azure),
-      repo: operation.repo,
-      environment: ensured.name,
-      operationEnvironment: operation.environment,
-      operationId: operation.operationId
-    });
-    if (setupResult?.reconciling) {
-      throw new ProviderMutationRecoveryError(
-        String(
-          setupResult.message ||
-            "Azure setup is reconciling an uncertain provider mutation."
-        ),
-        "provider-mutation-outcome-unknown"
-      );
-    }
-    if (setupResult?.inputRequired || operation.state === "input_required") {
-      return { shouldMonitor: false };
-    }
-  }
-  const current = dependencies.getOperation(operation.operationId);
-  if (!current || current.state === "input_required" || current.endedAt) {
-    return { shouldMonitor: false };
-  }
-  const environmentRequest = record(request.environment);
-  const environmentResult = await postInternal("/api/create-environment", {
-    ...environmentRequest,
-    repo: operation.repo,
-    environment: ensured.name,
-    operationEnvironment: operation.environment,
-    provider: operation.provider,
-    operationId: operation.operationId,
-    clientId:
-      (typeof setupResult?.clientId === "string" && setupResult.clientId) ||
-      (typeof operation.context?.clientId === "string" &&
-        operation.context.clientId) ||
-      (typeof environmentRequest.clientId === "string" &&
-        environmentRequest.clientId) ||
-      ""
-  });
-  if (environmentResult?.reconciling) {
-    throw new ProviderMutationRecoveryError(
-      String(
-        environmentResult.message ||
-          "Environment setup is reconciling an uncertain provider mutation."
-      ),
-      "provider-mutation-outcome-unknown"
-    );
-  }
-  return { shouldMonitor: true };
+  return runSetupCoordinator(
+    operation,
+    createSetupCoordinatorPorts(operation, executor, dependencies)
+  );
 }

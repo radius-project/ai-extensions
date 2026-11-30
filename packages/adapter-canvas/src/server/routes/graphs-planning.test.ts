@@ -31,7 +31,7 @@ import type {
   GraphProgressView
 } from "../../shared.js";
 import type { CanvasServerEntry } from "../types.js";
-import type { DeletionInventory } from "../services/deletion-inventory.js";
+import type { DeletionInventory } from "@radius-project/core/inspection";
 
 interface Recording {
   headers: Record<string, string>;
@@ -569,8 +569,8 @@ describe("deployed-graph deletion inventory", () => {
     async (status) => {
       const { deps } = setup();
       const originalReader = deps.createDeployStatusReader;
-      deps.createDeployStatusReader = (options) => ({
-        ...originalReader(options),
+      deps.createDeployStatusReader = (options, instanceId) => ({
+        ...originalReader(options, instanceId),
         read: () => Promise.resolve({ status, progress: actual })
       });
       const payload = payloadOf(await run(url, handleDeployedGraph, deps));
@@ -627,8 +627,8 @@ describe("deployed-graph deletion inventory", () => {
     async (method) => {
       const { deps } = setup();
       const originalReader = deps.createDeployStatusReader;
-      deps.createDeployStatusReader = (options) => ({
-        ...originalReader(options),
+      deps.createDeployStatusReader = (options, instanceId) => ({
+        ...originalReader(options, instanceId),
         [method]: () => Promise.reject(new Error("Artifact unavailable"))
       });
       const payload = payloadOf(await run(url, handleDeployedGraph, deps));
@@ -649,8 +649,8 @@ describe("deployed-graph deletion inventory", () => {
     async (change) => {
       const { deps, state } = setup({ deployRunId: 42 });
       const originalReader = deps.createDeployStatusReader;
-      deps.createDeployStatusReader = (options) => ({
-        ...originalReader(options),
+      deps.createDeployStatusReader = (options, instanceId) => ({
+        ...originalReader(options, instanceId),
         read: () => {
           Object.assign(state!, change);
           return Promise.resolve({ status: "ok", progress: actual });
@@ -1706,6 +1706,114 @@ describe("graphs-planning read routes (SU-09)", () => {
     expect(calls.log).not.toContain("settleDeployStatuses(failure)");
   });
 
+  function terminalFailureFixture(
+    overrides: Partial<CanvasState> = {},
+    progress: Partial<DeployProgress> = {}
+  ) {
+    const ids = ["db", "web", "api", "cache", "queue"];
+    return fakes(
+      { log: [] },
+      {
+        state: {
+          contextRepo: CONTEXT_REPO,
+          deployStatus: "failed",
+          deployRunId: 7,
+          deployingResources: [
+            {
+              id: "db",
+              deployStatus: "failed",
+              deployMessage: "InvalidRequest: bad DBName"
+            },
+            {
+              id: "web",
+              deployStatus: "failed",
+              deployMessage: "Error: run-level"
+            },
+            { id: "api", deployStatus: "failed", deployMessage: "monitor" },
+            { id: "cache", deployStatus: "failed", deployMessage: "monitor" },
+            { id: "queue", deployStatus: "failed", deployMessage: " " }
+          ],
+          ...overrides
+        },
+        modeledResources: ids.map((id) => ({ id })),
+        reader: {
+          graph: {
+            graph: null,
+            status: "ok",
+            artifact: {
+              id: 1,
+              name: "radius-deploy-status",
+              created_at: "2026-09-11T00:02:00Z"
+            }
+          },
+          progress: progressPayload(
+            [
+              { id: "db", status: "failed" },
+              { id: "web", status: "in_progress" },
+              { id: "api", status: "failed", message: "producer explained" },
+              { id: "cache", status: "success" },
+              { id: "queue", status: "failed" }
+            ].map((resource) => ({
+              ...resource,
+              name: resource.id,
+              type: "Radius.Compute/containers"
+            })) as DeployProgress["resources"],
+            { runId: 7, state: "failed", ...progress }
+          )
+        }
+      }
+    );
+  }
+
+  it("keeps the monitor's own errors on nodes a terminal failed artifact left unexplained", async () => {
+    const { deps } = terminalFailureFixture();
+
+    const payload = payloadOf(
+      await run("/api/deployed-graph", handleDeployedGraph, deps)
+    );
+
+    expect(
+      payload.resources.map((resource) => [
+        resource.id,
+        resource.deployStatus,
+        resource.deployMessage
+      ])
+    ).toEqual([
+      ["db", "failed", "InvalidRequest: bad DBName"],
+      ["web", "failed", "Error: run-level"],
+      ["api", "failed", "producer explained"],
+      ["cache", "success", undefined],
+      ["queue", "failed", undefined]
+    ]);
+  });
+
+  it.each([
+    [
+      "the artifact is from a newer run",
+      { deployFinishedAt: Date.parse("2026-09-11T00:01:00Z") },
+      { runId: 8 }
+    ],
+    ["the monitor has not failed", { deployStatus: "complete" }, {}],
+    [
+      "the failure has a classified kind",
+      { deployErrorKind: "run-unconfirmed" },
+      {}
+    ],
+    ["no run is monitored", { deployRunId: undefined }, {}]
+  ] as const)(
+    "does not borrow monitor errors when %s",
+    async (_case, overrides, progress) => {
+      const { deps } = terminalFailureFixture(overrides, progress);
+
+      const payload = payloadOf(
+        await run("/api/deployed-graph", handleDeployedGraph, deps)
+      );
+
+      expect(payload.resources[0].deployStatus).not.toBe("pending");
+      expect(payload.resources[0].deployMessage).toBeUndefined();
+    }
+  );
+
   it.each([
     ["failed", undefined, undefined, false],
     ["succeeded", undefined, undefined, false],
@@ -1938,9 +2046,9 @@ describe("graphs-planning read routes (SU-09)", () => {
 
   it.each([
     [7, "failed", "Deployment timed out"],
-    [8, "in_progress", undefined]
+    [8, "failed", "Deployment timed out"]
   ] as const)(
-    "uses only the original attempt when run %s settles during the artifact read",
+    "uses the settled monitor when run %s owns the response, not stale progress",
     async (runId, expectedStatus, expectedMessage) => {
       const calls: Calls = { log: [] };
       const { deps, state } = fakes(calls, {

@@ -55,6 +55,14 @@ const SYSTEM_NAMESPACES = new Set([
 const STATE_PACKAGE_SUFFIX = /^[a-z0-9-]+-[0-9a-f]{12}$/;
 // Azure reports resource types in mixed case, so comparisons are lowercased.
 const MANAGED_CLUSTER_TYPE = "microsoft.containerservice/managedclusters";
+// The same values as ENVIRONMENT_NAME_PREFIX and AWS_ENVIRONMENT_NAME_PREFIX in
+// fixture-repository.ts. The cleanup workflow loads this module with plain
+// `node`, which cannot resolve a sibling import, so a test keeps them equal.
+export const SHARED_ENVIRONMENT_NAME_PREFIX = "radtest-";
+export const AWS_ENVIRONMENT_NAME_PREFIX = "radtest-aws-";
+const AWS_ENVIRONMENT_NAME_EXTENSION = AWS_ENVIRONMENT_NAME_PREFIX.slice(
+  SHARED_ENVIRONMENT_NAME_PREFIX.length
+);
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value) ?
@@ -106,6 +114,22 @@ function parseInstant(value: unknown): number | null {
 
 function requireString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/**
+ * Whether a name, label, or package belongs to the cloud a prefix selects.
+ *
+ * AWS environment names extend the shared `radtest-` prefix with `aws-`, so
+ * anything selected through a prefix ending in `radtest-` (the Azure
+ * environments, or a state package prefix built from them) excludes values
+ * that continue with `aws-`. Azure names are `radtest-` plus up to twelve
+ * alphanumerics, so none of them does. A prefix ending in `radtest-aws-`
+ * selects only AWS values, and no cloud's sweep can select the other's state.
+ */
+function ownedByPrefix(value: string, prefix: string): boolean {
+  if (!value.startsWith(prefix)) return false;
+  if (!prefix.endsWith(SHARED_ENVIRONMENT_NAME_PREFIX)) return true;
+  return !value.startsWith(AWS_ENVIRONMENT_NAME_EXTENSION, prefix.length);
 }
 
 function hasRadiusAppProvenance(
@@ -201,6 +225,33 @@ export function selectExpiredApplications(
   return applications;
 }
 
+/**
+ * Every Entra application with the fixture's display name, whatever its age
+ * or tags.
+ *
+ * `selectExpiredApplications` deletes only an application that has Radius
+ * provenance tags. Setup can stop after it creates the application and before
+ * it adds the tags, so an untagged application can remain. The fixture's
+ * clean-slate check finds that application by name and refuses to start. A
+ * check that deletes nothing must therefore report it too.
+ */
+export function selectNamedApplications(
+  payload: unknown,
+  displayName: string
+): CleanupApplication[] {
+  if (!displayName.trim())
+    throw new Error(
+      "An application display name is required to select applications."
+    );
+  return requireArray(payload, "Microsoft Graph applications")
+    .map(asRecord)
+    .filter((item) => item?.displayName === displayName)
+    .map((item) => ({
+      id: requireString(item?.id) || "(no id)",
+      appId: requireString(item?.appId) || "(no appId)"
+    }));
+}
+
 export function selectExpiredServicePrincipals(
   payload: unknown,
   displayName: string,
@@ -265,13 +316,16 @@ export function selectAppIdsWithUnprocessedServicePrincipals(
   return [...blocked];
 }
 
-export function selectExpiredEnvironments(
+function prefixedEnvironmentEntries(
   payload: unknown,
-  prefix: string,
-  cutoff: string
-): string[] {
-  const cutoffMilliseconds = requireCutoff(cutoff);
-  const names: string[] = [];
+  prefix: string
+): Array<{ readonly name: string; readonly createdAt: unknown }> {
+  if (!prefix.trim())
+    throw new Error(
+      "An environment prefix is required to select environments."
+    );
+  const entries: Array<{ readonly name: string; readonly createdAt: unknown }> =
+    [];
   for (const page of requireArray(payload, "GitHub Environments")) {
     const environments = asRecord(page)?.environments;
     if (!Array.isArray(environments))
@@ -280,15 +334,39 @@ export function selectExpiredEnvironments(
       );
     for (const entry of environments) {
       const item = asRecord(entry);
-      if (
-        typeof item?.name === "string" &&
-        item.name.startsWith(prefix) &&
-        expired(item.created_at, cutoffMilliseconds)
-      )
-        names.push(item.name);
+      if (typeof item?.name === "string" && ownedByPrefix(item.name, prefix))
+        entries.push({ name: item.name, createdAt: item.created_at });
     }
   }
-  return names;
+  return entries;
+}
+
+export function selectExpiredEnvironments(
+  payload: unknown,
+  prefix: string,
+  cutoff: string
+): string[] {
+  const cutoffMilliseconds = requireCutoff(cutoff);
+  return prefixedEnvironmentEntries(payload, prefix)
+    .filter((entry) => expired(entry.createdAt, cutoffMilliseconds))
+    .map((entry) => entry.name);
+}
+
+/**
+ * Every GitHub Environment the prefix selects, whatever its age. A prefix
+ * ending in `radtest-` skips AWS names (see `ownedByPrefix`), so callers that
+ * need every cloud's environments ask once per cloud prefix.
+ *
+ * The Canvas wizard refuses to create an environment in a namespace that a
+ * listed environment already owns. So one leaked `radtest-*` environment blocks
+ * every later run, and the clean-slate check and the cleanup's final
+ * verification must see all of them, not only expired ones.
+ */
+export function selectPrefixedEnvironments(
+  payload: unknown,
+  prefix: string
+): string[] {
+  return prefixedEnvironmentEntries(payload, prefix).map((entry) => entry.name);
 }
 
 // Deleting a GitHub Environment does not delete the deployment records that
@@ -308,7 +386,7 @@ export function selectExpiredDeployments(
     const item = asRecord(entry);
     if (
       typeof item?.environment === "string" &&
-      item.environment.startsWith(prefix) &&
+      ownedByPrefix(item.environment, prefix) &&
       typeof item.id === "number" &&
       Number.isInteger(item.id) &&
       expired(item.created_at, cutoffMilliseconds)
@@ -441,7 +519,8 @@ export function selectExpiredFallbackBranches(
 }
 
 /**
- * Every GHCR state package the fixture has left behind.
+ * Every stale GHCR state package under `prefix` that the fixture has left
+ * behind.
  *
  * The other state sweep walks the fixture's GitHub Environments and derives the
  * package name from each one, so it can only ever see state whose environment
@@ -474,13 +553,37 @@ export function selectStaleStatePackages(
     const item = asRecord(entry);
     const name = requireString(item?.name);
     if (
-      name.startsWith(prefix) &&
+      ownedByPrefix(name, prefix) &&
       STATE_PACKAGE_SUFFIX.test(name.slice(prefix.length)) &&
       expired(item?.updated_at, cutoffMilliseconds)
     )
       names.push(name);
   }
   return names;
+}
+
+/**
+ * Every GHCR state package under `prefix` that the fixture has left behind,
+ * whatever its age.
+ *
+ * `selectStaleStatePackages` keeps a package whose `updated_at` cannot be
+ * read, so a check that only asks it with a future cutoff can miss state that
+ * remains. This selector applies the same name checks and ignores the
+ * timestamp.
+ */
+export function selectStatePackages(
+  payload: unknown,
+  prefix: string
+): string[] {
+  if (!prefix.trim())
+    throw new Error("A state package prefix is required to select packages.");
+  return flattenPages(payload, "GHCR packages")
+    .map((entry) => requireString(asRecord(entry)?.name))
+    .filter(
+      (name) =>
+        ownedByPrefix(name, prefix) &&
+        STATE_PACKAGE_SUFFIX.test(name.slice(prefix.length))
+    );
 }
 
 export interface ReclaimableGroupResource {
@@ -593,7 +696,7 @@ export function selectLeakedClusterWorkloads(
     const metadata = asRecord(item?.metadata);
     const labels = asRecord(metadata?.labels);
     const environment = requireString(labels?.[RADIUS_ENVIRONMENT_LABEL]);
-    if (!environment.startsWith(environmentPrefix)) continue;
+    if (!ownedByPrefix(environment, environmentPrefix)) continue;
     if (requireString(labels?.[RADIUS_APPLICATION_LABEL]) !== application)
       continue;
     if (!expired(metadata?.creationTimestamp, cutoffMilliseconds)) continue;

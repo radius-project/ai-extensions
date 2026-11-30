@@ -1,14 +1,22 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import {
+  describe,
+  it,
+  expect,
+  beforeEach,
+  afterEach,
+  afterAll,
+  vi
+} from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import https from "node:https";
-import { IncomingMessage } from "node:http";
+import crypto from "node:crypto";
+import { ClientRequest, IncomingMessage } from "node:http";
 import { Socket } from "node:net";
 import {
   RADIUS_EXTENSION_REGISTRY,
   RADIUS_BICEP_EXPERIMENTAL_FEATURES,
-  radiusExtensionRefForVersion,
   resolveRadiusExtensionRef,
   MODELED_APP_GRAPH_FLAGS,
   MANAGED_RAD_PATH,
@@ -25,10 +33,7 @@ import {
   normalizeSha256,
   expectedDigest,
   tryAcquireLock,
-  parseVersion,
-  parseRadVersionOutput,
-  compareVersions,
-  radBinaryVersion,
+  radBinaryRelease,
   releaseAsset,
   ensureRadBinary,
   ensureManagedBicep,
@@ -37,6 +42,49 @@ import {
   type BicepCompileConfig
 } from "./rad.js";
 import { radSpawnOptions } from "./rad-process.mjs";
+import { RADIUS_RELEASE_TAG } from "./radius-release.js";
+import {
+  radiusExtensionRefForRelease,
+  radiusVersionFromExtensionRef
+} from "./rad-release.js";
+
+// rad.js derives its managed bin directory from os.homedir() at import time.
+// Point HOME and USERPROFILE at a throwaway directory before that import so the
+// suite never replaces, locks, or deletes the developer's real managed rad and
+// Bicep binaries.
+const isolatedHome = vi.hoisted(() => {
+  const nodeFs = process.getBuiltinModule("node:fs");
+  const nodeOs = process.getBuiltinModule("node:os");
+  const nodePath = process.getBuiltinModule("node:path");
+  const home = nodeFs.mkdtempSync(
+    nodePath.join(nodeOs.tmpdir(), "rad-test-home-")
+  );
+  const previous = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE
+  };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  return { home, previous };
+});
+
+afterAll(() => {
+  for (const [key, value] of Object.entries(isolatedHome.previous)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  fs.rmSync(isolatedHome.home, { recursive: true, force: true });
+});
+
+function resetManagedBin(): void {
+  fs.rmSync(path.dirname(MANAGED_RAD_PATH), { recursive: true, force: true });
+}
+
+function writeManagedBicepStub(bicepPath: string = MANAGED_BICEP_PATH): void {
+  fs.mkdirSync(path.dirname(bicepPath), { recursive: true });
+  fs.writeFileSync(bicepPath, "bicep");
+  if (process.platform !== "win32") fs.chmodSync(bicepPath, 0o755);
+}
 
 const RAD = `rad${process.platform === "win32" ? ".exe" : ""}`;
 const BICEP = `bicep${process.platform === "win32" ? ".exe" : ""}`;
@@ -45,6 +93,8 @@ interface FakeHttpResponse {
   statusCode?: number;
   headers?: Record<string, string>;
   body?: string;
+  requestError?: Error;
+  responseError?: Error;
 }
 
 /** Narrows `options.env.BICEP` to a string, asserting the invariant that
@@ -60,20 +110,29 @@ function requireBicepEnvPath(options: SpawnRadOptions): string {
 
 function mockHttpsGet(
   responses: Record<string, FakeHttpResponse>,
-  calls: string[]
+  calls: string[],
+  optionsCalls: https.RequestOptions[] = []
 ) {
   const implementation = (
     url: string | URL,
-    _options: https.RequestOptions,
+    options: https.RequestOptions,
     callback?: (res: IncomingMessage) => void
   ) => {
     const key = String(url);
     calls.push(key);
+    optionsCalls.push(options);
     const response = responses[key];
     if (!response) throw new Error(`Unexpected URL: ${key}`);
     if (!callback) throw new Error("mockHttpsGet requires a callback");
 
-    const req = https.request(url);
+    const req = new ClientRequest({
+      host: "fixture.invalid",
+      createConnection: () => new Socket()
+    });
+    if (response.requestError) {
+      process.nextTick(() => req.emit("error", response.requestError));
+      return req;
+    }
     const resp = new IncomingMessage(new Socket());
     resp.statusCode = response.statusCode ?? 200;
     resp.headers = response.headers ?? {};
@@ -82,7 +141,12 @@ function mockHttpsGet(
       if (response.body !== undefined) {
         resp.emit("data", Buffer.from(response.body));
       }
+      if (response.responseError) {
+        resp.emit("error", response.responseError);
+        return;
+      }
       resp.emit("end");
+      req.destroy();
     });
     return req;
   };
@@ -90,6 +154,16 @@ function mockHttpsGet(
 }
 
 describe("managed rad platform paths", () => {
+  it("keeps the suite's managed binaries inside the isolated test home", () => {
+    expect(os.homedir()).toBe(isolatedHome.home);
+    expect(MANAGED_RAD_PATH.startsWith(isolatedHome.home + path.sep)).toBe(
+      true
+    );
+    expect(MANAGED_BICEP_PATH.startsWith(isolatedHome.home + path.sep)).toBe(
+      true
+    );
+  });
+
   it("uses the platform executable suffix at the stable managed location", () => {
     expect(MANAGED_RAD_PATH).toBe(
       path.join(os.homedir(), ".radius", "ai-extensions", "bin", RAD)
@@ -260,15 +334,68 @@ describe("managed Bicep", () => {
     ).resolves.toBe(bicepPath);
     expect(run).toHaveBeenCalledTimes(1);
   });
+
+  it("accepts the completed binary published by another downloader", async () => {
+    const bicepPath = path.join(tmp, "bin", BICEP);
+    const lockPath = `${bicepPath}.download.lock`;
+    fs.mkdirSync(path.dirname(bicepPath), { recursive: true });
+    fs.writeFileSync(lockPath, "peer");
+    const run = vi.fn();
+    setTimeout(() => {
+      fs.writeFileSync(bicepPath, "complete-bicep");
+      if (process.platform !== "win32") fs.chmodSync(bicepPath, 0o755);
+      fs.rmSync(lockPath, { force: true });
+    }, 20);
+
+    await expect(
+      ensureManagedBicep("managed-rad", { bicepPath, run })
+    ).resolves.toBe(bicepPath);
+    expect(run).not.toHaveBeenCalled();
+    expect(fs.readFileSync(bicepPath, "utf8")).toBe("complete-bicep");
+  });
+
+  it("times out when another Bicep downloader never releases its lock", async () => {
+    vi.useFakeTimers();
+    const bicepPath = path.join(tmp, "bin", BICEP);
+    const lockPath = `${bicepPath}.download.lock`;
+    fs.mkdirSync(path.dirname(bicepPath), { recursive: true });
+    fs.writeFileSync(lockPath, "peer");
+    const run = vi.fn();
+
+    try {
+      const pending = ensureManagedBicep("managed-rad", { bicepPath, run });
+      await vi.advanceTimersByTimeAsync(120000);
+      await expect(pending).rejects.toThrow(
+        `Timed out waiting for another process to create ${bicepPath}`
+      );
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleans its temporary file and lock when the downloader rejects a non-Error value", async () => {
+    const bicepPath = path.join(tmp, "bin", BICEP);
+
+    await expect(
+      ensureManagedBicep("managed-rad", {
+        bicepPath,
+        run: async () => Promise.reject("download refused")
+      })
+    ).rejects.toBe("download refused");
+    expect(
+      fs
+        .readdirSync(path.dirname(bicepPath))
+        .filter((name) => name.includes(".download"))
+    ).toEqual([]);
+  });
 });
 
 describe("RADIUS_EXTENSION_REGISTRY", () => {
-  it("names the public GHCR repository publishing the Radius Bicep extension", () => {
+  it("names the legacy repository retaining released Radius Bicep extensions", () => {
     // This is what lets `rad app graph` resolve `extension radius` + `Radius.*`
     // types offline; a wrong value surfaces as BCP204 at compile time.
-    expect(RADIUS_EXTENSION_REGISTRY).toBe(
-      "br:ghcr.io/radius-project/bicep-types-radius"
-    );
+    expect(RADIUS_EXTENSION_REGISTRY).toBe("br:biceptypes.azurecr.io/radius");
   });
 
   it("carries no tag of its own so a reference is never built untagged", () => {
@@ -289,61 +416,12 @@ describe("RADIUS_BICEP_EXPERIMENTAL_FEATURES", () => {
   });
 });
 
-describe("radiusExtensionRefForVersion", () => {
-  it.each([
-    ["v0.60.0", "br:ghcr.io/radius-project/bicep-types-radius:0.60"],
-    ["0.60.0", "br:ghcr.io/radius-project/bicep-types-radius:0.60"],
-    ["v0.59.2", "br:ghcr.io/radius-project/bicep-types-radius:0.59"],
-    ["v1.2.3", "br:ghcr.io/radius-project/bicep-types-radius:1.2"],
-    ["v10.20.30", "br:ghcr.io/radius-project/bicep-types-radius:10.20"]
-  ])("maps rad %s to the matching release-channel tag %s", (version, ref) => {
-    expect(radiusExtensionRefForVersion(version)).toBe(ref);
-  });
-
-  it("maps Git-derived prerelease versions to their stable release channel", () => {
-    for (const version of [
-      "v0.60.0-rc1",
-      "v0.60.0-rc.1",
-      "v0.60.0-rc1-1-gdeadbee",
-      "v0.60.0-rc.1+build.7"
-    ]) {
-      expect(radiusExtensionRefForVersion(version)).toBe(
-        "br:ghcr.io/radius-project/bicep-types-radius:0.60"
-      );
-    }
-  });
-
-  it("maps stable build metadata to the stable release channel", () => {
-    expect(radiusExtensionRefForVersion("0.60.0+build.7")).toBe(
-      "br:ghcr.io/radius-project/bicep-types-radius:0.60"
-    );
-  });
-
-  it("does not treat an edge release identity as a Git-derived version", () => {
-    expect(radiusExtensionRefForVersion("edge")).toBeNull();
-  });
-
-  it.each([
-    ["an empty string", ""],
-    ["null", null],
-    ["undefined", undefined],
-    ["a non-numeric version", "vX.Y.Z"],
-    ["a partial version", "0.60"],
-    ["the stable channel name", "stable"],
-    ["the latest tag name", "latest"],
-    ["a pull-request release", "pr-720"],
-    ["an abbreviated commit", "deadbee"]
-  ])("returns null for %s rather than guessing a tag", (_label, version) => {
-    expect(radiusExtensionRefForVersion(version)).toBeNull();
-  });
-});
-
 describe("resolveRadiusExtensionRef", () => {
   it("derives the reference from the release of the binary that will run the compile", async () => {
     const readVersion = vi.fn().mockResolvedValue("v0.60.0-rc3");
     await expect(
       resolveRadiusExtensionRef({ radPath: "/bin/rad", readVersion })
-    ).resolves.toBe("br:ghcr.io/radius-project/bicep-types-radius:0.60.0-rc3");
+    ).resolves.toBe("br:biceptypes.azurecr.io/radius:0.60.0-rc3");
     expect(readVersion).toHaveBeenCalledWith("/bin/rad");
   });
 
@@ -368,7 +446,7 @@ describe("resolveRadiusExtensionRef", () => {
         readVersion: async (binary) =>
           binary === "/located/rad" ? "v0.59.0" : null
       })
-    ).resolves.toBe("br:ghcr.io/radius-project/bicep-types-radius:0.59");
+    ).resolves.toBe("br:biceptypes.azurecr.io/radius:0.59");
   });
 
   it("allows an executable RADIUS_RAD_BINARY edge override and warns that edge is mutable", async () => {
@@ -525,14 +603,14 @@ describe("resolveRadiusExtensionRef", () => {
     [
       "a flat release",
       JSON.stringify({ release: "v0.60.0", version: "deadbee" }),
-      "br:ghcr.io/radius-project/bicep-types-radius:0.60"
+      "br:biceptypes.azurecr.io/radius:0.60"
     ],
     [
       "an enveloped release",
       JSON.stringify({
         cli: { release: "v0.60.0-rc3", version: "v0.60.0-rc1-1-gdeadbee" }
       }),
-      "br:ghcr.io/radius-project/bicep-types-radius:0.60.0-rc3"
+      "br:biceptypes.azurecr.io/radius:0.60.0-rc3"
     ]
   ])(
     "reads %s from rad output without falling back to version",
@@ -717,25 +795,6 @@ describe("resolveExistingRadBinary", () => {
   });
 });
 
-describe("parseRadVersionOutput", () => {
-  it("reads the top-level version emitted by older rad releases with --cli", () => {
-    expect(
-      parseRadVersionOutput('{"release":"stable","version":"v0.54.0"}')
-    ).toBe("v0.54.0");
-  });
-
-  it("also accepts the combined output shape from newer rad releases", () => {
-    expect(parseRadVersionOutput('{"cli":{"version":"v0.60.0"}}')).toBe(
-      "v0.60.0"
-    );
-  });
-
-  it("returns null for invalid or versionless output", () => {
-    expect(parseRadVersionOutput('{"cli":{}}')).toBeNull();
-    expect(parseRadVersionOutput("not-json")).toBeNull();
-  });
-});
-
 it("rejects a managed edge binary before honoring a repository extension or invoking graph", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rad-edge-managed-"));
   const home = path.join(root, "home");
@@ -767,7 +826,7 @@ it("rejects a managed edge binary before honoring a repository extension or invo
       JSON.stringify({
         experimentalFeaturesEnabled: { extensibility: true },
         extensions: {
-          radius: "br:ghcr.io/radius-project/bicep-types-radius:0.60"
+          radius: "br:biceptypes.azurecr.io/radius:0.60"
         }
       })
     );
@@ -817,24 +876,24 @@ it("rejects a managed edge binary before honoring a repository extension or invo
     if (previousRadBinary === undefined) delete process.env.RADIUS_RAD_BINARY;
     else process.env.RADIUS_RAD_BINARY = previousRadBinary;
     vi.resetModules();
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(root, {
+      recursive: true,
+      force: true,
+      maxRetries: 50,
+      retryDelay: 100
+    });
   }
-});
+}, 10000);
 
 describe("resolveRadForGraph", () => {
-  const RELEASES_API =
-    "https://api.github.com/repos/radius-project/radius/releases/latest";
+  const RELEASES_API = `https://api.github.com/repos/radius-project/radius/releases/tags/${RADIUS_RELEASE_TAG}`;
   const savedEnv: Record<string, string | undefined> = {};
-  let managedBackup: Buffer | null = null;
-  let managedMode: number | null = null;
-  let bicepBackup: Buffer | null = null;
-  let bicepMode: number | null = null;
 
   async function primeCachedRadViaEnsure(calls: string[]) {
     vi.resetModules();
     const mod = await import("./rad.js");
     const asset = mod.releaseAsset();
-    const tag = "v0.2.0";
+    const tag = RADIUS_RELEASE_TAG;
     const downloadUrl = `https://github.com/radius-project/radius/releases/download/${tag}/${asset}`;
     mockHttpsGet(
       {
@@ -858,24 +917,8 @@ describe("resolveRadForGraph", () => {
     savedEnv.RADIUS_RAD_BINARY = process.env.RADIUS_RAD_BINARY;
     savedEnv.RADIUS_RAD_SKIP_VERSION_CHECK =
       process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
-    if (fs.existsSync(MANAGED_RAD_PATH)) {
-      managedBackup = fs.readFileSync(MANAGED_RAD_PATH);
-      managedMode = fs.statSync(MANAGED_RAD_PATH).mode;
-    } else {
-      managedBackup = null;
-      managedMode = null;
-    }
-    if (fs.existsSync(MANAGED_BICEP_PATH)) {
-      bicepBackup = fs.readFileSync(MANAGED_BICEP_PATH);
-      bicepMode = fs.statSync(MANAGED_BICEP_PATH).mode;
-    } else {
-      bicepBackup = null;
-      bicepMode = null;
-    }
-    fs.rmSync(MANAGED_RAD_PATH, { force: true });
-    fs.mkdirSync(path.dirname(MANAGED_BICEP_PATH), { recursive: true });
-    fs.writeFileSync(MANAGED_BICEP_PATH, "bicep");
-    if (process.platform !== "win32") fs.chmodSync(MANAGED_BICEP_PATH, 0o755);
+    resetManagedBin();
+    writeManagedBicepStub();
   });
 
   afterEach(() => {
@@ -887,18 +930,7 @@ describe("resolveRadForGraph", () => {
     else
       process.env.RADIUS_RAD_SKIP_VERSION_CHECK =
         savedEnv.RADIUS_RAD_SKIP_VERSION_CHECK;
-    fs.rmSync(MANAGED_RAD_PATH, { force: true });
-    if (managedBackup) {
-      fs.mkdirSync(path.dirname(MANAGED_RAD_PATH), { recursive: true });
-      fs.writeFileSync(MANAGED_RAD_PATH, managedBackup);
-      if (managedMode !== null) fs.chmodSync(MANAGED_RAD_PATH, managedMode);
-    }
-    fs.rmSync(MANAGED_BICEP_PATH, { force: true });
-    if (bicepBackup) {
-      fs.mkdirSync(path.dirname(MANAGED_BICEP_PATH), { recursive: true });
-      fs.writeFileSync(MANAGED_BICEP_PATH, bicepBackup);
-      if (bicepMode !== null) fs.chmodSync(MANAGED_BICEP_PATH, bicepMode);
-    }
+    resetManagedBin();
     vi.restoreAllMocks();
   });
 
@@ -922,6 +954,52 @@ describe("resolveRadForGraph", () => {
 
     expect(resolved).toBe(MANAGED_RAD_PATH);
     expect(calls).toContain(RELEASES_API);
+  });
+
+  it("rejects a missing pinned release with HTTP 404 and can retry after it becomes available", async () => {
+    delete process.env.RADIUS_RAD_BINARY;
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const calls: string[] = [];
+    const connect = vi
+      .spyOn(Socket.prototype, "connect")
+      .mockImplementation(() => {
+        throw new Error("Unexpected network connection");
+      });
+    const get = mockHttpsGet(
+      { [RELEASES_API]: { statusCode: 404, body: '{"message":"Not Found"}' } },
+      calls
+    );
+
+    await expect(mod.ensureRadBinary()).rejects.toThrow(
+      `GET ${RELEASES_API} failed: HTTP 404`
+    );
+    expect(calls).toEqual([RELEASES_API]);
+    expect(fs.existsSync(MANAGED_RAD_PATH)).toBe(false);
+    expect(fs.readdirSync(path.dirname(MANAGED_BICEP_PATH))).toEqual([BICEP]);
+
+    get.mockRestore();
+    const asset = mod.releaseAsset();
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+    mockHttpsGet(
+      {
+        [RELEASES_API]: {
+          body: JSON.stringify({
+            tag_name: RADIUS_RELEASE_TAG,
+            assets: [{ name: asset, digest: "" }]
+          })
+        },
+        [downloadUrl]: { body: "fixture rad binary" }
+      },
+      calls
+    );
+
+    await expect(mod.ensureRadBinary()).resolves.toBe(MANAGED_RAD_PATH);
+    expect(calls).toEqual([RELEASES_API, RELEASES_API, downloadUrl]);
+    expect(fs.readFileSync(MANAGED_RAD_PATH, "utf8")).toBe(
+      "fixture rad binary"
+    );
+    expect(connect).not.toHaveBeenCalled();
   });
 
   it("prefers the cached ensure result over a later on-disk override", async () => {
@@ -956,14 +1034,14 @@ describe("resolveRadForGraph", () => {
       const mod = await import("./rad.js");
 
       const fakeRad = (version: string) =>
-        `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ version: ${JSON.stringify(version)} }));\n`;
+        `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ version: ${JSON.stringify(version)}, release: ${JSON.stringify(version)} }));\n`;
 
       // The stale binary the extension starts with.
       fs.mkdirSync(path.dirname(MANAGED_RAD_PATH), { recursive: true });
       fs.writeFileSync(MANAGED_RAD_PATH, fakeRad("v0.59.0"));
       fs.chmodSync(MANAGED_RAD_PATH, 0o755);
 
-      const tag = "v0.60.0";
+      const tag = RADIUS_RELEASE_TAG;
       const asset = mod.releaseAsset();
       const calls: string[] = [];
       mockHttpsGet(
@@ -975,7 +1053,7 @@ describe("resolveRadForGraph", () => {
             })
           },
           [`https://github.com/radius-project/radius/releases/download/${tag}/${asset}`]:
-            { body: fakeRad("v0.60.0") }
+            { body: fakeRad(tag) }
         },
         calls
       );
@@ -983,18 +1061,169 @@ describe("resolveRadForGraph", () => {
       // Started but deliberately not awaited, exactly as the extension does.
       const warmUp = mod.ensureRadBinary();
       const resolved = await mod.resolveRadForGraph();
-      const releaseRead = await mod.radBinaryVersion(resolved);
+      const releaseRead = await mod.radBinaryRelease(resolved);
       await warmUp;
-      const releaseThatRuns = await mod.radBinaryVersion(resolved);
+      const releaseThatRuns = await mod.radBinaryRelease(resolved);
 
       // Resolving mid-warm-up must not observe the superseded release: without
-      // the wait this reads v0.59.0 and then executes v0.60.0, pinning
+      // the wait this reads v0.59.0 and then executes the pinned release, pinning
       // bicepconfig to a different schema than the compile actually uses.
-      expect(releaseRead).toBe("v0.60.0");
+      expect(releaseRead).toBe(tag);
       expect(releaseThatRuns).toBe(releaseRead);
-      expect(mod.radiusExtensionRefForVersion(releaseRead)).toBe(
-        "br:ghcr.io/radius-project/bicep-types-radius:0.60"
+    }
+  );
+});
+
+describe("resolveInstalledRadiusVersion", () => {
+  const RELEASES_API = `https://api.github.com/repos/radius-project/radius/releases/tags/${RADIUS_RELEASE_TAG}`;
+  const savedEnv: Record<string, string | undefined> = {};
+  const fakeRad = (release: string) =>
+    `#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ version: ${JSON.stringify(release)}, release: ${JSON.stringify(release)} }));\n`;
+
+  beforeEach(() => {
+    savedEnv.RADIUS_RAD_BINARY = process.env.RADIUS_RAD_BINARY;
+    savedEnv.RADIUS_RAD_SKIP_VERSION_CHECK =
+      process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
+    delete process.env.RADIUS_RAD_BINARY;
+    delete process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
+    resetManagedBin();
+    writeManagedBicepStub();
+  });
+
+  afterEach(() => {
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    resetManagedBin();
+    vi.restoreAllMocks();
+  });
+
+  const itPosix = process.platform === "win32" ? it.skip : it;
+  const itWindows = process.platform === "win32" ? it : it.skip;
+
+  itWindows(
+    "reads the pinned release through the Windows executable boundary",
+    async () => {
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "rad-version-win-"));
+      const preload = path.join(root, "fake-version.cjs");
+      const previousNodeOptions = process.env.NODE_OPTIONS;
+      try {
+        fs.writeFileSync(
+          preload,
+          [
+            'require("node:module").runMain = () => {',
+            `  process.stdout.write(JSON.stringify({ release: ${JSON.stringify(RADIUS_RELEASE_TAG)} }));`,
+            "};"
+          ].join("\n")
+        );
+        const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+        process.env.NODE_OPTIONS =
+          previousNodeOptions ?
+            `${previousNodeOptions} ${preloadOption}`
+          : preloadOption;
+        process.env.RADIUS_RAD_BINARY = process.execPath;
+        process.env.RADIUS_RAD_SKIP_VERSION_CHECK = "1";
+        vi.resetModules();
+        const mod = await import("./rad.js");
+
+        await expect(mod.resolveInstalledRadiusVersion()).resolves.toBe(
+          radiusVersionFromExtensionRef(
+            radiusExtensionRefForRelease(RADIUS_RELEASE_TAG)
+          )
+        );
+      } finally {
+        if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+        else process.env.NODE_OPTIONS = previousNodeOptions;
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    }
+  );
+
+  // The interleaving the extension produces: the session is attached, a graph
+  // opens, and only then does the load-time warm-up start. The canvas keeps
+  // this answer for the whole load, so reading the stale binary on disk here
+  // would hide the upgrade until the next restart. POSIX-only: the fake
+  // binaries are shebang scripts.
+  itPosix(
+    "reads the pinned release when the read starts before the load-time warm-up",
+    async () => {
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      fs.mkdirSync(path.dirname(MANAGED_RAD_PATH), { recursive: true });
+      fs.writeFileSync(MANAGED_RAD_PATH, fakeRad("v0.59.0"));
+      fs.chmodSync(MANAGED_RAD_PATH, 0o755);
+      const asset = mod.releaseAsset();
+      mockHttpsGet(
+        {
+          [RELEASES_API]: {
+            body: JSON.stringify({
+              tag_name: RADIUS_RELEASE_TAG,
+              assets: [{ name: asset, digest: "" }]
+            })
+          },
+          [`https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`]:
+            { body: fakeRad(RADIUS_RELEASE_TAG) }
+        },
+        []
       );
+
+      const version = await mod.resolveInstalledRadiusVersion();
+
+      expect(version).not.toBe("0.59");
+      expect(version).toBe(
+        radiusVersionFromExtensionRef(
+          radiusExtensionRefForRelease(RADIUS_RELEASE_TAG)
+        )
+      );
+    }
+  );
+
+  // Every plugin process on the machine shares the managed binary, and another
+  // session's load-time update replaces it with an atomic rename. The next
+  // read has to report the binary now on disk, which is the one graph builds
+  // compile with. POSIX-only: the fake binaries are shebang scripts.
+  itPosix(
+    "reports the binary another session put in place after an earlier read",
+    async () => {
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      fs.mkdirSync(path.dirname(MANAGED_RAD_PATH), { recursive: true });
+      fs.writeFileSync(MANAGED_RAD_PATH, fakeRad(RADIUS_RELEASE_TAG));
+      fs.chmodSync(MANAGED_RAD_PATH, 0o755);
+      const pinned = radiusVersionFromExtensionRef(
+        radiusExtensionRefForRelease(RADIUS_RELEASE_TAG)
+      );
+      await expect(mod.resolveInstalledRadiusVersion()).resolves.toBe(pinned);
+
+      const replacement = `${MANAGED_RAD_PATH}.other-session`;
+      fs.writeFileSync(replacement, fakeRad("v9.1.0"));
+      fs.chmodSync(replacement, 0o755);
+      fs.renameSync(replacement, MANAGED_RAD_PATH);
+
+      await expect(mod.resolveInstalledRadiusVersion()).resolves.toBe("9.1");
+    }
+  );
+
+  itPosix(
+    "rejects a pull-request build rather than reporting a version",
+    async () => {
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rad-version-pr-"));
+      const override = path.join(tmp, RAD);
+      fs.writeFileSync(override, fakeRad("pr-1234"));
+      fs.chmodSync(override, 0o755);
+      process.env.RADIUS_RAD_BINARY = override;
+      process.env.RADIUS_RAD_SKIP_VERSION_CHECK = "1";
+
+      try {
+        await expect(mod.resolveInstalledRadiusVersion()).rejects.toThrow(
+          /pull-request build/u
+        );
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
     }
   );
 });
@@ -1067,11 +1296,7 @@ describe("buildGraphViaRad", () => {
       process.env.TMPDIR = root;
       vi.resetModules();
       mod = await import("./rad.js");
-      fs.mkdirSync(path.dirname(mod.MANAGED_BICEP_PATH), { recursive: true });
-      fs.writeFileSync(mod.MANAGED_BICEP_PATH, "bicep");
-      if (process.platform !== "win32") {
-        fs.chmodSync(mod.MANAGED_BICEP_PATH, 0o755);
-      }
+      writeManagedBicepStub(mod.MANAGED_BICEP_PATH);
     });
 
     afterEach(() => {
@@ -1090,7 +1315,7 @@ describe("buildGraphViaRad", () => {
     });
 
     it("honors the repository pin and passes it through the graph process boundary", async () => {
-      const pinned = "br:ghcr.io/radius-project/bicep-types-radius:0.48";
+      const pinned = "br:biceptypes.azurecr.io/radius:0.48";
       fs.writeFileSync(
         path.join(workspace, "bicepconfig.json"),
         JSON.stringify({
@@ -1169,7 +1394,7 @@ describe("buildGraphViaRad", () => {
         JSON.stringify({
           experimentalFeaturesEnabled: { extensibility: true },
           extensions: {
-            radius: "br:ghcr.io/radius-project/bicep-types-radius:0.60"
+            radius: "br:biceptypes.azurecr.io/radius:0.60"
           }
         })
       );
@@ -1265,7 +1490,7 @@ describePosixBuildFailure(
         JSON.stringify({
           experimentalFeaturesEnabled: { extensibility: true },
           extensions: {
-            radius: "br:ghcr.io/radius-project/bicep-types-radius:0.48"
+            radius: "br:biceptypes.azurecr.io/radius:0.48"
           }
         })
       );
@@ -1278,7 +1503,7 @@ describePosixBuildFailure(
           { radArtifactsDir: ws }
         )
       ).rejects.toThrow(
-        /Compiled with radius extension: br:ghcr\.io\/radius-project\/bicep-types-radius:0\.48/
+        /Compiled with radius extension: br:biceptypes\.azurecr\.io\/radius:0\.48/
       );
     }, 20000);
   }
@@ -1290,8 +1515,6 @@ describe("runRadAppGraph artifact completion", () => {
   let prevNodeOptions: string | undefined;
   let prevScenario: string | undefined;
   let prevGraph: string | undefined;
-  let bicepBackup: Buffer | null;
-  let bicepMode: number | null;
   let prevBinary: string | undefined;
 
   beforeEach(() => {
@@ -1305,6 +1528,21 @@ describe("runRadAppGraph artifact completion", () => {
         'const { spawn } = require("node:child_process");',
         'fs.writeFileSync("app", "");',
         'if (process.argv[1]?.endsWith("app")) {',
+        '  if (process.env.FAKE_RAD_SCENARIO === "hang") {',
+        "    setInterval(() => {}, 5000);",
+        "    return;",
+        "  }",
+        '  if (process.env.FAKE_RAD_SCENARIO === "output-failure") {',
+        '    process.stdout.write("BCP204 from stdout");',
+        '    process.stderr.write("fatal stderr");',
+        "    process.exit(9);",
+        "    return;",
+        "  }",
+        '  if (process.env.FAKE_RAD_SCENARIO === "success-no-descendant") {',
+        '    fs.writeFileSync("app-graph.json", process.env.FAKE_RAD_GRAPH || JSON.stringify({ resources: [] }));',
+        "    process.exit(0);",
+        "    return;",
+        "  }",
         '  fs.writeFileSync("app-graph.json", "{");',
         "  setTimeout(() => {",
         '    fs.writeFileSync("app-graph.json", process.env.FAKE_RAD_GRAPH || JSON.stringify({ resources: [] }));',
@@ -1312,7 +1550,8 @@ describe("runRadAppGraph artifact completion", () => {
         '      process.stderr.write("late graph diagnostic");',
         "      process.exit(3);",
         "    }",
-        '    spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { stdio: "inherit" });',
+        '    const childOptions = process.env.FAKE_RAD_SCENARIO === "grace" ? { stdio: "inherit", env: { ...process.env, NODE_OPTIONS: "" } } : { stdio: "inherit" };',
+        '    spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], childOptions);',
         "    process.exit(0);",
         "  }, 300);",
         "}",
@@ -1328,18 +1567,7 @@ describe("runRadAppGraph artifact completion", () => {
     delete process.env.FAKE_RAD_SCENARIO;
     prevGraph = process.env.FAKE_RAD_GRAPH;
     delete process.env.FAKE_RAD_GRAPH;
-    if (fs.existsSync(MANAGED_BICEP_PATH)) {
-      bicepBackup = fs.readFileSync(MANAGED_BICEP_PATH);
-      bicepMode = fs.statSync(MANAGED_BICEP_PATH).mode;
-    } else {
-      bicepBackup = null;
-      bicepMode = null;
-    }
-    fs.mkdirSync(path.dirname(MANAGED_BICEP_PATH), { recursive: true });
-    fs.writeFileSync(MANAGED_BICEP_PATH, "bicep");
-    if (process.platform !== "win32") {
-      fs.chmodSync(MANAGED_BICEP_PATH, 0o755);
-    }
+    writeManagedBicepStub();
     prevBinary = process.env.RADIUS_RAD_BINARY;
     process.env.RADIUS_RAD_BINARY = bin;
   });
@@ -1354,14 +1582,7 @@ describe("runRadAppGraph artifact completion", () => {
     if (prevGraph === undefined) delete process.env.FAKE_RAD_GRAPH;
     else process.env.FAKE_RAD_GRAPH = prevGraph;
     fs.rmSync(binDir, { recursive: true, force: true });
-    fs.rmSync(MANAGED_BICEP_PATH, { force: true });
-    if (bicepBackup) {
-      fs.mkdirSync(path.dirname(MANAGED_BICEP_PATH), { recursive: true });
-      fs.writeFileSync(MANAGED_BICEP_PATH, bicepBackup);
-      if (bicepMode !== null && process.platform !== "win32") {
-        fs.chmodSync(MANAGED_BICEP_PATH, bicepMode);
-      }
-    }
+    resetManagedBin();
   });
 
   it("accepts a valid graph after a successful exit without waiting for a lingering pipe", async () => {
@@ -1532,6 +1753,7 @@ describe("runRadAppGraph artifact completion", () => {
 
   it("does not expose malformed graph content through the parse failure", async () => {
     const sentinel = "fixture-plaintext-value";
+    process.env.FAKE_RAD_SCENARIO = "success-no-descendant";
     process.env.FAKE_RAD_GRAPH = `{"password":${sentinel}`;
     const bicepFile = path.join(binDir, "app.bicep");
     const saved = path.join(binDir, ".radius", "app-graph.json");
@@ -1539,6 +1761,7 @@ describe("runRadAppGraph artifact completion", () => {
 
     const failure = await runRadAppGraph(bicepFile, {
       radPath: bin,
+      timeout: 4000,
       saveGraphJsonTo: saved
     }).catch((error: unknown) => error);
 
@@ -1548,6 +1771,106 @@ describe("runRadAppGraph artifact completion", () => {
     );
     expect((failure as Error).message).not.toContain(sentinel);
     expect(fs.existsSync(saved)).toBe(false);
+  }, 10000);
+
+  it("reports a spawn failure and removes the temporary graph directory", async () => {
+    const bicepFile = path.join(binDir, "app.bicep");
+    const missing = path.join(binDir, "missing-rad.exe");
+    fs.writeFileSync(bicepFile, "resource app {}");
+    const removed: string[] = [];
+    const originalRmSync = fs.rmSync;
+    const rmSpy = vi
+      .spyOn(fs, "rmSync")
+      .mockImplementation((target, options) => {
+        if (
+          typeof target === "string" &&
+          path.basename(target).startsWith("rad-graph-")
+        ) {
+          removed.push(target);
+        }
+        return originalRmSync(target, options);
+      });
+
+    try {
+      await expect(
+        runRadAppGraph(bicepFile, { radPath: missing, timeout: 1000 })
+      ).rejects.toThrow(/rad app graph failed/iu);
+      expect(removed).toHaveLength(1);
+      expect(fs.existsSync(removed[0])).toBe(false);
+    } finally {
+      rmSpy.mockRestore();
+    }
+  });
+
+  it("times out a non-responsive graph process and cleans its workspace", async () => {
+    process.env.FAKE_RAD_SCENARIO = "hang";
+    const bicepFile = path.join(binDir, "app.bicep");
+    fs.writeFileSync(bicepFile, "resource app {}");
+
+    await expect(
+      runRadAppGraph(bicepFile, {
+        radPath: bin,
+        timeout: 100,
+        processPlatform: process.platform
+      })
+    ).rejects.toMatchObject({
+      message: expect.stringContaining("timed out after 100ms"),
+      cause: expect.objectContaining({
+        message: expect.stringContaining("timed out after 100ms")
+      })
+    });
+  }, 10000);
+
+  it("preserves both streams while preferring stderr in a failed graph diagnostic", async () => {
+    process.env.FAKE_RAD_SCENARIO = "output-failure";
+    const bicepFile = path.join(binDir, "app.bicep");
+    fs.writeFileSync(bicepFile, "resource app {}");
+
+    const failure = await runRadAppGraph(bicepFile, {
+      radPath: bin
+    }).catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain("fatal stderr");
+    expect((failure as Error).cause).toMatchObject({
+      stdout: "BCP204 from stdout",
+      stderr: "fatal stderr"
+    });
+  });
+
+  it("warns and ignores a relative artifact destination after a successful graph", async () => {
+    process.env.FAKE_RAD_SCENARIO = "success-no-descendant";
+    const bicepFile = path.join(binDir, "app.bicep");
+    fs.writeFileSync(bicepFile, "resource app {}");
+    const log = vi.fn();
+
+    await expect(
+      runRadAppGraph(bicepFile, {
+        radPath: bin,
+        saveGraphJsonTo: path.join(".radius", "app-graph.json"),
+        log
+      })
+    ).resolves.toEqual({ resources: [] });
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "saveGraphJsonTo must be an absolute path; ignoring"
+      )
+    );
+  });
+
+  it("uses the bounded post-exit grace when inherited stdio delays close", async () => {
+    process.env.FAKE_RAD_SCENARIO = "grace";
+    const bicepFile = path.join(binDir, "app.bicep");
+    fs.writeFileSync(bicepFile, "resource app {}");
+
+    await expect(
+      runRadAppGraph(bicepFile, {
+        radPath: bin,
+        processPlatform: "linux",
+        exitCloseGraceMs: 20,
+        timeout: 4000
+      })
+    ).resolves.toEqual({ resources: [] });
   }, 10000);
 });
 
@@ -1575,7 +1898,7 @@ describe("writeBicepCompileConfig", () => {
   }
 
   // The reference resolveRadiusExtensionRef derives from the installed binary.
-  const DERIVED = "br:ghcr.io/radius-project/bicep-types-radius:0.60";
+  const DERIVED = "br:biceptypes.azurecr.io/radius:0.60";
 
   it("writes the derived Radius extension when no workspace artifacts dir is given", () => {
     const returned = writeBicepCompileConfig(dir, "", undefined, DERIVED);
@@ -1630,6 +1953,113 @@ describe("writeBicepCompileConfig", () => {
     expect(cfg.extensions.customTypes).toBe("./custom-types.tgz");
     expect(fs.readFileSync(path.join(dir, "custom-types.tgz"), "utf8")).toBe(
       "TGZBYTES"
+    );
+  });
+
+  it("compiles JSONC custom extensions without substituting the base configuration", () => {
+    const config = [
+      "{",
+      '  // "extensions": { "radius": "ignored" },',
+      '  "extensions": {',
+      '    "radius": "br:biceptypes.azurecr.io/radius:0.48",',
+      '    "customTypes": "./nested/custom-types.tgz",',
+      "  },",
+      '  "url": "https://example.test/a//b",',
+      '  "commentLike": "/* literal */ // retained",',
+      "  /* block comment */",
+      "}"
+    ].join("\r\n");
+    const binary = Buffer.from([255, 0, 128, 31, 139]);
+    fs.writeFileSync(path.join(ws, "bicepconfig.json"), config);
+    fs.mkdirSync(path.join(ws, "nested"));
+    fs.writeFileSync(path.join(ws, "nested", "custom-types.tgz"), binary);
+    const log = vi.fn();
+
+    writeBicepCompileConfig(dir, ws, log, DERIVED);
+
+    const compiled = readConfig();
+    expect(compiled.extensions).toEqual({
+      radius: "br:biceptypes.azurecr.io/radius:0.48",
+      customTypes: "./nested/custom-types.tgz"
+    });
+    expect(compiled.url).toBe("https://example.test/a//b");
+    expect(compiled.commentLike).toBe("/* literal */ // retained");
+    expect(
+      fs.readFileSync(path.join(dir, "nested", "custom-types.tgz"))
+    ).toEqual(binary);
+    expect(log).not.toHaveBeenCalledWith(
+      expect.stringContaining("could not read repository bicepconfig.json")
+    );
+  });
+
+  it.each([
+    '{ /* malformed */ "extensions": {"radius": "br:registry/radius:pinned", "custom":,}}',
+    '{ "extensions": {} /* unterminated'
+  ])("retains warning and fallback for malformed JSONC %j", (config) => {
+    fs.writeFileSync(path.join(ws, "bicepconfig.json"), config);
+    const log = vi.fn();
+
+    writeBicepCompileConfig(dir, ws, log, DERIVED);
+
+    expect(readConfig().extensions).toEqual({ radius: DERIVED });
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("could not read repository bicepconfig.json")
+    );
+  });
+
+  it.each([
+    '{"__proto__":{"extensions":{"radius":"br:registry/unexpected:v1"}}}',
+    '{"extensions":{"__proto__":{"radius":"br:registry/unexpected:v1"}}}'
+  ])("only accepts explicit Radius pins in JSONC %j", (config) => {
+    fs.writeFileSync(path.join(ws, "bicepconfig.json"), `// config\n${config}`);
+
+    writeBicepCompileConfig(dir, ws, undefined, DERIVED);
+
+    expect(readConfig().extensions.radius).toBe(DERIVED);
+  });
+
+  it("keeps a missing local extension alias while reporting that no artifact was copied", () => {
+    fs.writeFileSync(
+      path.join(ws, "bicepconfig.json"),
+      JSON.stringify({
+        extensions: {
+          radius: DERIVED,
+          customTypes: "./missing/custom-types.tgz"
+        }
+      })
+    );
+    const log = vi.fn();
+
+    writeBicepCompileConfig(dir, ws, log, DERIVED);
+
+    expect(readConfig().extensions.customTypes).toBe(
+      "./missing/custom-types.tgz"
+    );
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining("extension artifact not found, skipping copy")
+    );
+  });
+
+  it("keeps a local extension alias when its destination cannot be created", () => {
+    const ref = "./nested/custom-types.tgz";
+    fs.mkdirSync(path.join(ws, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "nested", "custom-types.tgz"), "TGZBYTES");
+    fs.writeFileSync(path.join(dir, "nested"), "destination collision");
+    fs.writeFileSync(
+      path.join(ws, "bicepconfig.json"),
+      JSON.stringify({
+        extensions: {
+          radius: DERIVED,
+          customTypes: ref
+        }
+      })
+    );
+    const log = vi.fn();
+
+    expect(() => writeBicepCompileConfig(dir, ws, log, DERIVED)).not.toThrow();
+    expect(readConfig().extensions.customTypes).toBe(ref);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining(`could not copy extension artifact ${ref}`)
     );
   });
 
@@ -2066,6 +2496,746 @@ describe("bicep publish arg builders", () => {
   });
 });
 
+describe("managed Bicep publishing", () => {
+  let root: string;
+  let preload: string;
+  let invocation: string;
+  let previousBinary: string | undefined;
+  let previousSkipCheck: string | undefined;
+  let previousNodeOptions: string | undefined;
+  let previousScenario: string | undefined;
+
+  beforeEach(() => {
+    root = fs.realpathSync(
+      fs.mkdtempSync(path.join(os.tmpdir(), "rad-publish-"))
+    );
+    preload = path.join(root, "fake-rad.cjs");
+    invocation = path.join(root, "invocation.json");
+    previousBinary = process.env.RADIUS_RAD_BINARY;
+    previousSkipCheck = process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
+    previousNodeOptions = process.env.NODE_OPTIONS;
+    previousScenario = process.env.FAKE_RAD_PUBLISH_SCENARIO;
+    process.env.RADIUS_RAD_BINARY = process.execPath;
+    process.env.RADIUS_RAD_SKIP_VERSION_CHECK = "1";
+    fs.writeFileSync(
+      preload,
+      [
+        'const fs = require("node:fs");',
+        'require("node:module").runMain = () => {',
+        `  fs.writeFileSync(${JSON.stringify(invocation)}, JSON.stringify({ argv: process.argv.slice(1), cwd: process.cwd(), bicep: process.env.BICEP, registryToken: process.env.REGISTRY_TOKEN }));`,
+        '  if (process.env.FAKE_RAD_PUBLISH_SCENARIO === "stderr") {',
+        '    process.stderr.write("registry denied");',
+        "    process.exitCode = 7;",
+        "  }",
+        '  if (process.env.FAKE_RAD_PUBLISH_SCENARIO === "stdout") {',
+        '    process.stdout.write("BCP192: invalid manifest");',
+        "    process.exitCode = 8;",
+        "  }",
+        '  if (process.env.FAKE_RAD_PUBLISH_SCENARIO === "silent") {',
+        "    process.exitCode = 9;",
+        "  }",
+        "};"
+      ].join("\n")
+    );
+    const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+    process.env.NODE_OPTIONS =
+      previousNodeOptions ?
+        `${previousNodeOptions} ${preloadOption}`
+      : preloadOption;
+    writeManagedBicepStub();
+  });
+
+  afterEach(() => {
+    if (previousBinary === undefined) delete process.env.RADIUS_RAD_BINARY;
+    else process.env.RADIUS_RAD_BINARY = previousBinary;
+    if (previousSkipCheck === undefined)
+      delete process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
+    else process.env.RADIUS_RAD_SKIP_VERSION_CHECK = previousSkipCheck;
+    if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previousNodeOptions;
+    if (previousScenario === undefined)
+      delete process.env.FAKE_RAD_PUBLISH_SCENARIO;
+    else process.env.FAKE_RAD_PUBLISH_SCENARIO = previousScenario;
+    vi.resetModules();
+    resetManagedBin();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it("publishes a local extension with resolved paths and the managed Bicep environment", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    writeManagedBicepStub();
+    const fromFile = path.join(root, "types", "manifest.yaml");
+    const target = path.join(root, "artifacts", "custom-types.tgz");
+    fs.mkdirSync(path.dirname(fromFile), { recursive: true });
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(fromFile, "namespace: Radius.Resources");
+
+    await expect(
+      mod.runRadBicepPublishExtension({
+        fromFile,
+        target,
+        timeout: 4321
+      })
+    ).resolves.toBe(path.resolve(target));
+
+    expect(JSON.parse(fs.readFileSync(invocation, "utf8"))).toEqual({
+      argv: [
+        path.join(path.dirname(path.resolve(target)), "bicep"),
+        "publish-extension",
+        "--from-file",
+        path.resolve(fromFile),
+        "--target",
+        path.resolve(target),
+        "--force"
+      ],
+      cwd: path.dirname(path.resolve(target)),
+      bicep: mod.MANAGED_BICEP_PATH
+    });
+  });
+
+  it("rechecks admission before either managed publish command spawns", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    writeManagedBicepStub();
+    let prepared = 0;
+    const prepareSpawn = async () => {
+      await Promise.resolve();
+      prepared++;
+    };
+    const beforeSpawn = () => {
+      if (prepared) throw new Error("request cancelled after preparation");
+    };
+    const compilation = mod.runRadBicepPublishExtension({
+      fromFile: path.join(root, "manifest.yaml"),
+      target: path.join(root, "extension.tgz"),
+      prepareSpawn,
+      beforeSpawn
+    });
+    const publication = mod.runRadBicepPublish({
+      file: path.join(root, "recipe.bicep"),
+      target: "br:registry.invalid/acme/recipe:v1",
+      prepareSpawn,
+      beforeSpawn
+    });
+
+    for (const result of await Promise.allSettled([compilation, publication])) {
+      expect(result).toMatchObject({
+        status: "rejected",
+        reason: { message: expect.stringContaining("request cancelled") }
+      });
+    }
+    expect(prepared).toBe(2);
+    expect(fs.existsSync(invocation)).toBe(false);
+  });
+
+  it("preserves the unconfirmed-exit warning and cause through both publish wrappers", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const { isRadProcessExitUnconfirmed } = await import("./index.js");
+    writeManagedBicepStub();
+    const unconfirmed = new mod.RadProcessExitUnconfirmedError(
+      "timed out",
+      "",
+      "partial compiler output"
+    );
+    const beforeSpawn = () => {
+      throw unconfirmed;
+    };
+
+    const outcomes = await Promise.allSettled([
+      mod.runRadBicepPublishExtension({
+        fromFile: path.join(root, "manifest.yaml"),
+        target: path.join(root, "extension.tgz"),
+        beforeSpawn
+      }),
+      mod.runRadBicepPublish({
+        file: path.join(root, "recipe.bicep"),
+        target: "br:registry.invalid/acme/recipe:v1",
+        beforeSpawn
+      })
+    ]);
+
+    for (const outcome of outcomes) {
+      expect(outcome).toMatchObject({
+        status: "rejected",
+        reason: {
+          message: expect.stringContaining("do not use the affected target"),
+          cause: unconfirmed
+        }
+      });
+      if (outcome.status === "rejected") {
+        expect(isRadProcessExitUnconfirmed(outcome.reason)).toBe(true);
+      }
+    }
+  });
+
+  it("publishes a Bicep module with caller authentication isolated in the child environment", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    writeManagedBicepStub();
+    const file = path.join(root, "modules", "recipe.bicep");
+    const target = "br:registry.invalid/acme/recipe:v1";
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "param environment string");
+
+    await expect(
+      mod.runRadBicepPublish({
+        file,
+        target,
+        env: { REGISTRY_TOKEN: "fixture-token" }
+      })
+    ).resolves.toBe(target);
+
+    expect(JSON.parse(fs.readFileSync(invocation, "utf8"))).toEqual({
+      argv: [
+        path.join(path.dirname(path.resolve(file)), "bicep"),
+        "publish",
+        "--file",
+        path.resolve(file),
+        "--target",
+        target
+      ],
+      cwd: path.dirname(path.resolve(file)),
+      bicep: mod.MANAGED_BICEP_PATH,
+      registryToken: "fixture-token"
+    });
+  });
+
+  it.each([
+    [
+      "publish-extension",
+      "stdout",
+      "BCP192: invalid manifest",
+      async (mod: typeof import("./rad.js")) =>
+        mod.runRadBicepPublishExtension({
+          fromFile: path.join(root, "manifest.yaml"),
+          target: path.join(root, "extension.tgz")
+        })
+    ],
+    [
+      "publish",
+      "stderr",
+      "registry denied",
+      async (mod: typeof import("./rad.js")) =>
+        mod.runRadBicepPublish({
+          file: path.join(root, "recipe.bicep"),
+          target: "br:registry.invalid/acme/recipe:v1"
+        })
+    ],
+    [
+      "publish",
+      "silent",
+      "rad bicep publish exited with code 9",
+      async (mod: typeof import("./rad.js")) =>
+        mod.runRadBicepPublish({
+          file: path.join(root, "recipe.bicep"),
+          target: "br:registry.invalid/acme/recipe:v1"
+        })
+    ]
+  ])(
+    "surfaces %s diagnostics from %s",
+    async (_command, scenario, detail, invoke) => {
+      process.env.FAKE_RAD_PUBLISH_SCENARIO = scenario;
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      writeManagedBicepStub();
+
+      const failure = await invoke(mod).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).message).toContain(detail);
+      expect((failure as Error).cause).toMatchObject({
+        message: expect.stringMatching(/exited with code [789]/u)
+      });
+    }
+  );
+});
+
+describe("managed rad download and reconciliation boundaries", () => {
+  const RELEASES_API = `https://api.github.com/repos/radius-project/radius/releases/tags/${RADIUS_RELEASE_TAG}`;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    for (const key of [
+      "RADIUS_RAD_BINARY",
+      "RADIUS_RAD_SKIP_VERSION_CHECK",
+      "RADIUS_RAD_SHA256",
+      "NODE_OPTIONS",
+      "GITHUB_TOKEN",
+      "GH_TOKEN"
+    ]) {
+      savedEnv[key] = process.env[key];
+    }
+    delete process.env.RADIUS_RAD_BINARY;
+    delete process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
+    delete process.env.RADIUS_RAD_SHA256;
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
+    resetManagedBin();
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    vi.resetModules();
+    vi.restoreAllMocks();
+    resetManagedBin();
+  });
+
+  it("downloads and installs bytes that match the pinned release digest", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const body = Buffer.from("offline rad fixture");
+    const digest = crypto.createHash("sha256").update(body).digest("hex");
+    const asset = mod.releaseAsset();
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+    const calls: string[] = [];
+    mockHttpsGet(
+      {
+        [RELEASES_API]: {
+          body: JSON.stringify({
+            tag_name: RADIUS_RELEASE_TAG,
+            assets: [{ name: asset, digest: `sha256:${digest}` }]
+          })
+        },
+        [downloadUrl]: { body: body.toString("utf8") }
+      },
+      calls
+    );
+    writeManagedBicepStub();
+    const logs: string[] = [];
+
+    await expect(
+      mod.ensureRadBinary({ log: (message) => logs.push(message) })
+    ).resolves.toBe(mod.MANAGED_RAD_PATH);
+
+    expect(fs.readFileSync(mod.MANAGED_RAD_PATH)).toEqual(body);
+    expect(calls).toEqual([RELEASES_API, downloadUrl]);
+    expect(logs).toContain(
+      `Installed rad to ${mod.MANAGED_RAD_PATH} (verified against GitHub release digest)`
+    );
+  });
+
+  it("rejects a checksum mismatch without publishing or retaining download files", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const asset = mod.releaseAsset();
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+    mockHttpsGet(
+      {
+        [RELEASES_API]: {
+          body: JSON.stringify({
+            tag_name: RADIUS_RELEASE_TAG,
+            assets: [{ name: asset, digest: `sha256:${"0".repeat(64)}` }]
+          })
+        },
+        [downloadUrl]: { body: "corrupted fixture" }
+      },
+      []
+    );
+
+    await expect(mod.ensureRadBinary()).rejects.toThrow(
+      /failed SHA-256 verification.*GitHub release digest/iu
+    );
+    const binDir = path.dirname(mod.MANAGED_RAD_PATH);
+    expect(fs.existsSync(mod.MANAGED_RAD_PATH)).toBe(false);
+    expect(
+      fs.existsSync(binDir) ?
+        fs.readdirSync(binDir).filter((name) => name.includes(".download"))
+      : []
+    ).toEqual([]);
+  });
+
+  it("follows release redirects and tolerates unrelated malformed assets", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const redirectedApi = "https://fixtures.invalid/releases/pinned";
+    const asset = mod.releaseAsset();
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+    const calls: string[] = [];
+    mockHttpsGet(
+      {
+        [RELEASES_API]: {
+          statusCode: 302,
+          headers: { location: redirectedApi }
+        },
+        [redirectedApi]: {
+          body: JSON.stringify({
+            tag_name: RADIUS_RELEASE_TAG,
+            assets: [
+              null,
+              {},
+              { name: 42 },
+              { name: "unrelated", digest: 17 },
+              { name: asset }
+            ]
+          })
+        },
+        [downloadUrl]: { body: "unverified offline fixture" }
+      },
+      calls
+    );
+    writeManagedBicepStub();
+    const logs: string[] = [];
+
+    await expect(
+      mod.ensureRadBinary({ log: (message) => logs.push(message) })
+    ).resolves.toBe(mod.MANAGED_RAD_PATH);
+    expect(calls).toEqual([RELEASES_API, redirectedApi, downloadUrl]);
+    expect(logs).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining("has no SHA-256 digest"),
+        expect.stringContaining("(unverified)")
+      ])
+    );
+  });
+
+  it("uses GH_TOKEN for release metadata when GITHUB_TOKEN is absent", async () => {
+    process.env.GH_TOKEN = "fixture-gh-token";
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const asset = mod.releaseAsset();
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+    const optionsCalls: https.RequestOptions[] = [];
+    mockHttpsGet(
+      {
+        [RELEASES_API]: {
+          body: JSON.stringify({
+            tag_name: RADIUS_RELEASE_TAG,
+            assets: {}
+          })
+        },
+        [downloadUrl]: { body: "offline fixture" }
+      },
+      [],
+      optionsCalls
+    );
+    fs.mkdirSync(path.dirname(mod.MANAGED_BICEP_PATH), { recursive: true });
+    writeManagedBicepStub();
+
+    await expect(mod.ensureRadBinary()).resolves.toBe(mod.MANAGED_RAD_PATH);
+    expect(optionsCalls[0].headers).toMatchObject({
+      Authorization: `Bearer ${process.env.GH_TOKEN}`,
+      Accept: "application/vnd.github+json"
+    });
+    expect(optionsCalls[1].headers).not.toHaveProperty("Authorization");
+  });
+
+  it("falls back to its own download after a peer lock wait expires", async () => {
+    vi.useFakeTimers();
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const asset = mod.releaseAsset();
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+    mockHttpsGet(
+      {
+        [RELEASES_API]: {
+          body: JSON.stringify({
+            tag_name: RADIUS_RELEASE_TAG,
+            assets: [{ name: asset }]
+          })
+        },
+        [downloadUrl]: { body: "fallback download" }
+      },
+      []
+    );
+    fs.mkdirSync(path.dirname(mod.MANAGED_RAD_PATH), { recursive: true });
+    fs.writeFileSync(`${mod.MANAGED_RAD_PATH}.download.lock`, "peer");
+    writeManagedBicepStub();
+    const logs: string[] = [];
+
+    try {
+      const pending = mod.ensureRadBinary({
+        log: (message) => logs.push(message)
+      });
+      await vi.advanceTimersByTimeAsync(120000);
+      await expect(pending).resolves.toBe(mod.MANAGED_RAD_PATH);
+      expect(fs.readFileSync(mod.MANAGED_RAD_PATH, "utf8")).toBe(
+        "fallback download"
+      );
+      expect(logs).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("Another process is downloading"),
+          expect.stringContaining("Downloading rad")
+        ])
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("accepts a pinned peer binary when atomic publication loses a rename race", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "rad-rename-race-"));
+    const preload = path.join(root, "fake-version.cjs");
+    const previousNodeOptions = process.env.NODE_OPTIONS;
+    const originalRenameSync = fs.renameSync;
+    try {
+      fs.writeFileSync(
+        preload,
+        [
+          'require("node:module").runMain = () => {',
+          `  process.stdout.write(JSON.stringify({ release: ${JSON.stringify(RADIUS_RELEASE_TAG)} }));`,
+          "};"
+        ].join("\n")
+      );
+      const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+      process.env.NODE_OPTIONS =
+        previousNodeOptions ?
+          `${previousNodeOptions} ${preloadOption}`
+        : preloadOption;
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      const asset = mod.releaseAsset();
+      const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
+      mockHttpsGet(
+        {
+          [RELEASES_API]: {
+            body: JSON.stringify({
+              tag_name: RADIUS_RELEASE_TAG,
+              assets: [{ name: asset }]
+            })
+          },
+          [downloadUrl]: { body: "losing writer" }
+        },
+        []
+      );
+      writeManagedBicepStub();
+      vi.spyOn(fs, "renameSync").mockImplementation((source, destination) => {
+        if (destination === mod.MANAGED_RAD_PATH) {
+          fs.copyFileSync(process.execPath, mod.MANAGED_RAD_PATH);
+          throw new Error("destination already published");
+        }
+        return originalRenameSync(source, destination);
+      });
+
+      await expect(mod.ensureRadBinary()).resolves.toBe(mod.MANAGED_RAD_PATH);
+      expect(fs.statSync(mod.MANAGED_RAD_PATH).size).toBe(
+        fs.statSync(process.execPath).size
+      );
+      expect(
+        fs
+          .readdirSync(path.dirname(mod.MANAGED_RAD_PATH))
+          .filter((name) => name.endsWith(".download"))
+      ).toEqual([]);
+    } finally {
+      if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previousNodeOptions;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["release HTTP failure", { statusCode: 503 }, /GET .* failed: HTTP 503/iu],
+    [
+      "request failure",
+      { requestError: new Error("offline request failed") },
+      /offline request failed/iu
+    ],
+    [
+      "response stream failure",
+      { responseError: new Error("truncated response") },
+      /truncated response/iu
+    ]
+  ])(
+    "propagates a %s without leaving a managed binary",
+    async (_label, response, expected) => {
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      mockHttpsGet({ [RELEASES_API]: response }, []);
+
+      await expect(mod.ensureRadBinary()).rejects.toThrow(expected);
+      expect(fs.existsSync(mod.MANAGED_RAD_PATH)).toBe(false);
+    }
+  );
+
+  it("waits for a peer download and accepts the binary it publishes", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "rad-peer-download-"));
+    const preload = path.join(root, "fake-version.cjs");
+    const previousNodeOptions = process.env.NODE_OPTIONS;
+    try {
+      fs.writeFileSync(
+        preload,
+        [
+          'require("node:module").runMain = () => {',
+          `  process.stdout.write(JSON.stringify({ release: ${JSON.stringify(RADIUS_RELEASE_TAG)} }));`,
+          "};"
+        ].join("\n")
+      );
+      const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+      process.env.NODE_OPTIONS =
+        previousNodeOptions ?
+          `${previousNodeOptions} ${preloadOption}`
+        : preloadOption;
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      fs.mkdirSync(path.dirname(mod.MANAGED_RAD_PATH), { recursive: true });
+      fs.writeFileSync(`${mod.MANAGED_RAD_PATH}.download.lock`, "peer");
+      writeManagedBicepStub();
+      const asset = mod.releaseAsset();
+      mockHttpsGet(
+        {
+          [RELEASES_API]: {
+            body: JSON.stringify({
+              tag_name: RADIUS_RELEASE_TAG,
+              assets: [{ name: asset }]
+            })
+          }
+        },
+        []
+      );
+      const logs: string[] = [];
+      const pending = mod.ensureRadBinary({
+        log: (message) => logs.push(message)
+      });
+      setTimeout(() => {
+        fs.copyFileSync(process.execPath, mod.MANAGED_RAD_PATH);
+      }, 20);
+
+      await expect(pending).resolves.toBe(mod.MANAGED_RAD_PATH);
+      expect(logs).toContain(
+        `Another process is downloading rad ${RADIUS_RELEASE_TAG}; waiting...`
+      );
+      expect(fs.statSync(mod.MANAGED_RAD_PATH).size).toBe(
+        fs.statSync(process.execPath).size
+      );
+    } finally {
+      if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previousNodeOptions;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["non-object metadata", JSON.stringify([])],
+    ["metadata without a tag", JSON.stringify({ assets: [] })],
+    ["invalid JSON", "not-json"]
+  ])("rejects %s before requesting an asset", async (_label, body) => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    const calls: string[] = [];
+    mockHttpsGet({ [RELEASES_API]: { body } }, calls);
+
+    await expect(mod.ensureRadBinary()).rejects.toBeInstanceOf(Error);
+    expect(calls).toEqual([RELEASES_API]);
+    expect(fs.existsSync(mod.MANAGED_RAD_PATH)).toBe(false);
+  });
+
+  it("keeps an installed binary whose release cannot be read", async () => {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    fs.mkdirSync(path.dirname(mod.MANAGED_RAD_PATH), { recursive: true });
+    fs.writeFileSync(mod.MANAGED_RAD_PATH, "not an executable image");
+    writeManagedBicepStub();
+    const logs: string[] = [];
+
+    await expect(
+      mod.ensureRadBinary({ log: (message) => logs.push(message) })
+    ).resolves.toBe(mod.MANAGED_RAD_PATH);
+    expect(logs).toContain(
+      `Could not determine the Radius release of ${mod.MANAGED_RAD_PATH}; using it as-is.`
+    );
+  });
+
+  it("replaces a mismatched managed binary but keeps it when the offline replacement fails", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "rad-reconcile-win-"));
+    const preload = path.join(root, "fake-version.cjs");
+    const previousNodeOptions = process.env.NODE_OPTIONS;
+    try {
+      fs.writeFileSync(
+        preload,
+        [
+          'require("node:module").runMain = () => {',
+          '  process.stdout.write(JSON.stringify({ release: "v0.1.0" }));',
+          "};"
+        ].join("\n")
+      );
+      const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+      process.env.NODE_OPTIONS =
+        previousNodeOptions ?
+          `${previousNodeOptions} ${preloadOption}`
+        : preloadOption;
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      fs.mkdirSync(path.dirname(mod.MANAGED_RAD_PATH), { recursive: true });
+      fs.copyFileSync(process.execPath, mod.MANAGED_RAD_PATH);
+      writeManagedBicepStub();
+      mockHttpsGet({}, []);
+      const logs: string[] = [];
+
+      await expect(
+        mod.ensureRadBinary({ log: (message) => logs.push(message) })
+      ).resolves.toBe(mod.MANAGED_RAD_PATH);
+      expect(logs).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining("differs from the pinned release"),
+          expect.stringContaining("Could not install rad")
+        ])
+      );
+      expect(fs.statSync(mod.MANAGED_RAD_PATH).size).toBe(
+        fs.statSync(process.execPath).size
+      );
+    } finally {
+      if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previousNodeOptions;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a managed binary that matches the pinned release", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "rad-release-match-"));
+    const preload = path.join(root, "fake-version.cjs");
+    const previousNodeOptions = process.env.NODE_OPTIONS;
+    try {
+      fs.writeFileSync(
+        preload,
+        [
+          'require("node:module").runMain = () => {',
+          `  process.stdout.write(JSON.stringify({ release: ${JSON.stringify(RADIUS_RELEASE_TAG)} }));`,
+          "};"
+        ].join("\n")
+      );
+      const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+      process.env.NODE_OPTIONS =
+        previousNodeOptions ?
+          `${previousNodeOptions} ${preloadOption}`
+        : preloadOption;
+      vi.resetModules();
+      const mod = await import("./rad.js");
+      fs.mkdirSync(path.dirname(mod.MANAGED_RAD_PATH), { recursive: true });
+      fs.copyFileSync(process.execPath, mod.MANAGED_RAD_PATH);
+      writeManagedBicepStub();
+
+      await expect(mod.ensureRadBinary()).resolves.toBe(mod.MANAGED_RAD_PATH);
+      expect(fs.statSync(mod.MANAGED_RAD_PATH).size).toBe(
+        fs.statSync(process.execPath).size
+      );
+    } finally {
+      if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previousNodeOptions;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("shares an in-flight resolution and reuses its cached binary on later calls", async () => {
+    process.env.RADIUS_RAD_BINARY = process.execPath;
+    process.env.RADIUS_RAD_SKIP_VERSION_CHECK = "1";
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    writeManagedBicepStub();
+
+    const first = mod.ensureRadBinary();
+    const second = mod.ensureRadBinary();
+    expect(second).toBe(first);
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      process.execPath,
+      process.execPath
+    ]);
+    await expect(mod.ensureRadBinary()).resolves.toBe(process.execPath);
+  });
+});
+
 // spawnRad drives a real child process, so the fake `rad` is an executable
 // shebang script; that only works on POSIX. Skip (don't drop) on Windows.
 const describeSpawn = process.platform === "win32" ? describe.skip : describe;
@@ -2305,59 +3475,7 @@ describe("tryAcquireLock", () => {
   });
 });
 
-describe("parseVersion", () => {
-  it("parses a plain v-prefixed release into its numeric core", () => {
-    expect(parseVersion("v1.2.3")).toEqual([1, 2, 3]);
-  });
-
-  it("accepts a bare (unprefixed) version", () => {
-    expect(parseVersion("0.44.0")).toEqual([0, 44, 0]);
-  });
-
-  it("ignores a prerelease/git-describe suffix", () => {
-    expect(parseVersion("v0.60.0-rc1-1-gdeadbee")).toEqual([0, 60, 0]);
-  });
-
-  it("ignores build metadata after a +", () => {
-    expect(parseVersion("1.2.3+build.7")).toEqual([1, 2, 3]);
-  });
-
-  it("returns null for anything without a numeric major.minor.patch", () => {
-    expect(parseVersion("edge")).toBeNull();
-    expect(parseVersion("v1.2")).toBeNull();
-    expect(parseVersion("")).toBeNull();
-    expect(parseVersion(undefined)).toBeNull();
-  });
-});
-
-describe("compareVersions", () => {
-  it("treats identical versions (with or without the v prefix) as equal", () => {
-    expect(compareVersions("v1.2.3", "1.2.3")).toBe(0);
-  });
-
-  it("orders by major, then minor, then patch", () => {
-    expect(compareVersions("v0.44.0", "v0.45.0")).toBe(-1);
-    expect(compareVersions("v0.45.0", "v0.44.0")).toBe(1);
-    expect(compareVersions("v1.0.0", "v0.99.99")).toBe(1);
-    expect(compareVersions("v1.2.3", "v1.2.4")).toBe(-1);
-  });
-
-  it("preserves a developer build with the same core as the latest release", () => {
-    expect(compareVersions("v0.60.0-rc1-1-gdeadbee", "v0.60.0")).toBe(0);
-    expect(compareVersions("v0.60.0", "v0.60.0-rc1-1-gdeadbee")).toBe(0);
-  });
-
-  it("lets a newer core beat a release regardless of its development suffix", () => {
-    expect(compareVersions("v0.60.0-rc1-1-gdeadbee", "v0.48.0")).toBe(1);
-  });
-
-  it("returns 0 when either version is unparseable so callers don't churn", () => {
-    expect(compareVersions("edge", "v1.2.3")).toBe(0);
-    expect(compareVersions("v1.2.3", "not-a-version")).toBe(0);
-  });
-});
-
-describe("radBinaryVersion", () => {
+describe("radBinaryRelease", () => {
   it("resolves to null (never throws) when the binary path does not exist", async () => {
     const missing = path.join(
       os.tmpdir(),
@@ -2365,11 +3483,11 @@ describe("radBinaryVersion", () => {
       `rad-${Date.now()}`
     );
     await expect(
-      radBinaryVersion(missing, { timeout: 2000 })
+      radBinaryRelease(missing, { timeout: 2000 })
     ).resolves.toBeNull();
   });
 
-  it("drains stderr beyond the pipe buffer while reading the version", async () => {
+  it("drains stderr beyond the pipe buffer while reading the release", async () => {
     const directory = fs.mkdtempSync(
       path.join(os.tmpdir(), "rad-version-stderr-")
     );
@@ -2380,7 +3498,7 @@ describe("radBinaryVersion", () => {
       [
         'require("node:module").runMain = () => {};',
         'process.stderr.write("x".repeat(2 * 1024 * 1024), () => {',
-        '  process.stdout.write(JSON.stringify({ version: "v0.60.0" }), () => {',
+        '  process.stdout.write(JSON.stringify({ release: "v0.60.0", commit: "abc" }), () => {',
         "    process.exit(0);",
         "  });",
         "});"
@@ -2395,8 +3513,39 @@ describe("radBinaryVersion", () => {
 
     try {
       await expect(
-        radBinaryVersion(process.execPath, { timeout: 5000 })
+        radBinaryRelease(process.execPath, { timeout: 5000 })
       ).resolves.toBe("v0.60.0");
+    } finally {
+      if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = previousNodeOptions;
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("terminates a version command that exceeds its timeout", async () => {
+    const directory = fs.mkdtempSync(
+      path.join(os.tmpdir(), "rad-version-hang-")
+    );
+    const preload = path.join(directory, "fake-rad.cjs");
+    const previousNodeOptions = process.env.NODE_OPTIONS;
+    fs.writeFileSync(
+      preload,
+      [
+        'require("node:module").runMain = () => {',
+        "  setInterval(() => {}, 5000);",
+        "};"
+      ].join("\n")
+    );
+    const preloadOption = `--require="${preload.replaceAll("\\", "/")}"`;
+    process.env.NODE_OPTIONS =
+      previousNodeOptions ?
+        `${previousNodeOptions} ${preloadOption}`
+      : preloadOption;
+
+    try {
+      await expect(
+        radBinaryRelease(process.execPath, { timeout: 50 })
+      ).resolves.toBeNull();
     } finally {
       if (previousNodeOptions === undefined) delete process.env.NODE_OPTIONS;
       else process.env.NODE_OPTIONS = previousNodeOptions;
@@ -2411,13 +3560,18 @@ describe("radBinaryVersion", () => {
 const describeReconcile =
   process.platform === "win32" ? describe.skip : describe;
 describeReconcile("ensureRadBinary version reconciliation", () => {
-  const RELEASES_API =
-    "https://api.github.com/repos/radius-project/radius/releases/latest";
+  const RELEASES_API = `https://api.github.com/repos/radius-project/radius/releases/tags/${RADIUS_RELEASE_TAG}`;
   const savedEnv: Record<string, string | undefined> = {};
-  let managedBackup: Buffer | null = null;
-  let managedMode: number | null = null;
-  let bicepBackup: Buffer | null = null;
-  let bicepMode: number | null = null;
+
+  // ensureRadBinary caches its resolved path per module, so each test loads a
+  // fresh module to exercise the reconcile path.
+  async function freshEnsureRadBinary(
+    options?: Parameters<typeof ensureRadBinary>[0]
+  ): Promise<string> {
+    vi.resetModules();
+    const mod = await import("./rad.js");
+    return mod.ensureRadBinary(options);
+  }
 
   function writeFakeRad(dest: string, version: string): void {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -2425,7 +3579,7 @@ describeReconcile("ensureRadBinary version reconciliation", () => {
       dest,
       `#!/usr/bin/env node
 if (process.argv.includes("version")) {
-  process.stdout.write(JSON.stringify({ version: "${version}" }));
+  process.stdout.write(JSON.stringify({ version: "${version}", release: "${version}" }));
 }
 `,
       "utf8"
@@ -2437,24 +3591,8 @@ if (process.argv.includes("version")) {
     savedEnv.RADIUS_RAD_BINARY = process.env.RADIUS_RAD_BINARY;
     savedEnv.RADIUS_RAD_SKIP_VERSION_CHECK =
       process.env.RADIUS_RAD_SKIP_VERSION_CHECK;
-    if (fs.existsSync(MANAGED_RAD_PATH)) {
-      managedBackup = fs.readFileSync(MANAGED_RAD_PATH);
-      managedMode = fs.statSync(MANAGED_RAD_PATH).mode;
-    } else {
-      managedBackup = null;
-      managedMode = null;
-    }
-    if (fs.existsSync(MANAGED_BICEP_PATH)) {
-      bicepBackup = fs.readFileSync(MANAGED_BICEP_PATH);
-      bicepMode = fs.statSync(MANAGED_BICEP_PATH).mode;
-    } else {
-      bicepBackup = null;
-      bicepMode = null;
-    }
-    fs.rmSync(MANAGED_RAD_PATH, { force: true });
-    fs.mkdirSync(path.dirname(MANAGED_BICEP_PATH), { recursive: true });
-    fs.writeFileSync(MANAGED_BICEP_PATH, "bicep");
-    if (process.platform !== "win32") fs.chmodSync(MANAGED_BICEP_PATH, 0o755);
+    resetManagedBin();
+    writeManagedBicepStub();
   });
 
   afterEach(() => {
@@ -2466,94 +3604,141 @@ if (process.argv.includes("version")) {
     else
       process.env.RADIUS_RAD_SKIP_VERSION_CHECK =
         savedEnv.RADIUS_RAD_SKIP_VERSION_CHECK;
-    fs.rmSync(MANAGED_RAD_PATH, { force: true });
-    if (managedBackup) {
-      fs.mkdirSync(path.dirname(MANAGED_RAD_PATH), { recursive: true });
-      fs.writeFileSync(MANAGED_RAD_PATH, managedBackup);
-      if (managedMode !== null) fs.chmodSync(MANAGED_RAD_PATH, managedMode);
-    }
-    fs.rmSync(MANAGED_BICEP_PATH, { force: true });
-    if (bicepBackup) {
-      fs.mkdirSync(path.dirname(MANAGED_BICEP_PATH), { recursive: true });
-      fs.writeFileSync(MANAGED_BICEP_PATH, bicepBackup);
-      if (bicepMode !== null) fs.chmodSync(MANAGED_BICEP_PATH, bicepMode);
-    }
+    resetManagedBin();
     vi.restoreAllMocks();
   });
 
-  it("upgrades an older managed binary to the latest release", async () => {
-    delete process.env.RADIUS_RAD_BINARY;
-    writeFakeRad(MANAGED_RAD_PATH, "v0.1.0");
+  const fakeRadSource = (version: string) => `#!/usr/bin/env node
+if (process.argv.includes("version")) {
+  process.stdout.write(JSON.stringify({ version: "${version}", release: "${version}" }));
+}
+`;
 
+  function mockPinnedRelease(calls: string[]): string {
     const asset = releaseAsset();
-    const tag = "v0.2.0";
-    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${tag}/${asset}`;
-    const calls: string[] = [];
+    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${RADIUS_RELEASE_TAG}/${asset}`;
     mockHttpsGet(
       {
         [RELEASES_API]: {
           body: JSON.stringify({
-            tag_name: tag,
+            tag_name: RADIUS_RELEASE_TAG,
             assets: [{ name: asset, digest: "" }]
           })
         },
-        [downloadUrl]: {
-          body: `#!/usr/bin/env node
-if (process.argv.includes("version")) {
-  process.stdout.write(JSON.stringify({ version: "${tag}" }));
-}
-`
-        }
+        [downloadUrl]: { body: fakeRadSource(RADIUS_RELEASE_TAG) }
       },
       calls
     );
+    return downloadUrl;
+  }
 
-    const logs: string[] = [];
-    const resolved = await ensureRadBinary({ log: (m) => logs.push(m) });
+  it.each([
+    ["older", "v0.1.0"],
+    ["newer", "v99.0.0"],
+    ["unparseable", "edge"],
+    ["prerelease", `${RADIUS_RELEASE_TAG}-rc.1`]
+  ])(
+    "replaces a %s managed binary with the pinned release",
+    async (_label, installed) => {
+      delete process.env.RADIUS_RAD_BINARY;
+      writeFakeRad(MANAGED_RAD_PATH, installed);
+
+      const calls: string[] = [];
+      const downloadUrl = mockPinnedRelease(calls);
+
+      const logs: string[] = [];
+      const resolved = await freshEnsureRadBinary({ log: (m) => logs.push(m) });
+
+      expect(resolved).toBe(MANAGED_RAD_PATH);
+      expect(calls).toContain(RELEASES_API);
+      expect(calls).toContain(downloadUrl);
+      expect(logs.some((m) => m.includes("pinned release"))).toBe(true);
+      await expect(radBinaryRelease(MANAGED_RAD_PATH)).resolves.toBe(
+        RADIUS_RELEASE_TAG
+      );
+    }
+  );
+
+  it("keeps a managed binary that already matches the pinned release without network calls", async () => {
+    delete process.env.RADIUS_RAD_BINARY;
+    writeFakeRad(MANAGED_RAD_PATH, RADIUS_RELEASE_TAG);
+
+    const calls: string[] = [];
+    mockHttpsGet({}, calls);
+    const resolved = await freshEnsureRadBinary();
 
     expect(resolved).toBe(MANAGED_RAD_PATH);
-    expect(calls).toContain(RELEASES_API);
-    expect(calls).toContain(downloadUrl);
-    expect(logs.some((m) => m.includes("upgrading"))).toBe(true);
+    expect(calls).toEqual([]);
   });
 
-  it("warns but does not download when RADIUS_RAD_BINARY is older", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rad-override-"));
-    const override = path.join(tmp, "rad");
-    writeFakeRad(override, "v0.1.0");
-    process.env.RADIUS_RAD_BINARY = override;
+  it("keeps the installed binary and reports HTTP 404 when the pinned tag is missing", async () => {
+    delete process.env.RADIUS_RAD_BINARY;
+    writeFakeRad(MANAGED_RAD_PATH, "v0.1.0");
 
-    const asset = releaseAsset();
-    const tag = "v0.2.0";
-    const downloadUrl = `https://github.com/radius-project/radius/releases/download/${tag}/${asset}`;
     const calls: string[] = [];
     mockHttpsGet(
-      {
-        [RELEASES_API]: {
-          body: JSON.stringify({
-            tag_name: tag,
-            assets: [{ name: asset, digest: "" }]
-          })
-        }
-      },
+      { [RELEASES_API]: { statusCode: 404, body: '{"message":"Not Found"}' } },
       calls
     );
+    const logs: string[] = [];
+    const resolved = await freshEnsureRadBinary({ log: (m) => logs.push(m) });
+
+    expect(resolved).toBe(MANAGED_RAD_PATH);
+    expect(calls).toEqual([RELEASES_API]);
+    expect(logs).toContain(
+      `Could not install rad ${RADIUS_RELEASE_TAG} (GET ${RELEASES_API} failed: HTTP 404); using v0.1.0.`
+    );
+    await expect(radBinaryRelease(MANAGED_RAD_PATH)).resolves.toBe("v0.1.0");
+  });
+
+  it.each([
+    ["older", "v0.1.0"],
+    ["newer", "v99.0.0"],
+    ["unparseable", "edge"],
+    ["prerelease", `${RADIUS_RELEASE_TAG}-rc.1`]
+  ])(
+    "warns but never replaces or rejects a %s RADIUS_RAD_BINARY",
+    async (_label, installed) => {
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rad-override-"));
+      const override = path.join(tmp, "rad");
+      writeFakeRad(override, installed);
+      process.env.RADIUS_RAD_BINARY = override;
+
+      const calls: string[] = [];
+      mockHttpsGet({}, calls);
+
+      const logs: string[] = [];
+      const resolved = await freshEnsureRadBinary({ log: (m) => logs.push(m) });
+
+      expect(resolved).toBe(override);
+      expect(calls).toEqual([]);
+      expect(
+        logs.some(
+          (m) =>
+            m.includes("RADIUS_RAD_BINARY") &&
+            m.includes(RADIUS_RELEASE_TAG) &&
+            m.includes("using it anyway")
+        )
+      ).toBe(true);
+
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  );
+
+  it("does not warn when RADIUS_RAD_BINARY matches the pinned release", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rad-override-match-"));
+    const override = path.join(tmp, "rad");
+    writeFakeRad(override, RADIUS_RELEASE_TAG);
+    process.env.RADIUS_RAD_BINARY = override;
 
     const logs: string[] = [];
-    const resolved = await ensureRadBinary({ log: (m) => logs.push(m) });
+    const resolved = await freshEnsureRadBinary({ log: (m) => logs.push(m) });
 
     expect(resolved).toBe(override);
-    expect(calls).toEqual([RELEASES_API]);
-    expect(calls).not.toContain(downloadUrl);
-    expect(
-      logs.some(
-        (m) => m.includes("RADIUS_RAD_BINARY") && m.includes("using it anyway")
-      )
-    ).toBe(true);
+    expect(logs.some((m) => m.includes("using it anyway"))).toBe(false);
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });
-
   it("skips the version check network call when RADIUS_RAD_SKIP_VERSION_CHECK is set", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rad-skip-check-"));
     const override = path.join(tmp, "rad");
@@ -2563,7 +3748,7 @@ if (process.argv.includes("version")) {
 
     const calls: string[] = [];
     mockHttpsGet({}, calls);
-    const resolved = await ensureRadBinary();
+    const resolved = await freshEnsureRadBinary();
 
     expect(resolved).toBe(override);
     expect(calls).toEqual([]);

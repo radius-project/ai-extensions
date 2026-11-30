@@ -3,21 +3,18 @@
 //
 // Every fake here is in-memory only: no port is bound, no CLI is spawned, no
 // network call is made, and no real filesystem is mutated. Pure, already
-// well-tested adapter modules (deploy-tools.ts, source-refs.ts,
+// well-tested adapter modules (source-refs.ts,
 // publish-targets.ts) are reused as-is since they perform no I/O themselves;
 // everything that actually touches the outside world (servers, github,
 // workspace/git, rad, fetch, fs, execFile, the SDK session) is faked.
 
 import { vi } from "vitest";
 import type { Mock } from "vitest";
-import {
-  selectDeployEntry,
-  buildDeployPayload,
-  validateDeployPayload,
-  validateDeployAttempt,
-  summarizeDeployStatus,
-  describeDeployStarted
-} from "../../../src/deploy-tools.js";
+import { computeGraphDiff } from "@radius-project/core";
+import type {
+  GraphSourceIdentity,
+  GraphSourceRead
+} from "@radius-project/core";
 import {
   getSourceRefResources,
   prepareSourceRefResources,
@@ -36,6 +33,8 @@ import {
 } from "../../../src/workspace.js";
 import { renderPrDiffMarkdown } from "../../../src/pr-diff-markdown.js";
 import { createSessionHolder } from "../../../src/runtime/session.js";
+import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
+import { createFakeDeploymentRuntime } from "./deployment.js";
 import type { SessionPort } from "../../../src/runtime/session.js";
 import type {
   RadiusExtensionDependencies,
@@ -45,7 +44,7 @@ import type {
   CanvasServerEntry,
   SessionPromptMessage
 } from "../../../src/server.js";
-import type { CanvasGraphResource, CanvasState } from "../../../src/shared.js";
+import type { CanvasGraphResource } from "../../../src/shared.js";
 
 export interface FakeServer {
   close: Mock;
@@ -102,6 +101,9 @@ export interface FakeDependenciesOptions {
   // of a committed, unmodified model, so tests opt in to the risky states.
   modelRecoverable?: boolean;
   generatorVersion?: string;
+  // Radius version the installed CLI uses. Defaults to "0.60", the version the
+  // shared origin fixtures record.
+  radiusVersion?: string;
   // Newest modeling-run staging activity in the workspace checkout. Defaults to
   // null: no run in flight, which is the ordinary case, so tests opt in to a
   // run that is already under way.
@@ -116,10 +118,12 @@ export interface FakeDependenciesOptions {
 
 // Builds a complete RadiusExtensionDependencies fake. `servers` is a real Map
 // (not a fake) since it is just in-memory bookkeeping the SUT is expected to
-// read/write directly, mirroring server.ts's own module-level Map.
+// read/write directly, mirroring the production runtime's server Map.
 export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
   const servers = new Map<string, CanvasServerEntry>();
   const sessionHolder = createSessionHolder();
+  const executionOwner = createEnvironmentExecutionOwner();
+  const pluginUpdateAnswers = new Map<string, number>();
 
   const workspaceContext: WorkspaceContext = options.workspaceContext ?? {
     workspacePath: "/workspace",
@@ -152,22 +156,15 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
   let lastWebviewActivityAt = 0;
 
   const capturedHostCallbacks: {
-    appBicepHandoff?: (input: {
-      repo: string;
-      branches: string[];
-      page: string;
-      state?: CanvasState;
-    }) => Promise<unknown>;
-    deployRepairHandoff?:
-      | ((input: {
-          repo: string;
-          branch: string;
-          error: string;
-          deployRunUrl: string;
-          attemptId: string;
-          instanceId: string;
-        }) => unknown)
-      | null;
+    authoringLifecycle?: Parameters<
+      RadiusExtensionDependencies["hostCallbacks"]["setAuthoringLifecycle"]
+    >[0];
+    appBicepHandoff?: Parameters<
+      RadiusExtensionDependencies["hostCallbacks"]["setAppBicepHandoff"]
+    >[0];
+    deployRepairHandoff?: Parameters<
+      RadiusExtensionDependencies["hostCallbacks"]["setDeployRepairHandoff"]
+    >[0];
     deployFailureNotice?:
       | ((input: {
           repo: string;
@@ -188,8 +185,51 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
     ) => Promise<unknown>;
   } = {};
 
+  const graphReadFile = vi.fn(
+    async (
+      source: GraphSourceIdentity,
+      repoPath: string
+    ): Promise<GraphSourceRead> => {
+      try {
+        const local = source.kind === "workspace";
+        const content = await (local ?
+          deps.appModel.fetchWorkspaceFile(
+            {
+              workspacePath: source.workspacePath,
+              workspaceRepo: source.repo,
+              workspaceBranch: source.ref
+            },
+            source.repo,
+            source.ref,
+            repoPath
+          )
+        : deps.appModel.fetchRepoFile(source.repo, source.ref, repoPath));
+        return content === null ?
+            {
+              status: "absent",
+              source: { ...source, definitionPath: repoPath }
+            }
+          : {
+              status: "present",
+              source: { ...source, definitionPath: repoPath },
+              content
+            };
+      } catch (error) {
+        return { status: "unavailable", source, diagnostic: String(error) };
+      }
+    }
+  );
+
   const deps: RadiusExtensionDependencies = {
     logError: vi.fn(),
+    automaticPluginUpdates: false,
+    pluginUpdatePreferences: {
+      lastAnsweredAt: async (marketplace) =>
+        pluginUpdateAnswers.get(marketplace),
+      rememberAnswer: async (marketplace, answeredAt) => {
+        pluginUpdateAnswers.set(marketplace, answeredAt);
+      }
+    },
     session: sessionHolder,
     // Instant, so no suite spends real seconds inside a runtime wait. The
     // durations themselves are asserted by the unit tests that own them.
@@ -199,6 +239,23 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
     },
     servers,
     getOrCreateServer,
+    stopServer: vi.fn(async (instanceId, force) => {
+      const entry = servers.get(instanceId);
+      if (!entry) return;
+      entry.observation?.stop();
+      servers.delete(instanceId);
+      if (force) entry.server.closeAllConnections?.();
+      await new Promise<void>((resolve, reject) => {
+        entry.server.close((error) => {
+          if (
+            error &&
+            !("code" in error && error.code === "ERR_SERVER_NOT_RUNNING")
+          )
+            reject(error);
+          else resolve();
+        });
+      });
+    }),
     getLastWebviewActivityAt: vi.fn(() => lastWebviewActivityAt),
     workspace: {
       hasRadiusApplicationModel: vi.fn(
@@ -213,10 +270,6 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       // rests on it, so a hand-synced copy that drifted looser would let tests
       // assert behavior production cannot produce.
       isWorkspaceSelection: vi.fn(isWorkspaceSelection),
-      fetchWorkspaceBicep: vi.fn(
-        async (_state, repo: string, branch: string) =>
-          bicepByRepoBranch[`workspace:${repo}@${branch}`] ?? null
-      ),
       fetchWorkspaceTree: vi.fn(
         async (
           _state,
@@ -250,26 +303,53 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       ),
       getDefaultBranch: vi.fn(async () => options.defaultBranch ?? "main")
     },
+    graphSources: {
+      assertWorkspaceSource: vi.fn(async () => {}),
+      read: vi.fn(async (request): Promise<GraphSourceRead> => {
+        const workspace = request.workspace;
+        const local =
+          !request.committedOnly &&
+          !!workspace?.authorized &&
+          workspace.repo === request.repo &&
+          workspace.ref === request.ref;
+        const source: GraphSourceIdentity = {
+          kind: local ? "workspace" : "github",
+          repo: request.repo,
+          ref: request.ref,
+          definitionPath: request.definitionPath || ".radius/app.bicep",
+          ...(local ?
+            { workspacePath: workspace?.path }
+          : {
+              revision:
+                headCommits[`${request.repo}@${request.ref}`] || "a".repeat(40)
+            })
+        };
+        try {
+          if (request.definitionPath)
+            return graphReadFile(source, request.definitionPath);
+          const content =
+            bicepByRepoBranch[
+              `${local ? "workspace" : "remote"}:${request.repo}@${request.ref}`
+            ] ?? null;
+          return content === null ?
+              { status: "absent", source }
+            : { status: "present", source, content };
+        } catch (error) {
+          return { status: "unavailable", source, diagnostic: String(error) };
+        }
+      }),
+      readFile: graphReadFile,
+      stage: vi.fn(async () => ({
+        dir: "/workspace/.radius",
+        owned: false,
+        fingerprint: "fixture-artifacts",
+        dispose: vi.fn(async () => {})
+      }))
+    },
     core: {
       computeGraphDiff: vi.fn(
-        (base: CanvasGraphResource[], head: CanvasGraphResource[]) => {
-          const baseIds = new Set(base.map((r) => r.id));
-          const headIds = new Set(head.map((r) => r.id));
-          const added = head
-            .filter((r) => !baseIds.has(r.id))
-            .map((r) => ({ ...r, diffStatus: "added" as const }));
-          const removed = base
-            .filter((r) => !headIds.has(r.id))
-            .map((r) => ({ ...r, diffStatus: "removed" as const }));
-          const unchanged = head
-            .filter((r) => baseIds.has(r.id))
-            .map((r) => ({ ...r, diffStatus: "unchanged" as const }));
-          return [...unchanged, ...added, ...removed];
-        }
-      ),
-      fetchBicepFromRepo: vi.fn(
-        async (_github, repo: string, branch: string) =>
-          bicepByRepoBranch[`remote:${repo}@${branch}`] ?? null
+        (base: CanvasGraphResource[], head: CanvasGraphResource[]) =>
+          computeGraphDiff(base, head)
       ),
       filterGraphVisualizationResources: vi.fn(
         (resources: CanvasGraphResource[]) =>
@@ -280,21 +360,24 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       buildGraphViaRad: vi.fn(async () => []),
       ensureRadBinary: vi.fn(async () => undefined),
       runRadBicepPublishExtension: vi.fn(async () => undefined),
-      runRadBicepPublish: vi.fn(
-        async () => "br:ghcr.io/acme/widgets/recipe:v1"
-      ),
-      radArtifactsDirForSelection: vi.fn(async () => ({
-        dir: "/workspace/.radius",
-        remote: false
-      }))
+      runRadBicepPublish: vi.fn(async () => "br:ghcr.io/acme/widgets/recipe:v1")
     },
-    deployTools: {
-      selectDeployEntry,
-      buildDeployPayload,
-      validateDeployPayload,
-      validateDeployAttempt,
-      summarizeDeployStatus,
-      describeDeployStarted
+    deployment: createFakeDeploymentRuntime(),
+    readDeploymentModel: vi.fn(async () => ({
+      status: "available" as const,
+      content: "fixture managed model",
+      fromWorkspace: true
+    })),
+    environment: {
+      start: vi.fn(async () => {
+        throw new Error("Environment setup was not scripted.");
+      }),
+      status: vi.fn(async () => {
+        throw new Error("Environment status was not scripted.");
+      }),
+      control: vi.fn(async () => {
+        throw new Error("Environment control was not scripted.");
+      })
     },
     sourceRefs: {
       getSourceRefResources,
@@ -309,6 +392,9 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       validateGhcrTargetForRepo: vi.fn(validateGhcrTargetForRepo)
     },
     hostCallbacks: {
+      setAuthoringLifecycle: vi.fn((lifecycle) => {
+        capturedHostCallbacks.authoringLifecycle = lifecycle;
+      }),
       setAppBicepHandoff: vi.fn((fn) => {
         capturedHostCallbacks.appBicepHandoff = fn;
       }),
@@ -326,29 +412,34 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       })
     },
     process: {
+      runValidator: vi.fn(async () => ({ stdout: "", stderr: "" })),
       existsSync: vi.fn(() => true),
       execFile: vi.fn(async () => ({ stdout: "", stderr: "" }))
     },
-    deploy: {
-      fetch: vi.fn(
-        async () =>
-          new Response(JSON.stringify({}), {
-            status: 200,
-            headers: { "Content-Type": "application/json" }
-          })
-      )
+    executionOwner: {
+      ...executionOwner,
+      shutdown: vi.fn(executionOwner.shutdown),
+      hasActiveDeletionTasks: vi.fn(executionOwner.hasActiveDeletionTasks),
+      onDeletionTasksSettled: vi.fn(executionOwner.onDeletionTasksSettled),
+      hasActiveEnvironmentTasks: vi.fn(
+        executionOwner.hasActiveEnvironmentTasks
+      ),
+      markEnvironmentInstanceShuttingDown: vi.fn(
+        executionOwner.markEnvironmentInstanceShuttingDown
+      ),
+      onEnvironmentTasksSettled: vi.fn(executionOwner.onEnvironmentTasksSettled)
     },
     operations: {
-      setupInFlight: vi.fn(() => false),
-      hasActiveEnvironmentTasks: vi.fn((_instanceId: string) => false),
-      markEnvironmentInstanceShuttingDown: vi.fn(),
-      onEnvironmentTasksSettled: vi.fn(
-        (_instanceId: string, _listener: () => void) => () => {}
-      )
+      setupInFlight: vi.fn(() => false)
     },
     appModel: {
       generatorVersion: vi.fn(() => options.generatorVersion ?? "0.1.0-test"),
+      radiusVersion: vi.fn(async () => options.radiusVersion ?? "0.60"),
       workspaceHeadCommit: vi.fn(
+        async (workspacePath: string | null | undefined) =>
+          headCommits[`workspace:${workspacePath}`] ?? ""
+      ),
+      workspaceSourceRevision: vi.fn(
         async (workspacePath: string | null | undefined) =>
           headCommits[`workspace:${workspacePath}`] ?? ""
       ),
@@ -374,6 +465,20 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
           filesByRepoBranch[`remote:${repo}@${branch}:${repoPath}`] ?? null
       )
     },
+    beginManagedModel: vi.fn((workspace: string) => ({
+      stagingDir: `${workspace}/.radius/.staging-managed-test`,
+      artifact: () => {
+        throw new Error("No test publication artifact configured");
+      },
+      assertBaseline: vi.fn(),
+      cancel: vi.fn(),
+      validate: async () => {
+        throw new Error("No test model validation configured");
+      },
+      promote: async () => {
+        throw new Error("No test promotion configured");
+      }
+    })),
     radiusAppBicepSkill: vi.fn((repoPath?: string, brief?: string) =>
       JSON.stringify({
         skill: "radius-app-bicep",

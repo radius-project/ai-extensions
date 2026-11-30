@@ -1,5 +1,329 @@
 # radius
 
+## 0.6.1
+
+### Patch Changes
+
+- [#1278](https://github.com/radius-project/ai-extensions/pull/1278) [@kachawla](https://github.com/kachawla) - **Security:** In any region, app IAM roles in an AWS environment can no longer change the account's S3 Block Public Access or EC2 snapshot Block Public Access, turn off EBS default encryption or EC2 image Block Public Access, change or reset the default EBS KMS key, stop, delete, or update CloudTrail trails or change their event selectors, delete or update GuardDuty detectors, or create or update GuardDuty filters or trusted IP lists.
+
+- [#1289](https://github.com/radius-project/ai-extensions/pull/1289) [@AzureMike](https://github.com/AzureMike) - **Fixed:** Application model generation and refresh requested from the Radius graph now start even when Copilot cannot find the Radius tools at that moment, for example while the extension is reconnecting or when the selected agent's tool list leaves them out.
+
+- [#1283](https://github.com/radius-project/ai-extensions/pull/1283) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep outdated graph comparisons opened by Copilot from replacing a newer comparison or requesting repairs. Clean up temporary compilation files and report cleanup failures without hiding the graph result.
+
+- [#1283](https://github.com/radius-project/ai-extensions/pull/1283) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep application graph comparisons opened by Copilot on the selected workspace or committed revision. Stop automatic regeneration when the model or its workspace provenance cannot be read. If model generation leaves an empty file, Canvas names the file, explains how to recover, and preserves the original diagnostic.
+
+- [#1283](https://github.com/radius-project/ai-extensions/pull/1283) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Generate pull request graph diffs from the commits currently pushed to GitHub and report their exact SHAs. Unpublished branches cannot be compared, and saved worktree edits or unpushed commits do not appear in the diff.
+
+- [#1287](https://github.com/radius-project/ai-extensions/pull/1287) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep the deployed graph polling the current deployment instead of displaying stale results from a superseded run.
+
+- [#1281](https://github.com/radius-project/ai-extensions/pull/1281) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Accept comments and trailing commas in Bicep configuration during graph compilation, and recognize built-in extension mappings without looking for local files. Canvas graph refreshes, planning, interactive comparisons, and deployment graph recovery also handle blank extension aliases and padded Radius pins.
+
+- [#1281](https://github.com/radius-project/ai-extensions/pull/1281) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Identify the file and GitHub's 1 MiB inline limit when a committed graph input cannot be read because it is too large. Recheck access to the selected commit so a permission failure is not mistaken for a missing graph input.
+
+- [#1282](https://github.com/radius-project/ai-extensions/pull/1282) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** If Canvas cannot save a newly built application graph, it keeps the previous saved file and shows a warning alongside the new graph. Canvas also cleans up temporary compilation files and discards plans and interactive comparisons that are superseded by a workspace checkout.
+
+- [#1286](https://github.com/radius-project/ai-extensions/pull/1286) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Allow model refresh to update older Radius release pins when legacy origin records have no saved Radius version.
+
+- [#1303](https://github.com/radius-project/ai-extensions/pull/1303) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Starting a Radius modeling run no longer deletes or reuses another run's staging directory, so a long-running model can finish without losing its staged work.
+
+- [#1297](https://github.com/radius-project/ai-extensions/pull/1297) [@kachawla](https://github.com/kachawla) - **Fixed:** Deleting an application no longer fails in routes Gateway cleanup when nothing was ever deployed to the environment, or when the environment has no routes recipe. Cleanup now keeps the Gateway in those cases, and an environment read failure is reported as a read failure instead of a missing routes recipe.
+
+- [#1282](https://github.com/radius-project/ai-extensions/pull/1282) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep Canvas graph refreshes, planning, and interactive branch comparisons on the selected saved workspace or GitHub revision. Report unreadable or empty models instead of silently substituting another source, and do not request authoring after a workspace branch change.
+
+- [#1279](https://github.com/radius-project/ai-extensions/pull/1279) [@kachawla](https://github.com/kachawla) - **Fixed:** When the application model is out of date because of uncommitted source changes and no commits have been made since it was generated, the refresh request now says so instead of reporting that the branch moved to the same commit the model was generated from.
+
+## 0.6.0
+
+### Minor Changes
+
+- [#1255](https://github.com/radius-project/ai-extensions/pull/1255) [@nellshamrell](https://github.com/nellshamrell) - **Added:** Recover terminal deployments with missing application evidence by loading cleanup details and confirming external cleanup for the exact workflow run, without dispatching cloud cleanup or hiding older deployments in listings or graph controls. Long histories no longer block ordinary listings, and a failed read in one environment leaves healthy environments visible.
+
+- [#1229](https://github.com/radius-project/ai-extensions/pull/1229) [@nellshamrell](https://github.com/nellshamrell) - **Added:** Deploy and monitor applications without opening Canvas. Each deployment returns an observation-only handle; repair handoffs retain a separate attempt ID. Omitting the start attempt ID or passing an empty string starts a fresh attempt, not a repair. Attempts are not restored after an extension restart.
+
+### Patch Changes
+
+- [#1255](https://github.com/radius-project/ai-extensions/pull/1255) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep active deployments visible when older workflow history is unreadable, without enabling cleanup during an active operation.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Preserve an application's deployment status, repair handles and attached panels when stopping tracking of another application's failed teardown. Cleanup also preserves unidentified deployments and newer attempts.
+
+- [#1228](https://github.com/radius-project/ai-extensions/pull/1228) [@kachawla](https://github.com/kachawla) - **Fixed:** An AWS environment deletion that the extension stopped part way now takes back its own deploy role lock when you click **Retry deletion**, instead of waiting on it and asking you to remove it. A **Delete setup** that the extension stopped part way also keeps every removal AWS already confirmed, so it no longer lists those resources as still there.
+
+- [#1238](https://github.com/radius-project/ai-extensions/pull/1238) [@kachawla](https://github.com/kachawla) - **Security:** AWS deploy roles that Radius creates are now tagged with the GitHub repository ID, and setup, Repair, environment delete, and the role picker use that tag alone to decide which repository owns a role. A new repository created at a renamed repository's old name can no longer reuse that repository's deploy role. The `radius-repository` name tag stays as a readable label only.
+
+  AWS support is still behind `RADIUS_CANVAS_AWS`, so existing roles are not migrated. A role created by an earlier build has no ID tag and belongs to no repository: setup refuses it by name and accepts it only when you pick it with "use an existing role…", and delete keeps its access entry.
+
+- [#1216](https://github.com/radius-project/ai-extensions/pull/1216) [@AzureMike](https://github.com/AzureMike) - **Added:** AWS environment setup now lets the `aws-eks` containers Recipe give each app its own IAM role through EKS Pod Identity. Setup creates a permissions boundary for the environment, records it in `AWS_APP_BOUNDARY_ARN`, and adds a `radius-app-roles-<repoId>` inline policy to the deploy role. That policy lets deployments manage IAM roles only under `/radius/apps/<repoId>/`, only with one of the repository's boundaries, and pass them only to EKS Pod Identity. Setup stops when the cluster has no ready `eks-pod-identity-agent` add-on or Radius can't read it, unless EKS Auto Mode is on. The new policy uses inline-policy space, so a deploy role now holds about 15 environments instead of about 17.
+
+  Environments set up by an earlier build must be set up again, because the pinned `aws-eks` recipe pack now requires `appPermissionsBoundaryArn`.
+
+- [#1224](https://github.com/radius-project/ai-extensions/pull/1224) [@nellshamrell](https://github.com/nellshamrell) - **Security:** Prevent excessive processing time when deployment models or copied PowerShell commands contain long repeated input.
+
+- [#1225](https://github.com/radius-project/ai-extensions/pull/1225) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep simultaneous deployments to different environments attached to their own workflow runs, so one deployment cannot report another's result or request repair for it.
+
+  Deployment and environment-deletion discovery require an exact correlation token and refuse ambiguous matches. A correlated run remains discoverable despite clock skew or a delayed listing.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Stop status polling from restoring a deleted application's graph. Once GitHub accepts a matching delete, its old deployment handles stop resolving and attached panels clear the old result without hiding later deployments. If the delete's run URL is unavailable, report the accepted dispatch with an empty URL and retain the operation lock rather than inviting a duplicate delete.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep deployment monitoring and repair delivery running when an active Canvas panel closes or resets in the same extension session. Reopened panels can attach to the shared deployment; attempts are not restored after an extension restart, and closing a panel does not cancel its remote workflow.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Show the current repository's unambiguous deployment when reusing a Canvas panel, even when its environment differs from the previous repository's. Keep explicitly targeted deployments visible until the panel context changes, and never reuse another repository's projected environment, provider, or model as defaults for a new deployment.
+
+- [#1229](https://github.com/radius-project/ai-extensions/pull/1229) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Report missing, ambiguous or stale deployment attempts and invalid service results explicitly instead of claiming that a deployment started or is still running.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Prevent overlapping local deploy, delete and abandon operations for the same repository and environment across tools and panels, including differently cased names. Preserve environment spelling for workflow and OIDC inputs. Refuse deployment when its default branch cannot be resolved instead of silently choosing `main`. Offer branch-push actions only when the deployment's repository and branch match the verified local workspace.
+
+- [#1229](https://github.com/radius-project/ai-extensions/pull/1229) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Return the documented `in_progress`, `success` and `failed` values from `radius_deploy_status`, so callers stop polling when deployment completes. An unconfirmed workflow outcome remains `failed` with guidance against automatic repair.
+
+- [#1225](https://github.com/radius-project/ai-extensions/pull/1225) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Refuse deployment before writing parameter secrets when installed workflows cannot accept the deployment model and correlation inputs. Install the current Radius release and regenerate the deployment workflows before retrying an incompatible workflow.
+
+  Deployments without an explicit model path continue to select `.radius/app.bicep` first, then `app.bicep` at the repository root. Explicit paths and repair attempts stay bound to the selected model rather than falling back to another file.
+
+  Unavailable or incomplete repository content now stops deployment instead of being mistaken for an empty model and silently selecting another file. Missing or malformed workflow inputs include upgrade guidance, and malformed GitHub response diagnostics use the host's credential redaction.
+
+- [#1254](https://github.com/radius-project/ai-extensions/pull/1254) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Preserve command failure details during resource discovery so a timeout can be distinguished from a failed command.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Restore per-resource deployment progress when deploying from Canvas without first opening the Planned page. Recover the graph from the selected application model without requiring the panel to stay open.
+
+- [#1225](https://github.com/radius-project/ai-extensions/pull/1225) [@nellshamrell](https://github.com/nellshamrell) - **Security:** Prevent long hyphen runs in deployment artifact names from causing excessive processing time while preserving existing name normalization.
+
+- [#1257](https://github.com/radius-project/ai-extensions/pull/1257) [@AzureMike](https://github.com/AzureMike) - **Fixed:** **Retry setup** after a failed credential check now runs the check again in a new GitHub Actions run, so a fix you made since the failure is verified. Before, Azure setups stopped with "The setup operation cannot be resumed with these inputs" and AWS setups stopped because the verify workflow on the default branch "does not match the exact content from this operation". **Continue setup** after a pause follows the verification run that setup already started.
+
+- [#1224](https://github.com/radius-project/ai-extensions/pull/1224) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Preserve empty arguments, quotes, and shell-special characters when copying CLI guidance into POSIX shells or PowerShell.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Deploy the selected application model consistently, including its parameters and workflow artifacts, instead of substituting a default model. Canvas resolves `.radius/app.bicep` or root `app.bicep` for the selected repository and branch. Explicit selections and repairs remain strict; missing paths and filenames reserved for generated setup stop before dispatch.
+
+- [#1255](https://github.com/radius-project/ai-extensions/pull/1255) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Allow later deployment and cleanup actions while a terminal repair or notification delivery remains unresolved, without resending unknown-outcome messages.
+
+- [#1227](https://github.com/radius-project/ai-extensions/pull/1227) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Use each deployment's workflow evidence to identify its application instead of the repository's current default model. Keep deployments with missing, expired or unreadable identity evidence visible, but block Delete, Force Delete and Abandon until their identity can be verified. Reject stale selections and preserve newer deployment state during deletion.
+
+## 0.5.0
+
+### Minor Changes
+
+- [#1073](https://github.com/radius-project/ai-extensions/pull/1073) [@nellshamrell](https://github.com/nellshamrell) - **Added:** Configure and verify Azure or AWS environments without opening Canvas using `radius_setup_environment`, inspect saved setup and verification with `radius_environment_status`, and resume or control that same operation with `radius_environment_control`. Setup never deploys; account choices and sensitive commands require trusted host interaction, and cleanup remains limited to proven-owned setup resources.
+
+  Cooperative Stop remains available while setup holds its GitHub account lease, credentials are unavailable or another tool interaction is pending. Concurrent Stop requests stay bound to the same target and account rather than being refused because an earlier Stop changed progress. Stop rechecks its original target and runtime immediately before recording the request, without an intervening asynchronous wait. Setup trims surrounding whitespace from environment names and returns the canonical target with its operation ID for subsequent status and control calls.
+
+  AWS remains behind the default-off startup developer switch. Supply account, region, cluster, VPC, subnet IDs and either `roleName` or `existingRoleArn`; an existing role takes precedence when both selectors are supplied. Disabled AWS setup does not ask for a GitHub account. Continue/Retry refuses a missing or invalid role selector instead of authorizing a default role. AWS setup requests are not retained across runtime restarts; start a new setup after restarting.
+
+  Input prompts refresh after setup finishes settling, and application-selection prompts include bounded, redacted choices with IDs, creation dates and the saved default. Verification reports the required setup pull request merge with a validated link to the saved repository's pull request when available. Runtime shutdown preserves uncertain verification dispatch evidence without starting further reconciliation or reporting a false terminal failure.
+
+  Resume keeps the original request's authority through answer reads and saves without requiring a panel. Controls report temporary task-busy guidance separately from failed durable correction. Verification bypass rechecks the saved target and runtime immediately before writing its marker, including after GitHub identity verification; already-issued writes retain their actual result.
+
+  An inconclusive GitHub Packages check reports unavailable access and asks you to retry the same account, rather than silently selecting another account or suggesting a scope grant. Confirmed push access remains valid if empty-upload cleanup fails. Workflow status observations that were saved successfully remain intact if authority is lost immediately afterward.
+
+  Runtime shutdown prevents new account-access probes and includes pending upload cleanup and account restoration in the existing bounded drain.
+
+- [#1171](https://github.com/radius-project/ai-extensions/pull/1171) [@nicolejms](https://github.com/nicolejms) - **Added:** Offer an issue draft after a terminal Radius failure, with sanitized diagnostics, session settings, user review, and separate permission before submission to the Radius team.
+
+- [#1162](https://github.com/radius-project/ai-extensions/pull/1162) [@nicolejms](https://github.com/nicolejms) - **Added:** Ask for approval at session start before updating the Radius plugin from its current marketplace, then wait 7 days after any answer before asking again for that marketplace. Unavailable approval and preference-storage errors do not show session warnings. Start a new session to load installed changes, or set `COPILOT_AUTO_UPDATE=false` to turn off the request.
+
+### Patch Changes
+
+- [#1164](https://github.com/radius-project/ai-extensions/pull/1164) [@nithyatsu](https://github.com/nithyatsu) - **Security:** Update the deploy progress artifact uploader to undici 6.29.1. Existing generated provider workflows need to be refreshed to pick up this fix.
+
+- [#1176](https://github.com/radius-project/ai-extensions/pull/1176) [@AzureMike](https://github.com/AzureMike) - **Fixed:** Check the AWS CLI version and account before credential verification, profile saves, setup, environment removal, and lock removal. Use noninteractive verification, distinguish credential failures from other errors, and invalidate verification when AWS account or region fields change.
+
+  Restore verification controls and dismiss the pending dialog when a credential form changes provider, including an interrupted Azure verification.
+
+  Keep credential fields locked while Save is pending, then restore their state on success or failure.
+
+- [#1177](https://github.com/radius-project/ai-extensions/pull/1177) [@AzureMike](https://github.com/AzureMike) - **Fixed:** Isolate regional AWS grants by repository and environment, retain exact policy names for deletion after repository renames, and migrate unambiguous legacy policies on picked roles. Recover inline-policy space during migration without deleting another environment's grant. Deployment and deletion workflows use setup-granted EKS access, and Canvas blocks stale AWS workflow templates before dispatch.
+
+  Persist policy identity before attachment so failed or paused setup can reuse it. Refuse unreconciled grants on fresh attempts, use the saved provider for workflow checks, and repair trust against the recorded policy name.
+
+- [#1189](https://github.com/radius-project/ai-extensions/pull/1189) [@AzureMike](https://github.com/AzureMike) - **Fixed:** While AWS setup waits for another run to release the deploy identity lock, the original GitHub CLI account stays active. GitHub readiness checks and verification workflow inspection and cancellation can switch accounts during the wait instead of failing because the account is in use. Before it configures the GitHub environment, AWS setup waits for any other GitHub CLI account work to finish and selects its account again.
+
+- [#1166](https://github.com/radius-project/ai-extensions/pull/1166) [@AzureMike](https://github.com/AzureMike) - **Fixed:** The AWS environment form now offers only EKS clusters that Radius can use and says why each other cluster can't be used. The VPC comes from the selected cluster, and Create Environment stays disabled until the selected subnets cover two standard availability zones. Refresh keeps the selected cluster, namespace, and subnets when they're still available. The namespace list follows the selected cluster, and Create Environment stays disabled while the list loads. If the cluster's namespaces can't be read, the list shows only `default`, and a note says why. Setup waits for an `UPDATING` cluster to be `ACTIVE` before it changes anything.
+
+- [#1073](https://github.com/radius-project/ai-extensions/pull/1073) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep workflow cancellation bound to the confirmed GitHub account and exact run, refusing a new cancellation if setup changes or the runtime shuts down while it waits. Preserve the original run's result when an already-issued cancellation settles, and report results that cannot be saved without overwriting a replacement setup.
+
+  Keep a recorded Stop separate from a delayed workflow-status read: refuse stale results without changing a replacement run or announcing its completion, and report a failed status save without discarding the known result. Cancel remains available while the stopped setup task settles; an unissued cancellation restores only its own unchanged command and workflow status.
+
+- [#1190](https://github.com/radius-project/ai-extensions/pull/1190) [@kachawla](https://github.com/kachawla) - **Fixed:** When a deployment fails before Radius runs, show the failing workflow step's own error message first in the failure details, instead of losing it among error lines from the cleanup steps that run afterward.
+
+- [#1201](https://github.com/radius-project/ai-extensions/pull/1201) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Check peer hostnames built into container images during application modeling, use proven configuration or compatible names, and stop with a clear report when the selected Recipe cannot supply the required DNS name.
+
+- [#1144](https://github.com/radius-project/ai-extensions/pull/1144) [@kachawla](https://github.com/kachawla) - **Fixed:** The progress chips and the setup panel's dismiss button are now named by the text they show, so speech-input users can activate them by saying what they see. The full status sentence remains available as the accessible description.
+
+- [#1069](https://github.com/radius-project/ai-extensions/pull/1069) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Stop setup rollback when removal of a recovered setup branch is not confirmed, rather than reporting the branch removed and deleting remaining setup resources. Keep branch-review instructions alongside provider error details after restarting Radius.
+
+- [#1203](https://github.com/radius-project/ai-extensions/pull/1203) [@kachawla](https://github.com/kachawla) - **Fixed:** Pausing an environment setup that the extension restarted before it committed the deploy workflows now offers **Delete setup** and **Exit setup**. Before, Radius treated the verification workflow as unknown even though none could have run, so **Abandon setup** was the only way out.
+
+- [#1202](https://github.com/radius-project/ai-extensions/pull/1202) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Keep authored custom-type recipe sources when publishing a model, including recipes named with the lowerCamelCase type name.
+
+- [#1027](https://github.com/radius-project/ai-extensions/pull/1027) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Delete credential profiles safely when stored profile data contains malformed entries.
+
+- [#1070](https://github.com/radius-project/ai-extensions/pull/1070) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Refuse a credential-verification retry when its saved GitHub account or operation changes while checking whether the setup pull request merged or saving the accepted command. A previous account's merge confirmation cannot authorize a replacement operation.
+
+  Reject setup answers when the original operation or panel attachment is removed, replaced, or retargeted while reading or saving the answer. Restore and save an unchanged, unstarted prompt when its panel closes before admission, without overwriting a competing prompt or operation. Report failed corrective saves with inspection guidance instead of suggesting an unsafe retry.
+
+  Refuse setup controls when their operation or original coordinator changes during admission. Wait for pending saves to settle before recovery, restore only an unchanged and unstarted request, and report a failed durable undo instead of accepting or starting stale work. Recheck only the affected operation after its admission settles, without restarting recovery for unrelated operations.
+
+  Keep controls retryable when a previous task is still settling: return a temporary busy response instead of permanently blocking recovery, while preserving duplicate-command acceptance.
+
+  Honor Stop while a setup answer is being saved without starting more setup work or leaving the operation running without a task. Report completion only after saving the stopped state; if that save fails, block further admission and show inspection guidance rather than claiming Stop was durable.
+
+  Keep agent-callable controls bound to their authorized setup target, account, configuration and resource ownership while allowing the shared service to save its own command progress. Preserve diagnostic guidance to inspect the saved operation when admission cannot be durably undone.
+
+- [#1071](https://github.com/radius-project/ai-extensions/pull/1071) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep a replacement setup or verification task connected to its GitHub account when an older task finishes.
+
+- [#1169](https://github.com/radius-project/ai-extensions/pull/1169) [@kachawla](https://github.com/kachawla) - **Fixed:** The setup progress panel now shows a paused setup as paused when the pause lands right after you continue the setup or reopen the panel, instead of staying on the running stages.
+
+- [#1071](https://github.com/radius-project/ai-extensions/pull/1071) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep environment setup running when its panel closes, reuse the same operation when it reopens, and stop local verification and further Azure/GitHub setup work safely when the session shuts down without claiming to cancel remote work.
+
+  AWS setup retains its selected GitHub account and cooperative Stop behavior without an open panel. Stop records partial AWS progress and prevents configuration after a pause; nested AWS runtime-shutdown fencing remains deferred.
+
+  Session shutdown also stops cleanup between deletions and configuration between individual variable writes. Writes already in flight retain their account until their acknowledged results are recorded; interrupted cleanup and verification discovery remain resumable instead of reporting completion.
+
+  Shutdown during recovery-record persistence prevents unsent Azure, GitHub environment, branch and workflow writes. Radius records that those requests were not applied and does not start failure cleanup.
+
+  Shutdown before rereading an unresolved request preserves its original evidence and reconciliation-attempt count instead of consuming retries or escalating to manual recovery.
+
+  Shutdown after a lost write response or while a provider read fails also preserves unresolved evidence without consuming recovery attempts. GHCR bootstrap stops before the next HTTP request, upload step or retry, while responses already issued retain their actual outcome.
+
+  Azure owner and provenance-tag propagation retries stop issuing writes and reads after shutdown, including when shutdown interrupts a read delay. Incomplete or failed late reads preserve unresolved evidence instead of triggering failure cleanup or manual recovery; positive responses already in flight can still confirm the request. Rejected attempts retain their diagnostics, while user Stop still completes the current logical mutation.
+
+  Service-principal, GitHub environment and workflow recovery also stop nested retries, commit-history pages and branch-absence reads after shutdown. Incomplete evidence stays unresolved rather than claiming absence or requiring manual recovery. Complete proof from a request already in flight can still settle; matching workflow content alone cannot authorize another history read.
+
+  Verification dispatch and automatic run discovery stop further reads and monitoring after shutdown, without turning a late response into a setup failure. Sent requests retain their actual outcome; uncertain dispatches require inspection before another run can be sent, including after restart. Storage failures remain explicit.
+
+  Session shutdown waits up to two seconds for detached setup tasks, acknowledgement saves and account restoration alongside closing panels. Incomplete settlement or teardown failures are reported and exit nonzero; external work that exceeds the deadline can still be interrupted and requires recovery inspection.
+
+  Late absent or mismatched Azure recovery reads preserve unresolved evidence after shutdown. Caller-identity retries stop before another Azure invocation, and retrying an accepted verification dispatch after a save failure reuses its confirmed run rather than dispatching again.
+
+  Initial and resumed Azure setup stop identity reads, nested repository checks and preflight work after shutdown without turning late reads into failure cleanup or overwriting saved checkpoints. An OIDC retry wait already in progress may finish, but it cannot start another request.
+
+- [#1167](https://github.com/radius-project/ai-extensions/pull/1167) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Stop repository-access checks from starting another request after the session begins shutting down.
+
+- [#1071](https://github.com/radius-project/ai-extensions/pull/1071) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Share in-progress environment setup recovery across panel attachments, and prevent old tasks or delayed updates from clearing newer work or overwriting a reopened panel.
+
+  Queued tasks and delayed reconciliation cannot run against a replaced, removed or retargeted operation. A replacement can register its own reconciliation without an old timer consuming it.
+
+- [#1137](https://github.com/radius-project/ai-extensions/pull/1137) [@kachawla](https://github.com/kachawla) - **Changed:** Azure deploys and deletes now retry a failed GitHub token refresh every 15 seconds instead of waiting 2 minutes, so a brief outage is less likely to fail a long operation.
+
+- [#1070](https://github.com/radius-project/ai-extensions/pull/1070) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Redact credentials and limit diagnostic text in credential-verification progress and failures. Keep a confirmed workflow failure visible with an explicit warning when its log cannot be read, instead of replacing the known outcome with an unknown status.
+
+  Include that warning in both the response and saved failure evidence when GitHub returns no logs, as well as when the log request throws an error.
+
+- [#1070](https://github.com/radius-project/ai-extensions/pull/1070) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep credential verification pending while its run is being acquired, preserve uncertainty for unsupported workflow conclusions, and prevent late verification results from replacing a stopped operation or a changed account's outcome.
+
+- [#1069](https://github.com/radius-project/ai-extensions/pull/1069) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Clarify that environment setup only verifies credentials and cluster access; deploying an application requires a separate explicit action.
+
+- [#1205](https://github.com/radius-project/ai-extensions/pull/1205) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Keep looking for a delayed environment-delete workflow run within the existing 30-minute completion limit, without starting another deletion or removing its credentials early.
+
+## 0.4.0
+
+### Minor Changes
+
+- [#1124](https://github.com/radius-project/ai-extensions/pull/1124) [@nicolejms](https://github.com/nicolejms) - **Added:** Allow deployment workflows to select a Radius release, including a release candidate, through `RADIUS_RELEASE_OVERRIDE`, with a matching CLI, control plane, and recipe catalog.
+
+### Patch Changes
+
+- [#1123](https://github.com/radius-project/ai-extensions/pull/1123) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Allow Azure environment deletion when Radius returns JSON `null` for an empty application list, while still stopping deletion on failed or invalid reads.
+
+- [#1126](https://github.com/radius-project/ai-extensions/pull/1126) [@ryanwaite](https://github.com/ryanwaite) - **Fixed:** Supply digest-verified Recipe implementations during app modeling, using deployment's release-selected Kubernetes versions, so OCI registrations can be checked for inputs, outputs, credentials, and runtime behavior without bypassing authoring safeguards.
+
+## 0.3.0
+
+### Minor Changes
+
+- [#1035](https://github.com/radius-project/ai-extensions/pull/1035) [@kachawla](https://github.com/kachawla) - **Added:** Regenerate the application model after a plugin update moves to a newer Radius version, and move the Radius extension pin in `.radius/bicepconfig.json` with it when modeling wrote that pin. A pin set by hand is left unchanged, and an older Radius CLI shows a note to update the plugin instead of regenerating.
+
+### Patch Changes
+
+- [#1058](https://github.com/radius-project/ai-extensions/pull/1058) [@kachawla](https://github.com/kachawla) - **Security:** Update the deploy progress artifact uploader to patched brace-expansion and undici releases.
+
+- [#1046](https://github.com/radius-project/ai-extensions/pull/1046) [@kachawla](https://github.com/kachawla) - **Fixed:** Stop modeling from falling back to a Kubernetes recipe for a custom resource type that cannot be provisioned on Azure. Modeling now reports the unsupported dependency instead.
+
+- [#1047](https://github.com/radius-project/ai-extensions/pull/1047) [@kachawla](https://github.com/kachawla) - **Fixed:** Show the deployed graph after a deployment instead of falling back to the planned graph when the deployment artifact download failed on a fractional timeout.
+
+- [#1044](https://github.com/radius-project/ai-extensions/pull/1044) [@kachawla](https://github.com/kachawla) - **Fixed:** Force deleting an application now runs a forced delete instead of silently falling back to a normal delete.
+
+- [#1072](https://github.com/radius-project/ai-extensions/pull/1072) [@kachawla](https://github.com/kachawla) - **Fixed:** Open the application graph view before generating a missing model when you ask to see the graph, without stopping the rest of your request.
+
+- [#1068](https://github.com/radius-project/ai-extensions/pull/1068) [@kachawla](https://github.com/kachawla) - **Fixed:** Clarify that graph previews use saved models for the current workspace without a commit or push, while other repository or branch selections read models from GitHub.
+
+- [#1045](https://github.com/radius-project/ai-extensions/pull/1045) [@kachawla](https://github.com/kachawla) - **Fixed:** Correct the environment form's namespace help to say a new namespace is created on the first deploy, not during environment setup.
+
+- [#1084](https://github.com/radius-project/ai-extensions/pull/1084) [@AzureMike](https://github.com/AzureMike) - **Fixed:** Radius app modeling now reads credential sensitivity only from the printed type schema, which marks nested values such as an authored Secret's data values. The skill tells the model not to use the staged summary that only the checker reads.
+
+- [#1019](https://github.com/radius-project/ai-extensions/pull/1019) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Report unexpected environment setup failures instead of leaving the request unanswered, without retrying failed cleanup.
+
+- [#1040](https://github.com/radius-project/ai-extensions/pull/1040) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Keep the correct environment verification status when more than 100 newer workflow runs exist. Look up only runs linked to the environment's recent deployments instead of reading the full repository history.
+
+  For a GitHub App that cannot write workflow files, show how to grant the missing Workflows permission and renew the installation token instead of suggesting an OAuth scope refresh.
+
+## 0.2.3
+
+### Patch Changes
+
+- [#1014](https://github.com/radius-project/ai-extensions/pull/1014) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Retry temporary Azure errors when creating an environment's federated credential, while preserving safe recovery and Stop controls.
+
+- [#1032](https://github.com/radius-project/ai-extensions/pull/1032) [@kachawla](https://github.com/kachawla) - **Fixed:** Keep a failed deployment's dialog within the panel, so a long error scrolls and Back to Deployments stays reachable.
+
+- [#1033](https://github.com/radius-project/ai-extensions/pull/1033) [@kachawla](https://github.com/kachawla) - **Fixed:** Show each failed resource's own deployment error on the deployed graph, and keep the Radius error when the workflow log read fails briefly.
+
+- [#1008](https://github.com/radius-project/ai-extensions/pull/1008) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Keep permanent modeling failures across automatic reloads. Retry after saved source changes, a new branch commit, a target environment or provider change, or an explicit **Refresh**.
+
+  If source reads fail or lack a baseline, automatic retry stays paused. **Refresh** lets you retry after an external fix without a source edit or commit.
+
+  When a retry is recommended on the application graph or the planned graph, the primary button changes from **Plan Deployment** or **Deploy Application** to **Refresh**, and the graph subtitle tells you to click **Refresh**. If the repository has no environment, the graph keeps **Create Environment** and shows a separate **Refresh** button. The graph diff shows its **Refresh** button only after a comparison fails.
+
+- [#1011](https://github.com/radius-project/ai-extensions/pull/1011) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Prevent environment task error reporting failures from terminating the Radius extension.
+
+## 0.2.2
+
+### Patch Changes
+
+- [#956](https://github.com/radius-project/ai-extensions/pull/956) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** When only post-deployment teardown fails, explain that deployment commands succeeded, resources may have changed, and saved state may be out of date; advise reviewing teardown logs and verifying saved state before retrying.
+
+- [#958](https://github.com/radius-project/ai-extensions/pull/958) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Show environment protection waiting evidence as historical observations, make uncertainty explicit, and avoid implying approval when protection checks become unavailable.
+
+- [#981](https://github.com/radius-project/ai-extensions/pull/981) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Generate the application graph before you select or create a deployment environment. When no environment is named and no contract is supplied, model generation leaves Recipe registration checks to deployment. Named environments still require Recipe behavior and registration evidence.
+
+- [#949](https://github.com/radius-project/ai-extensions/pull/949) [@kachawla](https://github.com/kachawla) - **Fixed:** Generated application definitions now give every consumer of a provisioned database or message broker the same username the service is created with, read from one place instead of repeated as a separate value. The username is `myadmin` unless you ask for a specific one or the application's code or checked-in configuration fixes a login; a username the application reads from an environment variable is not treated as fixed, even when Compose, Helm, or Kubernetes manifests set it. Refreshing an existing model keeps the username it already sets, so an existing database's administrator login is not changed.
+
+- [#988](https://github.com/radius-project/ai-extensions/pull/988) [@nellshamrell](https://github.com/nellshamrell) - **Security:** Mask entire credential strings in escaped JSON diagnostics so embedded quotes and backslashes cannot expose part of a secret.
+
+- [#989](https://github.com/radius-project/ai-extensions/pull/989) [@nellshamrell](https://github.com/nellshamrell) - **Security:** Redact known credentials and recognizable credential fields from workflow and control-plane diagnostics before displaying them or sending them to deployment repair.
+
+- [#1005](https://github.com/radius-project/ai-extensions/pull/1005) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Azure environment setup now retries temporary Microsoft Entra errors when it creates the service principal. It shows Entra's real error instead of a general message, and it removes the GitHub environment that a failed setup created. If Radius cannot tell whether the service principal was created, it checks the directory before it retries or removes anything.
+
+- [#950](https://github.com/radius-project/ai-extensions/pull/950) [@kachawla](https://github.com/kachawla) - **Fixed:** Application model validation now reports a container that repeats a provisioned database's or message broker's username as its own value instead of reading it from the resource or one shared variable, so the two cannot drift apart and break the login.
+
+## 0.2.1
+
+### Patch Changes
+
+- [#352](https://github.com/radius-project/ai-extensions/pull/352) [@zachcasper](https://github.com/zachcasper) - **Fixed:** Keep the planned application graph and Radius type lookups working after the Azure Recipe Pack in `resource-types-contrib` moved to `recipe-packs/azure-aks/azure-aks.bicep` and the Kubernetes pack to `recipe-packs/kubernetes/default.bicep`. Recipe lookups now use the `azure-aks` pack entry from newer Radius releases and still fall back to the `azure` entry from older ones.
+
+- [#939](https://github.com/radius-project/ai-extensions/pull/939) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Recover from eligible temporary workflow-read failures with bounded retries that respect GitHub's retry deadlines across polling, while retaining confirmed deployment and credential-verification outcomes when diagnostic evidence is unavailable. Resume artifact reads after timed cooldowns and release retired payloads during long deployments.
+
+  When a closed Canvas instance is physically stopped, Radius ends its local deployment monitoring and subsequent automatic repair handoff without cancelling the GitHub workflow. Monitoring continues during the existing deferred close for an active environment task.
+
+- [#857](https://github.com/radius-project/ai-extensions/pull/857) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Show every resource listed in the delete confirmation without clipping the last entry or the remaining-count line. On macOS the list could outgrow its height limit and hide part of what the deletion would destroy behind a scrollbar that stays invisible until you interact with it.
+
+- [#894](https://github.com/radius-project/ai-extensions/pull/894) [@kachawla](https://github.com/kachawla) - **Security:** Application model validation now fails when a Bicep credential-safety rule has been turned off instead of passing silently. A rule set to `off` or `info` in `bicepconfig.json`, a disabled Bicep linter, or a `#disable-next-line` or `#disable-diagnostics` directive naming one of these rules previously let a model with a hardcoded credential in a sensitive property validate cleanly. Validation now names the setting and the rule so it can be removed and the underlying problem fixed. This covers `use-secure-value-for-secure-inputs`, `secure-parameter-default`, `secure-secrets-in-params`, `outputs-should-not-contain-secrets`, and `secure-params-in-nested-deploy`. Settings for other rules in `bicepconfig.json` are still preserved.
+
+- [#893](https://github.com/radius-project/ai-extensions/pull/893) [@kachawla](https://github.com/kachawla) - **Security:** Pass Azure environment variables into the generated workflows' shell steps through the environment instead of substituting them into the script, so a value containing shell syntax is treated as data rather than as commands. No reconfiguration is needed; the same variables are read and resolve to the same values.
+
+- [#926](https://github.com/radius-project/ai-extensions/pull/926) [@kachawla](https://github.com/kachawla) - **Fixed:** Deploy and delete workflows now install the Radius CLI and control plane from the pinned stable Radius release instead of the latest unreleased `edge` build, so an unreleased Radius change can no longer break or change deployments.
+
+- [#907](https://github.com/radius-project/ai-extensions/pull/907) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Preserve confirmed deployment outcomes when diagnostic logs or graph artifacts cannot be read, keep attributable deployment errors ahead of teardown errors, and avoid treating an unconfirmed workflow outcome as a confirmed failure.
+
+  Stop waiting when GitHub reports a completed workflow with an unsupported outcome. Report that the outcome could not be confirmed without suggesting the workflow is still running or starting automatic repair; missing outcomes retain their recovery window.
+
+- [#915](https://github.com/radius-project/ai-extensions/pull/915) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Reject conflicting deployment-artifact identities and unsafe status files, retire stale evidence even when another application's graph is malformed, and report malformed artifact listings as unavailable evidence rather than a missing deployment. Allow later reads to recover after an unexpected failure; bound malformed graph scanning and decoding while keeping valid progress readable even when a later graph cannot be recovered.
+
+- [#888](https://github.com/radius-project/ai-extensions/pull/888) [@sk593](https://github.com/sk593) - **Changed:** Remove the transitional Azure recipe-pack compatibility shim now that the Radius defaults catalog points at the pack-only recipe pack. The Azure deploy workflow no longer probes the downloaded pack for the legacy `environmentName`, `environmentNamespace`, `azureSubscriptionId`, and `azureResourceGroup` parameters, and passes only the parameters the pack-only artifact owns. Workflows already committed to a repository keep deploying unchanged and do not need to be regenerated: each loads the catalog its own pinned ref names, and the shim they still carry passes a legacy parameter only while the pack it downloads declares one.
+
+- [#927](https://github.com/radius-project/ai-extensions/pull/927) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Stop blocking pull request creation in worktrees that contain a Radius application model. Radius no longer requires an application graph diff before every pull request, no longer opens the graph-diff canvas after a pull request is created, and no longer tells the agent to generate a graph diff for unrelated pull requests. Ask for a graph diff explicitly when you want one.
+
+- [#720](https://github.com/radius-project/ai-extensions/pull/720) [@AzureMike](https://github.com/AzureMike) - **Fixed:** Select stable and exact release-candidate Radius Bicep types from the CLI's stamped release, allow edge's mutable latest types only for an executable `RADIUS_RAD_BINARY` developer override, and stop before modeling edge managed binaries or pull-request builds. Keep relative developer CLI paths usable when graph compilation changes working directories.
+
+- [#914](https://github.com/radius-project/ai-extensions/pull/914) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Avoid immediately repeating failed workflow reads and retain a confirmed run outcome when job details are unavailable.
+
 ## 0.2.0
 
 ### Minor Changes
