@@ -697,6 +697,7 @@ describe("graph concurrency through production HTTP routes", () => {
       const workspace = mkdtempSync(path.join(tmpdir(), "radius-cancel-http-"));
       let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
       let sdk: Awaited<ReturnType<typeof createRuntimeSdkHarness>> | undefined;
+      const handoffs: Promise<unknown>[] = [];
       try {
         initCommittedGraphWorkspace(workspace);
         writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
@@ -745,7 +746,11 @@ describe("graph concurrency through production HTTP routes", () => {
         );
         if (!appBicepHandoff || !authoringLifecycle || !complete)
           throw new Error("Missing registered authoring callbacks");
-        const handoff = vi.fn(appBicepHandoff);
+        const handoff = vi.fn((...args: Parameters<typeof appBicepHandoff>) => {
+          const pending = appBicepHandoff(...args);
+          handoffs.push(pending);
+          return pending;
+        });
         setAppBicepHandoff(handoff);
         h.setAuthoringLifecycle(authoringLifecycle);
         const cached = view === "planned" ? [{ id: "cached-plan" }] : undefined;
@@ -829,9 +834,16 @@ describe("graph concurrency through production HTTP routes", () => {
         expect(token()).not.toBe(requestToken);
       } finally {
         setAppBicepHandoff(null);
+        // Graph routes launch the handoff without waiting for its workspace reads.
+        await Promise.allSettled(handoffs);
         await sdk?.extension.shutdown("test");
         await h?.close();
-        rmSync(workspace, { force: true, recursive: true });
+        rmSync(workspace, {
+          force: true,
+          recursive: true,
+          maxRetries: 5,
+          retryDelay: 100
+        });
       }
     }
   );
