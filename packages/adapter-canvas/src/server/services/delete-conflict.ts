@@ -25,6 +25,7 @@ import type {
   WorkflowArtifact
 } from "../../deploy-artifacts.js";
 import type { DeploymentRow } from "./deployment-resolver.js";
+import { DELETE_FAILED_STATUS } from "@radius-project/core";
 import {
   deploymentIdentityRefusal,
   deploymentRunId,
@@ -40,7 +41,7 @@ export const DELETE_RESULT_ARTIFACT = "rad-delete-result";
 export const DELETE_RESULT_FILE = "rad-delete-result.json";
 
 /** The deployment status a failed delete run is reported under. */
-export const DELETE_FAILED_STATUS = "delete-failed";
+export { DELETE_FAILED_STATUS };
 
 // The control plane's 409 gate (pkg/armrpc/frontend/controller/operation.go)
 // refuses any operation on a resource whose state is not terminal, and names

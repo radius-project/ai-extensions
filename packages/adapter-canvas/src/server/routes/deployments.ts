@@ -17,7 +17,6 @@ import type {
 import { shouldRetryWithKeyringCredential } from "../services/workflow-credential-fallback.js";
 import type { DeletedDeploymentIdentity } from "../services/deployed-view-state.js";
 import { redactGhCredentials } from "../../gh.js";
-import { DELETE_FAILED_STATUS } from "../services/delete-conflict.js";
 import { DELETE_APP_DISPATCHER_FILE } from "../../infra.js";
 import {
   BARE_GH_COMMAND_PRESENTATION,
@@ -26,7 +25,7 @@ import {
 } from "../../gh-command-display.js";
 import {
   projectSafeApplicationGraph,
-  deploymentIdentityRefusal
+  admitApplicationDelete
 } from "@radius-project/core";
 
 // What the webview needs to decide whether to keep polling after a failed
@@ -164,7 +163,6 @@ export interface DeploymentsDependencies {
     state: CanvasState,
     reservation: DeploymentDispatchLease
   ): void;
-  deploymentStatusBlocksMutation(status: unknown): boolean;
   localDeploymentBlocksMutation(state: CanvasState): boolean;
   ensureWorkflowsCurrent(
     repo: string,
@@ -581,6 +579,57 @@ export async function handleDeployReset(
 // so every refusal path below is load-bearing: it fails closed, and a request
 // that legacy refused must still be refused with the same status and message.
 //
+function deleteAdmissionResponse(
+  refusal: Exclude<
+    Awaited<ReturnType<typeof admitApplicationDelete>>,
+    { kind: "admitted" }
+  >
+): { status: 409 | 503; error: string } {
+  switch (refusal.kind) {
+    case "state-unreadable":
+      return {
+        status: 503,
+        error:
+          "Could not verify the current deployment state. Check your GitHub connection and try again."
+      };
+    case "identity-refused":
+      return refusal;
+    case "already-deleting":
+      return {
+        status: 409,
+        error: "This deployment is already being deleted."
+      };
+    case "deployment-active":
+      return {
+        status: 409,
+        error:
+          "This application is still being deployed to the selected environment. Wait for the deployment to finish before deleting it."
+      };
+    case "no-failed-delete":
+      return {
+        status: 409,
+        error:
+          "A delete can only be forced after a previous delete of this application failed. Run the delete normally first."
+      };
+    case "no-conflict":
+      return {
+        status: 409,
+        error:
+          "The previous delete did not fail because a resource was stuck in a non-terminal state, so forcing would not help. Run the delete normally and address the reported failure."
+      };
+    case "conflict-unknown":
+      return {
+        status: 409,
+        error: `The previous delete failure could not be verified, so this delete was not forced: ${refusal.detail}`
+      };
+    case "conflict-unreadable":
+      return {
+        status: 503,
+        error: `The previous delete failure could not be verified, so this delete was not forced: ${errorMessage(refusal.cause)}`
+      };
+  }
+}
+
 // Declared `bodyPolicy: "json"`, but dispatch does not parse anything —
 // `bodyPolicy` is unenforced metadata today — so the body is read and parsed
 // here exactly as legacy did.
@@ -668,91 +717,30 @@ export async function handleDeleteDeployment(
       });
       return;
     }
+    const target = { repo, environment, application };
     const invalidateDeletedDeployment = dependencies.captureDeletedDeployment(
       entry.state,
-      { repo, environment, application }
+      target
     );
 
     // Backstop the UI with GitHub's persisted state too. This covers a
     // deployment started from another canvas instance or browser session.
-    let current: DeploymentRow | null;
-    try {
-      current = await dependencies.resolveEnvDeployment(
-        repo,
-        environment,
-        application
-      );
-    } catch {
-      releaseReservation();
-      respond(503, {
-        error:
-          "Could not verify the current deployment state. Check your GitHub connection and try again."
-      });
-      return;
-    }
-    const identityRefusal = deploymentIdentityRefusal(current, application, {
-      deploymentId: data.deploymentId,
-      runUrl: data.runUrl
-    });
-    if (identityRefusal) {
-      releaseReservation();
-      respond(identityRefusal.status, { error: identityRefusal.error });
-      return;
-    }
-    if (
-      current &&
-      dependencies.deploymentStatusBlocksMutation(current.status)
-    ) {
-      releaseReservation();
-      respond(409, {
-        error:
-          current.status === "deleting" ?
-            "This deployment is already being deleted."
-          : "This application is still being deployed to the selected environment. Wait for the deployment to finish before deleting it."
-      });
-      return;
-    }
-    // Forcing removes control-plane records whose external resources may still
-    // exist, so it is not an alternative way to run a first delete: it is only
-    // reachable as a retry of a delete GitHub already recorded as failed.
-    if (force && current?.status !== DELETE_FAILED_STATUS) {
-      releaseReservation();
-      respond(409, {
-        error:
-          "A delete can only be forced after a previous delete of this application failed. Run the delete normally first."
-      });
-      return;
-    }
-    // `delete-failed` alone is not proof: a delete can fail for credential,
-    // network or workflow-configuration reasons that forcing cannot fix and
-    // must not paper over. Forcing is only for a resource stranded in a
-    // non-terminal provisioning state, so re-read the failed run's artifact
-    // here rather than trusting the client's probe, which may be stale or
-    // absent entirely. Fails closed: anything but a proven conflict refuses.
-    if (force) {
-      let proof: DeleteConflictProbe;
-      try {
-        proof = await dependencies.probeDeleteConflict(
-          { repo, environment, application },
-          context.instanceId
-        );
-      } catch (error) {
-        releaseReservation();
-        respond(503, {
-          error: `The previous delete failure could not be verified, so this delete was not forced: ${errorMessage(error)}`
-        });
-        return;
+    const admission = await admitApplicationDelete(
+      target,
+      { deploymentId: data.deploymentId, runUrl: data.runUrl },
+      force,
+      {
+        resolveDeployment: ({ repo, environment, application }) =>
+          dependencies.resolveEnvDeployment(repo, environment, application),
+        probeConflict: (target) =>
+          dependencies.probeDeleteConflict(target, context.instanceId)
       }
-      if (proof.state !== "conflict") {
-        releaseReservation();
-        respond(409, {
-          error:
-            proof.state === "clear" ?
-              "The previous delete did not fail because a resource was stuck in a non-terminal state, so forcing would not help. Run the delete normally and address the reported failure."
-            : `The previous delete failure could not be verified, so this delete was not forced: ${proof.detail}`
-        });
-        return;
-      }
+    );
+    if (admission.kind !== "admitted") {
+      releaseReservation();
+      const { status, error } = deleteAdmissionResponse(admission);
+      respond(status, { error });
+      return;
     }
 
     // Dispatching a workflow requires the `workflow` scope, which an injected
