@@ -2988,8 +2988,12 @@ describe("repair budget", () => {
       fs.writeFileSync(path.join(stage.stagingDir, "bicepconfig.json"), "{}");
       const contract = resolvedTypes({});
       stagedResolvedTypes(stage.stagingDir, contract);
+      const repair = { attempts: REPAIR_COMPILE_LIMIT, fingerprint: null };
+      stagedRun(stage.stagingDir, repair);
       await stage.validate(async (app) => {
         assert.notEqual(path.dirname(app), stage.stagingDir);
+        const runFile = path.join(path.dirname(app), "run.json");
+        const before = fs.readFileSync(runFile, "utf8");
         assert.deepEqual(
           JSON.parse(
             fs.readFileSync(
@@ -3009,48 +3013,44 @@ describe("repair budget", () => {
           }
         );
         assert.equal(result.status, 0, result.stderr);
+        assert.equal(fs.readFileSync(runFile, "utf8"), before);
       });
     } finally {
       stage.cancel();
     }
   });
 
-  it("runs a separate managed completion check without charging the repair budget", () => {
-    const directory = path.join(
-      temporaryDirectory(),
-      ".staging-managed-fixture"
-    );
-    fs.mkdirSync(directory);
-    const repair = { attempts: REPAIR_COMPILE_LIMIT, fingerprint: null };
-    stagedRun(directory, repair);
-    const app = path.join(directory, "app.bicep");
-    fs.writeFileSync(app, "");
-    const env = fakeBicep(directory, sarif([]), 0);
-    const complete = spawnSync(
-      process.execPath,
-      [checker, app, "--managed-final"],
-      {
-        encoding: "utf8",
-        env: { ...process.env, ...env }
-      }
-    );
-    assert.equal(complete.status, 0, complete.stderr);
-    assert.deepEqual(readRepair(directory), repair);
-    const refused = spawnSync(
-      process.execPath,
-      [
-        checker,
-        path.join(path.dirname(directory), "app.bicep"),
-        "--managed-final"
-      ],
-      {
-        encoding: "utf8",
-        env: { ...process.env, ...env }
-      }
-    );
-    assert.equal(refused.status, 2);
-    assert.match(refused.stderr, /requires a managed Radius staging run/u);
-  });
+  it.each([
+    [".radius", ".staging-managed-fixture"],
+    ["other", ".staging-managed-validation-fixture"]
+  ])(
+    "refuses final validation outside runtime copies (%s/%s)",
+    (parent, name) => {
+      const directory = path.join(temporaryDirectory(), parent, name);
+      fs.mkdirSync(directory, { recursive: true });
+      const repair = { attempts: REPAIR_COMPILE_LIMIT, fingerprint: null };
+      stagedRun(directory, repair);
+      const app = path.join(directory, "app.bicep");
+      fs.writeFileSync(app, "");
+      const runFile = path.join(directory, "run.json");
+      const before = fs.readFileSync(runFile, "utf8");
+      const env = fakeBicep(directory, sarif([]), 0);
+      const complete = spawnSync(
+        process.execPath,
+        [checker, app, "--managed-final"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, ...env }
+        }
+      );
+      assert.equal(complete.status, 2);
+      assert.match(
+        complete.stderr,
+        /requires a managed Radius validation copy/u
+      );
+      assert.equal(fs.readFileSync(runFile, "utf8"), before);
+    }
+  );
 
   it("compiles and counts the first attempt of a staged run", () => {
     const directory = temporaryDirectory();

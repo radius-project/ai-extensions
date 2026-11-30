@@ -60,6 +60,7 @@ const execFileAsync = promisify(execFile);
 
 const STAGING_DIR_PREFIX = ".staging-";
 const MANAGED_RUN_PREFIX = `${STAGING_DIR_PREFIX}managed-`;
+const MANAGED_VALIDATION_PREFIX = `${MANAGED_RUN_PREFIX}validation-`;
 const STAGING_IGNORE_PATTERN = `${STAGING_DIR_PREFIX}*/`;
 const STAGING_RUN_RECORD = "run.json";
 
@@ -587,7 +588,7 @@ export function beginManagedRun(workspaceRoot, observed = []) {
       const expected = digest(files);
       const dir = path.join(
         radiusDir,
-        `${MANAGED_RUN_PREFIX}validation-${randomUUID()}`
+        `${MANAGED_VALIDATION_PREFIX}${randomUUID()}`
       );
       mkdirSync(dir, { mode: 0o700 });
       const identity = directoryIdentity(dir);
@@ -1092,4 +1093,15 @@ export function isManagedRun(stagingPath) {
     .basename(stagingPath)
     .toLowerCase()
     .startsWith(MANAGED_RUN_PREFIX);
+}
+
+export function isManagedValidationCopy(stagingPath) {
+  const isValidationName = (dir) =>
+    path.basename(dir).startsWith(MANAGED_VALIDATION_PREFIX);
+  if (!isValidationName(stagingPath)) return false;
+  const canonical = realpathSync(stagingPath);
+  return (
+    isValidationName(canonical) &&
+    path.basename(path.dirname(canonical)) === ".radius"
+  );
 }

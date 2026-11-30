@@ -182,15 +182,10 @@ export function createRadiusExtension(
   // why it, and no hook or canvas-open fallback, decides whether the model needs
   // authoring, refreshing, confirming, or only a note.
   const authoring = createCanvasModelAuthoring(deps, workspaceState);
-  deps.hostCallbacks.setAuthoringLifecycle({
-    liveStage: (state, repo, branches) =>
-      authoring.owner.currentRun(repo, branches, state.workspacePath)
-        ?.stagingDir,
-    selectionChanged: authoring.selectionChanged
-  });
   const handOffAppModel = createAppModelHandoff({
     beginManaged: authoring.begin,
     cancelManaged: authoring.owner.retire,
+    retireIfSourceChanged: authoring.owner.retireIfSourceChanged,
     currentManaged: authoring.owner.currentRun,
     resolveContext: () => workspaceState(),
     resolveStatus: (repo, branch, state) =>
@@ -240,6 +235,7 @@ export function createRadiusExtension(
       return () => releases.forEach((release) => release());
     },
     wait: (ms) => deps.clock.wait(ms),
+    now: () => deps.clock.now(),
     log: (message) => {
       try {
         deps.session.get().log?.(message);
@@ -250,6 +246,13 @@ export function createRadiusExtension(
     claimRefreshMemo,
     missingModelHandoffs
   });
+  deps.hostCallbacks.setAuthoringLifecycle({
+    liveStage: (state, repo, branches) =>
+      authoring.owner.currentRun(repo, branches, state.workspacePath)
+        ?.stagingDir,
+    selectionChanged: authoring.selectionChanged,
+    isCancelled: handOffAppModel.isCancelled
+  });
   deps.hostCallbacks.setAppBicepHandoff(
     ({
       repo,
@@ -258,7 +261,8 @@ export function createRadiusExtension(
       progressView,
       state,
       isCurrent,
-      environmentKey
+      environmentKey,
+      userRequested
     }) => {
       const panelIsCurrent = state && authoring.capturePanel(state);
       return handOffAppModel({
@@ -269,7 +273,8 @@ export function createRadiusExtension(
         state,
         isCurrent: () =>
           panelIsCurrent?.() !== false && isCurrent?.() !== false,
-        environmentKey
+        environmentKey,
+        userRequested
       });
     }
   );

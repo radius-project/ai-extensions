@@ -273,8 +273,11 @@ export function initializePlannedGraphPage(
         }
         if (readBoolean(payload, "refreshed")) {
           plan.requestFailed = false;
-          plan.retryRecommended = false;
-          if (plan.envsStale) {
+          const stopped = readString(payload, "authoringStopped");
+          plan.retryRecommended = Boolean(stopped);
+          if (stopped) {
+            status(context, stopped, "info");
+          } else if (plan.envsStale) {
             status(
               context,
               "Environments could not be loaded. The last planned graph is retained.",
