@@ -1656,20 +1656,17 @@ async function check(app, staged) {
 }
 
 async function main() {
+  if (process.argv[3] === "--managed-final") {
+    console.error("The Radius validator does not accept --managed-final.");
+    return EXIT_CHECK_UNAVAILABLE;
+  }
   const app = path.resolve(process.argv[2] || ".radius/app.bicep");
   const run = readRunRecord(app);
-  if (process.argv[3] === "--managed-final") {
-    const { isManagedValidationCopy } = await import("./app-model-staging.mjs");
-    if (!run || run.unusable || !isManagedValidationCopy(path.dirname(app))) {
-      console.error(
-        "Final validation requires a managed Radius validation copy."
-      );
+  if (run === null) {
+    if (process.argv[3] === "--require-staged") {
+      console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    // Completion owns this separate final check, not the agent's repair budget.
-    return await check(app, true);
-  }
-  if (run === null) {
     return await check(app, false);
   }
 

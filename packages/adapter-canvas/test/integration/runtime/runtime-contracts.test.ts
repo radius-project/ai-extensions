@@ -1752,7 +1752,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
             [
               join(skillBase, "scripts", "validate-bicep.mjs"),
               join(stage, "app.bicep"),
-              "--managed-final"
+              "--require-staged"
             ],
             expect.objectContaining({ cwd: "/workspace" })
           );
@@ -2588,7 +2588,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
           [
             join(skillBase, "scripts", "validate-bicep.mjs"),
             join(stage, "app.bicep"),
-            "--managed-final"
+            "--require-staged"
           ],
           expect.objectContaining({ cwd: "/workspace" })
         );

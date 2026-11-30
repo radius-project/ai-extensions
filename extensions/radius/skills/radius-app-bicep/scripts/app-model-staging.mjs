@@ -519,10 +519,10 @@ export function beginManagedRun(workspaceRoot, observed = []) {
   let finished = false;
   let validating = false;
   let validatedCopy;
-  function snapshot(dir) {
+  function snapshot(dir, includeRunRecord = true) {
     const present = new Set(readdirSync(dir));
     const files = publishableFiles(present, requiredStagedFiles(present));
-    files.push(STAGING_RUN_RECORD);
+    if (includeRunRecord) files.push(STAGING_RUN_RECORD);
     if (present.has("resolved-types.json")) files.push("resolved-types.json");
     return files.map((name) => {
       const file = path.join(dir, name);
@@ -585,7 +585,13 @@ export function beginManagedRun(workspaceRoot, observed = []) {
       if (validating || validatedCopy)
         fail("This run has already started final validation.");
       const files = snapshot(stagingDir);
-      const expected = digest(files);
+      const expectedSource = digest(files);
+      const artifacts = files.filter(([name]) => name !== STAGING_RUN_RECORD);
+      const sourceRecord = files.find(([name]) => name === STAGING_RUN_RECORD);
+      if (!parseRunRecord(sourceRecord?.[1].toString("utf8"))) {
+        fail("The managed modeling run record is invalid.");
+      }
+      const expected = digest(artifacts);
       const dir = path.join(
         radiusDir,
         `${MANAGED_VALIDATION_PREFIX}${randomUUID()}`
@@ -600,15 +606,21 @@ export function beginManagedRun(workspaceRoot, observed = []) {
           STAGING_SELF_IGNORE,
           { flag: "wx" }
         );
-        for (const [name, bytes] of files) {
+        for (const [name, bytes] of artifacts) {
           writeFileSync(path.join(dir, name), bytes, { flag: "wx" });
         }
+        // The ordinary checker charges this disposable copy, not the agent's run.
+        writeFileSync(
+          path.join(dir, STAGING_RUN_RECORD),
+          JSON.stringify({ version: 1, runId: path.basename(dir), baseline }),
+          { flag: "wx" }
+        );
         await check(path.join(dir, "app.bicep"));
         assertActive();
         if (
           directoryIdentity(dir) !== identity ||
-          digest(snapshot(dir)) !== expected ||
-          digest(snapshot(stagingDir)) !== expected
+          digest(snapshot(dir, false)) !== expected ||
+          digest(snapshot(stagingDir)) !== expectedSource
         ) {
           fail("Staged artifacts changed while Radius was validating them.");
         }
@@ -617,6 +629,7 @@ export function beginManagedRun(workspaceRoot, observed = []) {
           dir,
           identity,
           expected,
+          expectedSource,
           committed: {
             definitionHash: hashModelBytes(byName.get("app.bicep")),
             originHash: hashModelBytes(byName.get("app.origin.json"))
@@ -657,8 +670,8 @@ export function beginManagedRun(workspaceRoot, observed = []) {
             finished = true;
             if (
               directoryIdentity(copy.dir) !== copy.identity ||
-              digest(snapshot(copy.dir)) !== copy.expected ||
-              digest(snapshot(stagingDir)) !== copy.expected
+              digest(snapshot(copy.dir, false)) !== copy.expected ||
+              digest(snapshot(stagingDir)) !== copy.expectedSource
             ) {
               fail("Radius cannot promote artifacts that changed afterward.");
             }
@@ -723,11 +736,13 @@ function refuseWith(stagingDir) {
 // what makes `--begin` mandatory rather than merely recommended. A staging
 // directory an agent assembled by hand has no record, so it cannot be published.
 function readRunRecord(stagingDir) {
+  return parseRunRecord(readFile(path.join(stagingDir, STAGING_RUN_RECORD)));
+}
+
+function parseRunRecord(text) {
   let parsed;
   try {
-    parsed = JSON.parse(
-      readFile(path.join(stagingDir, STAGING_RUN_RECORD)) || ""
-    );
+    parsed = JSON.parse(text || "");
   } catch {
     return null;
   }
@@ -1093,15 +1108,4 @@ export function isManagedRun(stagingPath) {
     .basename(stagingPath)
     .toLowerCase()
     .startsWith(MANAGED_RUN_PREFIX);
-}
-
-export function isManagedValidationCopy(stagingPath) {
-  const isValidationName = (dir) =>
-    path.basename(dir).startsWith(MANAGED_VALIDATION_PREFIX);
-  if (!isValidationName(stagingPath)) return false;
-  const canonical = realpathSync(stagingPath);
-  return (
-    isValidationName(canonical) &&
-    path.basename(path.dirname(canonical)) === ".radius"
-  );
 }

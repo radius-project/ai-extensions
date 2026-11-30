@@ -322,7 +322,7 @@ describe("createAppModelHandoff", () => {
       );
       const readWorkspaceModelHash = vi.fn(async () => "replacement-model");
       const isCurrentManagedWorkspace = vi.fn(async () => true);
-      const { handOff, sent, logged } = harness({
+      const { handOff, sent, logged, resolveStatus } = harness({
         statuses,
         beginManaged,
         readWorkspaceModelHash,
@@ -358,7 +358,14 @@ describe("createAppModelHandoff", () => {
           ...query,
           modelHash: "replacement-model"
         });
-        await handOff({ ...request, userRequested: true });
+        const statusRead = createDeferred<AppModelStatus>();
+        resolveStatus.mockReturnValueOnce(statusRead.promise);
+        const retry = handOff({ ...request, userRequested: true });
+        expect(
+          await handOff.isCancelled({ ...query, modelHash: originalHash })
+        ).toBe(false);
+        statusRead.resolve(statuses.main);
+        await retry;
         finishRead(originalHash);
         await expect(probe).resolves.toBe(false);
       } else {
@@ -409,45 +416,73 @@ describe("createAppModelHandoff", () => {
     }
   );
 
-  it("releases cancelled missing-model claims without retrying until Refresh", async () => {
-    const state: CanvasState = {
-      canvasInstanceId: "model-panel",
-      workspacePath: "/workspace",
-      workspaceRepo: "a/b",
-      workspaceBranch: "main"
-    };
-    const releaseAnnouncement = vi.fn();
-    const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
-      (_state, _repo, _branch, _token, _revision, handoff) => handoff
-    );
-    const { handOff, sent } = harness({
-      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
-      beginManaged,
-      announceModelingRun: () => releaseAnnouncement
-    });
-    const request = { repo: "a/b", branches: ["main"], page: "graph", state };
+  it.each([false, true])(
+    "retries a missing model without overriding a newer cancellation: %s",
+    async (newerCancellation) => {
+      const state: CanvasState = {
+        canvasInstanceId: "model-panel",
+        workspacePath: "/workspace",
+        workspaceRepo: "a/b",
+        workspaceBranch: "main"
+      };
+      const releaseAnnouncement = vi.fn();
+      const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+        (_state, _repo, _branch, _token, _revision, handoff) => handoff
+      );
+      const missing = modelStatus("a/b", "main", { status: "missing" });
+      const { handOff, sent, resolveStatus } = harness({
+        statuses: { main: missing },
+        beginManaged,
+        announceModelingRun: () => releaseAnnouncement
+      });
+      const request = { repo: "a/b", branches: ["main"], page: "graph", state };
 
-    await handOff(request);
-    const first = beginManaged.mock.calls[0];
-    expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(first[3]);
-    first[10]?.cancelled?.();
-    first[7]?.(false);
-    expect(releaseAnnouncement).toHaveBeenCalledOnce();
-    expect(state.appModelAttemptTokens).toEqual({});
-    expect(state.appModelAttemptClaims).toEqual({});
-    expect(state.appModelAttemptEnvironments).toEqual({});
-    expect(state.appModelAttemptSourceRevisions).toEqual({});
+      await handOff(request);
+      const first = beginManaged.mock.calls[0];
+      expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(first[3]);
+      first[10]?.cancelled?.();
+      first[7]?.(false);
+      expect(releaseAnnouncement).toHaveBeenCalledOnce();
+      expect(state.appModelAttemptTokens).toEqual({});
+      expect(state.appModelAttemptClaims).toEqual({});
+      expect(state.appModelAttemptEnvironments).toEqual({});
+      expect(state.appModelAttemptSourceRevisions).toEqual({});
 
-    await handOff(request);
-    expect(sent).toHaveLength(1);
-    await handOff({ ...request, userRequested: true });
-    const replacement = beginManaged.mock.calls[1][3];
-    expect(replacement).not.toBe(first[3]);
-    first[7]?.(false);
-    expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(replacement);
-    expect(releaseAnnouncement).toHaveBeenCalledOnce();
-    expect(sent).toHaveLength(2);
-  });
+      await handOff(request);
+      expect(sent).toHaveLength(1);
+      const statusRead = createDeferred<AppModelStatus>();
+      resolveStatus.mockReturnValueOnce(statusRead.promise);
+      const retry = handOff({ ...request, userRequested: true });
+      const query = {
+        state,
+        repo: "a/b",
+        branch: "main",
+        isCurrent: () => true
+      };
+      expect(await handOff.isCancelled(query)).toBe(false);
+      if (newerCancellation) {
+        await handOff(request);
+        const newer = beginManaged.mock.calls[1];
+        newer[10]?.cancelled?.();
+        newer[7]?.(false);
+      }
+      statusRead.resolve(missing);
+      await retry;
+      expect(beginManaged).toHaveBeenCalledTimes(2);
+      expect(await handOff.isCancelled(query)).toBe(newerCancellation);
+      if (newerCancellation) {
+        expect(state.appModelAttemptTokens).toEqual({});
+        expect(sent).toHaveLength(2);
+        return;
+      }
+      const replacement = beginManaged.mock.calls[1][3];
+      expect(replacement).not.toBe(first[3]);
+      first[7]?.(false);
+      expect(state.appModelAttemptTokens?.["a/b::main"]).toBe(replacement);
+      expect(releaseAnnouncement).toHaveBeenCalledOnce();
+      expect(sent).toHaveLength(2);
+    }
+  );
 
   it("preserves a recorded missing-model failure when its owner settles", async () => {
     const state: CanvasState = { canvasInstanceId: "model-panel" };

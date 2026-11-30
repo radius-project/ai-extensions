@@ -158,7 +158,7 @@ export function createCanvasModelAuthoring(
               [
                 join(skillBase, "scripts", "validate-bicep.mjs"),
                 appFile,
-                "--managed-final"
+                "--require-staged"
               ],
               {
                 cwd: workspace,

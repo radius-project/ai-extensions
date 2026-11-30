@@ -443,12 +443,22 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     // newer missing-model owner that started while the read was in flight.
     const observedClaim = deps.missingModelHandoffs.current(target);
     const observedManaged = currentManaged();
-    const observedCancellation =
-      userRequested && context.workspacePath ?
-        cancelledRevisions.get(
-          promotionKey(context.workspacePath, repo, targets[0])
-        )
-      : undefined;
+    if (
+      userRequested &&
+      page === "graph" &&
+      targets.length === 1 &&
+      state?.canvasInstanceId &&
+      context.workspacePath &&
+      context.workspaceRepo === repo &&
+      context.workspaceBranch === targets[0] &&
+      stillCurrent()
+    ) {
+      // Consume only the cancellation present now, before a poll can observe it
+      // during status resolution. A later cancellation still blocks authoring.
+      cancelledRevisions.delete(
+        promotionKey(context.workspacePath, repo, targets[0])
+      );
+    }
 
     // Unavailable workspace evidence abandons the handoff rather than allowing
     // regeneration from a partially resolved model or a changed checkout.
@@ -506,12 +516,14 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
       ) ?
         promotionKey(source.workspacePath, repo, source.ref)
       : undefined;
-    if (managedKey && state && cancelledRevisions.has(managedKey)) {
-      if (userRequested) {
-        if (cancelledRevisions.get(managedKey) === observedCancellation)
-          cancelledRevisions.delete(managedKey);
-      } else if (
-        wouldStartManaged &&
+    if (
+      managedKey &&
+      state &&
+      wouldStartManaged &&
+      cancelledRevisions.has(managedKey)
+    ) {
+      if (
+        userRequested ||
         (await isCancelled({
           state,
           repo,
