@@ -584,6 +584,7 @@ interface AppBicepHandoffInput {
   // by the runtime just before it mints attempt tokens and speaks.
   isCurrent?: () => boolean;
   environmentKey?: string;
+  userRequested?: boolean;
 }
 
 export interface DeployRepairHandoffInput {
@@ -1343,7 +1344,8 @@ function triggerAppBicepHandoff(
   progressView: GraphProgressView = page === "graph-diff" ? "diff" : "graph",
   isCurrent?: () => boolean,
   environmentKey?: string,
-  onFailure?: (message: string) => void
+  onFailure?: (message: string) => void,
+  userRequested?: boolean
 ): void {
   const handoff = appBicepHandoff;
   if (!handoff || !repo) return;
@@ -1359,7 +1361,8 @@ function triggerAppBicepHandoff(
         progressView,
         state: entry?.state,
         isCurrent,
-        environmentKey
+        environmentKey,
+        ...(userRequested === undefined ? {} : { userRequested })
       })
     )
     .catch((error: unknown) => {
@@ -6119,6 +6122,8 @@ export function createProductionCanvasServerRuntime(
       computeGraphDiff: (baseResources, headResources) =>
         computeGraphDiff(baseResources, headResources),
       observeModelingRun: observeServerWorkspaceModelingRun,
+      isAuthoringCancelled: (input) =>
+        authoringLifecycle?.isCancelled(input) ?? Promise.resolve(false),
       readBranchSourceRevision: (entry, repo, branch) =>
         readSelectedSourceRevision(entry.state, repo, branch, {
           isWorkspaceSelection,

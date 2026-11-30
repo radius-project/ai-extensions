@@ -40,7 +40,9 @@ function setup(options?: Parameters<typeof createFakeDependencies>[0]) {
   );
   const authoring = createModelAuthoringOwner({
     staging: fake.deps.beginManagedModel,
-    resolveTarget: async () => null
+    resolveTarget: async () => null,
+    warnRevisionUnavailable: vi.fn(),
+    now: () => 0
   });
   const { tools } = createRadiusTools(
     fake.deps,

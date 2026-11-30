@@ -4500,6 +4500,135 @@ test.describe("Radius Canvas in Chromium", () => {
     });
   }
 
+  for (const [view, route, statusSelector] of [
+    ["graph", "load-graph", "#graph-status, #graph-refresh-status"],
+    ["planned", "plan-graph", "#plan-status"]
+  ] as const) {
+    test(`retains the ${view} graph and offers Refresh after authoring stops @safety`, async ({
+      page,
+      canvas
+    }) => {
+      const resources = [
+        { id: "app/web", name: "web", type: "Radius.Compute/containers" }
+      ];
+      await canvas.seedState({
+        ...baseCanvasState(canvas.workspacePath),
+        ...(view === "graph" ?
+          { graphLoaded: true, graphResources: resources }
+        : {
+            plannedRepo: REPOSITORY,
+            plannedProvider: "azure",
+            plannedBranch: WORKTREE_BRANCH,
+            plannedEnvironment: "fixture-environment",
+            plannedFromWorkspace: true,
+            plannedResources: resources
+          })
+      });
+      const stopped =
+        "Application modeling stopped. Select Refresh to try again.";
+      await page.route(`**/api/${route}`, (request) =>
+        request.fulfill({
+          json: {
+            ...(view === "graph" ? { resources } : { refreshed: true }),
+            authoringStopped: stopped
+          }
+        })
+      );
+      await gotoCanvas(page, canvas, view);
+      await expect(page.getByText(stopped, { exact: true })).toBeVisible();
+      await expect(page.locator(".rad-node__title")).toHaveText("web");
+      await expect(
+        page.getByRole("button", { name: "Refresh", exact: true })
+      ).toBeEnabled();
+    });
+
+    test(`stops ${view} modeling polls and offers Refresh after cancellation @safety`, async ({
+      page,
+      canvas
+    }) => {
+      await page.clock.install();
+      const requests: Record<string, unknown>[] = [];
+      const stopped =
+        "Application modeling stopped. Select Refresh to try again.";
+      await page.route(`**/api/${route}`, async (request) => {
+        requests.push(request.request().postDataJSON());
+        await request.fulfill({
+          json:
+            requests.length === 2 ?
+              {
+                modelingFailed: true,
+                error: stopped,
+                authoringStopped: stopped
+              }
+            : { needsAppBicep: true }
+        });
+      });
+      await gotoCanvas(page, canvas, view);
+      const status = page.locator(statusSelector);
+      await expect(status).toContainText("Copilot is generating");
+      await page.clock.fastForward(10_000);
+      const refresh = page.getByRole("button", {
+        name: "Refresh",
+        exact: true
+      });
+      await expect(page.getByText(stopped, { exact: true })).toBeVisible();
+      await expect(refresh).toBeEnabled();
+      await page.clock.fastForward(60_000);
+      expect(requests).toHaveLength(2);
+      await refresh.click();
+      await expect.poll(() => requests.length).toBe(3);
+      expect(requests[2]).toMatchObject({ retryModeling: true });
+    });
+  }
+
+  test("keeps a cached Planned graph through a cancelled missing-model rebuild @safety", async ({
+    page,
+    canvas
+  }) => {
+    await page.clock.install();
+    await canvas.seedState({
+      ...baseCanvasState(canvas.workspacePath),
+      plannedRepo: REPOSITORY,
+      plannedProvider: "azure",
+      plannedBranch: WORKTREE_BRANCH,
+      plannedEnvironment: "fixture-environment",
+      plannedFromWorkspace: true,
+      plannedResources: [
+        { id: "app/web", name: "web", type: "Radius.Compute/containers" }
+      ]
+    });
+    const requests: Record<string, unknown>[] = [];
+    const stopped =
+      "Application modeling stopped. Select Refresh to try again.";
+    await page.route("**/api/plan-graph", async (route) => {
+      requests.push(route.request().postDataJSON());
+      await route.fulfill({
+        json:
+          requests.length === 2 ?
+            { modelingFailed: true, error: stopped, authoringStopped: stopped }
+          : { needsAppBicep: true }
+      });
+    });
+    await gotoCanvas(page, canvas, "planned");
+    const node = page.locator(".rad-node__title");
+    await expect(node).toHaveText("web");
+    await expect(page.locator("#plan-status")).toContainText(
+      "Copilot is generating"
+    );
+    await page.clock.fastForward(PLAN_RETRY_MS);
+    await expect(page.getByText(stopped, { exact: true })).toBeVisible();
+    await expect(node).toHaveText("web");
+    await page.clock.fastForward(PLAN_RETRY_MS * 2);
+    expect(requests).toHaveLength(2);
+    const refresh = page.getByRole("button", { name: "Refresh", exact: true });
+    await refresh.focus();
+    await page.keyboard.press("Enter");
+    await expect
+      .poll(() => requests[2])
+      .toMatchObject({ refresh: true, retryModeling: true });
+    await expect(node).toHaveText("web");
+  });
+
   test("keeps the modeling status stable while the graph automatically polls", async ({
     page,
     canvas

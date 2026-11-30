@@ -81,8 +81,14 @@ async function setup(refresh: boolean) {
     installNode: () => {
       nodeAvailable = true;
     },
-    handoff: (state: Awaited<ReturnType<typeof open>>) =>
-      handoff({ repo: REPO, branches: ["main"], page: "graph", state }),
+    handoff: (state: Awaited<ReturnType<typeof open>>, userRequested = false) =>
+      handoff({
+        repo: REPO,
+        branches: ["main"],
+        page: "graph",
+        state,
+        userRequested
+      }),
     complete: tool("radius_complete_app_authoring"),
     report: tool("radius_report_modeling_failure")
   };
@@ -148,6 +154,8 @@ describe("registered Canvas authoring lifecycle", () => {
       ).resolves.toMatchObject({ recorded: false });
 
       await h.handoff(state);
+      expect(state.appModelAttemptTokens?.[TARGET]).toBeUndefined();
+      await h.handoff(state, true);
       const replacement = state.appModelAttemptTokens?.[TARGET];
       expect(replacement).toBeTruthy();
       expect(replacement).not.toBe(cancelled);
