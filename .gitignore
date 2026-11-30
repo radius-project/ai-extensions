@@ -185,6 +185,7 @@ Thumbs.db
 test-results/
 playwright-report/
 playwright-report-cloud/
+playwright-report-cloud-aws/
 playwright-visual-report/
 .playwright/
 

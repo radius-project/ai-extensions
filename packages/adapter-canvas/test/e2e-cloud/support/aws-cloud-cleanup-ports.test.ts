@@ -766,6 +766,22 @@ describe("createKubectlCleanupKubernetes", () => {
     ]);
   });
 
+  it("reads everything in one namespace, whatever its labels, including replicasets and pods", async () => {
+    const { port, calls } = kubectl({ "kubectl get": OK({ items: [] }) });
+    expect(await port.listNamespaceWorkloads(CLUSTER, "ns")).toEqual({
+      items: []
+    });
+    expect(calls[1].slice(3)).toEqual([
+      "get",
+      "deployments,statefulsets,daemonsets,services,horizontalpodautoscalers,jobs,replicasets,pods",
+      "--namespace",
+      "ns",
+      "--request-timeout=60s",
+      "--output",
+      "json"
+    ]);
+  });
+
   it("reads whether a namespace exists", async () => {
     const present = kubectl({
       "kubectl get": { code: 0, stdout: "namespace/ns\n", stderr: "" }
@@ -780,6 +796,7 @@ describe("createKubectlCleanupKubernetes", () => {
   it.each([
     "listWorkloads",
     "namespaceExists",
+    "listNamespaceWorkloads",
     "deleteWorkload",
     "deleteNamespace"
   ] as const)("reports a kubectl failure from %s", async (method) => {

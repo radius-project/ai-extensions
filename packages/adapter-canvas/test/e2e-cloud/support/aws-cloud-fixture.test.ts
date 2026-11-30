@@ -215,6 +215,15 @@ describe("collectAwsPreflightFindings", () => {
       ]
     ],
     [
+      "a cluster with metrics-server, whose API has no endpoints without nodes",
+      (w) => {
+        second(w).metricsServer = "DEGRADED";
+      },
+      [
+        `Cluster ${SECOND_LABEL} has the metrics-server add-on. While the cluster has no nodes, its API has no endpoints and Kubernetes can't finish deleting a namespace, so the run's namespace is never removed. Delete it: aws eks delete-addon --cluster-name ${SECOND.name} --addon-name metrics-server --region ${SECOND.region}`
+      ]
+    ],
+    [
       "a degraded Pod Identity add-on",
       (w) => {
         main(w).podIdentityAgent = "DEGRADED";
@@ -1052,5 +1061,84 @@ describe("createAwsCloudFixture", () => {
       fake.commands.commandLines("gh").filter((line) => line.includes("DELETE"))
     ).toHaveLength(1);
     expect(fake.removed).toEqual(["/tmp/radtest-workspace"]);
+  });
+});
+
+describe("reclaimGitHubState", () => {
+  const MAIN_ENV = "radtest-aws-run1-main";
+  const SECOND_ENV = "radtest-aws-run1-second";
+  const DIRTY = "f".repeat(40);
+
+  // GitHub after a passing run: the product deleted both environments, and
+  // each deploy left a deployment record.
+  function afterRun(recordDelete: FakeCommandStub["respond"] = {}) {
+    const records = (environment: string, id: number): FakeCommandStub[] => [
+      {
+        tool: "gh",
+        match: [
+          "api",
+          "--paginate",
+          "--slurp",
+          `repos/${REPO}/deployments?environment=${environment}&per_page=100`
+        ],
+        respond: { stdout: JSON.stringify([[{ id }]]) }
+      },
+      {
+        tool: "gh",
+        match: [
+          "api",
+          "--method",
+          "POST",
+          `repos/${REPO}/deployments/${id}/statuses`
+        ],
+        respond: {}
+      },
+      {
+        tool: "gh",
+        match: ["api", "--method", "DELETE", `repos/${REPO}/deployments/${id}`],
+        respond: recordDelete
+      }
+    ];
+    return [
+      ...records(SECOND_ENV, 2),
+      ...records(MAIN_ENV, 1),
+      ...githubStubs(DIRTY)
+    ];
+  }
+
+  it("removes both environments' records, then resets main to the AWS baseline", async () => {
+    const w = world();
+    const { fake, options } = fixtureOptions(w, afterRun());
+    const fixture = await createAwsCloudFixture(options);
+    expect(await fixture.reclaimGitHubState()).toEqual([
+      `1 GitHub deployment record(s) for ${SECOND_ENV}`,
+      `1 GitHub deployment record(s) for ${MAIN_ENV}`,
+      `main reset to ${FIXTURE_AWS_BASELINE_SHA}`
+    ]);
+    const writes = fake.commands
+      .commandLines("gh")
+      .filter((line) => / --method (DELETE|PATCH)/.test(line));
+    expect(writes).toEqual([
+      `api --method DELETE repos/${REPO}/deployments/2`,
+      `api --method DELETE repos/${REPO}/deployments/1`,
+      `api --method PATCH repos/${REPO}/git/refs/heads/main -f sha=${FIXTURE_AWS_BASELINE_SHA} -F force=true`
+    ]);
+  });
+
+  it("keeps main and its workflows when any record can't be removed", async () => {
+    const w = world();
+    const { fake, options } = fixtureOptions(
+      w,
+      afterRun({ code: 1, stderr: "gh: Server Error (HTTP 500)" })
+    );
+    const fixture = await createAwsCloudFixture(options);
+    await expect(fixture.reclaimGitHubState()).rejects.toThrow(
+      /^Reclaiming the AWS run's GitHub state failed, so the default branch keeps its workflows for the cleanup workflow:\n {2}- 1 GitHub deployment record\(s\) for radtest-aws-run1-second: /
+    );
+    expect(
+      fake.commands
+        .commandLines("gh")
+        .some((line) => line.includes("PATCH") && line.includes("heads/main"))
+    ).toBe(false);
   });
 });

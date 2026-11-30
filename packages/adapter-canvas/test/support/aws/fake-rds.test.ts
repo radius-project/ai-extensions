@@ -145,12 +145,14 @@ describe("FakeRds", () => {
         "rds-snapshot-1"
       ).stderr
     ).toContain("(InvalidDBSnapshotState)");
+    // The copied tags show two reads after the snapshot does.
     expect(listed()).toMatchObject({
       Status: "creating",
-      TagList: TAGS,
+      TagList: [],
       VpcId: "vpc-1"
     });
-    expect(listed().Status).toBe("available");
+    expect(listed()).toMatchObject({ Status: "available", TagList: [] });
+    expect(listed()).toMatchObject({ Status: "available", TagList: TAGS });
     fake.rds.addInstance({
       id: "mysql-two",
       region: REGION,

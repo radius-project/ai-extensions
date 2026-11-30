@@ -25,11 +25,13 @@ import {
   type AwsCleanupConfig,
   type AwsCleanupGitHub,
   type AwsCleanupKubernetes,
+  type AwsLeftoverOptions,
   type AwsCleanupPorts,
   type AwsCleanupReport
 } from "../../e2e-cloud/support/aws-cloud-cleanup.js";
 import {
   createAwsCleanupAccessRemoval,
+  NAMESPACE_CONTENT_KINDS,
   readRepositoryId
 } from "../../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import {
@@ -153,6 +155,12 @@ export function recipeTags(environment: string) {
 
 export function databaseName(environment: string): string {
   return `mysql-${environment.slice(PREFIX.length).replace(/[^a-z0-9]/g, "")}`;
+}
+
+/** Both databases the fixture app deploys: the first, then the late one. */
+export function databaseNames(environment: string): [string, string] {
+  const first = databaseName(environment);
+  return [first, `${first}late`];
 }
 
 /** The containers Recipe's tags on a container's app role and association. */
@@ -322,6 +330,17 @@ function kubernetesPort(scenario: CleanupScenario): AwsCleanupKubernetes {
       outside.outside(`kubectl get namespace ${cluster.name}`, false, () =>
         kube.namespaceExists(clusterKey(cluster), namespace)
       ),
+    listNamespaceWorkloads: (cluster, namespace) =>
+      outside.outside(
+        `kubectl get -n ${namespace} ${cluster.name}`,
+        false,
+        () =>
+          kube.listNamespace(
+            clusterKey(cluster),
+            namespace,
+            NAMESPACE_CONTENT_KINDS.split(",")
+          )
+      ),
     deleteNamespace: (cluster, namespace) =>
       outside.outside(`kubectl delete namespace ${cluster.name}`, true, () =>
         kube.deleteNamespace(clusterKey(cluster), namespace)
@@ -333,7 +352,9 @@ function kubernetesPort(scenario: CleanupScenario): AwsCleanupKubernetes {
  * What delete-application.yml does for an environment: Cloud Control deletes
  * the database with a final snapshot that carries its tags, and the
  * container's Pod Identity association and app role, and Radius deletes the
- * workloads it rendered.
+ * workloads it rendered. When the workflow ends, the snapshot is still being
+ * created and its copied tags haven't shown yet, and IAM still counts the
+ * deleted role against its boundary for a while.
  */
 function deleteApplication(
   scenario: CleanupScenario,
@@ -343,16 +364,18 @@ function deleteApplication(
   const variables = scenario.github.environment(environment)?.variables;
   const region = variables?.get("AWS_REGION") ?? "";
   const cluster = variables?.get("AWS_EKS_CLUSTER_NAME") ?? "";
-  const name = databaseName(environment);
   const rds = scenario.aws.rds;
-  const instance = rds.instances.get(`${region}:${name}`);
-  if (instance && !leave) {
+  for (const name of databaseNames(environment)) {
+    const instance = rds.instances.get(`${region}:${name}`);
+    if (!instance || leave) continue;
     rds.addSnapshot({
       id: `rds-snapshot-${name}`,
       region,
       instanceId: name,
       vpcId: instance.vpcId,
-      tags: instance.tags
+      tags: instance.tags,
+      status: "creating",
+      tagReads: rds.copiedTagReads
     });
     rds.instances.delete(`${region}:${name}`);
     rds.subnetGroups.delete(`${region}:${name}`);
@@ -365,7 +388,7 @@ function deleteApplication(
     )?.podIdentity;
     for (const [id, item] of podIdentity ?? [])
       if (item.roleArn === appRole.Arn) podIdentity?.delete(id);
-    scenario.aws.roles.delete(appRole.RoleName.toLowerCase());
+    scenario.aws.removeRole(appRole.RoleName);
   }
   // Radius deletes what it rendered, and the probe Jobs go with it, in the
   // background: the ReplicaSets and Pods outlive their Deployment a while.
@@ -441,6 +464,7 @@ export function createCleanupScenario(): CleanupScenario {
     accountId: ACCOUNT,
     now: () => (clock.now += 1000)
   });
+  aws.accessEntryLagReads = 1;
   aws.iamSettleMs = 10_000;
   aws.addCluster(MAIN.name, MAIN.region, "API", MAIN_VPC);
   aws.addCluster(SECOND.name, SECOND.region, "API", SECOND_VPC);
@@ -569,12 +593,13 @@ export async function addAwsEnvironment(
   environment.createdAt = created;
   scenario.kube.addNamespace(clusterKey(cluster), NAMESPACE);
   if (!options.deployed) return;
-  scenario.aws.rds.addRecipeDatabase({
-    name: databaseName(name),
-    region: cluster.region,
-    vpcId: vpc,
-    tags: recipeTags(name)
-  });
+  for (const database of databaseNames(name))
+    scenario.aws.rds.addRecipeDatabase({
+      name: database,
+      region: cluster.region,
+      vpcId: vpc,
+      tags: recipeTags(name)
+    });
   const appRole = addAppRole(scenario, name);
   scenario.aws.addPodIdentityAssociation(cluster.region, cluster.name, {
     namespace: NAMESPACE,
@@ -725,8 +750,11 @@ export function runSweep(
 }
 
 /** The leftover check, as the job's last step runs it. */
-export function runVerify(scenario: CleanupScenario) {
-  return findAwsLeftovers(cleanupConfig(scenario), scenario.ports);
+export function runVerify(
+  scenario: CleanupScenario,
+  options: AwsLeftoverOptions = {}
+) {
+  return findAwsLeftovers(cleanupConfig(scenario), scenario.ports, options);
 }
 
 // The delete workflow signs in as the deploy role through the environment's

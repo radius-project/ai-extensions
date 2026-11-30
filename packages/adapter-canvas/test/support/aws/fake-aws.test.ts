@@ -326,6 +326,39 @@ describe("FakeAws", () => {
     );
   });
 
+  it("shows a new access entry a read late, and a deleted one a read longer", () => {
+    const fake = new FakeAws();
+    fake.accessEntryLagReads = 1;
+    fake.addCluster("shop", "us-west-2", "API");
+    fake.addRole({ name: "deploy", trust: {} });
+    const principal = `arn:aws:iam::${fake.accountId}:role/deploy`;
+    const entry = (command: string) =>
+      fake.run([
+        "eks",
+        command,
+        "--cluster-name",
+        "shop",
+        "--region",
+        "us-west-2",
+        "--principal-arn",
+        principal
+      ]);
+    expect(entry("create-access-entry").code).toBe(0);
+    expect(entry("describe-access-entry").stderr).toContain(
+      "(ResourceNotFoundException)"
+    );
+    expect(entry("describe-access-entry").code).toBe(0);
+    expect(entry("delete-access-entry").code).toBe(0);
+    expect(entry("create-access-entry").stderr).toContain(
+      "(ResourceInUseException)"
+    );
+    expect(entry("describe-access-entry").code).toBe(0);
+    expect(entry("describe-access-entry").stderr).toContain(
+      "(ResourceNotFoundException)"
+    );
+    expect(entry("create-access-entry").code).toBe(0);
+  });
+
   it("refuses an entry on a cluster it was never given", () => {
     expect(() => aws().addAccessEntry("eu-west-1", "x", "arn")).toThrow(
       "no cluster eu-west-1:x"

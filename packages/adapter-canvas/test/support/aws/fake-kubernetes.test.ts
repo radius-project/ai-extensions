@@ -100,6 +100,34 @@ describe("FakeKubernetes", () => {
     expect(kube.namespaceExists("d", "x")).toBe(true);
   });
 
+  it("lists a namespace's objects of the asked-for types only, in the order asked, whatever their labels", () => {
+    const kube = new FakeKubernetes();
+    kube.addCluster("c");
+    for (const [kind, namespace] of [
+      ["Pod", "ns"],
+      ["ServiceAccount", "ns"],
+      ["Deployment", "ns"],
+      ["Deployment", "elsewhere"]
+    ])
+      kube.addWorkload("c", {
+        kind,
+        name: "x",
+        namespace,
+        labels: {},
+        creationTimestamp: "2026-01-01T00:00:00Z"
+      });
+    expect(kube.listNamespace("c", "ns", ["deployments", "pods"])).toEqual({
+      kind: "List",
+      items: [
+        { kind: "Deployment", metadata: { name: "x", namespace: "ns" } },
+        { kind: "Pod", metadata: { name: "x", namespace: "ns" } }
+      ]
+    });
+    expect(() => kube.listNamespace("c", "ns", ["pod"])).toThrow(
+      'the server doesn\'t have a resource type "pod"'
+    );
+  });
+
   it("finishes every delete at once when it settles, and at once with no terminating reads", () => {
     const kube = new FakeKubernetes();
     kube.addCluster("c");

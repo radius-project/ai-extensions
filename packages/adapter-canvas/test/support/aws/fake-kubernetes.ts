@@ -144,6 +144,38 @@ export class FakeKubernetes {
   }
 
   /** `kubectl delete <kind>/<name> --cascade=<propagation>`. */
+  /**
+   * What `kubectl get <resources> --namespace <namespace> -o json` prints:
+   * everything of those types in the namespace, whatever its labels.
+   */
+  listNamespace(
+    key: string,
+    namespace: string,
+    resources: readonly string[]
+  ): unknown {
+    const kinds = resources.map((resource) => {
+      const kind = RESOURCE_KINDS[resource];
+      if (!kind)
+        throw new Error(
+          `error: the server doesn't have a resource type "${resource}"`
+        );
+      return kind;
+    });
+    const cluster = this.cluster(key);
+    this.advance(cluster);
+    return {
+      kind: "List",
+      items: kinds.flatMap((kind) =>
+        cluster.workloads
+          .filter((item) => item.kind === kind && item.namespace === namespace)
+          .map((item) => ({
+            kind: item.kind,
+            metadata: { name: item.name, namespace: item.namespace }
+          }))
+      )
+    };
+  }
+
   delete(
     key: string,
     kind: string,

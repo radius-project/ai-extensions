@@ -1003,6 +1003,14 @@ describe("build/cloud-e2e/aws", () => {
         privateAccess: false
       });
       expect(config.vpc.nat).toEqual({ gateway: "Disable" });
+      // Only the listed add-ons, so eksctl never adds metrics-server, which
+      // leaves namespace deletes stuck while a cluster has no nodes.
+      expect(config.addonsConfig).toEqual({ disableDefaultAddons: true });
+      const addons = config.addons.map((addon: { name: string }) => addon.name);
+      expect(addons).toEqual(
+        expect.arrayContaining(["vpc-cni", "kube-proxy", "coredns"])
+      );
+      expect(addons).not.toContain("metrics-server");
     }
     expect(main.addons.map((addon: { name: string }) => addon.name)).toContain(
       "eks-pod-identity-agent"

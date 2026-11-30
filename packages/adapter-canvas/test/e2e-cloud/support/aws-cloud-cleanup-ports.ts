@@ -513,6 +513,13 @@ export function createGhCleanupGitHub(
 // Every kind the label rule reclaims, owners first.
 const WORKLOAD_KINDS = RADIUS_CLEANUP_KINDS.join(",");
 
+// Everything that can be left in the fixture-owned namespace, labelled or not.
+// ServiceAccounts are left out: every namespace holds an unlabelled `default`,
+// and the label read still finds one Radius made.
+export const NAMESPACE_CONTENT_KINDS = RADIUS_CLEANUP_KINDS.filter(
+  (kind) => kind !== "serviceaccounts"
+).join(",");
+
 export interface KubectlCleanupOptions {
   run: CommandRunner;
   // A directory for the clusters' kubeconfig files.
@@ -617,6 +624,23 @@ export function createKubectlCleanupKubernetes(
       if (result.code !== 0)
         throw new Error(`Reading namespace ${namespace}: ${detail(result)}`);
       return result.stdout.trim() !== "";
+    },
+
+    async listNamespaceWorkloads(cluster, namespace) {
+      const result = await kubectl(cluster, [
+        "get",
+        NAMESPACE_CONTENT_KINDS,
+        "--namespace",
+        namespace,
+        "--request-timeout=60s",
+        "--output",
+        "json"
+      ]);
+      if (result.code !== 0)
+        throw new Error(
+          `Listing namespace ${namespace} on ${cluster.name}: ${detail(result)}`
+        );
+      return parse(result, "kubectl get");
     },
 
     async deleteNamespace(cluster, namespace) {

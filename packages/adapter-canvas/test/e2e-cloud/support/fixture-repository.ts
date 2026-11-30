@@ -23,17 +23,17 @@ export const FIXTURE_REPO_DEFAULT_BRANCH = "main";
 export const FIXTURE_BASELINE_SHA = "c4aebc8271ded56e6915926ae650238804aa16c5";
 
 /**
- * The AWS run's baseline: the Azure baseline's app replaced by one managed
- * MySQL database and a client that signs in to it.
+ * The AWS run's baseline: the Azure baseline's app replaced by a managed
+ * MySQL database and a client that signs in to it, then a second database
+ * and a Kubernetes write late enough to prove the deploy's EKS token was
+ * refreshed.
  */
 export const FIXTURE_AWS_BASELINE_SHA =
-  "6e2c5e41af1ee60ac109025bb8e5ae7875a7273e";
-/** The AWS failed deploy's app, a child of the AWS baseline. */
-export const FIXTURE_AWS_FAILED_DEPLOY_SHA =
-  "44fc3dd1beb1ecee35f952ca5525ea801270ada7";
+  "242a5264feca97a85edf4499c87186cd43d5822d";
 /**
- * Keeps the two AWS commits reachable. Cleanup force-resets the default branch
- * to the Azure baseline, which would otherwise leave them unreferenced.
+ * Keeps the AWS baseline reachable. Cleanup force-resets the default branch
+ * to the Azure baseline, which would otherwise leave it unreferenced. The
+ * branch also keeps the failed-deploy commits for the stage #1301 put on hold.
  */
 export const FIXTURE_AWS_BASELINES_BRANCH = "baselines/aws";
 
@@ -171,7 +171,6 @@ export interface FixtureSelection {
   readonly repository: string;
   readonly baselineSha: string;
   readonly awsBaselineSha: string;
-  readonly awsFailedDeploySha: string;
   /** Whether a developer pointed the run at their own copy. */
   readonly overridden: boolean;
 }
@@ -181,19 +180,17 @@ export const PINNED_FIXTURE: FixtureSelection = {
   repository: FIXTURE_REPOSITORY,
   baselineSha: FIXTURE_BASELINE_SHA,
   awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
-  awsFailedDeploySha: FIXTURE_AWS_FAILED_DEPLOY_SHA,
   overridden: false
 };
 
 /**
  * Point a local run at the developer's own fixture copy. A copy's commits are
- * not the pinned ones, so all four are set together or not at all.
+ * not the pinned ones, so all three are set together or not at all.
  */
 export const FIXTURE_OVERRIDE_VARIABLES = [
   "RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY",
   "RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA",
-  "RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA",
-  "RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA"
+  "RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA"
 ] as const;
 
 // GitHub owners are letters, digits, and hyphens; repository names also allow
@@ -219,9 +216,9 @@ export function isContinuousIntegration(
 export function resolveFixtureSelection(
   env: NodeJS.ProcessEnv = process.env
 ): FixtureSelection {
-  const [repository, baselineSha, awsBaselineSha, awsFailedDeploySha] =
+  const [repository, baselineSha, awsBaselineSha] =
     FIXTURE_OVERRIDE_VARIABLES.map((name) => env[name]?.trim() ?? "");
-  const values = [repository, baselineSha, awsBaselineSha, awsFailedDeploySha];
+  const values = [repository, baselineSha, awsBaselineSha];
   const set = FIXTURE_OVERRIDE_VARIABLES.filter((_name, i) => values[i]);
   if (set.length === 0) return PINNED_FIXTURE;
   if (isContinuousIntegration(env))
@@ -237,7 +234,7 @@ export function resolveFixtureSelection(
     throw new Error(
       `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY must be owner/name; received "${repository}".`
     );
-  const shas = [baselineSha, awsBaselineSha, awsFailedDeploySha];
+  const shas = [baselineSha, awsBaselineSha];
   FIXTURE_OVERRIDE_VARIABLES.slice(1).forEach((name, i) => {
     if (!COMMIT_SHA_PATTERN.test(shas[i]))
       throw new Error(
@@ -247,13 +244,12 @@ export function resolveFixtureSelection(
   const normalized = shas.map((sha) => sha.toLowerCase());
   if (new Set(normalized).size !== normalized.length)
     throw new Error(
-      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name three different commits.`
+      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name two different commits.`
     );
   return {
     repository,
     baselineSha: normalized[0],
     awsBaselineSha: normalized[1],
-    awsFailedDeploySha: normalized[2],
     overridden: true
   };
 }
