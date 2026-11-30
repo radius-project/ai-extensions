@@ -688,7 +688,9 @@ describe("graph concurrency through production HTTP routes", () => {
 
   it.each([
     ["graph", "load-graph", "refresh"],
-    ["planned", "plan-graph", "saved source"]
+    ["planned", "plan-graph", "refresh"],
+    ["planned", "plan-graph", "saved source"],
+    ["graph", "load-graph", "saved model"]
   ])(
     "settles the %s wait on cancellation (%s), then restarts on %s",
     async (view, route, retry) => {
@@ -714,6 +716,18 @@ describe("graph concurrency through production HTTP routes", () => {
           (deps) => {
             deps.clock.now = () => now;
             deps.appModel.workspaceSourceRevision = async () => revision;
+            if (retry === "saved model")
+              deps.graphSources = createGraphSourceBindings({
+                execute: (command, args, options, callback) => {
+                  if (command !== "git")
+                    throw new Error(
+                      `Unexpected remote handoff read: ${args.join(" ")}`
+                    );
+                  return execFile(command, args, options, callback);
+                },
+                redactDiagnostic: (message) => message,
+                stagingRoot: workspace
+              });
             deps.radiusAppBicepSkill = () =>
               JSON.stringify({
                 skill: "radius-app-bicep",
@@ -734,9 +748,21 @@ describe("graph concurrency through production HTTP routes", () => {
         const handoff = vi.fn(appBicepHandoff);
         setAppBicepHandoff(handoff);
         h.setAuthoringLifecycle(authoringLifecycle);
-        expect(await (await h.load({}, route)).json()).toMatchObject({
+        const cached = view === "planned" ? [{ id: "cached-plan" }] : undefined;
+        const request =
+          cached ? { refresh: true, environment: "fixture-env" } : {};
+        if (cached)
+          Object.assign(h.entry.state, {
+            plannedRepo: "octo/app",
+            plannedBranch: "main",
+            plannedProvider: "azure",
+            plannedEnvironment: "fixture-env",
+            plannedResources: cached
+          });
+        expect(await (await h.load(request, route)).json()).toMatchObject({
           needsAppBicep: true
         });
+        expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
         const token = () =>
           h?.entry.state.appModelAttemptTokens?.["octo/app::main"];
         await vi.waitFor(() =>
@@ -747,9 +773,10 @@ describe("graph concurrency through production HTTP routes", () => {
         await expect(
           complete.handler({ requestToken, outcome: "cancel" })
         ).resolves.toEqual({ kind: "cancelled" });
-        const terminal = await (await h.load({}, route)).json();
+        const terminal = await (await h.load(request, route)).json();
         expect(terminal).toMatchObject({
           modelingFailed: true,
+          authoringStopped: expect.stringContaining("modeling stopped"),
           error: "Application modeling stopped. Select Refresh to try again."
         });
         expect(terminal).not.toHaveProperty("needsAppBicep");
@@ -758,8 +785,26 @@ describe("graph concurrency through production HTTP routes", () => {
             await fetch(`${h.entry.baseUrl}/api/progress?view=${view}`)
           ).json()
         ).toMatchObject({ active: false });
-        expect(await (await h.load({}, route)).json()).toEqual(terminal);
+        expect(await (await h.load(request, route)).json()).toEqual(terminal);
+        expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
         expect(handoff).toHaveBeenCalledOnce();
+        if (retry === "saved model") {
+          mkdirSync(path.join(workspace, ".radius"), { recursive: true });
+          writeFileSync(
+            path.join(workspace, ".radius", "app.bicep"),
+            "resource replacement\n"
+          );
+          const builds = h.builds;
+          const response = h.load(request, route);
+          await vi.waitFor(() => expect(builds).toHaveLength(1));
+          builds[0].resolve();
+          const payload = await (await response).json();
+          expect(payload).toMatchObject({ resources: [{ id: "build-0" }] });
+          expect(payload).not.toHaveProperty("authoringStopped");
+          expect(handoff).toHaveBeenCalledTimes(2);
+          await handoff.mock.results[1]?.value;
+          return;
+        }
         if (retry === "saved source") {
           revision = "saved-source-2";
           now += AUTHORING_REVISION_POLL_MS;
@@ -767,13 +812,16 @@ describe("graph concurrency through production HTTP routes", () => {
         expect(
           await (
             await h.load(
-              retry === "refresh" ? { retryModeling: true } : {},
+              retry === "refresh" ?
+                { ...request, retryModeling: true }
+              : request,
               route
             )
           ).json()
         ).toMatchObject({
           needsAppBicep: true
         });
+        expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
         await vi.waitFor(() =>
           expect(sdk?.session.send).toHaveBeenCalledTimes(2)
         );

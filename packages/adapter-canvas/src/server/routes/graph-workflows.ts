@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { hashAppBicep } from "../../app-bicep-hash.js";
 import {
   createGraphOrchestrator,
   enrichPlannedGraph,
@@ -761,6 +762,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       reportRefusal(AUTHORING_STOPPED);
       return json(200, {
         error: AUTHORING_STOPPED,
+        authoringStopped: AUTHORING_STOPPED,
         modelingFailed: true,
         repo,
         branch
@@ -939,6 +941,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           state,
           repo,
           branch,
+          modelHash:
+            selection.fromWorkspace && content ?
+              hashAppBicep(content)
+            : undefined,
           isCurrent: ownsGraphRequest
         }));
       if (content) {
@@ -1337,6 +1343,11 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       if (!isCurrentPlan() || !isCurrentSourceRef())
         return json(409, STALE_PAYLOAD);
       const content = selection.content;
+      const samePlanSelection =
+        previousPlanSelection.repo === repo &&
+        previousPlanSelection.branch === branch &&
+        previousPlanSelection.provider === provider &&
+        previousPlanSelection.environment === state.plannedEnvironment;
       if (!content) {
         addEvent(
           "checking_model",
@@ -1354,10 +1365,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           branch,
           "planned",
           (detail) => addEvent("creating_model", "failed", detail),
-          () =>
-            isCurrentPlan() &&
-            isCurrentGraphProgress(state, progressHandle) &&
-            isCurrentSourceRef(),
+          ownsPlan,
           isCurrentSelection,
           {
             userRequested: data.retryModeling === true,
@@ -1365,6 +1373,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           },
           progressHandle
         );
+        if (
+          ownsPlan() &&
+          data.refresh === true &&
+          samePlanSelection &&
+          Array.isArray(previousPlannedResources) &&
+          (outcome.payload.needsAppBicep === true ||
+            outcome.payload.authoringStopped === AUTHORING_STOPPED)
+        )
+          state.plannedResources = previousPlannedResources;
         return withResolvedBranch(outcome, resolvedBranch);
       }
       const authoringStopped =
@@ -1373,6 +1390,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           state,
           repo,
           branch,
+          modelHash:
+            selection.fromWorkspace ? hashAppBicep(content) : undefined,
           isCurrent: ownsPlan
         }));
       if (!ownsPlan()) return json(409, STALE_PAYLOAD);
@@ -1419,10 +1438,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const canReusePlannedGraph =
         data.refresh === true &&
         Array.isArray(previousPlannedResources) &&
-        previousPlanSelection.repo === repo &&
-        previousPlanSelection.branch === branch &&
-        previousPlanSelection.provider === provider &&
-        previousPlanSelection.environment === state.plannedEnvironment &&
+        samePlanSelection &&
         state.plannedDefinitionHash === definitionHash;
       if (canReusePlannedGraph) {
         if (
@@ -1573,13 +1589,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const resourcesChanged =
         JSON.stringify(previousPlannedResources) !==
         JSON.stringify(plannedResources);
-      const selectionChanged =
-        previousPlanSelection.repo !== repo ||
-        previousPlanSelection.branch !== branch ||
-        previousPlanSelection.provider !== provider ||
-        previousPlanSelection.environment !== state.plannedEnvironment;
       const refreshed =
-        data.refresh === true && !resourcesChanged && !selectionChanged;
+        data.refresh === true && !resourcesChanged && samePlanSelection;
       return withResolvedBranch(
         json(200, {
           reload: !refreshed,

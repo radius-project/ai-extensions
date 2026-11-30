@@ -17,6 +17,7 @@ import { redactCredentials } from "@radius-project/core";
 import { createRadiusTools } from "./create-radius-tools.js";
 import { READ_ONLY_MODEL_SELECTION } from "../workspace.js";
 import { createGraphContextHelpers } from "./graph-context.js";
+import { hashAppBicep } from "../app-bicep-hash.js";
 import { createAppModelHandoff } from "./app-model-handoff.js";
 import { createCanvasModelAuthoring } from "./canvas-model-authoring.js";
 import { readSelectedSourceRevision } from "../app-model-authoring-failure.js";
@@ -102,8 +103,12 @@ export function createRadiusExtension(
   }
   if (!deps.deployment)
     throw new Error("Missing Radius runtime dependency: deployment");
-  const { workspaceState, resolveAppModelStatus, evaluateAppSourceForBranch } =
-    createGraphContextHelpers(deps);
+  const {
+    workspaceState,
+    resolveAppModelStatus,
+    evaluateAppSourceForBranch,
+    readBicepForBranch
+  } = createGraphContextHelpers(deps);
   const canvasInstances = createRadiusCanvasInstanceRegistry();
 
   // Staleness signals already handed to the agent, so a refresh that does not
@@ -221,6 +226,16 @@ export function createRadiusExtension(
         workspaceSourceRevision: deps.appModel.workspaceSourceRevision,
         branchHeadCommit: deps.appModel.branchHeadCommit
       }),
+    async readWorkspaceModelHash(repo, branch, state) {
+      const read = await readBicepForBranch(repo, branch, state);
+      if (read.status === "unavailable") throw new Error(read.diagnostic);
+      if (
+        read.status === "present" &&
+        read.source.kind === "workspace" &&
+        read.content.trim()
+      )
+        return hashAppBicep(read.content);
+    },
     modelingInFlight: (repo, branches, context, waitStartedAtMs) =>
       modelingActivity.inFlight(repo, branches, {
         repo: context.workspaceRepo || "",

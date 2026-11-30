@@ -150,6 +150,12 @@ export function initializePlannedGraphPage(
       : page.provider;
     const refresh = nextRequestRefresh;
     nextRequestRefresh = false;
+    const retainGraph =
+      refresh &&
+      selectedBranch === page.branch &&
+      selectedEnvironment === page.environment &&
+      selectedProvider === page.provider &&
+      controller !== null;
     const restartExpiredWait = restartWait;
     restartWait = false;
     const retryModeling = userRetry;
@@ -271,11 +277,12 @@ export function initializePlannedGraphPage(
           context.nav.reload();
           return;
         }
+        const stopped = readString(payload, "authoringStopped");
         if (readBoolean(payload, "refreshed")) {
           plan.requestFailed = false;
-          const stopped = readString(payload, "authoringStopped");
           plan.retryRecommended = Boolean(stopped);
           if (stopped) {
+            nextRequestRefresh = retainGraph;
             status(context, stopped, "info");
           } else if (plan.envsStale) {
             status(
@@ -295,6 +302,12 @@ export function initializePlannedGraphPage(
           return;
         }
         plan.requestFailed = true;
+        if (stopped && retainGraph) {
+          nextRequestRefresh = true;
+          plan.retryRecommended = true;
+          status(context, stopped, "info");
+          return;
+        }
         const unsupported = unsupportedGraphModelMessage(payload);
         if (unsupported) {
           showModelingFailure(unsupported);
@@ -402,7 +415,6 @@ export function initializePlannedGraphPage(
       if (button.dataset.mode === "retry") {
         if (button.disabled) return;
         restartWait = true;
-        nextRequestRefresh = false;
         focusAfterRetry = true;
         queue(true, true);
         return;

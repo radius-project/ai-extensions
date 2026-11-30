@@ -70,6 +70,7 @@ export interface CancelledAuthoringQuery {
   state: CanvasState;
   repo: string;
   branch: string;
+  modelHash?: string;
   isCurrent(): boolean;
 }
 
@@ -121,6 +122,11 @@ export interface AppModelHandoffDependencies {
     branch: string,
     context: CanvasState
   ): Promise<string>;
+  readWorkspaceModelHash(
+    repo: string,
+    branch: string,
+    state: CanvasState
+  ): Promise<string | undefined>;
   // True when a modeling run targeting these branches is already under way. The
   // handoff is abandoned rather than deferred when it is: the routes re-report
   // on every render, so a run that dies is asked about again.
@@ -210,7 +216,12 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
   const nodeNotices = new Map<string, symbol>();
   const cancelledRevisions = new Map<
     string,
-    { revision: string; probe?: Promise<string>; nextProbeAt?: number }
+    {
+      revision: string;
+      modelHash?: string;
+      probe?: Promise<string>;
+      nextProbeAt?: number;
+    }
   >();
   const promotionKey = (workspace: string, repo: string, branch: string) =>
     JSON.stringify([workspace, repo, branch]);
@@ -219,6 +230,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     state,
     repo,
     branch,
+    modelHash,
     isCurrent
   }: CancelledAuthoringQuery) {
     const workspace = state.workspacePath;
@@ -231,6 +243,44 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     const key = promotionKey(workspace, repo, branch);
     const cancelled = cancelledRevisions.get(key);
     if (!cancelled) return false;
+    const selectionIsCurrent = () =>
+      isCurrent() &&
+      state.workspacePath === workspace &&
+      state.workspaceRepo === repo &&
+      state.workspaceBranch === branch;
+    const isCurrentWorkspace = () =>
+      deps.isCurrentManagedWorkspace({
+        workspacePath: workspace,
+        repo,
+        ref: branch
+      });
+    if (
+      modelHash &&
+      modelHash !== cancelled.modelHash &&
+      selectionIsCurrent()
+    ) {
+      // Confirm after capturing the cancellation record: the graph may have
+      // read its definition before this attempt was cancelled.
+      let verified = false;
+      try {
+        const verifiedHash = await deps.readWorkspaceModelHash(repo, branch, {
+          ...state
+        });
+        verified = verifiedHash === modelHash && (await isCurrentWorkspace());
+      } catch {
+        deps.log("Could not verify the saved Radius application model.");
+      }
+      if (
+        verified &&
+        selectionIsCurrent() &&
+        cancelledRevisions.get(key) === cancelled
+      ) {
+        cancelledRevisions.delete(key);
+        return false;
+      }
+      if (cancelledRevisions.get(key) !== cancelled)
+        return cancelledRevisions.has(key);
+    }
     const now = deps.now();
     if (!cancelled.probe) {
       if (now < (cancelled.nextProbeAt ?? now)) return true;
@@ -242,15 +292,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
           });
           if (!revision || revision === cancelled.revision) return revision;
           // A branch switch outside the canvas can leave panel state unchanged.
-          return (
-              (await deps.isCurrentManagedWorkspace({
-                workspacePath: workspace,
-                repo,
-                ref: branch
-              }))
-            ) ?
-              revision
-            : "";
+          return (await isCurrentWorkspace()) ? revision : "";
         } catch {
           deps.log("Could not verify the saved Radius authoring source.");
           return "";
@@ -262,14 +304,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     if (cancelled.probe === probe) delete cancelled.probe;
     if (cancelledRevisions.get(key) !== cancelled)
       return cancelledRevisions.has(key);
-    if (
-      isCurrent() &&
-      state.workspacePath === workspace &&
-      state.workspaceRepo === repo &&
-      state.workspaceBranch === branch &&
-      revision &&
-      revision !== cancelled.revision
-    ) {
+    if (selectionIsCurrent() && revision && revision !== cancelled.revision) {
       cancelledRevisions.delete(key);
       return false;
     }
@@ -408,6 +443,12 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     // newer missing-model owner that started while the read was in flight.
     const observedClaim = deps.missingModelHandoffs.current(target);
     const observedManaged = currentManaged();
+    const observedCancellation =
+      userRequested && context.workspacePath ?
+        cancelledRevisions.get(
+          promotionKey(context.workspacePath, repo, targets[0])
+        )
+      : undefined;
 
     // Unavailable workspace evidence abandons the handoff rather than allowing
     // regeneration from a partially resolved model or a changed checkout.
@@ -465,20 +506,20 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
       ) ?
         promotionKey(source.workspacePath, repo, source.ref)
       : undefined;
-    if (
-      wouldStartManaged &&
-      managedKey &&
-      state &&
-      cancelledRevisions.has(managedKey)
-    ) {
-      if (userRequested) cancelledRevisions.delete(managedKey);
-      else if (
-        await isCancelled({
+    if (managedKey && state && cancelledRevisions.has(managedKey)) {
+      if (userRequested) {
+        if (cancelledRevisions.get(managedKey) === observedCancellation)
+          cancelledRevisions.delete(managedKey);
+      } else if (
+        wouldStartManaged &&
+        (await isCancelled({
           state,
           repo,
           branch: targets[0],
+          modelHash:
+            needsAuthoring ? undefined : statuses[0].freshness.appBicepHash,
           isCurrent: stillCurrent
-        })
+        }))
       )
         return;
       if (!stillCurrent()) return;
@@ -935,7 +976,10 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
                 },
                 cancelled() {
                   if (promotionTarget)
-                    cancelledRevisions.set(promotionTarget, { revision });
+                    cancelledRevisions.set(promotionTarget, {
+                      revision,
+                      modelHash: latest.freshness.appBicepHash
+                    });
                 }
               }
             );
