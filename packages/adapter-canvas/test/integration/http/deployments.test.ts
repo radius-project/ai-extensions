@@ -296,13 +296,9 @@ function start(
       logError: (message) => {
         throw new Error(message);
       },
-      // The destructive route's collaborators, wired to a permissive happy path
-      // so the HIT exercises real HTTP rather than re-proving refusal logic the
-      // unit tests already cover.
       activeDeploymentMutation,
       reserveDeploymentMutation,
       releaseDeploymentMutation,
-      deploymentStatusBlocksMutation,
       localDeploymentBlocksMutation,
       ensureWorkflowsCurrent: (...args) => {
         workflowSyncs.push(args);
@@ -2188,7 +2184,46 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     );
 
     expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "A delete can only be forced after a previous delete of this application failed. Run the delete normally first."
+    });
     expect(harness.dispatches).toEqual([]);
+    expect(harness.workflowSyncs).toEqual([]);
+  });
+
+  it("refuses a stale delete selection without evicting the cache or retaining the mutation lease", async () => {
+    const harness = start();
+    const entry = await container!.getOrCreate("panel-a");
+    const cached = { at: Date.now(), payload: [row("dev")] };
+    harness.cache.set("octo/todo", cached);
+
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    };
+    const refused = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      JSON.stringify({ ...target, deploymentId: "stale" })
+    );
+
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      error: "The deployment changed. Refresh the listing before trying again."
+    });
+    expect(harness.workflowSyncs).toEqual([]);
+    expect(harness.dispatches).toEqual([]);
+    expect(harness.cache.get(target.repo)).toBe(cached);
+
+    const accepted = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      JSON.stringify({ ...target, deploymentId: "dep-dev" })
+    );
+    expect(accepted.status).toBe(200);
+    expect(harness.dispatches).toHaveLength(1);
   });
 
   it("refuses an incomplete delete over a real socket", async () => {
@@ -2923,7 +2958,6 @@ function startDeploy(
       activeDeploymentMutation: () => undefined,
       reserveDeploymentMutation: views.reserve,
       releaseDeploymentMutation: views.release,
-      deploymentStatusBlocksMutation: () => false,
       localDeploymentBlocksMutation: () => false,
       ensureWorkflowsCurrent: () =>
         Promise.resolve({ created: [], failed: [] }),

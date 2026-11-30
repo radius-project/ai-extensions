@@ -5,6 +5,8 @@ export type DeploymentApplicationIdentity =
   | { state: "known"; application: string }
   | { state: "unavailable"; reason: string; readFailed?: boolean };
 
+export const DELETE_FAILED_STATUS = "delete-failed";
+
 export interface DeploymentRow {
   app: string;
   environment: string;
@@ -100,7 +102,7 @@ export function selectDeploymentRecord(
     status:
       record.workflow === "delete" ?
         record.runConclusion ?
-          "delete-failed"
+          DELETE_FAILED_STATUS
         : "deleting"
       : resolveDeployStatus(record),
     deploymentId: record.id,

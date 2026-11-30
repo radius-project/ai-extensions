@@ -67,6 +67,12 @@ Canvas rechecks deployment identity after artifact reads so a superseded run can
 
 The authoring and publication unit suites exercise the refactored core entry points without an SDK or panel. Runtime contracts exercise registered tools and authoring transitions; loopback contracts exercise inspection, including run-scoped evidence and stale inventory. The built-extension fixture checks skill bootstrap, packaged assets and publication refusal against registered tools.
 
+## Stage 6 application deletion admission
+
+Core `application-delete-admission.ts` owns the current-deployment lookup decision, selection identity checks, blocking states, and the requirement for fresh force-conflict evidence. Canvas `POST /api/delete-deployment` binds the lookup and probe and retains HTTP projection, mutation reservations, workflow synchronization and dispatch, run correlation, and cache invalidation. The read-only conflict endpoint still uses the Canvas artifact probe. Its module forwards `DELETE_FAILED_STATUS` from core for existing callers; remove that export when those callers no longer import it.
+
+The two deployment reads remain independent. This slice does not change mutable workflow-ref dispatch, add a panel-free deletion entry point, move abandonment, or change environment deletion. Core unit tests exercise the policy without Canvas, and the deployment loopback suite verifies the existing route responses and that a stale selection does not synchronize workflows, dispatch, evict the cache, or retain the mutation reservation.
+
 ## Current delivery and reuse limits
 
 **Observation and setup:** Stage 1 observation and its redaction closure are merged. Core/shared supply independent read-only callers. Setup/status/control tools use shared setup services without opening Canvas; all four internal setup/verification/rollback transports are replaced and obsolete setup endpoints are removed. Shared verification now requires host redaction and core credential rules before composing excerpts and saved evidence, closing the historical raw-verification gap. Only the HTTP adapter retains the legacy panel run-ID fallback.

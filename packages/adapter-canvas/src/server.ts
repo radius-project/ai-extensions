@@ -5840,7 +5840,6 @@ export function createProductionCanvasServerRuntime(
     releaseDeploymentMutation: deploymentViews.release,
     captureDeletedDeployment: deploymentViews.captureDeletion,
     logError: console.error,
-    deploymentStatusBlocksMutation,
     localDeploymentBlocksMutation: () => false,
     ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(undefined, awsEnabled),
     deleteApplicationWorkflowFiles: deleteApplicationWorkflowFiles(awsEnabled),

@@ -132,9 +132,6 @@ function dependencies(
     releaseDeploymentMutation: () => {
       throw new Error("releaseDeploymentMutation not stubbed");
     },
-    deploymentStatusBlocksMutation: () => {
-      throw new Error("deploymentStatusBlocksMutation not stubbed");
-    },
     localDeploymentBlocksMutation: () => {
       throw new Error("localDeploymentBlocksMutation not stubbed");
     },
@@ -195,7 +192,6 @@ function deleteDependencies(
     localDeploymentBlocksMutation: () => false,
     reserveDeploymentMutation: () => LEASE,
     releaseDeploymentMutation: () => {},
-    deploymentStatusBlocksMutation: () => false,
     resolveEnvDeployment: () => Promise.resolve(null),
     ensureWorkflowsCurrent: () => Promise.resolve({ created: [], failed: [] }),
     runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" }),
@@ -2120,7 +2116,6 @@ describe("deployments routes (SU-06)", () => {
           ctx,
           deleteDependencies({
             resolveEnvDeployment: () => Promise.resolve(row("dev", status)),
-            deploymentStatusBlocksMutation: () => true,
             releaseDeploymentMutation: (_state, lease) => released.push(lease)
           })
         );
