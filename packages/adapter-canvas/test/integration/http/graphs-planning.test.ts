@@ -770,9 +770,9 @@ describe("graph concurrency through production HTTP routes", () => {
         expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
         const token = () =>
           h?.entry.state.appModelAttemptTokens?.["octo/app::main"];
-        await vi.waitFor(() =>
-          expect(sdk?.session.send).toHaveBeenCalledOnce()
-        );
+        expect(handoff).toHaveBeenCalledOnce();
+        await handoffs[0];
+        expect(sdk.session.send).toHaveBeenCalledOnce();
         const requestToken = token();
         expect(requestToken).toBeTruthy();
         await expect(
@@ -807,7 +807,7 @@ describe("graph concurrency through production HTTP routes", () => {
           expect(payload).toMatchObject({ resources: [{ id: "build-0" }] });
           expect(payload).not.toHaveProperty("authoringStopped");
           expect(handoff).toHaveBeenCalledTimes(2);
-          await handoff.mock.results[1]?.value;
+          await handoffs[1];
           return;
         }
         if (retry === "saved source") {
@@ -827,9 +827,9 @@ describe("graph concurrency through production HTTP routes", () => {
           needsAppBicep: true
         });
         expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
-        await vi.waitFor(() =>
-          expect(sdk?.session.send).toHaveBeenCalledTimes(2)
-        );
+        expect(handoff).toHaveBeenCalledTimes(2);
+        await handoffs[1];
+        expect(sdk.session.send).toHaveBeenCalledTimes(2);
         expect(token()).toBeTruthy();
         expect(token()).not.toBe(requestToken);
       } finally {
