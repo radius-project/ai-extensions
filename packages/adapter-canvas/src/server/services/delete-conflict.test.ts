@@ -2,8 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   DELETE_RESULT_ARTIFACT,
   DELETE_RESULT_FILE,
-  probeDeleteConflict,
-  readNonTerminalState
+  probeDeleteConflict
 } from "./delete-conflict.js";
 import type {
   DeleteConflictDependencies,
@@ -92,35 +91,6 @@ function probe(overrides: Partial<DeleteConflictDependencies> = {}): {
   };
   return { calls, run: () => probeDeleteConflict(REQUEST, dependencies) };
 }
-
-describe("readNonTerminalState", () => {
-  it.each([
-    ["the control plane's conflict message", CONFLICT_OUTPUT, "Updating"],
-    [
-      "a quoted state name",
-      'The target resource is in progress state: "Deleting".',
-      "Deleting"
-    ],
-    [
-      "a lowercased message",
-      "the target resource is in progress state: accepted",
-      "accepted"
-    ]
-  ])("reads the stranded state from %s", (_case, output, expected) => {
-    expect(readNonTerminalState(output)).toBe(expected);
-  });
-
-  it.each([
-    ["empty output", ""],
-    ["an unrelated failure", "Error: recipe execution failed for 'db'."],
-    [
-      "a conflict phrase with no state named",
-      "The target resource is in progress state:"
-    ]
-  ])("reports no stranded state for %s", (_case, output) => {
-    expect(readNonTerminalState(output)).toBe("");
-  });
-});
 
 describe("probeDeleteConflict", () => {
   it.each([{ resourceType: "container" }, { name: "other-app" }, { name: "" }])(

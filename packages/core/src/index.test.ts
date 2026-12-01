@@ -36,6 +36,7 @@ const EXPECTED_FUNCTIONS = [
   "deploymentNoticeEligible",
   "deploymentStatusBlocksMutation",
   "admitApplicationDelete",
+  "evaluateDeleteConflictEvidence",
   "displayGhCommand",
   "extractAppName",
   "literalWorkflowApplication",

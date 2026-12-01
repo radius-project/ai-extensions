@@ -2050,7 +2050,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
   // control-plane records whose external resources may still exist. These cases
   // prove the real probe, the real precondition and the real dispatch agree
   // over a real socket.
-  it("offers the force delete only once the failed run's artifact proves the conflict", async () => {
+  it.each([
+    [
+      "dispatches when the force POST independently verifies the preview",
+      false
+    ],
+    ["refuses when the artifact identifies a different app after preview", true]
+  ] as const)("%s", async (_description, replaceEvidence) => {
     const harness = start();
     harness.setDeploymentStatus("delete-failed");
     harness.setDeploymentResolver((_repo, environment) =>
@@ -2069,16 +2075,17 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       name: "rad-delete-result",
       workflow_run: { id: 7 }
     });
-    harness.setArtifactFiles({
+    const resultFor = (name: string) => ({
       "rad-delete-result.json": JSON.stringify({
         resourceType: "application",
-        name: "todo-app",
+        name,
         outcome: "failed",
         forced: false,
         output:
           'code Conflict: err the target resource is in progress state: "Updating"'
       })
     });
+    harness.setArtifactFiles(resultFor("todo-app"));
     const entry = await container!.getOrCreate("panel-a");
 
     const probe = await fetch(
@@ -2092,6 +2099,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       forced: false,
       detail: ""
     });
+    if (replaceEvidence) harness.setArtifactFiles(resultFor("other-app"));
 
     const response = await post(
       entry.baseUrl,
@@ -2103,6 +2111,17 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         force: true
       })
     );
+
+    if (replaceEvidence) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        error:
+          "The previous delete failure could not be verified, so this delete was not forced: The delete result does not identify the requested application."
+      });
+      expect(harness.workflowSyncs).toEqual([]);
+      expect(harness.dispatches).toEqual([]);
+      return;
+    }
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
