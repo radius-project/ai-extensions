@@ -149,6 +149,27 @@ describe("application publication", () => {
     );
   });
 
+  it("reserves the tag before a synchronous checkout lookup can reenter", async () => {
+    const { ports, publication } = fixture();
+    const target = "br:ghcr.io/org/repo/database:v1";
+    let nested: Promise<unknown> | undefined;
+    await publication.publishRecipe(
+      async () => {
+        nested = publication.publishRecipe(workspace, {
+          file: "nested",
+          target
+        });
+        return workspace();
+      },
+      { file: "original", target }
+    );
+    await nested;
+    expect(ports.publishRecipe.mock.calls).toEqual([
+      ["original", target, "workspace"],
+      ["nested", target, "workspace"]
+    ]);
+  });
+
   it("reports an unconfirmed exit and refuses both a queued successor and later calls to that tag", async () => {
     const { ports, publication } = fixture();
     const unconfirmed = new Error("Windows process tree exit unconfirmed");
@@ -245,7 +266,11 @@ describe("application publication", () => {
     const first = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
-    const second = vi.fn(workspace);
+    let checkout = "second-checkout";
+    const second = vi.fn(async () => ({
+      workspacePath: checkout,
+      workspaceRepo: "org/repo"
+    }));
     const target = "br:ghcr.io/org/repo/database:RC1";
     const older = publication.publishRecipe(
       async () => {
@@ -258,12 +283,13 @@ describe("application publication", () => {
       target,
       file: "new.bicep"
     });
+    checkout = "switched-checkout";
     try {
       await publication.publishRecipe(workspace, {
         target: "br:ghcr.io/org/repo/database:rc1",
         file: "other.bicep"
       });
-      expect(second).not.toHaveBeenCalled();
+      expect(second).toHaveBeenCalledOnce();
     } finally {
       releaseFirst();
       await Promise.all([older, newer]);
@@ -271,8 +297,81 @@ describe("application publication", () => {
     expect(ports.publishRecipe.mock.calls).toEqual([
       ["other.bicep", "br:ghcr.io/org/repo/database:rc1", "workspace"],
       ["old.bicep", target, "workspace"],
-      ["new.bicep", target, "workspace"]
+      ["new.bicep", target, "second-checkout"]
     ]);
+  });
+
+  it.each([false, true])(
+    "observes an immediate rejected lookup waiting for the tag (shutdown: %s)",
+    async (shutdown) => {
+      const { publication, ports } = fixture();
+      const input = {
+        target: "br:ghcr.io/org/repo/database:v1",
+        file: "recipe.bicep"
+      };
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const started = vi.fn();
+      const first = publication.enqueue(
+        publication.recipeKey(input.target),
+        async () => {
+          started();
+          await held;
+        }
+      );
+
+      await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+      const lookup = vi.fn(async () => {
+        throw new Error("checkout unavailable");
+      });
+      const queued = expect(
+        publication.publishRecipe(lookup, input)
+      ).rejects.toThrow(shutdown ? "shutting down" : "checkout unavailable");
+      try {
+        await vi.waitFor(() => expect(lookup).toHaveBeenCalledOnce());
+        expect(ports.publishRecipe).not.toHaveBeenCalled();
+      } finally {
+        const closing = shutdown ? publication.close() : undefined;
+        release();
+        await Promise.all([first, queued, closing]);
+      }
+    }
+  );
+
+  it("checks standalone admission inside the tag slot, after capturing the checkout", async () => {
+    const { publication, ports } = fixture();
+    const input = {
+      target: "br:ghcr.io/org/repo/database:v1",
+      file: "recipe.bicep"
+    };
+    let release = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first = publication.enqueue(
+      publication.recipeKey(input.target),
+      () => held
+    );
+    let managed = false;
+    const assertStandalone = vi.fn(() => {
+      if (managed) throw new Error("managed run active");
+    });
+    const lookup = vi.fn(workspace);
+    const queued = expect(
+      publication.publishRecipe(lookup, input, assertStandalone)
+    ).rejects.toThrow("managed run active");
+    try {
+      expect(lookup).toHaveBeenCalledOnce();
+      expect(assertStandalone).not.toHaveBeenCalled();
+      managed = true;
+    } finally {
+      release();
+      await Promise.all([first, queued]);
+    }
+    expect(assertStandalone).toHaveBeenCalledExactlyOnceWith("workspace");
+    expect(ports.publishRecipe).not.toHaveBeenCalled();
   });
 
   it("does not mistake a registry port for a tag", () => {

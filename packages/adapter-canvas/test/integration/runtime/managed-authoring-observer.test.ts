@@ -8,7 +8,7 @@ import { GRAPH_APP_BICEP_MAX_WAIT_MS } from "../../../src/graph-progress-contrac
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 
 describe("managed authoring retry with real staging activity", () => {
-  it("requests a fresh missing-model handoff after cancelling without removing the old stage", async () => {
+  it("waits for explicit Refresh after cancelling a missing-model run", async () => {
     const workspace = await realpath(
       await mkdtemp(join(tmpdir(), "radius-authoring-retry-"))
     );
@@ -79,6 +79,9 @@ describe("managed authoring retry with real staging activity", () => {
       expect(await modelingRunLastActivityAtMs(workspace)).toBeNull();
 
       await handoff(request);
+      expect(stages).toHaveLength(1);
+      expect(session.send).toHaveBeenCalledOnce();
+      await handoff({ ...request, userRequested: true });
       expect(stages).toHaveLength(2);
       expect(state.appModelAttemptTokens?.[`${repo}::${branch}`]).not.toBe(
         token

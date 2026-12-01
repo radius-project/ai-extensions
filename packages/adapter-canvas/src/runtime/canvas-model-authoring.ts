@@ -3,7 +3,10 @@ import { redactCredentials } from "@radius-project/core";
 import { appModelTargetKey } from "../app-model-authoring-failure.js";
 import type { CanvasState } from "../shared.js";
 import type { RadiusExtensionDependencies } from "./dependencies.js";
-import { createModelAuthoringOwner } from "./model-authoring-owner.js";
+import {
+  createModelAuthoringOwner,
+  type AuthoringEvents
+} from "./model-authoring-owner.js";
 import { errorMessage } from "./util.js";
 import type {
   CommittedModelIdentity,
@@ -33,12 +36,20 @@ export function readCanvasAuthoringBootstrap(skillHandoff: string) {
 export function createCanvasModelAuthoring(
   deps: Pick<
     RadiusExtensionDependencies,
-    "beginManagedModel" | "appModel" | "servers" | "process" | "logError"
+    | "beginManagedModel"
+    | "appModel"
+    | "servers"
+    | "process"
+    | "logError"
+    | "clock"
   >,
   workspaceState: () => Promise<CanvasState>
 ) {
   const owner = createModelAuthoringOwner({
     staging: deps.beginManagedModel,
+    now: () => deps.clock.now(),
+    warnRevisionUnavailable: () =>
+      deps.logError("Could not verify the saved Radius authoring source."),
     async resolveTarget() {
       const state = await workspaceState();
       const {
@@ -104,7 +115,8 @@ export function createCanvasModelAuthoring(
       selectionIsCurrent: () => boolean,
       settled?: (promoted: boolean, identity?: CommittedModelIdentity) => void,
       mode?: "missing" | "refresh",
-      observed?: readonly ObservedModelFile[]
+      observed?: readonly ObservedModelFile[],
+      events?: AuthoringEvents
     ): string {
       const instanceId = state.canvasInstanceId;
       const workspace = state.workspacePath;
@@ -146,7 +158,7 @@ export function createCanvasModelAuthoring(
               [
                 join(skillBase, "scripts", "validate-bicep.mjs"),
                 appFile,
-                "--managed-final"
+                "--require-staged"
               ],
               {
                 cwd: workspace,
@@ -174,7 +186,8 @@ export function createCanvasModelAuthoring(
           else settled?.(promoted);
         },
         mode,
-        observed
+        observed,
+        events
       );
       active.add(token);
       return JSON.stringify({

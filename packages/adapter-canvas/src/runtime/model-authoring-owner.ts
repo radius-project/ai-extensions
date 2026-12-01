@@ -5,6 +5,8 @@ import type {
 } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
 
+export const AUTHORING_REVISION_POLL_MS = 5_000;
+
 export type AuthoringValidator = (
   appFile: string,
   signal: AbortSignal
@@ -15,6 +17,11 @@ export interface AuthoringTarget {
   branch: string;
   workspace: string;
   sourceRevision: string;
+}
+
+export interface AuthoringEvents {
+  committed?(identity: CommittedModelIdentity): void;
+  cancelled?(): void;
 }
 
 interface AuthoringRequest {
@@ -31,14 +38,16 @@ interface AuthoringRequest {
   promoted: boolean;
   identity?: CommittedModelIdentity;
   mode: "missing" | "refresh";
+  events?: AuthoringEvents;
+  revisionCheck?: Promise<void>;
+  nextRevisionCheckAt?: number;
 }
 
-function sameTarget(left: AuthoringTarget, right: AuthoringTarget): boolean {
+function sameCheckout(left: AuthoringTarget, right: AuthoringTarget): boolean {
   return (
     left.repo === right.repo &&
     left.branch === right.branch &&
-    left.workspace === right.workspace &&
-    left.sourceRevision === right.sourceRevision
+    left.workspace === right.workspace
   );
 }
 
@@ -48,6 +57,8 @@ export function createModelAuthoringOwner(ports: {
     observed?: readonly ObservedModelFile[]
   ): ManagedModelStaging;
   resolveTarget(): Promise<AuthoringTarget | null>;
+  warnRevisionUnavailable(): void;
+  now(): number;
 }) {
   const requests = new Map<string, AuthoringRequest>();
   const activeWork = new Set<Promise<unknown>>();
@@ -95,7 +106,11 @@ export function createModelAuthoringOwner(ports: {
     try {
       const target = await ports.resolveTarget();
       assertCurrent(request);
-      if (!target || !sameTarget(request.target, target)) {
+      if (
+        !target ||
+        !sameCheckout(request.target, target) ||
+        target.sourceRevision !== request.target.sourceRevision
+      ) {
         throw new Error("The authoring source or worktree changed.");
       }
     } catch (error) {
@@ -129,7 +144,8 @@ export function createModelAuthoringOwner(ports: {
       validate: AuthoringValidator,
       settled?: AuthoringRequest["settled"],
       mode: AuthoringRequest["mode"] = "refresh",
-      observed?: readonly ObservedModelFile[]
+      observed?: readonly ObservedModelFile[],
+      events?: AuthoringEvents
     ) {
       if (closed || !token || !target.sourceRevision || !current()) {
         throw new Error("Cannot establish a current Radius authoring source.");
@@ -155,9 +171,43 @@ export function createModelAuthoringOwner(ports: {
         outcomes: new Map(),
         finalizing: false,
         promoted: false,
-        mode
+        mode,
+        events
       });
       return staging.stagingDir;
+    },
+    async retireIfSourceChanged(token: string): Promise<void> {
+      const request = requests.get(token);
+      if (!request || request.finalizing) return;
+      const now = ports.now();
+      if (!request.revisionCheck) {
+        if (now < (request.nextRevisionCheckAt ?? now)) return;
+        request.nextRevisionCheckAt = now + AUTHORING_REVISION_POLL_MS;
+      }
+      const check = (request.revisionCheck ??= (async () => {
+        let target: AuthoringTarget | null;
+        try {
+          target = await ports.resolveTarget();
+        } catch {
+          ports.warnRevisionUnavailable();
+          return;
+        }
+        if (
+          target?.sourceRevision &&
+          sameCheckout(request.target, target) &&
+          target.sourceRevision !== request.target.sourceRevision &&
+          requests.get(token) === request &&
+          request.current() &&
+          !request.finalizing
+        ) {
+          settle(request);
+        }
+      })());
+      try {
+        await check;
+      } finally {
+        if (request.revisionCheck === check) delete request.revisionCheck;
+      }
     },
     currentRun(
       repo: string,
@@ -201,7 +251,11 @@ export function createModelAuthoringOwner(ports: {
         throw new Error(
           "The model is already committed to disk; cancellation is too late."
         );
-      settle(request);
+      try {
+        request.events?.cancelled?.();
+      } finally {
+        settle(request);
+      }
       return true;
     },
     async close() {
@@ -299,6 +353,7 @@ export function createModelAuthoringOwner(ports: {
                 onFilesystemCommitted: (identity) => {
                   request.promoted = true;
                   request.identity = identity;
+                  request.events?.committed?.(identity);
                 }
               }
             );

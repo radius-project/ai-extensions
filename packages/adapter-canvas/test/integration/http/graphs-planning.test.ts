@@ -55,6 +55,7 @@ import type { CanvasGraphResource, CanvasState } from "../../../src/shared.js";
 import { GRAPH_APP_BICEP_IDLE_TIMEOUT_MS } from "../../../src/graph-progress-contract.js";
 import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
+import { AUTHORING_REVISION_POLL_MS } from "../../../src/runtime/model-authoring-owner.js";
 import { createDeferred } from "../../support/browser/fakes.js";
 import { setAppBicepHandoff } from "../../../src/server.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
@@ -167,8 +168,9 @@ async function concurrentGraphRuntime(
   return {
     entry,
     builds,
-    load: (extra = {}) =>
-      fetch(`${entry.baseUrl}/api/load-graph`, {
+    setAuthoringLifecycle: runtime.setAuthoringLifecycle,
+    load: (extra = {}, route = "load-graph") =>
+      fetch(`${entry.baseUrl}/api/${route}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -667,16 +669,184 @@ describe("graph concurrency through production HTTP routes", () => {
       expect(
         await (await fetch(`${entry.baseUrl}/api/progress?view=graph`)).json()
       ).toMatchObject({ active: false });
-      setAppBicepHandoff(async () => {});
+      const retryHandoff = vi.fn(async () => {});
+      setAppBicepHandoff(retryHandoff);
       expect(await (await load({ retryModeling: true })).json()).toMatchObject({
         needsAppBicep: true
       });
+      await vi.waitFor(() =>
+        expect(retryHandoff).toHaveBeenCalledWith(
+          expect.objectContaining({ userRequested: true })
+        )
+      );
     } finally {
       setAppBicepHandoff(null);
       await h?.close();
       rmSync(workspace, { force: true, recursive: true });
     }
   });
+
+  it.each([
+    ["graph", "load-graph", "refresh"],
+    ["planned", "plan-graph", "refresh"],
+    ["planned", "plan-graph", "saved source"],
+    ["graph", "load-graph", "saved model"]
+  ])(
+    "settles the %s wait on cancellation (%s), then restarts on %s",
+    async (view, route, retry) => {
+      const workspace = mkdtempSync(path.join(tmpdir(), "radius-cancel-http-"));
+      let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+      let sdk: Awaited<ReturnType<typeof createRuntimeSdkHarness>> | undefined;
+      const handoffs: Promise<unknown>[] = [];
+      try {
+        initCommittedGraphWorkspace(workspace);
+        writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+        h = await concurrentGraphRuntime(workspace);
+        h.entry.state.canvasInstanceId = "graph-races";
+        let revision = "saved-source-1";
+        let now = Date.now();
+        sdk = await createRuntimeSdkHarness(
+          {
+            workspaceTreeByRepoBranch: { "octo/app@main": ["Dockerfile"] },
+            workspaceContext: {
+              workspacePath: workspace,
+              repo: "octo/app",
+              branch: "main"
+            }
+          },
+          (deps) => {
+            deps.clock.now = () => now;
+            deps.appModel.workspaceSourceRevision = async () => revision;
+            if (retry === "saved model")
+              deps.graphSources = createGraphSourceBindings({
+                execute: (command, args, options, callback) => {
+                  if (command !== "git")
+                    throw new Error(
+                      `Unexpected remote handoff read: ${args.join(" ")}`
+                    );
+                  return execFile(command, args, options, callback);
+                },
+                redactDiagnostic: (message) => message,
+                stagingRoot: workspace
+              });
+            deps.radiusAppBicepSkill = () =>
+              JSON.stringify({
+                skill: "radius-app-bicep",
+                skillBase: workspace,
+                nodeCommand: process.execPath,
+                instruction: "Run the skill."
+              });
+          }
+        );
+        sdk.servers.set("graph-races", h.entry);
+        const { appBicepHandoff, authoringLifecycle } =
+          sdk.capturedHostCallbacks;
+        const complete = sdk.extension.tools.find(
+          (tool) => tool.name === "radius_complete_app_authoring"
+        );
+        if (!appBicepHandoff || !authoringLifecycle || !complete)
+          throw new Error("Missing registered authoring callbacks");
+        const handoff = vi.fn((...args: Parameters<typeof appBicepHandoff>) => {
+          const pending = appBicepHandoff(...args);
+          handoffs.push(pending);
+          return pending;
+        });
+        setAppBicepHandoff(handoff);
+        h.setAuthoringLifecycle(authoringLifecycle);
+        const cached = view === "planned" ? [{ id: "cached-plan" }] : undefined;
+        const request =
+          cached ? { refresh: true, environment: "fixture-env" } : {};
+        if (cached)
+          Object.assign(h.entry.state, {
+            plannedRepo: "octo/app",
+            plannedBranch: "main",
+            plannedProvider: "azure",
+            plannedEnvironment: "fixture-env",
+            plannedResources: cached
+          });
+        expect(await (await h.load(request, route)).json()).toMatchObject({
+          needsAppBicep: true
+        });
+        expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
+        const token = () =>
+          h?.entry.state.appModelAttemptTokens?.["octo/app::main"];
+        expect(handoff).toHaveBeenCalledOnce();
+        await handoffs[0];
+        expect(sdk.session.send).toHaveBeenCalledOnce();
+        const requestToken = token();
+        expect(requestToken).toBeTruthy();
+        await expect(
+          complete.handler({ requestToken, outcome: "cancel" })
+        ).resolves.toEqual({ kind: "cancelled" });
+        const terminal = await (await h.load(request, route)).json();
+        expect(terminal).toMatchObject({
+          modelingFailed: true,
+          authoringStopped: expect.stringContaining("modeling stopped"),
+          error: "Application modeling stopped. Select Refresh to try again."
+        });
+        expect(terminal).not.toHaveProperty("needsAppBicep");
+        expect(
+          await (
+            await fetch(`${h.entry.baseUrl}/api/progress?view=${view}`)
+          ).json()
+        ).toMatchObject({ active: false });
+        expect(await (await h.load(request, route)).json()).toEqual(terminal);
+        expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
+        expect(handoff).toHaveBeenCalledOnce();
+        if (retry === "saved model") {
+          mkdirSync(path.join(workspace, ".radius"), { recursive: true });
+          writeFileSync(
+            path.join(workspace, ".radius", "app.bicep"),
+            "resource replacement\n"
+          );
+          const builds = h.builds;
+          const response = h.load(request, route);
+          await vi.waitFor(() => expect(builds).toHaveLength(1));
+          builds[0].resolve();
+          const payload = await (await response).json();
+          expect(payload).toMatchObject({ resources: [{ id: "build-0" }] });
+          expect(payload).not.toHaveProperty("authoringStopped");
+          expect(handoff).toHaveBeenCalledTimes(2);
+          await handoffs[1];
+          return;
+        }
+        if (retry === "saved source") {
+          revision = "saved-source-2";
+          now += AUTHORING_REVISION_POLL_MS;
+        }
+        expect(
+          await (
+            await h.load(
+              retry === "refresh" ?
+                { ...request, retryModeling: true }
+              : request,
+              route
+            )
+          ).json()
+        ).toMatchObject({
+          needsAppBicep: true
+        });
+        expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
+        expect(handoff).toHaveBeenCalledTimes(2);
+        await handoffs[1];
+        expect(sdk.session.send).toHaveBeenCalledTimes(2);
+        expect(token()).toBeTruthy();
+        expect(token()).not.toBe(requestToken);
+      } finally {
+        setAppBicepHandoff(null);
+        // Graph routes launch the handoff without waiting for its workspace reads.
+        await Promise.allSettled(handoffs);
+        await sdk?.extension.shutdown("test");
+        await h?.close();
+        rmSync(workspace, {
+          force: true,
+          recursive: true,
+          maxRetries: 5,
+          retryDelay: 100
+        });
+      }
+    }
+  );
 
   it("keeps the newer same-selection stream when the older compiler finishes last", async () => {
     const h = await concurrentGraphRuntime();
