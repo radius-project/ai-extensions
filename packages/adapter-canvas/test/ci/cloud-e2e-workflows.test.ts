@@ -22,7 +22,7 @@
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
@@ -38,6 +38,9 @@ import {
   ENVIRONMENT_NAME_PREFIX,
   RESOURCE_GROUP_PREFIX
 } from "../e2e-cloud/support/fixture-repository.js";
+import { RADIUS_CLEANUP_KINDS } from "../e2e-cloud/support/radius-workload-kinds.js";
+import { FakeKubernetes } from "../support/aws/fake-kubernetes.js";
+import { FakeKubectl, startFakeKubectl } from "../support/fake-kubectl.js";
 
 const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -96,6 +99,51 @@ async function parseWorkflow(file: string): Promise<Workflow> {
 
 function steps(job: WorkflowJob | undefined): readonly WorkflowStep[] {
   return job?.steps ?? [];
+}
+
+// Runs a step's script without blocking this process, so a fake served from
+// it, such as FakeKubectl, can answer the script's calls.
+async function runScript(
+  input: string,
+  env: NodeJS.ProcessEnv
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const child = spawn("bash", ["--noprofile", "--norc", "-s"], {
+    cwd: REPOSITORY_ROOT,
+    env
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  child.stdin.end(input);
+  const status = await new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  return { status, stdout, stderr };
+}
+
+// The conditions an expression requires on its own, split at its top-level
+// `&&`. The workflow's expressions quote no parentheses or `&&`.
+function topLevelConjuncts(expression: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < expression.length; index += 1) {
+    const character = expression[index];
+    if (character === "(") depth += 1;
+    else if (character === ")") depth -= 1;
+    else if (depth === 0 && expression.startsWith("&&", index)) {
+      parts.push(expression.slice(start, index).trim());
+      start = index + 2;
+    }
+  }
+  parts.push(expression.slice(start).trim());
+  return parts;
 }
 
 const WORKFLOWS = [RUN_WORKFLOW, CLEANUP_WORKFLOW] as const;
@@ -839,6 +887,106 @@ ${remove}
   });
 });
 
+// The shared AKS cluster as the Azure cleanup steps see it. Radius renders
+// the fixture's app into the shared `default` namespace, and reserves
+// `default-cloud-e2e`, which cleanup deletes, for nothing.
+const CLUSTER = "aks";
+const FIXTURE_APP = "cloud-e2e";
+const FIXTURE_NAMESPACE = "default-cloud-e2e";
+const STALE_ENVIRONMENT = "radtest-old";
+const NEWER_ENVIRONMENT = "radtest-new";
+
+function hoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * 3600 * 1000)
+    .toISOString()
+    .replace(/\.\d+Z$/, "Z");
+}
+
+function radiusLabels(
+  environment: string,
+  application = FIXTURE_APP
+): Record<string, string> {
+  return {
+    "radapp.io/environment": environment,
+    "radapp.io/application": application,
+    "radapp.io/resource": "web"
+  };
+}
+
+// Kubernetes gives every namespace a `default` ServiceAccount, with no labels.
+function addDefaultServiceAccount(
+  kube: FakeKubernetes,
+  namespace: string
+): void {
+  kube.addWorkload(CLUSTER, {
+    kind: "ServiceAccount",
+    name: "default",
+    namespace,
+    labels: {},
+    creationTimestamp: hoursAgo(24 * 30)
+  });
+}
+
+// A stale environment's app: a Deployment, its ReplicaSet, and two Pods.
+function addStaleWorkloads(
+  kube: FakeKubernetes,
+  options: { deployment: boolean }
+): void {
+  const add = (
+    kind: string,
+    name: string,
+    owner?: { kind: string; name: string }
+  ) =>
+    kube.addWorkload(CLUSTER, {
+      kind,
+      name,
+      namespace: "default",
+      labels: radiusLabels(STALE_ENVIRONMENT),
+      creationTimestamp: hoursAgo(30),
+      ...(owner ? { owner } : {})
+    });
+  if (options.deployment) add("Deployment", "web");
+  add("ReplicaSet", "web-7d9", { kind: "Deployment", name: "web" });
+  add("Pod", "web-7d9-a", { kind: "ReplicaSet", name: "web-7d9" });
+  add("Pod", "web-7d9-b", { kind: "ReplicaSet", name: "web-7d9" });
+}
+
+// What Radius's own delete leaves: it deletes in the background, so the
+// Deployment is gone while its ReplicaSet and Pods are still terminating.
+function startRadiusBackgroundDelete(
+  kube: FakeKubernetes,
+  dependentLagReads = 8
+): void {
+  kube.dependentLagReads = dependentLagReads;
+  kube.delete(CLUSTER, "Deployment", "web", "default", "background");
+  while (
+    kube
+      .objects(CLUSTER)
+      .some((item) => item.kind === "Deployment" && item.name === "web")
+  )
+    kube.list(CLUSTER, ["deployments"]);
+}
+
+// A newer environment's app, in the same shared namespace.
+function addNewerEnvironment(kube: FakeKubernetes): void {
+  const add = (
+    kind: string,
+    name: string,
+    owner?: { kind: string; name: string }
+  ) =>
+    kube.addWorkload(CLUSTER, {
+      kind,
+      name,
+      namespace: "default",
+      labels: radiusLabels(NEWER_ENVIRONMENT),
+      creationTimestamp: hoursAgo(1),
+      ...(owner ? { owner } : {})
+    });
+  add("Deployment", "web");
+  add("ReplicaSet", "web-5c4", { kind: "Deployment", name: "web" });
+  add("Pod", "web-5c4-a", { kind: "ReplicaSet", name: "web-5c4" });
+}
+
 describe("cloud-e2e-cleanup.yml", () => {
   const RESET_STEP = "Reset the fixture default branch under the shared lease";
   const scopeSteps = (workflow: Workflow) => steps(workflow.jobs?.scope);
@@ -964,59 +1112,85 @@ describe("cloud-e2e-cleanup.yml", () => {
   });
 
   // The gate deletes nothing, so it must report state that the delete steps
-  // safely skip: an application that setup did not tag.
+  // safely skip: an application that setup did not tag, and a Pod whose
+  // Deployment is already gone.
   it.each([
-    { case: "untagged application", leaked: true, status: 1 },
-    { case: "clean cluster", leaked: false, status: 0 }
-  ])("runs the Azure gate: $case", async ({ leaked, status }) => {
-    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
-    const gate = steps(workflow.jobs?.["purge-azure"]).find(
-      (step) => step.id === "azure-verification"
-    );
-    const directory = await mkdtemp(path.join(tmpdir(), "azure-gate-"));
-    const application = JSON.stringify(
-      leaked ?
-        [
-          {
-            id: "untagged-object",
-            appId: "untagged-app",
-            displayName: "radius-deploy-owner-fixture-repo",
-            tags: []
-          }
-        ]
-      : []
-    );
-    const stubs = [
-      'timeout() { shift; "$@"; }',
-      `az() { echo '${application}'; }`,
-      'kubectl() { case "$1 $2" in "get namespace") ;; *) echo \'{"items":[]}\' ;; esac; }'
-    ].join("\n");
-    try {
-      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
-        cwd: REPOSITORY_ROOT,
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
+    {
+      case: "untagged application",
+      application: true,
+      terminatingPod: false,
+      findings: ["Entra application untagged-object (appId untagged-app)"]
+    },
+    {
+      case: "terminating Pod of a deleted Deployment",
+      application: false,
+      terminatingPod: true,
+      findings: [
+        "cluster ReplicaSet default/web-7d9",
+        "cluster Pod default/web-7d9-a"
+      ]
+    },
+    {
+      case: "clean fixture",
+      application: false,
+      terminatingPod: false,
+      findings: []
+    }
+  ])(
+    "runs the Azure gate: $case",
+    async ({ application, terminatingPod, findings }) => {
+      const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+      const job = workflow.jobs?.["purge-azure"];
+      const gate = steps(job).find((step) => step.id === "azure-verification");
+      const kube = new FakeKubernetes();
+      kube.addCluster(CLUSTER);
+      addDefaultServiceAccount(kube, "default");
+      if (terminatingPod) {
+        addStaleWorkloads(kube, { deployment: true });
+        startRadiusBackgroundDelete(kube);
+      }
+      const command = await startFakeKubectl(new FakeKubectl(kube, CLUSTER));
+      const directory = await mkdtemp(path.join(tmpdir(), "azure-gate-"));
+      const applications = JSON.stringify(
+        application ?
+          [
+            {
+              id: "untagged-object",
+              appId: "untagged-app",
+              displayName: "radius-deploy-owner-fixture-repo",
+              tags: []
+            }
+          ]
+        : []
+      );
+      const stubs = [
+        'timeout() { shift; "$@"; }',
+        `az() { echo '${applications}'; }`
+      ].join("\n");
+      try {
+        const result = await runScript(`${stubs}\n${gate?.run}`, {
+          PATH: `${command.binDirectory}:${process.env.PATH}`,
           RUNNER_TEMP: directory,
           GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
           APPLICATION_NAME: "radius-deploy-owner-fixture-repo",
           ENVIRONMENT_PREFIX: "radtest-",
-          FIXTURE_APPLICATION: "fixture",
-          RADIUS_ENVIRONMENT_NAMESPACE: "default"
-        },
-        input: `${stubs}\n${gate?.run}`
-      });
-      expect(result.stderr).not.toMatch(/error|unbound/i);
-      expect(result.status).toBe(status);
-      if (leaked)
-        expect(result.stdout).toContain(
-          "Entra application untagged-object (appId untagged-app)"
-        );
-      else expect(result.stdout).not.toContain("Leaked Azure state remains");
-    } finally {
-      await rm(directory, { recursive: true, force: true });
+          FIXTURE_APPLICATION: FIXTURE_APP,
+          RADIUS_ENVIRONMENT_NAMESPACE: FIXTURE_NAMESPACE,
+          RADIUS_CLEANUP_KINDS: job?.env?.RADIUS_CLEANUP_KINDS
+        });
+        expect(result.stderr).not.toMatch(/error|unbound/i);
+        expect(result.status).toBe(findings.length > 0 ? 1 : 0);
+        for (const finding of findings)
+          expect(result.stdout).toContain(`  - ${finding}`);
+        if (findings.length === 0)
+          expect(result.stdout).not.toContain("Leaked Azure state remains");
+        expect(result.stdout).not.toContain("ServiceAccount");
+      } finally {
+        await command.close();
+        await rm(directory, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   // Each cloud's job leaves the other cloud's environments alone, so this is
   // the one check that sees both. A package with no readable timestamp is
@@ -1449,6 +1623,205 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(script).toContain('kubectl delete "${kind,,}/$name"');
     expect(script).toMatch(
       /kubectl delete namespace "\$RADIUS_ENVIRONMENT_NAMESPACE" \\\s+--ignore-not-found=true \\\s+--wait=true \\\s+--timeout=5m/
+    );
+  });
+
+  it("lists and deletes every kind the label rule reclaims, owners first", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    expect(workflow.jobs?.["purge-azure"]?.env?.RADIUS_CLEANUP_KINDS).toBe(
+      RADIUS_CLEANUP_KINDS.join(",")
+    );
+  });
+
+  // Each needs the sweep to pass on its own, not only as the fallback for a
+  // failed Radius delete: that delete runs in the background, so a successful
+  // one can still leave Pods running.
+  it("keeps identity and GitHub recovery state until the cluster sweep passes", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const purge = steps(workflow.jobs?.["purge-azure"]);
+    const sweep = purge.findIndex(
+      (step) => step.id === "cluster-workload-cleanup"
+    );
+    for (const id of [
+      "stale-ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup"
+    ]) {
+      const index = purge.findIndex((step) => step.id === id);
+      expect(index, id).toBeGreaterThan(sweep);
+      expect(topLevelConjuncts(purge[index]?.if ?? ""), id).toContain(
+        "steps.cluster-workload-cleanup.outcome == 'success'"
+      );
+    }
+  });
+
+  describe("runs the shared cluster sweep", () => {
+    async function runSweep(
+      kube: FakeKubernetes,
+      configure: (kubectl: FakeKubectl) => void = () => {},
+      // How far each sleep moves the waits' clock. More than asked for
+      // stands in for slow reads, so a wait that is bound to fail ends sooner.
+      secondsPerSleep = "$1"
+    ) {
+      const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+      const job = workflow.jobs?.["purge-azure"];
+      const step = steps(job).find(
+        (item) => item.id === "cluster-workload-cleanup"
+      );
+      const kubectl = new FakeKubectl(kube, CLUSTER);
+      configure(kubectl);
+      const command = await startFakeKubectl(kubectl);
+      const directory = await mkdtemp(path.join(tmpdir(), "cluster-sweep-"));
+      const stubs = [
+        'az() { [[ "$1 $2" == "aks get-credentials" ]] || return 99; }',
+        // The waits read SECONDS, so a sleep moves it on instead of waiting.
+        `sleep() { SECONDS=$((SECONDS + ${secondsPerSleep})); }`
+      ].join("\n");
+      try {
+        const result = await runScript(`${stubs}\n${step?.run}`, {
+          PATH: `${command.binDirectory}:${process.env.PATH}`,
+          RUNNER_TEMP: directory,
+          GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
+          MAX_AGE_HOURS: "6",
+          ENVIRONMENT_PREFIX: "radtest-",
+          RADIUS_CLEANUP_KINDS: job?.env?.RADIUS_CLEANUP_KINDS,
+          FIXTURE_APPLICATION: FIXTURE_APP,
+          RADIUS_ENVIRONMENT_NAMESPACE: FIXTURE_NAMESPACE,
+          AKS_CLUSTER_NAME: CLUSTER,
+          RESOURCE_GROUP: "shared-group",
+          SUBSCRIPTION_ID: "subscription"
+        });
+        const deletes = kubectl.calls.filter(
+          (args) => args[0] === "delete" && args[1] !== "namespace"
+        );
+        return { ...result, deletes };
+      } finally {
+        await command.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+
+    function clusterWithFixtureNamespace(): FakeKubernetes {
+      const kube = new FakeKubernetes();
+      kube.addCluster(CLUSTER);
+      for (const namespace of ["default", FIXTURE_NAMESPACE])
+        addDefaultServiceAccount(kube, namespace);
+      return kube;
+    }
+
+    it("waits for the Pods of a deleted Deployment and keeps a newer environment's", async () => {
+      const kube = clusterWithFixtureNamespace();
+      addStaleWorkloads(kube, { deployment: true });
+      startRadiusBackgroundDelete(kube);
+      addNewerEnvironment(kube);
+      for (const [name, labels] of [
+        ["other-app", radiusLabels(STALE_ENVIRONMENT, "other")],
+        ["unlabelled", {}]
+      ] as const)
+        kube.addWorkload(CLUSTER, {
+          kind: "Pod",
+          name,
+          namespace: "default",
+          labels,
+          creationTimestamp: hoursAgo(30)
+        });
+
+      const result = await runSweep(kube);
+
+      expect(result.stderr).not.toMatch(/error|unbound/i);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain("still present: Pod default/web-7d9-a");
+      expect(result.deletes.map((args) => args[1])).toEqual([
+        "replicaset/web-7d9",
+        "pod/web-7d9-a",
+        "pod/web-7d9-b"
+      ]);
+      for (const args of result.deletes)
+        expect(args).toEqual(
+          expect.arrayContaining(["--cascade=foreground", "--wait=false"])
+        );
+      expect(kube.snapshot()).toEqual([
+        "aks Deployment default/web",
+        "aks Pod default/other-app",
+        "aks Pod default/unlabelled",
+        "aks Pod default/web-5c4-a",
+        "aks ReplicaSet default/web-5c4",
+        "aks ServiceAccount default/default"
+      ]);
+      expect(kube.namespaceExists(CLUSTER, "default")).toBe(true);
+      expect(kube.namespaceExists(CLUSTER, FIXTURE_NAMESPACE)).toBe(false);
+    });
+
+    it("deletes a Deployment the Radius delete left before its ReplicaSet and Pods", async () => {
+      const kube = clusterWithFixtureNamespace();
+      addStaleWorkloads(kube, { deployment: true });
+
+      const result = await runSweep(kube);
+
+      expect(result.stderr).not.toMatch(/error|unbound/i);
+      expect(result.status).toBe(0);
+      // In the foreground it stays listed until its Pods are gone.
+      expect(result.stdout).toContain("still present: Deployment default/web");
+      expect(result.deletes.map((args) => args[1])).toEqual([
+        "deployment/web",
+        "replicaset/web-7d9",
+        "pod/web-7d9-a",
+        "pod/web-7d9-b"
+      ]);
+      expect(kube.snapshot()).toEqual(["aks ServiceAccount default/default"]);
+    });
+
+    it.each([
+      {
+        case: "Pods that never finish terminating",
+        lagReads: 1000,
+        failure: undefined,
+        message: "verify leaked Radius workloads are gone"
+      },
+      {
+        case: "a read that keeps failing",
+        lagReads: 8,
+        failure:
+          "Unable to connect to the server: net/http: TLS handshake timeout",
+        message: "verify leaked Radius workloads are gone"
+      },
+      {
+        case: "a read the cluster refuses",
+        lagReads: 8,
+        failure:
+          'Error from server (Forbidden): pods is forbidden: User "cleanup" cannot list resource "pods"',
+        message: "Could not verify that every leaked Radius workload is gone"
+      }
+    ])(
+      "fails, so recovery waits, on $case",
+      async ({ lagReads, failure, message }) => {
+        const kube = clusterWithFixtureNamespace();
+        addStaleWorkloads(kube, { deployment: true });
+        startRadiusBackgroundDelete(kube, lagReads);
+
+        let lists = 0;
+        const result = await runSweep(
+          kube,
+          (kubectl) => {
+            if (failure)
+              kubectl.failures.push({
+                // The first list, which picks what to delete, works.
+                matches: (args) =>
+                  args[0] === "get" && args[1] !== "namespace" && ++lists > 1,
+                stderr: failure,
+                times: Number.POSITIVE_INFINITY
+              });
+          },
+          "60"
+        );
+
+        expect(result.status).toBe(1);
+        expect(`${result.stdout}${result.stderr}`).toContain(message);
+        expect(
+          kube.objects(CLUSTER).some((item) => item.name === "web-7d9-a")
+        ).toBe(true);
+      }
     );
   });
 
