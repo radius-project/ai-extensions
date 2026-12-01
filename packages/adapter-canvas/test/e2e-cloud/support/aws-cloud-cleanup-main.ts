@@ -72,8 +72,7 @@ export function createAwsCleanupPorts(
   ): Promise<CommandResult> => {
     let token: string;
     try {
-      token =
-        packages ? (env.GITHUB_TOKEN?.trim() ?? "") : await fixtureToken();
+      token = packages ? (env.GH_PACKAGES_TOKEN ?? "") : await fixtureToken();
     } catch (error) {
       return {
         code: 1,
@@ -81,12 +80,6 @@ export function createAwsCleanupPorts(
         stderr: `Could not renew the GitHub App token: ${error instanceof Error ? error.message : String(error)}`
       };
     }
-    if (packages && !token)
-      return {
-        code: 1,
-        stdout: "",
-        stderr: "GITHUB_TOKEN is required for cloud cleanup package operations."
-      };
     return run("gh", args, { env: { GH_TOKEN: token } });
   };
   const runAws = (args: string[]) => run("aws", args);
@@ -146,9 +139,9 @@ export async function runAwsCleanup(
       );
       return 0;
     }
-    if (mode === "sweep" && !dependencies.env.GITHUB_TOKEN?.trim()) {
+    if (mode === "sweep" && !dependencies.env.GH_PACKAGES_TOKEN?.trim()) {
       log(
-        "::error::GITHUB_TOKEN is required before starting the cloud cleanup sweep. Nothing was changed."
+        "::error::GH_PACKAGES_TOKEN is required before starting the cloud cleanup sweep. Nothing was changed."
       );
       return 1;
     }

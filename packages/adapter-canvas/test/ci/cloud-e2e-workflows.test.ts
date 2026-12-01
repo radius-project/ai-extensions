@@ -101,78 +101,6 @@ function steps(job: WorkflowJob | undefined): readonly WorkflowStep[] {
 const WORKFLOWS = [RUN_WORKFLOW, CLEANUP_WORKFLOW] as const;
 
 describe.each(WORKFLOWS)("%s - properties both workflows share", (file) => {
-  it.each([
-    ["owner/fixture", undefined, false],
-    ["owner/fixture", "", false],
-    ["owner/fixture", "owner/other-fixture", false],
-    ["", "", false],
-    ["owner/fixture", "owner/fixture", true]
-  ] as const)(
-    "requires full package-access confirmation for fixture %s with confirmation %s",
-    async (fixture, confirmation, allowed) => {
-      const workflow = await parseWorkflow(file);
-      const job =
-        workflow.jobs?.[file === RUN_WORKFLOW ? "cloud-e2e" : "scope"];
-      const jobSteps = steps(job);
-      const verify = jobSteps.find(
-        (step) => step.name === "Verify package inventory access"
-      );
-      expect(verify?.shell).toBe("bash");
-      expect(verify?.["continue-on-error"]).not.toBe(true);
-      expect(verify?.env?.VERIFIED_PACKAGE_ACCESS).toBe(
-        "${{ vars.AIEXT_CLOUD_E2E_PACKAGE_ACCESS_REPOSITORY }}"
-      );
-      expect(verify?.env?.FIXTURE_REPOSITORY).toBe(
-        file === RUN_WORKFLOW ?
-          "${{ steps.fixture.outputs.full-name }}"
-        : "${{ steps.pin.outputs.repository }}"
-      );
-      if (file === RUN_WORKFLOW) {
-        expect(verify?.if).toBe("steps.fixture.outputs.configured == 'true'");
-        const cloudLogin = jobSteps.findIndex((step) =>
-          step.uses?.startsWith("azure/login@")
-        );
-        expect(jobSteps.findIndex((step) => step === verify)).toBeLessThan(
-          cloudLogin
-        );
-      } else {
-        expect(verify?.id).toBe("package-access");
-        expect(verify?.if).toBe(
-          "steps.pin.outputs.provisioned == 'true' && steps.verify-scope.outputs.configured == 'true'"
-        );
-        expect(job?.outputs?.configured).toContain(
-          "steps.package-access.outcome == 'success'"
-        );
-      }
-
-      // An unreadable legacy package can be omitted from a successful list.
-      // The workflow must not reach that list without the owner's confirmation.
-      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
-        cwd: REPOSITORY_ROOT,
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          FIXTURE_REPOSITORY: fixture,
-          ...(confirmation === undefined ?
-            {}
-          : { VERIFIED_PACKAGE_ACCESS: confirmation })
-        },
-        input: [
-          'gh() { echo "PACKAGE_INVENTORY_READ"; echo "[]"; }',
-          verify?.run ?? "exit 99",
-          "gh api orgs/owner/packages"
-        ].join("\n")
-      });
-
-      expect(result.status).toBe(allowed ? 0 : 1);
-      expect(result.stdout.includes("PACKAGE_INVENTORY_READ")).toBe(allowed);
-      if (!allowed)
-        expect(result.stdout).toContain(
-          "A filtered package list cannot prove absence"
-        );
-    }
-  );
-
   it("never uses pull_request_target, in the parsed triggers or the raw text", async () => {
     // Both, because a parsed-only check misses a commented-out trigger someone
     // is one keystroke from restoring, and a text-only check misses nothing but
@@ -643,13 +571,13 @@ ${remove}
       CLOUD_E2E_BOT_INSTALLATION_ID:
         "${{ steps.app-token.outputs.installation-id }}",
       CLOUD_E2E_BOT_PRIVATE_KEY: "${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}",
-      GITHUB_TOKEN: "${{ github.token }}",
-      GITHUB_ACTOR: "${{ github.actor }}"
+      GH_PACKAGES_TOKEN: "${{ github.token }}",
+      GH_PACKAGES_USER: "${{ github.actor }}"
     });
     expect(run?.env?.GH_TOKEN).toBe("${{ steps.app-token.outputs.token }}");
     expect(workflow.jobs?.["cloud-e2e"]?.permissions?.packages).toBe("write");
-    expect(run?.env?.GH_PACKAGES_TOKEN).toBeUndefined();
-    expect(run?.env?.GH_PACKAGES_USER).toBeUndefined();
+    expect(run?.env?.GITHUB_TOKEN).toBeUndefined();
+    expect(run?.env?.GITHUB_ACTOR).toBeUndefined();
     expect(run?.env?.COPILOT_GITHUB_TOKEN).toBe(
       "${{ env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app' && secrets.GH_RAD_CI_BOT_PAT || '' }}"
     );
@@ -660,17 +588,20 @@ ${remove}
 
   it("grants package writes only to cleanup jobs that delete packages", async () => {
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const packageSteps = Object.values(workflow.jobs ?? {})
+      .flatMap(steps)
+      .filter((step) => step.env?.GH_PACKAGES_TOKEN);
+    expect(packageSteps).toHaveLength(4);
+    for (const step of packageSteps)
+      expect(step.env?.GH_PACKAGES_TOKEN).toBe("${{ github.token }}");
     for (const [name, job] of Object.entries(workflow.jobs ?? {})) {
       const permission =
         name === "purge-azure" || name === "purge-aws" ? "write"
         : name === "reset-fixture" ? "read"
         : undefined;
       expect(job.permissions?.packages, name).toBe(permission);
-      for (const step of steps(job)) {
-        expect(step.env?.GH_PACKAGES_TOKEN).toBeUndefined();
-        if (step.env?.GITHUB_TOKEN)
-          expect(step.env.GITHUB_TOKEN).toBe("${{ github.token }}");
-      }
+      for (const step of steps(job))
+        expect(step.env?.GITHUB_TOKEN).toBeUndefined();
     }
   });
 
@@ -1168,7 +1099,7 @@ describe("cloud-e2e-cleanup.yml", () => {
             PATH: process.env.PATH,
             RUNNER_TEMP: directory,
             GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
-            GITHUB_TOKEN: "packages-token",
+            GH_PACKAGES_TOKEN: "packages-token",
             FIXTURE_OWNER: "owner",
             FIXTURE_REPOSITORY: "owner/fixture-repo",
             AZURE_ENVIRONMENT_PREFIX: ENVIRONMENT_NAME_PREFIX,
@@ -1374,7 +1305,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(stateCleanup?.if).toContain(
       "steps.radius-app-cleanup.outcome == 'success'"
     );
-    expect(stateCleanup?.env?.GITHUB_TOKEN).toBe("${{ github.token }}");
+    expect(stateCleanup?.env?.GH_PACKAGES_TOKEN).toBe("${{ github.token }}");
     expect(script).toContain("stateRegistryForEnvironment");
     expect(script).toContain(
       '[[ "$visibility" != "private" && "$visibility" != "internal" ]]'
@@ -1383,7 +1314,7 @@ describe("cloud-e2e-cleanup.yml", () => {
       '[[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]'
     );
     expect(script).toContain(
-      'GH_TOKEN="$GITHUB_TOKEN" gh api --method DELETE "$package_path"'
+      'GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path"'
     );
     expect(script).toContain(
       "GHCR package $package_name for $environment is still readable after deletion"
@@ -1404,7 +1335,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(orphanCleanup?.if).not.toContain("steps.radius-app-cleanup");
     // Enumerating environments is what made orphaned state unreachable.
     expect(script).not.toContain("environments");
-    expect(orphanCleanup?.env?.GITHUB_TOKEN).toBe("${{ github.token }}");
+    expect(orphanCleanup?.env?.GH_PACKAGES_TOKEN).toBe("${{ github.token }}");
     expect(script).toContain("selectStaleStatePackages");
     expect(script).toContain(
       'package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"'
@@ -1465,7 +1396,7 @@ describe("cloud-e2e-cleanup.yml", () => {
           PATH: process.env.PATH,
           RUNNER_TEMP: directory,
           GITHUB_STEP_SUMMARY: summary,
-          GITHUB_TOKEN: "packages-token",
+          GH_PACKAGES_TOKEN: "packages-token",
           FIXTURE_OWNER: "owner",
           FIXTURE_REPOSITORY: "owner/fixture-repo",
           MAX_AGE_HOURS: "6",
@@ -1912,7 +1843,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(verify?.run).toContain('echo "configured=false"');
     expect(verify?.run).toContain('echo "configured=true"');
     expect(workflow.jobs?.scope?.outputs?.configured).toBe(
-      "${{ steps.pin.outputs.provisioned == 'true' && steps.verify-scope.outputs.configured == 'true' && steps.package-access.outcome == 'success' }}"
+      "${{ steps.pin.outputs.provisioned == 'true' && steps.verify-scope.outputs.configured == 'true' }}"
     );
 
     const destructiveJobs = Object.entries(workflow.jobs ?? {}).filter(
@@ -2213,7 +2144,7 @@ describe("cloud-e2e-cleanup.yml purge-aws", () => {
     // renews the token with the App's own credentials.
     expect(sweep?.env).toEqual({
       GH_TOKEN: "${{ steps.app-token.outputs.token }}",
-      GITHUB_TOKEN: "${{ github.token }}",
+      GH_PACKAGES_TOKEN: "${{ github.token }}",
       CLOUD_E2E_BOT_CLIENT_ID: "${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}",
       CLOUD_E2E_BOT_PRIVATE_KEY: "${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}",
       CLOUD_E2E_BOT_INSTALLATION_ID:

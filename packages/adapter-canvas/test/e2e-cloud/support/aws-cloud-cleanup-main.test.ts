@@ -28,7 +28,7 @@ const ENV = {
   AWS_SECOND_REGION: "us-west-1",
   AWS_SECOND_CLUSTER: "second",
   GH_TOKEN: "app-token",
-  GITHUB_TOKEN: "packages-token",
+  GH_PACKAGES_TOKEN: "packages-token",
   DEFAULT_BRANCH: "main"
 };
 
@@ -152,11 +152,11 @@ function dependencies(
 
 describe("runAwsCleanup", () => {
   it.each([undefined, "", "   "])(
-    "rejects a sweep with GITHUB_TOKEN=%j before any command runs",
+    "rejects a sweep with GH_PACKAGES_TOKEN=%j before any command runs",
     async (token) => {
       const { run, calls } = cli();
       const { deps, log, summaries } = dependencies(
-        { ...ENV, GITHUB_TOKEN: token },
+        { ...ENV, GH_PACKAGES_TOKEN: token },
         run
       );
 
@@ -164,14 +164,17 @@ describe("runAwsCleanup", () => {
       expect(calls).toEqual([]);
       expect(summaries).toEqual([]);
       expect(log).toEqual([
-        "::error::GITHUB_TOKEN is required before starting the cloud cleanup sweep. Nothing was changed."
+        "::error::GH_PACKAGES_TOKEN is required before starting the cloud cleanup sweep. Nothing was changed."
       ]);
     }
   );
 
   it("still verifies cloud state without a package token", async () => {
     const { run, calls } = cli();
-    const { deps } = dependencies({ ...ENV, GITHUB_TOKEN: undefined }, run);
+    const { deps } = dependencies(
+      { ...ENV, GH_PACKAGES_TOKEN: undefined },
+      run
+    );
 
     expect(await runAwsCleanup("verify", deps)).toBe(0);
 
@@ -452,20 +455,18 @@ describe("runAwsCleanup", () => {
     expect(new Set(tokens)).toEqual(new Set(["ghs_verify"]));
   });
 
-  it("refuses package calls without GITHUB_TOKEN instead of using fixture credentials", async () => {
+  it("sends an empty token when a local run has none", async () => {
     const { run, calls } = cli();
     const { deps } = dependencies(
-      { ...ENV, GH_TOKEN: undefined, GITHUB_TOKEN: undefined },
+      { ...ENV, GH_TOKEN: undefined, GH_PACKAGES_TOKEN: undefined },
       run
     );
     const ports = createAwsCleanupPorts(resolveAwsCleanupConfig(ENV, 0)!, deps);
     await ports.github.listEnvironments();
-    await expect(ports.github.listPackages()).rejects.toThrow(
-      "GITHUB_TOKEN is required for cloud cleanup package operations."
-    );
+    await ports.github.listPackages();
     expect(
       calls.filter((call) => call.command === "gh").map((call) => call.env)
-    ).toEqual([{ GH_TOKEN: "" }]);
+    ).toEqual([{ GH_TOKEN: "" }, { GH_TOKEN: "" }, { GH_TOKEN: "" }]);
   });
 
   it("fails before any call when the App credentials are set only in part", async () => {

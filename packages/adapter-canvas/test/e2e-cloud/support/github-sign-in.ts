@@ -196,21 +196,6 @@ export function prepareCloudRun(
     return { ...UNPREPARED, failure: describeError(error) };
   }
   const signIn = selectGitHubSignIn(fixture, env);
-  if (signIn === "github-app" && env.GITHUB_ACTIONS === "true") {
-    const token = env.GITHUB_TOKEN?.trim();
-    const actor = env.GITHUB_ACTOR?.trim();
-    if (!token || !actor)
-      return {
-        fixture,
-        signIn,
-        failure:
-          "GITHUB_TOKEN and GITHUB_ACTOR are required for cloud package operations in GitHub Actions."
-      };
-    // Keep the workflow credential pinned before the fixture App token is
-    // refreshed. The product's dedicated package interface stays unchanged.
-    env.GH_PACKAGES_TOKEN = token;
-    env.GH_PACKAGES_USER = actor;
-  }
   if (signIn === "gh-session")
     try {
       applyGhSessionCredentials(readGhSessionCredentials(runGh, env), env);

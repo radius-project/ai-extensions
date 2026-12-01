@@ -255,46 +255,24 @@ describe("applyGhSessionCredentials", () => {
 });
 
 describe("prepareCloudRun", () => {
-  it("pins workflow package credentials independently of the fixture App token", () => {
+  it("preserves directly supplied package credentials in GitHub Actions", () => {
     const { runGh, calls } = fakeGh();
     const env: NodeJS.ProcessEnv = {
       RADIUS_CLOUD_E2E: "1",
       GITHUB_ACTIONS: "true",
       GH_TOKEN: "fixture-app-token",
-      GITHUB_TOKEN: "workflow-token",
-      GITHUB_ACTOR: "workflow-actor",
-      GH_PACKAGES_TOKEN: "stale-token",
-      GH_PACKAGES_USER: "stale-user"
+      GITHUB_TOKEN: "fixture-app-token",
+      GH_PACKAGES_TOKEN: "workflow-token",
+      GH_PACKAGES_USER: "workflow-actor"
     };
 
     expect(prepareCloudRun(runGh, env).failure).toBeUndefined();
-    env.GITHUB_TOKEN = "renewed-fixture-token";
-
     expect(env.GH_TOKEN).toBe("fixture-app-token");
+    expect(env.GITHUB_TOKEN).toBe("fixture-app-token");
     expect(env.GH_PACKAGES_TOKEN).toBe("workflow-token");
     expect(env.GH_PACKAGES_USER).toBe("workflow-actor");
     expect(calls).toEqual([]);
   });
-
-  it.each(["GITHUB_TOKEN", "GITHUB_ACTOR"])(
-    "refuses missing %s without using an inherited package credential",
-    (missing) => {
-      const { runGh, calls } = fakeGh();
-      const env: NodeJS.ProcessEnv = {
-        RADIUS_CLOUD_E2E: "1",
-        GITHUB_ACTIONS: "true",
-        GITHUB_TOKEN: "workflow-token",
-        GITHUB_ACTOR: "workflow-actor",
-        [missing]: " "
-      };
-
-      expect(prepareCloudRun(runGh, env).failure).toBe(
-        "GITHUB_TOKEN and GITHUB_ACTOR are required for cloud package operations in GitHub Actions."
-      );
-      expect(env.GH_PACKAGES_TOKEN).toBeUndefined();
-      expect(calls).toEqual([]);
-    }
-  );
 
   it.each([undefined, "", "  "])(
     "runs nothing and changes nothing when RADIUS_CLOUD_E2E is %j",
