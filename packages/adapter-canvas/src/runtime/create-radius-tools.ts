@@ -456,11 +456,11 @@ export function createRadiusTools(
                   } as const;
                 }
               )
-            : await publication.publishRecipe(async () => {
-                const state = await workspaceState();
-                authoring.assertStandalone(state.workspacePath);
-                return state;
-              }, args);
+            : await publication.publishRecipe(
+                workspaceState,
+                args,
+                authoring.assertStandalone
+              );
           if (result.kind === "refused") return result.error;
           if (result.kind === "missing") {
             return `Recipe file not found at ${result.path}. Author it first (see the radius-app-bicep custom-resource-types reference), then re-run this tool.`;

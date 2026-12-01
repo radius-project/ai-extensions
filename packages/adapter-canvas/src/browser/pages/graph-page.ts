@@ -314,7 +314,7 @@ export function initializeGraphPage(
     if (guidance) guidance.style.display = "";
   };
 
-  const showLoadedGraph = (): void => {
+  const showLoadedGraph = (notice: string): void => {
     const wrapper = context.dom.byId("graph-container-wrapper");
     if (wrapper) {
       const container = context.dom.createElement("div");
@@ -329,10 +329,9 @@ export function initializeGraphPage(
       wrapper.replaceChildren(container, hint);
     }
     showGuidance();
-    const status =
-      context.dom.byId("graph-status") ??
-      context.dom.byId("graph-refresh-status");
-    if (status) status.style.display = "none";
+    showStatus(context, notice || "Application graph ready.", "info");
+    const status = statusElement(context);
+    if (status && !notice) status.style.display = "none";
   };
 
   const pollProgress = (
@@ -444,11 +443,11 @@ export function initializeGraphPage(
         if (isRecord(payload) && Array.isArray(payload.resources)) {
           showSaveWarning(readString(payload, "saveWarning"));
           modelState = "ready";
-          retryRecommended = false;
+          const stopped = readString(payload, "authoringStopped");
+          retryRecommended = Boolean(stopped);
           syncPrimaryButton();
           stopProgress();
-          showStatus(context, "Application graph ready.", "info");
-          showLoadedGraph();
+          showLoadedGraph(stopped);
           renderOrUpdate(parseGraphResources(payload.resources), {
             repoUrl: githubRepositoryUrl(page.repo),
             branch,
@@ -591,10 +590,11 @@ export function initializeGraphPage(
           if (isRecord(payload) && Array.isArray(payload.resources)) {
             showSaveWarning(readString(payload, "saveWarning"));
             modelState = "ready";
-            retryRecommended = false;
+            const stopped = readString(payload, "authoringStopped");
+            retryRecommended = Boolean(stopped);
             syncPrimaryButton();
             stopProgress();
-            showStatus(context, "Application graph ready.", "info");
+            showStatus(context, stopped || "Application graph ready.", "info");
             renderOrUpdate(parseGraphResources(payload.resources), {
               ...graphOptions,
               localSource: recordSourceProvenance(payload)

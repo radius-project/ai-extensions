@@ -40,6 +40,7 @@ import { GRAPH_APP_BICEP_IDLE_TIMEOUT_MS } from "../graph-progress-contract.js";
 import { appModelTargetKey } from "../app-model-authoring-failure.js";
 import type { CommittedModelIdentity } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import { errorMessage } from "./util.js";
+import { AUTHORING_REVISION_POLL_MS } from "./model-authoring-owner.js";
 import {
   readCanvasAuthoringBootstrap,
   type createCanvasModelAuthoring
@@ -62,11 +63,21 @@ export interface AppModelHandoffRequest {
   // agent to model branches nobody is looking at.
   isCurrent?: () => boolean;
   environmentKey?: string;
+  userRequested?: boolean;
+}
+
+export interface CancelledAuthoringQuery {
+  state: CanvasState;
+  repo: string;
+  branch: string;
+  modelHash?: string;
+  isCurrent(): boolean;
 }
 
 export interface AppModelHandoffDependencies {
   beginManaged: ReturnType<typeof createCanvasModelAuthoring>["begin"];
   cancelManaged(token: string): void;
+  retireIfSourceChanged(token: string): Promise<void>;
   currentManaged(
     repo: string,
     branches: readonly string[],
@@ -82,7 +93,9 @@ export interface AppModelHandoffDependencies {
     state: CanvasState
   ): Promise<AppModelStatus>;
   assertWorkspaceSource(source: AppModelStatus["source"]): Promise<void>;
-  isCurrentManagedWorkspace(source: AppModelStatus["source"]): Promise<boolean>;
+  isCurrentManagedWorkspace(
+    source: Pick<AppModelStatus["source"], "workspacePath" | "repo" | "ref">
+  ): Promise<boolean>;
   authorizeMissingModel(
     page: string,
     state: CanvasState | undefined,
@@ -109,6 +122,11 @@ export interface AppModelHandoffDependencies {
     branch: string,
     context: CanvasState
   ): Promise<string>;
+  readWorkspaceModelHash(
+    repo: string,
+    branch: string,
+    state: CanvasState
+  ): Promise<string | undefined>;
   // True when a modeling run targeting these branches is already under way. The
   // handoff is abandoned rather than deferred when it is: the routes re-report
   // on every render, so a run that dies is asked about again.
@@ -130,6 +148,7 @@ export interface AppModelHandoffDependencies {
   // Injected so the grace window below is driven by a fake clock in tests, and
   // so nothing here owns a timer.
   wait(ms: number): Promise<void>;
+  now(): number;
   log(message: string): void;
   // Returns a release function for this exact claim, or undefined if the same
   // staleness evidence is already reserved or delivered across Canvas instances.
@@ -187,9 +206,7 @@ export function appModelHandoffKey(
   ].join("::");
 }
 
-export function createAppModelHandoff(
-  deps: AppModelHandoffDependencies
-): AppModelHandoff {
+export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
   const targetKey = missingModelHandoffTarget;
   const panelReservations = new WeakMap<CanvasState, Map<string, symbol>>();
   const promotedRevisions = new Map<
@@ -197,8 +214,102 @@ export function createAppModelHandoff(
     { revision: string; identity: CommittedModelIdentity }
   >();
   const nodeNotices = new Map<string, symbol>();
+  const cancelledRevisions = new Map<
+    string,
+    {
+      revision: string;
+      modelHash?: string;
+      probe?: Promise<string>;
+      nextProbeAt?: number;
+    }
+  >();
   const promotionKey = (workspace: string, repo: string, branch: string) =>
     JSON.stringify([workspace, repo, branch]);
+
+  async function isCancelled({
+    state,
+    repo,
+    branch,
+    modelHash,
+    isCurrent
+  }: CancelledAuthoringQuery) {
+    const workspace = state.workspacePath;
+    if (
+      !workspace ||
+      state.workspaceRepo !== repo ||
+      state.workspaceBranch !== branch
+    )
+      return false;
+    const key = promotionKey(workspace, repo, branch);
+    const cancelled = cancelledRevisions.get(key);
+    if (!cancelled) return false;
+    const selectionIsCurrent = () =>
+      isCurrent() &&
+      state.workspacePath === workspace &&
+      state.workspaceRepo === repo &&
+      state.workspaceBranch === branch;
+    const isCurrentWorkspace = () =>
+      deps.isCurrentManagedWorkspace({
+        workspacePath: workspace,
+        repo,
+        ref: branch
+      });
+    if (
+      modelHash &&
+      modelHash !== cancelled.modelHash &&
+      selectionIsCurrent()
+    ) {
+      // Confirm after capturing the cancellation record: the graph may have
+      // read its definition before this attempt was cancelled.
+      let verified = false;
+      try {
+        const verifiedHash = await deps.readWorkspaceModelHash(repo, branch, {
+          ...state
+        });
+        verified = verifiedHash === modelHash && (await isCurrentWorkspace());
+      } catch {
+        deps.log("Could not verify the saved Radius application model.");
+      }
+      if (
+        verified &&
+        selectionIsCurrent() &&
+        cancelledRevisions.get(key) === cancelled
+      ) {
+        cancelledRevisions.delete(key);
+        return false;
+      }
+      if (cancelledRevisions.get(key) !== cancelled)
+        return cancelledRevisions.has(key);
+    }
+    const now = deps.now();
+    if (!cancelled.probe) {
+      if (now < (cancelled.nextProbeAt ?? now)) return true;
+      cancelled.nextProbeAt = now + AUTHORING_REVISION_POLL_MS;
+      cancelled.probe = (async () => {
+        try {
+          const revision = await deps.readSourceRevision(repo, branch, {
+            ...state
+          });
+          if (!revision || revision === cancelled.revision) return revision;
+          // A branch switch outside the canvas can leave panel state unchanged.
+          return (await isCurrentWorkspace()) ? revision : "";
+        } catch {
+          deps.log("Could not verify the saved Radius authoring source.");
+          return "";
+        }
+      })();
+    }
+    const probe = cancelled.probe;
+    const revision = await probe;
+    if (cancelled.probe === probe) delete cancelled.probe;
+    if (cancelledRevisions.get(key) !== cancelled)
+      return cancelledRevisions.has(key);
+    if (selectionIsCurrent() && revision && revision !== cancelled.revision) {
+      cancelledRevisions.delete(key);
+      return false;
+    }
+    return true;
+  }
 
   function missingNodeNoticeKey(
     state: CanvasState,
@@ -287,15 +398,16 @@ export function createAppModelHandoff(
     }
   }
 
-  return async function handOffAppModel({
+  const handOffAppModel: AppModelHandoff = async ({
     repo,
     branches,
     page,
     progressView,
     state,
     isCurrent,
-    environmentKey
-  }: AppModelHandoffRequest): Promise<void> {
+    environmentKey,
+    userRequested
+  }) => {
     if (!repo) return;
     const targets = branches.filter((branch): branch is string =>
       Boolean(branch)
@@ -331,6 +443,22 @@ export function createAppModelHandoff(
     // newer missing-model owner that started while the read was in flight.
     const observedClaim = deps.missingModelHandoffs.current(target);
     const observedManaged = currentManaged();
+    if (
+      userRequested &&
+      page === "graph" &&
+      targets.length === 1 &&
+      state?.canvasInstanceId &&
+      context.workspacePath &&
+      context.workspaceRepo === repo &&
+      context.workspaceBranch === targets[0] &&
+      stillCurrent()
+    ) {
+      // Consume only the cancellation present now, before a poll can observe it
+      // during status resolution. A later cancellation still blocks authoring.
+      cancelledRevisions.delete(
+        promotionKey(context.workspacePath, repo, targets[0])
+      );
+    }
 
     // Unavailable workspace evidence abandons the handoff rather than allowing
     // regeneration from a partially resolved model or a changed checkout.
@@ -356,6 +484,10 @@ export function createAppModelHandoff(
     }
     const statuses = await resolveStatuses();
     if (!statuses || !stillCurrent()) return;
+    if (observedManaged) {
+      await deps.retireIfSourceChanged(observedManaged.token);
+      if (!stillCurrent()) return;
+    }
     const needsAuthoring = appAuthoringRequired(statuses);
     if (
       !needsAuthoring &&
@@ -371,6 +503,41 @@ export function createAppModelHandoff(
     ) {
       deps.cancelManaged(observedManaged.token);
     }
+    const source = statuses[0]?.source;
+    const wouldStartManaged =
+      needsAuthoring || findAppModelRefresh(statuses)?.kind === "refresh";
+    const managedKey =
+      (
+        page === "graph" &&
+        targets.length === 1 &&
+        state?.canvasInstanceId &&
+        source?.kind === "workspace" &&
+        source.workspacePath
+      ) ?
+        promotionKey(source.workspacePath, repo, source.ref)
+      : undefined;
+    if (
+      managedKey &&
+      state &&
+      wouldStartManaged &&
+      cancelledRevisions.has(managedKey)
+    ) {
+      if (
+        userRequested ||
+        (await isCancelled({
+          state,
+          repo,
+          branch: targets[0],
+          modelHash:
+            needsAuthoring ? undefined : statuses[0].freshness.appBicepHash,
+          isCurrent: stillCurrent
+        }))
+      )
+        return;
+      if (!stillCurrent()) return;
+    }
+    const retryBlocked = () =>
+      managedKey !== undefined && cancelledRevisions.has(managedKey);
     const key = appModelHandoffKey(repo, targets, statuses);
     if (state?.appBicepHandoffKeys?.[target] === key) return;
 
@@ -542,7 +709,8 @@ export function createAppModelHandoff(
         !currentSources ||
         !stillCurrent() ||
         !ownsReservation() ||
-        currentManaged()
+        currentManaged() ||
+        retryBlocked()
       ) {
         releaseReservation();
         return;
@@ -580,27 +748,9 @@ export function createAppModelHandoff(
       }
       let retired = false;
       let releaseAnnouncement: (() => void) | undefined;
-      const retire = (
-        promoted = false,
-        identity?: CommittedModelIdentity
-      ): void => {
+      const retire = (): void => {
         if (retired) return;
         retired = true;
-        const source = settled[0]?.source;
-        const revision = sourceRevisions[0];
-        if (
-          promoted &&
-          source?.kind === "workspace" &&
-          source.workspacePath &&
-          revision &&
-          identity
-        ) {
-          rememberPromotion(
-            promotionKey(source.workspacePath, repo, source.ref),
-            revision,
-            identity
-          );
-        }
         if (attemptToken) clearAttempt(attemptToken);
         releaseReservation();
         releaseAnnouncement?.();
@@ -636,7 +786,20 @@ export function createAppModelHandoff(
             skillHandoff,
             stillCurrent,
             retire,
-            "missing"
+            "missing",
+            undefined,
+            {
+              committed(identity) {
+                if (managedKey && sourceRevisions[0])
+                  rememberPromotion(managedKey, sourceRevisions[0], identity);
+              },
+              cancelled() {
+                if (managedKey && sourceRevisions[0])
+                  cancelledRevisions.set(managedKey, {
+                    revision: sourceRevisions[0]
+                  });
+              }
+            }
           );
         }
         await deps.send(
@@ -759,6 +922,8 @@ export function createAppModelHandoff(
               !(await sourcesStillCurrent([latest])) ||
               !stillCurrent() ||
               !ownsStateReservation() ||
+              currentManaged() ||
+              retryBlocked() ||
               latest.source.kind !== "workspace" ||
               state.workspacePath !== context.workspacePath ||
               latest.freshness.appBicepHash !== model.freshness.appBicepHash ||
@@ -813,13 +978,22 @@ export function createAppModelHandoff(
               revision,
               skillHandoff,
               stillCurrent,
-              (promoted, identity) => {
-                if (promoted && promotionTarget && identity)
-                  rememberPromotion(promotionTarget, revision, identity);
-                releaseRefresh();
-              },
+              releaseRefresh,
               "refresh",
-              latest.observedFiles
+              latest.observedFiles,
+              {
+                committed(identity) {
+                  if (promotionTarget)
+                    rememberPromotion(promotionTarget, revision, identity);
+                },
+                cancelled() {
+                  if (promotionTarget)
+                    cancelledRevisions.set(promotionTarget, {
+                      revision,
+                      modelHash: latest.freshness.appBicepHash
+                    });
+                }
+              }
             );
           }
           await deps.send(appModelRefreshMessage(model, skillHandoff));
@@ -844,4 +1018,5 @@ export function createAppModelHandoff(
       }
     }
   };
+  return Object.assign(handOffAppModel, { isCancelled });
 }

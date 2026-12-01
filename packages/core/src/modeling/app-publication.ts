@@ -112,13 +112,22 @@ export function createAppPublication(ports: AppPublicationPorts) {
         workspacePath?: WorkspacePath;
         workspaceRepo?: WorkspacePath;
       }>,
-      input: { file?: unknown; target?: unknown }
+      input: { file?: unknown; target?: unknown },
+      assertStandalone?: (workspace: WorkspacePath) => void
     ) {
       const { target: requestedTarget } = input;
       const target = String(requestedTarget || "").trim();
-      return publishInOrder(recipeKey(target), async () => {
+      type Checkout = ReturnType<typeof resolveWorkspace>;
+      let captureCheckout!: (checkout: Checkout) => void;
+      const workspaceAtCall = new Promise<Awaited<Checkout>>((resolve) => {
+        captureCheckout = resolve;
+      });
+      // The slot may not run if the queue closes or a previous writer blocks it.
+      void workspaceAtCall.catch(() => undefined);
+      const queued = publishInOrder(recipeKey(target), async () => {
         const { workspacePath: workspace, workspaceRepo: repo } =
-          await resolveWorkspace();
+          await workspaceAtCall;
+        assertStandalone?.(workspace);
         const error = ports.validateRegistryTarget(requestedTarget, repo);
         if (error) return { kind: "refused", error } as const;
         const file = ports.resolveExisting(workspace, input.file, null);
@@ -127,6 +136,8 @@ export function createAppPublication(ports: AppPublicationPorts) {
         const published = await ports.publishRecipe(file, target, workspace);
         return { kind: "published", reference: String(published) } as const;
       });
+      captureCheckout((async () => resolveWorkspace())());
+      return queued;
     }
   };
 }

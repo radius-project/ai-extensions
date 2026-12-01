@@ -1223,6 +1223,10 @@ describe("P0-C built Radius extension artifact", () => {
     expect(exitTwoRow).not.toContain("--abort");
     const failureGuidance = skillGuidance.split("### When a step fails")[1];
     expect(failureGuidance).toMatch(
+      /On checker exit `2` or any transient failure[^\n]*`radius_complete_app_authoring`[^\n]*`requestToken`[^\n]*`outcome: "cancel"`/u
+    );
+    expect(skillGuidance).not.toContain("--managed-final");
+    expect(failureGuidance).toMatch(
       /For a standalone run only, discard the run with:\n\n```text\n[^\n]*promote-app-model\.mjs" --abort --staging "<staging-dir>"/u
     );
     expect(failureGuidance).toMatch(
