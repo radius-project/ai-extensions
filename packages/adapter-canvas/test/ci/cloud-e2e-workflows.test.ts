@@ -1644,6 +1644,8 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     for (const id of [
       "stale-ghcr-state-cleanup",
+      // It selects a package whose environment still exists, too.
+      "ghcr-state-cleanup",
       "entra-identity-cleanup",
       "deployment-records-cleanup",
       "environment-cleanup"
@@ -1771,6 +1773,51 @@ describe("cloud-e2e-cleanup.yml", () => {
       ]);
       expect(kube.snapshot()).toEqual(["aks ServiceAccount default/default"]);
     });
+
+    // Nothing here is old enough to delete, but recovery still waits: a
+    // ReplicaSet can make a Pod after the cutoff, and that Pod can still be
+    // terminating once Radius's delete has removed its owners.
+    it.each([
+      { case: "goes", lagReads: 8, status: 0 },
+      { case: "never goes", lagReads: 1000, status: 1 }
+    ])(
+      "waits, deleting nothing, while a recent Pod of the fixture terminates and $case",
+      async ({ lagReads, status }) => {
+        const kube = clusterWithFixtureNamespace();
+        kube.addWorkload(CLUSTER, {
+          kind: "ReplicaSet",
+          name: "web-7d9",
+          namespace: "default",
+          labels: radiusLabels(STALE_ENVIRONMENT),
+          creationTimestamp: hoursAgo(30)
+        });
+        kube.addWorkload(CLUSTER, {
+          kind: "Pod",
+          name: "web-7d9-c",
+          namespace: "default",
+          labels: radiusLabels(STALE_ENVIRONMENT),
+          creationTimestamp: hoursAgo(1),
+          owner: { kind: "ReplicaSet", name: "web-7d9" }
+        });
+        kube.dependentLagReads = lagReads;
+        kube.delete(CLUSTER, "ReplicaSet", "web-7d9", "default", "background");
+        while (kube.objects(CLUSTER).some((item) => item.name === "web-7d9"))
+          kube.list(CLUSTER, ["replicasets"]);
+
+        const result = await runSweep(
+          kube,
+          undefined,
+          status === 0 ? "$1" : "60"
+        );
+
+        expect(result.status).toBe(status);
+        expect(result.deletes).toEqual([]);
+        expect(result.stdout).toContain("still present: Pod default/web-7d9-c");
+        expect(
+          kube.objects(CLUSTER).some((item) => item.name === "web-7d9-c")
+        ).toBe(status === 1);
+      }
+    );
 
     it.each([
       {

@@ -457,126 +457,6 @@ jobs:
             exit 1
           fi
 
-      # "Purge stale GHCR deployment state", below, can only reach a package
-      # it can name, and it names them by walking the fixture's environments.
-      # Once an environment is deleted - by the environment step, by the
-      # suite's own teardown, or by hand - the twelve
-      # hex characters the package name ends in are unrecoverable, so the
-      # package becomes permanently invisible to every environment-driven sweep.
-      #
-      # This lists the organisation's packages instead and reclaims the state
-      # packages whose environment part starts with the Azure prefix. It skips
-      # `radtest-aws-` names, which belong to AWS. Every environment the suite
-      # creates starts with `radtest-`, so a package for any other environment
-      # name is not the suite's: neither this sweep nor the final gate in
-      # reset-fixture selects it. Cleanup exists to return the fixture to a
-      # pristine baseline and no run shares it, so there is no live state to
-      # preserve; the age threshold is only here so a sweep cannot delete state
-      # out from under a run that is still going.
-      #
-      # It is deliberately not gated on the Radius application delete
-      # succeeding, because that delete failing is one of the ways state is
-      # orphaned in the first place.
-      - name: Purge orphaned GHCR deployment state
-        id: ghcr-state-cleanup
-        if: always() && steps.app-token.outcome == 'success'
-        env:
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
-          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
-          FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
-          source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
-          packages="$RUNNER_TEMP/orphan-state-packages.json"
-          orphans="$RUNNER_TEMP/orphan-state-orphans.json"
-
-          # Matches the package name the deploy workflow writes for this
-          # repository, whose shape the selector below re-checks in full.
-          repository_name="${FIXTURE_REPOSITORY##*/}"
-          package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"
-          GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --paginate --slurp \
-            "orgs/$FIXTURE_OWNER/packages?package_type=container" >"$packages"
-
-          node --input-type=module - \
-            "$packages" "$package_prefix" "$cutoff" "$orphans" <<'NODE'
-          import { readFile, writeFile } from "node:fs/promises";
-          const [packagesFile, prefix, cutoff, outputFile] = process.argv.slice(2);
-          const { selectStaleStatePackages } = await import(
-            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
-          );
-          const packages = JSON.parse(await readFile(packagesFile, "utf8"));
-          await writeFile(
-            outputFile,
-            JSON.stringify(selectStaleStatePackages(packages, prefix, cutoff))
-          );
-          NODE
-
-          deleted=0
-          failures=()
-          while read -r package_name; do
-            [[ -n "$package_name" ]] || continue
-            package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
-            package="$RUNNER_TEMP/orphan-state-$package_name.json"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
-              if grep -q "HTTP 404" "$package.stderr"; then
-                continue
-              fi
-              failures+=("inspect orphaned GHCR package $package_name")
-              continue
-            fi
-            visibility="$(jq -r '.visibility // ""' "$package")"
-            linked_repository="$(jq -r '.repository.full_name // ""' "$package")"
-            if [[ "$visibility" != "private" && "$visibility" != "internal" ]]; then
-              failures+=("refuse GHCR package $package_name with visibility ${visibility:-unknown}")
-              continue
-            fi
-            if [[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]; then
-              failures+=("refuse GHCR package $package_name linked to ${linked_repository:-no repository}")
-              continue
-            fi
-            delete_stderr="$package.stderr"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
-              ! grep -q "HTTP 404" "$delete_stderr"; then
-              cleanup_fail_if_terminal "$delete_stderr" "Deleting orphaned GHCR package $package_name" \
-                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
-              failures+=("delete orphaned GHCR package $package_name")
-              continue
-            fi
-            absent=0
-            verification_failed=0
-            for _ in {1..6}; do
-              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
-                sleep 2
-                continue
-              fi
-              if grep -q "HTTP 404" "$package.stderr"; then
-                absent=1
-                break
-              fi
-              failures+=("verify deletion of orphaned GHCR package $package_name")
-              verification_failed=1
-              break
-            done
-            if (( absent == 0 && verification_failed == 0 )); then
-              failures+=("orphaned GHCR package $package_name is still readable after deletion")
-              continue
-            fi
-            if (( verification_failed == 1 )); then
-              continue
-            fi
-            deleted=$((deleted + 1))
-          done < <(jq -r '.[]' "$orphans")
-
-          echo "- Orphaned GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
-          if (( ${#failures[@]} > 0 )); then
-            printf 'Orphaned GHCR state cleanup failures:\n' >&2
-            printf '  - %s\n' "${failures[@]}" >&2
-            exit 1
-          fi
-
       # Deleting the Radius application is what removes the workloads it
       # rendered, and when that fails nothing else looks at the cluster at all.
       # A leaked workload then survives indefinitely, and because a later run
@@ -1040,6 +920,127 @@ jobs:
           echo "- GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
           if (( ${#failures[@]} > 0 )); then
             printf 'GHCR state cleanup failures:\n' >&2
+            printf '  - %s\n' "${failures[@]}" >&2
+            exit 1
+          fi
+
+      # The step above can only reach a package it can name, and it names them
+      # by walking the fixture's environments. Once an environment is deleted -
+      # by the step below, by the suite's own teardown, or by hand - the twelve
+      # hex characters the package name ends in are unrecoverable, so the
+      # package becomes permanently invisible to every environment-driven sweep.
+      #
+      # This lists the organisation's packages instead and reclaims the state
+      # packages whose environment part starts with the Azure prefix. It skips
+      # `radtest-aws-` names, which belong to AWS. Every environment the suite
+      # creates starts with `radtest-`, so a package for any other environment
+      # name is not the suite's: neither this sweep nor the final gate in
+      # reset-fixture selects it. Cleanup exists to return the fixture to a
+      # pristine baseline and no run shares it, so there is no live state to
+      # preserve; the age threshold is only here so a sweep cannot delete state
+      # out from under a run that is still going.
+      #
+      # It is deliberately not gated on the Radius application delete
+      # succeeding, because that delete failing is one of the ways state is
+      # orphaned in the first place. It selects a package whose environment
+      # still exists too, so it waits for the cluster sweep, as the step above
+      # does.
+      - name: Purge orphaned GHCR deployment state
+        id: ghcr-state-cleanup
+        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success'
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
+          FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
+          source build/scripts/cloud-e2e-cleanup-lib.sh
+          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          packages="$RUNNER_TEMP/orphan-state-packages.json"
+          orphans="$RUNNER_TEMP/orphan-state-orphans.json"
+
+          # Matches the package name the deploy workflow writes for this
+          # repository, whose shape the selector below re-checks in full.
+          repository_name="${FIXTURE_REPOSITORY##*/}"
+          package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"
+          GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --paginate --slurp \
+            "orgs/$FIXTURE_OWNER/packages?package_type=container" >"$packages"
+
+          node --input-type=module - \
+            "$packages" "$package_prefix" "$cutoff" "$orphans" <<'NODE'
+          import { readFile, writeFile } from "node:fs/promises";
+          const [packagesFile, prefix, cutoff, outputFile] = process.argv.slice(2);
+          const { selectStaleStatePackages } = await import(
+            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
+          );
+          const packages = JSON.parse(await readFile(packagesFile, "utf8"));
+          await writeFile(
+            outputFile,
+            JSON.stringify(selectStaleStatePackages(packages, prefix, cutoff))
+          );
+          NODE
+
+          deleted=0
+          failures=()
+          while read -r package_name; do
+            [[ -n "$package_name" ]] || continue
+            package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
+            package="$RUNNER_TEMP/orphan-state-$package_name.json"
+            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
+              if grep -q "HTTP 404" "$package.stderr"; then
+                continue
+              fi
+              failures+=("inspect orphaned GHCR package $package_name")
+              continue
+            fi
+            visibility="$(jq -r '.visibility // ""' "$package")"
+            linked_repository="$(jq -r '.repository.full_name // ""' "$package")"
+            if [[ "$visibility" != "private" && "$visibility" != "internal" ]]; then
+              failures+=("refuse GHCR package $package_name with visibility ${visibility:-unknown}")
+              continue
+            fi
+            if [[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]; then
+              failures+=("refuse GHCR package $package_name linked to ${linked_repository:-no repository}")
+              continue
+            fi
+            delete_stderr="$package.stderr"
+            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
+              ! grep -q "HTTP 404" "$delete_stderr"; then
+              cleanup_fail_if_terminal "$delete_stderr" "Deleting orphaned GHCR package $package_name" \
+                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
+              failures+=("delete orphaned GHCR package $package_name")
+              continue
+            fi
+            absent=0
+            verification_failed=0
+            for _ in {1..6}; do
+              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
+                sleep 2
+                continue
+              fi
+              if grep -q "HTTP 404" "$package.stderr"; then
+                absent=1
+                break
+              fi
+              failures+=("verify deletion of orphaned GHCR package $package_name")
+              verification_failed=1
+              break
+            done
+            if (( absent == 0 && verification_failed == 0 )); then
+              failures+=("orphaned GHCR package $package_name is still readable after deletion")
+              continue
+            fi
+            if (( verification_failed == 1 )); then
+              continue
+            fi
+            deleted=$((deleted + 1))
+          done < <(jq -r '.[]' "$orphans")
+
+          echo "- Orphaned GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
+          if (( ${#failures[@]} > 0 )); then
+            printf 'Orphaned GHCR state cleanup failures:\n' >&2
             printf '  - %s\n' "${failures[@]}" >&2
             exit 1
           fi
