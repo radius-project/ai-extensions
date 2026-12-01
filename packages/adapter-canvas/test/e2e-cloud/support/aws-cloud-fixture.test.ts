@@ -655,6 +655,11 @@ function githubStubs(head: string): FakeCommandStub[] {
     { tool: "gh", match: ["repo", "clone"], respond: {} },
     {
       tool: "git",
+      match: ["cat-file", "-e", `${FIXTURE_AWS_BASELINE_SHA}^{commit}`],
+      respond: {}
+    },
+    {
+      tool: "git",
       match: ["reset", "--hard", FIXTURE_AWS_BASELINE_SHA],
       respond: {}
     },
@@ -760,6 +765,7 @@ describe("createAwsCloudFixture", () => {
       environmentNames: ["radtest-aws-run1-main", "radtest-aws-run1-second"]
     });
     expect(fake.commands.commandLines("git")).toEqual([
+      `cat-file -e ${FIXTURE_AWS_BASELINE_SHA}^{commit}`,
       `reset --hard ${FIXTURE_AWS_BASELINE_SHA}`
     ]);
     expect(w.events.filter((line) => line.startsWith("aws"))).toEqual([]);
