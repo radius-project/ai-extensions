@@ -109,22 +109,33 @@ describe("executeApplicationDelete", () => {
     }
   );
 
-  it("does not redispatch a timed-out request even with a retryable diagnostic", async () => {
-    const ports = fixture();
-    ports.runGh.mockResolvedValue({
-      code: 1,
-      stderr: "HTTP 404",
-      timedOut: true
-    });
-    await expect(
-      executeApplicationDelete(target, false, [dispatcher], ports)
-    ).resolves.toEqual({
-      kind: "dispatch-refused",
-      stderr: "HTTP 404"
-    });
-    expect(ports.runGh).toHaveBeenCalledTimes(1);
-    expect(ports.sleep).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    "does not redispatch after a timeout (fallback: %s)",
+    async (fallback) => {
+      const ports = fixture();
+      if (fallback) {
+        ports.readProcessEnv.mockReturnValue({ GH_TOKEN: "fixture" });
+        ports.runGh.mockResolvedValueOnce({
+          code: 1,
+          stderr: "HTTP 404: missing workflow scope"
+        });
+      }
+      ports.runGh.mockResolvedValue({
+        code: 1,
+        stderr: "HTTP 404",
+        timedOut: true
+      });
+      await expect(
+        executeApplicationDelete(target, false, [dispatcher], ports)
+      ).resolves.toEqual({
+        kind: "dispatch-indeterminate",
+        correlationId: "dep-fixture",
+        dispatchedAt: 123
+      });
+      expect(ports.runGh).toHaveBeenCalledTimes(fallback ? 2 : 1);
+      expect(ports.sleep).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([
     ["invalid ID", "!", target.application],
@@ -146,6 +157,40 @@ describe("executeApplicationDelete", () => {
       );
       expect(ports.syncWorkflows).toHaveBeenCalledBefore(ports.id);
       expect(ports.runGh).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["ID minimum minus one", "", target.application, false],
+    ["ID minimum", "a", target.application, true],
+    ["ID maximum", "a".repeat(64), target.application, true],
+    ["ID maximum plus one", "a".repeat(65), target.application, false],
+    ...[255, 256, 257].map(
+      (length) =>
+        [
+          `title length ${length}`,
+          "fixture",
+          "a".repeat(
+            length - "Radius - Delete dev [radius:v1 app=] dep-fixture".length
+          ),
+          length <= 256
+        ] as const
+    )
+  ] as const)(
+    "enforces %s before dispatch",
+    async (_label, id, application, allowed) => {
+      const ports = fixture();
+      ports.id.mockReturnValue(id);
+      const result = executeApplicationDelete(
+        { ...target, application },
+        false,
+        [dispatcher],
+        ports
+      );
+      if (allowed)
+        await expect(result).resolves.toMatchObject({ kind: "accepted" });
+      else await expect(result).rejects.toThrow("No workflow was dispatched.");
+      expect(ports.runGh).toHaveBeenCalledTimes(allowed ? 1 : 0);
     }
   );
 });

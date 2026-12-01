@@ -5,6 +5,7 @@ import type { DeploymentAbandonmentService } from "../services/deployment-abando
 import type { DeployRequestService } from "../services/deploy-request.js";
 import type { DeploymentRow } from "../services/deployment-resolver.js";
 import { prepareDeploymentCleanup } from "../services/deployment-cleanup-details.js";
+import { reconcileApplicationDelete } from "../services/application-delete-reconciliation.js";
 import {
   executeApplicationDelete,
   type EnvironmentDeploymentListing
@@ -648,6 +649,13 @@ export async function handleDeleteDeployment(
   };
   let reservation: DeploymentDispatchLease | null = null;
   let reservationOwner: CanvasState | null = null;
+  let dispatchMayHaveStarted = false;
+  const respondUnconfirmed = () =>
+    respond(504, {
+      dispatch: "unconfirmed",
+      error:
+        "The delete may have started, but Radius could not confirm it. Check the repository's Actions page before taking further action."
+    });
   const releaseReservation = (): void => {
     if (reservation && reservationOwner)
       dependencies.releaseDeploymentMutation(reservationOwner, reservation);
@@ -832,28 +840,59 @@ export async function handleDeleteDeployment(
       return;
     }
 
-    // A workflow run can become discoverable before it creates its GitHub
-    // deployment record. Retain a short lease in either case to close that
-    // publication gap; after it expires, resolveEnvDeployment is the durable
-    // cross-instance guard.
-    const reservationTimer = dependencies.setTimer(
-      releaseReservation,
-      dependencies.deployListTtlMs * 2
-    );
-    reservationTimer.unref?.();
-    // A delete is now in flight, so the cached listing is stale — drop it so the
-    // next poll reflects the "Deleting…" state immediately.
-    dependencies.deployListCache.invalidate(repo);
-    invalidateDeletedDeployment();
-    let runUrl = "";
-    try {
-      const runId = await dependencies.findWorkflowRun(
+    dispatchMayHaveStarted = true;
+    const retainPublicationGrace = () => {
+      // The workflow may not have published a deployment record yet.
+      dependencies
+        .setTimer(releaseReservation, dependencies.deployListTtlMs * 2)
+        .unref?.();
+    };
+    const findRun = () =>
+      dependencies.findWorkflowRun(
         repo,
         DELETE_APP_DISPATCHER_FILE,
         execution.dispatchedAt,
         null,
         execution.correlationId
       );
+    if (execution.kind === "dispatch-indeterminate") {
+      let runId: number | string | null;
+      try {
+        runId = await reconcileApplicationDelete(findRun);
+      } catch (error) {
+        dependencies.logError(
+          "[radius delete] Timed-out dispatch observation failed: " +
+            redactGhCredentials(
+              errorMessage(error),
+              dependencies.readProcessEnv()
+            ).slice(0, 2000)
+        );
+        runId = null;
+      } finally {
+        retainPublicationGrace();
+      }
+      if (!runId || reservation.expiresAt <= Date.now()) {
+        respondUnconfirmed();
+        return;
+      }
+      dependencies.deployListCache.invalidate(repo);
+      invalidateDeletedDeployment();
+      respond(200, {
+        success: true,
+        runUrl: `https://github.com/${repo}/actions/runs/${runId}`,
+        forced: force
+      });
+      return;
+    }
+
+    retainPublicationGrace();
+    // A delete is now in flight, so the cached listing is stale — drop it so the
+    // next poll reflects the "Deleting…" state immediately.
+    dependencies.deployListCache.invalidate(repo);
+    invalidateDeletedDeployment();
+    let runUrl = "";
+    try {
+      const runId = await findRun();
       if (runId)
         runUrl = "https://github.com/" + repo + "/actions/runs/" + runId;
     } catch (error) {
@@ -867,6 +906,11 @@ export async function handleDeleteDeployment(
     }
     respond(200, { success: true, runUrl, forced: force });
   } catch (e) {
+    if (dispatchMayHaveStarted) {
+      if (!response.headersSent) respondUnconfirmed();
+      else if (!response.writableEnded) response.end();
+      return;
+    }
     releaseReservation();
     respond(400, { error: errorMessage(e) });
   }

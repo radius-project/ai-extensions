@@ -169,6 +169,8 @@ function start(
       | "triggerDeployRepairHandoff"
       | "triggerDeployFailureNotice"
       | "listEnvDeployment"
+      | "findWorkflowRun"
+      | "setTimer"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -309,7 +311,7 @@ function start(
         "delete-application.yml",
         "delete-azure.yml"
       ],
-      findWorkflowRun: () => Promise.resolve(7),
+      findWorkflowRun: callbacks.findWorkflowRun ?? (() => Promise.resolve(7)),
       runGh: (args) => {
         dispatches.push(args);
         return Promise.resolve(
@@ -324,7 +326,7 @@ function start(
         );
       },
       readProcessEnv: () => processEnv,
-      setTimer: () => ({}),
+      setTimer: callbacks.setTimer ?? (() => ({})),
       probeDeleteConflict: (request) =>
         probeDeleteConflict(request, {
           resolveEnvDeployment,
@@ -2017,11 +2019,17 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(harness.state.deployStatus).toBe("complete");
   });
 
-  it("does not re-dispatch a delete whose first attempt timed out", async () => {
-    // End to end over a real socket: a timed-out dispatch may already have been
-    // accepted by GitHub, so the scope failure must surface instead of starting
-    // a second delete run under the machine-wide account.
-    const harness = start();
+  it("holds the lease for an unconfirmed delete without re-dispatching", async () => {
+    let expire: () => void = () => {
+      throw new Error("Grace timer not scheduled");
+    };
+    const harness = start({
+      findWorkflowRun: async () => null,
+      setTimer: (callback) => {
+        expire = callback;
+        return {};
+      }
+    });
     harness.environments.push("dev");
     harness.processEnv.GH_TOKEN = "injected";
     harness.timeOutDispatch();
@@ -2040,10 +2048,26 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       })
     );
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(504);
     expect(harness.dispatches).toHaveLength(1);
-    const body = (await response.json()) as { error: string };
-    expect(body.error).toContain('missing the "workflow" scope');
+    expect(await response.json()).toEqual({
+      dispatch: "unconfirmed",
+      error: expect.stringContaining("The delete may have started")
+    });
+    const request = JSON.stringify({
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    });
+    expect(
+      (await post(entry.baseUrl, "/api/delete-deployment", request)).status
+    ).toBe(409);
+    expect(harness.dispatches).toHaveLength(1);
+    expire();
+    expect(
+      (await post(entry.baseUrl, "/api/delete-deployment", request)).status
+    ).toBe(504);
+    expect(harness.dispatches).toHaveLength(2);
   });
 
   // The force path is destructive in a way the ordinary delete is not: it drops

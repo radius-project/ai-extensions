@@ -30,6 +30,11 @@ interface ApplicationDeleteExecutionPorts {
 type ApplicationDeleteExecutionResult =
   | { kind: "sync-refused"; branch: string }
   | { kind: "dispatch-refused"; stderr: string }
+  | {
+      kind: "dispatch-indeterminate";
+      dispatchedAt: number;
+      correlationId: string;
+    }
   | { kind: "accepted"; dispatchedAt: number; correlationId: string };
 
 function isDispatcher(path: string): boolean {
@@ -41,7 +46,7 @@ async function dispatchWithCredentialFallback(
   ports: ApplicationDeleteExecutionPorts
 ): Promise<DispatchResult> {
   const first = await ports.runGh(args);
-  if (first.code === 0) return first;
+  if (first.code === 0 || first.timedOut) return first;
   const env = ports.readProcessEnv();
   if (
     !shouldRetryWithKeyringCredential({
@@ -57,7 +62,7 @@ async function dispatchWithCredentialFallback(
   delete fallbackEnv.GH_TOKEN;
   delete fallbackEnv.GITHUB_TOKEN;
   const retry = await ports.runGh(args, 20000, fallbackEnv);
-  return retry.code === 0 ? retry : first;
+  return retry.code === 0 || retry.timedOut ? retry : first;
 }
 
 export async function executeApplicationDelete(
@@ -113,6 +118,8 @@ export async function executeApplicationDelete(
     await ports.sleep(delay);
     dispatch = await dispatchWithCredentialFallback(args, ports);
   }
+  if (dispatch.timedOut)
+    return { kind: "dispatch-indeterminate", dispatchedAt, correlationId };
   return dispatch.code === 0 ?
       { kind: "accepted", dispatchedAt, correlationId }
     : { kind: "dispatch-refused", stderr: dispatch.stderr };

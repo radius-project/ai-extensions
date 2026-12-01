@@ -79,6 +79,8 @@ Shared `application-delete-execution.ts` synchronizes and dispatches the existin
 
 Shared unit tests cover command arguments, retry and fallback ordering, synchronization refusal, timeout, and correlation validation. Existing Canvas route and loopback tests preserve the accepted-dispatch boundary, including invalidation before run discovery and success when no run URL can be recovered. The exact force-evidence identity and mutable workflow-ref gaps remain open.
 
+If application-delete dispatch times out, Canvas retains its mutation reservation while it searches for an exactly correlated run within a fixed budget. A confirmed run follows normal acceptance; an unconfirmed outcome warns that deletion may have started and directs the user to GitHub Actions. Neither the primary nor credential-fallback timeout triggers another dispatch. The existing publication grace follows reconciliation; it is not durable recovery.
+
 ## Current delivery and reuse limits
 
 **Observation and setup:** Stage 1 observation and its redaction closure are merged. Core/shared supply independent read-only callers. Setup/status/control tools use shared setup services without opening Canvas; all four internal setup/verification/rollback transports are replaced and obsolete setup endpoints are removed. Shared verification now requires host redaction and core credential rules before composing excerpts and saved evidence, closing the historical raw-verification gap. Only the HTTP adapter retains the legacy panel run-ID fallback.
