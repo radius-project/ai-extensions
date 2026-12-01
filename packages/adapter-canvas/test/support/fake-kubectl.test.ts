@@ -63,6 +63,17 @@ describe("FakeKubectl", () => {
     expect(listed(kubectl, "serviceaccounts")).toEqual([]);
   });
 
+  it("can list several kinds in reverse", () => {
+    const { kubectl } = cluster();
+    kubectl.reverseLists = true;
+
+    expect(listed(kubectl, "deployments,replicasets,pods")).toEqual([
+      "Pod/web-1-a",
+      "ReplicaSet/web-1",
+      "Deployment/web"
+    ]);
+  });
+
   it("answers a kind the server doesn't serve as kubectl does", () => {
     const { kubectl } = cluster();
 

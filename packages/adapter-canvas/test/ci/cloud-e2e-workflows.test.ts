@@ -1759,7 +1759,10 @@ describe("cloud-e2e-cleanup.yml", () => {
       const kube = clusterWithFixtureNamespace();
       addStaleWorkloads(kube, { deployment: true });
 
-      const result = await runSweep(kube);
+      // Owners still go first when the list comes back in another order.
+      const result = await runSweep(kube, (kubectl) => {
+        kubectl.reverseLists = true;
+      });
 
       expect(result.stderr).not.toMatch(/error|unbound/i);
       expect(result.status).toBe(0);
@@ -1768,8 +1771,8 @@ describe("cloud-e2e-cleanup.yml", () => {
       expect(result.deletes.map((args) => args[1])).toEqual([
         "deployment/web",
         "replicaset/web-7d9",
-        "pod/web-7d9-a",
-        "pod/web-7d9-b"
+        "pod/web-7d9-b",
+        "pod/web-7d9-a"
       ]);
       expect(kube.snapshot()).toEqual(["aks ServiceAccount default/default"]);
     });

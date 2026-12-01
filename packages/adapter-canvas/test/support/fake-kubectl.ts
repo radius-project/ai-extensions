@@ -94,6 +94,9 @@ export class FakeKubectl {
   /** Every call, in order, as its arguments. */
   readonly calls: string[][] = [];
   readonly failures: FakeKubectlFailure[] = [];
+  // kubectl's docs don't say how a list of several kinds is ordered, so a
+  // test can have it come back reversed.
+  reverseLists = false;
 
   constructor(
     readonly kube: FakeKubernetes,
@@ -134,9 +137,11 @@ export class FakeKubectl {
     if (flags.get("output") !== "json")
       throw new Error("fake kubectl lists only --output json");
     try {
-      return ok(
-        JSON.stringify(this.kube.list(this.cluster, resources.split(",")))
-      );
+      const list = this.kube.list(this.cluster, resources.split(",")) as {
+        items: unknown[];
+      };
+      if (this.reverseLists) list.items.reverse();
+      return ok(JSON.stringify(list));
     } catch (error) {
       return failed((error as Error).message);
     }
