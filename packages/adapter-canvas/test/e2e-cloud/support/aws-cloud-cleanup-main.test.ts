@@ -151,6 +151,39 @@ function dependencies(
 }
 
 describe("runAwsCleanup", () => {
+  it.each([undefined, "", "   "])(
+    "rejects a sweep with GH_PACKAGES_TOKEN=%j before any command runs",
+    async (token) => {
+      const { run, calls } = cli();
+      const { deps, log, summaries } = dependencies(
+        { ...ENV, GH_PACKAGES_TOKEN: token },
+        run
+      );
+
+      expect(await runAwsCleanup("sweep", deps)).toBe(1);
+      expect(calls).toEqual([]);
+      expect(summaries).toEqual([]);
+      expect(log).toEqual([
+        "::error::GH_PACKAGES_TOKEN is required before starting the cloud cleanup sweep. Nothing was changed."
+      ]);
+    }
+  );
+
+  it("still verifies cloud state without a package token", async () => {
+    const { run, calls } = cli();
+    const { deps } = dependencies(
+      { ...ENV, GH_PACKAGES_TOKEN: undefined },
+      run
+    );
+
+    expect(await runAwsCleanup("verify", deps)).toBe(0);
+
+    expect(calls.some((call) => call.command === "aws")).toBe(true);
+    expect(calls.some((call) => call.args.includes("repos/octo/fixture"))).toBe(
+      true
+    );
+  });
+
   it("sweeps and verifies an account with nothing to clean", async () => {
     const { run, calls } = cli();
     const sweep = dependencies(ENV, run);

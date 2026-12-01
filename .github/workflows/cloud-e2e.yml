@@ -106,6 +106,7 @@ jobs:
     permissions:
       contents: read # actions/checkout
       id-token: write # OIDC token exchanged for an Azure token by azure/login
+      packages: write # Create, read, and remove this run's GHCR state packages
     env:
       # Turns the suite on. Without it the journey skips rather than fails, so
       # an ordinary `pnpm test` is never broken by absent credentials.
@@ -306,12 +307,13 @@ jobs:
           AIEXT_CLOUD_E2E_FOREIGN_APP_NAME: ${{ vars.AIEXT_CLOUD_E2E_FOREIGN_APP_NAME }}
           AIEXT_CLOUD_E2E_ORPHAN_APP_NAME: ${{ vars.AIEXT_CLOUD_E2E_ORPHAN_APP_NAME }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          # Playwright captures and removes the private key from its environment
-          # before starting Canvas or any CLI child command. With the Copilot
-          # app host, the bot PAT also signs in to the app, because the app
-          # cannot renew the one-hour installation token.
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
-          GH_PACKAGES_USER: ${{ secrets.CLOUD_E2E_PACKAGES_USER }}
+          # Package access uses the workflow token, separately from the
+          # fixture-scoped App token above. The desktop host still needs a
+          # user credential with a Copilot entitlement for app sign-in only.
+          GH_PACKAGES_TOKEN: ${{ github.token }}
+          GH_PACKAGES_USER: ${{ github.actor }}
+          COPILOT_GITHUB_TOKEN: ${{ env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app' && secrets.GH_RAD_CI_BOT_PAT || '' }}
+          COPILOT_GITHUB_USER: ${{ env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app' && secrets.CLOUD_E2E_PACKAGES_USER || '' }}
           CLOUD_E2E_BOT_CLIENT_ID: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
           CLOUD_E2E_BOT_INSTALLATION_ID: ${{ steps.app-token.outputs.installation-id }}
           CLOUD_E2E_BOT_PRIVATE_KEY: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
