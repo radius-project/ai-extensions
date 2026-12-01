@@ -73,6 +73,12 @@ Core `application-delete-admission.ts` owns the current-deployment lookup decisi
 
 The two deployment reads remain independent. This slice does not change mutable workflow-ref dispatch, add a panel-free deletion entry point, move abandonment, or change environment deletion. Core unit tests exercise the policy without Canvas. The deployment loopback suite verifies that a stale selection does not synchronize workflows, dispatch, evict the cache, or retain the mutation reservation, and that positive preview evidence does not authorize force after the artifact changes.
 
+## Stage 6 application deletion execution
+
+Shared `application-delete-execution.ts` synchronizes and dispatches the existing application-delete workflow through injected ports. It owns dispatcher-specific synchronization refusal, dispatch arguments and correlation, registration and input-schema retries, and credential fallback without repeating a timed-out dispatch. Canvas adopts the service and retains admission, lease timers, response wording, view/cache invalidation, and best-effort run discovery after acceptance. No workflow templates, tool declarations, or environment deletion paths change.
+
+Shared unit tests cover command arguments, retry and fallback ordering, synchronization refusal, timeout, and correlation validation. Existing Canvas route and loopback tests preserve the accepted-dispatch boundary, including invalidation before run discovery and success when no run URL can be recovered. The exact force-evidence identity and mutable workflow-ref gaps remain open.
+
 ## Current delivery and reuse limits
 
 **Observation and setup:** Stage 1 observation and its redaction closure are merged. Core/shared supply independent read-only callers. Setup/status/control tools use shared setup services without opening Canvas; all four internal setup/verification/rollback transports are replaced and obsolete setup endpoints are removed. Shared verification now requires host redaction and core credential rules before composing excerpts and saved evidence, closing the historical raw-verification gap. Only the HTTP adapter retains the legacy panel run-ID fallback.
