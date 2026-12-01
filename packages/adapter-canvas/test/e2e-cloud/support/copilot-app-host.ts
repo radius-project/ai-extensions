@@ -63,6 +63,7 @@ export interface CopilotAppEnvironmentOptions {
   readonly azureConfigDir: string;
   /** Token of the account that signs in to the app and runs the agent. */
   readonly signInToken: string;
+  readonly signInUser: string;
   readonly packagesToken: string;
   readonly packagesUser: string;
 }
@@ -102,6 +103,7 @@ export function buildCopilotAppEnvironment(
     profileDir: options.profileDir,
     azureConfigDir: options.azureConfigDir,
     signInToken: options.signInToken,
+    signInUser: options.signInUser,
     packagesToken: options.packagesToken,
     packagesUser: options.packagesUser
   };
@@ -133,6 +135,7 @@ export function buildCopilotAppEnvironment(
       "credentials.json"
     ),
     COPILOT_GITHUB_TOKEN: options.signInToken,
+    COPILOT_GITHUB_USER: options.signInUser,
     GH_TOKEN: options.signInToken,
     GITHUB_TOKEN: options.signInToken,
     GH_PACKAGES_TOKEN: options.packagesToken,
@@ -145,7 +148,7 @@ export async function prepareCopilotAppGhAuth(
   run: typeof runCommand
 ): Promise<void> {
   const token = appEnv.GH_TOKEN?.trim();
-  const expectedLogin = appEnv.GH_PACKAGES_USER?.trim();
+  const expectedLogin = appEnv.COPILOT_GITHUB_USER?.trim();
   if (!token || !expectedLogin || !appEnv.GH_CONFIG_DIR?.trim())
     throw new Error(
       "Copilot app sign-in requires a token, an expected account, and an isolated GH_CONFIG_DIR."

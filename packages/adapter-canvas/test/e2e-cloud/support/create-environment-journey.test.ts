@@ -46,6 +46,61 @@ async function captureError(work: Promise<unknown>): Promise<Error> {
 }
 
 describe("evaluateCreateEnvironmentGate", () => {
+  it.each(["github-app", "gh-session"] as const)(
+    "enables desktop mode with separate sign-in credentials for %s",
+    (githubSignIn) => {
+      expect(
+        evaluateCreateEnvironmentGate({
+          cloudE2eFlag: "1",
+          ...PROVISIONED,
+          githubSignIn,
+          subscriptionId: "sub-1",
+          githubToken: "fixture-token",
+          canvasHost: "copilot-app",
+          copilotGithubToken: "desktop-token",
+          copilotGithubUser: "desktop-user"
+        })
+      ).toEqual({ enabled: true });
+    }
+  );
+
+  it.each(["copilotGithubToken", "copilotGithubUser"] as const)(
+    "fails desktop preflight for missing, empty or blank %s",
+    (field) => {
+      for (const value of [undefined, "", "   "]) {
+        expect(
+          evaluateCreateEnvironmentGate({
+            cloudE2eFlag: "1",
+            ...PROVISIONED,
+            subscriptionId: "sub-1",
+            githubToken: "fixture-token",
+            canvasHost: "copilot-app",
+            copilotGithubToken: "desktop-token",
+            copilotGithubUser: "desktop-user",
+            [field]: value
+          })
+        ).toEqual({
+          enabled: false,
+          disposition: "fail",
+          reason:
+            "COPILOT_GITHUB_TOKEN and COPILOT_GITHUB_USER are required for desktop sign-in before cloud fixture setup."
+        });
+      }
+    }
+  );
+
+  it("does not require desktop credentials for the harness", () => {
+    expect(
+      evaluateCreateEnvironmentGate({
+        cloudE2eFlag: "1",
+        ...PROVISIONED,
+        subscriptionId: "sub-1",
+        githubToken: "fixture-token",
+        canvasHost: "harness"
+      })
+    ).toEqual({ enabled: true });
+  });
+
   it("enables the journey once the flag, fixture, subscription, and token are all present", () => {
     expect(
       evaluateCreateEnvironmentGate({

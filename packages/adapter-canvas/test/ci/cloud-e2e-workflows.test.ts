@@ -606,7 +606,7 @@ ${remove}
 
   it("isolates package credentials while using OIDC and an installation token", async () => {
     // Azure and repository access credentials are minted per run and expire
-    // with it. The App signing key and package PAT remain masked secrets.
+    // with it. Package access uses the workflow token, not a stored PAT.
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const used = steps(workflow.jobs?.["cloud-e2e"]).map((step) => step.uses);
     expect(used.some((use) => use?.startsWith("azure/login@"))).toBe(true);
@@ -633,11 +633,38 @@ ${remove}
       CLOUD_E2E_BOT_INSTALLATION_ID:
         "${{ steps.app-token.outputs.installation-id }}",
       CLOUD_E2E_BOT_PRIVATE_KEY: "${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}",
-      GH_PACKAGES_TOKEN: "${{ secrets.GH_RAD_CI_BOT_PAT }}",
-      GH_PACKAGES_USER: "${{ secrets.CLOUD_E2E_PACKAGES_USER }}"
+      GH_PACKAGES_TOKEN: "${{ github.token }}",
+      GH_PACKAGES_USER: "${{ github.actor }}"
     });
     expect(run?.env?.GH_TOKEN).toBe("${{ steps.app-token.outputs.token }}");
-    expect(workflow.jobs?.["cloud-e2e"]?.permissions?.packages).toBeUndefined();
+    expect(workflow.jobs?.["cloud-e2e"]?.permissions?.packages).toBe("write");
+    expect(run?.env?.GITHUB_TOKEN).toBeUndefined();
+    expect(run?.env?.GITHUB_ACTOR).toBeUndefined();
+    expect(run?.env?.COPILOT_GITHUB_TOKEN).toBe(
+      "${{ env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app' && secrets.GH_RAD_CI_BOT_PAT || '' }}"
+    );
+    expect(run?.env?.COPILOT_GITHUB_USER).toBe(
+      "${{ env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app' && secrets.CLOUD_E2E_PACKAGES_USER || '' }}"
+    );
+  });
+
+  it("grants package writes only to cleanup jobs that delete packages", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const packageSteps = Object.values(workflow.jobs ?? {})
+      .flatMap(steps)
+      .filter((step) => step.env?.GH_PACKAGES_TOKEN);
+    expect(packageSteps).toHaveLength(4);
+    for (const step of packageSteps)
+      expect(step.env?.GH_PACKAGES_TOKEN).toBe("${{ github.token }}");
+    for (const [name, job] of Object.entries(workflow.jobs ?? {})) {
+      const permission =
+        name === "purge-azure" || name === "purge-aws" ? "write"
+        : name === "reset-fixture" ? "read"
+        : undefined;
+      expect(job.permissions?.packages, name).toBe(permission);
+      for (const step of steps(job))
+        expect(step.env?.GITHUB_TOKEN).toBeUndefined();
+    }
   });
 
   it("inherits the fixture-scoped App grants so actions variables remain available", async () => {
@@ -1112,9 +1139,13 @@ describe("cloud-e2e.yml AWS steps", () => {
         "${{ steps.aws-app-token.outputs.installation-id }}",
       CLOUD_E2E_BOT_CLIENT_ID: "${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}",
       CLOUD_E2E_BOT_PRIVATE_KEY: "${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}",
-      GH_PACKAGES_TOKEN: "${{ secrets.GH_RAD_CI_BOT_PAT }}",
-      GH_PACKAGES_USER: "${{ secrets.CLOUD_E2E_PACKAGES_USER }}"
+      GH_PACKAGES_TOKEN: "${{ github.token }}",
+      GH_PACKAGES_USER: "${{ github.actor }}"
     });
+    // Nothing in the AWS suite reads the bot PAT, and the AWS journey runs
+    // only on the harness host, so it needs no desktop sign-in.
+    expect(JSON.stringify(run?.env)).not.toContain("GH_RAD_CI_BOT_PAT");
+    expect(run?.env?.COPILOT_GITHUB_TOKEN).toBeUndefined();
     for (const name of AWS_JOURNEY_VARIABLES)
       expect(run?.env?.[name]).toBe(`\${{ vars.${name} }}`);
     expect(run?.["continue-on-error"]).toBeUndefined();
@@ -1648,9 +1679,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(stateCleanup?.if).toContain(
       "steps.radius-app-cleanup.outcome == 'success'"
     );
-    expect(stateCleanup?.env?.GH_PACKAGES_TOKEN).toBe(
-      "${{ secrets.GH_RAD_CI_BOT_PAT }}"
-    );
+    expect(stateCleanup?.env?.GH_PACKAGES_TOKEN).toBe("${{ github.token }}");
     expect(script).toContain("stateRegistryForEnvironment");
     expect(script).toContain(
       '[[ "$visibility" != "private" && "$visibility" != "internal" ]]'
@@ -1680,9 +1709,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(orphanCleanup?.if).not.toContain("steps.radius-app-cleanup");
     // Enumerating environments is what made orphaned state unreachable.
     expect(script).not.toContain("environments");
-    expect(orphanCleanup?.env?.GH_PACKAGES_TOKEN).toBe(
-      "${{ secrets.GH_RAD_CI_BOT_PAT }}"
-    );
+    expect(orphanCleanup?.env?.GH_PACKAGES_TOKEN).toBe("${{ github.token }}");
     expect(script).toContain("selectStaleStatePackages");
     expect(script).toContain(
       'package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"'
@@ -2415,7 +2442,8 @@ describe("cloud-e2e-cleanup.yml purge-aws", () => {
     expect(job.environment).toBeUndefined();
     expect(job.permissions).toEqual({
       contents: "read",
-      "id-token": "write"
+      "id-token": "write",
+      packages: "write"
     });
     const login = steps(job).find((step) => step.id === "aws-login");
     expect(login?.uses).toMatch(
@@ -2490,7 +2518,7 @@ describe("cloud-e2e-cleanup.yml purge-aws", () => {
     // renews the token with the App's own credentials.
     expect(sweep?.env).toEqual({
       GH_TOKEN: "${{ steps.app-token.outputs.token }}",
-      GH_PACKAGES_TOKEN: "${{ secrets.GH_RAD_CI_BOT_PAT }}",
+      GH_PACKAGES_TOKEN: "${{ github.token }}",
       CLOUD_E2E_BOT_CLIENT_ID: "${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}",
       CLOUD_E2E_BOT_PRIVATE_KEY: "${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}",
       CLOUD_E2E_BOT_INSTALLATION_ID:
