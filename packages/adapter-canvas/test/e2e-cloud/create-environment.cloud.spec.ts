@@ -250,9 +250,6 @@ const gate = evaluateCreateEnvironmentGate({
   unprovisionedReason: describeUnprovisionedFixtureRepository(),
   subscriptionId,
   githubToken,
-  canvasHost: cloudCanvasHost,
-  copilotGithubToken: process.env.COPILOT_GITHUB_TOKEN,
-  copilotGithubUser: process.env.COPILOT_GITHUB_USER,
   githubAppClientId: githubAppTokenConfig?.clientId,
   githubAppPrivateKey: githubAppTokenConfig?.privateKey
 });

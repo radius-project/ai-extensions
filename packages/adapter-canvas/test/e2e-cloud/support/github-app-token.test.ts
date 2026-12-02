@@ -257,12 +257,10 @@ describe("mintGitHubAppToken", () => {
     ).rejects.toThrow(/no (?:token|usable unexpired token)/);
   });
 
-  it("refreshes fixture tokens without changing package credentials", async () => {
+  it("updates both token variables only after minting succeeds", async () => {
     const env: NodeJS.ProcessEnv = {
       GH_TOKEN: "old",
-      GITHUB_TOKEN: "old",
-      GH_PACKAGES_TOKEN: "workflow-token",
-      GH_PACKAGES_USER: "workflow-actor"
+      GITHUB_TOKEN: "old"
     };
 
     await refreshProcessGitHubToken(
@@ -278,8 +276,6 @@ describe("mintGitHubAppToken", () => {
 
     expect(env.GH_TOKEN).toBe("ghs_refreshed");
     expect(env.GITHUB_TOKEN).toBe("ghs_refreshed");
-    expect(env.GH_PACKAGES_TOKEN).toBe("workflow-token");
-    expect(env.GH_PACKAGES_USER).toBe("workflow-actor");
   });
 
   it("preserves both token variables when minting fails", async () => {
