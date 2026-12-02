@@ -692,6 +692,7 @@ describe("P0-C built Radius extension artifact", () => {
       "skills/radius-app-bicep/scripts/app-model-staging.mjs",
       "skills/radius-app-bicep/scripts/validate-bicep.mjs",
       "skills/radius-app-bicep/scripts/bicep-security-rules.mjs",
+      "skills/radius-app-bicep/scripts/prepare-ghcr-bicep.mjs",
       "skills/radius-report-issue/SKILL.md",
       "skills/radius-report-issue/references/bug-report.md"
     ];
@@ -817,8 +818,10 @@ describe("P0-C built Radius extension artifact", () => {
         join(REPO_ROOT, "extensions", "radius").length + 1
       );
       if (
-        relative.replaceAll("\\", "/") ===
-        "skills/radius-app-bicep/scripts/show-radius-type.mjs"
+        [
+          "skills/radius-app-bicep/scripts/show-radius-type.mjs",
+          "skills/radius-app-bicep/scripts/prepare-ghcr-bicep.mjs"
+        ].includes(relative.replaceAll("\\", "/"))
       ) {
         continue;
       }

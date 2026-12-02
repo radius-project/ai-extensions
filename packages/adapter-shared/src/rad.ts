@@ -57,9 +57,27 @@ import {
   radiusExtensionRefForRelease,
   radiusVersionFromExtensionRef
 } from "./rad-release.js";
+import {
+  DOWNLOAD_WAIT_MS,
+  MANAGED_RAD_BIN,
+  MANAGED_BICEP_PATH,
+  ensureManagedBicep,
+  isExecutableFile,
+  tryAcquireLock
+} from "./managed-bicep.js";
+export {
+  MANAGED_RAD_BIN,
+  MANAGED_BICEP_PATH,
+  ensureManagedBicep,
+  tryAcquireLock
+};
+export type {
+  SpawnRadRunner,
+  EnsureManagedBicepOptions
+} from "./managed-bicep.js";
 import { RADIUS_RELEASE_TAG } from "./radius-release.js";
 import { isNonFileExtensionReference } from "./bicep-extension-reference.js";
-import { readBicepConfigJsonc } from "./bicep-config-jsonc.js";
+import { modelUsesGhcr, readBicepConfigJsonc } from "./bicep-config-jsonc.js";
 
 export {
   isRadProcessExitUnconfirmed,
@@ -90,27 +108,6 @@ interface SpawnManagedRadOptions extends SpawnRadOptions {
   log?: Logger;
   prepareSpawn?: () => Promise<void>;
   beforeSpawn?: () => void;
-}
-
-/**
- * The process-runner signature `ensureManagedBicep`'s `run` DI seam expects.
- * The resolved value is intentionally unobserved by every caller — only a
- * rejection is ever inspected — so it is typed `Promise<unknown>` rather than
- * `Promise<ProcessResult>`, which also lets tests substitute a fake that
- * resolves with whatever placeholder value is convenient.
- */
-export type SpawnRadRunner = (
-  radPath: string,
-  args: string[],
-  options: SpawnRadOptions
-) => Promise<unknown>;
-
-/** Options for {@link ensureManagedBicep}. */
-export interface EnsureManagedBicepOptions {
-  log?: Logger;
-  timeout?: number;
-  bicepPath?: string;
-  run?: SpawnRadRunner;
 }
 
 /** A GitHub release asset, as returned by the releases API. */
@@ -217,10 +214,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isErrnoException(value: unknown): value is NodeJS.ErrnoException {
-  return value instanceof Error && "code" in value;
-}
-
 // Pulls the most useful message out of a rejected managed-rad invocation,
 // preferring stderr, then stdout (rad prints BCP* errors there), then the
 // error's own message.
@@ -239,15 +232,7 @@ const EXE = IS_WIN ? ".exe" : "";
 const PINNED_RELEASE_API = `https://api.github.com/repos/radius-project/radius/releases/tags/${RADIUS_RELEASE_TAG}`;
 // Stable extension-owned location. This intentionally does not use PATH or the
 // official ~/.rad/bin install, so automatic updates never replace a user's CLI.
-export const MANAGED_RAD_BIN = path.join(
-  os.homedir(),
-  ".radius",
-  "ai-extensions",
-  "bin"
-);
 export const MANAGED_RAD_PATH = path.join(MANAGED_RAD_BIN, `rad${EXE}`);
-export const MANAGED_BICEP_PATH = path.join(MANAGED_RAD_BIN, `bicep${EXE}`);
-
 export function managedBicepEnv(
   env: NodeJS.ProcessEnv = {},
   bicepPath: string = MANAGED_BICEP_PATH
@@ -268,8 +253,6 @@ export const MODELED_APP_GRAPH_FLAGS: readonly string[] = Object.freeze([
 // Serializes concurrent toolchain preparation so only one download runs.
 let ensurePromise: Promise<string> | null = null;
 let cachedRadPath: string | null = null;
-const ensureBicepPromises = new Map<string, Promise<string>>();
-
 function noop(): void {}
 
 // Maps Node's platform/arch onto the GitHub release asset naming used by rad
@@ -307,75 +290,6 @@ export function releaseAsset(
   return `rad_${osName}_${arch}${platform === "win32" ? ".exe" : ""}`;
 }
 
-function isExecutableFile(p: string): boolean {
-  try {
-    return fs.statSync(p).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function isCompletedBicepFile(p: string): boolean {
-  try {
-    const stat = fs.statSync(p);
-    return (
-      stat.isFile() && stat.size > 0 && (IS_WIN || (stat.mode & 0o111) !== 0)
-    );
-  } catch {
-    return false;
-  }
-}
-
-// A lock older than this is treated as abandoned (owning process crashed) and
-// reaped so a dead download can never wedge future ones.
-const LOCK_STALE_MS = 5 * 60 * 1000;
-// Longest a waiter blocks for a peer process's in-flight download to publish.
-const DOWNLOAD_WAIT_MS = 120000;
-
-/**
- * tryAcquireLock - best-effort cross-process lock via an exclusive file create.
- * Returns a release() function on success, or null if another process holds a
- * fresh lock. A stale lock (mtime older than LOCK_STALE_MS) is reaped and the
- * acquisition retried once. Exported for deterministic unit testing.
- *
- * Correctness does not depend on this lock: it only avoids a redundant ~70MB
- * download when two processes cold-start at the same instant. The atomic
- * temp->rename publish in downloadRad keeps concurrent writers safe on its own.
- */
-export function tryAcquireLock(lockPath: string): (() => void) | null {
-  const write = (): (() => void) => {
-    const fd = fs.openSync(lockPath, "wx");
-    try {
-      fs.writeSync(fd, String(process.pid));
-    } finally {
-      fs.closeSync(fd);
-    }
-    return () => {
-      try {
-        fs.rmSync(lockPath, { force: true });
-      } catch {
-        /* best-effort */
-      }
-    };
-  };
-  try {
-    return write();
-  } catch (err) {
-    if (!isErrnoException(err) || err.code !== "EEXIST") throw err;
-    // Someone holds it. Reap it only if it is stale, then retry the create.
-    try {
-      const age = Date.now() - fs.statSync(lockPath).mtimeMs;
-      if (age > LOCK_STALE_MS) {
-        fs.rmSync(lockPath, { force: true });
-        return write();
-      }
-    } catch {
-      /* lost the reap/retry race — treat as held */
-    }
-    return null;
-  }
-}
-
 // Polls until `file` exists (a peer finished its download) or the timeout
 // elapses. Returns whether the file is present at the end.
 async function waitForFile(
@@ -389,24 +303,6 @@ async function waitForFile(
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   return isExecutableFile(file);
-}
-
-type BicepDownloadWaitResult = "complete" | "available" | "timeout";
-
-async function waitForBicepDownload(
-  file: string,
-  lockPath: string,
-  timeoutMs: number,
-  intervalMs = 500
-): Promise<BicepDownloadWaitResult> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!isExecutableFile(lockPath)) {
-      return isCompletedBicepFile(file) ? "complete" : "available";
-    }
-    await new Promise((r) => setTimeout(r, intervalMs));
-  }
-  return "timeout";
 }
 
 /**
@@ -896,108 +792,6 @@ export function ensureRadBinary({
 }
 
 /**
- * ensureManagedBicep - install the Bicep CLI beside the extension-managed rad
- * binary using `rad bicep download`. Concurrent callers preparing the same path
- * share one operation, and a successful command is accepted only when it
- * created the expected executable.
- */
-export function ensureManagedBicep(
-  radPath: string,
-  {
-    log = noop,
-    timeout = 120000,
-    bicepPath = MANAGED_BICEP_PATH,
-    run = spawnRad
-  }: EnsureManagedBicepOptions = {}
-): Promise<string> {
-  const lockPath = `${bicepPath}.download.lock`;
-  if (!isExecutableFile(lockPath) && isCompletedBicepFile(bicepPath)) {
-    return Promise.resolve(bicepPath);
-  }
-
-  const pending = ensureBicepPromises.get(bicepPath);
-  if (pending) return pending;
-
-  const preparation = (async (): Promise<string> => {
-    fs.mkdirSync(path.dirname(bicepPath), { recursive: true });
-    let lockWasPresent = isExecutableFile(lockPath);
-    let release = tryAcquireLock(lockPath);
-    while (!release) {
-      log("Another process is downloading the managed Bicep CLI; waiting...");
-      const result = await waitForBicepDownload(
-        bicepPath,
-        lockPath,
-        DOWNLOAD_WAIT_MS
-      );
-      if (result === "complete") return bicepPath;
-      if (result === "timeout") {
-        throw new Error(
-          `Timed out waiting for another process to create ${bicepPath}`
-        );
-      }
-      lockWasPresent = false;
-      release = tryAcquireLock(lockPath);
-    }
-
-    let tmp = "";
-    try {
-      if (!lockWasPresent && isCompletedBicepFile(bicepPath)) return bicepPath;
-      tmp = `${bicepPath}.${process.pid}.${crypto.randomUUID()}.download`;
-      // Radius requires a BICEP override to exist before its download command
-      // will accept the destination. Download to a unique temporary file so a
-      // stale-lock takeover can never expose partial bytes at the managed path.
-      fs.closeSync(fs.openSync(tmp, "wx"));
-      log(`Downloading Bicep to ${bicepPath}...`);
-      await run(radPath, ["bicep", "download"], {
-        cwd: path.dirname(bicepPath),
-        env: managedBicepEnv({}, tmp),
-        timeout,
-        label: "rad bicep download"
-      });
-      if (!IS_WIN && isExecutableFile(tmp)) {
-        try {
-          fs.chmodSync(tmp, 0o755);
-        } catch {
-          /* validated below */
-        }
-      }
-      if (!isCompletedBicepFile(tmp)) {
-        throw new Error(
-          `rad bicep download completed without creating ${bicepPath}`
-        );
-      }
-
-      if (IS_WIN && isExecutableFile(bicepPath)) {
-        fs.rmSync(bicepPath, { force: true });
-      }
-      fs.renameSync(tmp, bicepPath);
-      tmp = "";
-      log(`Installed Bicep CLI to ${bicepPath}`);
-      return bicepPath;
-    } finally {
-      if (tmp) {
-        try {
-          fs.rmSync(tmp, { force: true });
-        } catch {
-          /* best-effort */
-        }
-      }
-      release();
-    }
-  })();
-
-  ensureBicepPromises.set(bicepPath, preparation);
-  preparation
-    .catch(() => {})
-    .finally(() => {
-      if (ensureBicepPromises.get(bicepPath) === preparation) {
-        ensureBicepPromises.delete(bicepPath);
-      }
-    });
-  return preparation;
-}
-
-/**
  * spawnManagedRad - resolve `rad` from RADIUS_RAD_BINARY or the extension-owned
  * ~/.radius/ai-extensions/bin/rad[.exe] path (never PATH or ~/.rad/bin), then
  * run it with BICEP pinned to ~/.radius/ai-extensions/bin/bicep[.exe].
@@ -1199,7 +993,11 @@ export async function runRadAppGraph(
     }
   }
   const radPath = providedRadPath || (await resolveRadForGraph({ log }));
-  await ensureManagedBicep(radPath, { log, timeout });
+  await ensureManagedBicep(radPath, {
+    log,
+    timeout,
+    requireOci: modelUsesGhcr(bicepFilePath)
+  });
   // Resolve to an absolute path: rad runs from a temp cwd, so a relative arg
   // would no longer point at the file.
   const absoluteBicep = path.resolve(bicepFilePath);

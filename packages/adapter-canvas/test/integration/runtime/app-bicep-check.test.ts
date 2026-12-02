@@ -352,6 +352,44 @@ function runChecker(directory: string, env: NodeJS.ProcessEnv, appSource = "") {
   });
 }
 
+test.skipIf(process.platform === "win32")(
+  "reconciles an existing 0.42.1 compiler before both GHCR checker processes",
+  () => {
+    const directory = temporaryDirectory();
+    fakeBicep(directory, sarif([]), 0);
+    const bin = path.join(directory, ".radius", "ai-extensions", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const bicep = path.join(bin, "bicep");
+    fs.writeFileSync(
+      bicep,
+      "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'Bicep CLI version 0.42.1 (old)'\n",
+      { mode: 0o755 }
+    );
+    const replacement = `#!/bin/sh
+if [ "$1" = --version ]; then echo 'Bicep CLI version 0.46.1 (new)'; exit 0; fi
+exec "${process.execPath}" "$@"
+`;
+    fs.writeFileSync(path.join(bin, "replacement"), replacement);
+    fs.writeFileSync(
+      path.join(bin, "rad"),
+      '#!/bin/sh\nset -eu\n[ "$1 $2" = "bicep download" ]\ncp "$(dirname "$0")/replacement" "$BICEP"\n',
+      { mode: 0o755 }
+    );
+    writeBicepConfig(directory, {
+      extensions: {
+        radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
+      }
+    });
+    const result = runChecker(directory, {
+      HOME: directory,
+      USERPROFILE: directory,
+      RADIUS_RAD_BINARY: ""
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(bicep, "utf8"), replacement);
+  }
+);
+
 // Runs the checker against files that are already in place, for the cases that
 // make the directory unwritable: runChecker rewrites app.bicep on every call,
 // which the lock would block before the checker ever started.
@@ -1950,6 +1988,28 @@ test("fails closed when Bicep diagnostics are not valid SARIF", () => {
 
   assert.equal(result.status, 2);
   assert.equal(result.stderr, "warning: boom\n");
+});
+
+test("reads SARIF after the native OCI feature notice without discarding other text", () => {
+  const directory = temporaryDirectory();
+  const notice =
+    "WARNING: The following experimental Bicep features have been enabled: OCI registry support. Experimental features should be enabled for testing purposes only, as there are no guarantees about the quality or stability of these features. Do not enable these settings for any production usage, or your production environment may be subject to breaking.";
+  const findings = sarif([
+    { level: "error", ruleId: "BCP192", message: { text: "restore failed" } }
+  ]);
+  const result = runChecker(
+    directory,
+    fakeBicep(directory, `${notice}\r\n${findings}`, 1)
+  );
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(notice));
+  assert.match(result.stderr, /error BCP192: restore failed/u);
+  const unexpected = runChecker(
+    directory,
+    fakeBicep(directory, `${notice}\nother output\n${sarif([])}`, 0)
+  );
+  assert.equal(unexpected.status, 2);
+  assert.match(unexpected.stderr, /other output/u);
 });
 
 test("accepts a SARIF run with omitted results", () => {
@@ -5386,7 +5446,7 @@ describe("security rules", () => {
       assert.match(
         result.stderr,
         new RegExp(
-          `error checker-unavailable: whether the Bicep security rules run could not be established: ${escapeRegExp(config)}: ELOOP`,
+          `error checker-unavailable: could not prepare the managed Bicep compiler: ELOOP: .*${escapeRegExp(config)}`,
           "u"
         )
       );

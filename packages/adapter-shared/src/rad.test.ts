@@ -1604,6 +1604,46 @@ describe("runRadAppGraph artifact completion", () => {
     });
   }, 10000);
 
+  it.skipIf(process.platform === "win32")(
+    "upgrades an existing 0.42.1 compiler before running a GHCR graph",
+    async () => {
+      const app = path.join(binDir, "app.bicep");
+      const rad = path.join(binDir, "rad");
+      fs.writeFileSync(app, "extension radius");
+      fs.writeFileSync(
+        path.join(binDir, "bicepconfig.json"),
+        JSON.stringify({
+          extensions: {
+            radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
+          }
+        })
+      );
+      fs.writeFileSync(
+        MANAGED_BICEP_PATH,
+        "#!/bin/sh\necho 'Bicep CLI version 0.42.1 (old)'\n"
+      );
+      fs.writeFileSync(
+        rad,
+        `#!/bin/sh
+set -eu
+case "$1 $2" in
+  'bicep download')
+    test -f "${MANAGED_BICEP_PATH}.download.lock"
+    printf '%s\\n' '#!/bin/sh' 'echo "Bicep CLI version 0.46.1 (new)"' > "$BICEP" ;;
+  'app graph')
+    test "$("$BICEP" --version)" = 'Bicep CLI version 0.46.1 (new)'
+    echo '{"resources":[]}' > app-graph.json ;;
+  *) exit 1 ;;
+esac
+`,
+        { mode: 0o755 }
+      );
+      await expect(runRadAppGraph(app, { radPath: rad })).resolves.toEqual({
+        resources: []
+      });
+    }
+  );
+
   it("preserves a non-zero exit and diagnostics written after a valid artifact", async () => {
     process.env.FAKE_RAD_SCENARIO = "failure";
     const bicepFile = path.join(binDir, "app.bicep");

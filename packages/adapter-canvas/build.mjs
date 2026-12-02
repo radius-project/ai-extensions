@@ -258,14 +258,13 @@ async function assembleDist(bundleInputs) {
     JSON.parse(readFileSync(distPackage, "utf8")).version
   );
   const resolverBuild = await esbuild.build({
-    entryPoints: [radiusTypeResolver],
-    outfile: join(
-      distDir,
-      "skills",
-      "radius-app-bicep",
-      "scripts",
-      "show-radius-type.mjs"
-    ),
+    entryPoints: [
+      radiusTypeResolver,
+      join(dirname(radiusTypeResolver), "prepare-ghcr-bicep.mjs")
+    ],
+    outExtension: { ".js": ".mjs" },
+    mainFields: ["module", "main"],
+    outdir: join(distDir, "skills", "radius-app-bicep", "scripts"),
     bundle: true,
     format: "esm",
     platform: "node",
