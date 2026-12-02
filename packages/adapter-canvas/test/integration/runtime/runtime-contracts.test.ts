@@ -1,5 +1,6 @@
 import { redactCredentials, type DeploymentState } from "@radius-project/core";
 import { RadProcessExitUnconfirmedError } from "@radius-project/adapter-shared";
+import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import {
   afterEach,
@@ -18,6 +19,7 @@ import {
 } from "@radius-project/core";
 import { collectWorkflowFailure } from "@radius-project/core";
 import { hashAppBicep } from "../../../src/app-bicep-hash.js";
+import { AUTHORING_REVISION_POLL_MS } from "../../../src/runtime/model-authoring-owner.js";
 import type { RadiusExtension } from "../../../src/runtime/create-radius-extension.js";
 import type {
   ProcessDependencies,
@@ -1450,7 +1452,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
     await harness.extension.shutdown("test");
   });
 
-  it("deduplicates missing-model delivery across canvas states without rediscovering the workspace on every poll", async () => {
+  it("deduplicates missing-model delivery across canvas states with unchanged source", async () => {
     const harness = await createRuntimeSdkHarness({
       headCommits: { "workspace:/workspace": "saved-source" },
       workspaceTreeByRepoBranch: {
@@ -1481,9 +1483,6 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
     }
 
     expect(harness.session.send).toHaveBeenCalledTimes(1);
-    expect(
-      harness.deps.workspace.detectWorkspaceContext
-    ).toHaveBeenCalledOnce();
     expect(
       harness.deps.appModel.modelingRunLastActivityAtMs
     ).toHaveBeenCalled();
@@ -1518,7 +1517,29 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
     } = {}) {
       const model =
         "resource app 'Radius.Core/applications@2025-08-01-preview' = {}";
-      const source = { nodeAvailable, revision, selectionIsCurrent: true };
+      const definitions: Record<string, string> = {};
+      const modelFiles: Record<string, string> = {};
+      const writeModel = (definition: string, commit: string) => {
+        const origin = serializeAppOrigin({
+          generatedAt: "2026-08-11T05:32:32.000Z",
+          sourceCommit: commit,
+          skillVersion: "0.1.0-test",
+          radiusVersion: "0.60",
+          appBicepHash: hashAppBicep(definition)
+        });
+        definitions[`workspace:${repo}@main`] = definition;
+        modelFiles[`workspace:${repo}@main:${APP_ORIGIN_REPO_PATH}`] = origin;
+        const hash = (value: string) =>
+          createHash("sha256").update(value).digest("hex");
+        return { definitionHash: hash(definition), originHash: hash(origin) };
+      };
+      if (refresh) writeModel(model, "a".repeat(40));
+      const source = {
+        nodeAvailable,
+        revision,
+        selectionIsCurrent: true,
+        now: Date.now()
+      };
       const artifact = vi.fn((name: string) => join(stage, name));
       const cancel = vi.fn();
       const assertBaseline = vi.fn();
@@ -1539,25 +1560,13 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
       const harness = await createRuntimeSdkHarness(
         {
           workspaceTreeByRepoBranch: { "acme/widgets@main": ["Dockerfile"] },
-          ...(refresh ?
-            {
-              bicepByRepoBranch: { "workspace:acme/widgets@main": model },
-              filesByRepoBranch: {
-                [`workspace:acme/widgets@main:${APP_ORIGIN_REPO_PATH}`]:
-                  serializeAppOrigin({
-                    generatedAt: "2026-08-11T05:32:32.000Z",
-                    sourceCommit: "a".repeat(40),
-                    skillVersion: "0.1.0-test",
-                    radiusVersion: "0.60",
-                    appBicepHash: hashAppBicep(model)
-                  })
-              },
-              headCommits: { "workspace:/workspace": "b".repeat(40) },
-              sourceChangedSince: true
-            }
-          : {})
+          bicepByRepoBranch: definitions,
+          filesByRepoBranch: modelFiles,
+          headCommits: { "workspace:/workspace": "b".repeat(40) },
+          sourceChangedSince: true
         },
         (deps) => {
+          deps.clock.now = () => source.now;
           deps.appModel.workspaceSourceRevision = async () => source.revision;
           deps.radiusAppBicepSkill = () =>
             bootstrap ??
@@ -1614,12 +1623,14 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
         promote,
         runValidator,
         releaseGates,
-        handoff: () =>
+        writeModel,
+        handoff: (userRequested = false) =>
           handoff({
             repo,
             branches: ["main"],
             page: "graph",
             state,
+            userRequested,
             isCurrent: () => source.selectionIsCurrent
           }),
         complete: tool("radius_complete_app_authoring"),
@@ -1648,6 +1659,48 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
     }
 
     describe("completion and promotion", () => {
+      it.each([false, true])(
+        "does not refresh the committed model while Git indexing is pending (refresh: %s)",
+        async (refresh) => {
+          const fixture = await setup({ refresh });
+          const {
+            harness,
+            handoff,
+            complete,
+            promote,
+            releaseGates,
+            source,
+            writeModel
+          } = fixture;
+          const startedIndexing = createDeferred<void>();
+          const stageFiles = createDeferred<void>();
+          releaseGates.push(stageFiles.resolve);
+          promote.mockImplementationOnce(async (prepare, before, options) => {
+            await prepare();
+            before();
+            options?.onFilesystemCommitted?.(
+              writeModel("// promoted model\n", "b".repeat(40))
+            );
+            startedIndexing.resolve();
+            await stageFiles.promise;
+            return { published: ["app.bicep"], gitError: "" };
+          });
+          await handoff();
+          const requestToken = expectHandoffToken(fixture);
+          const completion = complete({ requestToken, outcome: "complete" });
+          try {
+            await startedIndexing.promise;
+            await handoff();
+            expect(harness.session.send).toHaveBeenCalledOnce();
+          } finally {
+            stageFiles.resolve();
+          }
+          await expect(completion).resolves.toMatchObject({ kind: "promoted" });
+          source.revision = "later source edit";
+          await handoff();
+          expect(harness.session.send).toHaveBeenCalledTimes(2);
+        }
+      );
       it.each([
         { model: "new", refresh: false },
         { model: "refreshed", refresh: true }
@@ -1699,7 +1752,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
             [
               join(skillBase, "scripts", "validate-bicep.mjs"),
               join(stage, "app.bicep"),
-              "--managed-final"
+              "--require-staged"
             ],
             expect.objectContaining({ cwd: "/workspace" })
           );
@@ -1802,31 +1855,68 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
         expect(harness.session.send).toHaveBeenCalledOnce();
       });
 
-      it("offers a new attempt after a cancelled refresh", async () => {
-        const fixture = await setup({ refresh: true });
-        const { harness, handoff, complete, currentToken, runValidator } =
-          fixture;
-        await handoff();
-        const requestToken = expectHandoffToken(fixture);
+      it.each(["refresh", "source"] as const)(
+        "waits for changed evidence after a cancelled refresh (%s)",
+        async (retry) => {
+          const fixture = await setup({ refresh: true });
+          const {
+            harness,
+            handoff,
+            complete,
+            currentToken,
+            runValidator,
+            source
+          } = fixture;
+          await handoff();
+          const requestToken = expectHandoffToken(fixture);
 
-        await expect(
-          complete({ requestToken, outcome: "cancel" })
-        ).resolves.toEqual({ kind: "cancelled" });
-        await expect(
-          complete({ requestToken, outcome: "complete" })
-        ).resolves.toMatchObject({ kind: "refused" });
-        expect(runValidator).not.toHaveBeenCalled();
+          await expect(
+            complete({ requestToken, outcome: "cancel" })
+          ).resolves.toEqual({ kind: "cancelled" });
+          await expect(
+            complete({ requestToken, outcome: "complete" })
+          ).resolves.toMatchObject({ kind: "refused" });
+          expect(runValidator).not.toHaveBeenCalled();
 
-        await handoff();
-        expect(harness.session.send).toHaveBeenCalledTimes(2);
-        const replacement = currentToken();
-        expect(replacement).toBeTruthy();
-        expect(replacement).not.toBe(requestToken);
-        await expect(
-          complete({ requestToken, outcome: "cancel" })
-        ).resolves.toMatchObject({ kind: "refused" });
-        expect(currentToken()).toBe(replacement);
-      });
+          await handoff();
+          expect(harness.session.send).toHaveBeenCalledOnce();
+          expect(currentToken()).toBeUndefined();
+          if (retry === "source") {
+            source.revision = "saved-source-2";
+            source.now += AUTHORING_REVISION_POLL_MS;
+          }
+          await handoff(retry === "refresh");
+          expect(harness.session.send).toHaveBeenCalledTimes(2);
+          const replacement = currentToken();
+          expect(replacement).toBeTruthy();
+          expect(replacement).not.toBe(requestToken);
+          await expect(
+            complete({ requestToken, outcome: "cancel" })
+          ).resolves.toMatchObject({ kind: "refused" });
+          expect(currentToken()).toBe(replacement);
+        }
+      );
+
+      it.each([false, true])(
+        "polling replaces a live stale owner without waiting for its callback (refresh: %s)",
+        async (refresh) => {
+          const fixture = await setup({ refresh });
+          const { harness, handoff, complete, currentToken, source } = fixture;
+          await handoff();
+          const requestToken = expectHandoffToken(fixture);
+          await handoff();
+          expect(currentToken()).toBe(requestToken);
+          source.revision = "saved-source-2";
+          source.now += AUTHORING_REVISION_POLL_MS;
+          await handoff();
+          expect(harness.session.send).toHaveBeenCalledTimes(2);
+          expect(currentToken()).toBeTruthy();
+          expect(currentToken()).not.toBe(requestToken);
+          await expect(
+            complete({ requestToken, outcome: "complete" })
+          ).resolves.toMatchObject({ kind: "refused" });
+        }
+      );
 
       it("offers a new attempt after refresh validation fails", async () => {
         const fixture = await setup({ refresh: true });
@@ -2112,7 +2202,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
         await expect(publishRecipe(other)).resolves.toContain(
           "Published recipe"
         );
-        expect(lookup).toHaveBeenCalledTimes(2);
+        expect(lookup).toHaveBeenCalledTimes(3);
         const writer = vi.mocked(harness.deps.rad.runRadBicepPublish);
         expect(writer.mock.calls.map(([input]) => input.target)).toEqual([
           other.target
@@ -2498,7 +2588,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
           [
             join(skillBase, "scripts", "validate-bicep.mjs"),
             join(stage, "app.bicep"),
-            "--managed-final"
+            "--require-staged"
           ],
           expect.objectContaining({ cwd: "/workspace" })
         );
@@ -3225,6 +3315,7 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
           clearGraphRepairAttempt: () => {},
           listBranchPaths: () => Promise.resolve(["Dockerfile"]),
           observeModelingRun: () => Promise.resolve(null),
+          isAuthoringCancelled: async () => false,
           readBranchSourceRevision: () => Promise.resolve("workspace:source-1"),
           prepareSourceRefResources,
           setSourceRefResources,

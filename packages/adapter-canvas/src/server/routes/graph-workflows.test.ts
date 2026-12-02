@@ -312,6 +312,7 @@ function start(script: Partial<PipelineScript> = {}): Harness {
         Promise.resolve(harnessScript.modelingActivityAtMs ?? null)
       );
     },
+    isAuthoringCancelled: async () => false,
     readBranchSourceRevision: (_entry, _repo, branch) =>
       harnessScript.readBranchSourceRevision?.(branch) ??
       Promise.resolve(harnessScript.branchSourceCommits?.[branch] ?? ""),
@@ -1449,49 +1450,57 @@ describe("graph planning workflows", () => {
       ]);
     });
 
-    it("serves the cached graph on a refresh of an unchanged model", async () => {
-      const harness = start({
-        selections: { main: selectionOf() },
-        staged: { main: { dir: "/tmp/staged", remote: true } },
-        definitionHash: "hash-a"
-      });
-      Object.assign(harness.state, {
-        graphLoaded: true,
-        graphTargetRepo: "octo/app",
-        graphBranch: "main",
-        graphFollowsWorkspaceBranch: true,
-        graphFromWorkspace: true,
-        graphDefinitionHash: "hash-a",
-        graphResources: [{ id: "cached" }] as CanvasGraphResource[]
-      });
+    it.each([false, true])(
+      "serves the cached graph on refresh (authoring stopped: %s)",
+      async (stopped) => {
+        const harness = start({
+          selections: { main: selectionOf() },
+          staged: { main: { dir: "/tmp/staged", remote: true } },
+          definitionHash: "hash-a"
+        });
+        harness.dependencies.isAuthoringCancelled = async () => stopped;
+        Object.assign(harness.state, {
+          graphLoaded: true,
+          graphTargetRepo: "octo/app",
+          graphBranch: "main",
+          graphFollowsWorkspaceBranch: true,
+          graphFromWorkspace: true,
+          graphDefinitionHash: "hash-a",
+          graphResources: [{ id: "cached" }] as CanvasGraphResource[]
+        });
 
-      const outcome = await harness.run(
-        "loadGraph",
-        '{"repo":"octo/app","refresh":true}'
-      );
+        const outcome = await harness.run(
+          "loadGraph",
+          '{"repo":"octo/app","refresh":true}'
+        );
 
-      expect(outcome.status).toBe(200);
-      expect(outcome.payload).toEqual({
-        reload: false,
-        resources: [{ id: "cached" }],
-        fromWorkspace: false,
-        cached: true
-      });
-      // Persisted provenance follows the response, so the next page render
-      // cannot contradict what this request just reported.
-      expect(harness.state.graphFollowsWorkspaceBranch).toBe(false);
-      expect(harness.state.graphFromWorkspace).toBe(false);
-      expect(harness.state.graphModelRevision).toBe("model-a");
-      // The cache hit turns on the definition hash, but the revision it records
-      // is the model-content one, not that hash.
-      expect(harness.state.graphDefinitionHash).toBe("hash-a");
-      // The compile is skipped entirely, which is the point of the cache.
-      expect(harness.order).toEqual([
-        "select:main",
-        "stage:main",
-        "discard:/tmp/staged"
-      ]);
-    });
+        expect(outcome.status).toBe(200);
+        expect(outcome.payload).toEqual({
+          reload: false,
+          resources: [{ id: "cached" }],
+          fromWorkspace: false,
+          cached: true,
+          ...(stopped ?
+            { authoringStopped: expect.stringContaining("modeling stopped") }
+          : {})
+        });
+        expect(harness.handoffs).toHaveLength(stopped ? 0 : 1);
+        // Persisted provenance follows the response, so the next page render
+        // cannot contradict what this request just reported.
+        expect(harness.state.graphFollowsWorkspaceBranch).toBe(false);
+        expect(harness.state.graphFromWorkspace).toBe(false);
+        expect(harness.state.graphModelRevision).toBe("model-a");
+        // The cache hit turns on the definition hash, but the revision it records
+        // is the model-content one, not that hash.
+        expect(harness.state.graphDefinitionHash).toBe("hash-a");
+        // The compile is skipped entirely, which is the point of the cache.
+        expect(harness.order).toEqual([
+          "select:main",
+          "stage:main",
+          "discard:/tmp/staged"
+        ]);
+      }
+    );
 
     it("logs a discard failure without replacing a cached graph result", async () => {
       const harness = start({
@@ -2156,35 +2165,42 @@ describe("graph planning workflows", () => {
       ]);
     });
 
-    it("reconciles unchanged preloaded resources without requesting a reload", async () => {
-      const harness = start({
-        selections: { main: selectionOf() },
-        staged: { main: { dir: "", remote: false } },
-        compiled: { main: [{ id: "res-a" } as CanvasGraphResource] }
-      });
-      harness.plannedOutputs.push({ id: "res-a" });
-      harness.state.plannedResources = [{ id: "res-a" }];
-      harness.state.plannedRepo = "octo/app";
-      harness.state.plannedBranch = "main";
-      harness.state.plannedFollowsWorkspaceBranch = true;
-      harness.state.plannedProvider = "azure";
-      harness.state.plannedEnvironment = "";
-      harness.state.plannedDefinitionHash = "hash-a";
+    it.each([false, true])(
+      "reconciles unchanged preloaded resources without requesting a reload (authoring stopped: %s)",
+      async (stopped) => {
+        const harness = start({
+          selections: { main: selectionOf() },
+          staged: { main: { dir: "", remote: false } },
+          compiled: { main: [{ id: "res-a" } as CanvasGraphResource] }
+        });
+        harness.dependencies.isAuthoringCancelled = async () => stopped;
+        harness.plannedOutputs.push({ id: "res-a" });
+        harness.state.plannedResources = [{ id: "res-a" }];
+        harness.state.plannedRepo = "octo/app";
+        harness.state.plannedBranch = "main";
+        harness.state.plannedFollowsWorkspaceBranch = true;
+        harness.state.plannedProvider = "azure";
+        harness.state.plannedEnvironment = "";
+        harness.state.plannedDefinitionHash = "hash-a";
 
-      const outcome = await harness.run(
-        "planGraph",
-        '{"repo":"octo/app","refresh":true}'
-      );
+        const outcome = await harness.run(
+          "planGraph",
+          '{"repo":"octo/app","refresh":true}'
+        );
 
-      expect(outcome.payload).toEqual({
-        reload: false,
-        refreshed: true
-      });
-      expect(harness.handoffs).toHaveLength(1);
-      expect(harness.state.plannedFollowsWorkspaceBranch).toBe(false);
-      expect(harness.order).toEqual(["select:main", "stage:main"]);
-      expect(harness.recipePackCalls).toEqual([]);
-    });
+        expect(outcome.payload).toEqual({
+          reload: false,
+          refreshed: true,
+          ...(stopped ?
+            { authoringStopped: expect.stringContaining("modeling stopped") }
+          : {})
+        });
+        expect(harness.handoffs).toHaveLength(stopped ? 0 : 1);
+        expect(harness.state.plannedFollowsWorkspaceBranch).toBe(false);
+        expect(harness.order).toEqual(["select:main", "stage:main"]);
+        expect(harness.recipePackCalls).toEqual([]);
+      }
+    );
 
     it("does not restore cached planned resources after a newer plan supersedes staging", async () => {
       let harness!: Harness;

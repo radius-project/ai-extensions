@@ -17,6 +17,7 @@ import { redactCredentials } from "@radius-project/core";
 import { createRadiusTools } from "./create-radius-tools.js";
 import { READ_ONLY_MODEL_SELECTION } from "../workspace.js";
 import { createGraphContextHelpers } from "./graph-context.js";
+import { hashAppBicep } from "../app-bicep-hash.js";
 import { createAppModelHandoff } from "./app-model-handoff.js";
 import { createCanvasModelAuthoring } from "./canvas-model-authoring.js";
 import { readSelectedSourceRevision } from "../app-model-authoring-failure.js";
@@ -102,8 +103,12 @@ export function createRadiusExtension(
   }
   if (!deps.deployment)
     throw new Error("Missing Radius runtime dependency: deployment");
-  const { workspaceState, resolveAppModelStatus, evaluateAppSourceForBranch } =
-    createGraphContextHelpers(deps);
+  const {
+    workspaceState,
+    resolveAppModelStatus,
+    evaluateAppSourceForBranch,
+    readBicepForBranch
+  } = createGraphContextHelpers(deps);
   const canvasInstances = createRadiusCanvasInstanceRegistry();
 
   // Staleness signals already handed to the agent, so a refresh that does not
@@ -182,15 +187,10 @@ export function createRadiusExtension(
   // why it, and no hook or canvas-open fallback, decides whether the model needs
   // authoring, refreshing, confirming, or only a note.
   const authoring = createCanvasModelAuthoring(deps, workspaceState);
-  deps.hostCallbacks.setAuthoringLifecycle({
-    liveStage: (state, repo, branches) =>
-      authoring.owner.currentRun(repo, branches, state.workspacePath)
-        ?.stagingDir,
-    selectionChanged: authoring.selectionChanged
-  });
   const handOffAppModel = createAppModelHandoff({
     beginManaged: authoring.begin,
     cancelManaged: authoring.owner.retire,
+    retireIfSourceChanged: authoring.owner.retireIfSourceChanged,
     currentManaged: authoring.owner.currentRun,
     resolveContext: () => workspaceState(),
     resolveStatus: (repo, branch, state) =>
@@ -226,6 +226,16 @@ export function createRadiusExtension(
         workspaceSourceRevision: deps.appModel.workspaceSourceRevision,
         branchHeadCommit: deps.appModel.branchHeadCommit
       }),
+    async readWorkspaceModelHash(repo, branch, state) {
+      const read = await readBicepForBranch(repo, branch, state);
+      if (read.status === "unavailable") throw new Error(read.diagnostic);
+      if (
+        read.status === "present" &&
+        read.source.kind === "workspace" &&
+        read.content.trim()
+      )
+        return hashAppBicep(read.content);
+    },
     modelingInFlight: (repo, branches, context, waitStartedAtMs) =>
       modelingActivity.inFlight(repo, branches, {
         repo: context.workspaceRepo || "",
@@ -240,6 +250,7 @@ export function createRadiusExtension(
       return () => releases.forEach((release) => release());
     },
     wait: (ms) => deps.clock.wait(ms),
+    now: () => deps.clock.now(),
     log: (message) => {
       try {
         deps.session.get().log?.(message);
@@ -250,6 +261,13 @@ export function createRadiusExtension(
     claimRefreshMemo,
     missingModelHandoffs
   });
+  deps.hostCallbacks.setAuthoringLifecycle({
+    liveStage: (state, repo, branches) =>
+      authoring.owner.currentRun(repo, branches, state.workspacePath)
+        ?.stagingDir,
+    selectionChanged: authoring.selectionChanged,
+    isCancelled: handOffAppModel.isCancelled
+  });
   deps.hostCallbacks.setAppBicepHandoff(
     ({
       repo,
@@ -258,7 +276,8 @@ export function createRadiusExtension(
       progressView,
       state,
       isCurrent,
-      environmentKey
+      environmentKey,
+      userRequested
     }) => {
       const panelIsCurrent = state && authoring.capturePanel(state);
       return handOffAppModel({
@@ -269,7 +288,8 @@ export function createRadiusExtension(
         state,
         isCurrent: () =>
           panelIsCurrent?.() !== false && isCurrent?.() !== false,
-        environmentKey
+        environmentKey,
+        userRequested
       });
     }
   );

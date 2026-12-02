@@ -1,13 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../test/support/browser/fakes.js";
-import { createModelAuthoringOwner } from "./model-authoring-owner.js";
+import {
+  AUTHORING_REVISION_POLL_MS,
+  createModelAuthoringOwner,
+  type AuthoringEvents
+} from "./model-authoring-owner.js";
 
 const committedIdentity = {
   definitionHash: "fixture-definition",
   originHash: "fixture-origin"
 };
 
-function fixture(current = () => true, settled?: (promoted: boolean) => void) {
+function fixture(
+  current = () => true,
+  settled?: (promoted: boolean) => void,
+  events?: AuthoringEvents
+) {
   const target = {
     repo: "org/repo",
     branch: "work",
@@ -43,9 +51,12 @@ function fixture(current = () => true, settled?: (promoted: boolean) => void) {
   });
   const first = staging("/workspace/.radius/.staging-managed-one");
   const second = staging("/workspace/.radius/.staging-managed-two");
+  let now = 0;
   const ports = {
     staging: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second),
-    resolveTarget: vi.fn(async () => target)
+    resolveTarget: vi.fn(async () => target),
+    warnRevisionUnavailable: vi.fn(),
+    now: () => now
   };
   const validate = vi.fn(async () => {});
   const runtime = createModelAuthoringOwner(ports);
@@ -61,12 +72,82 @@ function fixture(current = () => true, settled?: (promoted: boolean) => void) {
       return runtime.publish(token, key, enqueue, start);
     }
   };
-  owner.begin("one", target, current, validate, settled);
-  return { owner, runtime, target, ports, first, second, validate, committed };
+  owner.begin(
+    "one",
+    target,
+    current,
+    validate,
+    settled,
+    undefined,
+    undefined,
+    events
+  );
+  return {
+    owner,
+    runtime,
+    target,
+    ports,
+    first,
+    second,
+    validate,
+    committed,
+    advance: () => {
+      now += AUTHORING_REVISION_POLL_MS;
+    }
+  };
 }
 
 describe("model authoring owner", () => {
   const extension = () => "extension";
+
+  it("shares a revision read and retires only the owner it checked", async () => {
+    const { owner, target, ports, first, second } = fixture();
+    const pending = createDeferred<typeof target>();
+    ports.resolveTarget.mockReturnValueOnce(pending.promise);
+    const firstPoll = owner.retireIfSourceChanged("one");
+    const secondPoll = owner.retireIfSourceChanged("one");
+    expect(ports.resolveTarget).toHaveBeenCalledOnce();
+
+    owner.begin("two", target, () => true, vi.fn());
+    pending.resolve({ ...target, sourceRevision: "new revision" });
+    await Promise.all([firstPoll, secondPoll]);
+    expect(first.cancel).toHaveBeenCalledOnce();
+    expect(second.cancel).not.toHaveBeenCalled();
+    expect(
+      owner.currentRun(target.repo, [target.branch], target.workspace)?.token
+    ).toBe("two");
+  });
+
+  it("keeps the active owner when the saved revision cannot be verified", async () => {
+    const { owner, target, ports, first, advance } = fixture();
+    ports.resolveTarget
+      .mockRejectedValueOnce(new Error("source unavailable"))
+      .mockResolvedValueOnce({ ...target, sourceRevision: "" })
+      .mockResolvedValueOnce({ ...target, branch: "other" });
+    await owner.retireIfSourceChanged("one");
+    advance();
+    await owner.retireIfSourceChanged("one");
+    advance();
+    await owner.retireIfSourceChanged("one");
+    expect(first.cancel).not.toHaveBeenCalled();
+    expect(ports.warnRevisionUnavailable).toHaveBeenCalledOnce();
+  });
+
+  it("bounds consecutive polls and detects a saved edit at the next interval", async () => {
+    const { owner, target, ports, first, advance } = fixture();
+    await owner.retireIfSourceChanged("one");
+    ports.resolveTarget.mockResolvedValue({
+      ...target,
+      sourceRevision: "edited"
+    });
+    await owner.retireIfSourceChanged("one");
+    expect(ports.resolveTarget).toHaveBeenCalledOnce();
+    expect(first.cancel).not.toHaveBeenCalled();
+    advance();
+    await owner.retireIfSourceChanged("one");
+    expect(ports.resolveTarget).toHaveBeenCalledTimes(2);
+    expect(first.cancel).toHaveBeenCalledOnce();
+  });
 
   it("counts staging only for the current owner of the selected worktree and branch", async () => {
     let active = true;
@@ -351,7 +432,10 @@ describe("model authoring owner", () => {
 
   it("settles a promoted revision as successful if its panel closes while Git indexing is still pending", async () => {
     const settled = vi.fn();
-    const { owner, first, target } = fixture(undefined, settled);
+    const committed = vi.fn();
+    const { owner, first, target } = fixture(undefined, settled, {
+      committed
+    });
     const indexing = createDeferred<void>();
     const indexed = createDeferred<void>();
     first.promote.mockImplementationOnce(async (prepare, commit, options) => {
@@ -371,6 +455,7 @@ describe("model authoring owner", () => {
       ).toBeUndefined();
       owner.retire("one");
       expect(() => owner.cancel("one")).toThrow("cancellation is too late");
+      expect(committed).toHaveBeenCalledExactlyOnceWith(committedIdentity);
       expect(settled).not.toHaveBeenCalled();
     } finally {
       indexed.resolve();
@@ -394,6 +479,8 @@ describe("model authoring owner", () => {
     );
     await validating.promise;
     ports.resolveTarget.mockResolvedValue({ ...target, branch: "next" });
+    await owner.retireIfSourceChanged("one");
+    expect(ports.resolveTarget).toHaveBeenCalledOnce();
     checked.resolve();
     await completion;
     expect(committed).not.toHaveBeenCalled();

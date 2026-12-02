@@ -139,6 +139,12 @@ export async function runAwsCleanup(
       );
       return 0;
     }
+    if (mode === "sweep" && !dependencies.env.GH_PACKAGES_TOKEN?.trim()) {
+      log(
+        "::error::GH_PACKAGES_TOKEN is required before starting the cloud cleanup sweep. Nothing was changed."
+      );
+      return 1;
+    }
     ports = createAwsCleanupPorts(config, dependencies);
   } catch (error) {
     log(`::error::${error instanceof Error ? error.message : String(error)}`);
