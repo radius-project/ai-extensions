@@ -97,12 +97,16 @@ export interface RadDependencies {
     fromFile: string;
     target: string;
     log?: (message: string) => void;
+    prepareSpawn?: () => Promise<void>;
+    beforeSpawn?: () => void;
   }): Promise<unknown>;
   runRadBicepPublish(options: {
     file: string;
     target: string;
     env?: Record<string, string>;
     log?: (message: string) => void;
+    prepareSpawn?: () => Promise<void>;
+    beforeSpawn?: () => void;
   }): Promise<unknown>;
 }
 
@@ -169,6 +173,17 @@ export interface PublishTargetsDependencies {
 }
 
 export interface HostCallbackDependencies {
+  setAuthoringLifecycle(lifecycle: {
+    liveStage(
+      state: CanvasState,
+      repo: string,
+      branches: readonly string[]
+    ): string | undefined;
+    selectionChanged(state: CanvasState): void;
+    isCancelled(
+      input: import("./app-model-handoff.js").CancelledAuthoringQuery
+    ): Promise<boolean>;
+  }): void;
   setAppBicepHandoff(
     fn: (input: {
       repo: string;
@@ -177,6 +192,7 @@ export interface HostCallbackDependencies {
       progressView?: GraphProgressView;
       isCurrent?: () => boolean;
       environmentKey?: string;
+      userRequested?: boolean;
       // The canvas instance's state, so the runtime resolves each branch's model
       // against the same workspace context the route rendered from and can
       // deduplicate against this panel's last handoff.
@@ -222,10 +238,20 @@ export interface HostCallbackDependencies {
 
 export interface ProcessDependencies {
   existsSync(path: string): boolean;
+  runValidator(
+    cmd: string,
+    args: string[],
+    options: {
+      cwd: string;
+      timeout: number;
+      signal: AbortSignal;
+      label: string;
+    }
+  ): Promise<{ stdout: string; stderr: string }>;
   execFile(
     cmd: string,
     args: string[],
-    options: { timeout?: number; encoding?: BufferEncoding }
+    options: { cwd?: string; timeout?: number; encoding?: BufferEncoding }
   ): Promise<{ stdout: string; stderr: string }>;
 }
 
@@ -273,7 +299,8 @@ export interface AppModelDependencies {
   // it publishes or aborts. Consumers must apply an inactivity limit because
   // an interrupted run can leave its staging directory behind.
   modelingRunLastActivityAtMs(
-    workspacePath: string | null | undefined
+    workspacePath: string | null | undefined,
+    liveManagedStage?: string
   ): Promise<number | null>;
   // Repo-relative file read from the local worktree, when the selection is it.
   fetchWorkspaceFile(
@@ -326,6 +353,7 @@ export interface RadiusExtensionDependencies {
   process: ProcessDependencies;
   operations: OperationsDependencies;
   appModel: AppModelDependencies;
+  beginManagedModel: typeof import("../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs").beginManagedRun;
   radiusAppBicepSkill(repoPath?: string, brief?: string): string;
   renderPrDiffMarkdown(
     resources: CanvasGraphResource[],

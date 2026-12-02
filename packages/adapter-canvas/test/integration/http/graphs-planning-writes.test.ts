@@ -158,6 +158,7 @@ function start(
         pipeline,
         triggerAppBicepHandoff: () => {},
         observeModelingRun: () => Promise.resolve(null),
+        isAuthoringCancelled: async () => false,
         readBranchSourceRevision: (_entry, _repo, branch) =>
           Promise.resolve(active.commits?.[branch] ?? ""),
         triggerGraphRepairHandoff: () => ({

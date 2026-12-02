@@ -250,6 +250,8 @@ import {
   prepareSourceRefResources,
   setSourceRefResources
 } from "./source-refs.js";
+import type { SourceRefContextInput, SourceRefEntry } from "./source-refs.js";
+import type { HostCallbackDependencies } from "./runtime/dependencies.js";
 import {
   generateVerifyWorkflow,
   syncRepoWorkflows,
@@ -564,11 +566,6 @@ interface ManagedEnvironment {
   provider?: string;
 }
 
-interface CachedPayload {
-  at: number;
-  payload: unknown;
-}
-
 interface AppBicepHandoffInput {
   repo: string;
   branches: string[];
@@ -582,6 +579,7 @@ interface AppBicepHandoffInput {
   // by the runtime just before it mints attempt tokens and speaks.
   isCurrent?: () => boolean;
   environmentKey?: string;
+  userRequested?: boolean;
 }
 
 export interface DeployRepairHandoffInput {
@@ -764,22 +762,6 @@ const remediationRoutes = createRemediationRoutes(
 // route modules free of it. The pure helpers (`computeGraphDiff`, `record`, …)
 // are injected rather than imported by the workflows, matching how the sibling
 // families inject `repoMatchesWorkspace`.
-const observeServerWorkspaceModelingRun = (
-  state: CanvasState,
-  repo: string,
-  branches: string[]
-): Promise<number | null> =>
-  observeWorkspaceModelingRun(
-    repo,
-    branches,
-    {
-      repo: state.workspaceRepo ?? "",
-      branch: state.workspaceBranch ?? "",
-      path: state.workspacePath
-    },
-    modelingRunLastActivityAtMs
-  );
-
 function triggerGraphRepairHandoff(
   entry: CanvasServerEntry,
   request: GraphRepairRequest
@@ -902,15 +884,18 @@ const envListCache = createEnvironmentListingCache();
 // Short-lived cache for the /api/list-deployments listing. The listing fans out
 // into many per-record `gh api` calls, so caching keeps the deploy page snappy
 // across re-opens and the workflow poll. Invalidated when a deploy or delete is
-// dispatched: the deployments route family is handed this same map and evicts
-// from there, while the deploy dispatch service evicts through the
-// `invalidateDeployListCache` seam bound below.
+// dispatched: the deployments route family is handed this same cache and
+// invalidates it there, while the deploy dispatch service invalidates through
+// the `invalidateDeployListCache` seam bound below. Like the environment
+// listing, a listing already in flight when that happens cannot cache what it
+// read.
 const DEPLOY_LIST_TTL_MS = 15000;
-const deployListCache = new Map<string, CachedPayload>();
+const deployListCache = createEnvironmentListingCache();
 
 // Both listing caches are module-scoped, so they outlive any single canvas
 // server instance. Callers that must not observe a listing captured under
-// different external state clear them wholesale through this seam.
+// different external state clear them wholesale through this seam. A clear also
+// stops a listing that is still in flight from caching what it read.
 export function resetListingCaches(
   environments: { clear(): void } = envListCache,
   deployments: { clear(): void } = deployListCache
@@ -1357,7 +1342,8 @@ function triggerAppBicepHandoff(
   progressView: GraphProgressView = page === "graph-diff" ? "diff" : "graph",
   isCurrent?: () => boolean,
   environmentKey?: string,
-  onFailure?: (message: string) => void
+  onFailure?: (message: string) => void,
+  userRequested?: boolean
 ): void {
   const handoff = appBicepHandoff;
   if (!handoff || !repo) return;
@@ -1373,7 +1359,8 @@ function triggerAppBicepHandoff(
         progressView,
         state: entry?.state,
         isCurrent,
-        environmentKey
+        environmentKey,
+        ...(userRequested === undefined ? {} : { userRequested })
       })
     )
     .catch((error: unknown) => {
@@ -5394,6 +5381,40 @@ export interface ProductionCanvasServerRuntimeOptions {
 export function createProductionCanvasServerRuntime(
   options: ProductionCanvasServerRuntimeOptions
 ) {
+  let authoringLifecycle:
+    | Parameters<HostCallbackDependencies["setAuthoringLifecycle"]>[0]
+    | undefined;
+  function prepareGraphSelection(
+    entry: SourceRefEntry,
+    view: unknown,
+    input: SourceRefContextInput
+  ) {
+    const previous = { ...entry.state.sourceRefSelectionEpochs };
+    const context = prepareSourceRefResources(entry, view, input);
+    if (
+      previous[context.view] !==
+      entry.state.sourceRefSelectionEpochs?.[context.view]
+    )
+      authoringLifecycle?.selectionChanged(entry.state);
+    return context;
+  }
+  function observeServerWorkspaceModelingRun(
+    state: CanvasState,
+    repo: string,
+    branches: string[]
+  ) {
+    return observeWorkspaceModelingRun(
+      repo,
+      branches,
+      {
+        repo: state.workspaceRepo ?? "",
+        branch: state.workspaceBranch ?? "",
+        path: state.workspacePath
+      },
+      modelingRunLastActivityAtMs,
+      () => authoringLifecycle?.liveStage(state, repo, branches)
+    );
+  }
   const {
     executionOwner,
     deploymentRuntime,
@@ -6019,7 +6040,7 @@ export function createProductionCanvasServerRuntime(
     commitBranchResolution: (entry, repo, resolution) =>
       commitWorkspaceBranchResolution(entry.state, repo, resolution),
     prepareSourceRef: (entry, context) =>
-      prepareSourceRefResources(entry, "graph", context),
+      prepareGraphSelection(entry, "graph", context),
     commitSourceRef: (entry, resources, context, expectedToken) =>
       setSourceRefResources(entry, "graph", resources, context, expectedToken),
     isCurrentSourceRef: (entry, expectedToken) =>
@@ -6085,7 +6106,7 @@ export function createProductionCanvasServerRuntime(
       listBranchPaths: (entry, repo, branch) =>
         listBranchPaths(entry, repo, branch),
       prepareSourceRefResources: (entry, view, sourceRefInput) =>
-        prepareSourceRefResources(entry, view, sourceRefInput),
+        prepareGraphSelection(entry, view, sourceRefInput),
       setSourceRefResources: (entry, view, resources, sourceRefInput, token) =>
         setSourceRefResources(entry, view, resources, sourceRefInput, token),
       isCurrentSourceRefToken,
@@ -6099,6 +6120,8 @@ export function createProductionCanvasServerRuntime(
       computeGraphDiff: (baseResources, headResources) =>
         computeGraphDiff(baseResources, headResources),
       observeModelingRun: observeServerWorkspaceModelingRun,
+      isAuthoringCancelled: (input) =>
+        authoringLifecycle?.isCancelled(input) ?? Promise.resolve(false),
       readBranchSourceRevision: (entry, repo, branch) =>
         readSelectedSourceRevision(entry.state, repo, branch, {
           isWorkspaceSelection,
@@ -6575,7 +6598,7 @@ export function createProductionCanvasServerRuntime(
   const deployRequestService = createDeployRequestService({
     runtime: deploymentRuntime,
     plannedGraph: createPlannedGraphRecoveryService({
-      prepareSourceRefResources,
+      prepareSourceRefResources: prepareGraphSelection,
       setSourceRefResources,
       readModelForSelection: graphSources.readForRecovery,
       radArtifactsDirForSelection: graphSources.stage,
@@ -6615,7 +6638,7 @@ export function createProductionCanvasServerRuntime(
       resolveEnvDeployment(repo, environment, application, cliExecPort),
     ghOrThrow: (args) => ghOrThrow(args, 12000, cliExecPort),
     invalidateDeployListCache: (repo) => {
-      deployListCache.delete(repo);
+      deployListCache.invalidate(repo);
     }
   });
   const deploymentAbandonmentService = createDeploymentAbandonmentViewService({
@@ -6720,6 +6743,12 @@ export function createProductionCanvasServerRuntime(
 
   return {
     servers: canvasServer.instances,
+    prepareGraphSelection,
+    setAuthoringLifecycle: (
+      lifecycle: NonNullable<typeof authoringLifecycle>
+    ) => {
+      authoringLifecycle = lifecycle;
+    },
     deploymentRuntime,
     detachDeploymentView: deploymentViews.detach,
     setupExecution,
@@ -6749,5 +6778,5 @@ export { deploymentStatusBlocksMutation } from "@radius-project/core";
 export { createProductionDeploymentRuntime } from "./runtime/production-deployment.js";
 
 export function invalidateDeployListCache(repo: string): void {
-  deployListCache.delete(repo);
+  deployListCache.invalidate(repo);
 }

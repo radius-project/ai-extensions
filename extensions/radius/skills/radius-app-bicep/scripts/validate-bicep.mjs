@@ -1656,9 +1656,17 @@ async function check(app, staged) {
 }
 
 async function main() {
+  if (process.argv[3] === "--managed-final") {
+    console.error("The Radius validator does not accept --managed-final.");
+    return EXIT_CHECK_UNAVAILABLE;
+  }
   const app = path.resolve(process.argv[2] || ".radius/app.bicep");
   const run = readRunRecord(app);
   if (run === null) {
+    if (process.argv[3] === "--require-staged") {
+      console.error("Radius validation requires a staged run record.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
     return await check(app, false);
   }
 
