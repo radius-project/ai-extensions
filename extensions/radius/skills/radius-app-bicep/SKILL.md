@@ -375,7 +375,9 @@ After type resolution succeeds, `show-radius-type.mjs` reads an existing `<stagi
 | Configured `radius` alias                                                                          | Result                                                                   |
 |----------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------|
 | Recognized Radius release older than the managed CLI's                                             | Moved to the managed CLI's extension, regardless of origin metadata.     |
+| Same release channel in the other Radius registry                                                  | Existing pin preserved, regardless of origin metadata.                   |
 | An `edge` or legacy `latest` alias equal to the saved `radiusVersion`, with a released managed CLI | Moved to the managed CLI's extension.                                    |
+| Legacy ACR `:latest` with saved `radiusVersion: "latest"` and an authorized edge CLI               | Moved to GHCR `:edge`.                                                   |
 | Newer than the managed CLI's                                                                       | Version conflict. The error says to update the Radius plugin.            |
 | Anything else, including custom references and an unverified rolling alias                         | Version conflict. The error asks the user to update or remove the alias. |
 

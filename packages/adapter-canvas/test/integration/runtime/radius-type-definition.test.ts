@@ -3040,6 +3040,7 @@ describe("updating Radius-owned release pins", () => {
   it.each([
     ["a stable pin", `${registry}:0.59`, origin("0.59"), identity.extension],
     ["an edge pin", edge, origin("edge"), identity.extension],
+    ["a legacy developer pin", `${registry}:latest`, origin("latest"), edge],
     [
       "a legacy edge pin",
       `${registry}:latest`,
@@ -3053,7 +3054,7 @@ describe("updating Radius-owned release pins", () => {
       `${registry}:0.61`
     ]
   ])(
-    "moves %s the last run saved to the newer managed extension",
+    "moves %s the last run saved to the managed extension",
     async (_label, pin, originText, cli) => {
       const { staging, current, currentText } = arrange({
         pin,
@@ -3191,19 +3192,35 @@ describe("updating Radius-owned release pins", () => {
     }
   );
 
-  // An edge CLI resolves the mutable `edge` tag. Writing it over a released
-  // pin would commit a value that names no real version.
-  it("never moves a released pin to an edge extension", async () => {
-    const { staging } = arrange({
-      pin: identity.extension,
-      origin: origin("0.60")
-    });
-
-    await expect(
-      resolver.writeStagedBicepConfig(staging, edge)
-    ).rejects.toThrow(/cannot be updated automatically/u);
-    expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+  it("preserves the published ACR channel across the v0.62.1 registry switch", async () => {
+    const pin = `${registry}:0.62`;
+    const { staging, current, currentText } = arrange({ pin, origin: null });
+    await resolver.writeStagedBicepConfig(
+      staging,
+      resolver.deriveExtensionReference("v0.62.1")
+    );
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions.radius
+    ).toBe(pin);
+    expect(fs.readFileSync(current, "utf8")).toBe(currentText);
   });
+
+  it.each([
+    [identity.extension, origin("0.60")],
+    [`${registry}:latest`, null],
+    [`${registry}:latest`, origin("edge")]
+  ])(
+    "rejects moving %s to edge without a verified legacy rolling pin",
+    async (pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
+      await expect(
+        resolver.writeStagedBicepConfig(staging, edge)
+      ).rejects.toThrow(/cannot be updated automatically/u);
+      expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    }
+  );
 });
 
 describe("staged resolved types", () => {
