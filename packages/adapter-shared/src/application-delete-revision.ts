@@ -1,5 +1,6 @@
 import {
   DELETE_APP_DISPATCHER_FILE,
+  DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
   RADIUS_WORKFLOW_DIR,
   RADIUS_WORKFLOW_REPO
@@ -80,7 +81,13 @@ export async function renderImmutableDeleteBundle(
       "      approved_provider:"
     ) ||
     !workflows[DELETE_ENV_DISPATCHER_FILE].includes(
-      "${{ inputs.expected_provider }}"
+      "EXPECTED_PROVIDER: ${{ inputs.expected_provider }}"
+    ) ||
+    !workflows[DELETE_ENV_DISPATCHER_FILE].includes(
+      "expected_provider: ${{ inputs.expected_provider }}"
+    ) ||
+    !workflows[DELETE_ENV_AZURE_FILE].includes(
+      "EXPECTED_PROVIDER: ${{ inputs.expected_provider }}"
     )
   )
     throw new Error(
@@ -179,29 +186,32 @@ export async function resolveApplicationDeleteRevision(
   return { kind: "verified", ref, workflowId };
 }
 
-function matchesBundleWorkflow(
-  name: string,
-  actual: string,
-  expected: string
-): boolean {
-  const content = actual.replaceAll("\r\n", "\n");
-  if (
-    name !== DELETE_APP_DISPATCHER_FILE &&
-    name !== DELETE_ENV_DISPATCHER_FILE
-  )
-    return content === expected.replaceAll("\r\n", "\n");
-  const environment = /^ {8}default: '([a-zA-Z0-9_. -]{1,255})'$/m.exec(
-    content
-  )?.[1];
-  if (!environment) return false;
-  const rendered = expected
-    .replaceAll("\r\n", "\n")
-    .replace(
+function createBundleMatcher(): typeof matchesApplicationDeleteWorkflow {
+  let bundleDefault: string | undefined;
+  return (name, actual, expected) => {
+    const content = actual.replaceAll("\r\n", "\n");
+    const normalized = expected.replaceAll("\r\n", "\n");
+    if (
+      name !== DELETE_APP_DISPATCHER_FILE &&
+      name !== DELETE_ENV_DISPATCHER_FILE
+    )
+      return content === normalized;
+    const environment = /^ {8}default: '([a-zA-Z0-9_. -]{1,255})'$/m.exec(
+      content
+    )?.[1];
+    if (
+      !environment ||
+      (bundleDefault !== undefined && environment !== bundleDefault)
+    )
+      return false;
+    bundleDefault = environment;
+    const rendered = normalized.replace(
       /^(\s*(?:default:|(?:environment|name): \$\{\{ inputs\.(?:environment_name \|\| inputs\.)?environment \|\|) ')radius-delete-bundle-default('(?: \}\})?)$/gm,
       (_match, prefix: string, suffix: string) =>
         `${prefix}${environment}${suffix}`
     );
-  return content === rendered;
+    return content === rendered;
+  };
 }
 
 function bundleRepository(repo: string): string {
@@ -295,7 +305,7 @@ export async function verifyDeleteBundleCommit(
     expected,
     [DELETE_APP_DISPATCHER_FILE, DELETE_ENV_DISPATCHER_FILE],
     ports,
-    matchesBundleWorkflow
+    createBundleMatcher()
   );
   return {
     repo,

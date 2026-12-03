@@ -84,6 +84,7 @@ jobs:
     if: ${{ needs.detect.outputs.provider == 'azure' }}
     uses: ./.github/workflows/delete-environment-azure.yml
     with:
+      expected_provider: ${{ inputs.expected_provider }}
       environment: ${{ inputs.environment || '{{ENV}}' }}
       resource_type: environment
       name: ${{ inputs.environment_name || inputs.environment || '{{ENV}}' }}

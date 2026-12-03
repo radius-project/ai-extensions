@@ -135,6 +135,33 @@ describe("immutable delete bundle draft", () => {
     ).rejects.toThrow("did not resolve the exact delete workflow tag");
   });
 
+  it.each([
+    [{ commit: "main" }, "full deployment repository commit"],
+    [{ repo: "octo/.." }, "owner/repo"],
+    [{ repo: "octo/todo/extra" }, "owner/repo"],
+    ...["0", "042", "abc", "9007199254740992"].map(
+      (id) => [{ releaseId: id }, "numeric draft release ID"] as const
+    )
+  ] as const)(
+    "rejects invalid draft inputs before reads (%j)",
+    async (fields, message) => {
+      const read = vi.fn(async () => {
+        throw new Error("Unexpected read");
+      });
+      const readTagRef = vi.fn(async () => {
+        throw new Error("Unexpected tag read");
+      });
+      await expect(
+        verifyDeleteBundleDraft(
+          { ...input, commit: target, releaseId, ...fields },
+          { read, readTagRef }
+        )
+      ).rejects.toThrow(message);
+      expect(read).not.toHaveBeenCalled();
+      expect(readTagRef).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([{ id: 43 }, { draft: false }, { tag_name: "other-tag" }])(
     "rejects a response that does not identify the expected draft (%j)",
     async (fields) => {
@@ -146,6 +173,57 @@ describe("immutable delete bundle draft", () => {
 });
 
 describe("immutable delete bundle", () => {
+  it("rejects individually valid dispatchers with different defaults", async () => {
+    const ports = await fixture();
+    const name = "delete-environment.yml";
+    ports.workflows[name] = ports.workflows[name].replaceAll(
+      "Checkout preview",
+      "staging"
+    );
+    await expect(resolveImmutableDeleteBundle(input, ports)).rejects.toThrow(
+      `does not contain the expected ${name}`
+    );
+  });
+
+  it("rechecks the Azure execution job after provider detection", async () => {
+    const { workflows } = await fixture();
+    const dispatcher = parse(workflows["delete-environment.yml"]);
+    const provider = parse(workflows["delete-environment-azure.yml"]);
+    const guard = provider.jobs.delete.steps[0];
+    expect(dispatcher.jobs.azure.with.expected_provider).toBe(
+      "${{ inputs.expected_provider }}"
+    );
+    expect(provider.on.workflow_call.inputs.expected_provider).toMatchObject({
+      type: "string",
+      required: false,
+      default: ""
+    });
+    expect(guard.env).toEqual({
+      AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
+      AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
+      EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
+    });
+    if (process.platform !== "win32") {
+      for (const [expected, azure, aws, status] of [
+        ["azure", "configured", "", 0],
+        ["azure", "configured", "drifted", 1],
+        ["azure", "", "", 1],
+        ["aws", "configured", "", 1],
+        ["", "", "configured", 0]
+      ] as const) {
+        const run = spawnSync("bash", ["-e", "-c", guard.run], {
+          encoding: "utf8",
+          env: {
+            EXPECTED_PROVIDER: expected,
+            AZURE_CLIENT_ID: azure,
+            AWS_ROLE_ARN: aws
+          }
+        });
+        expect(run.status, run.stderr).toBe(status);
+      }
+    }
+  });
+
   it("refuses a default that cannot safely be emitted into a workflow expression", async () => {
     const ports = await fixture();
     await expect(

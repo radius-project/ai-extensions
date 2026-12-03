@@ -58,12 +58,33 @@ async function file(
     !("encoding" in data) ||
     data.encoding !== "base64" ||
     !("content" in data) ||
-    typeof data.content !== "string"
+    typeof data.content !== "string" ||
+    !("size" in data) ||
+    typeof data.size !== "number" ||
+    !Number.isSafeInteger(data.size) ||
+    data.size < 0
   )
     throw new Error(
       `GitHub did not return the expected file: ${repo}/${path}.`
     );
-  return Buffer.from(data.content, "base64").toString("utf8");
+  const encoded = data.content.replace(/[\r\n]/gu, "");
+  const bytes = Buffer.from(encoded, "base64");
+  if (bytes.length !== data.size || bytes.toString("base64") !== encoded)
+    throw new Error(
+      `GitHub returned invalid base64 file content: ${repo}/${path}.`
+    );
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes
+    );
+  } catch (error) {
+    throw new Error(
+      `GitHub returned invalid UTF-8 file content: ${repo}/${path}.`,
+      {
+        cause: error
+      }
+    );
+  }
 }
 
 async function main(): Promise<void> {
