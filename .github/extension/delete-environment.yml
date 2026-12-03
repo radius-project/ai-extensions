@@ -4,7 +4,7 @@
 # provider (delete-environment-azure.yml) live here so the environment-delete
 # safety guard (refuse to delete an environment that still has deployed apps)
 # can be owned and reviewed in this repo. The extension commits both files
-# verbatim (only filling the {{ENV}} dispatch default) into the target repo's
+# with the configured dispatch default into the target repo's
 # .github/workflows/.
 #
 # It binds to the selected GitHub Environment so environment-scoped variables are
@@ -33,6 +33,10 @@ on:
         description: 'Opaque id echoed into the run name so the dispatcher can match this exact run'
         required: false
         default: ''
+      expected_provider:
+        description: 'Expected provider for a guarded Azure delete (leave empty for Canvas)'
+        required: false
+        default: ''
 
 permissions:
   id-token: write
@@ -56,7 +60,14 @@ jobs:
         env:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
         run: |
+          if [ -n "$EXPECTED_PROVIDER" ]; then
+            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+              echo "The GitHub Environment does not match the approved Azure provider." >&2
+              exit 1
+            fi
+          fi
           if [ -n "$AZURE_CLIENT_ID" ]; then
             echo "provider=azure" >> "$GITHUB_OUTPUT"
           elif [ -n "$AWS_ROLE_ARN" ]; then

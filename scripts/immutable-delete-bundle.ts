@@ -1,0 +1,127 @@
+import { spawnSync } from "node:child_process";
+import {
+  immutableDeleteBundleTag,
+  renderImmutableDeleteBundle,
+  resolveImmutableDeleteBundle,
+  verifyDeleteBundleCommit
+} from "../packages/adapter-shared/src/application-delete-revision.js";
+
+function request(path: string, allowMissing = false): unknown {
+  const result = spawnSync(
+    "gh",
+    [
+      "api",
+      "--hostname",
+      "github.com",
+      "--method",
+      "GET",
+      "-H",
+      "X-GitHub-Api-Version: 2022-11-28",
+      path
+    ],
+    {
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+      timeout: 20_000
+    }
+  );
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    const error = result.stderr.trim();
+    if (allowMissing && /\(HTTP 404\)$/u.test(error)) return null;
+    throw new Error(
+      `Unable to read ${path} with the active GitHub account: ${error}`
+    );
+  }
+  return JSON.parse(result.stdout);
+}
+
+async function file(
+  repo: string,
+  path: string,
+  revision: string
+): Promise<string | null> {
+  const data = request(
+    `/repos/${repo}/contents/${path}?ref=${encodeURIComponent(revision)}`,
+    true
+  );
+  if (data === null) return null;
+  if (
+    typeof data !== "object" ||
+    !("type" in data) ||
+    data.type !== "file" ||
+    !("path" in data) ||
+    data.path !== path ||
+    !("encoding" in data) ||
+    data.encoding !== "base64" ||
+    !("content" in data) ||
+    typeof data.content !== "string"
+  )
+    throw new Error(
+      `GitHub did not return the expected file: ${repo}/${path}.`
+    );
+  return Buffer.from(data.content, "base64").toString("utf8");
+}
+
+async function main(): Promise<void> {
+  const [command, revision, variant, target, commit, ...rest] =
+    process.argv.slice(2);
+  if (
+    rest.length ||
+    !revision ||
+    !target ||
+    (variant !== "azure" && variant !== "azure-aws") ||
+    (command !== "render" &&
+      command !== "verify" &&
+      command !== "verify-commit") ||
+    (command === "verify-commit" ? !commit : commit !== undefined)
+  )
+    throw new Error(
+      "Usage: immutable-delete-bundle render <source-sha> <azure|azure-aws> <default-environment>\n" +
+        "       immutable-delete-bundle verify <source-sha> <azure|azure-aws> <owner/repo>\n" +
+        "       immutable-delete-bundle verify-commit <source-sha> <azure|azure-aws> <owner/repo> <commit-sha>"
+    );
+  const host = {
+    read: async (path: string) => request(path),
+    readRelease: async (path: string) => request(path, true),
+    file
+  };
+  if (command === "verify-commit" && commit) {
+    const candidate = await verifyDeleteBundleCommit(
+      { repo: target, sourceRevision: revision, variant, commit },
+      host
+    );
+    const tag = immutableDeleteBundleTag(revision, variant);
+    if (request(`/repos/${target}/git/ref/tags/${tag}`, true) !== null)
+      throw new Error(
+        `Tag "${tag}" already exists. Verify its published release instead; do not reuse it.`
+      );
+    console.log(JSON.stringify({ ...candidate, tag }, null, 2));
+    return;
+  }
+  if (command === "verify") {
+    console.log(
+      JSON.stringify(
+        await resolveImmutableDeleteBundle(
+          { repo: target, sourceRevision: revision, variant },
+          host
+        ),
+        null,
+        2
+      )
+    );
+    return;
+  }
+  console.log(
+    JSON.stringify(
+      await renderImmutableDeleteBundle(target, revision, variant, file),
+      null,
+      2
+    )
+  );
+}
+
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});
