@@ -476,10 +476,12 @@ jobs:
       # deletes, and its delete runs in the background: a Deployment goes
       # before its ReplicaSets and Pods. So the sweep reads and deletes those
       # too, owners first and in the foreground, and waits until nothing it
-      # deleted, nothing of the fixture being deleted, and nothing of an
-      # environment the later steps remove, whatever its age, is listed. It
-      # reads which environments those are with the same rule they use.
-      # Identity and GitHub recovery wait for this step.
+      # deleted is listed, and nothing of the fixture's whatever its age,
+      # unless its environment is a current one. Current environments are the
+      # ones the environment step keeps. Every other environment's state can
+      # go in the later steps, which select it by their own rules, so its
+      # workloads must be gone first. Identity and GitHub recovery wait for
+      # this step.
       #
       # This is not gated on the Radius application delete succeeding, because
       # that failing is precisely what strands a workload here.
@@ -563,39 +565,44 @@ jobs:
             | sort_by(((.kind | ascii_downcase) + "s") as $resource | $order | index($resource))
             | .[] | [.kind, .name, .namespace, .environment] | @tsv' "$leaked")
 
-          # The environments the later steps remove. Without them, nothing
-          # tells this step which recent workloads recovery must wait for, so
-          # the step fails, after its deletes, and recovery waits.
+          # The current environments: the ones the environment step keeps,
+          # because they are not yet expired. Without them, nothing tells this
+          # step which workloads recovery may leave, so the step fails, after
+          # its deletes, and recovery waits.
           environments="$RUNNER_TEMP/cluster-cleanup-environments.json"
-          expired_environments="$RUNNER_TEMP/cluster-cleanup-expired-environments.json"
+          current_environments="$RUNNER_TEMP/cluster-cleanup-current-environments.json"
           environments_error="$RUNNER_TEMP/cluster-cleanup-environments.stderr"
-          echo '[]' >"$expired_environments"
+          echo '[]' >"$current_environments"
           if gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments?per_page=100" \
               >"$environments" 2>"$environments_error"; then
             node --input-type=module - \
-              "$environments" "$ENVIRONMENT_PREFIX" "$cutoff" "$expired_environments" <<'NODE'
+              "$environments" "$ENVIRONMENT_PREFIX" "$cutoff" "$current_environments" <<'NODE'
           import { readFile, writeFile } from "node:fs/promises";
           const [environmentsFile, prefix, cutoff, outputFile] = process.argv.slice(2);
-          const { selectExpiredEnvironments } = await import(
+          const { selectExpiredEnvironments, selectPrefixedEnvironments } = await import(
             "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
           );
           const environments = JSON.parse(await readFile(environmentsFile, "utf8"));
+          const expired = new Set(selectExpiredEnvironments(environments, prefix, cutoff));
           await writeFile(
             outputFile,
-            JSON.stringify(selectExpiredEnvironments(environments, prefix, cutoff))
+            JSON.stringify(
+              selectPrefixedEnvironments(environments, prefix).filter(
+                (name) => !expired.has(name)
+              )
+            )
           );
           NODE
           else
             cat "$environments_error" >&2
-            failures+=("list environments in $FIXTURE_REPOSITORY, so recovery cannot tell which workloads to wait for")
+            failures+=("list environments in $FIXTURE_REPOSITORY, so recovery cannot tell which workloads it may leave")
           fi
 
           # Probe 0 = present, 1 = gone, 2 = terminal, 3 = transient. A workload
-          # counts while the same selector would still delete it, while it is
-          # being deleted, or while its environment is one the later steps
-          # remove, whatever its age. Once Radius's delete has removed the
-          # owners, a Pod made after the cutoff can still run before the
-          # garbage collector starts deleting it.
+          # counts while the same selector would still delete it, or, whatever
+          # its age, while its environment isn't a current one. Once Radius's
+          # delete has removed the owners, a Pod made after the cutoff can
+          # still run before the garbage collector starts deleting it.
           leaked_workloads_probe() {
             local remaining="$RUNNER_TEMP/cluster-cleanup-remaining.json"
             local output
@@ -613,32 +620,26 @@ jobs:
             printf '%s' "$output" >"$objects"
             if ! node --input-type=module - \
               "$objects" "$ENVIRONMENT_PREFIX" "$FIXTURE_APPLICATION" "$cutoff" "$any_age" \
-              "$expired_environments" "$remaining" <<'NODE'
+              "$current_environments" "$remaining" <<'NODE'
           import { readFile, writeFile } from "node:fs/promises";
-          const [objectsFile, prefix, application, cutoff, anyAge, expiredFile, outputFile] =
+          const [objectsFile, prefix, application, cutoff, anyAge, currentFile, outputFile] =
             process.argv.slice(2);
           const { selectLeakedClusterWorkloads } = await import(
             "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
           );
           const objects = JSON.parse(await readFile(objectsFile, "utf8"));
-          const expired = new Set(
-            JSON.parse(await readFile(expiredFile, "utf8")).map((name) => name.toLowerCase())
+          const current = new Set(
+            JSON.parse(await readFile(currentFile, "utf8")).map((name) => name.toLowerCase())
           );
           const leaked = selectLeakedClusterWorkloads(objects, prefix, application, cutoff);
-          const terminating = selectLeakedClusterWorkloads(
-            { items: objects.items.filter((item) => item?.metadata?.deletionTimestamp) },
-            prefix,
-            application,
-            anyAge
-          );
-          const recovering = selectLeakedClusterWorkloads(
+          const unkept = selectLeakedClusterWorkloads(
             objects,
             prefix,
             application,
             anyAge
-          ).filter((item) => expired.has(item.environment.toLowerCase()));
+          ).filter((item) => !current.has(item.environment.toLowerCase()));
           const remaining = new Map(
-            [...leaked, ...terminating, ...recovering].map((item) => [
+            [...leaked, ...unkept].map((item) => [
               `${item.kind}/${item.namespace}/${item.name}`,
               item
             ])
