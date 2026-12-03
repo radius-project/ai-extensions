@@ -11912,6 +11912,9 @@ test.describe("Radius Canvas in Chromium", () => {
       });
     });
     await gotoCanvas(page, canvas, "planned");
+    // The initial plan reloads this document. Wait for the rendered graph
+    // before scanning it or asking Chromium to navigate again.
+    await expect(page.locator(".rad-node__title")).toHaveText(["web", "db"]);
     await expectNoWcagViolations(page);
     // Load-bearing, not a duplicated line: the first load and the axe scan run
     // on a live clock and consume an unpredictable share of the 5s heartbeat
