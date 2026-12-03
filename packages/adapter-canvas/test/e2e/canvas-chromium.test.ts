@@ -1480,11 +1480,21 @@ test.describe("Radius Canvas in Chromium", () => {
       ],
       stdout: JSON.stringify([{ total_count: 1, workflow_runs: [] }])
     };
-    scenario.commands.unshift(listing, {
-      tool: "gh",
-      args: ["api", `/repos/${REPOSITORY}/environments/${environment}`],
-      stdout: JSON.stringify({ name: environment })
-    });
+    scenario.commands.unshift(
+      listing,
+      {
+        tool: "gh",
+        args: ["api", `/repos/${REPOSITORY}`],
+        env: { GH_TOKEN: PLACEHOLDER_SECRET },
+        exitCode: 1,
+        stderr: "HTTP 404: Not Found"
+      },
+      {
+        tool: "gh",
+        args: ["api", `/repos/${REPOSITORY}/environments/${environment}`],
+        stdout: JSON.stringify({ name: environment })
+      }
+    );
     await canvas.setScenario(scenario);
     const check = page.getByRole("button", {
       name: "Check pending deployment operation"
@@ -1547,8 +1557,17 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(check).toBeFocused();
     await expect(confirm).toBeHidden();
     expect(await store.read(key)).toBeNull();
+    const calls = await canvas.cliCalls();
+    expect(calls).toContainEqual(
+      expect.objectContaining({
+        tool: "gh",
+        args: ["api", `/repos/${REPOSITORY}`],
+        matched: true,
+        exitCode: 1
+      })
+    );
     expect(
-      (await canvas.cliCalls()).filter(
+      calls.filter(
         ({ tool, args }) =>
           tool === "gh" &&
           ((args[0] === "workflow" && args[1] === "run") ||

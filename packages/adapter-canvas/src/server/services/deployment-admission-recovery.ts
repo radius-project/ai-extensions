@@ -10,6 +10,7 @@ import {
 type Store = ReturnType<typeof createCanvasDeleteAdmissionStore>;
 type Target = { repo: string; environment: string };
 type View = "deployments" | "deployed";
+const deployWorkflow = "run-rad-commands.yml";
 type Confirmation = {
   token: string;
   instanceId: string;
@@ -90,12 +91,27 @@ export function createDeploymentAdmissionRecovery(ports: {
         throw new Error("Could not verify the selected GitHub account.");
       return executor;
     };
-    const lookupLogin = await ports.readLogin();
-    const lookupExecutor = await select(lookupLogin);
-    const { id } = await readDeleteRepository(
-      repo,
-      createSelectedDeleteGitHub(lookupExecutor).read
-    );
+    const readRepository = (executor: SelectedGhExecutor) =>
+      readDeleteRepository(repo, createSelectedDeleteGitHub(executor).read);
+    const displayLogin = await ports.readLogin();
+    const lookup = async () => {
+      try {
+        const executor = await select(displayLogin);
+        return { executor, id: (await readRepository(executor)).id };
+      } catch (displayError) {
+        // The acting account may establish the lookup key, but it does not
+        // replace the workflow-specific account required to clear the record.
+        const actingLogin = await ports.readLogin(deployWorkflow);
+        if (
+          !actingLogin ||
+          actingLogin.toLowerCase() === displayLogin.toLowerCase()
+        )
+          throw displayError;
+        const executor = await select(actingLogin);
+        return { executor, id: (await readRepository(executor)).id };
+      }
+    };
+    const { executor: lookupExecutor, id } = await lookup();
     const key = { host: "github.com", repositoryId: id, environment };
     const pending = await ports.store.read(key);
     assertCurrent();
@@ -152,13 +168,13 @@ export function createDeploymentAdmissionRecovery(ports: {
       );
 
     const executor =
-      lookupLogin.toLowerCase() === login.toLowerCase() ?
+      lookupExecutor.login.toLowerCase() === login.toLowerCase() ?
         lookupExecutor
       : await select(login);
     const github = createSelectedDeleteGitHub(executor);
     if (
       executor !== lookupExecutor &&
-      (await readDeleteRepository(repo, github.read)).id !== id
+      (await readRepository(executor)).id !== id
     )
       throw new Error(
         "The GitHub repository changed. Recheck deployment recovery."

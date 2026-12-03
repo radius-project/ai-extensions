@@ -37,6 +37,7 @@ describe("Canvas deployment admission recovery", () => {
     const remote = {
       account: record.account,
       displayAccount: "",
+      displayRepositoryDenied: false,
       count: 0,
       attempt: 1,
       latestStatus: "completed",
@@ -98,7 +99,14 @@ describe("Canvas deployment admission recovery", () => {
       credentialSource: "injected",
       scopes: [],
       requiresKeyringSwitch: false,
-      run,
+      run: (args, options) =>
+        (
+          remote.displayRepositoryDenied &&
+          login === remote.displayAccount &&
+          args[1] === prefix
+        ) ?
+          Promise.resolve({ code: 1, stdout: "", stderr: "HTTP 404" })
+        : run(args, options),
       runOrThrow: () => {
         throw new Error("Unexpected executor operation");
       },
@@ -126,29 +134,59 @@ describe("Canvas deployment admission recovery", () => {
     return { store, recover, remote, run, state, selectExecutor };
   }
 
-  it("verifies and clears with the deploy acting account even when the display account differs", async () => {
-    const { store, recover, remote, selectExecutor } = fixture();
+  it.each([false, true])(
+    "clears with the deploy acting account (display repository access denied: %s)",
+    async (denied) => {
+      const { store, recover, remote, selectExecutor } = fixture();
+      remote.displayAccount = "display-user";
+      remote.displayRepositoryDenied = denied;
+      const lease = await store.owner.bind();
+      try {
+        expect(await store.acquire(key, record, lease.nonce)).not.toBeNull();
+      } finally {
+        await lease.close();
+      }
+      const preview = await recover(input);
+      const token = "token" in preview.body ? preview.body.token : undefined;
+      expect(token).toBeTypeOf("string");
+      const result = await recover({ ...input, token });
+      expect(result.body).toEqual({
+        message: "Reservation cleared. Radius did not dispatch any workflow."
+      });
+      expect(selectExecutor.mock.calls.flat()).toEqual([
+        "display-user",
+        record.account,
+        "display-user",
+        record.account
+      ]);
+      expect(await store.read(key)).toBeNull();
+    }
+  );
+
+  it("cannot use the deploy acting account to recover a delete reservation", async () => {
+    const { store, recover, remote, run } = fixture();
     remote.displayAccount = "display-user";
+    remote.displayRepositoryDenied = true;
     const lease = await store.owner.bind();
     try {
-      expect(await store.acquire(key, record, lease.nonce)).not.toBeNull();
+      await store.acquire(
+        key,
+        {
+          ...record,
+          account: remote.displayAccount,
+          workflow: "delete-application.yml"
+        },
+        lease.nonce
+      );
     } finally {
       await lease.close();
     }
-    const preview = await recover(input);
-    const token = "token" in preview.body ? preview.body.token : undefined;
-    expect(token).toBeTypeOf("string");
-    const result = await recover({ ...input, token });
-    expect(result.body).toEqual({
-      message: "Reservation cleared. Radius did not dispatch any workflow."
-    });
-    expect(selectExecutor.mock.calls.flat()).toEqual([
-      "display-user",
-      record.account,
-      "display-user",
-      record.account
+
+    await expect(recover(input)).rejects.toThrow("HTTP 404");
+    expect(await store.read(key)).toMatchObject({ phase: "reserved" });
+    expect(run.mock.calls.map(([args]) => args[1])).toEqual([
+      `/repos/${target.repo}`
     ]);
-    expect(await store.read(key)).toBeNull();
   });
 
   it.skipIf(process.platform !== "linux").each([false, true])(
