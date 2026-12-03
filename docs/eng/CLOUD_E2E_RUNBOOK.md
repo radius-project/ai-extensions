@@ -104,7 +104,7 @@ The product is not implicated. Establish that, then decide whether to re-run or 
 
 A previous run did not clean up, so this one refused to start rather than asserting against someone else's leftovers. This is the failure the clean-slate probe exists to produce, and it is working correctly when you see it.
 
-The cleanup workflow runs automatically once daily, two hours before the scheduled Cloud E2E run. For each expired test environment, it first dispatches the fixture repository's `delete-application.yml` workflow and waits for Radius to delete the Kubernetes and Azure resources in the application, including the Azure-backed PostgreSQL resource. Cleanup also sweeps the fixture-labelled Kubernetes workloads and stale resources in the shared Azure resource group itself, so a missing or failed dispatcher strands nothing. Labelled workloads are the kinds Radius renders, Jobs, ServiceAccounts, and the ReplicaSets and Pods made from them, which carry the same labels. Radius deletes in the background, so its delete can succeed while a Deployment's Pods still run. The workload sweep deletes owners first, in the foreground, and waits until nothing it deleted and none of the fixture's terminating workloads is listed. Identity and GitHub recovery continue only after the workload sweep succeeds and either the Radius delete workflow or the shared resource group sweep succeeds. It deletes the run's Entra identity, Azure role assignments, GitHub deployment records, GitHub Environment, and GHCR state package. It also retains the legacy sweep for tagged per-run resource groups created by older workflow revisions. The sweep explicitly excludes `AIEXT_CLOUD_E2E_RESOURCE_GROUP`, even if that group later matches the legacy prefix and tags. It never deletes the configured shared resource group or AKS cluster.
+The cleanup workflow runs automatically once daily, two hours before the scheduled Cloud E2E run. For each expired test environment, it first dispatches the fixture repository's `delete-application.yml` workflow and waits for Radius to delete the Kubernetes and Azure resources in the application, including the Azure-backed PostgreSQL resource. Cleanup also sweeps the fixture-labelled Kubernetes workloads and stale resources in the shared Azure resource group itself, so a missing or failed dispatcher strands nothing. Labelled workloads are the kinds Radius renders, Jobs, ServiceAccounts, and the ReplicaSets and Pods made from them, which carry the same labels. Radius deletes in the background, so its delete can succeed while a Deployment's Pods still run. The workload sweep deletes owners first, in the foreground, and waits until nothing it deleted, none of the fixture's terminating workloads, and nothing labelled for an environment the later steps remove, whatever its age, is listed. It fails, so recovery waits, when it can't list the fixture's GitHub Environments. Identity and GitHub recovery continue only after the workload sweep succeeds and either the Radius delete workflow or the shared resource group sweep succeeds. It deletes the run's Entra identity, Azure role assignments, GitHub deployment records, GitHub Environment, and GHCR state package. It also retains the legacy sweep for tagged per-run resource groups created by older workflow revisions. The sweep explicitly excludes `AIEXT_CLOUD_E2E_RESOURCE_GROUP`, even if that group later matches the legacy prefix and tags. It never deletes the configured shared resource group or AKS cluster.
 
 Cleanup runs as four jobs. `scope` reads the pinned fixture and checks the published variable. Each cloud's job then reclaims only its own environments: `purge-azure` selects `radtest-` names and skips `radtest-aws-` names, which belong to `purge-aws` (see [AWS leaked state](#aws-leaked-state)). `reset-fixture` runs only when every cloud's job succeeded. It deletes the generated workflow branches and their pull requests, which can't be tied to one cloud, and then resets the fixture default branch. If a cloud's job fails, both stay in place so the next run can retry. **Run it by hand rather than deleting things yourself**:
 
@@ -120,17 +120,17 @@ gh workflow run cloud-e2e-cleanup.yml --repo radius-project/ai-extensions -f max
 
 Cleanup verifies each delete:
 
-| Delete                                  | Verification                                          | Timeout     |
-|-----------------------------------------|-------------------------------------------------------|-------------|
-| Radius workloads on the shared cluster  | The labelled workloads are gone, terminating ones too | 180 seconds |
-| `default-cloud-e2e` namespace           | The namespace is gone                                 | 120 seconds |
-| Resources in the shared resource group  | Only the AKS cluster remains                          | 300 seconds |
-| Entra service principal                 | Microsoft Graph returns `Request_ResourceNotFound`    | 60 seconds  |
-| Entra application                       | Microsoft Graph returns `Request_ResourceNotFound`    | 60 seconds  |
-| GitHub deployment record                | The REST API returns `404`                            | 60 seconds  |
-| Radius environment (GitHub Environment) | The REST API returns `404`                            | 60 seconds  |
-| GHCR state package                      | The package cannot be read                            | 12 seconds  |
-| Fallback pull request and branch        | The pull request is closed and the branch is gone     | 60 seconds  |
+| Delete                                  | Verification                                                                                       | Timeout     |
+|-----------------------------------------|----------------------------------------------------------------------------------------------------|-------------|
+| Radius workloads on the shared cluster  | The labelled workloads are gone, as are terminating ones and those of an environment being removed | 180 seconds |
+| `default-cloud-e2e` namespace           | The namespace is gone                                                                              | 120 seconds |
+| Resources in the shared resource group  | Only the AKS cluster remains                                                                       | 300 seconds |
+| Entra service principal                 | Microsoft Graph returns `Request_ResourceNotFound`                                                 | 60 seconds  |
+| Entra application                       | Microsoft Graph returns `Request_ResourceNotFound`                                                 | 60 seconds  |
+| GitHub deployment record                | The REST API returns `404`                                                                         | 60 seconds  |
+| Radius environment (GitHub Environment) | The REST API returns `404`                                                                         | 60 seconds  |
+| GHCR state package                      | The package cannot be read                                                                         | 12 seconds  |
+| Fallback pull request and branch        | The pull request is closed and the branch is gone                                                  | 60 seconds  |
 
 Each check call gets only the time that remains before its timeout. If a call stalls, cleanup stops it and its child processes, and the wait between calls never passes the timeout.
 

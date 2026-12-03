@@ -476,7 +476,9 @@ jobs:
       # deletes, and its delete runs in the background: a Deployment goes
       # before its ReplicaSets and Pods. So the sweep reads and deletes those
       # too, owners first and in the foreground, and waits until nothing it
-      # deleted, and nothing of the fixture that is being deleted, is listed.
+      # deleted, nothing of the fixture being deleted, and nothing of an
+      # environment the later steps remove, whatever its age, is listed. It
+      # reads which environments those are with the same rule they use.
       # Identity and GitHub recovery wait for this step.
       #
       # This is not gated on the Radius application delete succeeding, because
@@ -487,6 +489,8 @@ jobs:
         env:
           AKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME }}
           FIXTURE_APPLICATION: ${{ needs.scope.outputs.fixture-application }}
+          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RADIUS_ENVIRONMENT_NAMESPACE: ${{ needs.scope.outputs.radius-environment-namespace }}
           RESOURCE_GROUP: ${{ vars.AIEXT_CLOUD_E2E_RESOURCE_GROUP }}
           SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -559,10 +563,39 @@ jobs:
             | sort_by(((.kind | ascii_downcase) + "s") as $resource | $order | index($resource))
             | .[] | [.kind, .name, .namespace, .environment] | @tsv' "$leaked")
 
+          # The environments the later steps remove. Without them, nothing
+          # tells this step which recent workloads recovery must wait for, so
+          # the step fails, after its deletes, and recovery waits.
+          environments="$RUNNER_TEMP/cluster-cleanup-environments.json"
+          expired_environments="$RUNNER_TEMP/cluster-cleanup-expired-environments.json"
+          environments_error="$RUNNER_TEMP/cluster-cleanup-environments.stderr"
+          echo '[]' >"$expired_environments"
+          if gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments?per_page=100" \
+              >"$environments" 2>"$environments_error"; then
+            node --input-type=module - \
+              "$environments" "$ENVIRONMENT_PREFIX" "$cutoff" "$expired_environments" <<'NODE'
+          import { readFile, writeFile } from "node:fs/promises";
+          const [environmentsFile, prefix, cutoff, outputFile] = process.argv.slice(2);
+          const { selectExpiredEnvironments } = await import(
+            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
+          );
+          const environments = JSON.parse(await readFile(environmentsFile, "utf8"));
+          await writeFile(
+            outputFile,
+            JSON.stringify(selectExpiredEnvironments(environments, prefix, cutoff))
+          );
+          NODE
+          else
+            cat "$environments_error" >&2
+            failures+=("list environments in $FIXTURE_REPOSITORY, so recovery cannot tell which workloads to wait for")
+          fi
+
           # Probe 0 = present, 1 = gone, 2 = terminal, 3 = transient. A workload
-          # counts while the same selector would still delete it, or while it
-          # is being deleted, whatever its age. A Pod a ReplicaSet made after
-          # the cutoff can still be terminating once its owners are gone.
+          # counts while the same selector would still delete it, while it is
+          # being deleted, or while its environment is one the later steps
+          # remove, whatever its age. Once Radius's delete has removed the
+          # owners, a Pod made after the cutoff can still run before the
+          # garbage collector starts deleting it.
           leaked_workloads_probe() {
             local remaining="$RUNNER_TEMP/cluster-cleanup-remaining.json"
             local output
@@ -579,14 +612,18 @@ jobs:
             fi
             printf '%s' "$output" >"$objects"
             if ! node --input-type=module - \
-              "$objects" "$ENVIRONMENT_PREFIX" "$FIXTURE_APPLICATION" "$cutoff" "$any_age" "$remaining" <<'NODE'
+              "$objects" "$ENVIRONMENT_PREFIX" "$FIXTURE_APPLICATION" "$cutoff" "$any_age" \
+              "$expired_environments" "$remaining" <<'NODE'
           import { readFile, writeFile } from "node:fs/promises";
-          const [objectsFile, prefix, application, cutoff, anyAge, outputFile] =
+          const [objectsFile, prefix, application, cutoff, anyAge, expiredFile, outputFile] =
             process.argv.slice(2);
           const { selectLeakedClusterWorkloads } = await import(
             "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
           );
           const objects = JSON.parse(await readFile(objectsFile, "utf8"));
+          const expired = new Set(
+            JSON.parse(await readFile(expiredFile, "utf8")).map((name) => name.toLowerCase())
+          );
           const leaked = selectLeakedClusterWorkloads(objects, prefix, application, cutoff);
           const terminating = selectLeakedClusterWorkloads(
             { items: objects.items.filter((item) => item?.metadata?.deletionTimestamp) },
@@ -594,8 +631,14 @@ jobs:
             application,
             anyAge
           );
+          const recovering = selectLeakedClusterWorkloads(
+            objects,
+            prefix,
+            application,
+            anyAge
+          ).filter((item) => expired.has(item.environment.toLowerCase()));
           const remaining = new Map(
-            [...leaked, ...terminating].map((item) => [
+            [...leaked, ...terminating, ...recovering].map((item) => [
               `${item.kind}/${item.namespace}/${item.name}`,
               item
             ])

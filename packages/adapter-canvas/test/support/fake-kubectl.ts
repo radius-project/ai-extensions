@@ -14,11 +14,8 @@
 // fake models by reading until it is, and fails as kubectl does when that
 // takes too long.
 
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { FakeKubernetes, FakePropagation } from "./aws/fake-kubernetes.js";
 
@@ -97,6 +94,9 @@ export class FakeKubectl {
   // kubectl's docs don't say how a list of several kinds is ordered, so a
   // test can have it come back reversed.
   reverseLists = false;
+  // Runs before each call is answered, so a test can change the cluster
+  // between a script's reads, as a controller would.
+  beforeCall: (args: readonly string[]) => void = () => {};
 
   constructor(
     readonly kube: FakeKubernetes,
@@ -105,6 +105,7 @@ export class FakeKubectl {
 
   run(args: readonly string[]): FakeKubectlResult {
     this.calls.push([...args]);
+    this.beforeCall(args);
     const failure = this.failures.find(
       (item) => item.times > 0 && item.matches(args)
     );
@@ -244,8 +245,12 @@ const CLIENT = fileURLToPath(
 );
 
 export interface FakeKubectlCommand {
-  /** A directory with a `kubectl` in it, to put first on a script's PATH. */
-  readonly binDirectory: string;
+  /**
+   * A bash `kubectl` function, to put before a script. A function rather
+   * than a file on PATH, so it works the same in every bash, Git Bash
+   * included.
+   */
+  readonly shellFunction: string;
   close(): Promise<void>;
 }
 
@@ -283,18 +288,13 @@ export async function startFakeKubectl(
     server.listen(0, "127.0.0.1", resolve);
   });
   const { port } = server.address() as AddressInfo;
-  const binDirectory = await mkdtemp(path.join(tmpdir(), "fake-kubectl-"));
-  const script = path.join(binDirectory, "kubectl");
-  await writeFile(
-    script,
-    `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CLIENT)} ${JSON.stringify(`http://127.0.0.1:${port}/`)} "$@"\n`
-  );
-  await chmod(script, 0o755);
+  const command = [process.execPath, CLIENT, `http://127.0.0.1:${port}/`]
+    .map((part) => JSON.stringify(part.replaceAll("\\", "/")))
+    .join(" ");
   return {
-    binDirectory,
+    shellFunction: `kubectl() { ${command} "$@"; }`,
     async close() {
       await new Promise<void>((resolve) => server.close(() => resolve()));
-      await rm(binDirectory, { recursive: true, force: true });
     }
   };
 }

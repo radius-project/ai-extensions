@@ -1,6 +1,4 @@
 import { spawn } from "node:child_process";
-import { access } from "node:fs/promises";
-import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { FakeKubernetes } from "./aws/fake-kubernetes.js";
 import { FakeKubectl, startFakeKubectl } from "./fake-kubectl.js";
@@ -266,10 +264,10 @@ describe("FakeKubectl", () => {
 
 describe("startFakeKubectl", () => {
   async function run(
-    binDirectory: string,
+    shellFunction: string,
     args: readonly string[]
   ): Promise<{ code: number | null; stdout: string; stderr: string }> {
-    const child = spawn(path.join(binDirectory, "kubectl"), args);
+    const child = spawn("bash", ["--noprofile", "--norc", "-s"]);
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
@@ -278,6 +276,8 @@ describe("startFakeKubectl", () => {
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
     });
+    const quoted = args.map((arg) => `'${arg}'`).join(" ");
+    child.stdin.end(`${shellFunction}\nkubectl ${quoted}\n`);
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once("error", reject);
       child.once("close", resolve);
@@ -285,11 +285,11 @@ describe("startFakeKubectl", () => {
     return { code, stdout, stderr };
   }
 
-  it("answers a child process's kubectl from the fake, and cleans up", async () => {
+  it("answers a script's kubectl from the fake, and stops answering once closed", async () => {
     const { kubectl } = cluster();
     const command = await startFakeKubectl(kubectl);
     try {
-      const listedPods = await run(command.binDirectory, [
+      const listedPods = await run(command.shellFunction, [
         "get",
         "pods",
         ...LIST
@@ -299,7 +299,7 @@ describe("startFakeKubectl", () => {
         items: [{ kind: "Pod", metadata: { name: "web-1-a" } }]
       });
 
-      const missing = await run(command.binDirectory, [
+      const missing = await run(command.shellFunction, [
         "delete",
         "pod/gone",
         "--namespace",
@@ -309,7 +309,7 @@ describe("startFakeKubectl", () => {
       expect(missing.stderr).toContain('pods "gone" not found');
 
       // A call the fake refuses exits 99, which no step takes as an answer.
-      expect(await run(command.binDirectory, ["apply", "-f", "x"])).toEqual({
+      expect(await run(command.shellFunction, ["apply", "-f", "x"])).toEqual({
         code: 99,
         stdout: "",
         stderr: "fake kubectl does not take: apply -f x\n"
@@ -317,6 +317,21 @@ describe("startFakeKubectl", () => {
     } finally {
       await command.close();
     }
-    await expect(access(command.binDirectory)).rejects.toThrow();
+    const after = await run(command.shellFunction, ["get", "pods", ...LIST]);
+    expect(after.code).not.toBe(0);
+    expect(kubectl.calls).toHaveLength(3);
+  });
+
+  it("calls beforeCall with each call's arguments before answering it", () => {
+    const { kube, kubectl } = cluster();
+    const seen: string[] = [];
+    kubectl.beforeCall = (args) => {
+      seen.push(args.join(" "));
+      kube.delete(CLUSTER, "Pod", "web-1-a", "default");
+      kube.settle();
+    };
+
+    expect(listed(kubectl, "pods")).toEqual([]);
+    expect(seen).toEqual([["get", "pods", ...LIST].join(" ")]);
   });
 });
