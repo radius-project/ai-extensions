@@ -1348,7 +1348,14 @@ describe("deployments routes (SU-06)", () => {
       "answers but does not cache a listing that %s overtook",
       async (_overtaker, overtake) => {
         const cache = createEnvironmentListingCache();
-        let releaseNames: (names: string) => void = () => undefined;
+        let enterNames!: () => void;
+        const readingNames = new Promise<void>((resolve) => {
+          enterNames = resolve;
+        });
+        let releaseNames!: (names: string) => void;
+        const names = new Promise<string>((resolve) => {
+          releaseNames = resolve;
+        });
         let ghCalls = 0;
         const shared: Partial<DeploymentsDependencies> = {
           deployListCache: cache,
@@ -1356,9 +1363,8 @@ describe("deployments routes (SU-06)", () => {
           ghOrThrow: () => {
             ghCalls += 1;
             if (ghCalls > 1) return Promise.resolve("dev");
-            return new Promise<string>((resolve) => {
-              releaseNames = resolve;
-            });
+            enterNames();
+            return names;
           },
           resolveEnvDeployment: (_repo, environment) =>
             Promise.resolve(row(environment))
@@ -1372,6 +1378,7 @@ describe("deployments routes (SU-06)", () => {
           overtaken.context,
           dependencies(shared)
         );
+        await readingNames;
         overtake(cache);
         releaseNames("dev");
         await listing;

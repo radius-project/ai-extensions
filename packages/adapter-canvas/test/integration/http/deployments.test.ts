@@ -2041,29 +2041,36 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       `${entry.baseUrl}/api/list-deployments?repo=octo/todo&fresh=1`
     );
     await listingEntered;
-    const deleted = await post(
-      entry.baseUrl,
-      "/api/delete-deployment",
-      JSON.stringify({
-        repo: "octo/todo",
-        environment: "dev",
-        application: "todo-app"
-      })
-    );
-    expect(deleted.status).toBe(200);
-    status = "deleting";
-    releaseListing();
+    try {
+      const deleted = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody({
+          repo: "octo/todo",
+          environment: "dev",
+          application: "todo-app"
+        })
+      );
+      expect(deleted.status).toBe(200);
+      status = "deleting";
+    } finally {
+      releaseListing();
+    }
 
     const overtaken = await inFlight;
     expect(overtaken.status).toBe(200);
-    expect(await overtaken.json()).toEqual({ deployments: [row("dev")] });
+    expect(await overtaken.json()).toEqual({
+      deployments: [row("dev")],
+      deleteLogin: "fixture"
+    });
     expect(harness.cache.get("octo/todo")).toBeUndefined();
 
     const next = await fetch(
       `${entry.baseUrl}/api/list-deployments?repo=octo/todo`
     );
     expect(await next.json()).toEqual({
-      deployments: [row("dev", "deleting")]
+      deployments: [row("dev", "deleting")],
+      deleteLogin: "fixture"
     });
   });
 
