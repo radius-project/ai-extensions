@@ -302,6 +302,16 @@ describe("runtime deployment ownership", () => {
     expect(owner.reserve(target, "abandon")).toBeNull();
   });
 
+  it("holds the delete reservation until the handler releases it", () => {
+    const { owner, advance } = fixture();
+    const deletion = owner.reserve(target, "delete");
+    if (!deletion) throw new Error("Missing deletion reservation");
+    advance(30 * 60 * 1000);
+    expect(owner.reserve(target, "deploy")).toBeNull();
+    owner.release(deletion);
+    expect(owner.reserve(target, "deploy")).not.toBeNull();
+  });
+
   it("refuses admission without the current unexpired deploy reservation", () => {
     const { owner, begin, advance } = fixture();
     const { reservation } = begin();

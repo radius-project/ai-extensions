@@ -6,10 +6,8 @@ import type { DeployRequestService } from "../services/deploy-request.js";
 import type { DeploymentRow } from "../services/deployment-resolver.js";
 import { prepareDeploymentCleanup } from "../services/deployment-cleanup-details.js";
 import { reconcileApplicationDelete } from "../services/application-delete-reconciliation.js";
-import {
-  executeApplicationDelete,
-  type EnvironmentDeploymentListing
-} from "@radius-project/adapter-shared";
+import type { EnvironmentDeploymentListing } from "@radius-project/adapter-shared";
+import type { executeGuardedApplicationDelete } from "../services/guarded-application-delete.js";
 import {
   inspectDeploymentListings,
   type ApplicationDefinitionInspection
@@ -20,15 +18,10 @@ import type {
 } from "../services/delete-conflict.js";
 import type { DeletedDeploymentIdentity } from "../services/deployed-view-state.js";
 import { redactGhCredentials } from "../../gh.js";
-import { DELETE_APP_DISPATCHER_FILE } from "../../infra.js";
-import {
-  BARE_GH_COMMAND_PRESENTATION,
-  displayGhCommand,
-  type GhCommandPresentation
-} from "../../gh-command-display.js";
 import {
   projectSafeApplicationGraph,
-  admitApplicationDelete
+  admitApplicationDelete,
+  type AdmittedApplicationDelete
 } from "@radius-project/core";
 
 // What the webview needs to decide whether to keep polling after a failed
@@ -66,29 +59,6 @@ export interface DeployListCache {
   generation(repo: string): number;
 }
 
-// `code` is `string | number` because that is what the legacy runner produced:
-// a spawn failure surfaces a string errno like "ENOENT", and every comparison
-// against it is a `=== 0` / `!== 0` check that treats a string as failure.
-export interface CommandResult {
-  code: string | number;
-  stdout: string;
-  stderr: string;
-  // Set when the runner's timeout killed the child, so the request's outcome is
-  // unknown and no credential fallback may re-run it.
-  timedOut?: boolean;
-}
-
-export interface WorkflowSyncResult {
-  created: string[];
-  failed: { path: string; branch: string }[];
-}
-
-// A timer handle, narrowed to the one method the reservation lease uses. Node's
-// `setTimeout` returns a `Timeout`; a test double returns a plain object.
-export interface TimerHandle {
-  unref?(): void;
-}
-
 export interface DeploymentDispatchLease {
   repo: string;
   environment: string;
@@ -106,8 +76,26 @@ export interface DeploymentsInstanceEntry {
 }
 
 export interface DeploymentsDependencies {
-  id(): string;
-  ghCommandPresentation?: GhCommandPresentation;
+  readDeleteLogin(): Promise<string>;
+  bindDelete(login: string): Promise<{
+    resolveDeployment(
+      target: DeleteConflictRequest
+    ): Promise<DeploymentRow | null>;
+    probeConflict(
+      target: DeleteConflictRequest,
+      admitted?: AdmittedApplicationDelete
+    ): Promise<DeleteConflictProbe>;
+    execute(
+      target: DeleteConflictRequest,
+      identity: AdmittedApplicationDelete,
+      force: boolean
+    ): ReturnType<typeof executeGuardedApplicationDelete>;
+    discover(
+      target: DeleteConflictRequest,
+      correlation: string,
+      since: number
+    ): Promise<number | null>;
+  }>;
   isValidRepoSlug(value: unknown): boolean;
   readInstanceEntry(instanceId: string): DeploymentsInstanceEntry | undefined;
   triggerDeployRepairHandoff(
@@ -148,6 +136,7 @@ export interface DeploymentsDependencies {
   logError(message: string): void;
   deployListCache: DeployListCache;
   deployListTtlMs: number;
+  scheduleDeleteLeaseRelease(callback: () => void, delayMs: number): void;
   // Destructive-dispatch seams. Every one is a specific named function rather
   // than a bag of capabilities, so the blast radius of this family stays
   // readable at the composition root.
@@ -167,32 +156,7 @@ export interface DeploymentsDependencies {
     reservation: DeploymentDispatchLease
   ): void;
   localDeploymentBlocksMutation(state: CanvasState): boolean;
-  ensureWorkflowsCurrent(
-    repo: string,
-    environment: string,
-    provider: string,
-    only: string[]
-  ): Promise<WorkflowSyncResult>;
-  // The application-delete dispatcher plus the provider workflows it `uses:`.
-  deleteApplicationWorkflowFiles: readonly string[];
-  findWorkflowRun(
-    repo: string,
-    workflowFile: string,
-    sinceMs: number,
-    knownId: number | string | null,
-    correlationId?: string
-  ): Promise<number | string | null>;
-  // Resolves rather than rejects on a non-zero exit, so the handler can inspect
-  // stderr and choose the failure message.
-  runGh(
-    args: string[],
-    timeout?: number,
-    extraEnv?: NodeJS.ProcessEnv
-  ): Promise<CommandResult>;
-  // Injected so the workflow-scope fallback can be exercised without mutating
-  // the real environment.
   readProcessEnv(): NodeJS.ProcessEnv;
-  setTimer(callback: () => void, ms: number): TimerHandle;
   // The admission half of POST /api/deploy. Everything that route does beyond
   // reading the body and writing the response lives behind this port, because
   // the deploy is a multi-stage runtime operation rather than an HTTP concern.
@@ -200,13 +164,6 @@ export interface DeploymentsDependencies {
   // GitHub-side cleanup is a separate use case from cloud deletion. The route
   // only parses HTTP input and serializes this service's result.
   abandonment: DeploymentAbandonmentService;
-  // Decides whether the last delete of an application failed with the stranded
-  // non-terminal-state conflict, which is the only thing that unlocks the
-  // force-delete path in the UI.
-  probeDeleteConflict(
-    request: DeleteConflictRequest,
-    instanceId: string
-  ): Promise<DeleteConflictProbe>;
   // Repair for an AWS deploy that could not sign in. The service decides from
   // this canvas's failed deploy which environment it repairs.
   awsTrustRepair: {
@@ -226,17 +183,6 @@ function record(value: unknown): Record<string, unknown> {
     return {};
   }
   return Object.fromEntries(Object.entries(value));
-}
-
-// The dispatch retry uses the same injected timer as the reservation lease, so a
-// test can drive both without real delays.
-function sleep(
-  dependencies: DeploymentsDependencies,
-  ms: number
-): Promise<void> {
-  return new Promise((resolve) => {
-    dependencies.setTimer(() => resolve(), ms);
-  });
 }
 
 // The branch the deploy pages resolve `app.bicep` against. The order is
@@ -474,6 +420,18 @@ export async function handleListDeployments(
   // invalidation or reset landed since it started.
   const generation = dependencies.deployListCache.generation(repo);
   try {
+    const observedLogin = await dependencies
+      .readDeleteLogin()
+      .catch((error: unknown) => {
+        dependencies.logError(
+          "[radius delete] Could not identify the listing account: " +
+            redactGhCredentials(
+              errorMessage(error),
+              dependencies.readProcessEnv()
+            )
+        );
+        return "";
+      });
     // Resolve the current deployment per environment from each environment's
     // OWN history (see resolveEnvDeployment). Querying per environment — rather
     // than a single repo-wide, capped page — means a busy environment can never
@@ -518,8 +476,24 @@ export async function handleListDeployments(
             "Only the first 100 deployment records were checked. Load cleanup details to verify older history."
         });
     }
+    const currentLogin =
+      observedLogin ?
+        await dependencies.readDeleteLogin().catch((error: unknown) => {
+          dependencies.logError(
+            "[radius delete] Could not recheck the listing account: " +
+              redactGhCredentials(
+                errorMessage(error),
+                dependencies.readProcessEnv()
+              )
+          );
+          return "";
+        })
+      : "";
     const payload = {
       deployments,
+      ...(currentLogin && currentLogin === observedLogin ?
+        { deleteLogin: currentLogin }
+      : {}),
       ...(environmentDiagnostics.length ? { environmentDiagnostics } : {})
     };
     if (dependencies.deployListCache.generation(repo) === generation)
@@ -649,31 +623,33 @@ export async function handleDeleteDeployment(
   };
   let reservation: DeploymentDispatchLease | null = null;
   let reservationOwner: CanvasState | null = null;
-  let dispatchMayHaveStarted = false;
-  const respondUnconfirmed = () =>
-    respond(504, {
-      dispatch: "unconfirmed",
-      error:
-        "The delete may have started, but Radius could not confirm it. Check the repository's Actions page before taking further action."
-    });
   const releaseReservation = (): void => {
     if (reservation && reservationOwner)
       dependencies.releaseDeploymentMutation(reservationOwner, reservation);
     reservation = null;
     reservationOwner = null;
   };
+  const retainPublicationGrace = () => {
+    // GitHub may not have published a deployment record yet.
+    dependencies.scheduleDeleteLeaseRelease(
+      releaseReservation,
+      dependencies.deployListTtlMs * 2
+    );
+  };
   try {
     const data = JSON.parse(body || "{}");
     // `||` here is equivalent to `??`: every falsy value fails the `!repo`
     // guard below either way, so those three mutants survive provably.
-    const repo = data.repo || "";
-    const environment = data.environment || "";
-    const application = data.application || "";
+    const repo = typeof data.repo === "string" ? data.repo : "";
+    const environment =
+      typeof data.environment === "string" ? data.environment : "";
+    const application =
+      typeof data.application === "string" ? data.application : "";
     // Forcing is destructive beyond an ordinary delete — it removes records
     // whose external resources may still exist — so only the exact boolean
     // `true` enables it. A truthy string from a hand-made request does not.
     const force = record(data).force === true;
-    for (const field of ["deploymentId", "runUrl"]) {
+    for (const field of ["deploymentId", "runUrl", "deleteLogin", "provider"]) {
       if (data[field] !== undefined && typeof data[field] !== "string") {
         respond(400, { error: `${field} must be a string.` });
         return;
@@ -733,17 +709,39 @@ export async function handleDeleteDeployment(
       target
     );
 
+    if (
+      !data.deploymentId ||
+      !data.runUrl ||
+      typeof data.runAttempt !== "number" ||
+      !Number.isSafeInteger(data.runAttempt) ||
+      data.runAttempt < 1 ||
+      typeof data.provider !== "string" ||
+      !data.provider ||
+      typeof data.deleteLogin !== "string" ||
+      !data.deleteLogin
+    ) {
+      releaseReservation();
+      respond(409, {
+        error:
+          "Select and confirm the exact deployment and GitHub account before deleting."
+      });
+      return;
+    }
+    const selected = await dependencies.bindDelete(data.deleteLogin);
     // Backstop the UI with GitHub's persisted state too. This covers a
     // deployment started from another canvas instance or browser session.
     const admission = await admitApplicationDelete(
       target,
-      { deploymentId: data.deploymentId, runUrl: data.runUrl },
+      {
+        deploymentId: data.deploymentId,
+        runUrl: data.runUrl,
+        runAttempt: data.runAttempt,
+        provider: data.provider
+      },
       force,
       {
-        resolveDeployment: ({ repo, environment, application }) =>
-          dependencies.resolveEnvDeployment(repo, environment, application),
-        probeConflict: (target) =>
-          dependencies.probeDeleteConflict(target, context.instanceId)
+        resolveDeployment: selected.resolveDeployment,
+        probeConflict: selected.probeConflict
       }
     );
     if (admission.kind !== "admitted") {
@@ -753,126 +751,35 @@ export async function handleDeleteDeployment(
       return;
     }
 
-    const execution = await executeApplicationDelete(
-      target,
-      force,
-      dependencies.deleteApplicationWorkflowFiles,
-      {
-        syncWorkflows: (...args) =>
-          dependencies.ensureWorkflowsCurrent(...args),
-        runGh: (...args) => dependencies.runGh(...args),
-        readProcessEnv: () => dependencies.readProcessEnv(),
-        now: () => Date.now(),
-        id: () => dependencies.id(),
-        sleep: (ms) => sleep(dependencies, ms)
-      }
-    );
-    if (execution.kind === "sync-refused") {
+    const execution = await selected.execute(target, admission.identity, force);
+    if (execution.kind === "refused") {
       releaseReservation();
-      respond(400, {
-        error:
-          "Couldn't commit the delete workflow (" +
-          DELETE_APP_DISPATCHER_FILE +
-          ') to the "' +
-          execution.branch +
-          '" branch of ' +
-          repo +
-          ", so there's nothing to dispatch. The branch may be protected" +
-          " or your GitHub token may lack write access to " +
-          repo +
-          "."
-      });
-      return;
-    }
-    if (execution.kind === "dispatch-refused") {
-      releaseReservation();
-      const de = (execution.stderr || "").trim();
-      // `{0,20}` vs `{1,20}` differs only for the literal "workflowscope" with
-      // no separator, which no real `gh` diagnostic emits; left alive.
-      const ghCommandPresentation =
-        dependencies.ghCommandPresentation || BARE_GH_COMMAND_PRESENTATION;
-      const refreshCommand = displayGhCommand(ghCommandPresentation, [
-        "auth",
-        "refresh",
-        "-h",
-        "github.com",
-        "-s",
-        "workflow"
-      ]);
-      const installation =
-        ghCommandPresentation.installationNote ?
-          ` ${ghCommandPresentation.installationNote}`
-        : "";
-      // An exhausted unexpected-input retry is a stale dispatcher, not a
-      // permissions or Actions problem, so it says so instead of sending the
-      // user to check settings that are already correct.
-      const staleForceInput = /unexpected inputs?/i.test(de);
-      const hint =
-        staleForceInput ?
-          " GitHub is still rejecting " +
-          (force ? "the `force` input" : "the workflow inputs") +
-          ", which means the copy" +
-          " of " +
-          DELETE_APP_DISPATCHER_FILE +
-          " on the default branch of " +
-          repo +
-          " has not picked up that input yet. It is committed automatically," +
-          " so wait a moment and retry the forced delete."
-        : /workflow.{0,20}scope/i.test(de) ?
-          refreshCommand ?
-            ` Your GitHub token is missing the "workflow" scope. Run \`${refreshCommand}\` in a terminal, then retry.${installation}`
-          : ` Your GitHub token is missing the "workflow" scope. ${ghCommandPresentation.installationNote}`
-        : " The delete workflow is committed to the default branch" +
-          " automatically before dispatch, so a persistent failure usually" +
-          " means GitHub Actions is disabled for " +
-          repo +
-          " or the default branch is protected — check both and retry.";
-      respond(400, {
-        error:
-          "Failed to start the delete workflow (" +
-          DELETE_APP_DISPATCHER_FILE +
-          ") on " +
-          repo +
-          ". " +
-          (de || "The dispatch request failed.") +
-          hint
-      });
+      respond(400, { error: execution.error });
       return;
     }
 
-    dispatchMayHaveStarted = true;
-    const retainPublicationGrace = () => {
-      // The workflow may not have published a deployment record yet.
-      dependencies
-        .setTimer(releaseReservation, dependencies.deployListTtlMs * 2)
-        .unref?.();
-    };
     const findRun = () =>
-      dependencies.findWorkflowRun(
-        repo,
-        DELETE_APP_DISPATCHER_FILE,
-        execution.dispatchedAt,
-        null,
-        execution.correlationId
+      selected.discover(
+        target,
+        execution.correlationId,
+        execution.dispatchedAt
       );
-    if (execution.kind === "dispatch-indeterminate") {
-      let runId: number | string | null;
+    if (execution.kind === "uncertain") {
+      let runId: number | string | null = null;
       try {
         runId = await reconcileApplicationDelete(findRun);
       } catch (error) {
         dependencies.logError(
-          "[radius delete] Timed-out dispatch observation failed: " +
+          "[radius delete] Unconfirmed dispatch observation failed: " +
             redactGhCredentials(
               errorMessage(error),
               dependencies.readProcessEnv()
             ).slice(0, 2000)
         );
-        runId = null;
-      } finally {
-        retainPublicationGrace();
       }
-      if (!runId || reservation.expiresAt <= Date.now()) {
-        respondUnconfirmed();
+      retainPublicationGrace();
+      if (!runId) {
+        respond(504, { dispatch: "unconfirmed", error: execution.error });
         return;
       }
       dependencies.deployListCache.invalidate(repo);
@@ -885,14 +792,13 @@ export async function handleDeleteDeployment(
       return;
     }
 
-    retainPublicationGrace();
     // A delete is now in flight, so the cached listing is stale — drop it so the
     // next poll reflects the "Deleting…" state immediately.
     dependencies.deployListCache.invalidate(repo);
     invalidateDeletedDeployment();
     let runUrl = "";
     try {
-      const runId = await findRun();
+      const runId = execution.runId ?? (await findRun());
       if (runId)
         runUrl = "https://github.com/" + repo + "/actions/runs/" + runId;
     } catch (error) {
@@ -904,13 +810,9 @@ export async function handleDeleteDeployment(
           ).slice(0, 2000)
       );
     }
+    retainPublicationGrace();
     respond(200, { success: true, runUrl, forced: force });
   } catch (e) {
-    if (dispatchMayHaveStarted) {
-      if (!response.headersSent) respondUnconfirmed();
-      else if (!response.writableEnded) response.end();
-      return;
-    }
     releaseReservation();
     respond(400, { error: errorMessage(e) });
   }
@@ -940,14 +842,17 @@ export async function handleDeleteConflict(
   }
   let probe: DeleteConflictProbe;
   try {
-    probe = await dependencies.probeDeleteConflict(
-      {
-        repo,
-        environment,
-        application
-      },
-      context.instanceId
-    );
+    const login =
+      context.url.searchParams.get("deleteLogin") ||
+      (await dependencies.readDeleteLogin());
+    const selected = await dependencies.bindDelete(login);
+    probe = await selected.probeConflict({
+      repo,
+      environment,
+      application,
+      deploymentId: context.url.searchParams.get("deploymentId") ?? undefined,
+      runUrl: context.url.searchParams.get("runUrl") ?? undefined
+    });
   } catch (error) {
     // Never fail the click: an unreadable probe simply leaves the ordinary
     // delete path in place.

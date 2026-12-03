@@ -98,6 +98,7 @@ export function verifyDeploymentWorkflowInputs(
 export const LEGACY_DEPLOY_WORKFLOW_FILE = "radius-deploy.yml";
 
 export interface ProviderWorkflowOptions {
+  fetchTemplate?(file: string, ref: string): Promise<string>;
   // Commit the AWS provider workflows and keep the dispatchers' `aws:` jobs.
   // Off unless the developer-only AWS switch is on.
   includeAws?: boolean;
@@ -391,14 +392,17 @@ ${indent}    echo "✅ GHCR accepted a non-mutating upload-session probe."`;
  */
 export async function generateDeleteWorkflow(
   env: string,
-  options: ProviderWorkflowOptions = {}
+  options: ProviderWorkflowOptions = {},
+  sourceRevision = DELETE_RADIUS_REF
 ): Promise<Record<string, string>> {
   const includeAws = options.includeAws ?? false;
   const applicationFiles = deleteApplicationWorkflowFiles(includeAws);
   const environmentFiles = deleteEnvironmentWorkflowFiles(includeAws);
   const fetched = [...applicationFiles, ...environmentFiles];
   const fetchedBodies = await Promise.all(
-    fetched.map((f) => fetchRadiusTemplate(f, DELETE_RADIUS_REF))
+    fetched.map((f) =>
+      (options.fetchTemplate ?? fetchRadiusTemplate)(f, sourceRevision)
+    )
   );
   const templates: Record<string, string> = {};
   fetched.forEach((f, i) => {
@@ -408,7 +412,7 @@ export async function generateDeleteWorkflow(
     templates[DELETE_AWS_FILE] = templates[DELETE_AZURE_FILE];
     templates[DELETE_ENV_AWS_FILE] = templates[DELETE_ENV_AZURE_FILE];
   }
-  const generated = coreGenerateDeleteWorkflow(env, templates);
+  const generated = coreGenerateDeleteWorkflow(env, templates, sourceRevision);
   if (!includeAws) {
     delete generated[DELETE_AWS_FILE];
     delete generated[DELETE_ENV_AWS_FILE];

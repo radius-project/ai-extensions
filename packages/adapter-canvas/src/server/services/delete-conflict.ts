@@ -18,6 +18,7 @@
 // refused download — is reported as `unknown` and never unlocks the force path.
 // This probe fails closed: it is the gate in front of a destructive operation.
 
+import { createHash } from "node:crypto";
 import type {
   ArtifactFiles,
   DownloadArtifact,
@@ -27,6 +28,7 @@ import type {
 import type { DeploymentRow } from "./deployment-resolver.js";
 import {
   DELETE_FAILED_STATUS,
+  type AdmittedApplicationDelete,
   deploymentIdentityRefusal,
   deploymentRunId,
   evaluateDeleteConflictEvidence
@@ -40,7 +42,12 @@ export const DELETE_RESULT_FILE = "rad-delete-result.json";
 export { DELETE_FAILED_STATUS };
 
 export type DeleteConflictProbe =
-  | { state: "conflict"; resourceState: string; forced: boolean }
+  | {
+      state: "conflict";
+      resourceState: string;
+      forced: boolean;
+      forceProof?: AdmittedApplicationDelete["forceProof"];
+    }
   | { state: "clear" }
   | { state: "unknown"; detail: string };
 
@@ -58,6 +65,8 @@ export interface DeleteConflictRequest {
   repo: string;
   environment: string;
   application: string;
+  deploymentId?: string;
+  runUrl?: string;
 }
 
 function errorDetail(error: unknown): string {
@@ -69,15 +78,17 @@ function findResultArtifact(
   artifacts: readonly WorkflowArtifact[],
   runId: number
 ): WorkflowArtifact | null {
-  return (
-    artifacts.find(
-      (artifact) =>
-        artifact.name === DELETE_RESULT_ARTIFACT &&
-        artifact.expired !== true &&
-        (artifact.workflow_run?.id === undefined ||
-          artifact.workflow_run.id === runId)
-    ) ?? null
+  const results = artifacts.filter(
+    (artifact) => artifact.name === DELETE_RESULT_ARTIFACT
   );
+  const result = results[0];
+  if (
+    results.length !== 1 ||
+    result.expired === true ||
+    (result.workflow_run && result.workflow_run.id !== runId)
+  )
+    return null;
+  return result;
 }
 
 /**
@@ -93,8 +104,11 @@ function findResultArtifact(
  */
 export async function probeDeleteConflict(
   request: DeleteConflictRequest,
-  dependencies: DeleteConflictDependencies
+  dependencies: DeleteConflictDependencies,
+  admitted?: AdmittedApplicationDelete
 ): Promise<DeleteConflictProbe> {
+  if (admitted)
+    return readDeleteConflict(request, admitted.runId, dependencies);
   let current: DeploymentRow | null;
   try {
     current = await dependencies.resolveEnvDeployment(
@@ -111,7 +125,11 @@ export async function probeDeleteConflict(
   if (!current || current.status !== DELETE_FAILED_STATUS) {
     return { state: "clear" };
   }
-  const refusal = deploymentIdentityRefusal(current, request.application);
+  const refusal = deploymentIdentityRefusal(
+    current,
+    request.application,
+    request
+  );
   if (refusal) return { state: "unknown", detail: refusal.error };
 
   const runId = deploymentRunId(request.repo, current.runUrl);
@@ -123,6 +141,17 @@ export async function probeDeleteConflict(
     };
   }
 
+  return readDeleteConflict(request, runId, dependencies);
+}
+
+async function readDeleteConflict(
+  request: DeleteConflictRequest,
+  runId: number,
+  dependencies: Pick<
+    DeleteConflictDependencies,
+    "listArtifacts" | "downloadArtifact"
+  >
+): Promise<DeleteConflictProbe> {
   let artifacts: readonly WorkflowArtifact[];
   try {
     artifacts = await dependencies.listArtifacts(request.repo, runId);
@@ -174,5 +203,20 @@ export async function probeDeleteConflict(
       state: "unknown",
       detail: "The delete result does not identify the requested application."
     };
-  return evidence;
+  return (
+      evidence.state === "conflict" &&
+        typeof artifact.id === "number" &&
+        Number.isSafeInteger(artifact.id) &&
+        artifact.id > 0
+    ) ?
+      {
+        ...evidence,
+        forceProof: {
+          artifactId: artifact.id,
+          digest: createHash("sha256")
+            .update(files[DELETE_RESULT_FILE])
+            .digest("hex")
+        }
+      }
+    : evidence;
 }

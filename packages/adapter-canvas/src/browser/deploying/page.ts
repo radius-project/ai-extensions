@@ -839,6 +839,7 @@ export function initializeDeployingPage(
   const hasRenderableRows = (): boolean =>
     overrides.size > 0 || lastRecords.length > 0;
 
+  let deleteLogin: string | undefined;
   // A background refresh (quiet) keeps the current rows on screen until the
   // new data arrives, so periodic in-flight polling doesn't flash the table
   // back to a loading placeholder on every tick. Requests are aborted and
@@ -880,6 +881,7 @@ export function initializeDeployingPage(
           if (!quiet && !hasRenderableRows()) tableBody.innerHTML = RETRY_ROW;
           return result;
         }
+        deleteLogin = readString(result.payload, "deleteLogin") || undefined;
         lastRecords = parseDeploymentListingWithDiagnostics(
           result.payload,
           lastRecords
@@ -947,7 +949,13 @@ export function initializeDeployingPage(
   const probing = new Set<string>();
   const deletionTargets = new Map<
     string,
-    { deploymentId?: string; runUrl?: string }
+    {
+      deploymentId: string;
+      runUrl: string;
+      runAttempt: number;
+      provider: string;
+      deleteLogin: string;
+    }
   >();
 
   const setDeleteBusy = (
@@ -1009,24 +1017,35 @@ export function initializeDeployingPage(
     const selected = lastRecords.find(
       (row) => row.app === app && row.environment === environment
     );
-    if (selected?.identity?.state !== "known") {
+    if (
+      selected?.identity?.state !== "known" ||
+      !selected.deploymentId ||
+      !selected.runUrl ||
+      !selected.runAttempt ||
+      !selected.provider ||
+      !deleteLogin
+    ) {
       showInline(
         "error",
-        "Application identity is unavailable. Refresh the deployment listing."
+        "The deployment or GitHub account could not be verified. Refresh the deployment listing."
       );
       return;
     }
-    deletionTargets.set(key, {
-      deploymentId: selected.deploymentId || undefined,
-      runUrl: selected.runUrl || undefined
-    });
     if (probing.has(key)) return;
+    const expected = {
+      deploymentId: selected.deploymentId,
+      runUrl: selected.runUrl,
+      runAttempt: selected.runAttempt,
+      provider: selected.provider,
+      deleteLogin
+    };
     probing.add(key);
     setDeleteBusy(app, environment, true);
     // Disabling the row's button while the inventory loads drops focus to the
     // document, and the dialog captures what to restore on close as it opens.
     // Hand focus back to the invoking button first so Escape returns there.
     const openDialog = (resources: readonly unknown[]): void => {
+      deletionTargets.set(key, expected);
       context.focus.focus(invoker);
       dialog.open(app, environment, resources);
     };
@@ -1041,7 +1060,8 @@ export function initializeDeployingPage(
       void probeDeleteConflict(context, {
         repo: options.repo,
         environment,
-        application: app
+        application: app,
+        ...expected
       }).then((result) => {
         probing.delete(key);
         setDeleteBusy(app, environment, false);
@@ -1059,7 +1079,10 @@ export function initializeDeployingPage(
             result.resourceState,
             result.forced
           ),
-          onConfirm: () => runDelete(app, environment, true)
+          onConfirm: () => {
+            deletionTargets.set(key, expected);
+            runDelete(app, environment, true);
+          }
         });
       });
     });
@@ -1082,6 +1105,21 @@ export function initializeDeployingPage(
       return;
     }
     const expected = deletionTargets.get(key);
+    deletionTargets.delete(key);
+    if (
+      !expected ||
+      expected.deploymentId !== selected.deploymentId ||
+      expected.runUrl !== selected.runUrl ||
+      expected.runAttempt !== selected.runAttempt ||
+      expected.provider !== selected.provider ||
+      expected.deleteLogin !== deleteLogin
+    ) {
+      showInline(
+        "error",
+        "The deployment or GitHub account changed. Select it and confirm again."
+      );
+      return;
+    }
     overrides.set(key, { app, environment, status: "deleting" });
     void loadDeployments(true, true);
     const started = `${force ? "Force deleting" : "Deleting"} deployment of application <strong>${escapeBrowserHtml(app)}</strong> in environment <strong>${escapeBrowserHtml(environment)}</strong> has started.`;
