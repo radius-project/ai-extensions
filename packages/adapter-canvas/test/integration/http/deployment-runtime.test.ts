@@ -125,7 +125,13 @@ function harness(
     }
     if (!abandonment) throw new Error("Unexpected external command");
     let output: string;
-    if (
+    if (endpoint === "/repos/acme/widgets")
+      output = JSON.stringify({
+        id: 7,
+        full_name: "acme/widgets",
+        default_branch: "main"
+      });
+    else if (
       endpoint ===
       "/repos/acme/widgets/environments/production/variables?per_page=100"
     )
