@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDeploymentAdmissionStore } from "./deployment-admission-store.js";
@@ -237,6 +237,117 @@ describe("host-local deployment admission", () => {
     expect(await readdir(root)).toEqual([]);
   });
 
+  it
+    .skipIf(process.platform === "win32")
+    .each(["staging", "ancestor", "published"] as const)(
+    "does not grant admission when syncing the %s directory fails",
+    async (when) => {
+      const resolved = await fs.realpath(root);
+      const store = createDeploymentAdmissionStore(
+        root,
+        {
+          ...fs,
+          open: async (path, flags, mode) => {
+            const handle = await fs.open(path, flags, mode);
+            if (
+              flags === "r" &&
+              (when === "staging" ? String(path).includes(".stage-")
+              : when === "ancestor" ? path === dirname(resolved)
+              : path === resolved)
+            )
+              handle.sync = async () => {
+                throw failure("EIO");
+              };
+            return handle;
+          }
+        },
+        dirname(resolved)
+      );
+      await expect(store.acquire(key, record)).rejects.toMatchObject({
+        code: "EIO"
+      });
+      const restarted = createDeploymentAdmissionStore(root);
+      expect(await restarted.read(key)).toBeNull();
+      expect(await readdir(root)).toEqual([]);
+      await expect(restarted.acquire(key, record)).resolves.toMatchObject({
+        record
+      });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "reports both publication sync and reservation cleanup failures",
+    async () => {
+      const resolved = await fs.realpath(root);
+      const store = createDeploymentAdmissionStore(
+        root,
+        {
+          ...fs,
+          open: async (path, flags, mode) => {
+            const handle = await fs.open(path, flags, mode);
+            if (flags === "r" && path === resolved)
+              handle.sync = async () => {
+                throw failure("EIO");
+              };
+            return handle;
+          },
+          unlink: async () => {
+            throw failure("EACCES");
+          }
+        },
+        dirname(resolved)
+      );
+      await expect(store.acquire(key, record)).rejects.toMatchObject({
+        errors: [
+          expect.objectContaining({ code: "EIO" }),
+          expect.objectContaining({ code: "EACCES" })
+        ]
+      });
+      expect(await store.read(key)).toMatchObject({ record });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "syncs publication through the stable parent without opening its ancestors",
+    async () => {
+      const anchor = await fs.realpath(root);
+      const nested = join(anchor, "one", "two");
+      const opened: string[] = [];
+      const store = createDeploymentAdmissionStore(
+        nested,
+        {
+          ...fs,
+          open: async (path, flags, mode) => {
+            if (flags === "r") opened.push(String(path));
+            return fs.open(path, flags, mode);
+          }
+        },
+        anchor
+      );
+      await expect(store.acquire(key, record)).resolves.toMatchObject({
+        record
+      });
+      expect(opened.slice(1)).toEqual([join(anchor, "one"), anchor, nested]);
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "refuses to publish outside the stable parent",
+    async () => {
+      const anchor = join(root, "home");
+      await fs.mkdir(anchor);
+      const store = createDeploymentAdmissionStore(
+        join(root, "outside"),
+        fs,
+        anchor
+      );
+      await expect(store.acquire(key, record)).rejects.toThrow(
+        "outside its stable parent"
+      );
+      expect(await store.read(key)).toBeNull();
+    }
+  );
+
   it.each(["unlink", "rmdir"] as const)(
     "reports a staging %s failure",
     async (syscall) => {
@@ -274,7 +385,18 @@ describe("host-local deployment admission", () => {
         throw failure("ENOENT");
       }
     });
+
     await expect(store.read(key)).rejects.toThrow("not a directory");
+  });
+
+  it("does not mistake an unreadable admission root for an absent reservation", async () => {
+    const store = createDeploymentAdmissionStore(root, {
+      ...fs,
+      stat: async () => {
+        throw failure("EACCES");
+      }
+    });
+    await expect(store.read(key)).rejects.toMatchObject({ code: "EACCES" });
   });
 
   it("keeps the lease when nonce removal is denied", async () => {

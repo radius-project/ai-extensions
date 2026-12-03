@@ -94,6 +94,7 @@ export default defineConfig({
       "../adapter-shared/src/workflow-observation-scope.test.ts",
       "../adapter-shared/src/deployment-owner.test.ts",
       "../adapter-shared/src/deployment-admission-{store,reconciliation}.test.ts",
+      "../adapter-shared/src/durable-deployment-admission-store.test.ts",
       "../adapter-shared/src/approved-delete-workflow.test.ts",
       "../adapter-shared/src/deployment-coordination.test.ts",
       "../adapter-shared/src/runtime-deployment.test.ts",

@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  createDeploymentAdmissionStore,
+  createDurableDeploymentAdmissionStore,
   deploymentAdmissionRunTitle,
   exactTerminalDeploymentRun,
   matchesApplicationDeleteWorkflow,
@@ -15,7 +15,7 @@ import {
 } from "@radius-project/core";
 import type { SelectedGhExecutor } from "../../gh.js";
 
-type Store = ReturnType<typeof createDeploymentAdmissionStore>;
+type Store = ReturnType<typeof createDurableDeploymentAdmissionStore>;
 
 export function readDispatchResponse(stdout: string) {
   const raw =
@@ -46,13 +46,10 @@ const commitId = /^[a-f0-9]{40}$/u;
 const workflowClockSkewMs = 10 * 60 * 1000;
 
 export function createCanvasDeleteAdmissionStore() {
-  return createDeploymentAdmissionStore(
-    join(
-      process.env.USERPROFILE || homedir(),
-      ".copilot",
-      "radius",
-      "application-delete-admissions"
-    )
+  const home = process.env.USERPROFILE || homedir();
+  return createDurableDeploymentAdmissionStore(
+    join(home, ".copilot", "radius", "application-delete-admissions"),
+    home
   );
 }
 

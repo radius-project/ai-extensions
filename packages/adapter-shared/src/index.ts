@@ -127,6 +127,7 @@ export {
   resolveApplicationDeleteRevision
 } from "./application-delete-revision.js";
 export { createDeploymentAdmissionStore } from "./deployment-admission-store.js";
+export { createDurableDeploymentAdmissionStore } from "./durable-deployment-admission-store.js";
 export {
   reconcileDeploymentAdmission,
   deploymentAdmissionRunTitle,

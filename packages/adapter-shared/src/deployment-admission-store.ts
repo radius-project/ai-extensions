@@ -4,12 +4,13 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
   rename,
   rmdir,
   stat,
   unlink
 } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
 export interface DeploymentAdmissionKey {
   host: string;
@@ -33,10 +34,10 @@ export interface StoredDeploymentAdmission {
   record: DeploymentAdmissionRecord;
 }
 
-const noncePattern =
+export const noncePattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-function isRecord(value: unknown): value is DeploymentAdmissionRecord {
+export function isRecord(value: unknown): value is DeploymentAdmissionRecord {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -82,30 +83,44 @@ function hasCode(error: unknown, code: string): boolean {
   );
 }
 
-const nodeFs = { mkdir, open, readFile, readdir, rename, rmdir, stat, unlink };
+const nodeFs = {
+  mkdir,
+  open,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rmdir,
+  stat,
+  unlink
+};
+
+export function admissionKeyHash(key: DeploymentAdmissionKey): string {
+  if (
+    !key.host.trim() ||
+    !Number.isSafeInteger(key.repositoryId) ||
+    key.repositoryId < 1 ||
+    !key.environment.trim()
+  )
+    throw new Error("Deployment admission requires a verified target.");
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        key.host.toLowerCase(),
+        key.repositoryId,
+        key.environment.toLowerCase()
+      ])
+    )
+    .digest("hex");
+}
 
 export function createDeploymentAdmissionStore(
   root: string,
-  fs: typeof nodeFs = nodeFs
+  fs: typeof nodeFs = nodeFs,
+  stableParent?: string
 ) {
   function directory(key: DeploymentAdmissionKey): string {
-    if (
-      !key.host.trim() ||
-      !Number.isSafeInteger(key.repositoryId) ||
-      key.repositoryId < 1 ||
-      !key.environment.trim()
-    )
-      throw new Error("Deployment admission requires a verified target.");
-    const hash = createHash("sha256")
-      .update(
-        JSON.stringify([
-          key.host.toLowerCase(),
-          key.repositoryId,
-          key.environment.toLowerCase()
-        ])
-      )
-      .digest("hex");
-    return join(root, hash);
+    return join(root, admissionKeyHash(key));
   }
 
   async function removeEmpty(path: string): Promise<void> {
@@ -122,6 +137,36 @@ export function createDeploymentAdmissionStore(
     }
   }
 
+  async function syncDirectory(path: string): Promise<void> {
+    const handle = await fs.open(path, "r");
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async function syncAdmissionAncestors(stableParent: string): Promise<string> {
+    const resolved = await fs.realpath(root);
+    const anchor = await fs.realpath(stableParent);
+    const fromAnchor = relative(anchor, resolved);
+    if (
+      isAbsolute(fromAnchor) ||
+      fromAnchor === ".." ||
+      fromAnchor.startsWith(`..${sep}`)
+    )
+      throw new Error(
+        "Deployment admission storage is outside its stable parent."
+      );
+    // A competing process may have just created the same storage directory.
+    // Sync its ancestor entries even when this caller's mkdir created none.
+    for (let child = resolved; child !== anchor;) {
+      child = dirname(child);
+      await syncDirectory(child);
+    }
+    return resolved;
+  }
+
   return {
     async acquire(
       key: DeploymentAdmissionKey,
@@ -135,30 +180,34 @@ export function createDeploymentAdmissionStore(
       const path = directory(key);
       const nonce = randomUUID();
       const staging = join(root, `.stage-${nonce}`);
+      const saved: DeploymentAdmissionRecord = {
+        correlation: record.correlation,
+        account: record.account,
+        application: record.application,
+        environment: record.environment,
+        startedAt: record.startedAt
+      };
+      if (record.workflow !== undefined) saved.workflow = record.workflow;
+      if (record.deploymentId !== undefined)
+        saved.deploymentId = record.deploymentId;
+      if (record.approvedRunId !== undefined)
+        saved.approvedRunId = record.approvedRunId;
       await fs.mkdir(root, { recursive: true, mode: 0o700 });
       await fs.mkdir(staging, { mode: 0o700 });
       let published = false;
       try {
         const file = await fs.open(join(staging, nonce), "wx", 0o600);
         try {
-          await file.writeFile(
-            JSON.stringify({
-              version: 1,
-              record: {
-                correlation: record.correlation,
-                account: record.account,
-                application: record.application,
-                environment: record.environment,
-                workflow: record.workflow,
-                deploymentId: record.deploymentId,
-                approvedRunId: record.approvedRunId,
-                startedAt: record.startedAt
-              }
-            })
-          );
+          await file.writeFile(JSON.stringify({ version: 1, record: saved }));
           await file.sync();
         } finally {
           await file.close();
+        }
+        // The Windows production wrapper flushes its registry record instead.
+        let publicationParent: string | undefined;
+        if (stableParent) {
+          await syncDirectory(staging);
+          publicationParent = await syncAdmissionAncestors(stableParent);
         }
         // The visible directory is installed with a complete record. An
         // empty visible directory can only remain from a nonce removal.
@@ -181,7 +230,26 @@ export function createDeploymentAdmissionStore(
             return null;
           throw error;
         }
-        return { nonce, record };
+        if (publicationParent) {
+          try {
+            await syncDirectory(publicationParent);
+          } catch (syncError) {
+            // No dispatch is possible before acquire returns. Retire this
+            // nonce so a recoverable I/O failure does not strand admission.
+            try {
+              await fs.unlink(join(path, nonce));
+              await removeEmpty(path);
+            } catch (cleanupError) {
+              throw new AggregateError(
+                [syncError, cleanupError],
+                "Could not sync or remove the deployment admission.",
+                { cause: cleanupError }
+              );
+            }
+            throw syncError;
+          }
+        }
+        return { nonce, record: saved };
       } finally {
         if (!published) {
           await fs.unlink(join(staging, nonce)).catch((error: unknown) => {
