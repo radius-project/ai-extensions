@@ -181,8 +181,9 @@ function harness(
     );
     return new ChildProcess();
   });
+  const executionOwner = createEnvironmentExecutionOwner();
   const server = createTestCanvasServerRuntime({
-    executionOwner: createEnvironmentExecutionOwner(),
+    executionOwner,
     deploymentRuntime: deployment,
     buildGraphViaRad: graphBuild,
     cliExec: cli
@@ -197,6 +198,7 @@ function harness(
   return {
     server,
     deployment,
+    executionOwner,
     finished,
     graphRecovery,
     sendRepair,
@@ -247,6 +249,26 @@ const target = {
 };
 
 describe("shared deployment runtime through production Canvas HTTP", () => {
+  it("refuses application deletion when only the execution owner has stopped", async () => {
+    const h = harness();
+    const entry = await h.server.getOrCreateServer("panel", "deploying");
+    await h.executionOwner.shutdown();
+    expect(h.executionOwner.isShuttingDown()).toBe(true);
+    expect(h.deployment.owner.isShuttingDown()).toBe(false);
+
+    const response = await post(entry, "/api/delete-deployment", {
+      ...target,
+      deploymentId: "42",
+      runUrl: `https://github.com/${target.repo}/actions/runs/42`,
+      deleteLogin: "fixture"
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "The Radius deletion runtime has shut down."
+    });
+    expect(h.cli).not.toHaveBeenCalled();
+  });
+
   it("keeps an explicit target visible from a different ambient repository until context changes", async () => {
     const h = harness();
     const entry = await h.server.getOrCreateServer("panel", "deploying");
