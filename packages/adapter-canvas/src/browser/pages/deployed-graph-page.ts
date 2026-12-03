@@ -785,11 +785,6 @@ export function initializeDeployedGraphPage(
         : `Deleting application ${application} from ${environment} with rad app delete. This may take a few minutes.`;
     }
     if (modal) modal.style.display = "flex";
-    // The record being deleted, so the Deployments page can tell this
-    // delete's failure from an earlier one when no run is resolved.
-    const previousRecord =
-      recoveryTargets.get(deploymentKey(application, environment)) ??
-      recoveryTargets.get(deploymentKey("", environment));
     void context.net
       .fetch("/api/delete-deployment", {
         method: "POST",
@@ -818,10 +813,11 @@ export function initializeDeployedGraphPage(
         // The Deployments page owns the delete from here, and a forced delete
         // has to stay forced across the navigation: its completion message
         // repeats the orphan caution the user confirmed. The dispatched run
-        // travels with it, since the deleting row carries no run URL.
+        // and the approved deployment ID travel with it so the page can
+        // distinguish this delete's failure from an earlier one.
         context.nav.assign(
           force ?
-            `/?page=deploying&delete=forced&application=${encodeURIComponent(application)}&environment=${encodeURIComponent(environment)}&run=${encodeURIComponent(readString(payload, "runUrl"))}${previousRecord?.deploymentId ? `&deployment=${encodeURIComponent(previousRecord.deploymentId)}` : ""}`
+            `/?page=deploying&delete=forced&application=${encodeURIComponent(application)}&environment=${encodeURIComponent(environment)}&run=${encodeURIComponent(readString(payload, "runUrl"))}&deployment=${encodeURIComponent(expected.deploymentId)}`
           : "/?page=deploying"
         );
       })

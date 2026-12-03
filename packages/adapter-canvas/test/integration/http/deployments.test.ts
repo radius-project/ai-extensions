@@ -181,6 +181,8 @@ function start(
       | "triggerDeployFailureNotice"
       | "listEnvDeployment"
       | "bindDelete"
+      | "readDeleteLogin"
+      | "logError"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -268,7 +270,7 @@ function start(
 
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
-      readDeleteLogin: async () => "fixture",
+      readDeleteLogin: callbacks.readDeleteLogin ?? (async () => "fixture"),
       bindDelete: async (login) => {
         if (callbacks.bindDelete) return callbacks.bindDelete(login);
         if (login !== "fixture") throw new Error("GitHub account changed.");
@@ -369,9 +371,11 @@ function start(
         setTimeout(release, delay).unref();
       },
       captureDeletedDeployment: views.captureDeletion,
-      logError: (message) => {
-        throw new Error(message);
-      },
+      logError:
+        callbacks.logError ??
+        ((message) => {
+          throw new Error(message);
+        }),
       activeDeploymentMutation,
       reserveDeploymentMutation,
       releaseDeploymentMutation,
@@ -482,6 +486,53 @@ function deleteBody(input: {
 }
 
 describe("deployments routes real-loopback HIT (RF-05)", () => {
+  it.each(["initial", "recheck", "changed"] as const)(
+    "keeps listing available without deletion authority when the GitHub account read is %s",
+    async (stage) => {
+      const token = "fixture-private-account-token";
+      const error = new Error(`Account lookup failed: ${token}`);
+      const logError = vi.fn();
+      const readDeleteLogin = vi.fn(async () => "fixture");
+      if (stage === "initial") readDeleteLogin.mockRejectedValueOnce(error);
+      else if (stage === "recheck")
+        readDeleteLogin
+          .mockResolvedValueOnce("fixture")
+          .mockRejectedValueOnce(error);
+      else
+        readDeleteLogin
+          .mockResolvedValueOnce("fixture")
+          .mockResolvedValueOnce("another-account");
+      const h = start({ readDeleteLogin, logError });
+      h.processEnv.GH_TOKEN = token;
+      h.environments.push("dev");
+      const entry = await container!.getOrCreate("panel-a");
+      const response = await fetch(
+        `${entry.baseUrl}/api/list-deployments?repo=octo/todo`
+      );
+      expect(response.status).toBe(200);
+      const payload = await response.json();
+      expect(payload).toMatchObject({
+        deployments: [{ environment: "dev", deploymentId: "42" }]
+      });
+      expect(payload).not.toHaveProperty("deleteLogin");
+      expect(readDeleteLogin).toHaveBeenCalledTimes(
+        stage === "initial" ? 1 : 2
+      );
+      if (stage === "changed") {
+        expect(logError).not.toHaveBeenCalled();
+      } else {
+        expect(logError).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(
+            stage === "initial" ?
+              "identify the listing account"
+            : "recheck the listing account"
+          )
+        );
+        expect(logError.mock.calls[0][0]).not.toContain(token);
+      }
+    }
+  );
+
   it("refuses deletion when the bound runtime shuts down", async () => {
     const unexpected = () => {
       throw new Error("Unexpected external deletion work");

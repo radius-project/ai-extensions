@@ -4664,9 +4664,8 @@ describe("in-flight listing refresh", () => {
     const page = fixture({
       search: "?application=app&environment=dev",
       deploymentsPayload: {
-        deployments: [
-          { ...knownDeployment("old", "prod", "success"), runUrl: "" }
-        ]
+        deleteLogin,
+        deployments: [knownDeployment("old", "prod", "success")]
       }
     });
     const button = deployRowButton("old", "prod");
@@ -4680,10 +4679,7 @@ describe("in-flight listing refresh", () => {
     page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
       jsonResponse({ success: true })
     );
-    const prodRow = {
-      ...knownDeployment("old", "prod", "success"),
-      runUrl: ""
-    };
+    const prodRow = knownDeployment("old", "prod", "success");
     let phase: "before" | "window" | "deleted" | "recorded" = "before";
     let calls = 0;
     page.browser.net.handle(freshListing(page.repo), () => {
@@ -4691,6 +4687,7 @@ describe("in-flight listing refresh", () => {
       return jsonResponse(
         phase === "before" ?
           {
+            deleteLogin,
             deployments: [prodRow],
             environmentDiagnostics: diagnosticOnly("dev").environmentDiagnostics
           }
@@ -4887,15 +4884,15 @@ describe("delete completion poll", () => {
       dispatch?: Record<string, unknown>;
     } = {}
   ) => {
-    const row = options.row ?? listed("app", "dev", "success");
+    const row = options.row ?? knownDeployment("app", "dev", "success");
     const page = fixture({
       search: options.search,
-      deploymentsPayload: { deployments: [row] }
+      deploymentsPayload: { deleteLogin, deployments: [row] }
     });
     const button = deployRowButton("app", "dev");
     page.browser.document.addSelectorAll(".js-del-dep", [button]);
     page.browser.net.handle(freshListing(page.repo), () =>
-      jsonResponse({ deployments: [row] })
+      jsonResponse({ deleteLogin, deployments: [row] })
     );
     const teardown = init(page);
     await flushPromises();
@@ -4965,7 +4962,10 @@ describe("delete completion poll", () => {
     "stops and shows the failure when the delete fails, matched by %s",
     async (_, dispatch, runUrl, deploymentId) => {
       const { page, button } = await startDelete({
-        row: { ...listed("app", "dev", "success"), deploymentId: "1" },
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1"
+        },
         dispatch
       });
       let polls = 0;

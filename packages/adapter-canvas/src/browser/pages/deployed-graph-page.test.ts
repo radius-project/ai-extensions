@@ -1961,7 +1961,7 @@ describe("initializeDeployedGraphPage", () => {
     ["unverified", undefined, ""],
     ["known", { state: "known", application: "app" }, ""]
   ])(
-    "carries the forced delete and the %s record into the Deployments page (case %#)",
+    "hands off a forced delete only for a verified record (%s, case %#)",
     async (_, identity, runUrl) => {
       const page = fixture({
         deployments: [
@@ -2005,6 +2005,13 @@ describe("initializeDeployedGraphPage", () => {
       envSelect.value = "dev";
       action.dispatch("click");
       await flushPromises();
+      if (!identity) {
+        expect(
+          browser.net.calls.some(({ url }) => url.startsWith("/api/delete-"))
+        ).toBe(false);
+        expect(browser.nav.assigned).toEqual([]);
+        return;
+      }
       page.confirm["env-confirm-ok"].dispatch("click");
       await flushPromises();
 

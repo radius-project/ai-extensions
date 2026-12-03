@@ -10617,6 +10617,8 @@ test.describe("Radius Canvas in Chromium", () => {
       status: "delete-failed",
       deploymentId: id,
       runUrl: `https://github.com/${REPOSITORY}/actions/runs/${run}`,
+      runAttempt: 1,
+      provider: "azure",
       identity: { state: "known", application: "radius-app" }
     });
     let current = deployment("11", "8");
@@ -10633,7 +10635,10 @@ test.describe("Radius Canvas in Chromium", () => {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ deployments: [current] })
+        body: JSON.stringify({
+          deployments: [current],
+          deleteLogin: "fixture-user"
+        })
       });
     });
     await page.route("**/api/delete-conflict**", async (route) => {
@@ -10666,7 +10671,15 @@ test.describe("Radius Canvas in Chromium", () => {
     expect(redirect.get("run")).toBe("");
     expect(redirect.get("deployment")).toBe("11");
     expect(deletes).toEqual([
-      expect.objectContaining({ force: true, application: "radius-app" })
+      expect.objectContaining({
+        force: true,
+        application: "radius-app",
+        deploymentId: "11",
+        runUrl: `https://github.com/${REPOSITORY}/actions/runs/8`,
+        runAttempt: 1,
+        provider: "azure",
+        deleteLogin: "fixture-user"
+      })
     ]);
 
     const status = page.locator("#deploy-inline-status");
@@ -10708,6 +10721,8 @@ test.describe("Radius Canvas in Chromium", () => {
         status,
         deploymentId: id,
         runUrl,
+        runAttempt: 1,
+        provider: "azure",
         identity: { state: "known", application: "radius-app" }
       });
       let current: unknown[] = [
@@ -10729,10 +10744,20 @@ test.describe("Radius Canvas in Chromium", () => {
         await route.fulfill({
           status: 200,
           contentType: "application/json",
-          body: JSON.stringify({ deployments: current })
+          body: JSON.stringify({
+            deployments: current,
+            deleteLogin: "fixture-user"
+          })
         });
       });
       await page.route("**/api/delete-deployment", async (route) => {
+        expect(route.request().postDataJSON()).toMatchObject({
+          deploymentId: "11",
+          runUrl: `https://github.com/${REPOSITORY}/actions/runs/8`,
+          runAttempt: 1,
+          provider: "azure",
+          deleteLogin: "fixture-user"
+        });
         current = [record("deleting", "12", deleteRun)];
         await route.fulfill({
           status: 200,
