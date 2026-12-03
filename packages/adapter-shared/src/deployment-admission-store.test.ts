@@ -102,6 +102,29 @@ describe("host-local deployment admission", () => {
     }
   });
 
+  it("does not revoke a reservation armed after the release read", async () => {
+    const owner = createDeploymentAdmissionStore(root);
+    const lease = await owner.acquire(key, record);
+    if (!lease) throw new Error("Missing test reservation");
+    const recovery = createDeploymentAdmissionStore(root, {
+      ...fs,
+      unlink: async (path) => {
+        expect(await owner.arm(key, lease.nonce, "reserved", "issued")).toBe(
+          true
+        );
+        return fs.unlink(path);
+      }
+    });
+
+    await expect(recovery.release(key, lease.nonce, "reserved")).resolves.toBe(
+      false
+    );
+    await expect(owner.read(key)).resolves.toMatchObject({
+      nonce: lease.nonce,
+      phase: "issued"
+    });
+  });
+
   it("does not allow revocation after preparation has been durably authorized", async () => {
     const store = createDeploymentAdmissionStore(root);
     const lease = await store.acquire(key, record);
