@@ -216,47 +216,9 @@ The canvas asks for a refresh when an existing model is stale: its branch has mo
 
 ## Deterministic Naming Rules
 
-These rules eliminate ambiguity. Apply them exactly.
+Explicit profile-required resource, relationship, parameter, and app-native configuration names take precedence over the default naming rules. Never normalize a name the selected runtime contract requires verbatim. Preserve a resource-name parameter when deployment documentation, the target Environment Recipe, or verification couples it to a provider resource name.
 
-Explicit profile-required resource, relationship, parameter, and app-native configuration names take precedence over the default naming rules below. Never normalize a name the selected runtime contract requires verbatim. Preserve a resource-name parameter when deployment documentation, the target Environment Recipe, or verification couples it to a provider resource name.
-
-### Symbolic names (left side of `=` in Bicep)
-
-| Resource                          | Symbolic name                                                                                                                                                                    |
-|-----------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Application                       | `<shortName>App` where `<shortName>` is the app name without hyphens, camelCase (e.g., `todo-list-app` → `todoApp`)                                                              |
-| Container                         | `<serviceName>Container` — service short name camelCase; single-container apps use `<shortName>Container` (e.g., `todoContainer`)                                                |
-| Container image                   | `<serviceName>Image` (e.g., `todoImage`)                                                                                                                                         |
-| Data store (database/cache/queue) | `<engine>` + role suffix, camelCase: `mysqlDb`, `postgresDb`, `neo4jDb`, `redisCache`. Multiple of the same engine: prefix with the source store name (e.g., `ordersPostgresDb`) |
-| Data store secret                 | `<engine>Secret` when the type's schema defines a secret-reference credential property; app secrets use `appSecrets`                                                             |
-| Route                             | `<serviceName>Route` (e.g., `todoRoute`)                                                                                                                                         |
-
-### Resource `name` properties (string values in Bicep)
-
-| Resource          | Name value                                                                                                                             |
-|-------------------|----------------------------------------------------------------------------------------------------------------------------------------|
-| Application       | Repository name in kebab-case (e.g., `'todo-list-app'`)                                                                                |
-| Container         | Service name in kebab-case; single-container apps use the app name (e.g., `'todo-list-app'`)                                           |
-| Container image   | `'<service-name>-image'` (e.g., `'todo-list-app-image'`)                                                                               |
-| Data store        | Engine short name in kebab-case (`'mysql'`, `'postgres'`, `'neo4j'`, `'redis'`); multiple of the same engine use the source store name |
-| Data store secret | `'<engine>-secret'` (when the schema defines a secret-reference credential property); app secrets `'app-secrets'`                      |
-
-### Connection keys
-
-| Connection | Key                                                                                                                                        |
-|------------|--------------------------------------------------------------------------------------------------------------------------------------------|
-| Data store | Engine + role, lowercase: `mysqldb`, `postgresdb`, `neo4jdb`, `rediscache`. Multiple of the same engine: prefix with the source store name |
-
-### Other fixed values
-
-| Field                              | Value                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-|------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| Provisioned service username       | The username a provisioned data store or broker is created with, such as `username` on `Radius.Data/mySqlDatabases` or `Radius.Messaging/rabbitMQ`. Usually `myadmin`. When an existing `.radius/app.bicep` already sets it on the same resource, keep that value, whether the run is a refresh or a regenerate. Set it on the resource and give every consumer the same value from one source. See [Provisioned service usernames](references/secrets-handling.md#provisioned-service-usernames). |
-| Data store `database` name         | Derived from source (e.g., `MYSQL_DATABASE`/`POSTGRES_DB`, or the database segment of a connection string). If the data store type's resolved Recipe meets the applicability check in [azure-provider-value-rules.md](references/azure-provider-value-rules.md), the database name must also satisfy those rules. Do not rename a source-required database to make it pass.                                                                                                                        |
-| Data store `version`               | Derived from source (e.g., the image tag `mysql:8.0` → `'8.0'`)                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Container key in `containers` map  | Service short name camelCase (single-container: derived from app, e.g., `todo`)                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Port key in `ports` map            | `web` for the primary HTTP port; additional ports derive from protocol/use (`http`, `grpc`)                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `build.source` for containerImages | Repo git URL pinned to the modeled checkout: `git::https://github.com/<org>/<repo>.git//<subdir>?ref=<checked-out-sha-or-explicit-immutable-tag>` (`//<subdir>` only when the Dockerfile isn't at the repo root)                                                                                                                                                                                                                                                                                   |
+Apply the symbolic-name, resource `name`, connection-key, and fixed-value tables in [naming-conventions.md](references/naming-conventions.md#deterministic-naming-rules) exactly. They remove ambiguity, so two runs over the same source choose the same names.
 
 ### Deterministic output
 
