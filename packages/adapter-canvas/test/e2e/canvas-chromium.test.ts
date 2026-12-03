@@ -3617,6 +3617,113 @@ test.describe("Radius Canvas in Chromium", () => {
     }
   });
 
+  test("hands every deployed details-panel link to the host's link bridge", async ({
+    page,
+    canvas
+  }) => {
+    const azureDatabase =
+      "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.DBforPostgreSQL/flexibleServers/db";
+    await routeDeployedPage(page, () => "success", undefined, [
+      {
+        id: "app/web",
+        name: "web",
+        type: "Radius.Compute/containers",
+        deployStatus: "success",
+        codeReference: `${SOURCE_FILE}#L${SOURCE_LINE}`,
+        definitionFile: ".radius/app.bicep",
+        definitionLine: 69,
+        outputResources: [
+          {
+            id: azureDatabase,
+            name: "db",
+            type: "Microsoft.DBforPostgreSQL/flexibleServers"
+          }
+        ]
+      },
+      {
+        id: "app/queue",
+        name: "queue",
+        type: "Radius.Messaging/queues",
+        deployStatus: "success",
+        outputResources: [
+          {
+            id: "/planes/aws/aws/accounts/123456789012/regions/us-west-2/providers/AWS.SQS/Queue/jobs",
+            type: "AWS.SQS/Queue"
+          }
+        ]
+      }
+    ]);
+    // The Copilot app takes a canvas link only through window.open or from a
+    // trusted, unprevented click on a cross-origin target="_blank" anchor. This
+    // models that bridge, so a script-dispatched anchor click opens nothing.
+    await page.addInitScript(() => {
+      const opened: string[] = [];
+      Object.assign(window, { __hostOpened: opened });
+      window.open = (url?: string | URL) => {
+        opened.push(String(url));
+        return null;
+      };
+      document.addEventListener("click", (event) => {
+        if (!event.isTrusted || event.defaultPrevented) return;
+        const anchor =
+          event.target instanceof Element ?
+            event.target.closest<HTMLAnchorElement>("a[href]")
+          : null;
+        if (!anchor || anchor.target !== "_blank") return;
+        if (new URL(anchor.href).origin === location.origin) return;
+        event.preventDefault();
+        opened.push(anchor.href);
+      });
+    });
+    // A link the bridge never took would still open a popup here; keep it
+    // offline rather than let it leave the harness.
+    await page
+      .context()
+      .route(
+        /^https:\/\/[^/]*(github\.com|azure\.com|aws\.amazon\.com)\//,
+        (route) => route.fulfill({ status: 204 })
+      );
+    const hostOpened = (): Promise<string[]> =>
+      page.evaluate(
+        () => (window as unknown as { __hostOpened: string[] }).__hostOpened
+      );
+
+    await gotoCanvas(page, canvas, "deployed");
+    const web = page.locator(".rad-node").filter({ hasText: "web" }).first();
+    await web.getByRole("button", { name: "Show details" }).click();
+    const panel = page.locator("[data-radius-details]");
+    const repository = `https://github.com/${REPOSITORY}/blob/${WORKTREE_BRANCH}`;
+    const expected = [
+      ["View source code", `${repository}/${SOURCE_FILE}#L${SOURCE_LINE}`],
+      ["View app definition", `${repository}/.radius/app.bicep#L69`],
+      [
+        "db in Azure portal",
+        `https://portal.azure.com/#@/resource${azureDatabase}/overview`
+      ]
+    ] as const;
+    for (const [name, url] of expected) {
+      const before = (await hostOpened()).length;
+      await panel.getByRole("link", { name }).click();
+      await expect.poll(hostOpened).toHaveLength(before + 1);
+      expect((await hostOpened()).at(-1)).toBe(url);
+    }
+
+    await page.keyboard.press("Escape");
+    const queue = page
+      .locator(".rad-node")
+      .filter({ hasText: "queue" })
+      .first();
+    await queue.getByRole("button", { name: "Show details" }).click();
+    await panel.getByRole("link", { name: "Queue in AWS console" }).click();
+    await expect
+      .poll(async () => (await hostOpened()).at(-1))
+      .toBe(
+        "https://us-west-2.console.aws.amazon.com/sqs/v3/home?region=us-west-2#/queues"
+      );
+    expect(await hostOpened()).toHaveLength(expected.length + 1);
+    await expect(page).toHaveURL(/page=deployed/);
+  });
+
   test("shows friendly deployed service names with the concrete type in details", async ({
     page,
     canvas
