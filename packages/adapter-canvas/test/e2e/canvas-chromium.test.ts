@@ -583,6 +583,46 @@ async function seed(canvas: CanvasHarness): Promise<void> {
   await canvas.seedState(baseCanvasState(canvas.workspacePath));
 }
 
+// A delete check fires on the page's fake clock, but its listing is answered
+// and processed in real time before the next check is scheduled. Step the
+// clock until exactly one more listing arrives and the page has had time to
+// act on it, so neither a slow answer nor an extra listing goes unnoticed.
+async function nextDeleteCheck(
+  page: Page,
+  listings: readonly { fresh: boolean }[]
+): Promise<void> {
+  const before = listings.length;
+  await expect
+    .poll(
+      async () => {
+        if (listings.length === before) await page.clock.fastForward(1000);
+        return listings.length;
+      },
+      { intervals: [50], timeout: 20_000 }
+    )
+    .toBe(before + 1);
+  await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+  expect(listings).toHaveLength(before + 1);
+  expect(listings.at(-1)?.fresh).toBe(true);
+}
+
+async function expectNoMoreDeleteChecks(
+  page: Page,
+  listings: readonly { fresh: boolean }[]
+): Promise<void> {
+  const stopped = listings.length;
+  for (let minute = 0; minute < 5; minute++) {
+    await page.clock.fastForward(60_000);
+    await page.waitForTimeout(50);
+  }
+  await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+  expect(listings).toHaveLength(stopped);
+}
+
+// Real listings take a while; answering at once would hide a test that
+// advances the clock before the page has processed the previous answer.
+const LISTING_LATENCY_MS = 300;
+
 async function gotoCanvas(
   page: Page,
   canvas: CanvasHarness,
@@ -9659,6 +9699,103 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(page.locator("#deploy-progress-modal")).toBeHidden();
   });
 
+  for (const entry of ["click", "redirect"] as const) {
+    test(`shows the real deployment row for a ${entry === "click" ? "deploy started on the page" : "redirected deploy"} when a fresh listing outlasts several status ticks in Chromium`, async ({
+      page,
+      canvas
+    }) => {
+      let freshListings = 0;
+      const runUrl = `https://github.com/${REPOSITORY}/actions/runs/7`;
+      await page.route("**/api/deploy", async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ ok: true })
+        });
+      });
+      let statusPolls = 0;
+      await page.route("**/api/deploy-status", (route) => {
+        statusPolls++;
+        return route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            status: "in_progress",
+            active: true,
+            deployRunUrl: runUrl,
+            attempt: {
+              targetRepo: REPOSITORY,
+              environment: "fixture-environment"
+            }
+          })
+        });
+      });
+      await page.route("**/api/list-deployments**", async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        // The listing is scoped to one repository; only a fresh listing skips
+        // the server's cache and sees the new deployment record.
+        if (query.get("repo") !== REPOSITORY) {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ deployments: [], error: "Wrong repository" })
+          });
+          return;
+        }
+        if (query.get("fresh") !== "1") {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ deployments: [] })
+          });
+          return;
+        }
+        freshListings++;
+        // A real fresh listing runs a full GitHub lookup that outlasts the
+        // page's 2.5 second status tick.
+        await new Promise((resolve) => setTimeout(resolve, 4000));
+        await route
+          .fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              deployments: [
+                {
+                  app: "radius-app",
+                  environment: "fixture-environment",
+                  status: "in_progress",
+                  runUrl,
+                  identity: { state: "known", application: "radius-app" }
+                }
+              ]
+            })
+          })
+          .catch(() => {});
+      });
+
+      if (entry === "click") {
+        await gotoCanvas(page, canvas, "deploying");
+        const deployNow = page.locator("#deploy-now-btn:not([disabled])");
+        await expect(deployNow).toHaveText("Deploy");
+        await deployNow.click();
+      } else {
+        // The URL the Planned and Deployed graph pages redirect to after a deploy.
+        await page.goto(
+          `${canvas.baseUrl}/?page=deploying&application=radius-app&environment=fixture-environment`
+        );
+      }
+
+      await expect(
+        page.locator(`#deploy-table-body a[href="${runUrl}"]`)
+      ).toBeVisible({ timeout: 12_000 });
+      expect(freshListings).toBe(1);
+      // Once the real row is shown, later status ticks start no more listings.
+      const polls = statusPolls;
+      await expect.poll(() => statusPolls).toBeGreaterThan(polls + 1);
+      expect(freshListings).toBe(1);
+    });
+  }
+
   test("does not show deployment-started notification when workflow startup fails in Chromium", async ({
     page,
     canvas
@@ -10379,6 +10516,190 @@ test.describe("Radius Canvas in Chromium", () => {
       force: true
     });
   });
+
+  // The forced delete starts on the Deployed graph page and is followed on the
+  // Deployments page. Without a run URL, only the deleted record's ID tells
+  // this delete's failure apart from the one that made the user force it.
+  test("follows a forced delete without a run URL from the graph to its own failure @safety", async ({
+    page,
+    canvas
+  }) => {
+    const deployment = (id: string, run: string) => ({
+      app: "radius-app",
+      environment: "fixture-environment",
+      status: "delete-failed",
+      deploymentId: id,
+      runUrl: `https://github.com/${REPOSITORY}/actions/runs/${run}`,
+      identity: { state: "known", application: "radius-app" }
+    });
+    let current = deployment("11", "8");
+    const listings: { fresh: boolean }[] = [];
+    const deletes: unknown[] = [];
+    await page.clock.install();
+    await routeDeployedPage(page, () => "delete-failed");
+    await page.route("**/api/list-deployments**", async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      if (query.get("repo") !== REPOSITORY)
+        throw new Error(`Unexpected listing: ${route.request().url()}`);
+      listings.push({ fresh: query.get("fresh") === "1" });
+      await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ deployments: [current] })
+      });
+    });
+    await page.route("**/api/delete-conflict**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conflict: true,
+          resourceState: "Updating",
+          forced: false
+        })
+      });
+    });
+    await page.route("**/api/delete-deployment", async (route) => {
+      deletes.push(route.request().postDataJSON());
+      // The workflow was dispatched, but its run was not found.
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ success: true, runUrl: "", forced: true })
+      });
+    });
+
+    await gotoCanvas(page, canvas, "deployed");
+    await page.getByRole("button", { name: "Retry Delete" }).click();
+    await page.getByRole("button", { name: "Force delete" }).click();
+    await page.waitForURL(/[?&]page=deploying&/);
+    const redirect = new URL(page.url()).searchParams;
+    expect(redirect.get("delete")).toBe("forced");
+    expect(redirect.get("run")).toBe("");
+    expect(redirect.get("deployment")).toBe("11");
+    expect(deletes).toEqual([
+      expect.objectContaining({ force: true, application: "radius-app" })
+    ]);
+
+    const status = page.locator("#deploy-inline-status");
+    const row = page.locator("#deploy-table-body tr", {
+      hasText: "fixture-environment"
+    });
+    await expect(status).toContainText("Force deleting deployment");
+    await expect(row).toContainText("Deleting");
+    // The redirected page's first load.
+    await expect.poll(() => listings.at(-1)?.fresh).toBe(true);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+
+    // The earlier failure is still the newest record, so the poll keeps going.
+    for (let check = 0; check < 3; check++) {
+      await nextDeleteCheck(page, listings);
+      await expect(row).toContainText("Deleting");
+      await expect(status).not.toContainText("failed.");
+    }
+
+    current = deployment("12", "9");
+    await nextDeleteCheck(page, listings);
+    await expect(status).toContainText(
+      "Force deleting deployment of application radius-app in environment fixture-environment failed."
+    );
+    await expect(row).toContainText("Delete failed");
+
+    await expectNoMoreDeleteChecks(page, listings);
+  });
+
+  for (const outcome of ["deleted", "failed"] as const) {
+    test(`follows a delete started on the Deployments page until it is ${outcome} @safety`, async ({
+      page,
+      canvas
+    }) => {
+      const deleteRun = `https://github.com/${REPOSITORY}/actions/runs/9`;
+      const record = (status: string, id: string, runUrl: string) => ({
+        app: "radius-app",
+        environment: "fixture-environment",
+        status,
+        deploymentId: id,
+        runUrl,
+        identity: { state: "known", application: "radius-app" }
+      });
+      let current: unknown[] = [
+        record(
+          "success",
+          "11",
+          `https://github.com/${REPOSITORY}/actions/runs/8`
+        )
+      ];
+      const listings: { fresh: boolean }[] = [];
+      await page.clock.install();
+      await routeDeployedPage(page, () => "success");
+      await page.route("**/api/list-deployments**", async (route) => {
+        const query = new URL(route.request().url()).searchParams;
+        if (query.get("repo") !== REPOSITORY)
+          throw new Error(`Unexpected listing: ${route.request().url()}`);
+        listings.push({ fresh: query.get("fresh") === "1" });
+        await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ deployments: current })
+        });
+      });
+      await page.route("**/api/delete-deployment", async (route) => {
+        current = [record("deleting", "12", deleteRun)];
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ success: true, runUrl: deleteRun })
+        });
+      });
+
+      await gotoCanvas(page, canvas, "deploying");
+      await page.getByRole("button", { name: "Delete Deployment" }).click();
+      await page
+        .getByRole("button", { name: "I want to delete this deployment" })
+        .click();
+      await page
+        .getByRole("button", { name: /have read and understand/i })
+        .click();
+      await page
+        .locator("#del-confirm-input")
+        .fill("radius-app/fixture-environment");
+      await page.locator("#del-confirm-btn").click();
+
+      const status = page.locator("#deploy-inline-status");
+      const row = page.locator("#deploy-table-body tr", {
+        hasText: "fixture-environment"
+      });
+      await expect(status.getByRole("link")).toHaveAttribute("href", deleteRun);
+      await expect(row).toContainText("Deleting");
+      // The listing that repaints the row as the delete starts.
+      await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+      // One listing per check: it both repaints the row and decides the
+      // outcome.
+      for (let check = 0; check < 2; check++) {
+        await nextDeleteCheck(page, listings);
+        await expect(row).toContainText("Deleting");
+      }
+
+      current =
+        outcome === "deleted" ? [] : [record("delete-failed", "12", deleteRun)];
+      await nextDeleteCheck(page, listings);
+      await expect(status).toContainText(
+        outcome === "deleted" ?
+          "Deployment of application radius-app in environment fixture-environment has been successfully deleted."
+        : "Deleting deployment of application radius-app in environment fixture-environment failed."
+      );
+      await expect(status.getByRole("link")).toHaveAttribute("href", deleteRun);
+      if (outcome === "deleted") await expect(row).toHaveCount(0);
+      else {
+        await expect(row).toContainText("Delete failed");
+        await expect(row).not.toContainText("Deleting");
+      }
+
+      await expectNoMoreDeleteChecks(page, listings);
+    });
+  }
 
   test("refuses force through real routes when the artifact changes after preview @safety", async ({
     page,
