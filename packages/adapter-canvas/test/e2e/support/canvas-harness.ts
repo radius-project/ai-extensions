@@ -783,6 +783,15 @@ export function defaultFakeCliScenario(): FakeCliScenario {
     commands: [
       {
         tool: "gh",
+        args: ["api", `/repos/${REPOSITORY}`],
+        stdout: JSON.stringify({
+          full_name: REPOSITORY,
+          id: 123,
+          default_branch: "main"
+        })
+      },
+      {
+        tool: "gh",
         args: ["--version"],
         stdout: "gh version 2.87.0 (2026-02-19)"
       },
@@ -1863,8 +1872,17 @@ export class CanvasHarness {
       const accountContext = createProductionGitHubAccountContext();
       const { createTestCanvasServerRuntime } =
         await import("../../support/server/production-runtime.js");
+      const { createDeploymentAdmissionStore } =
+        await import("@radius-project/adapter-shared");
+      const deleteAdmissionStore =
+        useFakeCli ?
+          createDeploymentAdmissionStore(
+            path.join(rootParent, "delete-admissions")
+          )
+        : undefined;
       deploymentRuntime = production.createProductionDeploymentRuntime({
-        awsEnabled: options.awsEnabled ?? false
+        awsEnabled: options.awsEnabled ?? false,
+        deleteAdmissionStore
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
       let environmentOperationRunner: EnvironmentOperationRunner | undefined;
@@ -1875,6 +1893,7 @@ export class CanvasHarness {
           accountContext,
           awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
+          deleteAdmissionStore,
           get environmentOperationRunner() {
             return environmentOperationRunner;
           }

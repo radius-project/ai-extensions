@@ -122,4 +122,13 @@ export {
   inspectEnvironments,
   type EnvironmentInspectionRead
 } from "./environment-inspection.js";
-export { executeApplicationDelete } from "./application-delete-execution.js";
+export {
+  matchesApplicationDeleteWorkflow,
+  resolveApplicationDeleteRevision
+} from "./application-delete-revision.js";
+export { createDeploymentAdmissionStore } from "./deployment-admission-store.js";
+export {
+  reconcileDeploymentAdmission,
+  deploymentAdmissionRunTitle,
+  exactTerminalDeploymentRun
+} from "./deployment-admission-reconciliation.js";

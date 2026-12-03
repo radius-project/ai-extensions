@@ -19,7 +19,13 @@ function unexpectedProbe(): never {
 
 describe("admitApplicationDelete", () => {
   it.each([
-    ["ordinary delete without tracked history", null, {}, false, "admitted"],
+    [
+      "ordinary delete without tracked history",
+      null,
+      {},
+      false,
+      "identity-refused"
+    ],
     [
       "missing selected deployment",
       null,
@@ -79,7 +85,18 @@ describe("admitApplicationDelete", () => {
   );
 
   it.each([
-    [{ state: "conflict" }, { kind: "admitted" }],
+    [
+      { state: "conflict" },
+      {
+        kind: "admitted",
+        identity: {
+          deploymentId: "42",
+          runId: 7,
+          runUrl: failed.runUrl,
+          provider: "azure"
+        }
+      }
+    ],
     [{ state: "clear" }, { kind: "no-conflict" }],
     [
       { state: "unknown", detail: "Artifact is missing" },
@@ -97,7 +114,12 @@ describe("admitApplicationDelete", () => {
         })
       ).resolves.toEqual(outcome);
       expect(resolveDeployment).toHaveBeenCalledExactlyOnceWith(target);
-      expect(probeConflict).toHaveBeenCalledExactlyOnceWith(target);
+      expect(probeConflict).toHaveBeenCalledExactlyOnceWith(target, {
+        deploymentId: "42",
+        runId: 7,
+        runUrl: failed.runUrl,
+        provider: "azure"
+      });
     }
   );
 

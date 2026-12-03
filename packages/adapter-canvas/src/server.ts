@@ -3,6 +3,7 @@ import { graphSourceOptions } from "./graph-source-options.js";
 import {
   createDeploymentLookup,
   createDeploymentRepository,
+  deploymentAdmissionRunTitle,
   createDeploymentIdentityReader,
   createDeploymentObservationBindings,
   createGraphSourceBindings,
@@ -61,12 +62,12 @@ import {
   remediationView,
   stateRegistryForEnvironment
 } from "@radius-project/core";
-import { WORKFLOW_READ_LIMITS } from "@radius-project/core";
-import type { Remediation, RemediationView } from "@radius-project/core";
 import {
-  buildGraphViaRad,
-  type WorkflowReadRequest
-} from "@radius-project/adapter-shared";
+  admitApplicationDelete,
+  WORKFLOW_READ_LIMITS
+} from "@radius-project/core";
+import type { Remediation, RemediationView } from "@radius-project/core";
+import { buildGraphViaRad } from "@radius-project/adapter-shared";
 import {
   BARE_GH_COMMAND_PRESENTATION,
   displayGhCommand,
@@ -120,11 +121,7 @@ import {
   selectedFetchFileFromRepoResult,
   redactGhCredentials
 } from "./gh.js";
-import type {
-  CliOptions,
-  GitHubIdentityAccount,
-  SelectedGhExecutor
-} from "./gh.js";
+import type { GitHubIdentityAccount, SelectedGhExecutor } from "./gh.js";
 import {
   buildAppDeleteArgs,
   buildFederatedCredentialDeleteArgs,
@@ -256,6 +253,7 @@ import {
   generateVerifyWorkflow,
   syncRepoWorkflows,
   deleteApplicationWorkflowFiles,
+  generateDeleteWorkflow,
   deleteEnvironmentWorkflowFiles,
   workflowTemplates,
   LEGACY_DEPLOY_WORKFLOW_FILE
@@ -279,8 +277,6 @@ import {
   buildDeployMessageMap,
   buildDeployStatusMap,
   createDeployStatusReader,
-  downloadWorkflowArtifact,
-  listWorkflowArtifacts,
   settleDeployStatuses
 } from "./deploy-artifacts.js";
 import { graphPage } from "./pages/graph-page.js";
@@ -299,8 +295,18 @@ import {
 import { createProductionCanvasServerDependencies } from "./server/dependencies.js";
 import { createServerRouteTable } from "./server/route-table.js";
 import { createLivenessSourceRoutes } from "./server/routes/liveness-source.js";
-import { createDeploymentsRoutes } from "./server/routes/deployments.js";
+import {
+  createDeploymentsRoutes,
+  type DeploymentsDependencies
+} from "./server/routes/deployments.js";
 import { probeDeleteConflict } from "./server/services/delete-conflict.js";
+import {
+  assertOriginalFailedDeleteRun,
+  createCanvasDeleteAdmissionStore,
+  createSelectedDeleteGitHub,
+  resolveDeleteTemplateCommit,
+  executeGuardedApplicationDelete
+} from "./server/services/guarded-application-delete.js";
 import {
   createOperationsStatusRoutes,
   type OperationActionDependencies
@@ -3487,20 +3493,21 @@ async function resolveEnvDeployment(
   );
 }
 
-function deploymentLookupFor(execute: typeof cliExec) {
+function deploymentLookupFor(
+  execute: Parameters<typeof createDeploymentRepository>[0]["execute"],
+  redactDiagnostic = redactGhCredentials
+) {
+  const repository = createDeploymentRepository({ execute, redactDiagnostic });
   return createDeploymentLookup({
-    repository: createDeploymentRepository({
-      execute,
-      redactDiagnostic: redactGhCredentials
-    }),
+    repository,
     readApplicationIdentity: createDeploymentIdentityReader({
       ...createDeploymentObservationBindings({
         execute,
-        redactDiagnostic: redactGhCredentials
+        redactDiagnostic
       }),
-      redactDiagnostic: redactGhCredentials
+      redactDiagnostic
     }),
-    ghOrThrow: (args) => ghOrThrow(args, 12000, execute),
+    ghOrThrow: (args) => repository.ghOrThrow(args, 12000),
     deployWorkflowFile: DEPLOY_WORKFLOW_FILE,
     deleteWorkflowFile: DELETE_WORKFLOW_FILE,
     maxParallelRecords: DEPLOY_MAX_PARALLEL_RECORDS
@@ -5357,6 +5364,7 @@ async function preferredPortForInstance(instanceId: string): Promise<number> {
 }
 
 export interface ProductionCanvasServerRuntimeOptions {
+  deleteAdmissionStore?: ReturnType<typeof createCanvasDeleteAdmissionStore>;
   executionOwner: EnvironmentExecutionOwner;
   deploymentRuntime: DeploymentRuntime;
   accountContext: EnvironmentAccountContext;
@@ -5434,6 +5442,8 @@ export function createProductionCanvasServerRuntime(
   if (!deploymentRuntime)
     throw new Error("Missing canvas server dependency: deploymentRuntime");
   const deploymentViews = createDeploymentViews(deploymentRuntime);
+  const deleteAdmissionStore =
+    options.deleteAdmissionStore ?? createCanvasDeleteAdmissionStore();
   const templates = workflowTemplates(awsEnabled);
   const awsEnvironmentAccess =
     createAwsEnvironmentAccess<EnvironmentOperationRecord>({
@@ -5802,8 +5812,193 @@ export function createProductionCanvasServerRuntime(
   // temporal dead zone when this runtime's route dependencies are built.
   const { inspectRepoApplication, resolveRepoAppName } =
     deploymentLookupFor(cliExecPort);
+  const readDeleteLogin = async () =>
+    (await getGitHubIdentity({ fresh: true })).displayLogin;
   const deploymentsRoutes = createDeploymentsRoutes({
-    ghCommandPresentation: GH_COMMAND_PRESENTATION,
+    readDeleteLogin,
+    bindDelete: async (login) => {
+      const assertCurrent = () => {
+        if (
+          executionOwner.isShuttingDown() ||
+          deploymentRuntime.owner.isShuttingDown()
+        )
+          throw new Error("The Radius deletion runtime has shut down.");
+      };
+      assertCurrent();
+      if (!login || login !== (await readDeleteLogin()))
+        throw new Error(
+          "The GitHub account changed. Refresh the deployment listing and confirm again."
+        );
+      const executor =
+        await githubAccountCoordinator.createReadOnlyExecutor(login);
+      if (executor.login !== login)
+        throw new Error("GitHub deletion account could not be verified.");
+      await executor.verifyIdentity();
+      const execute: Parameters<
+        typeof createDeploymentRepository
+      >[0]["execute"] = (command, args, options, callback) => {
+        if (command !== "gh")
+          throw new Error("Deletion observation only uses GitHub.");
+        void executor
+          .run(args, { ...options, beforeExecute: assertCurrent })
+          .then(
+            (result) =>
+              callback(
+                result.code === 0 ?
+                  null
+                : { code: result.code, message: result.stderr },
+                result.stdout,
+                result.stderr
+              ),
+            (error: unknown) =>
+              callback(
+                { code: 1, message: executor.errorMessage(error) },
+                "",
+                ""
+              )
+          );
+        return {};
+      };
+      const resolveEnvDeployment = deploymentLookupFor(
+        execute,
+        executor.redact
+      ).resolveEnvDeployment;
+      const reads = createDeploymentObservationBindings({
+        execute,
+        redactDiagnostic: executor.redact
+      });
+      const selected: Awaited<
+        ReturnType<DeploymentsDependencies["bindDelete"]>
+      > = {
+        resolveDeployment: (target) =>
+          resolveEnvDeployment(
+            target.repo,
+            target.environment,
+            target.application
+          ),
+        async probeConflict(target, admitted) {
+          const scope = createWorkflowObservationScope(
+            reads.createDeployStatusReader
+          );
+          const stopListening = executionOwner.onShutdown(() => scope.stop());
+          try {
+            const read = scope.observe(
+              executor,
+              WORKFLOW_READ_LIMITS.deleteConflictMs
+            );
+            return await probeDeleteConflict(
+              target,
+              {
+                resolveEnvDeployment,
+                async listArtifacts(repo, runId) {
+                  if (typeof runId !== "number")
+                    throw new Error("The failed delete run is required.");
+                  await assertOriginalFailedDeleteRun(
+                    repo,
+                    runId,
+                    createSelectedDeleteGitHub(executor).read
+                  );
+                  return reads.listWorkflowArtifacts(
+                    repo,
+                    runId,
+                    undefined,
+                    read.context
+                  );
+                },
+                downloadArtifact: (repo, artifact) =>
+                  reads.downloadWorkflowArtifact(repo, artifact, read.context)
+              },
+              admitted
+            );
+          } finally {
+            stopListening();
+            scope.stop();
+          }
+        },
+        async execute(target, identity, force) {
+          const github = createSelectedDeleteGitHub(executor);
+          const sourceRevision = await resolveDeleteTemplateCommit(github.read);
+          const generated = await generateDeleteWorkflow(
+            target.environment,
+            {
+              includeAws: awsEnabled,
+              fetchTemplate: async (name, ref) => {
+                const file = await github.file(
+                  "radius-project/ai-extensions",
+                  `.github/extension/${name}`,
+                  ref
+                );
+                if (!file)
+                  throw new Error(
+                    `The trusted ${name} workflow template is unavailable.`
+                  );
+                return file.content;
+              }
+            },
+            sourceRevision
+          );
+          const workflows = Object.fromEntries(
+            deleteApplicationWorkflowFiles(awsEnabled).map((name) => [
+              name,
+              generated[name]
+            ])
+          );
+          if (
+            !generated[DELETE_WORKFLOW_FILE].includes(
+              "approved_deployment_id:"
+            ) ||
+            !workflows[`delete-${identity.provider}.yml`]?.includes(
+              "approved-deployment-id:"
+            )
+          )
+            throw new Error(
+              "The configured Radius workflow source does not support guarded application deletion."
+            );
+          return executeGuardedApplicationDelete({
+            target,
+            identity,
+            force,
+            executor,
+            workflows,
+            store: deleteAdmissionStore,
+            now: Date.now,
+            id: randomUUID,
+            sleep: sleepMs,
+            assertCurrent,
+            verifyApproval: async () => {
+              if (login !== (await readDeleteLogin()))
+                throw new Error(
+                  "The GitHub account changed. Refresh the deployment listing and confirm again."
+                );
+              const refreshed = await admitApplicationDelete(
+                target,
+                identity,
+                force,
+                selected
+              );
+              if (
+                refreshed.kind !== "admitted" ||
+                refreshed.identity.provider !== identity.provider
+              )
+                throw new Error(
+                  "The deployment or force evidence changed. Refresh the deployment listing and confirm again."
+                );
+            }
+          });
+        },
+        discover(target, correlation, since) {
+          return createSelectedDeleteGitHub(executor).discover(
+            target.repo,
+            deploymentAdmissionRunTitle(DELETE_WORKFLOW_FILE, {
+              ...target,
+              correlation
+            }),
+            since
+          );
+        }
+      };
+      return selected;
+    },
     isValidRepoSlug,
     readInstanceEntry: (instanceId) => {
       const entry = canvasServer.instances.get(instanceId);
@@ -5839,27 +6034,6 @@ export function createProductionCanvasServerRuntime(
     captureDeletedDeployment: deploymentViews.captureDeletion,
     logError: console.error,
     localDeploymentBlocksMutation: () => false,
-    ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(undefined, awsEnabled),
-    deleteApplicationWorkflowFiles: deleteApplicationWorkflowFiles(awsEnabled),
-    findWorkflowRun: (repo, file, since, known, correlation) =>
-      findWorkflowRun(
-        repo,
-        file,
-        since,
-        known,
-        undefined,
-        undefined,
-        correlation
-      ),
-    id: randomUUID,
-    runGh: (args, timeout = 20000, extraEnv) =>
-      new Promise((resolve) => {
-        const opts: CliOptions = { timeout };
-        if (extraEnv) opts.env = extraEnv;
-        cliExecPort("gh", args, opts, (err, stdout, stderr) => {
-          resolve(toGhCommandResult(err, stdout, stderr, { trimStdout: true }));
-        });
-      }),
     readProcessEnv: () => process.env,
     awsTrustRepair: createAwsTrustRepairService({
       awsEnabled,
@@ -5870,7 +6044,6 @@ export function createProductionCanvasServerRuntime(
       repair: (input) => awsEnvironmentAccess.repair(input),
       errorMessage
     }),
-    setTimer: (callback, ms) => setTimeout(callback, ms),
     // Declared as a getter for the same temporal-dead-zone reason as the cache
     // above: the deploy services are composed further down, after the workflow
     // file names and the instance container they narrow over exist.
@@ -5879,24 +6052,6 @@ export function createProductionCanvasServerRuntime(
     },
     get abandonment() {
       return deploymentAbandonmentService;
-    },
-    probeDeleteConflict: (request, instanceId) => {
-      const scope = canvasServer.instances.get(instanceId)?.observation;
-      if (!scope)
-        throw new Error("Workflow observation instance is unavailable.");
-      let observation: WorkflowReadRequest | undefined;
-      const read = () =>
-        (observation ??= scope.observe(
-          undefined,
-          WORKFLOW_READ_LIMITS.deleteConflictMs
-        ));
-      return probeDeleteConflict(request, {
-        resolveEnvDeployment,
-        listArtifacts: (repo, runId) =>
-          listWorkflowArtifacts(repo, runId, undefined, read().context),
-        downloadArtifact: (repo, artifact) =>
-          downloadWorkflowArtifact(repo, artifact, read().context)
-      });
     }
   });
 

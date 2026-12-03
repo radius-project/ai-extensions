@@ -731,7 +731,8 @@ async function routeDeployedPage(
   page: Page,
   deploymentStatus: () => string | null,
   abandon?: (body: unknown, nonce: string) => void,
-  resources: unknown[] = []
+  resources: unknown[] = [],
+  deleteLogin = "fixture-user"
 ): Promise<void> {
   await page.route("**/api/list-applications**", async (route) => {
     await route.fulfill({
@@ -761,6 +762,7 @@ async function routeDeployedPage(
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
+        deleteLogin,
         deployments:
           status === null ?
             []
@@ -768,7 +770,10 @@ async function routeDeployedPage(
               {
                 app: "radius-app",
                 environment: "fixture-environment",
-                status
+                status,
+                deploymentId: "7",
+                runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+                identity: { state: "known", application: "radius-app" }
               }
             ]
       })
@@ -845,6 +850,17 @@ const RETRY_FAILED_RUN_ID = 39;
 const RETRY_NEW_RUN_ID = 41;
 const RETRY_REPOSITORY_ID = 42;
 const GH_NOT_FOUND = { exitCode: 1, stderr: "gh: Not Found (HTTP 404)" };
+
+function isApplicationDeleteDispatch({ args }: { args: string[] }): boolean {
+  return (
+    args.includes("POST") &&
+    args.some((arg) =>
+      /\/actions\/workflows\/(?:delete-application\.yml|\d+)\/dispatches$/u.test(
+        arg
+      )
+    )
+  );
+}
 
 function ghCommand(
   args: string[],
@@ -1469,13 +1485,9 @@ test.describe("Radius Canvas in Chromium", () => {
       .include("#deploy-table-body")
       .analyze();
     expect(accessibility.violations).toEqual([]);
-    expect(
-      (await canvas.cliCalls()).some(
-        (call) =>
-          call.args.slice(0, 3).join(" ") ===
-          "workflow run delete-application.yml"
-      )
-    ).toBe(false);
+    expect((await canvas.cliCalls()).some(isApplicationDeleteDispatch)).toBe(
+      false
+    );
   });
 
   test("keeps an active deployment and a healthy environment visible despite an older missing run @safety", async ({
@@ -1847,13 +1859,9 @@ test.describe("Radius Canvas in Chromium", () => {
       revision: "a".repeat(64),
       confirmation
     });
-    expect(
-      (await canvas.cliCalls()).some(
-        (call) =>
-          call.args.slice(0, 3).join(" ") ===
-          "workflow run delete-application.yml"
-      )
-    ).toBe(false);
+    expect((await canvas.cliCalls()).some(isApplicationDeleteDispatch)).toBe(
+      false
+    );
   });
 
   for (const { surface, known, partial, longHistory } of [
@@ -2043,13 +2051,7 @@ test.describe("Radius Canvas in Chromium", () => {
         expect(call.exitCode).toBe(partial && index === 1 ? 1 : 0);
       }
       expect(calls.filter((call) => !call.matched)).toEqual([]);
-      expect(
-        calls.some(
-          (call) =>
-            call.args.slice(0, 3).join(" ") ===
-            "workflow run delete-application.yml"
-        )
-      ).toBe(false);
+      expect(calls.some(isApplicationDeleteDispatch)).toBe(false);
     });
   }
 
@@ -2107,6 +2109,8 @@ test.describe("Radius Canvas in Chromium", () => {
           ["api", endpoint, "-H", "X-GitHub-Api-Version: 2022-11-28"],
           JSON.stringify(value)
         );
+      const read = (endpoint: string, value: unknown): FakeCliCommand =>
+        command(["api", endpoint], JSON.stringify(value));
       const included = (endpoint: string, value: unknown): FakeCliCommand =>
         command(
           ["api", endpoint, "--include", "--method", "GET"],
@@ -2492,13 +2496,27 @@ test.describe("Radius Canvas in Chromium", () => {
           );
       }
       await expect
-        .poll(async () =>
-          (await canvas.cliCalls()).some(
-            (call) =>
-              call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
-          )
+        .poll(
+          async () => {
+            const calls = await canvas.cliCalls();
+            if (
+              calls.some(
+                (call) =>
+                  call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
+              )
+            )
+              return "dispatched";
+            return JSON.stringify({
+              error: canvas.entry.state.deployError,
+              unmatched: calls
+                .filter(({ matched }) => !matched)
+                .map(({ args }) => args),
+              lastCommands: calls.slice(-4).map(({ args }) => args)
+            });
+          },
+          { timeout: 12_000 }
         )
-        .toBe(true);
+        .toBe("dispatched");
       const dispatched = (await canvas.cliCalls()).find(
         (call) => call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
       );
@@ -2780,7 +2798,80 @@ test.describe("Radius Canvas in Chromium", () => {
         "binding-regression-witness"
       );
 
+      const repositoryEndpoint = `/repos/${REPOSITORY}`;
+      const sourceEndpoint = "/repos/radius-project/ai-extensions";
+      const sourceCommit =
+        /^[a-f0-9]{40}$/u.test(DELETE_RADIUS_REF) ? DELETE_RADIUS_REF : (
+          "d".repeat(40)
+        );
+      const branchCommit = "e".repeat(40);
+      const deploymentId = "71";
+      const dispatchEndpoint = `${repositoryEndpoint}/actions/workflows/73/dispatches`;
+      const fileEntry = (file: string, content: string) => ({
+        path: file,
+        type: "file",
+        sha: "a".repeat(40),
+        encoding: "base64",
+        size: Buffer.byteLength(content),
+        content: Buffer.from(content).toString("base64")
+      });
+      const guardedWorkflows = await generateDeleteWorkflow(
+        environment,
+        {
+          fetchTemplate: async (name, ref) => {
+            const file = `.github/extension/${name}`;
+            const text = await fs.readFile(
+              path.join(REPOSITORY_ROOT, file),
+              "utf8"
+            );
+            scenario.commands.unshift(
+              read(
+                `${sourceEndpoint}/contents/${file}?ref=${encodeURIComponent(ref)}`,
+                fileEntry(file, text)
+              )
+            );
+            return text;
+          }
+        },
+        sourceCommit
+      );
+      for (const name of ["delete-application.yml", "delete-azure.yml"]) {
+        const file = `.github/workflows/${name}`;
+        for (const ref of ["main", branchCommit])
+          scenario.commands.unshift(
+            read(
+              `${repositoryEndpoint}/contents/${file}?ref=${ref}`,
+              fileEntry(file, guardedWorkflows[name])
+            )
+          );
+      }
+      const statusFixtures = scenario.commands.filter(
+        ({ args }) =>
+          args?.[1] ===
+          `${repositoryEndpoint}/deployments/dep-1/statuses?per_page=1`
+      );
       scenario.commands.unshift(
+        ...statusFixtures.map((entry) => ({
+          ...entry,
+          args: entry.args?.map((arg) => arg.replace("dep-1", deploymentId))
+        })),
+        read(
+          `${sourceEndpoint}/commits/${encodeURIComponent(DELETE_RADIUS_REF)}`,
+          { sha: sourceCommit }
+        ),
+        read(`${repositoryEndpoint}/releases?per_page=100&page=1`, []),
+        read(`${repositoryEndpoint}/git/ref/heads/main`, {
+          object: { type: "commit", sha: branchCommit }
+        }),
+        read(`${repositoryEndpoint}/actions/workflows/delete-application.yml`, {
+          id: 73,
+          state: "active",
+          path: ".github/workflows/delete-application.yml"
+        }),
+        read(
+          `${repositoryEndpoint}/deployments?environment=${environment}&per_page=1`,
+          [{ id: Number(deploymentId), environment }]
+        ),
         command(
           [
             "api",
@@ -2788,27 +2879,21 @@ test.describe("Radius Canvas in Chromium", () => {
             "--jq",
             ".[].id"
           ],
-          "dep-1\n"
+          `${deploymentId}\n`
         ),
-        {
-          tool: "gh",
-          argsPrefix: ["workflow", "run", "delete-application.yml"],
-          argsSuffix: ["--repo", REPOSITORY],
-          stdout: ""
-        },
         command(
           [
-            "run",
-            "list",
-            "--workflow=delete-application.yml",
-            "--limit",
-            "100",
-            "--json",
-            "databaseId,status,createdAt,displayTitle",
-            "--repo",
-            REPOSITORY
+            "api",
+            "--include",
+            "--method",
+            "POST",
+            dispatchEndpoint,
+            "-H",
+            "X-GitHub-Api-Version: 2026-03-10",
+            "--input",
+            "-"
           ],
-          "[]"
+          'HTTP/2 200 OK\r\nContent-Type: application/json\r\n\r\n{"workflow_run_id":103}'
         )
       );
       await canvas.setScenario(scenario);
@@ -2832,43 +2917,24 @@ test.describe("Radius Canvas in Chromium", () => {
           response.request().method() === "POST"
       );
       await page.locator("#del-confirm-btn").click();
-      let deleteCorrelation: string | undefined;
-      await expect
-        .poll(async () => {
-          const dispatch = (await canvas.cliCalls()).find(
-            (call) =>
-              call.args.slice(0, 3).join(" ") ===
-              "workflow run delete-application.yml"
-          );
-          deleteCorrelation = dispatch?.args
-            .find((arg) => arg.startsWith("correlation_id="))
-            ?.slice("correlation_id=".length);
-          return deleteCorrelation;
-        })
-        .toMatch(/^dep-/);
-      const deleteDiscovery = scenario.commands.find((entry) =>
-        entry.args?.includes("--workflow=delete-application.yml")
-      );
-      if (!deleteDiscovery || !deleteCorrelation)
-        throw new Error("Missing exact delete correlation fixture");
-      deleteDiscovery.stdout = JSON.stringify([
-        {
-          databaseId: 104,
-          status: "queued",
-          createdAt: new Date().toISOString(),
-          displayTitle: `Radius - Delete ${environment} dep-unrelated`
-        },
-        {
-          databaseId: 103,
-          status: "queued",
-          createdAt: new Date().toISOString(),
-          displayTitle: `Radius - Delete ${environment} [radius:v1 app=radius-app] ${deleteCorrelation}`
-        }
-      ]);
-      await canvas.setScenario(scenario);
       const deleted = await accepted;
       expect(deleted.status(), await deleted.text()).toBe(200);
       expect(await deleted.json()).toMatchObject({ success: true });
+      const dispatch = (await canvas.cliCalls()).find(({ args }) =>
+        args.includes(dispatchEndpoint)
+      );
+      expect(JSON.parse(dispatch?.stdin ?? "null")).toMatchObject({
+        ref: "refs/heads/main",
+        return_run_details: true,
+        inputs: {
+          application: "radius-app",
+          environment,
+          correlation_id: expect.stringMatching(/^dep-/),
+          approved_provider: "azure",
+          approved_deployment_id: deploymentId,
+          approved_run_id: "1"
+        }
+      });
       if (toolObservationId) {
         expect(
           await canvas.deploymentTools.status({
@@ -9919,6 +9985,7 @@ test.describe("Radius Canvas in Chromium", () => {
     page,
     canvas
   }) => {
+    await routeDeployedPage(page, () => "success");
     await gotoCanvas(page, canvas, "deploying");
     await page.getByRole("button", { name: "Delete Deployment" }).click();
 
@@ -9951,7 +10018,12 @@ test.describe("Radius Canvas in Chromium", () => {
 
     await expect
       .poll(() => bodyFor(canvas, "/api/delete-deployment"))
-      .toMatchObject({ environment: "fixture-environment" });
+      .toMatchObject({
+        environment: "fixture-environment",
+        deploymentId: "7",
+        runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+        deleteLogin: "fixture-user"
+      });
   });
 
   test("reads the full deletion inventory without hidden entries before confirming in Chromium @safety @cross-platform", async ({
@@ -10063,7 +10135,10 @@ test.describe("Radius Canvas in Chromium", () => {
           repo: REPOSITORY,
           application: "radius-app",
           environment: "fixture-environment",
-          force: false
+          force: false,
+          deploymentId: "7",
+          runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+          deleteLogin: "fixture-user"
         }
       ]);
   });
@@ -10513,7 +10588,10 @@ test.describe("Radius Canvas in Chromium", () => {
     expect(deletes[0]).toMatchObject({
       environment: "fixture-environment",
       application: "radius-app",
-      force: true
+      force: true,
+      deploymentId: "7",
+      runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+      deleteLogin: "fixture-user"
     });
   });
 
@@ -10707,12 +10785,14 @@ test.describe("Radius Canvas in Chromium", () => {
   }) => {
     const scenario = defaultFakeCliScenario();
     const repositoryApi = `/repos/${REPOSITORY}`;
+    const runApi = `${repositoryApi}/actions/runs/42`;
+    const workflow = ".github/workflows/delete-application.yml";
     const download: FakeCliCommand = {
       tool: "gh",
       argsPrefix: [
         "run",
         "download",
-        "104",
+        "42",
         "--name",
         "rad-delete-result",
         "--dir"
@@ -10741,7 +10821,7 @@ test.describe("Radius Canvas in Chromium", () => {
         tool: "gh",
         args: [
           "api",
-          `${repositoryApi}/actions/runs/104/artifacts?per_page=100`,
+          `${runApi}/artifacts?per_page=100`,
           "--include",
           "--method",
           "GET"
@@ -10750,7 +10830,7 @@ test.describe("Radius Canvas in Chromium", () => {
           "HTTP/2 200\n\n" +
           JSON.stringify({
             artifacts: [
-              { id: 104, name: "rad-delete-result", workflow_run: { id: 104 } }
+              { id: 104, name: "rad-delete-result", workflow_run: { id: 42 } }
             ]
           })
       },
@@ -10762,20 +10842,33 @@ test.describe("Radius Canvas in Chromium", () => {
           "--jq",
           ".[].id"
         ],
-        stdout: "104\n"
+        stdout: "7\n"
       },
       {
         tool: "gh",
         argsPrefix: [
           "api",
-          `${repositoryApi}/deployments/104/statuses?per_page=1`
+          `${repositoryApi}/deployments/7/statuses?per_page=1`
         ],
-        stdout: `failure\thttps://github.com/${REPOSITORY}/actions/runs/104\t`
+        stdout: `failure\thttps://github.com/${REPOSITORY}/actions/runs/42\t`
       },
       {
         tool: "gh",
-        argsPrefix: ["api", `${repositoryApi}/actions/runs/104`],
-        stdout: ".github/workflows/delete-application.yml\tcompleted\tfailure"
+        argsPrefix: ["api", runApi, "--jq"],
+        stdout: `${workflow}\tcompleted\tfailure\t1\t\tRadius - Delete fixture-environment [radius:v1 app=radius-app] dep-preview\t42\t${REPOSITORY}\tworkflow_dispatch`
+      },
+      {
+        tool: "gh",
+        args: ["api", runApi],
+        stdout: JSON.stringify({
+          id: 42,
+          run_attempt: 1,
+          path: workflow,
+          repository: { full_name: REPOSITORY },
+          event: "workflow_dispatch",
+          status: "completed",
+          conclusion: "failure"
+        })
       }
     );
     const conflict =
@@ -10783,7 +10876,13 @@ test.describe("Radius Canvas in Chromium", () => {
     const refusal =
       "The previous delete did not fail because a resource was stuck in a non-terminal state, so forcing would not help. Run the delete normally and address the reported failure.";
     await setEvidence(conflict);
-    await routeDeployedPage(page, () => "delete-failed");
+    await routeDeployedPage(
+      page,
+      () => "delete-failed",
+      undefined,
+      [],
+      "acting-user"
+    );
     await gotoCanvas(page, canvas, "deployed");
     for (const attempt of [1, 2]) {
       await setEvidence(conflict);

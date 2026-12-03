@@ -2,6 +2,7 @@ import { deploymentStatusBlocksMutation } from "./deploy-admission.js";
 import {
   DELETE_FAILED_STATUS,
   deploymentIdentityRefusal,
+  deploymentRunId,
   type DeploymentRow
 } from "./deployment-lookup-policy.js";
 
@@ -11,8 +12,15 @@ type ApplicationDeleteTarget = {
   application: string;
 };
 
+export interface AdmittedApplicationDelete {
+  deploymentId: string;
+  runId: number;
+  runUrl: string;
+  provider: string;
+}
+
 type ApplicationDeleteAdmission =
-  | { kind: "admitted" }
+  | { kind: "admitted"; identity: AdmittedApplicationDelete }
   | { kind: "state-unreadable" }
   | { kind: "identity-refused"; status: 409 | 503; error: string }
   | { kind: "already-deleting" }
@@ -31,7 +39,8 @@ export async function admitApplicationDelete(
       target: ApplicationDeleteTarget
     ): Promise<DeploymentRow | null>;
     probeConflict(
-      target: ApplicationDeleteTarget
+      target: ApplicationDeleteTarget,
+      identity: AdmittedApplicationDelete
     ): Promise<
       { state: "conflict" | "clear" } | { state: "unknown"; detail: string }
     >;
@@ -56,16 +65,33 @@ export async function admitApplicationDelete(
         current.status === "deleting" ? "already-deleting" : "deployment-active"
     };
   }
-  if (!force) return { kind: "admitted" };
-  if (current?.status !== DELETE_FAILED_STATUS)
+  if (force && current?.status !== DELETE_FAILED_STATUS)
     return { kind: "no-failed-delete" };
+  const runId = current && deploymentRunId(target.repo, current.runUrl);
+  if (!current || !runId || !/^[1-9]\d*$/.test(current.deploymentId)) {
+    return {
+      kind: "identity-refused",
+      status: 409,
+      error:
+        "The current deployment has no verifiable deployment and run identity."
+    };
+  }
+  const identity = {
+    deploymentId: current.deploymentId,
+    runId,
+    runUrl: current.runUrl,
+    provider: current.provider
+  };
+  if (!force) return { kind: "admitted", identity };
 
-  // The host rereads conflict evidence independently of the first lookup.
+  // Read fresh evidence from the admitted run, never from a second selection.
   try {
-    const proof = await ports.probeConflict(target);
+    const proof = await ports.probeConflict(target, identity);
     if (proof.state === "unknown")
       return { kind: "conflict-unknown", detail: proof.detail };
-    return { kind: proof.state === "conflict" ? "admitted" : "no-conflict" };
+    return proof.state === "conflict" ?
+        { kind: "admitted", identity }
+      : { kind: "no-conflict" };
   } catch (cause) {
     return { kind: "conflict-unreadable", cause };
   }

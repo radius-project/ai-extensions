@@ -1,0 +1,478 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  createDeploymentAdmissionStore,
+  deploymentAdmissionRunTitle,
+  exactTerminalDeploymentRun,
+  matchesApplicationDeleteWorkflow,
+  reconcileDeploymentAdmission,
+  resolveApplicationDeleteRevision
+} from "@radius-project/adapter-shared";
+import {
+  DELETE_APP_DISPATCHER_FILE,
+  DELETE_RADIUS_REF,
+  type AdmittedApplicationDelete
+} from "@radius-project/core";
+import type { SelectedGhExecutor } from "../../gh.js";
+
+type Store = ReturnType<typeof createDeploymentAdmissionStore>;
+type Target = { repo: string; environment: string; application: string };
+const workflowFile = DELETE_APP_DISPATCHER_FILE;
+const workflowPath = `.github/workflows/${workflowFile}`;
+const commitId = /^[a-f0-9]{40}$/u;
+const workflowClockSkewMs = 10 * 60 * 1000;
+
+export function createCanvasDeleteAdmissionStore() {
+  return createDeploymentAdmissionStore(
+    join(
+      process.env.USERPROFILE || homedir(),
+      ".copilot",
+      "radius",
+      "application-delete-admissions"
+    )
+  );
+}
+
+function data(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("GitHub returned invalid application deletion evidence.");
+  return Object.fromEntries(Object.entries(value));
+}
+
+function safeId(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+export async function readDeleteRepository(
+  repo: string,
+  read: (path: string) => Promise<unknown>
+): Promise<{ id: number; branch: string }> {
+  const { id, full_name, default_branch } = data(await read(`/repos/${repo}`));
+  if (
+    typeof full_name !== "string" ||
+    full_name.toLowerCase() !== repo.toLowerCase() ||
+    !safeId(id) ||
+    typeof default_branch !== "string" ||
+    !default_branch
+  )
+    throw new Error(
+      "The selected account could not verify the deletion repository."
+    );
+  return { id, branch: default_branch };
+}
+
+export async function resolveDeleteTemplateCommit(
+  read: (path: string) => Promise<unknown>
+): Promise<string> {
+  if (commitId.test(DELETE_RADIUS_REF)) return DELETE_RADIUS_REF;
+  const { sha } = data(
+    await read(
+      `/repos/radius-project/ai-extensions/commits/${encodeURIComponent(DELETE_RADIUS_REF)}`
+    )
+  );
+  if (typeof sha !== "string" || !commitId.test(sha))
+    throw new Error(
+      "Could not resolve the trusted Radius delete templates to a commit."
+    );
+  return sha;
+}
+
+export async function assertOriginalFailedDeleteRun(
+  repo: string,
+  runId: number,
+  read: (path: string) => Promise<unknown>
+): Promise<void> {
+  const run = data(await read(`/repos/${repo}/actions/runs/${runId}`));
+  if (
+    run.conclusion !== "failure" ||
+    !exactTerminalDeploymentRun(run, { repo, runId, workflow: workflowFile })
+  )
+    throw new Error(
+      "Force deletion requires the original failed delete run. A re-run cannot prove which attempt produced the artifact."
+    );
+}
+
+export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
+  const run = (args: string[]) => executor.run(args, { timeout: 15000 });
+  const readArgs = async (args: string[]) => {
+    const result = await run(args);
+    if (result.code !== 0)
+      throw new Error(
+        "Could not verify GitHub deletion evidence: " +
+          executor.redact(result.stderr)
+      );
+    const value: unknown = JSON.parse(result.stdout);
+    return value;
+  };
+  const read = (path: string) => readArgs(["api", path]);
+
+  async function file(repo: string, path: string, ref: string) {
+    const result = await run([
+      "api",
+      `/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`
+    ]);
+    if (result.code !== 0) {
+      if (!result.timedOut && /\bHTTP 404\b/u.test(result.stderr)) return null;
+      throw new Error(
+        "Could not read the committed delete workflow or action."
+      );
+    }
+    const value = data(JSON.parse(result.stdout));
+    if (
+      value.path !== path ||
+      value.type !== "file" ||
+      typeof value.sha !== "string" ||
+      !commitId.test(value.sha) ||
+      value.encoding !== "base64" ||
+      typeof value.content !== "string" ||
+      !safeId(value.size)
+    )
+      throw new Error(
+        "GitHub returned incomplete committed workflow or action data."
+      );
+    const encoded = value.content.replace(/\s/gu, "");
+    const raw = Buffer.from(encoded, "base64");
+    if (raw.length !== value.size || raw.toString("base64") !== encoded)
+      throw new Error("GitHub returned invalid workflow or action content.");
+    return { sha: value.sha, content: raw.toString("utf8") };
+  }
+
+  async function discover(repo: string, title: string, since: number) {
+    const created = new Date(
+      Math.floor((since - workflowClockSkewMs) / 1000) * 1000
+    ).toISOString();
+    const pages = await readArgs([
+      "api",
+      `/repos/${repo}/actions/workflows/${workflowFile}/runs?event=workflow_dispatch&created=${encodeURIComponent(`>=${created}`)}&per_page=100`,
+      "--paginate",
+      "--slurp"
+    ]);
+    if (!Array.isArray(pages) || !pages.length)
+      throw new Error("Invalid delete workflow run history.");
+    const matches: number[] = [];
+    let total = 0;
+    for (const page of pages) {
+      const { workflow_runs } = data(page);
+      if (!Array.isArray(workflow_runs))
+        throw new Error("Invalid delete workflow run history page.");
+      total += workflow_runs.length;
+      for (const entry of workflow_runs) {
+        const { id, display_title } = data(entry);
+        if (!safeId(id) || typeof display_title !== "string")
+          throw new Error("Incomplete delete workflow run identity.");
+        if (display_title === title) matches.push(id);
+      }
+    }
+    if (total >= 1000 || matches.length > 1)
+      throw new Error("The delete workflow run cannot be identified uniquely.");
+    return matches[0] ?? null;
+  }
+  return { read, file, discover };
+}
+
+export async function reconcilePendingApplicationDelete(
+  store: Store,
+  repo: string,
+  repositoryId: number,
+  environment: string,
+  executor: SelectedGhExecutor
+): Promise<boolean> {
+  const key = { host: "github.com", repositoryId, environment };
+  const pending = await store.read(key);
+  if (!pending) return true;
+  if (executor.login.toLowerCase() !== pending.record.account.toLowerCase())
+    throw new Error(
+      `An earlier Radius deletion is awaiting verification for @${pending.record.account}. Select that GitHub account to reconcile it.`
+    );
+  const github = createSelectedDeleteGitHub(executor);
+  return reconcileDeploymentAdmission(
+    { key, repo, account: executor.login, pending, workflow: workflowFile },
+    {
+      discover: (_correlation, since, workflow) =>
+        github.discover(
+          repo,
+          deploymentAdmissionRunTitle(workflow, pending.record),
+          since
+        ),
+      readRun: (id) =>
+        github.read(`/repos/${repo}/actions/runs/${id}/attempts/1`),
+      release: store.release
+    }
+  );
+}
+
+type Execution =
+  | {
+      kind: "accepted";
+      runId: number | null;
+      correlationId: string;
+      dispatchedAt: number;
+    }
+  | {
+      kind: "uncertain";
+      error: string;
+      correlationId: string;
+      dispatchedAt: number;
+    }
+  | { kind: "refused"; error: string };
+
+export async function executeGuardedApplicationDelete(input: {
+  target: Target;
+  identity: AdmittedApplicationDelete;
+  force: boolean;
+  executor: SelectedGhExecutor;
+  workflows: Readonly<Record<string, string>>;
+  store: Store;
+  now(): number;
+  id(): string;
+  sleep(ms: number): Promise<void>;
+  assertCurrent(): void;
+  verifyApproval(): Promise<void>;
+}): Promise<Execution> {
+  const { target, identity, executor, workflows, store, assertCurrent } = input;
+  const { repo, application, environment } = target;
+  const github = createSelectedDeleteGitHub(executor);
+  const base = `/repos/${repo}`;
+  const { id: repositoryId, branch } = await readDeleteRepository(
+    repo,
+    github.read
+  );
+  if (
+    !(await reconcilePendingApplicationDelete(
+      store,
+      repo,
+      repositoryId,
+      environment,
+      executor
+    ))
+  )
+    throw new Error(
+      "An earlier deletion may still be running. Wait for its GitHub outcome; Radius will not dispatch it again."
+    );
+  if (identity.provider !== "azure" && identity.provider !== "aws")
+    throw new Error(
+      "The approved deployment does not identify a supported provider."
+    );
+  if (!Object.hasOwn(workflows, `delete-${identity.provider}.yml`))
+    throw new Error("The approved deployment provider is not enabled.");
+  const revision = await resolveApplicationDeleteRevision(repo, workflows, {
+    read: github.read,
+    file: async (owner, path, sha) =>
+      (await github.file(owner, path, sha))?.content ?? null
+  });
+  let ref: string;
+  let registration: number | string;
+  if (revision.kind === "verified") {
+    ref = revision.ref;
+    registration = revision.workflowId;
+  } else {
+    // Commit providers before the dispatcher so registration never points at
+    // an incomplete reusable workflow set.
+    const files = Object.keys(workflows).sort(
+      (a, b) => Number(a === workflowFile) - Number(b === workflowFile)
+    );
+    let createdDispatcher = false;
+    for (const name of files) {
+      const path = `.github/workflows/${name}`;
+      const current = await github.file(repo, path, branch);
+      const expected = workflows[name];
+      if (
+        current &&
+        matchesApplicationDeleteWorkflow(name, current.content, expected)
+      )
+        continue;
+      if (!current && name === workflowFile) createdDispatcher = true;
+      const commit = await executor.run(
+        ["api", "--method", "PUT", `${base}/contents/${path}`, "--input", "-"],
+        {
+          timeout: 30000,
+          beforeExecute: assertCurrent,
+          stdin: JSON.stringify({
+            message: `Update Radius application deletion workflow: ${name}`,
+            branch,
+            content: Buffer.from(expected).toString("base64"),
+            ...(current ? { sha: current.sha } : {})
+          })
+        }
+      );
+      if (commit.code !== 0)
+        throw new Error(
+          `Could not synchronize ${name} on the default branch. Check branch protection and the selected account's workflow permissions.`
+        );
+    }
+    const head = data(
+      data(
+        await github.read(`${base}/git/ref/heads/${encodeURIComponent(branch)}`)
+      ).object
+    );
+    if (
+      head.type !== "commit" ||
+      typeof head.sha !== "string" ||
+      !commitId.test(head.sha)
+    )
+      throw new Error("Could not verify the current default branch commit.");
+    for (const name of files) {
+      const current = await github.file(
+        repo,
+        `.github/workflows/${name}`,
+        head.sha
+      );
+      if (
+        !current ||
+        !matchesApplicationDeleteWorkflow(
+          name,
+          current.content,
+          workflows[name]
+        )
+      )
+        throw new Error(`Could not verify the synchronized ${name}.`);
+    }
+    if (createdDispatcher) await input.sleep(3000);
+    const active = data(
+      await github.read(`${base}/actions/workflows/${workflowFile}`)
+    );
+    if (
+      active.state !== "active" ||
+      active.path !== workflowPath ||
+      !safeId(active.id)
+    )
+      throw new Error(
+        "GitHub has not registered the synchronized delete workflow. Wait for it to become active before retrying."
+      );
+    ref = `refs/heads/${branch}`;
+    registration = active.id;
+  }
+
+  await input.verifyApproval();
+  const history = await github.read(
+    `${base}/deployments?environment=${encodeURIComponent(environment)}&per_page=1`
+  );
+  const latest =
+    Array.isArray(history) && history.length === 1 ? data(history[0]) : null;
+  if (
+    !latest ||
+    latest.environment !== environment ||
+    !safeId(latest.id) ||
+    String(latest.id) !== identity.deploymentId
+  )
+    return {
+      kind: "refused",
+      error:
+        "The approved deployment is not the newest GitHub deployment record for this environment. No delete was dispatched."
+    };
+
+  const correlation = `dep-${input.id()}`;
+  const startedAt = input.now();
+  const record = {
+    application,
+    environment,
+    correlation,
+    startedAt,
+    account: executor.login,
+    deploymentId: identity.deploymentId,
+    approvedRunId: identity.runId,
+    workflow: workflowFile
+  };
+  if (deploymentAdmissionRunTitle(workflowFile, record).length > 256)
+    throw new Error(
+      "The deletion target cannot fit the supported workflow run title."
+    );
+  const key = { host: "github.com", repositoryId, environment };
+  assertCurrent();
+  const pending = await store.acquire(key, record);
+  if (!pending)
+    return {
+      kind: "refused",
+      error: "Another deletion already reserved this environment."
+    };
+
+  const uncertain = {
+    kind: "uncertain" as const,
+    correlationId: correlation,
+    dispatchedAt: startedAt,
+    error:
+      "GitHub did not confirm the delete dispatch. Radius will reconcile the original request rather than dispatch it again."
+  };
+  let dispatchStarted = false;
+  let response;
+  try {
+    response = await executor.run(
+      [
+        "api",
+        "--include",
+        "--method",
+        "POST",
+        `${base}/actions/workflows/${registration}/dispatches`,
+        "-H",
+        "X-GitHub-Api-Version: 2026-03-10",
+        "--input",
+        "-"
+      ],
+      {
+        timeout: 20000,
+        beforeExecute: () => {
+          assertCurrent();
+          dispatchStarted = true;
+        },
+        stdin: JSON.stringify({
+          ref,
+          return_run_details: true,
+          inputs: {
+            application,
+            environment,
+            correlation_id: correlation,
+            force: input.force,
+            approved_provider: identity.provider,
+            approved_deployment_id: identity.deploymentId,
+            approved_run_id: String(identity.runId)
+          }
+        })
+      }
+    );
+  } catch (error) {
+    if (!dispatchStarted) {
+      await store.release(key, pending.nonce);
+      throw error;
+    }
+    return uncertain;
+  }
+  const raw =
+    /^HTTP\/\S+ (\d{3})[^\r\n]*\r?\n[\s\S]*?\r?\n\r?\n([\s\S]*)$/u.exec(
+      response.stdout
+    );
+  if (response.timedOut || !raw) return uncertain;
+  const [, status, body] = raw;
+  if (["400", "401", "403", "404", "422"].includes(status)) {
+    await store.release(key, pending.nonce);
+    return {
+      kind: "refused",
+      error:
+        `GitHub rejected the delete dispatch (HTTP ${status}). ${executor.redact(response.stderr).slice(0, 1000)}`.trim()
+    };
+  }
+  if (response.code !== 0 || (status !== "200" && status !== "204"))
+    return uncertain;
+  let runId = null;
+  if (status === "200") {
+    let value: unknown;
+    try {
+      value = JSON.parse(body);
+    } catch {
+      return uncertain;
+    }
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("workflow_run_id" in value) ||
+      !safeId(value.workflow_run_id)
+    )
+      return uncertain;
+    runId = value.workflow_run_id;
+  }
+  return {
+    kind: "accepted",
+    runId,
+    correlationId: correlation,
+    dispatchedAt: startedAt
+  };
+}

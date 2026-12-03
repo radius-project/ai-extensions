@@ -623,7 +623,10 @@ function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
 // list. `actingLogin` is who gh mutates as (after the strategy decision);
 // `displayLogin` is who the injected token represents (what the host UI shows).
 // A mismatch means setup would act as a different account than the user thinks.
-export async function getGitHubIdentity(): Promise<GitHubIdentity> {
+export async function getGitHubIdentity({
+  fresh = false
+}: { fresh?: boolean } = {}): Promise<GitHubIdentity> {
+  if (fresh) resetGhIdentityCache();
   const s = await ensureGhSnapshot();
   const strat = await ensureGhStrategy();
   const displayLogin =

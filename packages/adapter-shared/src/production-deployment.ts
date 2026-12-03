@@ -62,6 +62,7 @@ export interface ProductionDeploymentPorts {
   now(): number;
   id(): string;
   sleep(milliseconds: number): Promise<void>;
+  beforeDeploymentLookup?(repo: string, environment: string): Promise<void>;
   delivery?: Pick<
     DeploymentRuntimePorts["delivery"],
     "sendRepair" | "sendNotice"
@@ -160,7 +161,10 @@ export function createProductionDeploymentRuntime(
         );
       return branch;
     },
-    resolveDeployment: lookup.resolveEnvDeployment,
+    resolveDeployment: async (repo, environment, application) => {
+      await ports.beforeDeploymentLookup?.(repo, environment);
+      return lookup.resolveEnvDeployment(repo, environment, application);
+    },
     statusBlocksMutation: deploymentStatusBlocksMutation,
     delivery: {
       ...ports.delivery,

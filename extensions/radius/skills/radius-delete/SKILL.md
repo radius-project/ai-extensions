@@ -22,7 +22,7 @@ Before invoking this skill:
 
 1. A GitHub deploy environment configured with cloud credentials → use the `radius-environment` skill if missing.
 2. For a deployment delete: the application was deployed to that environment at least once (the delete restores persisted state to know what to remove).
-3. Authenticated `gh` CLI access to dispatch workflows. The extension shells out to `gh`, which uses your stored GitHub credential (the keyring credential from `gh auth token`) and falls back to it when an injected token lacks the `workflow` scope — there is no separate extension-managed PAT to configure.
+3. Authenticated `gh` CLI access to dispatch workflows. Application deletion pins the GitHub login from the deployment listing and does not fall back to another account. The selected account needs permission to dispatch and, during rollout, update the repository's workflow files. Environment deletion has its own credential checks.
 
 ## How to invoke
 
@@ -34,7 +34,7 @@ Open the canvas hub and use the deployed-application view:
 
 If a previous delete of that application failed, the canvas first asks the server whether it failed with the stranded-resource conflict below. Only when the failed run's `rad-delete-result` artifact proves it does the button offer the **force delete** confirmation, which warns that forcing may orphan cloud resources and dispatches the workflow with `force: true`. The server does not trust that offer: before dispatching, it re-reads the artifact itself and refuses `force` unless the deployment is in the `delete-failed` state **and** the failure is still provably this conflict. A delete that failed for credential, network or workflow-configuration reasons cannot be forced, and neither can one whose artifact is missing, expired or unreadable. If the failed run was itself a forced delete, forcing stays available — it is the only escape — but the confirmation says the conflict survived one force already, so leftover provider resources are likely.
 
-The extension keeps the committed delete workflow files current before dispatching, so a run never executes a drifted copy.
+Canvas rechecks the confirmed deployment and workflow run before dispatch, and the provider workflow verifies that no newer deployment record intervened before it connects to the cloud. Canvas prefers a verified `radius-delete-workflows-*` immutable release in the deployment repository. If no eligible immutable release exists, it synchronizes the trusted workflow files on the default branch and dispatches there. When GitHub does not acknowledge the dispatch, Radius retains the pending request and looks for its exact run; it does not send the delete again.
 
 ## What the deployment-delete workflow does
 
