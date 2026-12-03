@@ -20,7 +20,6 @@ const approved = {
   runUrl,
   provider: "azure"
 };
-const key = { host: "github.com", repositoryId: 5, environment: "dev" };
 const sha = "a".repeat(40);
 const workflowFile = "delete-application.yml";
 const workflowPath = `.github/workflows/${workflowFile}`;
@@ -359,7 +358,6 @@ describe("selected application delete binding", () => {
         expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
           false
         );
-        expect(await ports.store.read(key)).toBeNull();
       });
     }
   );
@@ -377,7 +375,7 @@ describe("selected application delete binding", () => {
   });
 
   it.each(["ordinary", "force", "uncertain"] as const)(
-    "keeps the approved account and durable record for %s dispatch",
+    "keeps the confirmed deployment and executor for %s dispatch",
     async (scenario) => {
       await fixture(async ({ ports, run }) => {
         const force = scenario === "force";
@@ -389,13 +387,13 @@ describe("selected application delete binding", () => {
         if (!original) throw new Error("Missing GitHub fixture");
         const post = vi.fn(
           async (options: Parameters<SelectedGhExecutor["run"]>[1]) => {
-            expect((await ports.store.read(key))?.record).toMatchObject({
-              account: login,
-              approvedRunId: 7,
-              deploymentId: "42"
-            });
             const dispatch = JSON.parse(options?.stdin ?? "");
-            expect(dispatch.inputs.force).toBe(force);
+            expect(dispatch.inputs).toMatchObject({
+              approved_deployment_id: "42",
+              approved_run_id: "7",
+              approved_run_attempt: "1",
+              force
+            });
             if (force)
               expect(dispatch.inputs.approved_force_proof).toBe(
                 `${proof.artifactId}:${proof.digest}`
@@ -431,7 +429,6 @@ describe("selected application delete binding", () => {
         );
         expect(post).toHaveBeenCalledOnce();
         expect(resolve).toHaveBeenCalledOnce();
-        expect((await ports.store.read(key))?.record.account).toBe(login);
       });
     }
   );

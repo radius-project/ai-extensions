@@ -1,5 +1,8 @@
 import {
+  applicationDeleteRunTitle,
+  dispatchWasRejected,
   matchesApplicationDeleteWorkflow,
+  readDispatchResponse,
   resolveApplicationDeleteRevision
 } from "@radius-project/adapter-shared";
 import {
@@ -10,40 +13,11 @@ import {
 } from "@radius-project/core";
 import type { SelectedGhExecutor } from "../../gh.js";
 
-export function readDispatchResponse(stdout: string) {
-  const raw =
-    /^HTTP\/\d+(?:\.\d+)? (\d{3})(?: [^\r\n]*)?\r?\n((?:[^\r\n]+\r?\n)*)\r?\n([\s\S]*)$/u.exec(
-      stdout
-    );
-  if (
-    !raw ||
-    (raw[2] &&
-      !raw[2]
-        .trimEnd()
-        .split(/\r?\n/u)
-        .every((line) => /^[\w-]+:/u.test(line))) ||
-    /^\s*HTTP\/\S+ \d{3}/u.test(raw[3])
-  )
-    return null;
-  const [, status, headers, body] = raw;
-  return { status, headers, body };
-}
-
-export function dispatchWasRejected(status: string) {
-  return ["400", "401", "403", "404", "422", "429"].includes(status);
-}
 type Target = { repo: string; environment: string; application: string };
 const workflowFile = DELETE_APP_DISPATCHER_FILE;
 const workflowPath = `.github/workflows/${workflowFile}`;
 const commitId = /^[a-f0-9]{40}$/u;
 const workflowClockSkewMs = 10 * 60 * 1000;
-
-export function applicationDeleteRunTitle(
-  target: Pick<Target, "environment" | "application">,
-  correlation: string
-) {
-  return `Radius - Delete ${target.environment} [radius:v1 app=${target.application}] ${correlation}`;
-}
 
 function data(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))

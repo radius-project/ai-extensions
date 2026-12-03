@@ -126,3 +126,8 @@ export {
   matchesApplicationDeleteWorkflow,
   resolveApplicationDeleteRevision
 } from "./application-delete-revision.js";
+export {
+  applicationDeleteRunTitle,
+  dispatchWasRejected,
+  readDispatchResponse
+} from "./application-delete-dispatch.js";

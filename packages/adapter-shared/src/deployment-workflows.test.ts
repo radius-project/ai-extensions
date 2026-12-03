@@ -165,6 +165,12 @@ describe("deployment workflow production bindings", () => {
         if: "${{ always() }}"
       },
       error: "must not run teardown"
+    },
+    {
+      name: "missing Radius model-aware command runner",
+      path: ["jobs", "run", "steps", 2, "uses"],
+      value: "another/action@fixture",
+      error: "no model-aware command runner"
     }
   ])(
     "refuses $name on the selected provider",

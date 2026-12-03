@@ -2118,13 +2118,7 @@ test.describe("Radius Canvas in Chromium", () => {
           ["api", endpoint, "--include", "--method", "GET"],
           `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(value)}`
         );
-      const dispatchPrefix = [
-        "api",
-        "--include",
-        "--method",
-        "POST",
-        `/repos/${REPOSITORY}/actions/workflows/run-rad-commands.yml/dispatches`
-      ];
+      const dispatchPrefix = ["workflow", "run", "run-rad-commands.yml"];
       const isDeployDispatch = (args?: readonly string[]) =>
         args?.slice(0, dispatchPrefix.length).join(" ") ===
         dispatchPrefix.join(" ");
@@ -2212,10 +2206,7 @@ test.describe("Radius Canvas in Chromium", () => {
                   .size
               })
         },
-        {
-          ...command(["api", "user", "--jq", ".login"], "acting-user\n"),
-          env: { GH_TOKEN: opaque }
-        },
+        command(["api", "user", "--jq", ".login"], "acting-user\n"),
         command(
           [
             "api",
@@ -2308,8 +2299,8 @@ test.describe("Radius Canvas in Chromium", () => {
         {
           tool: "gh",
           argsPrefix: dispatchPrefix,
-          env: { GH_TOKEN: "fixture-repo-token" },
-          stdout: "HTTP/2 204 No Content\r\n\r\n"
+          env: { GH_TOKEN: "absent", GITHUB_TOKEN: "absent" },
+          stdout: ""
         },
         included(`repos/${REPOSITORY}/actions/runs/${runId}`, {
           status: "completed",
@@ -2567,8 +2558,9 @@ test.describe("Radius Canvas in Chromium", () => {
           await expect(page.locator(".react-flow__node")).toHaveCount(2);
         }
       }
-      const correlation = JSON.parse(dispatched?.stdin ?? "{}").inputs
-        ?.correlation_id;
+      const correlation = dispatched?.args
+        .find((arg) => arg.startsWith("correlation_id="))
+        ?.slice("correlation_id=".length);
       expect(correlation).toMatch(/^dep-/);
       const discovery = scenario.commands.find((command) =>
         command.args?.includes("databaseId,status,createdAt,displayTitle")
@@ -2686,13 +2678,10 @@ test.describe("Radius Canvas in Chromium", () => {
       expect(deliveries).toHaveLength(1);
       const calls = await canvas.cliCalls();
       const deploymentCall = calls.find((call) => isDeployDispatch(call.args));
-      const deployBody = JSON.parse(deploymentCall?.stdin ?? "{}");
-      expect(deployBody).toMatchObject({
-        inputs: {
-          app_file: appFile,
-          rad_commands: expect.stringContaining(`deploy ${appFile}`)
-        }
-      });
+      expect(deploymentCall?.args).toContain(`app_file=${appFile}`);
+      expect(
+        deploymentCall?.args.find((arg) => arg.startsWith("rad_commands="))
+      ).toContain(`deploy ${appFile}`);
       expect(canvas.entry.state.deployAppName).toBe("radius-app");
       expect(calls.filter((call) => !call.matched)).toEqual([]);
       expect(

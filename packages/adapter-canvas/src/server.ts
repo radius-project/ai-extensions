@@ -5839,6 +5839,9 @@ export function createProductionCanvasServerRuntime(
     get deployListTtlMs() {
       return DEPLOY_LIST_TTL_MS;
     },
+    scheduleDeleteLeaseRelease: (release, delay) => {
+      setTimeout(release, delay).unref();
+    },
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: (state, reservation) =>
       deploymentViews.reserve(state, reservation),

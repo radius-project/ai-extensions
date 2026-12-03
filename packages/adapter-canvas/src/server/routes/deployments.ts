@@ -136,6 +136,7 @@ export interface DeploymentsDependencies {
   logError(message: string): void;
   deployListCache: DeployListCache;
   deployListTtlMs: number;
+  scheduleDeleteLeaseRelease(callback: () => void, delayMs: number): void;
   // Destructive-dispatch seams. Every one is a specific named function rather
   // than a bag of capabilities, so the blast radius of this family stays
   // readable at the composition root.
@@ -630,7 +631,10 @@ export async function handleDeleteDeployment(
   };
   const retainPublicationGrace = () => {
     // GitHub may not have published a deployment record yet.
-    setTimeout(releaseReservation, dependencies.deployListTtlMs * 2).unref();
+    dependencies.scheduleDeleteLeaseRelease(
+      releaseReservation,
+      dependencies.deployListTtlMs * 2
+    );
   };
   try {
     const data = JSON.parse(body || "{}");

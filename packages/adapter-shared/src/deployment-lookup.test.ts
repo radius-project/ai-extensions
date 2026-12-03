@@ -575,6 +575,42 @@ describe("resolveEnvironmentDeployment", () => {
     expect(row?.recovery).toBeUndefined();
   });
 
+  it("skips a verified active run for another application after unrelated history", async () => {
+    const h = resolver(
+      ["3", "2", "1"],
+      {
+        "3": {
+          state: "success",
+          logUrl: `https://github.com/${REPO}/actions/runs/43`,
+          runPath: "unrelated.yml",
+          runStatus: "completed",
+          runConclusion: "success"
+        },
+        "2": {
+          state: "in_progress",
+          logUrl: `https://github.com/${REPO}/actions/runs/42`,
+          runPath: DEPLOY_WORKFLOW,
+          runStatus: "in_progress"
+        },
+        "1": {
+          state: "success",
+          logUrl: `https://github.com/${REPO}/actions/runs/41`,
+          runPath: DEPLOY_WORKFLOW,
+          runStatus: "completed",
+          runConclusion: "success"
+        }
+      },
+      {
+        identities: { 42: { state: "known", application: "another-app" } }
+      }
+    );
+    expect(await h.resolve()).toMatchObject({
+      deploymentId: "1",
+      app: "radius-app",
+      status: "deployed"
+    });
+  });
+
   it.each([DEPLOY_WORKFLOW, DELETE_WORKFLOW])(
     "keeps an active %s visible after unrelated history despite an older missing run",
     async (runPath) => {

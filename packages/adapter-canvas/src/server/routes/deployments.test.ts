@@ -155,6 +155,9 @@ function dependencies(
       }
     },
     deployListTtlMs: 15000,
+    scheduleDeleteLeaseRelease: () => {
+      throw new Error("scheduleDeleteLeaseRelease not stubbed");
+    },
     activeDeploymentMutation: () => {
       throw new Error("activeDeploymentMutation not stubbed");
     },
@@ -1814,6 +1817,8 @@ describe("deployments routes (SU-06)", () => {
     ) {
       const invalidate = vi.fn();
       const release = vi.fn();
+      const scheduleRelease =
+        vi.fn<(release: () => void, delay: number) => void>();
       const executor = {
         resolveDeployment: vi.fn(async () => ({
           ...row("dev", input.status ?? "deployed"),
@@ -1860,6 +1865,7 @@ describe("deployments routes (SU-06)", () => {
         logError: vi.fn(),
         captureDeletedDeployment: () => invalidate,
         releaseDeploymentMutation: release,
+        scheduleDeleteLeaseRelease: scheduleRelease,
         localDeploymentBlocksMutation: () => input.busy ?? false,
         deployListCache
       });
@@ -1868,6 +1874,7 @@ describe("deployments routes (SU-06)", () => {
         bindDelete,
         invalidate,
         release,
+        scheduleRelease,
         deps,
         deployListCache
       };
@@ -1895,6 +1902,12 @@ describe("deployments routes (SU-06)", () => {
       );
       expect(h.deployListCache.get(target.repo)).toBeUndefined();
       expect(h.deployListCache.generation(target.repo)).toBe(1);
+      expect(h.release).not.toHaveBeenCalled();
+      expect(h.scheduleRelease).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Function),
+        30000
+      );
+      h.scheduleRelease.mock.calls[0][0]();
       expect(h.release).toHaveBeenCalledOnce();
       expect(recording.status).toBe(200);
       expect(JSON.parse(recording.body)).toEqual({
@@ -1947,6 +1960,13 @@ describe("deployments routes (SU-06)", () => {
         );
         expect(h.deployListCache.get(target.repo)).toBeDefined();
         expect(h.deployListCache.generation(target.repo)).toBe(0);
+        if (outcome === "uncertain") {
+          expect(h.release).not.toHaveBeenCalled();
+          expect(h.scheduleRelease).toHaveBeenCalledOnce();
+          h.scheduleRelease.mock.calls[0][0]();
+        } else {
+          expect(h.scheduleRelease).not.toHaveBeenCalled();
+        }
         expect(h.release).toHaveBeenCalledOnce();
       }
     );
@@ -2078,7 +2098,8 @@ describe("deployments routes (SU-06)", () => {
       expect(h.deps.logError).toHaveBeenCalledExactlyOnceWith(
         expect.stringContaining("Runs unavailable")
       );
-      expect(h.release).toHaveBeenCalledOnce();
+      expect(h.release).not.toHaveBeenCalled();
+      expect(h.scheduleRelease).toHaveBeenCalledOnce();
     });
   });
 

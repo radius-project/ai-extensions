@@ -194,6 +194,30 @@ describe("guarded application delete dispatch", () => {
       `/repos/${repo}/actions/runs/8`
     );
   });
+
+  it.each([
+    { id: 9 },
+    { repository: { full_name: "octo/other" } },
+    { repository: { full_name: 17 } },
+    { event: "push" },
+    { path: ".github/workflows/another.yml" },
+    { status: 42 },
+    { status: "in_progress" },
+    { conclusion: "success" }
+  ])("rejects terminal evidence from an unapproved run %#", async (changes) => {
+    await expect(
+      assertOriginalFailedDeleteRun(repo, 8, async () => ({
+        id: 8,
+        run_attempt: 1,
+        repository: { full_name: repo },
+        event: "workflow_dispatch",
+        path: workflowPath,
+        status: "completed",
+        conclusion: "failure",
+        ...changes
+      }))
+    ).rejects.toThrow("requires the original failed delete run");
+  });
   it.each([
     "accepted",
     "ordinary delete",
