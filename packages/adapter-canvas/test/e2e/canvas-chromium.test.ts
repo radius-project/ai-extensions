@@ -10273,6 +10273,112 @@ test.describe("Radius Canvas in Chromium", () => {
     });
   });
 
+  test("refuses force through real routes when the artifact changes after preview @safety", async ({
+    page,
+    canvas
+  }) => {
+    const scenario = defaultFakeCliScenario();
+    const repositoryApi = `/repos/${REPOSITORY}`;
+    const download: FakeCliCommand = {
+      tool: "gh",
+      argsPrefix: [
+        "run",
+        "download",
+        "104",
+        "--name",
+        "rad-delete-result",
+        "--dir"
+      ],
+      argsSuffix: ["--repo", REPOSITORY],
+      writeFilesDirectoryArg: "--dir"
+    };
+    const setEvidence = async (output: string) => {
+      download.writeFiles = [
+        {
+          path: "rad-delete-result.json",
+          content: JSON.stringify({
+            resourceType: "application",
+            name: "radius-app",
+            outcome: "failed",
+            forced: false,
+            output
+          })
+        }
+      ];
+      await canvas.setScenario(scenario);
+    };
+    scenario.commands.unshift(
+      download,
+      {
+        tool: "gh",
+        args: [
+          "api",
+          `${repositoryApi}/actions/runs/104/artifacts?per_page=100`,
+          "--include",
+          "--method",
+          "GET"
+        ],
+        stdout:
+          "HTTP/2 200\n\n" +
+          JSON.stringify({
+            artifacts: [
+              { id: 104, name: "rad-delete-result", workflow_run: { id: 104 } }
+            ]
+          })
+      },
+      {
+        tool: "gh",
+        args: [
+          "api",
+          `${repositoryApi}/deployments?per_page=100&environment=fixture-environment`,
+          "--jq",
+          ".[].id"
+        ],
+        stdout: "104\n"
+      },
+      {
+        tool: "gh",
+        argsPrefix: [
+          "api",
+          `${repositoryApi}/deployments/104/statuses?per_page=1`
+        ],
+        stdout: `failure\thttps://github.com/${REPOSITORY}/actions/runs/104\t`
+      },
+      {
+        tool: "gh",
+        argsPrefix: ["api", `${repositoryApi}/actions/runs/104`],
+        stdout: ".github/workflows/delete-application.yml\tcompleted\tfailure"
+      }
+    );
+    const conflict =
+      'code Conflict: err the target resource is in progress state: "Updating"';
+    const refusal =
+      "The previous delete did not fail because a resource was stuck in a non-terminal state, so forcing would not help. Run the delete normally and address the reported failure.";
+    await setEvidence(conflict);
+    await routeDeployedPage(page, () => "delete-failed");
+    await gotoCanvas(page, canvas, "deployed");
+    for (const attempt of [1, 2]) {
+      await setEvidence(conflict);
+      await page.getByRole("button", { name: "Retry Delete" }).click();
+      const confirm = page.getByRole("button", {
+        name: "Force delete",
+        exact: true
+      });
+      await expect(confirm).toBeVisible();
+      await setEvidence(`Readable non-conflict failure ${attempt}`);
+      const deletion = page.waitForResponse(
+        (response) =>
+          response.url() === `${canvas.baseUrl}/api/delete-deployment`
+      );
+      await confirm.click();
+      const response = await deletion;
+      expect(response.status()).toBe(409);
+      expect(await response.json()).toEqual({ error: refusal });
+      await expect(page.getByText(refusal, { exact: true })).toBeVisible();
+    }
+    expect(workflowDispatches(await canvas.cliCalls())).toEqual([]);
+  });
+
   test("announces a finished deploy away from the deployments page and keeps it dismissed", async ({
     page,
     canvas

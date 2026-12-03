@@ -122,3 +122,4 @@ export {
   inspectEnvironments,
   type EnvironmentInspectionRead
 } from "./environment-inspection.js";
+export { executeApplicationDelete } from "./application-delete-execution.js";
