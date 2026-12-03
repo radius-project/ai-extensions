@@ -67,11 +67,7 @@ export async function reconcileDeploymentAdmission(
 ): Promise<boolean> {
   const { key, repo, account, pending } = input;
   const { record } = pending;
-  if (
-    record.deploymentId &&
-    account.toLowerCase() !== record.account.toLowerCase()
-  )
-    return false;
+  if (account.toLowerCase() !== record.account.toLowerCase()) return false;
   const workflow = record.workflow ?? input.workflow;
   const runId = await ports.discover(
     record.correlation,

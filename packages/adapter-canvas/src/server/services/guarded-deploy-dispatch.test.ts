@@ -1,0 +1,189 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createDeploymentAdmissionStore } from "@radius-project/adapter-shared";
+import { expect, it } from "vitest";
+import type { SelectedGhExecutor } from "../../gh.js";
+import { createGuardedDeployDispatch } from "./guarded-deploy-dispatch.js";
+
+const repo = "octo/todo";
+const environment = "dev";
+const workflow = "run-rad-commands.yml";
+const key = { host: "github.com", repositoryId: 7, environment };
+const base = `/repos/${repo}`;
+const inputs = {
+  environment,
+  application: "todo",
+  correlation_id: "dep-test",
+  app_file: ".radius/app.bicep",
+  rad_commands: '["deploy .radius/app.bicep"]'
+};
+const request = {
+  repo,
+  environment,
+  workflow,
+  branch: "feature",
+  inputs,
+  startedAt: 1800000000000,
+  assertCurrent: () => {}
+};
+
+it.each([
+  "accepted",
+  "no prior deployment",
+  "delete owns reservation",
+  "invalid remote history",
+  "wrong environment in remote history",
+  "active remote deployment",
+  "cancelled before send",
+  "rate limited",
+  "lost response"
+] as const)("guards deploy dispatch when %s", async (scenario) => {
+  const root = await mkdtemp(join(tmpdir(), "radius-guarded-deploy-"));
+  const store = createDeploymentAdmissionStore(root);
+  const otherProcess = createDeploymentAdmissionStore(root);
+  let finalReads = 0;
+  let sends = 0;
+  let cancelled = false;
+  const run: SelectedGhExecutor["run"] = async (args, options) => {
+    let payload: unknown;
+    if (args[1] === base) {
+      payload = { id: 7, full_name: repo, default_branch: "main" };
+    } else if (args[1] === `${base}/deployments?environment=dev&per_page=1`) {
+      finalReads++;
+      expect((await otherProcess.read(key))?.record.workflow).toBe(workflow);
+      expect(
+        await otherProcess.acquire(key, {
+          account: "requester",
+          environment,
+          application: "todo",
+          workflow: "delete-application.yml",
+          startedAt: request.startedAt,
+          correlation: "dep-delete",
+          deploymentId: "8",
+          approvedRunId: 17
+        })
+      ).toBeNull();
+      cancelled = scenario === "cancelled before send";
+      payload =
+        scenario === "no prior deployment" ? []
+        : scenario === "invalid remote history" ? { deployments: [] }
+        : [
+            {
+              id: 8,
+              environment:
+                scenario === "wrong environment in remote history" ? "other" : (
+                  environment
+                )
+            }
+          ];
+    } else if (args[1] === `${base}/deployments/8/statuses?per_page=1`) {
+      payload = [
+        {
+          state:
+            scenario === "active remote deployment" ? "in_progress" : "success"
+        }
+      ];
+    } else if (
+      args.includes(`${base}/actions/workflows/${workflow}/dispatches`)
+    ) {
+      options?.beforeExecute?.();
+      sends++;
+      expect(JSON.parse(options?.stdin ?? "")).toEqual({
+        ref: "refs/heads/feature",
+        return_run_details: false,
+        inputs
+      });
+      if (scenario === "rate limited")
+        return {
+          code: 1,
+          stdout: "HTTP/2 429 Too Many Requests\r\n\r\n",
+          stderr: ""
+        };
+      if (scenario === "lost response") throw new Error("Connection reset");
+      return { code: 0, stdout: "HTTP/2 204 No Content\r\n\r\n", stderr: "" };
+    } else {
+      throw new Error(`Unexpected GitHub request: ${args.join(" ")}`);
+    }
+    return { code: 0, stdout: JSON.stringify(payload), stderr: "" };
+  };
+  const executor: SelectedGhExecutor = {
+    login: "requester",
+    credentialSource: "injected",
+    scopes: [],
+    requiresKeyringSwitch: false,
+    run,
+    runOrThrow: (args, _message, options) => run(args, options),
+    verifyIdentity: async () => {},
+    packageCredentials: () => {
+      throw new Error("Unexpected package access");
+    },
+    redact: (message) => message,
+    errorMessage: String
+  };
+  const dispatch = createGuardedDeployDispatch(store, async () => executor);
+  try {
+    if (scenario === "delete owns reservation") {
+      const deleteRecord = await otherProcess.acquire(key, {
+        account: "requester",
+        environment,
+        application: "todo",
+        workflow: "delete-application.yml",
+        startedAt: request.startedAt,
+        correlation: "dep-delete",
+        deploymentId: "8",
+        approvedRunId: 17
+      });
+      await expect(dispatch(request)).rejects.toThrow("already reserved");
+      expect(finalReads).toBe(0);
+      expect(sends).toBe(0);
+      expect(await store.read(key)).toEqual(deleteRecord);
+      return;
+    }
+    const outcome = dispatch({
+      ...request,
+      assertCurrent: () => {
+        if (cancelled) throw new Error("Cancelled");
+      }
+    });
+    if (
+      scenario === "active remote deployment" ||
+      scenario === "cancelled before send" ||
+      scenario === "invalid remote history" ||
+      scenario === "wrong environment in remote history"
+    ) {
+      await expect(outcome).rejects.toThrow(
+        scenario === "active remote deployment" ?
+          "environment deployment is active"
+        : scenario === "cancelled before send" ? "Cancelled"
+        : "Could not verify the current environment deployment"
+      );
+      expect(sends).toBe(0);
+    } else {
+      const { result } = await outcome;
+      expect(sends).toBe(1);
+      if (scenario === "accepted" || scenario === "no prior deployment")
+        expect(result.code).toBe(0);
+      if (scenario === "rate limited")
+        expect(result.stderr).toContain("HTTP 429");
+      if (scenario === "lost response") expect(result.timedOut).toBe(true);
+    }
+    expect(finalReads).toBe(1);
+    if (
+      scenario === "accepted" ||
+      scenario === "no prior deployment" ||
+      scenario === "lost response"
+    ) {
+      const restarted = createGuardedDeployDispatch(
+        otherProcess,
+        async () => executor
+      );
+      await expect(restarted(request)).rejects.toThrow("already reserved");
+      expect(sends).toBe(1);
+    } else {
+      expect(await otherProcess.read(key)).toBeNull();
+    }
+  } finally {
+    await rm(root, { force: true, recursive: true });
+  }
+});

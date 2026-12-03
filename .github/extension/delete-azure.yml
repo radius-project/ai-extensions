@@ -32,6 +32,9 @@ on:
       approved_run_id:
         type: string
         required: false
+      approved_force_proof:
+        type: string
+        required: false
       force:
         description: 'Force the delete even if resources are stuck in a non-terminal state (may orphan external resources)'
         type: boolean
@@ -94,6 +97,8 @@ jobs:
           environment: ${{ inputs.environment }}
           approved-deployment-id: ${{ inputs.approved_deployment_id }}
           approved-run-id: ${{ inputs.approved_run_id }}
+          approved-force-proof: ${{ inputs.approved_force_proof }}
+          force-delete: ${{ inputs.force }}
           github-token: ${{ github.token }}
 
       - name: Azure Login (OIDC)

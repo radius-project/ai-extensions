@@ -59,6 +59,18 @@ export interface DeployCommandOptions {
 
 export interface DeployDispatchDependencies {
   id(): string;
+  guardedDispatch?(request: {
+    repo: string;
+    environment: string;
+    branch: string;
+    workflow: string;
+    inputs: Record<string, string>;
+    startedAt: number;
+    assertCurrent(): void;
+  }): Promise<{
+    result: DeployCommandResult;
+    credentialSource: "injected" | "keyring";
+  }>;
   ghCommandPresentation?: GhCommandPresentation;
   // The workflow that actually runs `rad` commands, injected so the file name
   // stays owned by `server.ts`.
@@ -412,8 +424,8 @@ export function createDeployDispatchService(
   const prepareRadCommands = async (
     request: DeployDispatchRequest,
     environment: string,
-    dispatchArgs: string[]
-  ): Promise<Record<string, string>> => {
+    correlation: string
+  ) => {
     const { entry, repo, branch, appFile, log } = request;
     entry.state.deployAppName = "";
     const bicepSource = await dependencies.fetchFileForSelection(
@@ -451,20 +463,15 @@ export function createDeployDispatchService(
       ) ?
         literal
       : "unknown";
-    dispatchArgs.push("-f", "application=" + application);
-    dispatchArgs.push("-f", "rad_commands=" + JSON.stringify(commands));
-    const correlation = dispatchArgs
-      .find((arg) => arg.startsWith("correlation_id="))
-      ?.slice("correlation_id=".length);
     if (
-      `Radius - Deploy ${environment} [radius:v1 app=${application}] ${correlation || ""}`
+      `Radius - Deploy ${environment} [radius:v1 app=${application}] ${correlation}`
         .length > 256
     )
       throw new Error(
         "The deployment identity title exceeds the supported 256-character budget. Shorten the environment name. No workflow was dispatched."
       );
     log("Deploying with rad commands: " + commands.join("  |  "));
-    return secretParams;
+    return { secretParams, application, commands };
   };
 
   // Fail fast (with clear, actionable guidance) when the selected branch has
@@ -929,33 +936,18 @@ export function createDeployDispatchService(
         throw new Error(
           "The deployment correlation generator returned an invalid identifier."
         );
-      const dispatchArgs = [
-        "workflow",
-        "run",
-        deployWorkflowFile,
-        "--ref",
-        deployRef,
-        "-f",
-        "environment=" + envForDeploy,
-        "-f",
-        "app_file=" + request.appFile,
-        "-f",
-        "correlation_id=" + correlationId,
-        "--repo",
-        repo
-      ];
       const failPreflight = (kind: DeployErrorKind, message: string) => {
         entry.state.deployError = redactCredentials(message);
         entry.state.deployErrorKind = kind;
         entry.state.deployStatus = "failed";
         log("❌ " + entry.state.deployError);
       };
-      let secretParams: Record<string, string>;
+      let prepared: Awaited<ReturnType<typeof prepareRadCommands>>;
       try {
-        secretParams = await prepareRadCommands(
+        prepared = await prepareRadCommands(
           request,
           envForDeploy,
-          dispatchArgs
+          correlationId
         );
         assertDispatchCurrent(request);
       } catch (error) {
@@ -966,6 +958,14 @@ export function createDeployDispatchService(
         );
         return { dispatched: false };
       }
+      const { secretParams, application, commands } = prepared;
+      const inputs = {
+        environment: envForDeploy,
+        app_file: request.appFile,
+        correlation_id: correlationId,
+        application,
+        rad_commands: JSON.stringify(commands)
+      };
 
       // Make sure the workflow files exist on the branch we are about to
       // dispatch on. The env-creation flow only commits them to the default
@@ -1067,6 +1067,36 @@ export function createDeployDispatchService(
         credentialSource: "injected" | "keyring";
       }> => {
         assertDispatchCurrent(request);
+        if (dependencies.guardedDispatch) {
+          return dependencies.guardedDispatch({
+            repo,
+            environment: envForDeploy,
+            branch: deployRef,
+            workflow: deployWorkflowFile,
+            inputs,
+            startedAt: deployDispatchedAt,
+            assertCurrent: () => assertDispatchCurrent(request)
+          });
+        }
+        const dispatchArgs = [
+          "workflow",
+          "run",
+          deployWorkflowFile,
+          "--ref",
+          deployRef,
+          "-f",
+          `environment=${inputs.environment}`,
+          "-f",
+          `app_file=${inputs.app_file}`,
+          "-f",
+          `correlation_id=${inputs.correlation_id}`,
+          "--repo",
+          repo,
+          "-f",
+          `application=${inputs.application}`,
+          "-f",
+          `rad_commands=${inputs.rad_commands}`
+        ];
         let result = await dependencies.runGh(dispatchArgs);
         let credentialSource = dependencies.ghCredentialSource();
         if (result.code !== 0) {
@@ -1118,7 +1148,12 @@ export function createDeployDispatchService(
         const attempt = await dispatchOnce();
         dispatchDeployRes = attempt.result;
         dispatchCredentialSource = attempt.credentialSource;
-        if (dispatchDeployRes.code === 0 || dispatchDeployRes.timedOut) break;
+        if (
+          dependencies.guardedDispatch ||
+          dispatchDeployRes.code === 0 ||
+          dispatchDeployRes.timedOut
+        )
+          break;
         // Only the not-yet-registered race self-resolves; any other failure
         // (missing scope, Actions disabled, branch unresolved, …) will not, so
         // stop retrying and report it immediately.
@@ -1172,13 +1207,21 @@ export function createDeployDispatchService(
           : (
             justCreatedDispatcher &&
             !dispatchDeployRes.timedOut &&
-            /not found|HTTP 404/i.test(de)
+            (/not found|HTTP 404/i.test(de) ||
+              (dependencies.guardedDispatch &&
+                /HTTP 422[\s\S]*unexpected inputs?.*(correlation_id|application)/i.test(
+                  de
+                )))
           ) ?
             " " +
             deployWorkflowFile +
             " was committed to " +
             repo +
-            " and GitHub may still be registering it. Radius already waited and retried; wait a little longer and redeploy. If the error persists, confirm " +
+            " and GitHub may still be registering it. " +
+            (dependencies.guardedDispatch ?
+              "Wait a little longer and redeploy. Radius did not automatically retry. "
+            : "Radius already waited and retried; wait a little longer and redeploy. ") +
+            "If the error persists, confirm " +
             deployWorkflowFile +
             ' exists on branch "' +
             deployRef +

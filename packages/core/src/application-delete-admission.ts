@@ -17,6 +17,7 @@ export interface AdmittedApplicationDelete {
   runId: number;
   runUrl: string;
   provider: string;
+  forceProof?: { artifactId: number; digest: string };
 }
 
 type ApplicationDeleteAdmission =
@@ -42,7 +43,12 @@ export async function admitApplicationDelete(
       target: ApplicationDeleteTarget,
       identity: AdmittedApplicationDelete
     ): Promise<
-      { state: "conflict" | "clear" } | { state: "unknown"; detail: string }
+      | {
+          state: "conflict";
+          forceProof?: AdmittedApplicationDelete["forceProof"];
+        }
+      | { state: "clear" }
+      | { state: "unknown"; detail: string }
     >;
   }
 ): Promise<ApplicationDeleteAdmission> {
@@ -90,7 +96,13 @@ export async function admitApplicationDelete(
     if (proof.state === "unknown")
       return { kind: "conflict-unknown", detail: proof.detail };
     return proof.state === "conflict" ?
-        { kind: "admitted", identity }
+        {
+          kind: "admitted",
+          identity:
+            proof.forceProof ?
+              { ...identity, forceProof: proof.forceProof }
+            : identity
+        }
       : { kind: "no-conflict" };
   } catch (cause) {
     return { kind: "conflict-unreadable", cause };

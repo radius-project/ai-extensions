@@ -18,6 +18,7 @@
 // refused download — is reported as `unknown` and never unlocks the force path.
 // This probe fails closed: it is the gate in front of a destructive operation.
 
+import { createHash } from "node:crypto";
 import type {
   ArtifactFiles,
   DownloadArtifact,
@@ -41,7 +42,12 @@ export const DELETE_RESULT_FILE = "rad-delete-result.json";
 export { DELETE_FAILED_STATUS };
 
 export type DeleteConflictProbe =
-  | { state: "conflict"; resourceState: string; forced: boolean }
+  | {
+      state: "conflict";
+      resourceState: string;
+      forced: boolean;
+      forceProof?: AdmittedApplicationDelete["forceProof"];
+    }
   | { state: "clear" }
   | { state: "unknown"; detail: string };
 
@@ -197,5 +203,20 @@ async function readDeleteConflict(
       state: "unknown",
       detail: "The delete result does not identify the requested application."
     };
-  return evidence;
+  return (
+      evidence.state === "conflict" &&
+        typeof artifact.id === "number" &&
+        Number.isSafeInteger(artifact.id) &&
+        artifact.id > 0
+    ) ?
+      {
+        ...evidence,
+        forceProof: {
+          artifactId: artifact.id,
+          digest: createHash("sha256")
+            .update(files[DELETE_RESULT_FILE])
+            .digest("hex")
+        }
+      }
+    : evidence;
 }

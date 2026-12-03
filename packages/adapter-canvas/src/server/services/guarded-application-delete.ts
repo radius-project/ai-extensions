@@ -16,6 +16,29 @@ import {
 import type { SelectedGhExecutor } from "../../gh.js";
 
 type Store = ReturnType<typeof createDeploymentAdmissionStore>;
+
+export function readDispatchResponse(stdout: string) {
+  const raw =
+    /^HTTP\/\d+(?:\.\d+)? (\d{3})(?: [^\r\n]*)?\r?\n((?:[^\r\n]+\r?\n)*)\r?\n([\s\S]*)$/u.exec(
+      stdout
+    );
+  if (
+    !raw ||
+    (raw[2] &&
+      !raw[2]
+        .trimEnd()
+        .split(/\r?\n/u)
+        .every((line) => /^[\w-]+:/u.test(line))) ||
+    /^\s*HTTP\/\S+ \d{3}/u.test(raw[3])
+  )
+    return null;
+  const [, status, headers, body] = raw;
+  return { status, headers, body };
+}
+
+export function dispatchWasRejected(status: string) {
+  return ["400", "401", "403", "404", "422", "429"].includes(status);
+}
 type Target = { repo: string; environment: string; application: string };
 const workflowFile = DELETE_APP_DISPATCHER_FILE;
 const workflowPath = `.github/workflows/${workflowFile}`;
@@ -137,13 +160,18 @@ export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
     return { sha: value.sha, content: raw.toString("utf8") };
   }
 
-  async function discover(repo: string, title: string, since: number) {
+  async function discover(
+    repo: string,
+    title: string,
+    since: number,
+    workflow = workflowFile
+  ) {
     const created = new Date(
       Math.floor((since - workflowClockSkewMs) / 1000) * 1000
     ).toISOString();
     const pages = await readArgs([
       "api",
-      `/repos/${repo}/actions/workflows/${workflowFile}/runs?event=workflow_dispatch&created=${encodeURIComponent(`>=${created}`)}&per_page=100`,
+      `/repos/${repo}/actions/workflows/${workflow}/runs?event=workflow_dispatch&created=${encodeURIComponent(`>=${created}`)}&per_page=100`,
       "--paginate",
       "--slurp"
     ]);
@@ -170,19 +198,20 @@ export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
   return { read, file, discover };
 }
 
-export async function reconcilePendingApplicationDelete(
+export async function reconcilePendingDeployment(
   store: Store,
   repo: string,
   repositoryId: number,
   environment: string,
-  executor: SelectedGhExecutor
+  selectExecutor: (login: string) => Promise<SelectedGhExecutor>
 ): Promise<boolean> {
   const key = { host: "github.com", repositoryId, environment };
   const pending = await store.read(key);
   if (!pending) return true;
+  const executor = await selectExecutor(pending.record.account);
   if (executor.login.toLowerCase() !== pending.record.account.toLowerCase())
     throw new Error(
-      `An earlier Radius deletion is awaiting verification for @${pending.record.account}. Select that GitHub account to reconcile it.`
+      `An earlier Radius deployment operation is awaiting verification for @${pending.record.account}. Select that GitHub account to reconcile it.`
     );
   const github = createSelectedDeleteGitHub(executor);
   return reconcileDeploymentAdmission(
@@ -192,7 +221,8 @@ export async function reconcilePendingApplicationDelete(
         github.discover(
           repo,
           deploymentAdmissionRunTitle(workflow, pending.record),
-          since
+          since,
+          workflow
         ),
       readRun: (id) =>
         github.read(`/repos/${repo}/actions/runs/${id}/attempts/1`),
@@ -228,8 +258,17 @@ export async function executeGuardedApplicationDelete(input: {
   sleep(ms: number): Promise<void>;
   assertCurrent(): void;
   verifyApproval(): Promise<void>;
+  selectReconciliationExecutor(login: string): Promise<SelectedGhExecutor>;
 }): Promise<Execution> {
   const { target, identity, executor, workflows, store, assertCurrent } = input;
+  const proof = identity.forceProof;
+  if (
+    input.force &&
+    (!proof ||
+      !safeId(proof.artifactId) ||
+      !/^[a-f0-9]{64}$/u.test(proof.digest))
+  )
+    throw new Error("The force deletion has no verifiable conflict artifact.");
   const { repo, application, environment } = target;
   const github = createSelectedDeleteGitHub(executor);
   const base = `/repos/${repo}`;
@@ -238,16 +277,19 @@ export async function executeGuardedApplicationDelete(input: {
     github.read
   );
   if (
-    !(await reconcilePendingApplicationDelete(
+    !(await reconcilePendingDeployment(
       store,
       repo,
       repositoryId,
       environment,
-      executor
+      (login) =>
+        login.toLowerCase() === executor.login.toLowerCase() ?
+          Promise.resolve(executor)
+        : input.selectReconciliationExecutor(login)
     ))
   )
     throw new Error(
-      "An earlier deletion may still be running. Wait for its GitHub outcome; Radius will not dispatch it again."
+      "An earlier Radius deployment operation may still be running. Check GitHub Actions for its outcome; Radius will not dispatch it again."
     );
   if (identity.provider !== "azure" && identity.provider !== "aws")
     throw new Error(
@@ -271,7 +313,7 @@ export async function executeGuardedApplicationDelete(input: {
     const files = Object.keys(workflows).sort(
       (a, b) => Number(a === workflowFile) - Number(b === workflowFile)
     );
-    let createdDispatcher = false;
+    let updatedDispatcher = false;
     for (const name of files) {
       const path = `.github/workflows/${name}`;
       const current = await github.file(repo, path, branch);
@@ -281,7 +323,7 @@ export async function executeGuardedApplicationDelete(input: {
         matchesApplicationDeleteWorkflow(name, current.content, expected)
       )
         continue;
-      if (!current && name === workflowFile) createdDispatcher = true;
+      if (name === workflowFile) updatedDispatcher = true;
       const commit = await executor.run(
         ["api", "--method", "PUT", `${base}/contents/${path}`, "--input", "-"],
         {
@@ -327,7 +369,7 @@ export async function executeGuardedApplicationDelete(input: {
       )
         throw new Error(`Could not verify the synchronized ${name}.`);
     }
-    if (createdDispatcher) await input.sleep(3000);
+    if (updatedDispatcher) await input.sleep(3000);
     const active = data(
       await github.read(`${base}/actions/workflows/${workflowFile}`)
     );
@@ -342,24 +384,6 @@ export async function executeGuardedApplicationDelete(input: {
     ref = `refs/heads/${branch}`;
     registration = active.id;
   }
-
-  await input.verifyApproval();
-  const history = await github.read(
-    `${base}/deployments?environment=${encodeURIComponent(environment)}&per_page=1`
-  );
-  const latest =
-    Array.isArray(history) && history.length === 1 ? data(history[0]) : null;
-  if (
-    !latest ||
-    latest.environment !== environment ||
-    !safeId(latest.id) ||
-    String(latest.id) !== identity.deploymentId
-  )
-    return {
-      kind: "refused",
-      error:
-        "The approved deployment is not the newest GitHub deployment record for this environment. No delete was dispatched."
-    };
 
   const correlation = `dep-${input.id()}`;
   const startedAt = input.now();
@@ -383,7 +407,8 @@ export async function executeGuardedApplicationDelete(input: {
   if (!pending)
     return {
       kind: "refused",
-      error: "Another deletion already reserved this environment."
+      error:
+        "Another Radius deployment operation already reserved this environment."
     };
 
   const uncertain = {
@@ -391,11 +416,30 @@ export async function executeGuardedApplicationDelete(input: {
     correlationId: correlation,
     dispatchedAt: startedAt,
     error:
-      "GitHub did not confirm the delete dispatch. Radius will reconcile the original request rather than dispatch it again."
+      "GitHub did not confirm the delete dispatch. The delete may already have started. Check GitHub Actions for the original run; Radius will not resend this request."
   };
   let dispatchStarted = false;
   let response;
   try {
+    await input.verifyApproval();
+    const history = await github.read(
+      `${base}/deployments?environment=${encodeURIComponent(environment)}&per_page=1`
+    );
+    const latest =
+      Array.isArray(history) && history.length === 1 ? data(history[0]) : null;
+    if (
+      !latest ||
+      latest.environment !== environment ||
+      !safeId(latest.id) ||
+      String(latest.id) !== identity.deploymentId
+    ) {
+      await store.release(key, pending.nonce);
+      return {
+        kind: "refused",
+        error:
+          "The approved deployment is not the newest GitHub deployment record for this environment. No delete was dispatched."
+      };
+    }
     response = await executor.run(
       [
         "api",
@@ -424,7 +468,10 @@ export async function executeGuardedApplicationDelete(input: {
             force: input.force,
             approved_provider: identity.provider,
             approved_deployment_id: identity.deploymentId,
-            approved_run_id: String(identity.runId)
+            approved_run_id: String(identity.runId),
+            ...(input.force && proof ?
+              { approved_force_proof: `${proof.artifactId}:${proof.digest}` }
+            : {})
           }
         })
       }
@@ -436,18 +483,45 @@ export async function executeGuardedApplicationDelete(input: {
     }
     return uncertain;
   }
-  const raw =
-    /^HTTP\/\S+ (\d{3})[^\r\n]*\r?\n[\s\S]*?\r?\n\r?\n([\s\S]*)$/u.exec(
-      response.stdout
-    );
+  const raw = readDispatchResponse(response.stdout);
   if (response.timedOut || !raw) return uncertain;
-  const [, status, body] = raw;
-  if (["400", "401", "403", "404", "422"].includes(status)) {
+  const { status, headers, body } = raw;
+  if (status === "429") {
+    const retryHeaders = headers
+      .split(/\r?\n/u)
+      .filter((header) => /^retry-after:/iu.test(header));
+    const delay =
+      retryHeaders.length === 1 ?
+        /^retry-after:\s*([1-9]\d{0,3})\s*$/iu.exec(retryHeaders[0])?.[1]
+      : undefined;
     await store.release(key, pending.nonce);
     return {
       kind: "refused",
       error:
-        `GitHub rejected the delete dispatch (HTTP ${status}). ${executor.redact(response.stderr).slice(0, 1000)}`.trim()
+        "GitHub rate limited the delete dispatch (HTTP 429). " +
+        (delay ?
+          `Wait at least ${delay} seconds before retrying.`
+        : "Wait before retrying.")
+    };
+  }
+  if (dispatchWasRejected(status)) {
+    await store.release(key, pending.nonce);
+    const registrationHint =
+      (
+        revision.kind === "rollout" &&
+        (status === "404" ||
+          (status === "422" &&
+            /unexpected inputs?.*(?:approved_|correlation_id|force|application)/iu.test(
+              body + "\n" + response.stderr
+            )))
+      ) ?
+        " GitHub may still be registering the delete workflow. Wait a moment, then confirm and retry the delete."
+      : "";
+    return {
+      kind: "refused",
+      error:
+        `GitHub rejected the delete dispatch (HTTP ${status}). ${executor.redact(response.stderr).slice(0, 1000)}`.trim() +
+        registrationHint
     };
   }
   if (response.code !== 0 || (status !== "200" && status !== "204"))

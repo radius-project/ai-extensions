@@ -5,6 +5,7 @@ import {
 import { redactGhCredentials } from "../../../src/gh.js";
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseDocument } from "yaml";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
@@ -293,7 +294,12 @@ function start(
               `application=${target.application}`,
               `approved_deployment_id=${identity.deploymentId}`,
               `approved_run_id=${identity.runId}`,
-              ...(force ? ["force=true"] : [])
+              ...(force ? ["force=true"] : []),
+              ...(identity.forceProof ?
+                [
+                  `approved_force_proof=${identity.forceProof.artifactId}:${identity.forceProof.digest}`
+                ]
+              : [])
             ]);
             if (dispatchTimedOut)
               return {
@@ -2097,6 +2103,27 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(body.error).toContain("HTTP 403");
   });
 
+  it("reports a refused delete with rate-limit guidance rather than an uncertain dispatch", async () => {
+    const harness = start();
+    harness.environments.push("dev");
+    const error =
+      "GitHub rate limited the delete dispatch (HTTP 429). Wait at least 30 seconds before retrying.";
+    harness.failDispatchWith(error);
+    const entry = await container!.getOrCreate("panel-a");
+    const response = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app"
+      })
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error });
+    expect(harness.dispatches).toHaveLength(1);
+  });
+
   // The force path is destructive in a way the ordinary delete is not: it drops
   // control-plane records whose external resources may still exist. These cases
   // prove the real probe, the real precondition and the real dispatch agree
@@ -2181,6 +2208,12 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       forced: true
     });
     expect(harness.dispatches[0]).toContain("force=true");
+    const digest = createHash("sha256")
+      .update(resultFor("todo-app")["rad-delete-result.json"])
+      .digest("hex");
+    expect(harness.dispatches[0]).toContain(
+      `approved_force_proof=11:${digest}`
+    );
   });
 
   // The POST must stand on its own evidence. A client that skips the probe, or

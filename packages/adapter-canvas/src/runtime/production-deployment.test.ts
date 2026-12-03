@@ -10,6 +10,8 @@ import { describe, expect, it, vi } from "vitest";
 import * as gh from "../gh.js";
 import { createProductionDeploymentRuntime } from "./production-deployment.js";
 
+const workflows = ["delete-application.yml", "run-rad-commands.yml"];
+
 describe("Canvas deployment host composition", () => {
   it("constructs independent owners without opening a panel or issuing commands", async () => {
     const first = createProductionDeploymentRuntime({ awsEnabled: false });
@@ -35,19 +37,20 @@ describe("Canvas deployment host composition", () => {
     }
   });
 
-  it("blocks deployment after a restart until the original deletion has a verified terminal outcome", async () => {
+  it.each(workflows)("waits on %s after restart", async (workflow) => {
     const root = await mkdtemp(join(tmpdir(), "radius-delete-runtime-"));
     const store = createDeploymentAdmissionStore(root);
     const repo = "octo/app";
     const key = { host: "github.com", repositoryId: 7, environment: "dev" };
     const record = {
-      workflow: "delete-application.yml",
+      workflow,
       correlation: "dep-fixture",
       account: "confirmed-user",
       application: "app",
       environment: "dev",
-      deploymentId: "41",
-      approvedRunId: 17,
+      ...(workflow === "delete-application.yml" ?
+        { deploymentId: "41", approvedRunId: 17 }
+      : {}),
       startedAt: 1800000000000
     };
     const title = deploymentAdmissionRunTitle(record.workflow, record);
@@ -120,22 +123,23 @@ describe("Canvas deployment host composition", () => {
       }
       return { code: 0, stdout: JSON.stringify(payload), stderr: "" };
     };
+    const executor: gh.SelectedGhExecutor = {
+      login: record.account,
+      credentialSource: "injected",
+      scopes: [],
+      requiresKeyringSwitch: false,
+      run,
+      runOrThrow: (args) => run(args),
+      verifyIdentity: async () => {},
+      packageCredentials: () => {
+        throw new Error("Unexpected package access");
+      },
+      redact: (message) => message,
+      errorMessage: String
+    };
     const selected = vi
       .spyOn(gh, "createSelectedGhExecutor")
-      .mockResolvedValue({
-        login: record.account,
-        credentialSource: "injected",
-        scopes: [],
-        requiresKeyringSwitch: false,
-        run,
-        runOrThrow: (args) => run(args),
-        verifyIdentity: async () => {},
-        packageCredentials: () => {
-          throw new Error("Unexpected package access");
-        },
-        redact: (message) => message,
-        errorMessage: String
-      });
+      .mockResolvedValue(executor);
     const runtime = createProductionDeploymentRuntime({
       awsEnabled: false,
       deleteAdmissionStore: createDeploymentAdmissionStore(root)
@@ -152,6 +156,22 @@ describe("Canvas deployment host composition", () => {
       expect(selected).not.toHaveBeenCalled();
 
       allowRepositoryRead = true;
+      const wrongAccountRun = vi.fn(run);
+      selected.mockResolvedValueOnce({
+        ...executor,
+        login: "different-user",
+        run: wrongAccountRun
+      });
+      expect(await runtime.start(input)).toMatchObject({
+        ok: false,
+        status: 503,
+        error: expect.stringContaining(
+          `awaiting verification for @${record.account}`
+        )
+      });
+      expect(wrongAccountRun).not.toHaveBeenCalled();
+      expect(await store.read(key)).toEqual(admission);
+
       expect(await runtime.start(input)).toMatchObject({
         ok: false,
         status: 503,
@@ -172,7 +192,7 @@ describe("Canvas deployment host composition", () => {
         status: 503,
         error: expect.stringContaining("Fixture stopped before deploy")
       });
-      expect(selected).toHaveBeenCalledTimes(2);
+      expect(selected).toHaveBeenCalledTimes(3);
     } finally {
       await runtime.owner.shutdown(0);
       execute.mockRestore();

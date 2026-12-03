@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildFederatedCredentialListArgs,
   createDeployDispatchService,
@@ -1693,6 +1693,56 @@ describe("deploy dispatch rad commands and secrets", () => {
 });
 
 describe("deploy dispatch workflow publication and dispatch", () => {
+  it("uses the guarded dispatch once without falling back when registration is not ready", async () => {
+    const { input, state } = request();
+    const gh = recordingGh();
+    const guardedDispatch = vi.fn<
+      NonNullable<DeployDispatchDependencies["guardedDispatch"]>
+    >(async ({ assertCurrent }) => {
+      assertCurrent();
+      return {
+        credentialSource: "injected",
+        result: {
+          code: 1,
+          stdout: "",
+          stderr: "GitHub refused dispatch (HTTP 404)."
+        }
+      };
+    });
+    const service = createDeployDispatchService(
+      dependencies({
+        ...gh,
+        guardedDispatch,
+        ensureWorkflowsCurrent: async () => ({
+          created: ["run-rad-commands.yml"],
+          updated: [],
+          failed: []
+        })
+      })
+    );
+
+    await expect(service.prepareAndDispatch(input)).resolves.toEqual({
+      dispatched: false
+    });
+    expect(guardedDispatch).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        repo: "acme/widgets",
+        environment: "production",
+        branch: "feat",
+        workflow: "run-rad-commands.yml",
+        inputs: {
+          environment: "production",
+          application: "unknown",
+          correlation_id: "dep-execution",
+          app_file: ".radius/app.bicep",
+          rad_commands: '["rad deploy"]'
+        }
+      })
+    );
+    expect(gh.calls).toEqual([]);
+    expect(state.deployError).toContain("GitHub refused dispatch (HTTP 404).");
+  });
+
   it("publishes and synchronizes the workflow files before dispatching", async () => {
     const { input } = request();
     const gh = recordingGh();
@@ -2420,6 +2470,44 @@ describe("deploy dispatch workflow publication and dispatch", () => {
       expect(state.deployError).not.toContain("has not finished registering");
       expect(state.deployError).not.toContain("already waited and retried");
     });
+
+    it.each([
+      "GitHub rejected the deploy dispatch (HTTP 404).",
+      "GitHub rejected the deploy dispatch (HTTP 422). Unexpected inputs provided: [correlation_id]"
+    ])(
+      "guides the user to retry a definitive guarded registration refusal: %s",
+      async (stderr) => {
+        const { input, state } = request();
+        const recorder = sleepRecorder();
+        const guardedDispatch = vi.fn(async () => ({
+          result: { code: 1, stdout: "", stderr },
+          credentialSource: "injected" as const
+        }));
+        const service = createDeployDispatchService(
+          dependencies({
+            guardedDispatch,
+            ensureWorkflowsCurrent: async () => ({
+              created: [],
+              updated: [".github/workflows/run-rad-commands.yml"],
+              failed: []
+            }),
+            sleep: recorder.sleep
+          })
+        );
+
+        expect(await service.prepareAndDispatch(input)).toEqual({
+          dispatched: false
+        });
+        expect(guardedDispatch).toHaveBeenCalledOnce();
+        expect(recorder.calls).toEqual([3000]);
+        expect(state.deployError).toContain(
+          "GitHub may still be registering it"
+        );
+        expect(state.deployError).toContain(
+          "Radius did not automatically retry"
+        );
+      }
+    );
 
     it("explains the registration delay once the not-found retries are exhausted", async () => {
       const { input, state } = request();

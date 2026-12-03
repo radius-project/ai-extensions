@@ -40,6 +40,10 @@ import {
   parseWorkflowProtection
 } from "@radius-project/core";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
+import {
+  createDeploymentAdmissionStore,
+  deploymentAdmissionRunTitle
+} from "@radius-project/adapter-shared";
 import { COMMAND_RUN_LABEL } from "../../src/browser/command-action.js";
 import { AWS_SUBNET_NOTE } from "../../src/browser/environment/aws-infrastructure.js";
 import {
@@ -2116,7 +2120,16 @@ test.describe("Radius Canvas in Chromium", () => {
           ["api", endpoint, "--include", "--method", "GET"],
           `HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n${JSON.stringify(value)}`
         );
-      const dispatchPrefix = ["workflow", "run", "run-rad-commands.yml"];
+      const dispatchPrefix = [
+        "api",
+        "--include",
+        "--method",
+        "POST",
+        `/repos/${REPOSITORY}/actions/workflows/run-rad-commands.yml/dispatches`
+      ];
+      const isDeployDispatch = (args?: readonly string[]) =>
+        args?.slice(0, dispatchPrefix.length).join(" ") ===
+        dispatchPrefix.join(" ");
       const repositoryArtifactArgs = [
         "api",
         `/repos/${REPOSITORY}/actions/artifacts?per_page=${ARTIFACT_PAGE_SIZE}&page=1`,
@@ -2125,6 +2138,10 @@ test.describe("Radius Canvas in Chromium", () => {
         "GET"
       ];
       const additions: FakeCliCommand[] = [
+        read(
+          `/repos/${REPOSITORY}/deployments?environment=${environment}&per_page=1`,
+          []
+        ),
         ...[".radius/app.bicep", "app.bicep"].map((file): FakeCliCommand => ({
           tool: "gh",
           args: [
@@ -2197,7 +2214,10 @@ test.describe("Radius Canvas in Chromium", () => {
                   .size
               })
         },
-        command(["api", "user", "--jq", ".login"], "acting-user\n"),
+        {
+          ...command(["api", "user", "--jq", ".login"], "acting-user\n"),
+          env: { GH_TOKEN: opaque }
+        },
         command(
           [
             "api",
@@ -2290,8 +2310,8 @@ test.describe("Radius Canvas in Chromium", () => {
         {
           tool: "gh",
           argsPrefix: dispatchPrefix,
-          env: { GH_TOKEN: "absent", GITHUB_TOKEN: "absent" },
-          stdout: ""
+          env: { GH_TOKEN: "fixture-repo-token" },
+          stdout: "HTTP/2 204 No Content\r\n\r\n"
         },
         included(`repos/${REPOSITORY}/actions/runs/${runId}`, {
           status: "completed",
@@ -2369,8 +2389,7 @@ test.describe("Radius Canvas in Chromium", () => {
       scenario.commands = scenario.commands.filter(
         (entry) =>
           entry.tool !== "gh" ||
-          (entry.args || entry.argsPrefix)?.slice(0, 3).join(" ") !==
-            dispatchPrefix.join(" ")
+          !isDeployDispatch(entry.args || entry.argsPrefix)
       );
       scenario.commands.unshift(...additions);
       canvas.setGitHubToken(opaque);
@@ -2499,12 +2518,7 @@ test.describe("Radius Canvas in Chromium", () => {
         .poll(
           async () => {
             const calls = await canvas.cliCalls();
-            if (
-              calls.some(
-                (call) =>
-                  call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
-              )
-            )
+            if (calls.some((call) => isDeployDispatch(call.args)))
               return "dispatched";
             return JSON.stringify({
               error: canvas.entry.state.deployError,
@@ -2517,8 +2531,8 @@ test.describe("Radius Canvas in Chromium", () => {
           { timeout: 12_000 }
         )
         .toBe("dispatched");
-      const dispatched = (await canvas.cliCalls()).find(
-        (call) => call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
+      const dispatched = (await canvas.cliCalls()).find((call) =>
+        isDeployDispatch(call.args)
       );
       if (launch !== "planned") {
         const progress = await page.request.get(
@@ -2555,9 +2569,8 @@ test.describe("Radius Canvas in Chromium", () => {
           await expect(page.locator(".react-flow__node")).toHaveCount(2);
         }
       }
-      const correlation = dispatched?.args
-        .find((arg) => arg.startsWith("correlation_id="))
-        ?.slice("correlation_id=".length);
+      const correlation = JSON.parse(dispatched?.stdin ?? "{}").inputs
+        ?.correlation_id;
       expect(correlation).toMatch(/^dep-/);
       const discovery = scenario.commands.find((command) =>
         command.args?.includes("databaseId,status,createdAt,displayTitle")
@@ -2674,13 +2687,14 @@ test.describe("Radius Canvas in Chromium", () => {
       await page.request.get(`${canvas.baseUrl}/api/deploy-status`);
       expect(deliveries).toHaveLength(1);
       const calls = await canvas.cliCalls();
-      const deploymentCall = calls.find(
-        (call) => call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
-      );
-      expect(deploymentCall?.args).toContain(`app_file=${appFile}`);
-      expect(
-        deploymentCall?.args.find((arg) => arg.startsWith("rad_commands="))
-      ).toContain(`deploy ${appFile}`);
+      const deploymentCall = calls.find((call) => isDeployDispatch(call.args));
+      const deployBody = JSON.parse(deploymentCall?.stdin ?? "{}");
+      expect(deployBody).toMatchObject({
+        inputs: {
+          app_file: appFile,
+          rad_commands: expect.stringContaining(`deploy ${appFile}`)
+        }
+      });
       expect(canvas.entry.state.deployAppName).toBe("radius-app");
       expect(calls.filter((call) => !call.matched)).toEqual([]);
       expect(
@@ -2697,10 +2711,7 @@ test.describe("Radius Canvas in Chromium", () => {
       ).toMatchObject([{ matched: true, exitCode: 1 }]);
       expect(
         calls
-          .filter(
-            (call) =>
-              call.args.slice(0, 3).join(" ") === dispatchPrefix.join(" ")
-          )
+          .filter((call) => isDeployDispatch(call.args))
           .map((call) => call.exitCode)
       ).toEqual([0]);
       expect(
@@ -2711,7 +2722,51 @@ test.describe("Radius Canvas in Chromium", () => {
         )
       ).toBe(true);
 
+      const admission = await createDeploymentAdmissionStore(
+        path.join(canvas.rootDir, "delete-admissions")
+      ).read({ host: "github.com", repositoryId: 123, environment });
+      if (!admission)
+        throw new Error("Deploy did not retain its admission record.");
+      expect(admission.record).toMatchObject({
+        account: "repo-user",
+        workflow: "run-rad-commands.yml",
+        correlation
+      });
+      const created = new Date(
+        Math.floor((admission.record.startedAt - 600000) / 1000) * 1000
+      ).toISOString();
+      const title = deploymentAdmissionRunTitle(
+        "run-rad-commands.yml",
+        admission.record
+      );
       scenario.commands.unshift(
+        {
+          ...command(
+            [
+              "api",
+              `/repos/${REPOSITORY}/actions/workflows/run-rad-commands.yml/runs?event=workflow_dispatch&created=${encodeURIComponent(`>=${created}`)}&per_page=100`,
+              "--paginate",
+              "--slurp"
+            ],
+            JSON.stringify([
+              { workflow_runs: [{ id: runId, display_title: title }] }
+            ])
+          ),
+          env: { GH_TOKEN: "fixture-repo-token" }
+        },
+        {
+          ...read(`/repos/${REPOSITORY}/actions/runs/${runId}/attempts/1`, {
+            id: runId,
+            repository: { id: 123, full_name: REPOSITORY },
+            run_attempt: 1,
+            event: "workflow_dispatch",
+            path: ".github/workflows/run-rad-commands.yml",
+            display_title: title,
+            status: "completed",
+            conclusion: "failure"
+          }),
+          env: { GH_TOKEN: "fixture-repo-token" }
+        },
         included(
           `/repos/${REPOSITORY}/actions/runs/104/artifacts?per_page=100`,
           {

@@ -9,7 +9,7 @@ import {
   createSelectedDeleteGitHub,
   executeGuardedApplicationDelete,
   readDeleteRepository,
-  reconcilePendingApplicationDelete
+  reconcilePendingDeployment
 } from "./guarded-application-delete.js";
 
 const repo = "octo/todo";
@@ -153,23 +153,46 @@ describe("guarded application delete dispatch", () => {
     "accepted",
     "accepted without details",
     "definitive rejection",
+    "rate limited",
+    "rate limited invalid delay",
+    "rate limited no delay",
+    "ambiguous rate limit",
     "server failure",
     "invalid run details",
+    "malformed run details",
     "lost response",
     "uncertain",
     "before execution",
+    "approval revoked under lease",
+    "deploy acquires during preflight",
     "newer record",
     "rollout",
     "rollout installs missing workflows",
+    "rollout updated dispatcher still registering",
+    "rollout inactive dispatcher",
+    "rollout cannot write the dispatcher",
+    "rollout cannot verify the branch commit",
     "rollout branch changed",
     "original attempt"
   ] as const)("guards dispatch when the outcome is %s", async (outcome) => {
     const directory = await mkdtemp(join(tmpdir(), "radius-delete-admission-"));
     try {
       const store = createDeploymentAdmissionStore(directory);
+      const otherProcess = createDeploymentAdmissionStore(directory);
       const key = { host: "github.com", repositoryId: 5, environment: "dev" };
+      const deployRecord = {
+        workflow: "run-rad-commands.yml",
+        account: "deployer",
+        application: "todo",
+        environment: "dev",
+        correlation: "dep-other",
+        startedAt: 1800000000000
+      };
       const rollout = outcome.startsWith("rollout");
       const installs = outcome === "rollout installs missing workflows";
+      const updates =
+        outcome === "rollout updated dispatcher still registering" ||
+        outcome === "rollout cannot write the dispatcher";
       const writes: string[] = [];
       const sleep = vi.fn(async (_delay: number) => {});
       const post = vi.fn(async () => {
@@ -183,8 +206,17 @@ describe("guarded application delete dispatch", () => {
           accepted: [200, '{"workflow_run_id":8}'],
           "accepted without details": [204, ""],
           "definitive rejection": [403, '{"message":"Forbidden"}'],
+          "rollout updated dispatcher still registering": [
+            422,
+            '{"message":"Unexpected inputs provided: [approved_force_proof]"}'
+          ],
+          "rate limited": [429, '{"message":"Rate limited"}'],
+          "rate limited invalid delay": [429, '{"message":"Rate limited"}'],
+          "rate limited no delay": [429, '{"message":"Rate limited"}'],
+          "ambiguous rate limit": [429, "HTTP/2 502\r\n\r\n"],
           "server failure": [503, '{"message":"Unavailable"}'],
-          "invalid run details": [200, '{"workflow_run_id":"8"}']
+          "invalid run details": [200, '{"workflow_run_id":"8"}'],
+          "malformed run details": [200, '{"workflow_run_id":']
         } as const;
         if (!(outcome in responses))
           return { code: 1, stdout: "", stderr: "timed out", timedOut: true };
@@ -193,9 +225,13 @@ describe("guarded application delete dispatch", () => {
         )?.[1];
         if (!statusAndBody) throw new Error(`Unexpected outcome: ${outcome}`);
         const [status, body] = statusAndBody;
+        const retry =
+          outcome === "rate limited" ? "Retry-After: 30\r\n"
+          : outcome === "rate limited invalid delay" ? "Retry-After: -1\r\n"
+          : "";
         return {
           code: status >= 400 ? 1 : 0,
-          stdout: `HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n\r\n${body}`,
+          stdout: `HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n${retry}\r\n${body}`,
           stderr: status === 403 ? "workflow scope required" : ""
         };
       });
@@ -204,8 +240,13 @@ describe("guarded application delete dispatch", () => {
           throw new Error("Execution did not start");
         options?.beforeExecute?.();
         const route = args.find((arg) => arg.startsWith("/repos/"));
+        if (
+          outcome === "deploy acquires during preflight" &&
+          route === `/repos/${repo}/contents/${providerPath}?ref=${sha}`
+        )
+          expect(await otherProcess.acquire(key, deployRecord)).not.toBeNull();
         if (args.includes("PUT")) {
-          expect(installs).toBe(true);
+          expect(installs || updates).toBe(true);
           const name =
             route === `/repos/${repo}/contents/${workflowPath}` ? dispatcher : (
               "delete-azure.yml"
@@ -215,9 +256,12 @@ describe("guarded application delete dispatch", () => {
           );
           expect(JSON.parse(options?.stdin ?? "")).toMatchObject({
             branch: "main",
-            content: Buffer.from(workflows[name]).toString("base64")
+            content: Buffer.from(workflows[name]).toString("base64"),
+            ...(updates ? { sha } : {})
           });
           writes.push(name);
+          if (outcome === "rollout cannot write the dispatcher")
+            return { code: 1, stdout: "", stderr: "Protected branch" };
           return { code: 0, stdout: "", stderr: "" };
         }
         if (args.includes("POST")) {
@@ -232,6 +276,7 @@ describe("guarded application delete dispatch", () => {
               approved_deployment_id: "42",
               approved_run_id: "7",
               approved_provider: "azure",
+              approved_force_proof: `9:${"a".repeat(64)}`,
               correlation_id: "dep-test"
             }
           });
@@ -252,11 +297,24 @@ describe("guarded application delete dispatch", () => {
           ],
           [
             `/repos/${repo}/git/ref/heads/main`,
-            { object: { sha, type: "commit" } }
+            {
+              object: {
+                sha,
+                type:
+                  outcome === "rollout cannot verify the branch commit" ? "blob"
+                  : "commit"
+              }
+            }
           ],
           [
             `/repos/${repo}/actions/workflows/${dispatcher}`,
-            { id: 21, state: "active", path: workflowPath }
+            {
+              id: 21,
+              state:
+                outcome === "rollout inactive dispatcher" ? "disabled_manually"
+                : "active",
+              path: workflowPath
+            }
           ],
           [
             `/repos/${repo}/contents/${workflowPath}`,
@@ -264,7 +322,9 @@ describe("guarded application delete dispatch", () => {
           ],
           [
             `/repos/${repo}/contents/${workflowPath}?ref=main`,
-            encode(workflowPath, workflows[dispatcher])
+            updates ?
+              { ...encode(workflowPath, "jobs: {}\n"), sha }
+            : encode(workflowPath, workflows[dispatcher])
           ],
           [
             `/repos/${repo}/contents/${providerPath}?ref=main`,
@@ -335,7 +395,8 @@ describe("guarded application delete dispatch", () => {
           deploymentId: "42",
           runId: 7,
           runUrl: `https://github.com/${repo}/actions/runs/7`,
-          provider: "azure"
+          provider: "azure",
+          forceProof: { artifactId: 9, digest: "a".repeat(64) }
         },
         force: true,
         executor,
@@ -345,11 +406,32 @@ describe("guarded application delete dispatch", () => {
         now: () => 1800000000000,
         sleep,
         assertCurrent: () => {},
-        verifyApproval: async () => {}
+        selectReconciliationExecutor: async () => executor,
+        verifyApproval: async () => {
+          expect((await otherProcess.read(key))?.record.workflow).toBe(
+            dispatcher
+          );
+          if (outcome === "approval revoked under lease")
+            throw new Error("The confirmed force proof changed.");
+        }
       };
-      if (outcome === "before execution") {
+      if (outcome === "deploy acquires during preflight") {
+        await expect(
+          executeGuardedApplicationDelete(input)
+        ).resolves.toMatchObject({
+          kind: "refused",
+          error: expect.stringContaining("already reserved")
+        });
+        expect((await store.read(key))?.record).toEqual(deployRecord);
+        expect(post).not.toHaveBeenCalled();
+      } else if (
+        outcome === "before execution" ||
+        outcome === "approval revoked under lease"
+      ) {
         await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
-          "did not start"
+          outcome === "before execution" ? "did not start" : (
+            "confirmed force proof changed"
+          )
         );
         expect(await store.read(key)).toBeNull();
         expect(post).not.toHaveBeenCalled();
@@ -362,6 +444,52 @@ describe("guarded application delete dispatch", () => {
         });
         expect(await store.read(key)).toBeNull();
         expect(post).not.toHaveBeenCalled();
+      } else if (
+        outcome === "rate limited" ||
+        outcome === "rate limited invalid delay" ||
+        outcome === "rate limited no delay"
+      ) {
+        await expect(
+          executeGuardedApplicationDelete(input)
+        ).resolves.toMatchObject({
+          kind: "refused",
+          error: expect.stringContaining(
+            outcome === "rate limited" ?
+              "Wait at least 30 seconds"
+            : "Wait before retrying"
+          )
+        });
+        expect(await store.read(key)).toBeNull();
+        expect(post).toHaveBeenCalledOnce();
+      } else if (
+        outcome === "rollout inactive dispatcher" ||
+        outcome === "rollout cannot write the dispatcher" ||
+        outcome === "rollout cannot verify the branch commit"
+      ) {
+        const diagnostics = {
+          "rollout inactive dispatcher": "has not registered",
+          "rollout cannot write the dispatcher": "Could not synchronize",
+          "rollout cannot verify the branch commit":
+            "Could not verify the current default branch commit"
+        };
+        await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
+          diagnostics[outcome]
+        );
+        expect(post).not.toHaveBeenCalled();
+        expect(await store.read(key)).toBeNull();
+      } else if (updates) {
+        await expect(
+          executeGuardedApplicationDelete(input)
+        ).resolves.toMatchObject({
+          kind: "refused",
+          error: expect.stringContaining(
+            "Wait a moment, then confirm and retry"
+          )
+        });
+        expect(writes).toEqual([dispatcher]);
+        expect(sleep).toHaveBeenCalledExactlyOnceWith(3000);
+        expect(post).toHaveBeenCalledOnce();
+        expect(await store.read(key)).toBeNull();
       } else if (outcome === "definitive rejection") {
         await expect(
           executeGuardedApplicationDelete(input)
@@ -388,12 +516,18 @@ describe("guarded application delete dispatch", () => {
         });
         if (outcome === "original attempt") {
           await expect(
-            reconcilePendingApplicationDelete(store, repo, 5, "dev", executor)
+            reconcilePendingDeployment(
+              store,
+              repo,
+              5,
+              "dev",
+              async () => executor
+            )
           ).resolves.toBe(true);
           expect(await store.read(key)).toBeNull();
         } else {
           await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
-            "earlier deletion"
+            "earlier Radius deployment operation"
           );
         }
         expect(post).toHaveBeenCalledOnce();

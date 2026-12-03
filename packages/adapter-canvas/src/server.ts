@@ -5945,10 +5945,10 @@ export function createProductionCanvasServerRuntime(
           );
           if (
             !generated[DELETE_WORKFLOW_FILE].includes(
-              "approved_deployment_id:"
+              "approved_force_proof:"
             ) ||
             !workflows[`delete-${identity.provider}.yml`]?.includes(
-              "approved-deployment-id:"
+              "approved-force-proof:"
             )
           )
             throw new Error(
@@ -5965,6 +5965,7 @@ export function createProductionCanvasServerRuntime(
             id: randomUUID,
             sleep: sleepMs,
             assertCurrent,
+            selectReconciliationExecutor: createSelectedGhExecutor,
             verifyApproval: async () => {
               if (login !== (await readDeleteLogin()))
                 throw new Error(
@@ -5978,7 +5979,12 @@ export function createProductionCanvasServerRuntime(
               );
               if (
                 refreshed.kind !== "admitted" ||
-                refreshed.identity.provider !== identity.provider
+                refreshed.identity.provider !== identity.provider ||
+                (force &&
+                  (refreshed.identity.forceProof?.artifactId !==
+                    identity.forceProof?.artifactId ||
+                    refreshed.identity.forceProof?.digest !==
+                      identity.forceProof?.digest))
               )
                 throw new Error(
                   "The deployment or force evidence changed. Refresh the deployment listing and confirm again."

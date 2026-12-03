@@ -7,6 +7,7 @@ import {
 import {
   cliExec,
   createSelectedGhExecutor,
+  getGitHubIdentity,
   ghCommandCredentialSource,
   redactGhCredentials
 } from "../gh.js";
@@ -15,8 +16,9 @@ import { createDeploymentDelivery } from "../server/services/deployment-delivery
 import {
   createCanvasDeleteAdmissionStore,
   readDeleteRepository,
-  reconcilePendingApplicationDelete
+  reconcilePendingDeployment
 } from "../server/services/guarded-application-delete.js";
+import { createGuardedDeployDispatch } from "../server/services/guarded-deploy-dispatch.js";
 
 export function createProductionDeploymentRuntime(options: {
   awsEnabled: boolean;
@@ -47,30 +49,29 @@ export function createProductionDeploymentRuntime(options: {
         const result = await repository.readJson(path);
         if (!result.ok)
           throw new Error(
-            "Could not verify the repository for pending Radius deletions."
+            "Could not verify the repository for pending Radius deployment operations."
           );
         return result.json;
       });
-      const pending = await store.read({
-        host: "github.com",
-        repositoryId: id,
-        environment
-      });
-      if (!pending) return;
-      const executor = await createSelectedGhExecutor(pending.record.account);
       if (
-        !(await reconcilePendingApplicationDelete(
+        !(await reconcilePendingDeployment(
           store,
           repo,
           id,
           environment,
-          executor
+          createSelectedGhExecutor
         ))
       )
         throw new Error(
-          "An earlier Radius application deletion has not reached a verified terminal outcome."
+          "An earlier Radius deployment operation has not reached a verified terminal outcome."
         );
     },
+    guardedDispatch: createGuardedDeployDispatch(store, async () => {
+      const { actingLogin } = await getGitHubIdentity({ fresh: true });
+      if (!actingLogin)
+        throw new Error("The GitHub deployment account could not be verified.");
+      return createSelectedGhExecutor(actingLogin);
+    }),
     delivery: delivery.ports
   });
   return {
