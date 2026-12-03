@@ -48,6 +48,22 @@ describe("force delete conflict probe", () => {
     );
   });
 
+  it("carries the exact confirmed deployment, run URL, and account to the probe", () => {
+    const approval = {
+      deploymentId: "42",
+      runUrl: "https://github.com/octo/todo/actions/runs/7",
+      deleteLogin: "fixture-user"
+    };
+    const url = new URL(
+      deleteConflictUrl({ ...TARGET, ...approval }),
+      "http://localhost"
+    );
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      ...TARGET,
+      ...approval
+    });
+  });
+
   describe("parsing the answer", () => {
     it("reads a proven conflict with the state that caused it", () => {
       expect(

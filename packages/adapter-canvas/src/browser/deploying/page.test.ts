@@ -59,6 +59,14 @@ import {
 } from "./page.js";
 
 const HOSTILE = '<img src=x onerror="alert(1)">';
+const deleteLogin = "fixture-user";
+const deleteRun = {
+  deploymentId: "42",
+  runAttempt: 1,
+  provider: "azure",
+  runUrl: "https://github.com/octo/app/actions/runs/42"
+};
+const deleteApproval = { ...deleteRun, deleteLogin };
 const ABANDON_DIALOG_IDS = {
   modal: "deploy-abandon-modal",
   body: "deploy-abandon-body",
@@ -92,6 +100,7 @@ function knownDeployment(app: string, environment: string, status: string) {
     app,
     environment,
     status,
+    ...deleteRun,
     identity: { state: "known", application: app }
   };
 }
@@ -210,13 +219,17 @@ function fixture(options: FixtureOptions = {}) {
     () => jsonResponse(envPayload)
   );
   browser.net.handle(BRANCHES_PATH, () => jsonResponse(branchPayload));
+  const listing =
+    deploymentsPayload && typeof deploymentsPayload === "object" ?
+      { deleteLogin, ...deploymentsPayload }
+    : deploymentsPayload;
   browser.net.handle(
     `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(repo)}`,
-    () => jsonResponse(deploymentsPayload)
+    () => jsonResponse(listing)
   );
   browser.net.handle(
     `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(repo)}&fresh=1`,
-    () => jsonResponse(deploymentsPayload)
+    () => jsonResponse(listing)
   );
 
   return {
@@ -1223,37 +1236,71 @@ describe("delete flow", () => {
     expect(page.deleteEnv.textContent).toBe("dev");
   });
 
-  it("sends the originally displayed record when the listing changes during confirmation", async () => {
-    const displayed = {
-      ...knownDeployment("app", "dev", "success"),
-      deploymentId: "old",
-      runUrl: "https://github.com/octo/app/actions/runs/42"
-    };
-    const page = fixture({ deploymentsPayload: { deployments: [displayed] } });
-    const button = deployRowButton("app", "dev");
-    page.browser.document.addSelectorAll(".js-del-dep", [button]);
-    init(page);
-    await flushPromises();
-    button.dispatch("click");
-    await flushPromises();
-    displayed.deploymentId = "new";
-    displayed.runUrl = "https://github.com/octo/app/actions/runs/43";
-    page.backBtn.dispatch("click");
-    await flushPromises();
-    let sent: unknown;
-    page.browser.net.handle(DELETE_DEPLOYMENT_PATH, (request) => {
-      sent = request?.body;
-      return jsonResponse({ error: "Deployment changed." }, false);
-    });
-    await confirmDeleteDialog(page.deleteBody, "app", "dev");
-    await flushPromises();
-    expect(JSON.parse(String(sent))).toMatchObject({
-      application: "app",
-      deploymentId: "old",
-      runUrl: "https://github.com/octo/app/actions/runs/42"
-    });
-    expect(inlineMessage(page.inlineStatus)).toContain("Deployment changed.");
-  });
+  it.each([
+    ["deployment ID", { deploymentId: "" }, deleteLogin],
+    ["run URL", { runUrl: "" }, deleteLogin],
+    ["provider", { provider: "" }, deleteLogin],
+    ["GitHub account", {}, ""]
+  ] as const)(
+    "does not ask for confirmation without a verifiable %s",
+    async (_label, overrides, login) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deleteLogin: login,
+          deployments: [
+            { ...knownDeployment("app", "dev", "success"), ...overrides }
+          ]
+        }
+      });
+      const button = deployRowButton("app", "dev");
+      page.browser.document.addSelectorAll(".js-del-dep", [button]);
+      init(page);
+      await flushPromises();
+      button.dispatch("click");
+      expect(page.deleteModal.style.display).not.toBe("flex");
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        "could not be verified"
+      );
+    }
+  );
+
+  it.each([
+    [
+      "deployment and run",
+      {
+        deploymentId: "new",
+        runUrl: "https://github.com/octo/app/actions/runs/43"
+      }
+    ],
+    ["provider alone", { provider: "aws" }]
+  ])(
+    "refuses confirmation when the %s changes during confirmation",
+    async (_label, change) => {
+      const displayed = {
+        ...knownDeployment("app", "dev", "success"),
+        deploymentId: "old",
+        runUrl: "https://github.com/octo/app/actions/runs/42"
+      };
+      const page = fixture({
+        deploymentsPayload: { deployments: [displayed] }
+      });
+      const button = deployRowButton("app", "dev");
+      page.browser.document.addSelectorAll(".js-del-dep", [button]);
+      init(page);
+      await flushPromises();
+      button.dispatch("click");
+      await flushPromises();
+      Object.assign(displayed, change);
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      await confirmDeleteDialog(page.deleteBody, "app", "dev");
+      await flushPromises();
+      expect(
+        page.browser.net.calls.some(({ url }) => url === DELETE_DEPLOYMENT_PATH)
+      ).toBe(false);
+      expect(inlineMessage(page.inlineStatus)).toContain("changed");
+    }
+  );
 
   it("refuses confirmation if row identity becomes unavailable while the dialog is open", async () => {
     const { page, button } = await readyWithRow();
@@ -1386,7 +1433,8 @@ describe("delete flow", () => {
         deleteConflictUrl({
           repo: page.repo,
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...deleteApproval
         }),
         () => jsonResponse({ conflict: false })
       );
@@ -1472,7 +1520,8 @@ describe("delete flow", () => {
       force: false,
       repo: "octo/app",
       environment: "dev",
-      application: "app"
+      application: "app",
+      ...deleteApproval
     });
     expect(inlineMessage(page.inlineStatus)).toContain("started");
 
@@ -1572,7 +1621,8 @@ describe("delete flow", () => {
         deleteConflictUrl({
           repo: page.repo,
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...deleteApproval
         }),
         () => {
           asked.push("probe");
@@ -1621,7 +1671,8 @@ describe("delete flow", () => {
         force: true,
         repo: "octo/app",
         environment: "dev",
-        application: "app"
+        application: "app",
+        ...deleteApproval
       });
       expect(inlineMessage(page.inlineStatus)).toContain("Force deleting");
 
@@ -1674,7 +1725,8 @@ describe("delete flow", () => {
         deleteConflictUrl({
           repo: page.repo,
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...deleteApproval
         }),
         () => {
           probes++;
@@ -1800,7 +1852,8 @@ describe("delete flow", () => {
         force: false,
         repo: "octo/app",
         environment: "dev",
-        application: "app"
+        application: "app",
+        ...deleteApproval
       });
     });
 
@@ -4611,9 +4664,8 @@ describe("in-flight listing refresh", () => {
     const page = fixture({
       search: "?application=app&environment=dev",
       deploymentsPayload: {
-        deployments: [
-          { ...knownDeployment("old", "prod", "success"), runUrl: "" }
-        ]
+        deleteLogin,
+        deployments: [knownDeployment("old", "prod", "success")]
       }
     });
     const button = deployRowButton("old", "prod");
@@ -4627,10 +4679,7 @@ describe("in-flight listing refresh", () => {
     page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
       jsonResponse({ success: true })
     );
-    const prodRow = {
-      ...knownDeployment("old", "prod", "success"),
-      runUrl: ""
-    };
+    const prodRow = knownDeployment("old", "prod", "success");
     let phase: "before" | "window" | "deleted" | "recorded" = "before";
     let calls = 0;
     page.browser.net.handle(freshListing(page.repo), () => {
@@ -4638,6 +4687,7 @@ describe("in-flight listing refresh", () => {
       return jsonResponse(
         phase === "before" ?
           {
+            deleteLogin,
             deployments: [prodRow],
             environmentDiagnostics: diagnosticOnly("dev").environmentDiagnostics
           }
@@ -4834,15 +4884,15 @@ describe("delete completion poll", () => {
       dispatch?: Record<string, unknown>;
     } = {}
   ) => {
-    const row = options.row ?? listed("app", "dev", "success");
+    const row = options.row ?? knownDeployment("app", "dev", "success");
     const page = fixture({
       search: options.search,
-      deploymentsPayload: { deployments: [row] }
+      deploymentsPayload: { deleteLogin, deployments: [row] }
     });
     const button = deployRowButton("app", "dev");
     page.browser.document.addSelectorAll(".js-del-dep", [button]);
     page.browser.net.handle(freshListing(page.repo), () =>
-      jsonResponse({ deployments: [row] })
+      jsonResponse({ deleteLogin, deployments: [row] })
     );
     const teardown = init(page);
     await flushPromises();
@@ -4912,7 +4962,10 @@ describe("delete completion poll", () => {
     "stops and shows the failure when the delete fails, matched by %s",
     async (_, dispatch, runUrl, deploymentId) => {
       const { page, button } = await startDelete({
-        row: { ...listed("app", "dev", "success"), deploymentId: "1" },
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1"
+        },
         dispatch
       });
       let polls = 0;
@@ -5419,7 +5472,9 @@ describe("pure helpers", () => {
         environment: "b",
         status: "success",
         runUrl: "u",
-        deploymentId: "",
+        deploymentId: deleteRun.deploymentId,
+        runAttempt: deleteRun.runAttempt,
+        provider: deleteRun.provider,
         identity: { state: "known" }
       },
       {

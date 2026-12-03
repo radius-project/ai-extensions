@@ -303,6 +303,7 @@ export function initializeDeployedGraphPage(
     scheduleStatePolling(loadDeploymentStates);
   };
 
+  let deleteLogin: string | undefined;
   const loadDeploymentStates = (): Promise<void> =>
     context.net
       .fetch(`/api/list-deployments?repo=${encodeURIComponent(page.repo)}`)
@@ -315,6 +316,7 @@ export function initializeDeployedGraphPage(
           return;
         }
         deploymentStatesStale = false;
+        deleteLogin = readString(payload, "deleteLogin") || undefined;
         deploymentDiagnostics.clear();
         for (const diagnostic of parseDeploymentDiagnostics(payload))
           deploymentDiagnostics.set(diagnostic.environment, diagnostic.message);
@@ -735,11 +737,45 @@ export function initializeDeployedGraphPage(
         markEnvironmentsUnavailable(error);
       });
 
+  type DeleteSelection = {
+    application: string;
+    environment: string;
+    deploymentId: string;
+    runUrl: string;
+    runAttempt: number;
+    provider: string;
+    deleteLogin: string;
+  };
+  let confirmedDelete: DeleteSelection | undefined;
   const runDelete = (
     application: string,
     environment: string,
-    force = false
+    force = false,
+    expected: DeleteSelection | undefined
   ): void => {
+    const current = recoveryTargets.get(
+      deploymentKey(application, environment)
+    );
+    if (
+      deploymentStatesStale ||
+      !expected ||
+      application !== selectedApplication() ||
+      environment !== selectedEnvironment() ||
+      expected.application !== application ||
+      expected.environment !== environment ||
+      expected.deploymentId !== current?.deploymentId ||
+      expected.runUrl !== current?.runUrl ||
+      expected.runAttempt !== current?.runAttempt ||
+      expected.provider !== current?.provider ||
+      expected.deleteLogin !== deleteLogin
+    ) {
+      setInline(
+        context,
+        "error",
+        "The deployment or GitHub account changed. Select it and confirm again."
+      );
+      return;
+    }
     const modal = context.dom.byId("deployed-deleting-modal");
     const text = context.dom.byId("deployed-deleting-text");
     if (text) {
@@ -749,20 +785,14 @@ export function initializeDeployedGraphPage(
         : `Deleting application ${application} from ${environment} with rad app delete. This may take a few minutes.`;
     }
     if (modal) modal.style.display = "flex";
-    // The record being deleted, so the Deployments page can tell this
-    // delete's failure from an earlier one when no run is resolved.
-    const previousRecord =
-      recoveryTargets.get(deploymentKey(application, environment)) ??
-      recoveryTargets.get(deploymentKey("", environment));
     void context.net
       .fetch("/api/delete-deployment", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           repo: page.repo,
-          environment,
-          application,
-          force
+          force,
+          ...expected
         })
       })
       .then((response) =>
@@ -783,10 +813,11 @@ export function initializeDeployedGraphPage(
         // The Deployments page owns the delete from here, and a forced delete
         // has to stay forced across the navigation: its completion message
         // repeats the orphan caution the user confirmed. The dispatched run
-        // travels with it, since the deleting row carries no run URL.
+        // and the approved deployment ID travel with it so the page can
+        // distinguish this delete's failure from an earlier one.
         context.nav.assign(
           force ?
-            `/?page=deploying&delete=forced&application=${encodeURIComponent(application)}&environment=${encodeURIComponent(environment)}&run=${encodeURIComponent(readString(payload, "runUrl"))}${previousRecord?.deploymentId ? `&deployment=${encodeURIComponent(previousRecord.deploymentId)}` : ""}`
+            `/?page=deploying&delete=forced&application=${encodeURIComponent(application)}&environment=${encodeURIComponent(environment)}&run=${encodeURIComponent(readString(payload, "runUrl"))}&deployment=${encodeURIComponent(expected.deploymentId)}`
           : "/?page=deploying"
         );
       })
@@ -893,7 +924,35 @@ export function initializeDeployedGraphPage(
   ): void => {
     const application = selectedApplication();
     const environment = selectedEnvironment();
+    const selected = recoveryTargets.get(
+      deploymentKey(application, environment)
+    );
+    if (
+      deploymentStatesStale ||
+      !selected?.deploymentId ||
+      !selected.runUrl ||
+      !selected.runAttempt ||
+      !selected.provider ||
+      !deleteLogin
+    ) {
+      setInline(
+        context,
+        "error",
+        "The deployment or GitHub account could not be verified. Refresh the deployment listing."
+      );
+      return;
+    }
+    const expected: DeleteSelection = {
+      application,
+      environment,
+      deploymentId: selected.deploymentId,
+      runUrl: selected.runUrl,
+      runAttempt: selected.runAttempt,
+      provider: selected.provider,
+      deleteLogin
+    };
     if (selectedStatus() !== DELETE_FAILED_STATUS) {
+      confirmedDelete = expected;
       target.open(
         application,
         environment,
@@ -906,8 +965,7 @@ export function initializeDeployedGraphPage(
     button.disabled = true;
     void probeDeleteConflict(context, {
       repo: page.repo,
-      environment,
-      application
+      ...expected
     }).then((result) => {
       deleteProbeInFlight = false;
       if (!entry.active) return;
@@ -916,6 +974,7 @@ export function initializeDeployedGraphPage(
       // page may since have had reason to keep disabled.
       refreshControls();
       if (!result.conflict || !forceConfirm) {
+        confirmedDelete = expected;
         target.open(
           application,
           environment,
@@ -930,7 +989,7 @@ export function initializeDeployedGraphPage(
           result.resourceState,
           result.forced
         ),
-        onConfirm: () => runDelete(application, environment, true)
+        onConfirm: () => runDelete(application, environment, true, expected)
       });
     });
   };
@@ -950,7 +1009,9 @@ export function initializeDeployedGraphPage(
       asDeleteDialog(
         createDialog({
           onConfirm: (application: string, environment: string) => {
-            runDelete(application, environment);
+            const expected = confirmedDelete;
+            confirmedDelete = undefined;
+            runDelete(application, environment, false, expected);
           }
         })
       )

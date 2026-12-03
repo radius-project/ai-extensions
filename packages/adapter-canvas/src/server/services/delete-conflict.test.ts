@@ -130,7 +130,11 @@ describe("probeDeleteConflict", () => {
     await expect(run()).resolves.toEqual({
       state: "conflict",
       resourceState: "Updating",
-      forced: false
+      forced: false,
+      forceProof: {
+        artifactId: 9,
+        digest: expect.stringMatching(/^[a-f0-9]{64}$/u)
+      }
     });
     expect(calls.listed).toEqual([{ repo: "octo/app", runId: 4242 }]);
     expect(calls.downloaded).toEqual([
@@ -147,7 +151,11 @@ describe("probeDeleteConflict", () => {
     await expect(run()).resolves.toEqual({
       state: "conflict",
       resourceState: "Updating",
-      forced: true
+      forced: true,
+      forceProof: {
+        artifactId: 9,
+        digest: expect.stringMatching(/^[a-f0-9]{64}$/u)
+      }
     });
   });
 

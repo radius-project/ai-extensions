@@ -32,6 +32,21 @@ import {
 
 type Listing = "ok" | "empty" | "error";
 
+const approvedDelete = {
+  deploymentId: "42",
+  runAttempt: 1,
+  provider: "azure",
+  runUrl: "https://github.com/octo/app/actions/runs/42",
+  deleteLogin: "fixture-user"
+};
+const approvedConflictUrl = () =>
+  deleteConflictUrl({
+    repo: "octo/app",
+    environment: "dev",
+    application: "app",
+    ...approvedDelete
+  });
+
 interface FixtureOptions {
   repo?: string;
   branchField?: string;
@@ -157,7 +172,17 @@ function fixture(options: FixtureOptions = {}) {
   const deploymentsPayload: Record<string, unknown> =
     deploymentsListing === "error" ? { deployments: [], error: "boom" }
     : deploymentsListing === "empty" ? { deployments: [] }
-    : { deployments };
+    : {
+        deleteLogin: approvedDelete.deleteLogin,
+        deployments: deployments.map((deployment) => ({
+          deploymentId: approvedDelete.deploymentId,
+          provider: approvedDelete.provider,
+          runAttempt: approvedDelete.runAttempt,
+          runUrl: `https://github.com/${repo}/actions/runs/42`,
+          identity: { state: "known", application: deployment.app },
+          ...deployment
+        }))
+      };
   browser.net.handle(
     `/api/list-deployments?repo=${encodeURIComponent(repo)}`,
     () => jsonResponse(deploymentsPayload)
@@ -1752,6 +1777,124 @@ describe("initializeDeployedGraphPage", () => {
     expect(modal.style.display).toBe("none");
   });
 
+  it("does not submit a delete after the selected application changes", async () => {
+    const { browser, action, appSelect } = fixture({
+      deployments: [
+        { app: "app", environment: "dev", status: "success" },
+        { app: "other-app", environment: "dev", status: "success" }
+      ]
+    });
+    const { createDialog, confirm, wasOpened } = createConfirmingDialog();
+    initializeDeployedGraphPage(
+      browser.context,
+      globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+    );
+    await flushPromises();
+    action.dispatch("click");
+    expect(wasOpened()).toBe(true);
+
+    appSelect.value = "other-app";
+    confirm();
+    expect(
+      browser.net.calls.some(({ url }) => url === "/api/delete-deployment")
+    ).toBe(false);
+  });
+
+  it.each([
+    ["deployment ID", { deploymentId: "" }, approvedDelete.deleteLogin],
+    ["run URL", { runUrl: "" }, approvedDelete.deleteLogin],
+    ["provider", { provider: "" }, approvedDelete.deleteLogin],
+    ["GitHub account", {}, ""]
+  ] as const)(
+    "does not open the delete dialog without a verifiable %s",
+    async (_label, overrides, login) => {
+      const { browser, action, inlineStatus } = fixture();
+      const { createDialog, wasOpened } = createConfirmingDialog();
+      browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+        jsonResponse({
+          deleteLogin: login,
+          deployments: [
+            {
+              ...approvedDelete,
+              app: "app",
+              environment: "dev",
+              status: "success",
+              identity: { state: "known", application: "app" },
+              ...overrides
+            }
+          ]
+        })
+      );
+      initializeDeployedGraphPage(
+        browser.context,
+        globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+      );
+      await flushPromises();
+      action.dispatch("click");
+      expect(wasOpened()).toBe(false);
+      expect(inlineStatus.textContent).toContain("could not be verified");
+    }
+  );
+
+  it.each(["provider", "run attempt"] as const)(
+    "refuses confirmation when only the %s changes during the dialog",
+    async (field) => {
+      const { browser, action, inlineStatus, envSelect } = fixture();
+      const { createDialog, confirm, wasOpened } = createConfirmingDialog();
+      let provider = "azure";
+      let runAttempt = 1;
+      browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+        jsonResponse({
+          deleteLogin: approvedDelete.deleteLogin,
+          deployments: [
+            {
+              ...approvedDelete,
+              app: "app",
+              environment: "dev",
+              status: "success",
+              identity: { state: "known", application: "app" },
+              provider,
+              runAttempt
+            },
+            {
+              app: "app",
+              environment: "other-env",
+              status: "pending",
+              identity: { state: "known", application: "app" }
+            }
+          ]
+        })
+      );
+      initializeDeployedGraphPage(
+        browser.context,
+        globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+      );
+      await flushPromises();
+      action.dispatch("click");
+      expect(wasOpened()).toBe(true);
+
+      const listingCalls = () =>
+        browser.net.calls.filter(({ url }) =>
+          url.startsWith("/api/list-deployments?")
+        ).length;
+      const beforeRefresh = listingCalls();
+      if (field === "provider") provider = "aws";
+      else runAttempt = 2;
+      envSelect.value = "other-env";
+      envSelect.dispatch("change");
+      browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+      await flushPromises();
+      expect(listingCalls()).toBeGreaterThan(beforeRefresh);
+      envSelect.value = "dev";
+      envSelect.dispatch("change");
+      confirm();
+      expect(
+        browser.net.calls.some(({ url }) => url === "/api/delete-deployment")
+      ).toBe(false);
+      expect(inlineStatus.textContent).toContain("changed");
+    }
+  );
+
   // Only a server-proven stranded-resource conflict may escalate this button to
   // the forced delete, and only that delete may carry `force`.
   it("forces the delete once the server proves the stranded-resource conflict", async () => {
@@ -1761,19 +1904,13 @@ describe("initializeDeployedGraphPage", () => {
     const { browser, action, appSelect, envSelect, modalText } = page;
     const { createDialog, wasOpened } = createConfirmingDialog();
     let dispatched: unknown;
-    browser.net.handle(
-      deleteConflictUrl({
-        repo: "octo/app",
-        environment: "dev",
-        application: "app"
-      }),
-      () =>
-        jsonResponse({
-          conflict: true,
-          resourceState: "Updating",
-          forced: false,
-          detail: ""
-        })
+    browser.net.handle(approvedConflictUrl(), () =>
+      jsonResponse({
+        conflict: true,
+        resourceState: "Updating",
+        forced: false,
+        detail: ""
+      })
     );
     browser.net.handle("/api/delete-deployment", (init) => {
       dispatched = init?.body;
@@ -1807,7 +1944,8 @@ describe("initializeDeployedGraphPage", () => {
       repo: "octo/app",
       environment: "dev",
       application: "app",
-      force: true
+      force: true,
+      ...approvedDelete
     });
   });
 
@@ -1823,7 +1961,7 @@ describe("initializeDeployedGraphPage", () => {
     ["unverified", undefined, ""],
     ["known", { state: "known", application: "app" }, ""]
   ])(
-    "carries the forced delete and the %s record into the Deployments page (case %#)",
+    "hands off a forced delete only for a verified record (%s, case %#)",
     async (_, identity, runUrl) => {
       const page = fixture({
         deployments: [
@@ -1842,7 +1980,9 @@ describe("initializeDeployedGraphPage", () => {
         deleteConflictUrl({
           repo: "octo/app",
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...approvedDelete,
+          deploymentId: "11"
         }),
         () =>
           jsonResponse({
@@ -1865,6 +2005,13 @@ describe("initializeDeployedGraphPage", () => {
       envSelect.value = "dev";
       action.dispatch("click");
       await flushPromises();
+      if (!identity) {
+        expect(
+          browser.net.calls.some(({ url }) => url.startsWith("/api/delete-"))
+        ).toBe(false);
+        expect(browser.nav.assigned).toEqual([]);
+        return;
+      }
       page.confirm["env-confirm-ok"].dispatch("click");
       await flushPromises();
 
@@ -1889,17 +2036,10 @@ describe("initializeDeployedGraphPage", () => {
     const { createDialog } = createConfirmingDialog();
     const probe = createDeferred<HttpResponse>();
     let probes = 0;
-    browser.net.handle(
-      deleteConflictUrl({
-        repo: "octo/app",
-        environment: "dev",
-        application: "app"
-      }),
-      () => {
-        probes++;
-        return probe.promise;
-      }
-    );
+    browser.net.handle(approvedConflictUrl(), () => {
+      probes++;
+      return probe.promise;
+    });
     initializeDeployedGraphPage(
       browser.context,
       globals({ radiusCreateDeleteDeploymentDialog: createDialog })
@@ -1938,13 +2078,8 @@ describe("initializeDeployedGraphPage", () => {
     const { browser, action, appSelect, envSelect } = page;
     const { createDialog, confirm, wasOpened } = createConfirmingDialog();
     let dispatched: unknown;
-    browser.net.handle(
-      deleteConflictUrl({
-        repo: "octo/app",
-        environment: "dev",
-        application: "app"
-      }),
-      () => jsonResponse({ conflict: false, detail: "artifact expired." })
+    browser.net.handle(approvedConflictUrl(), () =>
+      jsonResponse({ conflict: false, detail: "artifact expired." })
     );
     browser.net.handle("/api/delete-deployment", (init) => {
       dispatched = init?.body;
@@ -1969,7 +2104,8 @@ describe("initializeDeployedGraphPage", () => {
       repo: "octo/app",
       environment: "dev",
       application: "app",
-      force: false
+      force: false,
+      ...approvedDelete
     });
   });
 
@@ -1980,19 +2116,13 @@ describe("initializeDeployedGraphPage", () => {
     const { browser, action, appSelect, envSelect } = page;
     const { createDialog } = createConfirmingDialog();
     let dispatched = false;
-    browser.net.handle(
-      deleteConflictUrl({
-        repo: "octo/app",
-        environment: "dev",
-        application: "app"
-      }),
-      () =>
-        jsonResponse({
-          conflict: true,
-          resourceState: "Updating",
-          forced: false,
-          detail: ""
-        })
+    browser.net.handle(approvedConflictUrl(), () =>
+      jsonResponse({
+        conflict: true,
+        resourceState: "Updating",
+        forced: false,
+        detail: ""
+      })
     );
     browser.net.handle("/api/delete-deployment", () => {
       dispatched = true;
@@ -2041,19 +2171,13 @@ describe("initializeDeployedGraphPage", () => {
       deployments: [{ app: "app", environment: "dev", status: "delete-failed" }]
     });
     const { createDialog, wasOpened } = createConfirmingDialog();
-    browser.net.handle(
-      deleteConflictUrl({
-        repo: "octo/app",
-        environment: "dev",
-        application: "app"
-      }),
-      () =>
-        jsonResponse({
-          conflict: true,
-          resourceState: "Updating",
-          forced: false,
-          detail: ""
-        })
+    browser.net.handle(approvedConflictUrl(), () =>
+      jsonResponse({
+        conflict: true,
+        resourceState: "Updating",
+        forced: false,
+        detail: ""
+      })
     );
     const teardown = initializeDeployedGraphPage(
       browser.context,
@@ -3748,10 +3872,7 @@ describe("deployed graph delete dialog resources", () => {
         deletionInventory: inventory([{ name: "original" }])
       })
     );
-    browser.net.handle(
-      "/api/delete-conflict?repo=octo%2Fapp&environment=dev&application=app",
-      () => probe.promise
-    );
+    browser.net.handle(approvedConflictUrl(), () => probe.promise);
     browser.net.handle(
       "/api/deployed-graph?repo=octo%2Fapp&application=other-app&environment=dev",
       () =>

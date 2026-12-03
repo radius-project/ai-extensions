@@ -16,6 +16,7 @@ export interface DeploymentRow {
   status: string;
   deploymentId: string;
   runUrl: string;
+  runAttempt?: number;
   identity?: DeploymentApplicationIdentity;
   recovery?: {
     runId: number;
@@ -108,7 +109,10 @@ export function selectDeploymentRecord(
         : "deleting"
       : resolveDeployStatus(record),
     deploymentId: record.id,
-    runUrl: record.runUrl
+    runUrl: record.runUrl,
+    ...(record.runAttempt === undefined ?
+      {}
+    : { runAttempt: record.runAttempt })
   };
 }
 
