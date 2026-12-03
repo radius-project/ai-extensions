@@ -484,31 +484,6 @@ describe("resolveBrowserContext", () => {
     expect(() => stringFailure.get("key")).toThrow("string failure");
   });
 
-  it("opens external links with a temporary native anchor and always removes it", () => {
-    const document = new FakeDocument();
-    const body = document.body;
-    if (!(body instanceof FakeElement)) throw new Error("expected fake body");
-    const context = resolveBrowserContext(createScope({ document }));
-
-    expect(context.external.open("https://example.test/path")).toBe(true);
-    const anchor = document.created.at(-1);
-    expect(anchor?.attributes.get("href")).toBe("https://example.test/path");
-    expect(anchor?.attributes.get("target")).toBe("_blank");
-    expect(anchor?.attributes.get("rel")).toBe("noopener noreferrer");
-    expect(anchor?.clickCount).toBe(1);
-    expect(body.children).toEqual([]);
-
-    const brokenAnchor = new FakeElement("a");
-    brokenAnchor.click = () => {
-      throw new Error("click failed");
-    };
-    document.createElement = () => brokenAnchor;
-    expect(() => context.external.open("https://example.test/fail")).toThrow(
-      "click failed"
-    );
-    expect(body.children).toEqual([]);
-  });
-
   it("downloads generated text through a temporary object URL and cleans it up", () => {
     const document = new FakeDocument();
     const body = document.body;
@@ -636,35 +611,48 @@ describe("resolveBrowserContext", () => {
     expect(revoked).toEqual(["blob:diagnostic"]);
   });
 
-  it("falls back to window.open and reports blocked or empty requests", () => {
+  it("hands external links to window.open, never a script-dispatched anchor click", () => {
+    // The Copilot app ignores untrusted anchor clicks, so a synthetic anchor
+    // would open nothing there.
     const document = new FakeDocument();
-    document.body = null;
     const calls: unknown[][] = [];
     const context = resolveBrowserContext(
       createScope({
         document,
         open: (...args: unknown[]) => {
           calls.push(args);
-          return {};
+          // A "noopener" window.open returns null even when it opens.
+          return null;
         }
       })
     );
-    expect(context.external.open("https://example.test/path")).toBe(true);
-    expect(calls).toEqual([
-      ["https://example.test/path", "_blank", "noopener"]
-    ]);
-    expect(context.external.open("")).toBe(false);
 
-    expect(
-      resolveBrowserContext(
-        createScope({ document, open: () => null })
-      ).external.open("https://example.test")
-    ).toBe(false);
+    expect(context.external.open("https://example.test/path#L4")).toBe(true);
+    expect(calls).toEqual([
+      ["https://example.test/path#L4", "_blank", "noopener,noreferrer"]
+    ]);
+    expect(document.created).toEqual([]);
+
+    expect(context.external.open("")).toBe(false);
+    expect(calls).toHaveLength(1);
+
     expect(
       resolveBrowserContext(
         createScope({ document, open: undefined })
       ).external.open("https://example.test")
     ).toBe(false);
+
+    const failing = resolveBrowserContext(
+      createScope({
+        document,
+        open: () => {
+          throw new Error("open failed");
+        }
+      })
+    );
+    expect(() => failing.external.open("https://example.test")).toThrow(
+      "open failed"
+    );
   });
 
   it("reports clipboard permission and logger outcomes through narrow ports", async () => {

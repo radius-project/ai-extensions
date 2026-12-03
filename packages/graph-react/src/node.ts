@@ -207,7 +207,16 @@ export function ResourceNode({
           target: "_blank",
           rel: "noopener noreferrer",
           "aria-label": portalLinkLabel(data.nodeName, portalUrl),
-          onClick: (event: MouseEvent) => event.stopPropagation()
+          onClick: (event: MouseEvent) => {
+            // Stopping the click here keeps it from toggling the card's panel,
+            // but also keeps a host's document-level link handler from seeing
+            // it, so the host opener takes the link when there is one.
+            event.stopPropagation();
+            if (callbacks.onOpenExternal) {
+              event.preventDefault();
+              callbacks.onOpenExternal(portalUrl);
+            }
+          }
         },
         head,
         type
