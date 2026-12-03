@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createDeploymentAdmissionStore } from "@radius-project/adapter-shared";
 import { describe, expect, it, vi } from "vitest";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import type { SelectedGhExecutor } from "../../gh.js";
@@ -20,6 +21,7 @@ const approved = {
   runUrl,
   provider: "azure"
 };
+const key = { host: "github.com", repositoryId: 5, environment: "dev" };
 const sha = "a".repeat(40);
 const workflowFile = "delete-application.yml";
 const workflowPath = `.github/workflows/${workflowFile}`;
@@ -160,6 +162,10 @@ async function fixture(
       return unsubscribe;
     },
     resolveDeploymentWith: () => async () => row,
+    store: createDeploymentAdmissionStore(root),
+    selectReconciliationExecutor: async () => {
+      throw new Error("Unexpected reconciliation");
+    },
     awsEnabled: false,
     now: () => 1800000000000,
     id: () => "fixture",
@@ -358,6 +364,7 @@ describe("selected application delete binding", () => {
         expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
           false
         );
+        expect(await ports.store.read(key)).toBeNull();
       });
     }
   );
@@ -375,7 +382,7 @@ describe("selected application delete binding", () => {
   });
 
   it.each(["ordinary", "force", "uncertain"] as const)(
-    "keeps the confirmed deployment and executor for %s dispatch",
+    "keeps the approved account and durable record for %s dispatch",
     async (scenario) => {
       await fixture(async ({ ports, run }) => {
         const force = scenario === "force";
@@ -387,6 +394,11 @@ describe("selected application delete binding", () => {
         if (!original) throw new Error("Missing GitHub fixture");
         const post = vi.fn(
           async (options: Parameters<SelectedGhExecutor["run"]>[1]) => {
+            expect((await ports.store.read(key))?.record).toMatchObject({
+              account: login,
+              approvedRunId: 7,
+              deploymentId: "42"
+            });
             const dispatch = JSON.parse(options?.stdin ?? "");
             expect(dispatch.inputs).toMatchObject({
               approved_deployment_id: "42",
@@ -429,6 +441,7 @@ describe("selected application delete binding", () => {
         );
         expect(post).toHaveBeenCalledOnce();
         expect(resolve).toHaveBeenCalledOnce();
+        expect((await ports.store.read(key))?.record.account).toBe(login);
       });
     }
   );

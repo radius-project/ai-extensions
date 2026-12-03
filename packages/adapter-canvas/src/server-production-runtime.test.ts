@@ -106,6 +106,57 @@ afterEach(async () => {
 });
 
 describe("production canvas server runtime", () => {
+  it.each(["execution", "deployment"])(
+    "binds admission recovery to the live view and refuses %s shutdown",
+    async (owner) => {
+      const logs = vi.spyOn(console, "error").mockImplementation(() => {});
+      const executionOwner = createEnvironmentExecutionOwner();
+      const deploymentRuntime = createTestDeploymentRuntime();
+      const server = createProductionCanvasServerRuntime({
+        deploymentRuntime,
+        awsEnabled: false,
+        executionOwner,
+        accountContext: accountContext(),
+        environmentDeletionPorts: deletionPorts,
+        serverDependencies: {
+          preferredPort: async () => 0,
+          prepareIdentity: () => {},
+          createState: () => ({ contextRepo: "fixture/current" })
+        }
+      });
+      const panel = "admission-panel";
+      try {
+        const entry = await server.getOrCreateServer(panel, "deploying");
+        const post = (view: "deployments" | "deployed", repo: string) =>
+          fetch(`${entry.baseUrl}/api/deployment-admission-recovery`, {
+            method: "POST",
+            headers: mutationHeaders(
+              entry.baseUrl,
+              entry.state.browserMutationNonce
+            ),
+            body: JSON.stringify({ view, repo, environment: "qa" })
+          });
+        expect((await post("deployed", "fixture/current")).status).toBe(409);
+        expect(logs).toHaveBeenLastCalledWith(
+          expect.stringContaining("no longer available")
+        );
+        expect((await post("deployments", "fixture/wrong")).status).toBe(409);
+        expect(logs).toHaveBeenLastCalledWith(
+          expect.stringContaining("repository changed")
+        );
+        await server.getOrCreateServer(panel, "deployed");
+        if (owner === "execution") await executionOwner.shutdown();
+        else await deploymentRuntime.owner.shutdown(0);
+        expect((await post("deployed", "fixture/current")).status).toBe(409);
+        expect(logs).toHaveBeenLastCalledWith(
+          expect.stringContaining("repository changed")
+        );
+      } finally {
+        await server.stopServer(panel, true);
+      }
+    }
+  );
+
   it("reuses a loopback instance, updates its page, isolates instances, and cleans up idempotently", async () => {
     let now = 100;
     const createdStates: CanvasState[] = [];

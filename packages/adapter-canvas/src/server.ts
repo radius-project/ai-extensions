@@ -290,6 +290,8 @@ import { createServerRouteTable } from "./server/route-table.js";
 import { createLivenessSourceRoutes } from "./server/routes/liveness-source.js";
 import { createDeploymentsRoutes } from "./server/routes/deployments.js";
 import { createApplicationDeleteBinding } from "./server/services/application-delete-binding.js";
+import { createDeploymentAdmissionRecovery } from "./server/services/deployment-admission-recovery.js";
+import { createCanvasDeleteAdmissionStore } from "./server/services/guarded-application-delete.js";
 import {
   createOperationsStatusRoutes,
   type OperationActionDependencies
@@ -5347,6 +5349,7 @@ async function preferredPortForInstance(instanceId: string): Promise<number> {
 }
 
 export interface ProductionCanvasServerRuntimeOptions {
+  deleteAdmissionStore?: ReturnType<typeof createCanvasDeleteAdmissionStore>;
   executionOwner: EnvironmentExecutionOwner;
   deploymentRuntime: DeploymentRuntime;
   accountContext: EnvironmentAccountContext;
@@ -5424,6 +5427,8 @@ export function createProductionCanvasServerRuntime(
   if (!deploymentRuntime)
     throw new Error("Missing canvas server dependency: deploymentRuntime");
   const deploymentViews = createDeploymentViews(deploymentRuntime);
+  const deleteAdmissionStore =
+    options.deleteAdmissionStore ?? createCanvasDeleteAdmissionStore();
   const templates = workflowTemplates(awsEnabled);
   const awsEnvironmentAccess =
     createAwsEnvironmentAccess<EnvironmentOperationRecord>({
@@ -5796,6 +5801,21 @@ export function createProductionCanvasServerRuntime(
     (await getGitHubIdentity({ fresh: true })).displayLogin;
   const deploymentsRoutes = createDeploymentsRoutes({
     readDeleteLogin,
+    recoverAdmission: createDeploymentAdmissionRecovery({
+      store: deleteAdmissionStore,
+      readState: (id, view) => {
+        const entry = canvasServer.instances.get(id);
+        const page = view === "deployments" ? "deploying" : "deployed";
+        return entry?.page === page ? entry.state : undefined;
+      },
+      readLogin: readDeleteLogin,
+      selectExecutor: createSelectedGhExecutor,
+      isShuttingDown: () =>
+        executionOwner.isShuttingDown() ||
+        deploymentRuntime.owner.isShuttingDown(),
+      id: randomUUID,
+      now: Date.now
+    }),
     bindDelete: createApplicationDeleteBinding({
       readDeleteLogin,
       createExecutor: (login) =>
@@ -5806,6 +5826,8 @@ export function createProductionCanvasServerRuntime(
       onExecutionShutdown: (listener) => executionOwner.onShutdown(listener),
       resolveDeploymentWith: (execute, redact) =>
         deploymentLookupFor(execute, redact).resolveEnvDeployment,
+      store: deleteAdmissionStore,
+      selectReconciliationExecutor: createSelectedGhExecutor,
       awsEnabled,
       now: Date.now,
       id: randomUUID,
@@ -5838,9 +5860,6 @@ export function createProductionCanvasServerRuntime(
     },
     get deployListTtlMs() {
       return DEPLOY_LIST_TTL_MS;
-    },
-    scheduleDeleteLeaseRelease: (release, delay) => {
-      setTimeout(release, delay).unref();
     },
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: (state, reservation) =>

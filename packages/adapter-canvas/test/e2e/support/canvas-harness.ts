@@ -1872,8 +1872,17 @@ export class CanvasHarness {
       const accountContext = createProductionGitHubAccountContext();
       const { createTestCanvasServerRuntime } =
         await import("../../support/server/production-runtime.js");
+      const { createDeploymentAdmissionStore } =
+        await import("@radius-project/adapter-shared");
+      const deleteAdmissionStore =
+        useFakeCli ?
+          createDeploymentAdmissionStore(
+            path.join(rootParent, "delete-admissions")
+          )
+        : undefined;
       deploymentRuntime = production.createProductionDeploymentRuntime({
-        awsEnabled: options.awsEnabled ?? false
+        awsEnabled: options.awsEnabled ?? false,
+        deleteAdmissionStore
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
       let environmentOperationRunner: EnvironmentOperationRunner | undefined;
@@ -1884,6 +1893,7 @@ export class CanvasHarness {
           accountContext,
           awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
+          deleteAdmissionStore,
           get environmentOperationRunner() {
             return environmentOperationRunner;
           }

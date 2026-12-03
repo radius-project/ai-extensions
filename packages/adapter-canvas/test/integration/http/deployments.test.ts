@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseDocument } from "yaml";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
+import { validateBrowserMutationRequest } from "../../../src/server/browser-mutation.js";
 import { createDeploymentsRoutes } from "../../../src/server/routes/deployments.js";
 import { isValidRepoSlug } from "../../../src/azure-oidc.js";
 import { createDeploymentAbandonmentService } from "../../../src/server/services/deployment-abandonment.js";
@@ -183,6 +184,7 @@ function start(
       | "bindDelete"
       | "readDeleteLogin"
       | "logError"
+      | "recoverAdmission"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -271,6 +273,11 @@ function start(
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
       readDeleteLogin: callbacks.readDeleteLogin ?? (async () => "fixture"),
+      recoverAdmission:
+        callbacks.recoverAdmission ??
+        (() => {
+          throw new Error("Unexpected recovery");
+        }),
       bindDelete: async (login) => {
         if (callbacks.bindDelete) return callbacks.bindDelete(login);
         if (login !== "fixture") throw new Error("GitHub account changed.");
@@ -367,9 +374,6 @@ function start(
       },
       deployListCache: cache,
       deployListTtlMs: 15000,
-      scheduleDeleteLeaseRelease: (release, delay) => {
-        setTimeout(release, delay).unref();
-      },
       captureDeletedDeployment: views.captureDeletion,
       logError:
         callbacks.logError ??
@@ -401,7 +405,13 @@ function start(
         instances,
         routes,
         markActivity,
-        validateBrowserMutation: () => true,
+        validateBrowserMutation: (context) =>
+          context.pathname !== "/api/deployment-admission-recovery" ||
+          validateBrowserMutationRequest({
+            request: context.request,
+            baseUrl: instances.get(instanceId)?.baseUrl ?? "",
+            nonce: "recovery-mutation-fixture"
+          }),
         handleUnmatchedRequest: (_request, response) => {
           response.writeHead(404);
           response.end("unmatched");
@@ -533,12 +543,72 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     }
   );
 
-  it("refuses deletion when the bound runtime shuts down", async () => {
+  it("authenticates recovery before forwarding the instance-bound target and reviewed token", async () => {
+    const token = "00000000-0000-0000-0000-000000000001";
+    const recoverAdmission = vi.fn<DeploymentsDependencies["recoverAdmission"]>(
+      async (input) =>
+        input.token ?
+          { status: 200, body: { message: "Reservation cleared" } }
+        : { status: 200, body: { message: "Review reservation", token } }
+    );
+    start({ recoverAdmission });
+    const entry = await container!.getOrCreate("panel-a");
+    const path = "/api/deployment-admission-recovery";
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      view: "deployments"
+    };
+    expect(
+      (await post(entry.baseUrl, path, JSON.stringify(target))).status
+    ).toBe(403);
+    expect(recoverAdmission).not.toHaveBeenCalled();
+    const allowed = (body: string) =>
+      fetch(`${entry.baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: new URL(entry.baseUrl).origin,
+          "Sec-Fetch-Site": "same-origin",
+          "X-Radius-Mutation-Nonce": "recovery-mutation-fixture"
+        },
+        body
+      });
+    expect((await allowed("{")).status).toBe(400);
+    expect(
+      (await allowed(JSON.stringify({ ...target, token: 42 }))).status
+    ).toBe(400);
+    const preview = await allowed(JSON.stringify(target));
+    expect(preview.headers.get("Cache-Control")).toBe("no-store");
+    expect(await preview.json()).toMatchObject({ token });
+    const confirmed = await allowed(JSON.stringify({ ...target, token }));
+    expect(await confirmed.json()).toEqual({ message: "Reservation cleared" });
+    expect(recoverAdmission).toHaveBeenLastCalledWith({
+      instanceId: "panel-a",
+      view: "deployments",
+      target: { repo: target.repo, environment: target.environment },
+      token
+    });
+  });
+
+  it("releases the local delete reservation when the bound runtime shuts down", async () => {
     const unexpected = () => {
       throw new Error("Unexpected external deletion work");
     };
+    const store = {
+      read: unexpected,
+      acquire: unexpected,
+      release: unexpected,
+      arm: unexpected,
+      owner: {
+        bind: unexpected,
+        isQuiesced: unexpected,
+        cleanQuiesced: unexpected
+      }
+    };
     const deployment = createProductionDeploymentRuntime({
-      awsEnabled: false
+      awsEnabled: false,
+      deleteAdmissionStore: store
     });
     const sdk = await createRuntimeSdkHarness({}, (deps) => {
       deps.deployment = deployment;
@@ -549,6 +619,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       createExecutor: unexpected,
       resolveDeploymentWith: unexpected,
       onExecutionShutdown: unexpected,
+      store,
+      selectReconciliationExecutor: unexpected,
       awsEnabled: false,
       now: unexpected,
       id: unexpected,
@@ -2239,17 +2311,6 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const body = (await response.json()) as { error: string; dispatch: string };
     expect(body.dispatch).toBe("unconfirmed");
     expect(body.error).toContain("HTTP 403");
-    const duringPublicationGrace = await post(
-      entry.baseUrl,
-      "/api/delete-deployment",
-      deleteBody({
-        repo: "octo/todo",
-        environment: "dev",
-        application: "todo-app"
-      })
-    );
-    expect(duringPublicationGrace.status).toBe(409);
-    expect(harness.dispatches).toHaveLength(1);
   });
 
   it("reports a refused delete with rate-limit guidance rather than an uncertain dispatch", async () => {
@@ -3120,7 +3181,7 @@ function startDeploy(
       Awaited<ReturnType<DeploymentsDependencies["bindDelete"]>>,
       "execute" | "discover"
     > &
-      Pick<DeploymentsDependencies, "logError" | "scheduleDeleteLeaseRelease">;
+      Pick<DeploymentsDependencies, "logError">;
     delivery?: Pick<
       DeploymentRuntimePorts["delivery"],
       "sendRepair" | "sendNotice"
@@ -3236,6 +3297,9 @@ function startDeploy(
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
       readDeleteLogin: async () => "",
+      recoverAdmission: () => {
+        throw new Error("Unexpected recovery");
+      },
       bindDelete: async (login) => {
         const deletion = callbacks.deletion;
         if (login !== "fixture" || !deletion)
@@ -3288,11 +3352,6 @@ function startDeploy(
         }),
       deployListCache: createEnvironmentListingCache(),
       deployListTtlMs: 15000,
-      scheduleDeleteLeaseRelease: (release, delay) => {
-        if (!callbacks.deletion)
-          throw new Error("Unexpected deletion in the deploy harness");
-        callbacks.deletion.scheduleDeleteLeaseRelease(release, delay);
-      },
       activeDeploymentMutation: () => undefined,
       reserveDeploymentMutation: views.reserve,
       releaseDeploymentMutation: views.release,
@@ -4017,8 +4076,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           };
         },
         discover: async () => null,
-        logError: () => {},
-        scheduleDeleteLeaseRelease: (releaseLease) => releaseLease()
+        logError: () => {}
       }
     });
     const entry = await container!.getOrCreate("panel");
@@ -4076,8 +4134,6 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         dispatchedAt: 0
       }));
       const logError = vi.fn();
-      const scheduleDeleteLeaseRelease =
-        vi.fn<DeploymentsDependencies["scheduleDeleteLeaseRelease"]>();
       const h = startDeploy(
         {
           async run({ entry }) {
@@ -4093,7 +4149,6 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           deletion: {
             execute: dispatch,
             logError,
-            scheduleDeleteLeaseRelease,
             async discover() {
               findingRun.resolve();
               await finishDiscovery.promise;
@@ -4189,9 +4244,6 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         expect(logError).toHaveBeenCalledTimes(
           discovery === "throwing" ? 1 : 0
         );
-        expect(await deploy.handler(target)).toContain("in progress");
-        expect(scheduleDeleteLeaseRelease).toHaveBeenCalledOnce();
-        scheduleDeleteLeaseRelease.mock.calls[0][0]();
         await deploy.handler(target);
         await vi.waitFor(() =>
           expect(h.runtime.owner.hasActiveWork()).toBe(false)

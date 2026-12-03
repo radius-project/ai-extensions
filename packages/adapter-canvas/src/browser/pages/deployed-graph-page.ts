@@ -1,5 +1,6 @@
 import { optionalBrowserFunction, requireBrowserFunction } from "../globals.js";
 import { loadCleanupDetails } from "../deployment-cleanup.js";
+import { bindDeploymentAdmissionRecovery } from "../deployment-admission-recovery.js";
 import { asGraphController } from "../graph/surface.js";
 import { createGraphProgress } from "../graph/progress.js";
 import {
@@ -1041,6 +1042,13 @@ export function initializeDeployedGraphPage(
     });
   }
   if (envSelect) {
+    bindDeploymentAdmissionRecovery(context, entry, {
+      repo: page.repo,
+      environment: selectedEnvironment,
+      environmentControl: envSelect,
+      view: "deployed",
+      mutationNonce: page.mutationNonce
+    });
     entry.on(envSelect, "change", () => {
       cleanupGeneration++;
       refreshControls();
