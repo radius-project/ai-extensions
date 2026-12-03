@@ -42,6 +42,7 @@ export interface DeploymentAbandonmentDependencies {
     reservation: DeploymentAbandonmentReservation
   ): void;
   deploymentStatusBlocksMutation(status: unknown): boolean;
+  hasPendingAdmission(repo: string, environment: string): Promise<boolean>;
   resolveEnvDeployment(
     repo: string,
     environment: string,
@@ -71,6 +72,7 @@ const REQUIRED_DEPENDENCIES: readonly (keyof DeploymentAbandonmentDependencies)[
     "reserveDeploymentMutation",
     "releaseDeploymentMutation",
     "deploymentStatusBlocksMutation",
+    "hasPendingAdmission",
     "resolveEnvDeployment",
     "ghOrThrow",
     "invalidateDeployListCache"
@@ -243,6 +245,14 @@ export function createDeploymentAbandonmentService(
       try {
         let current: DeploymentRow | null;
         try {
+          if (await dependencies.hasPendingAdmission(repo, environment))
+            return {
+              status: 409,
+              body: {
+                error:
+                  "An earlier Radius deployment operation has not reached a verified terminal outcome. Check the pending deployment operation before stopping tracking."
+              }
+            };
           current = await dependencies.resolveEnvDeployment(
             repo,
             environment,

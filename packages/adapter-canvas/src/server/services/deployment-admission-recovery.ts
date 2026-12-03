@@ -32,7 +32,7 @@ function currentRepo(state: CanvasState, view: View): string | undefined {
 export function createDeploymentAdmissionRecovery(ports: {
   store: Store;
   readState(instanceId: string, view: View): CanvasState | undefined;
-  readLogin(): Promise<string>;
+  readLogin(workflow?: string): Promise<string>;
   selectExecutor(login: string): Promise<SelectedGhExecutor>;
   isShuttingDown(): boolean;
   id(): string;
@@ -82,16 +82,20 @@ export function createDeploymentAdmissionRecovery(ports: {
       };
     confirmations.delete(state);
 
-    const login = await ports.readLogin();
-    if (!login || (approval && login.toLowerCase() !== approval.account))
-      throw new Error(
-        "The selected GitHub account changed. Recheck deployment recovery."
-      );
-    const executor = await ports.selectExecutor(login);
-    if (executor.login.toLowerCase() !== login.toLowerCase())
-      throw new Error("Could not verify the selected GitHub account.");
-    const github = createSelectedDeleteGitHub(executor);
-    const { id } = await readDeleteRepository(repo, github.read);
+    const select = async (login: string) => {
+      if (!login)
+        throw new Error("Could not verify the selected GitHub account.");
+      const executor = await ports.selectExecutor(login);
+      if (executor.login.toLowerCase() !== login.toLowerCase())
+        throw new Error("Could not verify the selected GitHub account.");
+      return executor;
+    };
+    const lookupLogin = await ports.readLogin();
+    const lookupExecutor = await select(lookupLogin);
+    const { id } = await readDeleteRepository(
+      repo,
+      createSelectedDeleteGitHub(lookupExecutor).read
+    );
     const key = { host: "github.com", repositoryId: id, environment };
     const pending = await ports.store.read(key);
     assertCurrent();
@@ -122,11 +126,17 @@ export function createDeploymentAdmissionRecovery(ports: {
           error: "The operation changed. Recheck before confirming recovery."
         }
       };
-    const label = `${record.workflow ?? "delete-application.yml"} / ${record.correlation} / @${record.account}`;
+    const workflow = record.workflow ?? "delete-application.yml";
+    const label = `${workflow} / ${record.correlation} / @${record.account}`;
     const blocked = (reason: string) => ({
       status: approval ? 409 : 200,
       body: { message: `${label}: ${reason}` }
     });
+    const login = await ports.readLogin(workflow);
+    if (approval && login.toLowerCase() !== approval.account)
+      throw new Error(
+        "The selected GitHub account changed. Recheck deployment recovery."
+      );
     if (login.toLowerCase() !== record.account.toLowerCase())
       return blocked(`Select @${record.account} to recheck this reservation.`);
     if (phase === "preparing")
@@ -141,6 +151,18 @@ export function createDeploymentAdmissionRecovery(ports: {
         "Radius could not verify that the original process has stopped. Recheck after it finishes."
       );
 
+    const executor =
+      lookupLogin.toLowerCase() === login.toLowerCase() ?
+        lookupExecutor
+      : await select(login);
+    const github = createSelectedDeleteGitHub(executor);
+    if (
+      executor !== lookupExecutor &&
+      (await readDeleteRepository(repo, github.read)).id !== id
+    )
+      throw new Error(
+        "The GitHub repository changed. Recheck deployment recovery."
+      );
     const environmentData: unknown = await github.read(
       `/repos/${repo}/environments/${encodeURIComponent(environment)}`
     );
@@ -168,7 +190,7 @@ export function createDeploymentAdmissionRecovery(ports: {
           "No original run is visible, but a dispatch may have occurred. Ask your repository administrator to investigate using the correlation ID. Canvas cannot clear this reservation without terminal run evidence."
         : "GitHub could not verify a safe outcome. Recheck GitHub Actions."
       );
-    if ((await ports.readLogin()).toLowerCase() !== login.toLowerCase())
+    if ((await ports.readLogin(workflow)).toLowerCase() !== login.toLowerCase())
       throw new Error(
         "The selected GitHub account changed. Recheck deployment recovery."
       );

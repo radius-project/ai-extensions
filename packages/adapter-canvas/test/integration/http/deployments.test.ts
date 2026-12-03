@@ -263,6 +263,7 @@ function start(
     reserveDeploymentMutation,
     releaseDeploymentMutation,
     deploymentStatusBlocksMutation,
+    hasPendingAdmission: async () => false,
     resolveEnvDeployment,
     ghOrThrow,
     invalidateDeployListCache: (repo) => {
@@ -374,6 +375,9 @@ function start(
       },
       deployListCache: cache,
       deployListTtlMs: 15000,
+      scheduleDeleteLeaseRelease: (release, delay) => {
+        setTimeout(release, delay).unref();
+      },
       captureDeletedDeployment: views.captureDeletion,
       logError:
         callbacks.logError ??
@@ -2313,6 +2317,37 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(body.error).toContain("HTTP 403");
   });
 
+  it.each([false, true])(
+    "blocks stop tracking while a delete may still be unpublished (unconfirmed: %s)",
+    async (timedOut) => {
+      const harness = start();
+      harness.environments.push("dev");
+      if (timedOut) harness.timeOutDispatch();
+      const entry = await container!.getOrCreate("panel-a");
+      const target = {
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app"
+      };
+      const deletion = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody(target)
+      );
+      expect(deletion.status).toBe(timedOut ? 504 : 200);
+      harness.setDeploymentStatus("delete-failed");
+      const tracking = await post(
+        entry.baseUrl,
+        "/api/abandon-deployment",
+        JSON.stringify(target)
+      );
+      expect(tracking.status).toBe(409);
+      expect(
+        harness.ghApiCalls.some((args) => args.includes("state=inactive"))
+      ).toBe(false);
+    }
+  );
+
   it("reports a refused delete with rate-limit guidance rather than an uncertain dispatch", async () => {
     const harness = start();
     harness.environments.push("dev");
@@ -3181,7 +3216,7 @@ function startDeploy(
       Awaited<ReturnType<DeploymentsDependencies["bindDelete"]>>,
       "execute" | "discover"
     > &
-      Pick<DeploymentsDependencies, "logError">;
+      Pick<DeploymentsDependencies, "logError" | "scheduleDeleteLeaseRelease">;
     delivery?: Pick<
       DeploymentRuntimePorts["delivery"],
       "sendRepair" | "sendNotice"
@@ -3352,6 +3387,11 @@ function startDeploy(
         }),
       deployListCache: createEnvironmentListingCache(),
       deployListTtlMs: 15000,
+      scheduleDeleteLeaseRelease: (release, delay) => {
+        if (!callbacks.deletion)
+          throw new Error("Unexpected deletion in the deploy harness");
+        callbacks.deletion.scheduleDeleteLeaseRelease(release, delay);
+      },
       activeDeploymentMutation: () => undefined,
       reserveDeploymentMutation: views.reserve,
       releaseDeploymentMutation: views.release,
@@ -4076,7 +4116,8 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           };
         },
         discover: async () => null,
-        logError: () => {}
+        logError: () => {},
+        scheduleDeleteLeaseRelease: (releaseLease) => releaseLease()
       }
     });
     const entry = await container!.getOrCreate("panel");
@@ -4134,6 +4175,8 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         dispatchedAt: 0
       }));
       const logError = vi.fn();
+      const scheduleDeleteLeaseRelease =
+        vi.fn<DeploymentsDependencies["scheduleDeleteLeaseRelease"]>();
       const h = startDeploy(
         {
           async run({ entry }) {
@@ -4149,6 +4192,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           deletion: {
             execute: dispatch,
             logError,
+            scheduleDeleteLeaseRelease,
             async discover() {
               findingRun.resolve();
               await finishDiscovery.promise;
@@ -4244,6 +4288,9 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         expect(logError).toHaveBeenCalledTimes(
           discovery === "throwing" ? 1 : 0
         );
+        expect(await deploy.handler(target)).toContain("in progress");
+        expect(scheduleDeleteLeaseRelease).toHaveBeenCalledOnce();
+        scheduleDeleteLeaseRelease.mock.calls[0][0]();
         await deploy.handler(target);
         await vi.waitFor(() =>
           expect(h.runtime.owner.hasActiveWork()).toBe(false)

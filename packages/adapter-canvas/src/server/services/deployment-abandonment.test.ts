@@ -44,6 +44,7 @@ function dependencies(
     releaseDeploymentMutation: () => {},
     deploymentStatusBlocksMutation: (status) =>
       status === "pending" || status === "in_progress" || status === "deleting",
+    hasPendingAdmission: async () => false,
     resolveEnvDeployment: () => Promise.resolve(row("delete-failed")),
     ghOrThrow: () => Promise.resolve(""),
     invalidateDeployListCache: () => {},
@@ -62,6 +63,21 @@ function abandon(
 }
 
 describe("createDeploymentAbandonmentService", () => {
+  it("does not resolve or mark tracking when durable admission is pending", async () => {
+    const resolveEnvDeployment = vi.fn(async () => row("delete-failed"));
+    const ghOrThrow = vi.fn(async () => "");
+    const releaseDeploymentMutation = vi.fn();
+    const response = await abandon({
+      hasPendingAdmission: async () => true,
+      resolveEnvDeployment,
+      ghOrThrow,
+      releaseDeploymentMutation
+    });
+    expect(response.status).toBe(409);
+    expect(resolveEnvDeployment).not.toHaveBeenCalled();
+    expect(ghOrThrow).not.toHaveBeenCalled();
+    expect(releaseDeploymentMutation).toHaveBeenCalledOnce();
+  });
   describe.each(["pending", "deleting"])(
     "active %s without recovery",
     (status) => {

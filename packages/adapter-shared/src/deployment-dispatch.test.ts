@@ -1533,7 +1533,7 @@ describe("deploy dispatch rad commands and secrets", () => {
           secret: { dbPassword: "generated" }
         }),
         guardedDispatch: async ({ prepare }) => {
-          const preDispatchError = await prepare?.(writeSecret);
+          const preDispatchError = await prepare?.(writeSecret, gh.runGh);
           if (!preDispatchError) throw new Error("Missing secret read error");
           return { preDispatchError };
         }
@@ -1631,11 +1631,18 @@ describe("deploy dispatch rad commands and secrets", () => {
         OK,
         { code: 1, stderr: "  forbidden  ", stdout: "" }
       ]);
+      const selected = recordingGh([
+        OK,
+        { code: 1, stderr: "  forbidden  ", stdout: "" }
+      ]);
       const guardedDispatch = vi.fn<
         NonNullable<DeployDispatchDependencies["guardedDispatch"]>
       >(async ({ prepare }) => {
         expect(gh.calls).toEqual([]);
-        const preDispatchError = await prepare?.((invoke) => invoke());
+        const preDispatchError = await prepare?.(
+          selected.runGhWithStdin,
+          selected.runGh
+        );
         if (!preDispatchError)
           throw new Error("Expected secret preflight to refuse.");
         return { preDispatchError };
@@ -1658,12 +1665,14 @@ describe("deploy dispatch rad commands and secrets", () => {
       });
       expect(state.deployStatus).toBe("failed");
       expect(guardedDispatch).toHaveBeenCalledTimes(guarded ? 1 : 0);
+      expect(
+        (guarded ? selected : gh).calls.map(({ args }) => args[0])
+      ).toEqual(["api", "secret"]);
+      expect((guarded ? gh : selected).calls).toEqual([]);
       expect(state.deployError).toContain(
         'Could not provision RADIUS_DEPLOY_PARAMS on environment "production": forbidden'
       );
       expect(state.deployError).toContain("so it was not started");
-      // The failure is recorded, but the dispatch itself never happens.
-      expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
       expect(logs.some((line) => line.startsWith("❌"))).toBe(true);
     }
   );

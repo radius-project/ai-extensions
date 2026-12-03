@@ -291,7 +291,11 @@ import { createLivenessSourceRoutes } from "./server/routes/liveness-source.js";
 import { createDeploymentsRoutes } from "./server/routes/deployments.js";
 import { createApplicationDeleteBinding } from "./server/services/application-delete-binding.js";
 import { createDeploymentAdmissionRecovery } from "./server/services/deployment-admission-recovery.js";
-import { createCanvasDeleteAdmissionStore } from "./server/services/guarded-application-delete.js";
+import {
+  createCanvasDeleteAdmissionStore,
+  readDeleteRepository,
+  reconcilePendingDeployment
+} from "./server/services/guarded-application-delete.js";
 import {
   createOperationsStatusRoutes,
   type OperationActionDependencies
@@ -5808,7 +5812,12 @@ export function createProductionCanvasServerRuntime(
         const page = view === "deployments" ? "deploying" : "deployed";
         return entry?.page === page ? entry.state : undefined;
       },
-      readLogin: readDeleteLogin,
+      readLogin: async (workflow) => {
+        const identity = await getGitHubIdentity({ fresh: true });
+        return workflow === DEPLOY_WORKFLOW_FILE ?
+            identity.actingLogin
+          : identity.displayLogin;
+      },
       selectExecutor: createSelectedGhExecutor,
       isShuttingDown: () =>
         executionOwner.isShuttingDown() ||
@@ -5860,6 +5869,9 @@ export function createProductionCanvasServerRuntime(
     },
     get deployListTtlMs() {
       return DEPLOY_LIST_TTL_MS;
+    },
+    scheduleDeleteLeaseRelease: (release, delay) => {
+      setTimeout(release, delay).unref();
     },
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: (state, reservation) =>
@@ -6622,6 +6634,18 @@ export function createProductionCanvasServerRuntime(
       deploymentViews.reserve(state, reservation),
     releaseDeploymentMutation: deploymentViews.release,
     deploymentStatusBlocksMutation,
+    hasPendingAdmission: async (repo, environment) => {
+      const { id } = await readDeleteRepository(repo, async (path) =>
+        JSON.parse(await ghOrThrow(["api", path], 12000, cliExecPort))
+      );
+      return !(await reconcilePendingDeployment(
+        deleteAdmissionStore,
+        repo,
+        id,
+        environment,
+        createSelectedGhExecutor
+      ));
+    },
     resolveEnvDeployment: (repo, environment, application) =>
       resolveEnvDeployment(repo, environment, application, cliExecPort),
     ghOrThrow: (args) => ghOrThrow(args, 12000, cliExecPort),

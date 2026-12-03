@@ -36,6 +36,7 @@ describe("Canvas deployment admission recovery", () => {
     const state: CanvasState = { contextRepo: target.repo };
     const remote = {
       account: record.account,
+      displayAccount: "",
       count: 0,
       attempt: 1,
       latestStatus: "completed",
@@ -90,34 +91,65 @@ describe("Canvas deployment admission recovery", () => {
       } else throw new Error(`Unexpected API request: ${path}`);
       return { code: 0, stdout: JSON.stringify(payload), stderr: "" };
     });
+    const selectExecutor = vi.fn<
+      Parameters<typeof createDeploymentAdmissionRecovery>[0]["selectExecutor"]
+    >(async (login) => ({
+      login: remote.executorLogin || login,
+      credentialSource: "injected",
+      scopes: [],
+      requiresKeyringSwitch: false,
+      run,
+      runOrThrow: () => {
+        throw new Error("Unexpected executor operation");
+      },
+      verifyIdentity: () => {
+        throw new Error("Unexpected executor operation");
+      },
+      packageCredentials: () => {
+        throw new Error("Unexpected executor operation");
+      },
+      redact: (value) => value,
+      errorMessage: String
+    }));
     const recover = createDeploymentAdmissionRecovery({
       store,
       readState: (id) => (id === input.instanceId ? state : undefined),
-      readLogin: async () => remote.account,
-      selectExecutor: async (login) => ({
-        login: remote.executorLogin || login,
-        credentialSource: "injected",
-        scopes: [],
-        requiresKeyringSwitch: false,
-        run,
-        runOrThrow: () => {
-          throw new Error("Unexpected executor operation");
-        },
-        verifyIdentity: () => {
-          throw new Error("Unexpected executor operation");
-        },
-        packageCredentials: () => {
-          throw new Error("Unexpected executor operation");
-        },
-        redact: (value) => value,
-        errorMessage: String
-      }),
+      readLogin: async (workflow) =>
+        workflow === record.workflow ?
+          remote.account
+        : remote.displayAccount || remote.account,
+      selectExecutor,
       isShuttingDown: () => remote.shuttingDown,
       now: () => remote.now,
       id: randomUUID
     });
-    return { store, recover, remote, run, state };
+    return { store, recover, remote, run, state, selectExecutor };
   }
+
+  it("verifies and clears with the deploy acting account even when the display account differs", async () => {
+    const { store, recover, remote, selectExecutor } = fixture();
+    remote.displayAccount = "display-user";
+    const lease = await store.owner.bind();
+    try {
+      expect(await store.acquire(key, record, lease.nonce)).not.toBeNull();
+    } finally {
+      await lease.close();
+    }
+    const preview = await recover(input);
+    const token = "token" in preview.body ? preview.body.token : undefined;
+    expect(token).toBeTypeOf("string");
+    const result = await recover({ ...input, token });
+    expect(result.body).toEqual({
+      message: "Reservation cleared. Radius did not dispatch any workflow."
+    });
+    expect(selectExecutor.mock.calls.flat()).toEqual([
+      "display-user",
+      record.account,
+      "display-user",
+      record.account
+    ]);
+    expect(await store.read(key)).toBeNull();
+  });
 
   it.skipIf(process.platform !== "linux").each([false, true])(
     "uses persisted reboot evidence when the owner socket and close marker are gone (prior boot: %s)",

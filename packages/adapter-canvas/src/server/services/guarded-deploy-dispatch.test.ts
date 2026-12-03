@@ -1,10 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  createDeploymentAdmissionStore,
-  type DeploySecretWrite
-} from "@radius-project/adapter-shared";
+import { createDeploymentAdmissionStore } from "@radius-project/adapter-shared";
 import { expect, it, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
 import { createGuardedDeployDispatch } from "./guarded-deploy-dispatch.js";
@@ -82,28 +79,31 @@ it.each([
   let sends = 0;
   let secretInvocations = 0;
   let cancelled = false;
-  const prepare = vi.fn(async (writeSecret: DeploySecretWrite) => {
+  let activeLogin = "requester";
+  type Prepare = NonNullable<
+    Parameters<ReturnType<typeof createGuardedDeployDispatch>>[0]["prepare"]
+  >;
+  const prepare = vi.fn<Prepare>(async (writeSecret, readSecret) => {
     expect((await otherProcess.read(key))?.record.correlation).toBe("dep-test");
     const contender = createGuardedDeployDispatch(otherProcess, accounts);
     await expect(contender(request)).rejects.toThrow("already reserved");
     expect(await otherProcess.read(key)).toMatchObject({ phase: "reserved" });
-    if (scenario === "secret read failed") return "Secret listing unavailable";
-    await writeSecret(async () => {
-      secretInvocations++;
-      if (scenario === "cancelled during secret provisioning")
-        throw new Error("Cancelled during preparation");
-      return {
-        code: scenario === "secret provisioning failed" ? 1 : 0,
-        timedOut: scenario === "secret write timed out",
-        stdout: "",
-        stderr: ""
-      };
-    });
+    activeLogin = "other-active-user";
+    if (
+      (await readSecret(["api", `${base}/environments/dev/secrets`])).code !== 0
+    )
+      return "Secret listing unavailable";
+    await writeSecret(
+      ["secret", "set", "RADIUS_DEPLOY_PARAMS"],
+      '{"db":"fixture"}'
+    );
     if (scenario === "secret provisioning failed")
       return "Secret write refused";
-    if (scenario === "secret read-back failed after accepted write")
-      return "Secret read-back unavailable";
     if (scenario === "secret write timed out") return "Secret write timed out";
+    if (
+      (await readSecret(["api", `${base}/environments/dev/secrets`])).code !== 0
+    )
+      return "Secret read-back unavailable";
     return null;
   });
   const run: SelectedGhExecutor["run"] = async (args, options) => {
@@ -145,6 +145,39 @@ it.each([
             scenario === "active remote deployment" ? "in_progress" : "success"
         }
       ];
+    } else if (args[1] === `${base}/environments/dev/secrets`) {
+      options?.beforeExecute?.();
+      expect(activeLogin).toBe("other-active-user");
+      expect((await store.read(key))?.record.account).toBe("requester");
+      return {
+        code:
+          (
+            scenario === "secret read failed" ||
+            (scenario === "secret read-back failed after accepted write" &&
+              secretInvocations > 0)
+          ) ?
+            1
+          : 0,
+        stdout: "",
+        stderr: ""
+      };
+    } else if (args[0] === "secret") {
+      options?.beforeExecute?.();
+      secretInvocations++;
+      expect(activeLogin).toBe("other-active-user");
+      expect(await store.read(key)).toMatchObject({
+        phase: "preparing",
+        record: { account: "requester" }
+      });
+      expect(options?.stdin).toBe('{"db":"fixture"}');
+      if (scenario === "cancelled during secret provisioning")
+        throw new Error("Cancelled during preparation");
+      return {
+        code: scenario === "secret provisioning failed" ? 1 : 0,
+        timedOut: scenario === "secret write timed out",
+        stdout: "",
+        stderr: ""
+      };
     } else if (
       args.includes(`${base}/actions/workflows/${workflow}/dispatches`)
     ) {
@@ -189,7 +222,7 @@ it.each([
     errorMessage: String
   };
   const accounts = {
-    readActingLogin: async () => "requester",
+    readActingLogin: async () => activeLogin,
     createExecutor: async (login: string) => {
       expect(login).toBe(executor.login);
       return executor;
@@ -310,6 +343,7 @@ it.each([
         expect(result.timedOut).toBe(true);
     }
     expect(finalReads).toBe(1);
+    activeLogin = "requester";
     if (
       scenario === "accepted" ||
       scenario === "no prior deployment" ||

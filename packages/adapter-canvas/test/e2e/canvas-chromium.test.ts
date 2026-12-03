@@ -1455,7 +1455,7 @@ test.describe("Radius Canvas in Chromium", () => {
       {
         correlation: "dep-recovery-journey",
         application: "radius-app",
-        account: "acting-user",
+        account: "repo-user",
         startedAt,
         environment,
         workflow: "run-rad-commands.yml"
@@ -1547,7 +1547,15 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(check).toBeFocused();
     await expect(confirm).toBeHidden();
     expect(await store.read(key)).toBeNull();
-    expect(workflowDispatches(await canvas.cliCalls())).toHaveLength(0);
+    expect(
+      (await canvas.cliCalls()).filter(
+        ({ tool, args }) =>
+          tool === "gh" &&
+          ((args[0] === "workflow" && args[1] === "run") ||
+            (args[0] === "secret" && args[1] === "set") ||
+            args.some((arg) => arg.endsWith("/dispatches")))
+      )
+    ).toEqual([]);
   });
 
   test("unknown deployment identity stays visible with disabled destructive controls @safety", async ({

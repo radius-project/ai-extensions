@@ -100,20 +100,34 @@ export function createGuardedDeployDispatch(
         }
         assertCurrent();
         if (request.prepare) {
-          const preDispatchError = await request.prepare(async (invoke) => {
-            assertCurrent();
-            if (!(await store.arm(key, pending.nonce, "reserved", "preparing")))
-              throw new Error(
-                "The deploy reservation changed before secret preparation."
-              );
-            phase = "preparing";
-            assertCurrent();
-            secretWriteUncertain = true;
-            const result = await invoke();
-            if (result.code === 0 && !result.timedOut)
-              secretWriteUncertain = false;
-            return result;
-          });
+          const preDispatchError = await request.prepare(
+            async (args, stdin) => {
+              assertCurrent();
+              if (
+                !(await store.arm(key, pending.nonce, "reserved", "preparing"))
+              )
+                throw new Error(
+                  "The deploy reservation changed before secret preparation."
+                );
+              phase = "preparing";
+              const result = await executor.run(args, {
+                stdin,
+                timeout: 20000,
+                beforeExecute: () => {
+                  assertCurrent();
+                  secretWriteUncertain = true;
+                }
+              });
+              if (result.code === 0 && !result.timedOut)
+                secretWriteUncertain = false;
+              return result;
+            },
+            (args) =>
+              executor.run(args, {
+                timeout: 15000,
+                beforeExecute: assertCurrent
+              })
+          );
           if (preDispatchError !== null) {
             if (!secretWriteUncertain) {
               mayStillBeReserved = !(await store.release(

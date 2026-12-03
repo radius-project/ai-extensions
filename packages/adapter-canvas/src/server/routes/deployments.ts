@@ -138,6 +138,7 @@ export interface DeploymentsDependencies {
   logError(message: string): void;
   deployListCache: DeployListCache;
   deployListTtlMs: number;
+  scheduleDeleteLeaseRelease(callback: () => void, delayMs: number): void;
   // Destructive-dispatch seams. Every one is a specific named function rather
   // than a bag of capabilities, so the blast radius of this family stays
   // readable at the composition root.
@@ -679,6 +680,12 @@ export async function handleDeleteDeployment(
     reservation = null;
     reservationOwner = null;
   };
+  const retainPublicationGrace = () => {
+    dependencies.scheduleDeleteLeaseRelease(
+      releaseReservation,
+      dependencies.deployListTtlMs * 2
+    );
+  };
   try {
     const data = JSON.parse(body || "{}");
     // `||` here is equivalent to `??`: every falsy value fails the `!repo`
@@ -820,14 +827,13 @@ export async function handleDeleteDeployment(
             ).slice(0, 2000)
         );
       }
+      retainPublicationGrace();
       if (!runId) {
-        releaseReservation();
         respond(504, { dispatch: "unconfirmed", error: execution.error });
         return;
       }
       dependencies.deployListCache.invalidate(repo);
       invalidateDeletedDeployment();
-      releaseReservation();
       respond(200, {
         success: true,
         runUrl: `https://github.com/${repo}/actions/runs/${runId}`,
@@ -854,7 +860,7 @@ export async function handleDeleteDeployment(
           ).slice(0, 2000)
       );
     }
-    releaseReservation();
+    retainPublicationGrace();
     respond(200, { success: true, runUrl, forced: force });
   } catch (e) {
     releaseReservation();
