@@ -46,10 +46,7 @@ import {
 } from "./deployment-workspace.js";
 import { resolveDeployParams } from "./deployment-parameters.js";
 import { createWorkflowObservationScope } from "./workflow-observation-scope.js";
-import {
-  createDeployDispatchService,
-  type DeployDispatchDependencies
-} from "./deployment-dispatch.js";
+import { createDeployDispatchService } from "./deployment-dispatch.js";
 import { createDeployMonitorService } from "./deployment-monitor.js";
 import { createDeployOutcomeService } from "./deployment-outcome.js";
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
@@ -65,8 +62,6 @@ export interface ProductionDeploymentPorts {
   now(): number;
   id(): string;
   sleep(milliseconds: number): Promise<void>;
-  beforeDeploymentLookup?(repo: string, environment: string): Promise<void>;
-  guardedDispatch?: DeployDispatchDependencies["guardedDispatch"];
   delivery?: Pick<
     DeploymentRuntimePorts["delivery"],
     "sendRepair" | "sendNotice"
@@ -165,10 +160,7 @@ export function createProductionDeploymentRuntime(
         );
       return branch;
     },
-    resolveDeployment: async (repo, environment, application) => {
-      await ports.beforeDeploymentLookup?.(repo, environment);
-      return lookup.resolveEnvDeployment(repo, environment, application);
-    },
+    resolveDeployment: lookup.resolveEnvDeployment,
     statusBlocksMutation: deploymentStatusBlocksMutation,
     delivery: {
       ...ports.delivery,
@@ -187,7 +179,6 @@ export function createProductionDeploymentRuntime(
       });
       const dispatch = createDeployDispatchService({
         id: ports.id,
-        guardedDispatch: ports.guardedDispatch,
         ghCommandPresentation: ports.ghCommandPresentation,
         deployWorkflowFile: DEPLOY_DISPATCHER_FILE,
         deployWorkflowFiles: workflows.files,

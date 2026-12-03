@@ -86,9 +86,6 @@ function dependencies(
 ): DeploymentsDependencies {
   const { probeDeleteConflict, ...routeOverrides } = overrides;
   return {
-    recoverAdmission: () => {
-      throw new Error("Unexpected recovery");
-    },
     readDeleteLogin: async () => "",
     bindDelete: async () => ({
       resolveDeployment: (target) => {
@@ -273,8 +270,7 @@ describe("deployments routes (SU-06)", () => {
       "POST /api/deploy",
       "POST /api/deploy-reset",
       "POST /api/delete-deployment",
-      "POST /api/abandon-deployment",
-      "POST /api/deployment-admission-recovery"
+      "POST /api/abandon-deployment"
     ]);
   });
 

@@ -192,7 +192,6 @@ describe("compiled page entry API contracts", () => {
         "/api/list-deployments",
         "/api/deploy",
         "/api/deployment-cleanup-details",
-        "/api/deployment-admission-recovery",
         "/api/delete-conflict",
         "/api/delete-deployment",
         "/api/deploy-status",
@@ -549,7 +548,6 @@ describe("compiled graph page network contracts", () => {
       [
         "/api/deploy",
         "/api/deployment-cleanup-details",
-        "/api/deployment-admission-recovery",
         "/api/delete-conflict",
         "/api/list-deployments",
         "/api/deployed-graph",

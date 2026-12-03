@@ -40,10 +40,6 @@ import {
   parseWorkflowProtection
 } from "@radius-project/core";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
-import {
-  createDeploymentAdmissionStore,
-  deploymentAdmissionRunTitle
-} from "@radius-project/adapter-shared";
 import { COMMAND_RUN_LABEL } from "../../src/browser/command-action.js";
 import { AWS_SUBNET_NOTE } from "../../src/browser/environment/aws-infrastructure.js";
 import {
@@ -1439,117 +1435,6 @@ test.describe("Radius Canvas in Chromium", () => {
     await seed(canvas);
   });
 
-  test("recovers a stopped Canvas reservation with fresh evidence and no replay @safety", async ({
-    page,
-    canvas
-  }) => {
-    const environment = "fixture-environment";
-    const key = { host: "github.com", repositoryId: 123, environment };
-    const store = createDeploymentAdmissionStore(
-      path.join(canvas.rootDir, "delete-admissions")
-    );
-    const owner = await store.owner.bind();
-    const startedAt = Date.now();
-    const pending = await store.acquire(
-      key,
-      {
-        correlation: "dep-recovery-journey",
-        application: "radius-app",
-        account: "acting-user",
-        startedAt,
-        environment,
-        workflow: "run-rad-commands.yml"
-      },
-      owner.nonce
-    );
-    if (!pending) {
-      await owner.close();
-      throw new Error("Missing test admission.");
-    }
-    const created = new Date(
-      Math.floor((startedAt - 600000) / 1000) * 1000
-    ).toISOString();
-    const scenario = defaultFakeCliScenario();
-    const listing = {
-      tool: "gh" as const,
-      args: [
-        "api",
-        `/repos/${REPOSITORY}/actions/workflows/run-rad-commands.yml/runs?event=workflow_dispatch&created=${encodeURIComponent(`>=${created}`)}&per_page=100`,
-        "--paginate",
-        "--slurp"
-      ],
-      stdout: JSON.stringify([{ total_count: 1, workflow_runs: [] }])
-    };
-    scenario.commands.unshift(listing, {
-      tool: "gh",
-      args: ["api", `/repos/${REPOSITORY}/environments/${environment}`],
-      stdout: JSON.stringify({ name: environment })
-    });
-    await canvas.setScenario(scenario);
-    const check = page.getByRole("button", {
-      name: "Check pending deployment operation"
-    });
-    const confirm = page.getByRole("button", {
-      name: "Clear local reservation"
-    });
-    const status = page.locator("#admission-recovery-status");
-    try {
-      await gotoCanvas(page, canvas, "deploying");
-      await page.locator("#deploy-env-select").selectOption(environment);
-      await check.focus();
-      await page.keyboard.press("Enter");
-      await expect(status).toContainText("could not verify");
-      await expect(confirm).toBeHidden();
-    } finally {
-      await owner.close();
-    }
-    await check.press("Enter");
-    await expect(status).toContainText("could not verify recovery");
-    await expect(confirm).toBeHidden();
-    expect(await store.read(key)).toMatchObject({ phase: "reserved" });
-
-    listing.stdout = JSON.stringify([{ total_count: 0, workflow_runs: [] }]);
-    await canvas.setScenario(scenario);
-    await gotoCanvas(page, canvas, "deployed");
-    await page.locator("#deployed-env-select").selectOption(environment);
-    await check.focus();
-    await page.keyboard.press("Enter");
-    await expect(status).toContainText("dep-recovery-journey");
-    await expect(confirm).toBeVisible();
-    await expect(status).toHaveCSS("margin-top", "8px");
-    const buttonStyle = (button: HTMLElement | SVGElement) => {
-      const style = getComputedStyle(button);
-      return [
-        style.backgroundColor,
-        style.color,
-        style.borderRadius,
-        style.padding,
-        style.fontWeight
-      ];
-    };
-    expect(await confirm.evaluate(buttonStyle)).toEqual(
-      await check.evaluate(buttonStyle)
-    );
-    await expect(check).toHaveCSS("outline-offset", "4px");
-    await expect(confirm).toHaveCSS("outline-width", "2px");
-    await expect(confirm).toHaveCSS("outline-offset", "2px");
-    expect(
-      (await new AxeBuilder({ page }).include("#admission-recovery").analyze())
-        .violations
-    ).toEqual([]);
-    await page.keyboard.press("Tab");
-    await expect(confirm).toBeFocused();
-    await expect(check).toHaveCSS("outline-width", "2px");
-    await expect(check).toHaveCSS("outline-offset", "2px");
-    await expect(confirm).toHaveCSS("outline-offset", "4px");
-    await page.keyboard.press("Enter");
-    await expect(status).toContainText("Reservation cleared");
-    await expect(check).toBeFocused();
-    await expect(confirm).toBeHidden();
-    expect(await store.read(key)).toBeNull();
-    expect(workflowDispatches(await canvas.cliCalls())).toHaveLength(0);
-  });
-
   test("unknown deployment identity stays visible with disabled destructive controls @safety", async ({
     page,
     canvas
@@ -2835,65 +2720,7 @@ test.describe("Radius Canvas in Chromium", () => {
         )
       ).toBe(true);
 
-      const admission = await createDeploymentAdmissionStore(
-        path.join(canvas.rootDir, "delete-admissions")
-      ).read({ host: "github.com", repositoryId: 123, environment });
-      if (!admission)
-        throw new Error("Deploy did not retain its admission record.");
-      expect(admission.record).toMatchObject({
-        account: "repo-user",
-        workflow: "run-rad-commands.yml",
-        correlation
-      });
-      const created = new Date(
-        Math.floor((admission.record.startedAt - 600000) / 1000) * 1000
-      ).toISOString();
-      const title = deploymentAdmissionRunTitle(
-        "run-rad-commands.yml",
-        admission.record
-      );
-      const originalRun = {
-        id: runId,
-        repository: { id: 123, full_name: REPOSITORY },
-        run_attempt: 1,
-        event: "workflow_dispatch",
-        path: ".github/workflows/run-rad-commands.yml",
-        display_title: title,
-        status: "completed",
-        conclusion: "failure"
-      };
       scenario.commands.unshift(
-        {
-          ...command(
-            [
-              "api",
-              `/repos/${REPOSITORY}/actions/workflows/run-rad-commands.yml/runs?event=workflow_dispatch&created=${encodeURIComponent(`>=${created}`)}&per_page=100`,
-              "--paginate",
-              "--slurp"
-            ],
-            JSON.stringify([
-              {
-                total_count: 1,
-                workflow_runs: [{ id: runId, display_title: title }]
-              }
-            ])
-          ),
-          env: { GH_TOKEN: "fixture-repo-token" }
-        },
-        {
-          ...read(`/repos/${REPOSITORY}/actions/runs/${runId}`, {
-            ...originalRun,
-            run_attempt: launch === "explicit" ? 2 : 1
-          }),
-          env: { GH_TOKEN: "fixture-repo-token" }
-        },
-        {
-          ...read(
-            `/repos/${REPOSITORY}/actions/runs/${runId}/attempts/1`,
-            originalRun
-          ),
-          env: { GH_TOKEN: "fixture-repo-token" }
-        },
         included(
           `/repos/${REPOSITORY}/actions/runs/104/artifacts?per_page=100`,
           {

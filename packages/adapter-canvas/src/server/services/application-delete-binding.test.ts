@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDeploymentAdmissionStore } from "@radius-project/adapter-shared";
 import { describe, expect, it, vi } from "vitest";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import type { SelectedGhExecutor } from "../../gh.js";
@@ -162,10 +161,6 @@ async function fixture(
       return unsubscribe;
     },
     resolveDeploymentWith: () => async () => row,
-    store: createDeploymentAdmissionStore(root),
-    selectReconciliationExecutor: async () => {
-      throw new Error("Unexpected reconciliation");
-    },
     awsEnabled: false,
     now: () => 1800000000000,
     id: () => "fixture",

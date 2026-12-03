@@ -126,11 +126,3 @@ export {
   matchesApplicationDeleteWorkflow,
   resolveApplicationDeleteRevision
 } from "./application-delete-revision.js";
-export { createDeploymentAdmissionStore } from "./deployment-admission-store.js";
-export { createDurableDeploymentAdmissionStore } from "./durable-deployment-admission-store.js";
-export {
-  reconcileDeploymentAdmission,
-  observeDeploymentAdmission,
-  deploymentAdmissionRunTitle,
-  exactTerminalDeploymentRun
-} from "./deployment-admission-reconciliation.js";

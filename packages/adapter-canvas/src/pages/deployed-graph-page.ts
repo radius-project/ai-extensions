@@ -4,7 +4,6 @@ import { pageShell } from "./shell.js";
 import { graphHeader, graphHeaderClose } from "./graph-header.js";
 import {
   ABANDON_DEPLOYMENT_DIALOG_HTML,
-  DEPLOYMENT_ADMISSION_RECOVERY_HTML,
   DELETE_DEPLOYMENT_DIALOG_HTML
 } from "./fragments.js";
 import { confirmDialogMarkup } from "./environment/confirm-dialog.js";
@@ -46,7 +45,6 @@ ${graphHeader("deployed")}
   <button id="deployed-stop-tracking-btn" class="rad-btn rad-btn--secondary" style="display:none; margin:0;" disabled>Stop tracking deployment</button>
 </div>
 <div id="deployed-inline-status" role="status" aria-live="polite" style="display:none; margin:0 0 14px; padding:10px 12px; border-radius:8px; font-size:13px;"></div>
-${DEPLOYMENT_ADMISSION_RECOVERY_HTML}
 <div class="rad-card" style="margin:0;">
   <div id="deployed-graph-label" style="font-size:15px; font-weight:600; color:var(--rad-text); margin-bottom:12px; line-height:1.5; white-space:pre-line;"></div>
   <div id="deployed-mode-note" style="display:none; font-size:12px; color:var(--rad-text-secondary); margin-bottom:12px;"></div>

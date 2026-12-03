@@ -8,7 +8,6 @@ import { DEPLOYING_PAGE_STATE_ID } from "./browser-state-ids.js";
 import { pageShell } from "./shell.js";
 import {
   ABANDON_DEPLOYMENT_DIALOG_HTML,
-  DEPLOYMENT_ADMISSION_RECOVERY_HTML,
   DELETE_DEPLOYMENT_DIALOG_HTML
 } from "./fragments.js";
 import { confirmDialogMarkup } from "./environment/confirm-dialog.js";
@@ -62,7 +61,6 @@ function deployLandingView(state: CanvasState): string {
 </div>
 
 <div id="deploy-inline-status" class="rad-inline" role="status" aria-live="polite" style="display:none; margin:0 0 14px; padding:10px 14px; border-radius:8px; font-size:14px;"></div>
-${DEPLOYMENT_ADMISSION_RECOVERY_HTML}
 
 <div class="rad-table-wrap">
   <table class="rad-table">

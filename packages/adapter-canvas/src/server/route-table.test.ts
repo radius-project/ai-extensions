@@ -121,9 +121,6 @@ const productionHandlers = {
     repoMatchesWorkspace: () => false
   }),
   ...createDeploymentsRoutes({
-    recoverAdmission: () => {
-      throw new Error("Unexpected recovery");
-    },
     readDeleteLogin: async () => "fixture",
     bindDelete: () => {
       throw new Error("Unexpected deletion");
@@ -481,7 +478,6 @@ describe("server route ownership boundary", () => {
       "POST /api/bypass-verification",
       "POST /api/operations",
       "POST /api/abandon-deployment",
-      "POST /api/deployment-admission-recovery",
       "POST /api/deployment-cleanup-details",
       "POST /api/deploy/repair-aws-trust",
       "POST /api/operations/:operationId/resume/:code",

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   buildFederatedCredentialListArgs,
   createDeployDispatchService,
@@ -1516,40 +1516,6 @@ describe("deploy dispatch rad commands and secrets", () => {
     ]);
   });
 
-  it.each([
-    { code: 1, stderr: "HTTP 403", stdout: "" },
-    { code: 0, timedOut: true, stderr: "", stdout: "" }
-  ])("does not arm a secret write when listing fails (%o)", async (failure) => {
-    const { input, state } = request();
-    const writeSecret = vi.fn(async () => OK);
-    const gh = recordingGh([failure]);
-    const service = createDeployDispatchService(
-      dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
-        appParams: () => [SECRET_PARAM],
-        partitionParams: () => ({
-          public: {},
-          secret: { dbPassword: "generated" }
-        }),
-        guardedDispatch: async ({ prepare }) => {
-          const preDispatchError = await prepare?.(writeSecret);
-          if (!preDispatchError) throw new Error("Missing secret read error");
-          return { preDispatchError };
-        }
-      })
-    );
-
-    expect(await service.prepareAndDispatch(input)).toEqual({
-      dispatched: false
-    });
-    expect(state.deployError).toContain(
-      "Could not verify the environment's deployment secret"
-    );
-    expect(writeSecret).not.toHaveBeenCalled();
-    expect(gh.calls).toHaveLength(1);
-  });
-
   it("provisions the secret when the environment has none", async () => {
     const { input, logs } = request();
     const gh = recordingGh([
@@ -1623,50 +1589,36 @@ describe("deploy dispatch rad commands and secrets", () => {
     );
   });
 
-  it.each([false, true])(
-    "refuses to start a run whose secret write failed (guarded: %s)",
-    async (guarded) => {
-      const { input, state, logs } = request();
-      const gh = recordingGh([
-        OK,
-        { code: 1, stderr: "  forbidden  ", stdout: "" }
-      ]);
-      const guardedDispatch = vi.fn<
-        NonNullable<DeployDispatchDependencies["guardedDispatch"]>
-      >(async ({ prepare }) => {
-        expect(gh.calls).toEqual([]);
-        const preDispatchError = await prepare?.((invoke) => invoke());
-        if (!preDispatchError)
-          throw new Error("Expected secret preflight to refuse.");
-        return { preDispatchError };
-      });
-      const service = createDeployDispatchService(
-        dependencies({
-          ...gh,
-          ...(guarded ? { guardedDispatch } : {}),
-          fetchFileForSelection: () => Promise.resolve("bicep source"),
-          appParams: () => [SECRET_PARAM],
-          partitionParams: () => ({
-            public: {},
-            secret: { dbPassword: "generated" }
-          })
+  it("refuses to start a run whose secret write failed", async () => {
+    const { input, state, logs } = request();
+    const gh = recordingGh([
+      OK,
+      { code: 1, stderr: "  forbidden  ", stdout: "" }
+    ]);
+    const service = createDeployDispatchService(
+      dependencies({
+        ...gh,
+        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { dbPassword: "generated" }
         })
-      );
+      })
+    );
 
-      expect(await service.prepareAndDispatch(input)).toEqual({
-        dispatched: false
-      });
-      expect(state.deployStatus).toBe("failed");
-      expect(guardedDispatch).toHaveBeenCalledTimes(guarded ? 1 : 0);
-      expect(state.deployError).toContain(
-        'Could not provision RADIUS_DEPLOY_PARAMS on environment "production": forbidden'
-      );
-      expect(state.deployError).toContain("so it was not started");
-      // The failure is recorded, but the dispatch itself never happens.
-      expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
-      expect(logs.some((line) => line.startsWith("❌"))).toBe(true);
-    }
-  );
+    expect(await service.prepareAndDispatch(input)).toEqual({
+      dispatched: false
+    });
+    expect(state.deployStatus).toBe("failed");
+    expect(state.deployError).toContain(
+      'Could not provision RADIUS_DEPLOY_PARAMS on environment "production": forbidden'
+    );
+    expect(state.deployError).toContain("so it was not started");
+    // The failure is recorded, but the dispatch itself never happens.
+    expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
+    expect(logs.some((line) => line.startsWith("❌"))).toBe(true);
+  });
 
   it("does not provision secrets when command construction throws", async () => {
     const { input, state } = request();
@@ -1741,56 +1693,6 @@ describe("deploy dispatch rad commands and secrets", () => {
 });
 
 describe("deploy dispatch workflow publication and dispatch", () => {
-  it("uses the guarded dispatch once without falling back when registration is not ready", async () => {
-    const { input, state } = request();
-    const gh = recordingGh();
-    const guardedDispatch = vi.fn<
-      NonNullable<DeployDispatchDependencies["guardedDispatch"]>
-    >(async ({ assertCurrent }) => {
-      assertCurrent();
-      return {
-        credentialSource: "injected",
-        result: {
-          code: 1,
-          stdout: "",
-          stderr: "GitHub refused dispatch (HTTP 404)."
-        }
-      };
-    });
-    const service = createDeployDispatchService(
-      dependencies({
-        ...gh,
-        guardedDispatch,
-        ensureWorkflowsCurrent: async () => ({
-          created: ["run-rad-commands.yml"],
-          updated: [],
-          failed: []
-        })
-      })
-    );
-
-    await expect(service.prepareAndDispatch(input)).resolves.toEqual({
-      dispatched: false
-    });
-    expect(guardedDispatch).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        repo: "acme/widgets",
-        environment: "production",
-        branch: "feat",
-        workflow: "run-rad-commands.yml",
-        inputs: {
-          environment: "production",
-          application: "unknown",
-          correlation_id: "dep-execution",
-          app_file: ".radius/app.bicep",
-          rad_commands: '["rad deploy"]'
-        }
-      })
-    );
-    expect(gh.calls).toEqual([]);
-    expect(state.deployError).toContain("GitHub refused dispatch (HTTP 404).");
-  });
-
   it("publishes and synchronizes the workflow files before dispatching", async () => {
     const { input } = request();
     const gh = recordingGh();
@@ -2518,44 +2420,6 @@ describe("deploy dispatch workflow publication and dispatch", () => {
       expect(state.deployError).not.toContain("has not finished registering");
       expect(state.deployError).not.toContain("already waited and retried");
     });
-
-    it.each([
-      "GitHub rejected the deploy dispatch (HTTP 404).",
-      "GitHub rejected the deploy dispatch (HTTP 422). Unexpected inputs provided: [correlation_id]"
-    ])(
-      "guides the user to retry a definitive guarded registration refusal: %s",
-      async (stderr) => {
-        const { input, state } = request();
-        const recorder = sleepRecorder();
-        const guardedDispatch = vi.fn(async () => ({
-          result: { code: 1, stdout: "", stderr },
-          credentialSource: "injected" as const
-        }));
-        const service = createDeployDispatchService(
-          dependencies({
-            guardedDispatch,
-            ensureWorkflowsCurrent: async () => ({
-              created: [],
-              updated: [".github/workflows/run-rad-commands.yml"],
-              failed: []
-            }),
-            sleep: recorder.sleep
-          })
-        );
-
-        expect(await service.prepareAndDispatch(input)).toEqual({
-          dispatched: false
-        });
-        expect(guardedDispatch).toHaveBeenCalledOnce();
-        expect(recorder.calls).toEqual([3000]);
-        expect(state.deployError).toContain(
-          "GitHub may still be registering it"
-        );
-        expect(state.deployError).toContain(
-          "Radius did not automatically retry"
-        );
-      }
-    );
 
     it("explains the registration delay once the not-found retries are exhausted", async () => {
       const { input, state } = request();

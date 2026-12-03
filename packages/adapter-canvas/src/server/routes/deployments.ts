@@ -8,7 +8,6 @@ import { prepareDeploymentCleanup } from "../services/deployment-cleanup-details
 import { reconcileApplicationDelete } from "../services/application-delete-reconciliation.js";
 import type { EnvironmentDeploymentListing } from "@radius-project/adapter-shared";
 import type { executeGuardedApplicationDelete } from "../services/guarded-application-delete.js";
-import type { createDeploymentAdmissionRecovery } from "../services/deployment-admission-recovery.js";
 import {
   inspectDeploymentListings,
   type ApplicationDefinitionInspection
@@ -77,7 +76,6 @@ export interface DeploymentsInstanceEntry {
 }
 
 export interface DeploymentsDependencies {
-  recoverAdmission: ReturnType<typeof createDeploymentAdmissionRecovery>;
   readDeleteLogin(): Promise<string>;
   bindDelete(login: string): Promise<{
     resolveDeployment(
@@ -520,55 +518,6 @@ export async function handleCleanupDetails(
   context.json(result.status, result.body, { "Cache-Control": "no-store" });
 }
 
-async function handleAdmissionRecovery(
-  context: CanvasRequestContext,
-  dependencies: DeploymentsDependencies
-) {
-  let payload: Record<string, unknown>;
-  try {
-    payload = record(await context.readJsonBody());
-  } catch {
-    context.json(400, { error: "Invalid deployment recovery request." });
-    return;
-  }
-  const { repo, environment, view, token } = payload;
-  if (
-    typeof repo !== "string" ||
-    !dependencies.isValidRepoSlug(repo) ||
-    typeof environment !== "string" ||
-    !environment.trim() ||
-    environment.length > 255 ||
-    (view !== "deployments" && view !== "deployed") ||
-    (token !== undefined &&
-      (typeof token !== "string" || !/^[0-9a-f-]{36}$/u.test(token)))
-  ) {
-    context.json(400, { error: "Invalid deployment recovery target." });
-    return;
-  }
-  try {
-    const result = await dependencies.recoverAdmission({
-      instanceId: context.instanceId,
-      target: { repo, environment },
-      view,
-      token
-    });
-    context.json(result.status, result.body, { "Cache-Control": "no-store" });
-  } catch (error) {
-    dependencies.logError(
-      "[radius recovery] " +
-        redactGhCredentials(errorMessage(error), dependencies.readProcessEnv())
-    );
-    context.json(
-      409,
-      {
-        error:
-          "Radius could not verify recovery for this environment. No workflow was dispatched. Recheck the target and GitHub account, or contact your repository administrator."
-      },
-      { "Cache-Control": "no-store" }
-    );
-  }
-}
-
 // Clears the client-visible remains of a finished deploy attempt. Declared with
 // body policy `none` even though it is a POST that reads a body: the body is
 // optional, and an absent one is not an error.
@@ -678,6 +627,10 @@ export async function handleDeleteDeployment(
       dependencies.releaseDeploymentMutation(reservationOwner, reservation);
     reservation = null;
     reservationOwner = null;
+  };
+  const retainPublicationGrace = () => {
+    // GitHub may not have published a deployment record yet.
+    setTimeout(releaseReservation, dependencies.deployListTtlMs * 2).unref();
   };
   try {
     const data = JSON.parse(body || "{}");
@@ -820,14 +773,13 @@ export async function handleDeleteDeployment(
             ).slice(0, 2000)
         );
       }
+      retainPublicationGrace();
       if (!runId) {
-        releaseReservation();
         respond(504, { dispatch: "unconfirmed", error: execution.error });
         return;
       }
       dependencies.deployListCache.invalidate(repo);
       invalidateDeletedDeployment();
-      releaseReservation();
       respond(200, {
         success: true,
         runUrl: `https://github.com/${repo}/actions/runs/${runId}`,
@@ -854,7 +806,7 @@ export async function handleDeleteDeployment(
           ).slice(0, 2000)
       );
     }
-    releaseReservation();
+    retainPublicationGrace();
     respond(200, { success: true, runUrl, forced: force });
   } catch (e) {
     releaseReservation();
@@ -1059,8 +1011,6 @@ export function createDeploymentsRoutes(
     "POST /api/delete-deployment": (context) =>
       handleDeleteDeployment(context, dependencies),
     "POST /api/abandon-deployment": (context) =>
-      handleAbandonDeployment(context, dependencies),
-    "POST /api/deployment-admission-recovery": (context) =>
-      handleAdmissionRecovery(context, dependencies)
+      handleAbandonDeployment(context, dependencies)
   };
 }

@@ -1,6 +1,5 @@
 import {
   createDeploymentObservationBindings,
-  deploymentAdmissionRunTitle,
   type createDeploymentLookup,
   type createDeploymentRepository
 } from "@radius-project/adapter-shared";
@@ -16,6 +15,7 @@ import {
 import type { DeploymentsDependencies } from "../routes/deployments.js";
 import { probeDeleteConflict } from "./delete-conflict.js";
 import {
+  applicationDeleteRunTitle,
   assertOriginalFailedDeleteRun,
   createSelectedDeleteGitHub,
   executeGuardedApplicationDelete,
@@ -39,8 +39,6 @@ interface ApplicationDeleteBindingDependencies {
     execute: Execute,
     redact: SelectedGhExecutor["redact"]
   ): ResolveDeployment;
-  store: GuardedDelete["store"];
-  selectReconciliationExecutor: GuardedDelete["selectReconciliationExecutor"];
   awsEnabled: boolean;
   now: GuardedDelete["now"];
   id: GuardedDelete["id"];
@@ -182,12 +180,10 @@ export function createApplicationDeleteBinding(
           force,
           executor,
           workflows,
-          store: deps.store,
           now: deps.now,
           id: deps.id,
           sleep: deps.sleep,
           assertCurrent,
-          selectReconciliationExecutor: deps.selectReconciliationExecutor,
           verifyApproval: async () => {
             if (login !== (await deps.readDeleteLogin()))
               throw new Error(accountChanged);
@@ -214,7 +210,7 @@ export function createApplicationDeleteBinding(
       discover(target, correlation, since) {
         return createSelectedDeleteGitHub(executor).discover(
           target.repo,
-          deploymentAdmissionRunTitle(workflowFile, { ...target, correlation }),
+          applicationDeleteRunTitle(target, correlation),
           since
         );
       }

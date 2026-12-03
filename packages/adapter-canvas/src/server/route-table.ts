@@ -204,13 +204,6 @@ export const SERVER_ROUTE_DECLARATIONS: readonly RouteDeclaration[] = [
   declare("POST", "/api/abandon-deployment", "exact", "json", "deployments"),
   declare(
     "POST",
-    "/api/deployment-admission-recovery",
-    "exact",
-    "json",
-    "deployments"
-  ),
-  declare(
-    "POST",
     "/api/deployment-cleanup-details",
     "exact",
     "json",
