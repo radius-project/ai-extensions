@@ -2766,6 +2766,83 @@ describe("production environment owner HTTP binding", () => {
   });
 });
 
+describe("fake aws fixture", () => {
+  const timedOut = {
+    before: {} as Record<string, string | undefined>,
+    events: [] as string[]
+  };
+  const awsEnvironment = () => ({
+    PATH: process.env.PATH,
+    PATHEXT: process.env.PATHEXT,
+    FAKE_AWS_LOG: process.env.FAKE_AWS_LOG
+  });
+
+  // Fails by timing out on purpose, after the fixture is installed. Its
+  // `finally` stands in for a test's cleanup: drain the execution owner, then
+  // restore the fixture.
+  it.fails(
+    "keeps its fixture installed while a timed-out test drains",
+    async () => {
+      timedOut.before = awsEnvironment();
+      const aws = await fakeAwsOnPath({});
+      timedOut.events.push("installed");
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      } finally {
+        timedOut.events.push(
+          process.env.FAKE_AWS_LOG === timedOut.before.FAKE_AWS_LOG ?
+            "drained after restore"
+          : "drained with fixture"
+        );
+        await aws.restore();
+        timedOut.events.push("restored");
+      }
+    },
+    1000
+  );
+
+  it("starts the next test only after the timed-out test restores", () => {
+    expect(timedOut.events).toEqual([
+      "installed",
+      "drained with fixture",
+      "restored"
+    ]);
+    expect(awsEnvironment()).toEqual(timedOut.before);
+  });
+
+  it("leaves a successor fixture's environment alone on a late restore", async () => {
+    const before = awsEnvironment();
+    let first: Awaited<ReturnType<typeof fakeAwsOnPath>> | undefined;
+    let successor: typeof first;
+    try {
+      first = await fakeAwsOnPath({});
+      successor = await fakeAwsOnPath({});
+      const installed = awsEnvironment();
+
+      await first.restore();
+
+      expect(awsEnvironment()).toEqual(installed);
+      await expect(first.calls()).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await successor.calls()).toEqual([]);
+      await successor.restore();
+      expect(awsEnvironment()).toEqual(before);
+    } finally {
+      await first?.restore();
+      await successor?.restore();
+    }
+  });
+});
+
+// How long a finished test may take to drain and restore its fake `aws`.
+const FAKE_AWS_CLEANUP_TIMEOUT_MS = 30_000;
+
+interface InstalledFakeAws {
+  original: Record<"PATH" | "PATHEXT" | "FAKE_AWS_LOG", string | undefined>;
+}
+
+// Installed fakes, oldest first. Only the newest one writes the environment.
+const installedFakeAws: InstalledFakeAws[] = [];
+
 interface FakeAwsAnswer {
   stdout?: string;
   stderr?: string;
@@ -2865,31 +2942,53 @@ async function fakeAwsOnPath(
     path.join(fakeBin, "aws.cmd"),
     ["@echo off", `"${process.execPath}" "%~dp0aws.cjs" %*`, ""].join("\r\n")
   );
-  process.env.PATH = `${fakeBin}${path.delimiter}${originalPath ?? ""}`;
-  process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
-  process.env.FAKE_AWS_LOG = log;
-  let restored = false;
-  const restore = async () => {
-    if (restored) return;
-    restored = true;
-    if (originalPath === undefined) delete process.env.PATH;
-    else process.env.PATH = originalPath;
-    if (originalPathExt === undefined) delete process.env.PATHEXT;
-    else process.env.PATHEXT = originalPathExt;
-    if (originalLog === undefined) delete process.env.FAKE_AWS_LOG;
-    else process.env.FAKE_AWS_LOG = originalLog;
-    // Windows can briefly keep a lock on aws.cmd after the process exits.
-    await fs.rm(fakeBin, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 100
-    });
+  const installed = {
+    PATH: `${fakeBin}${path.delimiter}${originalPath ?? ""}`,
+    PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    FAKE_AWS_LOG: log
   };
-  // A timed-out test keeps running while Vitest starts the next one. Restoring
-  // when the test ends stops its late `finally` from undoing the next test's
-  // PATH.
-  onTestFinished(restore);
+  const fixture: InstalledFakeAws = {
+    original: {
+      PATH: originalPath,
+      PATHEXT: originalPathExt,
+      FAKE_AWS_LOG: originalLog
+    }
+  };
+  Object.assign(process.env, installed);
+  installedFakeAws.push(fixture);
+  let restoring: Promise<void> | undefined;
+  let markRestored!: () => void;
+  const restoredByTest = new Promise<void>((resolve) => {
+    markRestored = resolve;
+  });
+  const restore = () =>
+    (restoring ??= (async () => {
+      const index = installedFakeAws.indexOf(fixture);
+      installedFakeAws.splice(index, 1);
+      const successor = installedFakeAws[index];
+      // A fixture installed after this one owns the environment now. Hand it
+      // the values to put back, so it restores the environment from before
+      // this one.
+      if (successor) successor.original = fixture.original;
+      else {
+        for (const [key, value] of Object.entries(fixture.original)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+      }
+      // Windows can briefly keep a lock on aws.cmd after the process exits.
+      await fs.rm(fakeBin, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100
+      });
+    })().finally(markRestored));
+  // A timed-out test keeps running, and its `finally` drains the execution
+  // owner before it calls `restore`. Holding the next test until then keeps
+  // late AWS commands on this fake rather than the next test's fixture or an
+  // installed AWS CLI.
+  onTestFinished(() => restoredByTest, FAKE_AWS_CLEANUP_TIMEOUT_MS);
   return {
     calls: async () =>
       (await fs.readFile(log, "utf8"))
