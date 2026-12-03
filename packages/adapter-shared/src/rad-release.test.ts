@@ -1,15 +1,31 @@
 import { describe, expect, it } from "vitest";
 import {
   RADIUS_EXTENSION_REGISTRY,
+  RADIUS_GHCR_EXTENSION_REGISTRY,
   radiusExtensionRefForRelease,
   radiusVersionFromExtensionRef
 } from "./rad-release.js";
+
+describe("release registry selection", () => {
+  it.each([
+    ["v0.61.1", `${RADIUS_EXTENSION_REGISTRY}:0.61`],
+    ["v0.62.0", `${RADIUS_EXTENSION_REGISTRY}:0.62`],
+    ["v0.62.0-rc.1", `${RADIUS_EXTENSION_REGISTRY}:0.62.0-rc.1`],
+    ["v0.62.1", `${RADIUS_GHCR_EXTENSION_REGISTRY}:0.62`],
+    ["v0.63.0", `${RADIUS_GHCR_EXTENSION_REGISTRY}:0.63`],
+    ["v1.0.0", `${RADIUS_GHCR_EXTENSION_REGISTRY}:1.0`],
+    ["v0.63.0-rc.1", `${RADIUS_GHCR_EXTENSION_REGISTRY}:0.63.0-rc.1`],
+    ["edge", `${RADIUS_GHCR_EXTENSION_REGISTRY}:edge`]
+  ])("selects the published registry policy for %s", (release, expected) => {
+    expect(radiusExtensionRefForRelease(release)).toBe(expected);
+  });
+});
 
 describe("radiusVersionFromExtensionRef", () => {
   it.each([
     ["a stable release", "v0.60.2", "0.60"],
     ["a prerelease", "v0.61.0-rc1", "0.61.0-rc1"],
-    ["an edge build", "edge", "latest"]
+    ["an edge build", "edge", "edge"]
   ])(
     "returns the version part of the reference for %s",
     (_label, release, expected) => {
@@ -23,6 +39,14 @@ describe("radiusVersionFromExtensionRef", () => {
     expect(
       radiusVersionFromExtensionRef(`  ${RADIUS_EXTENSION_REGISTRY}:0.60  `)
     ).toBe("0.60");
+  });
+
+  it.each([
+    [`${RADIUS_EXTENSION_REGISTRY}:latest`, "latest"],
+    [`${RADIUS_GHCR_EXTENSION_REGISTRY}:0.63`, "0.63"],
+    [`${RADIUS_GHCR_EXTENSION_REGISTRY}:edge`, "edge"]
+  ])("records the explicit supported reference %s", (ref, expected) => {
+    expect(radiusVersionFromExtensionRef(ref)).toBe(expected);
   });
 
   it.each([

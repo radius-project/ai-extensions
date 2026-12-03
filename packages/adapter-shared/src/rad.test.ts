@@ -401,7 +401,7 @@ describe("managed Bicep", () => {
 });
 
 describe("RADIUS_EXTENSION_REGISTRY", () => {
-  it("names the ACR repository publishing the Radius Bicep extension", () => {
+  it("names the legacy repository retaining released Radius Bicep extensions", () => {
     // This is what lets `rad app graph` resolve `extension radius` + `Radius.*`
     // types offline; a wrong value surfaces as BCP204 at compile time.
     expect(RADIUS_EXTENSION_REGISTRY).toBe("br:biceptypes.azurecr.io/radius");
@@ -413,8 +413,11 @@ describe("RADIUS_EXTENSION_REGISTRY", () => {
 });
 
 describe("RADIUS_BICEP_EXPERIMENTAL_FEATURES", () => {
-  it("enables the Bicep extensibility experimental feature", () => {
-    expect(RADIUS_BICEP_EXPERIMENTAL_FEATURES.extensibility).toBe(true);
+  it("enables Bicep extensibility and OCI extension pulls", () => {
+    expect(RADIUS_BICEP_EXPERIMENTAL_FEATURES).toEqual({
+      extensibility: true,
+      ociEnabled: true
+    });
   });
 
   it("is frozen so a compile cannot mutate the shared defaults", () => {
@@ -455,7 +458,7 @@ describe("resolveRadiusExtensionRef", () => {
     ).resolves.toBe("br:biceptypes.azurecr.io/radius:0.59");
   });
 
-  it("allows an executable RADIUS_RAD_BINARY edge override and warns that latest is mutable", async () => {
+  it("allows an executable RADIUS_RAD_BINARY edge override and warns that edge is mutable", async () => {
     const log = vi.fn();
     const previousBinary = process.env.RADIUS_RAD_BINARY;
     try {
@@ -466,9 +469,9 @@ describe("resolveRadiusExtensionRef", () => {
           radPath: process.execPath,
           readVersion: async () => "edge"
         })
-      ).resolves.toBe("br:biceptypes.azurecr.io/radius:latest");
+      ).resolves.toBe("br:ghcr.io/radius-project/bicep-types-radius:edge");
       expect(log).toHaveBeenCalledWith(
-        expect.stringMatching(/mutable.*latest.*may not match.*binary/iu)
+        expect.stringMatching(/mutable.*:edge.*may not match.*binary/iu)
       );
     } finally {
       if (previousBinary === undefined) delete process.env.RADIUS_RAD_BINARY;
@@ -831,7 +834,9 @@ it("rejects a managed edge binary before honoring a repository extension or invo
       path.join(workspace, "bicepconfig.json"),
       JSON.stringify({
         experimentalFeaturesEnabled: { extensibility: true },
-        extensions: { radius: "br:biceptypes.azurecr.io/radius:0.60" }
+        extensions: {
+          radius: "br:biceptypes.azurecr.io/radius:0.60"
+        }
       })
     );
     fs.mkdirSync(path.dirname(managedRadPath), { recursive: true });
@@ -1397,7 +1402,9 @@ describe("buildGraphViaRad", () => {
         path.join(workspace, "bicepconfig.json"),
         JSON.stringify({
           experimentalFeaturesEnabled: { extensibility: true },
-          extensions: { radius: "br:biceptypes.azurecr.io/radius:0.60" }
+          extensions: {
+            radius: "br:biceptypes.azurecr.io/radius:0.60"
+          }
         })
       );
       fs.writeFileSync(
@@ -1491,7 +1498,9 @@ describePosixBuildFailure(
         path.join(ws, "bicepconfig.json"),
         JSON.stringify({
           experimentalFeaturesEnabled: { extensibility: true },
-          extensions: { radius: "br:biceptypes.azurecr.io/radius:0.48" }
+          extensions: {
+            radius: "br:biceptypes.azurecr.io/radius:0.48"
+          }
         })
       );
       // No `log` is passed, so the default no-op is used: the extension must still
@@ -1603,6 +1612,46 @@ describe("runRadAppGraph artifact completion", () => {
       resources: []
     });
   }, 10000);
+
+  it.skipIf(process.platform === "win32")(
+    "upgrades an existing 0.42.1 compiler before running a GHCR graph",
+    async () => {
+      const app = path.join(binDir, "app.bicep");
+      const rad = path.join(binDir, "rad");
+      fs.writeFileSync(app, "extension radius");
+      fs.writeFileSync(
+        path.join(binDir, "bicepconfig.json"),
+        JSON.stringify({
+          extensions: {
+            radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
+          }
+        })
+      );
+      fs.writeFileSync(
+        MANAGED_BICEP_PATH,
+        "#!/bin/sh\necho 'Bicep CLI version 0.42.1 (old)'\n"
+      );
+      fs.writeFileSync(
+        rad,
+        `#!/bin/sh
+set -eu
+case "$1 $2" in
+  'bicep download')
+    test -f "${MANAGED_BICEP_PATH}.download.lock"
+    printf '%s\\n' '#!/bin/sh' 'echo "Bicep CLI version 0.46.1 (new)"' > "$BICEP" ;;
+  'app graph')
+    test "$("$BICEP" --version)" = 'Bicep CLI version 0.46.1 (new)'
+    echo '{"resources":[]}' > app-graph.json ;;
+  *) exit 1 ;;
+esac
+`,
+        { mode: 0o755 }
+      );
+      await expect(runRadAppGraph(app, { radPath: rad })).resolves.toEqual({
+        resources: []
+      });
+    }
+  );
 
   it("preserves a non-zero exit and diagnostics written after a valid artifact", async () => {
     process.env.FAKE_RAD_SCENARIO = "failure";
@@ -1906,6 +1955,7 @@ describe("writeBicepCompileConfig", () => {
     expect(cfg.extensions.radius).toBe(DERIVED);
     expect(Object.keys(cfg.extensions)).toEqual(["radius"]);
     expect(cfg.experimentalFeaturesEnabled.extensibility).toBe(true);
+    expect(cfg.experimentalFeaturesEnabled.ociEnabled).toBe(true);
     // The effective config is returned so callers can report the selected
     // extension even with the default no-op logger.
     expect(returned.extensions.radius).toBe(DERIVED);
@@ -1916,12 +1966,14 @@ describe("writeBicepCompileConfig", () => {
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
         experimentalFeaturesEnabled: { extensibility: true },
-        extensions: { radius: "br:biceptypes.azurecr.io/radius:0.48" }
+        extensions: {
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:0.48"
+        }
       })
     );
     const returned = writeBicepCompileConfig(dir, ws);
     expect(returned.extensions.radius).toBe(
-      "br:biceptypes.azurecr.io/radius:0.48"
+      "br:ghcr.io/radius-project/bicep-types-radius:0.48"
     );
   });
 
@@ -1934,7 +1986,7 @@ describe("writeBicepCompileConfig", () => {
       JSON.stringify({
         experimentalFeaturesEnabled: { extensibility: true },
         extensions: {
-          radius: "br:biceptypes.azurecr.io/radius:latest",
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:edge",
           customTypes: "./custom-types.tgz"
         }
       })
@@ -1945,7 +1997,7 @@ describe("writeBicepCompileConfig", () => {
 
     const cfg = readConfig();
     expect(cfg.extensions.radius).toBe(
-      "br:biceptypes.azurecr.io/radius:latest"
+      "br:ghcr.io/radius-project/bicep-types-radius:edge"
     );
     expect(cfg.extensions.customTypes).toBe("./custom-types.tgz");
     expect(fs.readFileSync(path.join(dir, "custom-types.tgz"), "utf8")).toBe(
@@ -2062,20 +2114,24 @@ describe("writeBicepCompileConfig", () => {
 
   it("preserves a pinned extensions.radius reference from the repository config", () => {
     // The canvas must compile against the repository's exact pinned extension,
-    // not the base radius:latest, otherwise validation runs against a different
+    // not a floating edge tag, otherwise validation runs against a different
     // contract than the generated app targets.
     fs.writeFileSync(
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
         experimentalFeaturesEnabled: { extensibility: true },
-        extensions: { radius: "br:biceptypes.azurecr.io/radius:0.48" }
+        extensions: {
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:0.48"
+        }
       })
     );
 
     writeBicepCompileConfig(dir, ws);
 
     const cfg = readConfig();
-    expect(cfg.extensions.radius).toBe("br:biceptypes.azurecr.io/radius:0.48");
+    expect(cfg.extensions.radius).toBe(
+      "br:ghcr.io/radius-project/bicep-types-radius:0.48"
+    );
   });
 
   it("preserves unrelated Bicep settings from the repository config verbatim", () => {
@@ -2086,7 +2142,9 @@ describe("writeBicepCompileConfig", () => {
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
         experimentalFeaturesEnabled: { extensibility: true },
-        extensions: { radius: "br:biceptypes.azurecr.io/radius:0.48" },
+        extensions: {
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:0.48"
+        },
         analyzers: {
           core: {
             enabled: true,
@@ -2131,13 +2189,18 @@ describe("writeBicepCompileConfig", () => {
     );
   });
 
-  it("keeps extensibility enabled and does not copy OCI (br:) extension refs", () => {
+  it("enables OCI and extensibility while preserving other settings and OCI aliases", () => {
     fs.writeFileSync(
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
-        experimentalFeaturesEnabled: { extensibility: false },
+        experimentalFeaturesEnabled: {
+          extensibility: false,
+          ociEnabled: false,
+          symbolicNameCodegen: true
+        },
         extensions: {
-          radius: "br:biceptypes.azurecr.io/radius:latest",
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:edge",
+          aws: "br:ghcr.io/radius-project/bicep-types-aws:0.61.0",
           other: "br:ghcr.io/acme/app/ext:1.0.0"
         }
       })
@@ -2147,8 +2210,35 @@ describe("writeBicepCompileConfig", () => {
 
     const cfg = readConfig();
     expect(cfg.extensions.other).toBe("br:ghcr.io/acme/app/ext:1.0.0");
-    expect(cfg.experimentalFeaturesEnabled.extensibility).toBe(true);
+    expect(cfg.extensions.aws).toBe(
+      "br:ghcr.io/radius-project/bicep-types-aws:0.61.0"
+    );
+    expect(cfg.experimentalFeaturesEnabled).toEqual({
+      extensibility: true,
+      ociEnabled: true,
+      symbolicNameCodegen: true
+    });
     expect(fs.existsSync(path.join(dir, "ext"))).toBe(false);
+  });
+
+  it.each([
+    "br:ghcr.io/radius-project/bicep-types-radius:0.61",
+    "br:ghcr.io/radius-project/bicep-types-radius:0.61.1",
+    "br:ghcr.io/radius-project/bicep-types-radius:0.62.0-rc.1",
+    `br:ghcr.io/radius-project/bicep-types-radius@sha256:${"a".repeat(64)}`,
+    "br:biceptypes.azurecr.io/radius:0.48",
+    "br:biceptypes.azurecr.io/radius:latest"
+  ])("preserves the explicit repository Radius pin %s", (radius) => {
+    const aws = `br:ghcr.io/radius-project/bicep-types-aws@sha256:${"b".repeat(64)}`;
+    fs.writeFileSync(
+      path.join(ws, "bicepconfig.json"),
+      JSON.stringify({ extensions: { radius, aws } })
+    );
+
+    writeBicepCompileConfig(dir, ws, undefined, DERIVED);
+
+    expect(readConfig().extensions).toEqual({ radius, aws });
+    expect(readConfig().experimentalFeaturesEnabled.ociEnabled).toBe(true);
   });
 
   it("preserves a traversing alias but refuses to copy outside the compile dir", () => {
@@ -2156,7 +2246,7 @@ describe("writeBicepCompileConfig", () => {
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
         extensions: {
-          radius: "br:biceptypes.azurecr.io/radius:latest",
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:edge",
           evil: "../../secret.tgz"
         }
       })
@@ -2206,18 +2296,20 @@ describe("writeBicepCompileConfig", () => {
     expect(readConfig().extensions.radius).toBe(DERIVED);
   });
 
-  it("honors an explicit repository pin of the mutable latest tag", () => {
+  it("honors an explicit repository pin of the mutable edge tag", () => {
     // Only *inventing* a floating tag is forbidden. A repository that
     // deliberately tracks an edge/development release still owns that choice.
     fs.writeFileSync(
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
-        extensions: { radius: "br:biceptypes.azurecr.io/radius:latest" }
+        extensions: {
+          radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
+        }
       })
     );
     writeBicepCompileConfig(dir, ws, undefined, DERIVED);
     expect(readConfig().extensions.radius).toBe(
-      "br:biceptypes.azurecr.io/radius:latest"
+      "br:ghcr.io/radius-project/bicep-types-radius:edge"
     );
   });
 
@@ -2225,12 +2317,14 @@ describe("writeBicepCompileConfig", () => {
     fs.writeFileSync(
       path.join(ws, "bicepconfig.json"),
       JSON.stringify({
-        extensions: { radius: "  br:biceptypes.azurecr.io/radius:0.48  " }
+        extensions: {
+          radius: "  br:ghcr.io/radius-project/bicep-types-radius:0.48  "
+        }
       })
     );
     writeBicepCompileConfig(dir, ws, undefined, DERIVED);
     expect(readConfig().extensions.radius).toBe(
-      "br:biceptypes.azurecr.io/radius:0.48"
+      "br:ghcr.io/radius-project/bicep-types-radius:0.48"
     );
   });
 
@@ -2389,7 +2483,7 @@ describe.skipIf(!LIVE_RAD)(
           JSON.stringify({
             experimentalFeaturesEnabled: { extensibility: true },
             extensions: {
-              radius: "br:biceptypes.azurecr.io/radius:latest",
+              radius: "br:ghcr.io/radius-project/bicep-types-radius:edge",
               customTypes: "./custom-types.tgz"
             }
           })
