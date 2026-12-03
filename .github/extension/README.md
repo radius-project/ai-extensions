@@ -152,21 +152,29 @@ These steps prepare the workflows only; they do not enable or dispatch a chat de
 2. From an ai-extensions source checkout at the installed build's source SHA, render the bundle without starting a deletion. Replace the sample values with the installed source SHA and a simple default GitHub Environment name. Use the `workflows` map in the JSON output to prepare the workflow files under `.github/workflows/` in the deployment repository. Review and land both dispatchers on the default branch so GitHub registers them. The reviewed release commit must contain every rendered workflow file; a matching Canvas-generated commit can be reused.
 
    ```sh
-   pnpm exec esbuild scripts/immutable-delete-bundle.ts --bundle --platform=node --format=cjs --outfile=node_modules/.cache/immutable-delete-bundle.cjs
+   pnpm install --frozen-lockfile &&
+   node scripts/build-immutable-delete-bundle.mjs &&
    node node_modules/.cache/immutable-delete-bundle.cjs render "$SOURCE_SHA" azure production
    ```
 
-3. Before publishing, verify the full SHA of the reviewed **deployment repository** commit. Create the draft against that SHA and confirm its target before publishing. Do not tag a moving branch name. Publishing the wrong commit can make the tag unusable for this release even if you delete it later. The example uses a GitHub CLI account with release permissions.
+   The build requires a clean checkout and stamps the verifier with its Git commit. All verifier commands reject a different source SHA before contacting GitHub.
+
+3. Before publishing, verify the full SHA of the reviewed **deployment repository** commit. Create the draft against that SHA, then verify the exact draft by ID: if its tag already exists, the tag must resolve to the reviewed commit; otherwise the draft must record that full commit SHA as its target. Publish by the same release ID only after the check passes. These are separate GitHub requests, so coordinate with other release publishers and do not edit the draft or create or move its tag during publication. Publishing the wrong commit can make the tag unusable even if you delete the release later.
 
    ```sh
    TAG="radius-delete-bundle-${SOURCE_SHA}-azure"
    node node_modules/.cache/immutable-delete-bundle.cjs verify-commit "$SOURCE_SHA" azure "$DEPLOY_REPO" "$WORKFLOW_COMMIT" &&
-   gh release create "$TAG" --repo "$DEPLOY_REPO" --target "$WORKFLOW_COMMIT" --draft --title "$TAG" --notes "Reviewed Radius delete workflows" &&
-   gh release edit "$TAG" --repo "$DEPLOY_REPO" --draft=false --latest=false &&
+   RELEASE_ID=$(gh api --hostname github.com --method POST "repos/$DEPLOY_REPO/releases" \
+     -f tag_name="$TAG" -f target_commitish="$WORKFLOW_COMMIT" -f name="$TAG" \
+     -f body="Reviewed Radius delete workflows" -F draft=true -f make_latest=false --jq .id) &&
+   node node_modules/.cache/immutable-delete-bundle.cjs verify-draft "$SOURCE_SHA" azure "$DEPLOY_REPO" "$WORKFLOW_COMMIT" "$RELEASE_ID" &&
+   gh api --hostname github.com --method PATCH "repos/$DEPLOY_REPO/releases/$RELEASE_ID" -F draft=false -f make_latest=false --silent &&
    node node_modules/.cache/immutable-delete-bundle.cjs verify "$SOURCE_SHA" azure "$DEPLOY_REPO"
    ```
 
-4. Verify before upgrading to a build with a different source SHA. Publish the new bundle alongside the old one; keep the old release for rollback. Never move or reuse an immutable tag, even after deleting the release. A missing release and an unreadable private release may both appear as HTTP 404. Check the selected account, the exact bundle tag and its immutability, and that both dispatchers are still active on the default branch. Also check GitHub Environment deployment rules: a policy that permits branches but not the bundle tag can prevent a verified run from reaching its environment job. There is no branch fallback for chat.
+   If the draft check fails, leave it unpublished and inspect the draft ID and exact tag before retrying. An abandoned draft can be removed separately; do not move or delete an existing tag as part of the retry.
+
+4. Verify before upgrading to a build with a different source SHA. Verifier fixes also require the source SHA of the newer build. Publish the new bundle alongside the old one; keep the old release for rollback. Never move or reuse an immutable tag, even after deleting the release. A missing release and an unreadable private release may both appear as HTTP 404. Check the selected account, the exact bundle tag and its immutability, and that both dispatchers are still active on the default branch. Also check GitHub Environment deployment rules: a policy that permits branches but not the bundle tag can prevent a verified run from reaching its environment job. There is no branch fallback for chat.
 
 The future chat caller must use the verified numeric workflow ID and qualified `refs/tags/...` ref, then corroborate the run's `head_sha` against the verified target commit. A same-name branch can yield the same `head_branch` value. Pass the approved environment explicitly instead of relying on the rendered default; for environment deletion also pass `expected_provider=azure`.
 

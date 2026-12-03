@@ -3,8 +3,11 @@ import {
   immutableDeleteBundleTag,
   renderImmutableDeleteBundle,
   resolveImmutableDeleteBundle,
-  verifyDeleteBundleCommit
+  verifyDeleteBundleCommit,
+  verifyDeleteBundleDraft
 } from "../packages/adapter-shared/src/application-delete-revision.js";
+
+declare const RADIUS_DELETE_BUNDLE_BUILD_SOURCE: string;
 
 function request(path: string, allowMissing = false): unknown {
   const result = spawnSync(
@@ -64,7 +67,7 @@ async function file(
 }
 
 async function main(): Promise<void> {
-  const [command, revision, variant, target, commit, ...rest] =
+  const [command, revision, variant, target, commit, releaseId, ...rest] =
     process.argv.slice(2);
   if (
     rest.length ||
@@ -73,19 +76,41 @@ async function main(): Promise<void> {
     (variant !== "azure" && variant !== "azure-aws") ||
     (command !== "render" &&
       command !== "verify" &&
-      command !== "verify-commit") ||
-    (command === "verify-commit" ? !commit : commit !== undefined)
+      command !== "verify-commit" &&
+      command !== "verify-draft") ||
+    (command === "verify-draft" ? !commit || !releaseId
+    : command === "verify-commit" ? !commit || releaseId !== undefined
+    : commit !== undefined)
   )
     throw new Error(
       "Usage: immutable-delete-bundle render <source-sha> <azure|azure-aws> <default-environment>\n" +
         "       immutable-delete-bundle verify <source-sha> <azure|azure-aws> <owner/repo>\n" +
-        "       immutable-delete-bundle verify-commit <source-sha> <azure|azure-aws> <owner/repo> <commit-sha>"
+        "       immutable-delete-bundle verify-commit <source-sha> <azure|azure-aws> <owner/repo> <commit-sha>\n" +
+        "       immutable-delete-bundle verify-draft <source-sha> <azure|azure-aws> <owner/repo> <commit-sha> <release-id>"
+    );
+  if (typeof RADIUS_DELETE_BUNDLE_BUILD_SOURCE === "undefined")
+    throw new Error(
+      "Build this verifier with scripts/build-immutable-delete-bundle.mjs."
+    );
+  if (revision !== RADIUS_DELETE_BUNDLE_BUILD_SOURCE)
+    throw new Error(
+      `This verifier was built for ${RADIUS_DELETE_BUNDLE_BUILD_SOURCE}, not ${revision}. Rebuild from the installed Radius source commit.`
     );
   const host = {
     read: async (path: string) => request(path),
     readRelease: async (path: string) => request(path, true),
     file
   };
+  if (command === "verify-draft" && commit && releaseId) {
+    await verifyDeleteBundleDraft(
+      { repo: target, sourceRevision: revision, variant, commit, releaseId },
+      { ...host, readTagRef: async (path) => request(path, true) }
+    );
+    console.log(
+      "The draft delete bundle targets the verified workflow commit."
+    );
+    return;
+  }
   if (command === "verify-commit" && commit) {
     const candidate = await verifyDeleteBundleCommit(
       { repo: target, sourceRevision: revision, variant, commit },

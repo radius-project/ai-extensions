@@ -9,7 +9,8 @@ import {
   renderImmutableDeleteBundle,
   resolveApplicationDeleteRevision,
   resolveImmutableDeleteBundle,
-  verifyDeleteBundleCommit
+  verifyDeleteBundleCommit,
+  verifyDeleteBundleDraft
 } from "./application-delete-revision.js";
 import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
 
@@ -79,6 +80,70 @@ async function fixture(includeAws = false) {
   const readRelease = vi.fn(async (path: string) => replies.get(path) ?? null);
   return { replies, workflows, read, readRelease, file };
 }
+
+describe("immutable delete bundle draft", () => {
+  const releaseId = "42";
+  const ref = `refs/tags/${tag}`;
+  const draft = {
+    id: 42,
+    draft: true,
+    tag_name: tag,
+    target_commitish: target
+  };
+  const tagRef = (type: string, sha: string) => ({
+    ref,
+    object: { type, sha }
+  });
+  const check = (metadata: unknown, tagged: unknown, annotation?: unknown) =>
+    verifyDeleteBundleDraft(
+      { ...input, commit: target, releaseId },
+      {
+        read: async (path) => {
+          if (path === `${root}/releases/${releaseId}`) return metadata;
+          if (path === `${root}/git/tags/${source}`) return annotation;
+          throw new Error(`Unexpected read: ${path}`);
+        },
+        readTagRef: async (path) => {
+          expect(path).toBe(`${root}/git/ref/tags/${tag}`);
+          return tagged;
+        }
+      }
+    );
+
+  it("uses the recorded full commit when the exact tag is absent", async () => {
+    await expect(check(draft, null)).resolves.toBeUndefined();
+    await expect(
+      check({ ...draft, target_commitish: "main" }, null)
+    ).rejects.toThrow("does not target the verified workflow commit");
+  });
+
+  it("uses the existing tag instead of the recorded target", async () => {
+    await expect(check(draft, tagRef("commit", source))).rejects.toThrow(
+      "does not target the verified workflow commit"
+    );
+    await expect(
+      check({ ...draft, target_commitish: "main" }, tagRef("tag", source), {
+        sha: source,
+        object: { type: "commit", sha: target }
+      })
+    ).resolves.toBeUndefined();
+  });
+
+  it("rejects a response for a different tag", async () => {
+    await expect(
+      check(draft, { ...tagRef("commit", target), ref: `${ref}-other` })
+    ).rejects.toThrow("did not resolve the exact delete workflow tag");
+  });
+
+  it.each([{ id: 43 }, { draft: false }, { tag_name: "other-tag" }])(
+    "rejects a response that does not identify the expected draft (%j)",
+    async (fields) => {
+      await expect(check({ ...draft, ...fields }, null)).rejects.toThrow(
+        "expected draft delete bundle release"
+      );
+    }
+  );
+});
 
 describe("immutable delete bundle", () => {
   it("refuses a default that cannot safely be emitted into a workflow expression", async () => {

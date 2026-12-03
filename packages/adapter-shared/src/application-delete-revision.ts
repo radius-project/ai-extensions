@@ -306,9 +306,55 @@ export async function verifyDeleteBundleCommit(
   };
 }
 
-async function readTag(base: string, tag: string, ports: RevisionPorts) {
+/** Checks a draft and any already-created tag immediately before publication. */
+export async function verifyDeleteBundleDraft(
+  input: BundleInput & { commit: string; releaseId: string },
+  ports: Pick<RevisionPorts, "read"> & {
+    readTagRef(path: string): Promise<unknown>;
+  }
+): Promise<void> {
+  const { repo, sourceRevision, variant, commit, releaseId } = input;
+  const base = bundleRepository(repo);
+  const tag = immutableDeleteBundleTag(sourceRevision, variant);
+  if (!sha.test(commit))
+    throw new Error("Specify the full deployment repository commit.");
+  if (
+    !/^[1-9][0-9]*$/u.test(releaseId) ||
+    !Number.isSafeInteger(Number(releaseId))
+  )
+    throw new Error("Specify the numeric draft release ID.");
+  const draft = object(await ports.read(`${base}/releases/${releaseId}`));
+  if (
+    draft.id !== Number(releaseId) ||
+    draft.draft !== true ||
+    draft.tag_name !== tag
+  )
+    throw new Error(
+      "GitHub did not return the expected draft delete bundle release."
+    );
+  const tagPath = `${base}/git/ref/tags/${tag}`;
+  const tagged = await ports.readTagRef(tagPath);
+  // An existing tag wins over target_commitish when a draft is published.
+  const target =
+    tagged === null ?
+      draft.target_commitish
+    : (await readTag(base, tag, ports, tagged)).commit;
+  if (target !== commit)
+    throw new Error(
+      "The draft delete bundle release does not target the verified workflow commit."
+    );
+}
+
+async function readTag(
+  base: string,
+  tag: string,
+  ports: Pick<RevisionPorts, "read">,
+  knownRef?: unknown
+) {
   const ref = `refs/tags/${tag}`;
-  const tagged = object(await ports.read(`${base}/git/ref/tags/${tag}`));
+  const tagged = object(
+    knownRef ?? (await ports.read(`${base}/git/ref/tags/${tag}`))
+  );
   if (tagged.ref !== ref)
     throw new Error("GitHub did not resolve the exact delete workflow tag.");
   let target = object(tagged.object);
