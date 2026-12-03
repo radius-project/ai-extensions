@@ -124,6 +124,14 @@ Terminal SDK sends and rejection retry timers are observed separately from exclu
 
 Accepted application deletion invalidates only the captured matching deployment and its attached views before looking up the delete run URL. A missing URL does not mean dispatch failed: Canvas retains a bounded operation lease and reports acceptance with an empty URL. Newer, unrelated and unidentified deployment evidence remains intact; polling cannot restore invalidated attempts, but later deployments can attach normally.
 
+### Recover a pending Canvas deployment operation
+
+In **Deployments** or **Applications → Deployed**, select the affected environment and choose **Check pending deployment operation**. Canvas displays the workflow, correlation ID, and original GitHub account. If the original process is gone and never reached the workflow or secret-write boundary, or GitHub verifies that the exact original workflow attempt finished, Canvas offers **Clear local reservation**. Confirmation repeats the checks and clears only that reservation. It does not deploy or delete anything; start a new operation separately.
+
+An empty Actions history does not prove that a possibly issued dispatch never reached GitHub. Interrupted secret preparation can likewise leave a GitHub change whose outcome Canvas cannot verify. On POSIX, a crashed process can leave its owner socket behind, so Canvas can check that it no longer accepts connections. A reboot or temporary-file cleanup can erase both the socket and the clean-shutdown marker. If neither remains, Canvas cannot verify that the owner stopped, and even an unissued reservation stays blocked. Recheck with the original GitHub account and use the correlation ID to inspect Actions or contact a repository administrator. Do not remove reservation files or registry values.
+
+Reservations coordinate Canvas processes on the same machine and local user account, not other machines or direct GitHub workflow dispatches. Before upgrading from a preview build, close its Canvas processes, allow their commands to finish, and reconcile outstanding work in the original preview installation and profile path. The current build refuses legacy reservations instead of migrating them. Do not run both versions at once or roll back while the current build has pending reservations: the preview cannot see the current format. Reconcile from the current build before rolling back.
+
 ### Select a Radius release
 
 By default, `setup-control-plane` installs the checked-in stable Radius pin. AWS workflows are the exception, see below. To test another published release, set the GitHub Environment variable `RADIUS_RELEASE_OVERRIDE` to a JSON object with `tag`, `commit`, and `checksum` fields. Use the exact release tag, its 40-character source commit, and the 64-character SHA-256 checksum of `deploy/install.sh` at that commit. Release candidates are supported.

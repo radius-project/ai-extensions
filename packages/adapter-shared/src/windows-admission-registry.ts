@@ -13,7 +13,21 @@ try {
   try { $owned = $mutex.WaitOne(10000) }
   catch [Threading.AbandonedMutexException] { $owned = $true }
   if (!$owned) { throw 'Timed out waiting for the admission mutex.' }
-  $path = 'Software\Radius\DeploymentAdmissions\v1'
+  if ($request.namespace -cnotmatch '^(canvas-v2|test-v2-[a-f0-9]{32})$') {
+    throw 'Invalid admission registry namespace.'
+  }
+  if ($request.namespace -ceq 'canvas-v2') {
+    $legacy = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Radius\DeploymentAdmissions\v1')
+    if ($null -ne $legacy) {
+      try {
+        if ($legacy.ValueCount -ne 0) {
+          [Console]::Write('"legacy-admission"')
+          return
+        }
+      } finally { $legacy.Dispose() }
+    }
+  }
+  $path = "Software\Radius\DeploymentAdmissions\$($request.namespace)"
   $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($path, $true)
   try {
     $current = $null
@@ -33,11 +47,9 @@ try {
       [Console]::Write('false')
       return
     }
-    if ($request.operation -eq 'release') {
-      if ($null -eq $current -or ($current | ConvertFrom-Json).nonce -cne $request.nonce) {
-        [Console]::Write('false')
-        return
-      }
+    if ($request.operation -eq 'compare' -and ($null -eq $current -or $current -cne $request.expected)) {
+      [Console]::Write('false')
+      return
     }
     Add-Type -TypeDefinition @'
 using System.Runtime.InteropServices;
@@ -49,9 +61,13 @@ public static class RadiusRegistry {
 '@
     if ($request.operation -eq 'acquire') {
       if ($null -eq $key) { $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($path) }
+      # A failed earlier retirement may be visible but not yet durable.
+      $status = [RadiusRegistry]::RegFlushKey($key.Handle)
+      if ($status -ne 0) { throw [ComponentModel.Win32Exception]::new($status) }
       $key.SetValue($request.id, $request.value, [Microsoft.Win32.RegistryValueKind]::String)
-    } elseif ($request.operation -eq 'release') {
-      $key.DeleteValue($request.id, $true)
+    } elseif ($request.operation -eq 'compare') {
+      if ($null -eq $request.value) { $key.DeleteValue($request.id, $true) }
+      else { $key.SetValue($request.id, $request.value, [Microsoft.Win32.RegistryValueKind]::String) }
     } else {
       throw 'Invalid admission registry operation.'
     }
@@ -70,12 +86,10 @@ public static class RadiusRegistry {
 const encodedScript = Buffer.from(script, "utf16le").toString("base64");
 
 export type WindowsAdmissionRegistry = (
-  request: {
-    id: string;
-  } & (
+  request: { id: string; namespace: string } & (
     | { operation: "read" }
     | { operation: "acquire"; value: string }
-    | { operation: "release"; nonce: string }
+    | { operation: "compare"; expected: string; value: string | null }
   )
 ) => Promise<unknown>;
 
@@ -104,7 +118,16 @@ export function createWindowsAdmissionRegistry(
             return;
           }
           try {
-            resolve(JSON.parse(stdout));
+            const result: unknown = JSON.parse(stdout);
+            if (result === "legacy-admission") {
+              reject(
+                new Error(
+                  "Legacy Radius registry admissions remain. Reconcile from the original preview before upgrading."
+                )
+              );
+              return;
+            }
+            resolve(result);
           } catch (cause) {
             reject(
               new Error("Windows deployment admission returned invalid data.", {

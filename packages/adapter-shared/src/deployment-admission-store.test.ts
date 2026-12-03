@@ -3,7 +3,9 @@ import * as fs from "node:fs/promises";
 import { mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { build } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDeploymentAdmissionStore } from "./deployment-admission-store.js";
 
@@ -53,16 +55,64 @@ describe("host-local deployment admission", () => {
     const store = createDeploymentAdmissionStore(root);
     const first = await store.acquire(key, record);
     if (!first) throw new Error("Fixture could not acquire admission.");
-    expect(await store.release(key, first.nonce)).toBe(true);
+    expect(await store.release(key, first.nonce, "reserved")).toBe(true);
     const replacement = await store.acquire(key, record);
     expect(replacement).not.toBeNull();
-    expect(await store.release(key, first.nonce)).toBe(false);
+    expect(await store.release(key, first.nonce, "reserved")).toBe(false);
     expect(await store.read(key)).toEqual(replacement);
   });
 
+  it("allows exactly one winner when revocation races with issuance", async () => {
+    const owner = createDeploymentAdmissionStore(root);
+    const recovery = createDeploymentAdmissionStore(root);
+    const lease = await owner.acquire(key, record);
+    if (!lease) throw new Error("Missing test reservation");
+    const [armed, revoked] = await Promise.allSettled([
+      owner.arm(key, lease.nonce, "reserved", "issued"),
+      recovery.release(key, lease.nonce, "reserved")
+    ]);
+    expect(
+      [armed, revoked].filter(
+        (result) => result.status === "fulfilled" && result.value
+      )
+    ).toHaveLength(1);
+    if (armed.status === "fulfilled" && armed.value) {
+      expect(await owner.read(key)).toMatchObject({ phase: "issued" });
+      expect(await recovery.release(key, lease.nonce, "reserved")).toBe(false);
+    } else {
+      expect(await owner.read(key)).toBeNull();
+      expect(await owner.arm(key, lease.nonce, "reserved", "issued")).toBe(
+        false
+      );
+    }
+  });
+
+  it("does not allow revocation after preparation has been durably authorized", async () => {
+    const store = createDeploymentAdmissionStore(root);
+    const lease = await store.acquire(key, record);
+    if (!lease) throw new Error("Missing test reservation");
+    expect(await store.arm(key, lease.nonce, "reserved", "preparing")).toBe(
+      true
+    );
+    expect(await store.release(key, lease.nonce, "reserved")).toBe(false);
+    expect(await store.arm(key, lease.nonce, "preparing", "issued")).toBe(true);
+    expect(await store.read(key)).toMatchObject({ phase: "issued" });
+  });
+
   it("keeps the winning admission after both competing processes exit", async () => {
-    const source = new URL("./deployment-admission-store.ts", import.meta.url)
-      .href;
+    const module = join(root, "store.mjs");
+    await build({
+      entryPoints: [
+        fileURLToPath(
+          new URL("./deployment-admission-store.ts", import.meta.url)
+        )
+      ],
+      bundle: true,
+      platform: "node",
+      format: "esm",
+      outfile: module
+    });
+    const source = pathToFileURL(module).href;
     const run = promisify(execFile);
     const acquire = () =>
       run(
@@ -99,16 +149,16 @@ describe("host-local deployment admission", () => {
     if (!lease) throw new Error("Fixture could not acquire admission.");
     const [directory] = await readdir(root);
     if (!directory) throw new Error("Fixture admission directory is missing.");
-    const file = join(root, directory, lease.nonce);
-    await writeFile(file, '{"version":1,"record":');
+    const file = join(root, directory, `${lease.nonce}.reserved`);
+    await writeFile(file, '{"version":2,"record":');
     await expect(store.read(key)).rejects.toThrow();
     expect(await store.acquire(key, record)).toBeNull();
-    await writeFile(file, JSON.stringify({ version: 2, record }));
+    await writeFile(file, JSON.stringify({ version: 1, record }));
     await expect(store.read(key)).rejects.toThrow("remains blocked");
     expect(await store.acquire(key, record)).toBeNull();
     await writeFile(
       file,
-      JSON.stringify({ version: 1, record: { ...record, environment: "qa" } })
+      JSON.stringify({ version: 2, record: { ...record, environment: "qa" } })
     );
     await expect(store.read(key)).rejects.toThrow("remains blocked");
     await unlink(file);
@@ -116,7 +166,9 @@ describe("host-local deployment admission", () => {
     await expect(store.read(key)).rejects.toThrow("incomplete");
     await unlink(join(root, directory, "not-a-nonce"));
     await expect(store.read(key)).resolves.toBeNull();
-    expect(await store.acquire(key, record)).not.toBeNull();
+    const next = await store.acquire(key, record);
+    if (process.platform === "win32") expect(next).toBeNull();
+    else expect(next).not.toBeNull();
   });
 
   it("reports unavailable storage rather than treating it as an empty store", async () => {
@@ -141,9 +193,9 @@ describe("host-local deployment admission", () => {
   it("does not use an invalid nonce to release an existing admission", async () => {
     const store = createDeploymentAdmissionStore(root);
     const lease = await store.acquire(key, record);
-    await expect(store.release(key, "../elsewhere")).rejects.toThrow(
-      "Invalid admission nonce"
-    );
+    await expect(
+      store.release(key, "../elsewhere", "reserved")
+    ).rejects.toThrow("Invalid admission nonce");
     expect(await store.read(key)).toEqual(lease);
   });
 
@@ -243,6 +295,7 @@ describe("host-local deployment admission", () => {
     "does not grant admission when syncing the %s directory fails",
     async (when) => {
       const resolved = await fs.realpath(root);
+      let failed = false;
       const store = createDeploymentAdmissionStore(
         root,
         {
@@ -250,12 +303,14 @@ describe("host-local deployment admission", () => {
           open: async (path, flags, mode) => {
             const handle = await fs.open(path, flags, mode);
             if (
+              !failed &&
               flags === "r" &&
               (when === "staging" ? String(path).includes(".stage-")
               : when === "ancestor" ? path === dirname(resolved)
               : path === resolved)
             )
               handle.sync = async () => {
+                failed = true;
                 throw failure("EIO");
               };
             return handle;
@@ -272,6 +327,88 @@ describe("host-local deployment admission", () => {
       await expect(restarted.acquire(key, record)).resolves.toMatchObject({
         record
       });
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "keeps a visible phase change blocked if the arm durability barrier fails",
+    async () => {
+      const owner = createDeploymentAdmissionStore(root, undefined, root);
+      const lease = await owner.acquire(key, record);
+      if (!lease) throw new Error("Missing test admission.");
+      const broken = createDeploymentAdmissionStore(
+        root,
+        {
+          ...fs,
+          open: async (path, flags, mode) => {
+            const handle = await fs.open(path, flags, mode);
+            handle.sync = async () => {
+              throw failure("EIO");
+            };
+            return handle;
+          }
+        },
+        root
+      );
+      await expect(
+        broken.arm(key, lease.nonce, "reserved", "issued")
+      ).rejects.toMatchObject({ code: "EIO" });
+      expect(await owner.read(key)).toMatchObject({ phase: "issued" });
+      expect(await owner.release(key, lease.nonce, "reserved")).toBe(false);
+      expect(await owner.acquire(key, record)).toBeNull();
+    }
+  );
+
+  it.skipIf(process.platform === "win32").each(["record", "parent"] as const)(
+    "does not report successful retirement after the %s barrier fails and flushes a successor",
+    async (barrier) => {
+      const directory = await fs.realpath(root);
+      const owner = createDeploymentAdmissionStore(
+        directory,
+        undefined,
+        directory
+      );
+      const lease = await owner.acquire(key, record);
+      if (!lease) throw new Error("Missing test admission.");
+      const broken = createDeploymentAdmissionStore(
+        directory,
+        {
+          ...fs,
+          open: async (path, flags, mode) => {
+            const handle = await fs.open(path, flags, mode);
+            if ((barrier === "parent") === (path === directory))
+              handle.sync = async () => {
+                throw failure("EIO");
+              };
+            return handle;
+          }
+        },
+        directory
+      );
+      await expect(
+        broken.release(key, lease.nonce, "reserved")
+      ).rejects.toMatchObject({ code: "EIO" });
+      const observed: string[] = [];
+      const next = createDeploymentAdmissionStore(
+        directory,
+        {
+          ...fs,
+          open: async (path, flags, mode) => {
+            const handle = await fs.open(path, flags, mode);
+            const sync = handle.sync.bind(handle);
+            handle.sync = async () => {
+              observed.push(String(path));
+              await sync();
+            };
+            return handle;
+          }
+        },
+        directory
+      );
+      const replacement = await next.acquire(key, record);
+      expect(replacement?.nonce).not.toBe(lease.nonce);
+      expect(observed.at(-1)).toBe(directory);
+      expect(await owner.read(key)).toEqual(replacement);
     }
   );
 
@@ -399,6 +536,83 @@ describe("host-local deployment admission", () => {
     await expect(store.read(key)).rejects.toMatchObject({ code: "EACCES" });
   });
 
+  it.each(["ENOENT", "EACCES"])(
+    "does not grant authority when reading a visible reservation fails with %s",
+    async (code) => {
+      const owner = createDeploymentAdmissionStore(root);
+      const lease = await owner.acquire(key, record);
+      if (!lease) throw new Error("Missing test admission.");
+      const observer = createDeploymentAdmissionStore(root, {
+        ...fs,
+        readFile: async () => {
+          throw failure(code);
+        }
+      });
+      if (code === "ENOENT")
+        await expect(observer.read(key)).rejects.toThrow(
+          "changed while reading"
+        );
+      else await expect(observer.read(key)).rejects.toMatchObject({ code });
+      expect(await owner.read(key)).toEqual(lease);
+    }
+  );
+
+  it("reports an unexpected transition failure without returning issuance authority", async () => {
+    const owner = createDeploymentAdmissionStore(root);
+    const lease = await owner.acquire(key, record);
+    if (!lease) throw new Error("Missing test admission.");
+    const observer = createDeploymentAdmissionStore(root, {
+      ...fs,
+      rename: async () => {
+        throw failure("EIO");
+      }
+    });
+    await expect(
+      observer.arm(key, lease.nonce, "reserved", "issued")
+    ).rejects.toMatchObject({ code: "EIO" });
+    await expect(
+      observer.arm(key, "invalid", "reserved", "issued")
+    ).rejects.toThrow("Invalid admission nonce");
+    expect(await owner.read(key)).toEqual(lease);
+  });
+  it("does not arm a reservation retired after the phase was read", async () => {
+    const owner = createDeploymentAdmissionStore(root);
+    const lease = await owner.acquire(key, record);
+    if (!lease) throw new Error("Missing test admission.");
+    const observer = createDeploymentAdmissionStore(root, {
+      ...fs,
+      rename: async (from, to) => {
+        expect(await owner.release(key, lease.nonce, "reserved")).toBe(true);
+        await fs.rename(from, to);
+      }
+    });
+    await expect(
+      observer.arm(key, lease.nonce, "reserved", "issued")
+    ).resolves.toBe(false);
+    expect(await owner.read(key)).toBeNull();
+  });
+
+  it("does not remove a successor that replaced the empty reservation directory", async () => {
+    const owner = createDeploymentAdmissionStore(root);
+    const lease = await owner.acquire(key, record);
+    if (!lease) throw new Error("Missing test admission.");
+    const successor = { ...record, correlation: "dep-replacement" };
+    const observer = createDeploymentAdmissionStore(root, {
+      ...fs,
+      rmdir: async (path) => {
+        // Windows cannot rename over an empty directory, so model the
+        // successor's publication after the kernel removed the empty one.
+        if (process.platform === "win32") await fs.rmdir(path);
+        expect(await owner.acquire(key, successor)).not.toBeNull();
+        await fs.rmdir(path);
+      }
+    });
+    await expect(observer.release(key, lease.nonce, "reserved")).resolves.toBe(
+      true
+    );
+    expect(await owner.read(key)).toMatchObject({ record: successor });
+  });
+
   it("keeps the lease when nonce removal is denied", async () => {
     const store = createDeploymentAdmissionStore(root, {
       ...fs,
@@ -408,7 +622,9 @@ describe("host-local deployment admission", () => {
     });
     const lease = await store.acquire(key, record);
     if (!lease) throw new Error("Fixture could not acquire admission.");
-    await expect(store.release(key, lease.nonce)).rejects.toMatchObject({
+    await expect(
+      store.release(key, lease.nonce, "reserved")
+    ).rejects.toMatchObject({
       code: "EACCES"
     });
     expect(await store.read(key)).toEqual(lease);

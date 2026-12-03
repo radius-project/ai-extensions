@@ -106,7 +106,11 @@ describe("Canvas deployment host composition", () => {
           `/repos/${repo}/actions/workflows/${record.workflow}/runs?`
         )
       ) {
-        payload = [{ workflow_runs: [{ id: 42, display_title: title }] }];
+        payload = [
+          { total_count: 1, workflow_runs: [{ id: 42, display_title: title }] }
+        ];
+      } else if (path === `/repos/${repo}/actions/runs/42`) {
+        payload = { run_attempt: 1 };
       } else if (path === `/repos/${repo}/actions/runs/42/attempts/1`) {
         payload = {
           id: 42,
@@ -147,7 +151,9 @@ describe("Canvas deployment host composition", () => {
     const input = { repo, environment: key.environment, branch: "main" };
     try {
       const admission = await store.acquire(key, record);
-      expect(admission).not.toBeNull();
+      if (!admission) throw new Error("Missing test admission.");
+      await store.arm(key, admission.nonce, "reserved", "issued");
+      const issued = { ...admission, phase: "issued" };
       expect(await runtime.start(input)).toMatchObject({
         ok: false,
         status: 503,
@@ -170,14 +176,14 @@ describe("Canvas deployment host composition", () => {
         )
       });
       expect(wrongAccountRun).not.toHaveBeenCalled();
-      expect(await store.read(key)).toEqual(admission);
+      expect(await store.read(key)).toEqual(issued);
 
       expect(await runtime.start(input)).toMatchObject({
         ok: false,
         status: 503,
         error: expect.stringContaining("verified terminal outcome")
       });
-      expect(await store.read(key)).toEqual(admission);
+      expect(await store.read(key)).toEqual(issued);
       expect(selected).toHaveBeenCalledWith(record.account);
 
       terminal = true;

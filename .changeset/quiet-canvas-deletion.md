@@ -2,4 +2,4 @@
 "radius": patch
 ---
 
-**Fixed:** Keep Canvas deletion tied to the deployment, workflow attempt, cloud provider, and GitHub account you confirmed. The workflow refuses to delete if that run was retried after confirmation and rechecks force-delete evidence before touching cloud resources. Canvas saves a reservation before dispatch so an unresolved run can block another deploy or delete after a restart. If GitHub explicitly rate-limits a delete, you can retry after the limit clears.
+**Fixed:** Keep Canvas deletion tied to the deployment, workflow attempt, cloud provider, and GitHub account you confirmed. Canvas saves a reservation before dispatch and lets you clear it after verifying the original workflow finished or the original process stopped before a workflow or secret write could start. If GitHub does not confirm whether the operation started, Canvas keeps the reservation and does not retry.

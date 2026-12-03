@@ -11,6 +11,7 @@ import {
   unlink
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { createDeploymentAdmissionOwner } from "./deployment-admission-owner.js";
 
 export interface DeploymentAdmissionKey {
   host: string;
@@ -31,11 +32,22 @@ export interface DeploymentAdmissionRecord {
 
 export interface StoredDeploymentAdmission {
   nonce: string;
+  phase: DeploymentAdmissionPhase;
   record: DeploymentAdmissionRecord;
 }
 
+export type DeploymentAdmissionPhase = "reserved" | "preparing" | "issued";
+export type DeploymentAdmissionArm =
+  ["reserved", "preparing" | "issued"] | ["preparing", "issued"];
+
 export const noncePattern =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function isAdmissionPhase(
+  value: unknown
+): value is DeploymentAdmissionPhase {
+  return value === "reserved" || value === "preparing" || value === "issued";
+}
 
 export function isRecord(value: unknown): value is DeploymentAdmissionRecord {
   return (
@@ -167,18 +179,75 @@ export function createDeploymentAdmissionStore(
     return resolved;
   }
 
+  async function read(
+    key: DeploymentAdmissionKey
+  ): Promise<StoredDeploymentAdmission | null> {
+    const path = directory(key);
+    const entries = await fs.readdir(path).catch((error: unknown) => {
+      if (hasCode(error, "ENOENT")) return null;
+      throw error;
+    });
+    if (!entries) {
+      const info = await fs.stat(root).catch((error: unknown) => {
+        if (hasCode(error, "ENOENT")) return null;
+        throw error;
+      });
+      if (info && !info.isDirectory())
+        throw new Error("Deployment admission storage is not a directory.");
+      return null;
+    }
+    const [entry] = entries;
+    if (!entry) return null;
+    const [nonce, phase, extra] = entry.split(".");
+    if (
+      entries.length !== 1 ||
+      !nonce ||
+      extra !== undefined ||
+      !noncePattern.test(nonce) ||
+      !isAdmissionPhase(phase)
+    )
+      throw new Error(
+        "Deployment admission is incomplete or from a preview; it remains blocked."
+      );
+    const contents = await fs
+      .readFile(join(path, entry), "utf8")
+      .catch((error: unknown) => {
+        if (hasCode(error, "ENOENT"))
+          throw new Error(
+            "Deployment admission changed while reading; recheck it.",
+            { cause: error }
+          );
+        throw error;
+      });
+    const value: unknown = JSON.parse(contents);
+    if (
+      typeof value !== "object" ||
+      value === null ||
+      !("version" in value) ||
+      value.version !== 2 ||
+      !("record" in value) ||
+      !isRecord(value.record) ||
+      value.record.environment.toLowerCase() !== key.environment.toLowerCase()
+    )
+      throw new Error("Deployment admission is invalid; it remains blocked.");
+    return { nonce, phase, record: value.record };
+  }
+
   return {
+    owner: createDeploymentAdmissionOwner(),
     async acquire(
       key: DeploymentAdmissionKey,
-      record: DeploymentAdmissionRecord
+      record: DeploymentAdmissionRecord,
+      nonce = randomUUID()
     ): Promise<StoredDeploymentAdmission | null> {
       if (
+        !noncePattern.test(nonce) ||
         !isRecord(record) ||
         record.environment.toLowerCase() !== key.environment.toLowerCase()
       )
         throw new Error("Invalid deployment admission.");
       const path = directory(key);
-      const nonce = randomUUID();
+      const name = `${nonce}.reserved`;
       const staging = join(root, `.stage-${nonce}`);
       const saved: DeploymentAdmissionRecord = {
         correlation: record.correlation,
@@ -196,22 +265,20 @@ export function createDeploymentAdmissionStore(
       await fs.mkdir(staging, { mode: 0o700 });
       let published = false;
       try {
-        const file = await fs.open(join(staging, nonce), "wx", 0o600);
+        const file = await fs.open(join(staging, name), "wx", 0o600);
         try {
-          await file.writeFile(JSON.stringify({ version: 1, record: saved }));
+          await file.writeFile(JSON.stringify({ version: 2, record: saved }));
           await file.sync();
         } finally {
           await file.close();
         }
-        // The Windows production wrapper flushes its registry record instead.
         let publicationParent: string | undefined;
         if (stableParent) {
           await syncDirectory(staging);
           publicationParent = await syncAdmissionAncestors(stableParent);
         }
-        // The visible directory is installed with a complete record. An
-        // empty visible directory can only remain from a nonce removal.
-        await removeEmpty(path);
+        // POSIX rename can atomically replace an empty directory. Acquisition
+        // never unlinks a visible directory owned by a concurrent remover.
         try {
           await fs.rename(staging, path);
           published = true;
@@ -237,8 +304,10 @@ export function createDeploymentAdmissionStore(
             // No dispatch is possible before acquire returns. Retire this
             // nonce so a recoverable I/O failure does not strand admission.
             try {
-              await fs.unlink(join(path, nonce));
+              await fs.unlink(join(path, name));
+              await syncDirectory(path);
               await removeEmpty(path);
+              await syncDirectory(publicationParent);
             } catch (cleanupError) {
               throw new AggregateError(
                 [syncError, cleanupError],
@@ -249,69 +318,62 @@ export function createDeploymentAdmissionStore(
             throw syncError;
           }
         }
-        return { nonce, record: saved };
+        return { nonce, phase: "reserved", record: saved };
       } finally {
         if (!published) {
-          await fs.unlink(join(staging, nonce)).catch((error: unknown) => {
+          await fs.unlink(join(staging, name)).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
           });
           await removeEmpty(staging);
         }
       }
     },
-    async read(
-      key: DeploymentAdmissionKey
-    ): Promise<StoredDeploymentAdmission | null> {
-      const path = directory(key);
-      const entries = await fs.readdir(path).catch((error: unknown) => {
-        if (hasCode(error, "ENOENT")) return null;
-        throw error;
-      });
-      if (!entries) {
-        const info = await fs.stat(root).catch((error: unknown) => {
-          if (hasCode(error, "ENOENT")) return null;
-          throw error;
-        });
-        if (info && !info.isDirectory())
-          throw new Error("Deployment admission storage is not a directory.");
-        return null;
-      }
-      if (entries.length === 0) return null;
-      const [nonce] = entries;
-      if (entries.length !== 1 || !nonce || !noncePattern.test(nonce))
-        throw new Error(
-          "Deployment admission is incomplete; it remains blocked."
-        );
-      const value: unknown = JSON.parse(
-        await fs.readFile(join(path, nonce), "utf8")
-      );
-      if (
-        typeof value !== "object" ||
-        value === null ||
-        !("version" in value) ||
-        value.version !== 1 ||
-        !("record" in value) ||
-        !isRecord(value.record) ||
-        value.record.environment.toLowerCase() !== key.environment.toLowerCase()
-      )
-        throw new Error("Deployment admission is invalid; it remains blocked.");
-      return { nonce, record: value.record };
-    },
-    async release(
+    read,
+    async arm(
       key: DeploymentAdmissionKey,
-      nonce: string
+      nonce: string,
+      ...[from, to]: DeploymentAdmissionArm
     ): Promise<boolean> {
       if (!noncePattern.test(nonce))
         throw new Error("Invalid admission nonce.");
+      const observed = await read(key);
+      if (observed?.nonce !== nonce || observed.phase !== from) return false;
       const path = directory(key);
       try {
-        await fs.unlink(join(path, nonce));
+        await fs.rename(
+          join(path, `${nonce}.${from}`),
+          join(path, `${nonce}.${to}`)
+        );
       } catch (error) {
         if (hasCode(error, "ENOENT")) return false;
         throw error;
       }
+      if (stableParent) await syncDirectory(path);
+      return true;
+    },
+    async release(
+      key: DeploymentAdmissionKey,
+      nonce: string,
+      phase: DeploymentAdmissionPhase
+    ): Promise<boolean> {
+      if (!noncePattern.test(nonce))
+        throw new Error("Invalid admission nonce.");
+      const observed = await read(key);
+      if (observed?.nonce !== nonce || observed.phase !== phase) return false;
+      const path = directory(key);
+      const syncHandle = stableParent ? await fs.open(path, "r") : undefined;
+      try {
+        await fs.unlink(join(path, `${nonce}.${phase}`));
+        await syncHandle?.sync();
+      } catch (error) {
+        if (hasCode(error, "ENOENT")) return false;
+        throw error;
+      } finally {
+        await syncHandle?.close();
+      }
       // Only the caller that unlinked this nonce can remove the directory.
       await removeEmpty(path);
+      if (stableParent) await syncDirectory(root);
       return true;
     }
   };

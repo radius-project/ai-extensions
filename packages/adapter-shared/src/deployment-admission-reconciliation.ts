@@ -1,6 +1,7 @@
 import { confirmedWorkflowConclusion } from "@radius-project/core";
 import type {
   DeploymentAdmissionKey,
+  DeploymentAdmissionPhase,
   StoredDeploymentAdmission
 } from "./deployment-admission-store.js";
 
@@ -47,45 +48,68 @@ export function exactTerminalDeploymentRun(
   );
 }
 
-export async function reconcileDeploymentAdmission(
-  input: {
-    key: DeploymentAdmissionKey;
-    repo: string;
-    account: string;
-    workflow: string;
-    pending: StoredDeploymentAdmission;
-  },
-  ports: {
-    discover(
-      correlation: string,
-      since: number,
-      workflow: string
-    ): Promise<number | null>;
-    readRun(runId: number): Promise<unknown>;
-    release(key: DeploymentAdmissionKey, nonce: string): Promise<boolean>;
-  }
-): Promise<boolean> {
+type AdmissionObservation = {
+  key: DeploymentAdmissionKey;
+  repo: string;
+  account: string;
+  workflow: string;
+  pending: StoredDeploymentAdmission;
+};
+
+type AdmissionObservationPorts = {
+  discover(
+    correlation: string,
+    since: number,
+    workflow: string
+  ): Promise<number | null>;
+  readRun(runId: number): Promise<unknown>;
+};
+
+export async function observeDeploymentAdmission(
+  input: AdmissionObservation,
+  ports: AdmissionObservationPorts
+): Promise<"terminal" | "none" | "inconclusive"> {
   const { key, repo, account, pending } = input;
   const { record } = pending;
-  if (account.toLowerCase() !== record.account.toLowerCase()) return false;
+  if (account.toLowerCase() !== record.account.toLowerCase())
+    return "inconclusive";
   const workflow = record.workflow ?? input.workflow;
   const runId = await ports.discover(
     record.correlation,
     record.startedAt,
     workflow
   );
-  if (runId === null || !Number.isSafeInteger(runId) || runId < 1) return false;
-  if (
-    !exactTerminalDeploymentRun(await ports.readRun(runId), {
-      repo,
-      repositoryId: key.repositoryId,
-      runId,
-      workflow,
-      title: deploymentAdmissionRunTitle(workflow, record)
-    })
-  )
-    return false;
-  return ports.release(key, pending.nonce);
+  if (runId === null) return "none";
+  if (!Number.isSafeInteger(runId) || runId < 1) return "inconclusive";
+  return (
+      exactTerminalDeploymentRun(await ports.readRun(runId), {
+        repo,
+        repositoryId: key.repositoryId,
+        runId,
+        workflow,
+        title: deploymentAdmissionRunTitle(workflow, record)
+      })
+    ) ?
+      "terminal"
+    : "inconclusive";
+}
+
+export async function reconcileDeploymentAdmission(
+  input: AdmissionObservation,
+  ports: AdmissionObservationPorts & {
+    release(
+      key: DeploymentAdmissionKey,
+      nonce: string,
+      phase: DeploymentAdmissionPhase
+    ): Promise<boolean>;
+  }
+): Promise<boolean> {
+  const { key, pending } = input;
+  return (
+    pending.phase === "issued" &&
+    (await observeDeploymentAdmission(input, ports)) === "terminal" &&
+    (await ports.release(key, pending.nonce, pending.phase))
+  );
 }
 
 export function deploymentAdmissionRunTitle(

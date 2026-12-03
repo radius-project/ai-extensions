@@ -168,6 +168,45 @@ describe("guarded application delete dispatch", () => {
     ).rejects.toThrow("cannot be identified uniquely");
   });
 
+  it.each([
+    ["missing count", [{ workflow_runs: [] }], "complete"],
+    [
+      "count changes",
+      [
+        { total_count: 1, workflow_runs: [] },
+        { total_count: 2, workflow_runs: [] }
+      ],
+      "complete"
+    ],
+    [
+      "duplicate IDs",
+      [
+        {
+          total_count: 2,
+          workflow_runs: [
+            { id: 8, display_title: "one" },
+            { id: 8, display_title: "two" }
+          ]
+        }
+      ],
+      "duplicate"
+    ]
+  ] as const)(
+    "refuses complete discovery proof with %s",
+    async (_name, history, error) => {
+      const github = createSelectedDeleteGitHub(
+        selectedExecutor(async () => ({
+          code: 0,
+          stdout: JSON.stringify(history),
+          stderr: ""
+        }))
+      );
+      await expect(
+        github.discover(repo, "target", 1800000000000, undefined, true)
+      ).rejects.toThrow(error);
+    }
+  );
+
   it("accepts force evidence tied to the original terminal failure", async () => {
     await expect(
       assertOriginalFailedDeleteRun(repo, 8, async () => ({
@@ -222,6 +261,7 @@ describe("guarded application delete dispatch", () => {
     "uncertain",
     "before execution",
     "approval revoked under lease",
+    "reservation retired before the dispatch arm",
     "deploy acquires during preflight",
     "newer record",
     "rollout",
@@ -415,6 +455,7 @@ describe("guarded application delete dispatch", () => {
               {}
             : [{ id: outcome === "newer record" ? 43 : 42, environment: "dev" }]
           ],
+          [`/repos/${repo}/actions/runs/8`, { run_attempt: 1 }],
           [
             `/repos/${repo}/actions/runs/8/attempts/1`,
             {
@@ -448,7 +489,9 @@ describe("guarded application delete dispatch", () => {
             : [];
           return {
             code: 0,
-            stdout: JSON.stringify([{ workflow_runs }]),
+            stdout: JSON.stringify([
+              { total_count: workflow_runs.length, workflow_runs }
+            ]),
             stderr: ""
           };
         }
@@ -457,6 +500,11 @@ describe("guarded application delete dispatch", () => {
         return { code: 0, stdout: JSON.stringify(read.get(route)), stderr: "" };
       };
       const executor = selectedExecutor(run);
+      const arm: typeof store.arm = async (target, nonce, ...transition) => {
+        if (outcome === "reservation retired before the dispatch arm")
+          await otherProcess.release(target, nonce, transition[0]);
+        return store.arm(target, nonce, ...transition);
+      };
       const input = {
         target: {
           repo,
@@ -483,7 +531,7 @@ describe("guarded application delete dispatch", () => {
         force,
         executor,
         workflows,
-        store,
+        store: { ...store, arm },
         id: () => "test",
         now: () => 1800000000000,
         sleep,
@@ -526,12 +574,14 @@ describe("guarded application delete dispatch", () => {
         expect(post).not.toHaveBeenCalled();
       } else if (
         outcome === "before execution" ||
-        outcome === "approval revoked under lease"
+        outcome === "approval revoked under lease" ||
+        outcome === "reservation retired before the dispatch arm"
       ) {
         await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
-          outcome === "before execution" ? "did not start" : (
-            "confirmed force proof changed"
-          )
+          outcome === "before execution" ? "did not start"
+          : outcome === "reservation retired before the dispatch arm" ?
+            "reservation changed"
+          : "confirmed force proof changed"
         );
         expect(await store.read(key)).toBeNull();
         expect(post).not.toHaveBeenCalled();

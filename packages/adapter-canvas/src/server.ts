@@ -290,6 +290,7 @@ import { createServerRouteTable } from "./server/route-table.js";
 import { createLivenessSourceRoutes } from "./server/routes/liveness-source.js";
 import { createDeploymentsRoutes } from "./server/routes/deployments.js";
 import { createApplicationDeleteBinding } from "./server/services/application-delete-binding.js";
+import { createDeploymentAdmissionRecovery } from "./server/services/deployment-admission-recovery.js";
 import { createCanvasDeleteAdmissionStore } from "./server/services/guarded-application-delete.js";
 import {
   createOperationsStatusRoutes,
@@ -5800,6 +5801,21 @@ export function createProductionCanvasServerRuntime(
     (await getGitHubIdentity({ fresh: true })).displayLogin;
   const deploymentsRoutes = createDeploymentsRoutes({
     readDeleteLogin,
+    recoverAdmission: createDeploymentAdmissionRecovery({
+      store: deleteAdmissionStore,
+      readState: (id, view) => {
+        const entry = canvasServer.instances.get(id);
+        const page = view === "deployments" ? "deploying" : "deployed";
+        return entry?.page === page ? entry.state : undefined;
+      },
+      readLogin: readDeleteLogin,
+      selectExecutor: createSelectedGhExecutor,
+      isShuttingDown: () =>
+        executionOwner.isShuttingDown() ||
+        deploymentRuntime.owner.isShuttingDown(),
+      id: randomUUID,
+      now: Date.now
+    }),
     bindDelete: createApplicationDeleteBinding({
       readDeleteLogin,
       createExecutor: (login) =>

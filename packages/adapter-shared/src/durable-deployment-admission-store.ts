@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import {
   admissionKeyHash,
   createDeploymentAdmissionStore,
+  isAdmissionPhase,
   isRecord,
   noncePattern,
-  type DeploymentAdmissionKey
+  type DeploymentAdmissionKey,
+  type StoredDeploymentAdmission
 } from "./deployment-admission-store.js";
 import { windowsAdmissionRegistry } from "./windows-admission-registry.js";
 
@@ -16,7 +17,8 @@ export function createDurableDeploymentAdmissionStore(
     process.platform === "win32"
   ) ?
     windowsAdmissionRegistry
-  : null
+  : null,
+  namespace = "canvas-v2"
 ): ReturnType<typeof createDeploymentAdmissionStore> {
   const files = createDeploymentAdmissionStore(
     root,
@@ -24,79 +26,97 @@ export function createDurableDeploymentAdmissionStore(
     registry ? undefined : stableParent
   );
   if (!registry) return files;
-  const namespace = resolve(root).toLowerCase();
-  function idFor(key: DeploymentAdmissionKey) {
-    return createHash("sha256")
-      .update(JSON.stringify([namespace, admissionKeyHash(key)]))
-      .digest("hex");
+  const execute = registry;
+  function target(key: DeploymentAdmissionKey) {
+    return { namespace, id: admissionKeyHash(key) };
+  }
+  async function rejectLegacyFiles(key: DeploymentAdmissionKey) {
+    if (await files.read(key))
+      throw new Error("Unexpected Windows file admission; it remains blocked.");
+  }
+  async function read(
+    key: DeploymentAdmissionKey
+  ): Promise<StoredDeploymentAdmission | null> {
+    await rejectLegacyFiles(key);
+    const saved = await execute({ operation: "read", ...target(key) });
+    if (saved === null) return null;
+    if (
+      !saved ||
+      typeof saved !== "object" ||
+      !("nonce" in saved) ||
+      typeof saved.nonce !== "string" ||
+      !noncePattern.test(saved.nonce) ||
+      !("phase" in saved) ||
+      !isAdmissionPhase(saved.phase) ||
+      !("record" in saved) ||
+      !isRecord(saved.record) ||
+      saved.record.environment.toLowerCase() !== key.environment.toLowerCase()
+    )
+      throw new Error(
+        "Windows deployment admission is invalid; it remains blocked."
+      );
+    return { nonce: saved.nonce, phase: saved.phase, record: saved.record };
+  }
+  function mutationResult(result: unknown): boolean {
+    if (typeof result !== "boolean")
+      throw new Error("Invalid Windows deployment admission mutation result.");
+    return result;
   }
   return {
-    async acquire(key, record) {
-      const id = idFor(key);
-      const lease = await files.acquire(key, record);
-      if (!lease) return null;
-      try {
-        const written = await registry({
-          operation: "acquire",
-          id,
-          value: JSON.stringify(lease)
-        });
-        if (written === true) return lease;
-        if (written !== false)
-          throw new Error("Invalid Windows deployment admission result.");
-      } catch (cause) {
-        // Dispatch has not started. Retire only this nonce in both stores.
-        const cleanup = await Promise.allSettled([
-          registry({ operation: "release", id, nonce: lease.nonce }),
-          files.release(key, lease.nonce)
-        ]);
-        const failures = cleanup.flatMap((result) =>
-          result.status === "rejected" ? [result.reason] : []
-        );
-        if (failures.length)
-          throw new AggregateError(
-            [cause, ...failures],
-            "Could not persist or clean up Windows deployment admission.",
-            { cause }
-          );
-        throw cause;
-      }
-      await files.release(key, lease.nonce);
-      return null;
-    },
-    async read(key) {
-      const saved = await registry({ operation: "read", id: idFor(key) });
-      const file = await files.read(key);
-      if (saved === null) return file;
+    owner: files.owner,
+    async acquire(key, record, nonce = randomUUID()) {
       if (
-        typeof saved !== "object" ||
-        !("nonce" in saved) ||
-        typeof saved.nonce !== "string" ||
-        !noncePattern.test(saved.nonce) ||
-        !("record" in saved) ||
-        !isRecord(saved.record) ||
-        saved.record.environment.toLowerCase() !== key.environment.toLowerCase()
+        !noncePattern.test(nonce) ||
+        !isRecord(record) ||
+        record.environment.toLowerCase() !== key.environment.toLowerCase()
       )
-        throw new Error(
-          "Windows deployment admission is invalid; it remains blocked."
-        );
-      if (file && file.nonce !== saved.nonce)
-        throw new Error(
-          "Windows deployment admission records disagree; they remain blocked."
-        );
-      return { nonce: saved.nonce, record: saved.record };
+        throw new Error("Invalid deployment admission.");
+      await rejectLegacyFiles(key);
+      const lease: StoredDeploymentAdmission = {
+        nonce,
+        phase: "reserved",
+        record
+      };
+      return (
+          mutationResult(
+            await registry({
+              operation: "acquire",
+              ...target(key),
+              value: JSON.stringify(lease)
+            })
+          )
+        ) ?
+          lease
+        : null;
     },
-    async release(key, nonce) {
+    read,
+    async arm(key, nonce, from, to) {
       if (!noncePattern.test(nonce))
         throw new Error("Invalid admission nonce.");
-      const removed = await registry({
-        operation: "release",
-        id: idFor(key),
-        nonce
-      });
-      if (typeof removed !== "boolean")
-        throw new Error("Invalid Windows deployment admission release.");
-      return (await files.release(key, nonce)) || removed;
+      const saved = await read(key);
+      if (saved?.nonce !== nonce || saved.phase !== from) return false;
+      return mutationResult(
+        await registry({
+          operation: "compare",
+          ...target(key),
+          expected: JSON.stringify(saved),
+          value: JSON.stringify({ ...saved, phase: to })
+        })
+      );
+    },
+    async release(key, nonce, phase) {
+      if (!noncePattern.test(nonce))
+        throw new Error("Invalid admission nonce.");
+      const saved = await read(key);
+      if (saved?.nonce !== nonce || saved.phase !== phase) return false;
+      return mutationResult(
+        await registry({
+          operation: "compare",
+          ...target(key),
+          expected: JSON.stringify(saved),
+          value: null
+        })
+      );
     }
   };
 }

@@ -86,6 +86,9 @@ function dependencies(
 ): DeploymentsDependencies {
   const { probeDeleteConflict, ...routeOverrides } = overrides;
   return {
+    recoverAdmission: () => {
+      throw new Error("Unexpected recovery");
+    },
     readDeleteLogin: async () => "",
     bindDelete: async () => ({
       resolveDeployment: (target) => {
@@ -257,7 +260,7 @@ const JSON_HEADERS = {
 };
 
 describe("deployments routes (SU-06)", () => {
-  it("declares exactly the eleven routes it owns", () => {
+  it("declares exactly the routes it owns", () => {
     const routes = createDeploymentsRoutes(dependencies());
     expect(Object.keys(routes)).toEqual([
       "GET /api/deploy-status",
@@ -270,7 +273,8 @@ describe("deployments routes (SU-06)", () => {
       "POST /api/deploy",
       "POST /api/deploy-reset",
       "POST /api/delete-deployment",
-      "POST /api/abandon-deployment"
+      "POST /api/abandon-deployment",
+      "POST /api/deployment-admission-recovery"
     ]);
   });
 

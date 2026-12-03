@@ -8,6 +8,7 @@ const input = {
   workflow: "delete-application.yml",
   pending: {
     nonce: "fixture-nonce",
+    phase: "issued" as const,
     record: {
       correlation: "dep-fixture",
       account: "fixture-user",
@@ -51,7 +52,11 @@ describe("reconciling a durable deployment admission", () => {
       "delete-application.yml"
     );
     expect(ports.readRun).toHaveBeenCalledWith(21);
-    expect(ports.release).toHaveBeenCalledWith(input.key, input.pending.nonce);
+    expect(ports.release).toHaveBeenCalledWith(
+      input.key,
+      input.pending.nonce,
+      "issued"
+    );
   });
 
   it.each([
@@ -92,6 +97,16 @@ describe("reconciling a durable deployment admission", () => {
     await expect(reconcileDeploymentAdmission(input, ports)).rejects.toThrow(
       "Unavailable"
     );
+    expect(ports.release).not.toHaveBeenCalled();
+  });
+
+  it("does not fetch an attempt when discovery reports an invalid run id", async () => {
+    const ports = fixture();
+    ports.discover.mockResolvedValue(-1);
+    await expect(reconcileDeploymentAdmission(input, ports)).resolves.toBe(
+      false
+    );
+    expect(ports.readRun).not.toHaveBeenCalled();
     expect(ports.release).not.toHaveBeenCalled();
   });
 });

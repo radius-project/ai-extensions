@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseDocument } from "yaml";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
+import { validateBrowserMutationRequest } from "../../../src/server/browser-mutation.js";
 import { createDeploymentsRoutes } from "../../../src/server/routes/deployments.js";
 import { isValidRepoSlug } from "../../../src/azure-oidc.js";
 import { createDeploymentAbandonmentService } from "../../../src/server/services/deployment-abandonment.js";
@@ -181,6 +182,7 @@ function start(
       | "triggerDeployFailureNotice"
       | "listEnvDeployment"
       | "bindDelete"
+      | "recoverAdmission"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -269,6 +271,11 @@ function start(
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
       readDeleteLogin: async () => "fixture",
+      recoverAdmission:
+        callbacks.recoverAdmission ??
+        (() => {
+          throw new Error("Unexpected recovery");
+        }),
       bindDelete: async (login) => {
         if (callbacks.bindDelete) return callbacks.bindDelete(login);
         if (login !== "fixture") throw new Error("GitHub account changed.");
@@ -394,7 +401,13 @@ function start(
         instances,
         routes,
         markActivity,
-        validateBrowserMutation: () => true,
+        validateBrowserMutation: (context) =>
+          context.pathname !== "/api/deployment-admission-recovery" ||
+          validateBrowserMutationRequest({
+            request: context.request,
+            baseUrl: instances.get(instanceId)?.baseUrl ?? "",
+            nonce: "recovery-mutation-fixture"
+          }),
         handleUnmatchedRequest: (_request, response) => {
           response.writeHead(404);
           response.end("unmatched");
@@ -479,6 +492,54 @@ function deleteBody(input: {
 }
 
 describe("deployments routes real-loopback HIT (RF-05)", () => {
+  it("authenticates recovery before forwarding the instance-bound target and reviewed token", async () => {
+    const token = "00000000-0000-0000-0000-000000000001";
+    const recoverAdmission = vi.fn<DeploymentsDependencies["recoverAdmission"]>(
+      async (input) =>
+        input.token ?
+          { status: 200, body: { message: "Reservation cleared" } }
+        : { status: 200, body: { message: "Review reservation", token } }
+    );
+    start({ recoverAdmission });
+    const entry = await container!.getOrCreate("panel-a");
+    const path = "/api/deployment-admission-recovery";
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      view: "deployments"
+    };
+    expect(
+      (await post(entry.baseUrl, path, JSON.stringify(target))).status
+    ).toBe(403);
+    expect(recoverAdmission).not.toHaveBeenCalled();
+    const allowed = (body: string) =>
+      fetch(`${entry.baseUrl}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: new URL(entry.baseUrl).origin,
+          "Sec-Fetch-Site": "same-origin",
+          "X-Radius-Mutation-Nonce": "recovery-mutation-fixture"
+        },
+        body
+      });
+    expect((await allowed("{")).status).toBe(400);
+    expect(
+      (await allowed(JSON.stringify({ ...target, token: 42 }))).status
+    ).toBe(400);
+    const preview = await allowed(JSON.stringify(target));
+    expect(preview.headers.get("Cache-Control")).toBe("no-store");
+    expect(await preview.json()).toMatchObject({ token });
+    const confirmed = await allowed(JSON.stringify({ ...target, token }));
+    expect(await confirmed.json()).toEqual({ message: "Reservation cleared" });
+    expect(recoverAdmission).toHaveBeenLastCalledWith({
+      instanceId: "panel-a",
+      view: "deployments",
+      target: { repo: target.repo, environment: target.environment },
+      token
+    });
+  });
+
   it("releases the local delete reservation when the bound runtime shuts down", async () => {
     const unexpected = () => {
       throw new Error("Unexpected external deletion work");
@@ -486,7 +547,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const store = {
       read: unexpected,
       acquire: unexpected,
-      release: unexpected
+      release: unexpected,
+      arm: unexpected,
+      owner: {
+        bind: unexpected,
+        isQuiesced: unexpected,
+        cleanQuiesced: unexpected
+      }
     };
     const deployment = createProductionDeploymentRuntime({
       awsEnabled: false,
@@ -3179,6 +3246,9 @@ function startDeploy(
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
       readDeleteLogin: async () => "",
+      recoverAdmission: () => {
+        throw new Error("Unexpected recovery");
+      },
       bindDelete: async (login) => {
         const deletion = callbacks.deletion;
         if (login !== "fixture" || !deletion)

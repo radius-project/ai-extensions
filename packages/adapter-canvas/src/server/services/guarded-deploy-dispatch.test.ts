@@ -33,7 +33,17 @@ it("refuses a deploy without an acting account before reading or reserving GitHu
     throw new Error("Must not use an unverified account");
   });
   const dispatch = createGuardedDeployDispatch(
-    { read: unexpected, acquire: unexpected, release: unexpected },
+    {
+      read: unexpected,
+      acquire: unexpected,
+      release: unexpected,
+      arm: unexpected,
+      owner: {
+        bind: unexpected,
+        isQuiesced: unexpected,
+        cleanQuiesced: unexpected
+      }
+    },
     { readActingLogin: async () => "", createExecutor: unexpected }
   );
   await expect(dispatch(request)).rejects.toThrow(
@@ -50,6 +60,9 @@ it.each([
   "wrong environment in remote history",
   "active remote deployment",
   "cancelled before send",
+  "cancelled before the armed preparation starts",
+  "reservation revoked before preparation",
+  "reservation revoked before dispatch",
   "secret provisioning failed",
   "cancelled during secret provisioning",
   "rate limited",
@@ -161,7 +174,25 @@ it.each([
       return executor;
     }
   };
-  const dispatch = createGuardedDeployDispatch(store, accounts);
+  const dispatch = createGuardedDeployDispatch(
+    {
+      ...store,
+      arm: async (target, nonce, ...transition) => {
+        if (
+          (scenario === "reservation revoked before preparation" &&
+            transition[1] === "preparing") ||
+          (scenario === "reservation revoked before dispatch" &&
+            transition[1] === "issued")
+        )
+          await otherProcess.release(target, nonce, transition[0]);
+        const armed = await store.arm(target, nonce, ...transition);
+        if (scenario === "cancelled before the armed preparation starts")
+          cancelled = armed && transition[1] === "preparing";
+        return armed;
+      }
+    },
+    accounts
+  );
   try {
     if (scenario === "delete owns reservation") {
       const deleteRecord = await otherProcess.acquire(key, {
@@ -185,7 +216,10 @@ it.each([
     }
     const outcome = dispatch({
       ...request,
-      prepare,
+      prepare:
+        scenario === "reservation revoked before dispatch" ? undefined : (
+          prepare
+        ),
       assertCurrent: () => {
         if (cancelled) throw new Error("Cancelled");
       }
@@ -193,15 +227,24 @@ it.each([
     if (
       scenario === "active remote deployment" ||
       scenario === "cancelled before send" ||
+      scenario === "cancelled before the armed preparation starts" ||
       scenario === "invalid remote history" ||
       scenario === "wrong environment in remote history"
     ) {
       await expect(outcome).rejects.toThrow(
         scenario === "active remote deployment" ?
           "environment deployment is active"
-        : scenario === "cancelled before send" ? "Cancelled"
+        : (
+          scenario === "cancelled before send" ||
+          scenario === "cancelled before the armed preparation starts"
+        ) ?
+          "Cancelled"
         : "Could not verify the current environment deployment"
       );
+      expect(prepare).not.toHaveBeenCalled();
+      expect(sends).toBe(0);
+    } else if (scenario.startsWith("reservation revoked")) {
+      await expect(outcome).rejects.toThrow("reservation changed");
       expect(prepare).not.toHaveBeenCalled();
       expect(sends).toBe(0);
     } else if (scenario === "cancelled during secret provisioning") {
@@ -239,6 +282,15 @@ it.each([
       const restarted = createGuardedDeployDispatch(otherProcess, accounts);
       await expect(restarted(request)).rejects.toThrow("already reserved");
       expect(sends).toBe(1);
+    } else if (
+      scenario === "secret provisioning failed" ||
+      scenario === "cancelled during secret provisioning"
+    ) {
+      expect(await otherProcess.read(key)).toMatchObject({
+        phase: "preparing"
+      });
+      await expect(dispatch(request)).rejects.toThrow("already reserved");
+      expect(sends).toBe(0);
     } else {
       expect(await otherProcess.read(key)).toBeNull();
     }

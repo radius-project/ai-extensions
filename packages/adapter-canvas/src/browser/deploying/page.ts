@@ -9,6 +9,7 @@ import { remediationView } from "@radius-project/core/remediations";
 import { createCommandAction } from "../command-action.js";
 import { createDeleteDeploymentDialog } from "../delete-dialog.js";
 import { loadCleanupDetails } from "../deployment-cleanup.js";
+import { bindDeploymentAdmissionRecovery } from "../deployment-admission-recovery.js";
 import { deletionInventoryResources } from "../deletion-inventory.js";
 import { createEnvironmentConfirmDialog } from "../environment/confirm-dialog.js";
 import {
@@ -1697,6 +1698,13 @@ export function initializeDeployingPage(
   };
 
   entry.on(appSelect, "change", refreshDeployBtn);
+  bindDeploymentAdmissionRecovery(context, entry, {
+    repo: options.repo,
+    environment: () => envSelect.value,
+    environmentControl: envSelect,
+    view: "deployments",
+    mutationNonce: options.mutationNonce
+  });
   entry.on(envSelect, "change", refreshDeployBtn);
 
   if (backBtn) {

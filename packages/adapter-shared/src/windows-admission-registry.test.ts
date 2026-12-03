@@ -9,6 +9,7 @@ import {
 } from "./windows-admission-registry.js";
 
 describe("Windows admission helper transport", () => {
+  const namespace = `test-v2-${randomBytes(16).toString("hex")}`;
   const command = (script: string) =>
     createWindowsAdmissionRegistry(process.execPath, ["-e", script]);
 
@@ -22,6 +23,7 @@ describe("Windows admission helper transport", () => {
           contenders.map((value) =>
             windowsAdmissionRegistry({
               id,
+              namespace,
               operation: "acquire",
               value: JSON.stringify(value)
             })
@@ -30,11 +32,17 @@ describe("Windows admission helper transport", () => {
         expect(results.filter((result) => result === true)).toHaveLength(1);
         const winner = contenders[results.indexOf(true)];
         expect(
-          await windowsAdmissionRegistry({ id, operation: "read" })
+          await windowsAdmissionRegistry({ id, namespace, operation: "read" })
         ).toEqual(winner);
       } finally {
-        for (const { nonce } of contenders)
-          await windowsAdmissionRegistry({ id, operation: "release", nonce });
+        for (const contender of contenders)
+          await windowsAdmissionRegistry({
+            id,
+            namespace,
+            operation: "compare",
+            expected: JSON.stringify(contender),
+            value: null
+          });
       }
     },
     30_000
@@ -45,11 +53,19 @@ describe("Windows admission helper transport", () => {
     try {
       vi.stubEnv("SystemRoot", root);
       await expect(
-        windowsAdmissionRegistry({ id: "fixture", operation: "read" })
+        windowsAdmissionRegistry({
+          id: "fixture",
+          namespace,
+          operation: "read"
+        })
       ).rejects.toThrow("storage failed");
       vi.stubEnv("SystemRoot", "");
       await expect(
-        windowsAdmissionRegistry({ id: "fixture", operation: "read" })
+        windowsAdmissionRegistry({
+          id: "fixture",
+          namespace,
+          operation: "read"
+        })
       ).rejects.toThrow("Cannot locate Windows admission storage");
     } finally {
       vi.unstubAllEnvs();
@@ -61,6 +77,7 @@ describe("Windows admission helper transport", () => {
     const helper = command("process.stdin.pipe(process.stdout)");
     const request = {
       id: "fixture",
+      namespace,
       operation: "acquire",
       value: "\u6d4b\u8bd5 & echo"
     } as const;
@@ -74,6 +91,7 @@ describe("Windows admission helper transport", () => {
     await expect(
       helper({
         id: "fixture",
+        namespace,
         operation: "acquire",
         value: "x".repeat(4 * 1024 * 1024)
       })
@@ -90,12 +108,16 @@ describe("Windows admission helper transport", () => {
     [
       "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write('unexpected'));",
       "invalid data"
+    ],
+    [
+      "process.stdin.resume(); process.stdin.on('end', () => process.stdout.write(JSON.stringify('legacy-admission')));",
+      "Legacy Radius registry admissions remain"
     ]
   ])(
     "rejects unsuccessful or malformed helper responses",
     async (script, error) => {
       await expect(
-        command(script)({ id: "fixture", operation: "read" })
+        command(script)({ id: "fixture", namespace, operation: "read" })
       ).rejects.toThrow(error);
     }
   );

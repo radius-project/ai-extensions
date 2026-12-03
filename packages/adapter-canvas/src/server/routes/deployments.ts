@@ -8,6 +8,7 @@ import { prepareDeploymentCleanup } from "../services/deployment-cleanup-details
 import { reconcileApplicationDelete } from "../services/application-delete-reconciliation.js";
 import type { EnvironmentDeploymentListing } from "@radius-project/adapter-shared";
 import type { executeGuardedApplicationDelete } from "../services/guarded-application-delete.js";
+import type { createDeploymentAdmissionRecovery } from "../services/deployment-admission-recovery.js";
 import {
   inspectDeploymentListings,
   type ApplicationDefinitionInspection
@@ -76,6 +77,7 @@ export interface DeploymentsInstanceEntry {
 }
 
 export interface DeploymentsDependencies {
+  recoverAdmission: ReturnType<typeof createDeploymentAdmissionRecovery>;
   readDeleteLogin(): Promise<string>;
   bindDelete(login: string): Promise<{
     resolveDeployment(
@@ -516,6 +518,55 @@ export async function handleCleanupDetails(
   }
   const result = await prepareDeploymentCleanup(payload, dependencies);
   context.json(result.status, result.body, { "Cache-Control": "no-store" });
+}
+
+async function handleAdmissionRecovery(
+  context: CanvasRequestContext,
+  dependencies: DeploymentsDependencies
+) {
+  let payload: Record<string, unknown>;
+  try {
+    payload = record(await context.readJsonBody());
+  } catch {
+    context.json(400, { error: "Invalid deployment recovery request." });
+    return;
+  }
+  const { repo, environment, view, token } = payload;
+  if (
+    typeof repo !== "string" ||
+    !dependencies.isValidRepoSlug(repo) ||
+    typeof environment !== "string" ||
+    !environment.trim() ||
+    environment.length > 255 ||
+    (view !== "deployments" && view !== "deployed") ||
+    (token !== undefined &&
+      (typeof token !== "string" || !/^[0-9a-f-]{36}$/u.test(token)))
+  ) {
+    context.json(400, { error: "Invalid deployment recovery target." });
+    return;
+  }
+  try {
+    const result = await dependencies.recoverAdmission({
+      instanceId: context.instanceId,
+      target: { repo, environment },
+      view,
+      token
+    });
+    context.json(result.status, result.body, { "Cache-Control": "no-store" });
+  } catch (error) {
+    dependencies.logError(
+      "[radius recovery] " +
+        redactGhCredentials(errorMessage(error), dependencies.readProcessEnv())
+    );
+    context.json(
+      409,
+      {
+        error:
+          "Radius could not verify recovery for this environment. No workflow was dispatched. Recheck the target and GitHub account, or contact your repository administrator."
+      },
+      { "Cache-Control": "no-store" }
+    );
+  }
 }
 
 // Clears the client-visible remains of a finished deploy attempt. Declared with
@@ -1008,6 +1059,8 @@ export function createDeploymentsRoutes(
     "POST /api/delete-deployment": (context) =>
       handleDeleteDeployment(context, dependencies),
     "POST /api/abandon-deployment": (context) =>
-      handleAbandonDeployment(context, dependencies)
+      handleAbandonDeployment(context, dependencies),
+    "POST /api/deployment-admission-recovery": (context) =>
+      handleAdmissionRecovery(context, dependencies)
   };
 }

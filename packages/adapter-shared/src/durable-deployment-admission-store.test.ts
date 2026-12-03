@@ -1,10 +1,17 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, toNamespacedPath } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createDeploymentAdmissionStore } from "./deployment-admission-store.js";
+import {
+  admissionKeyHash,
+  createDeploymentAdmissionStore
+} from "./deployment-admission-store.js";
 import { createDurableDeploymentAdmissionStore } from "./durable-deployment-admission-store.js";
-import type { windowsAdmissionRegistry } from "./windows-admission-registry.js";
+import {
+  windowsAdmissionRegistry,
+  type WindowsAdmissionRegistry
+} from "./windows-admission-registry.js";
 
 const key = { host: "github.com", repositoryId: 123, environment: "test" };
 const record = {
@@ -16,177 +23,229 @@ const record = {
   startedAt: 12345
 };
 
-function fakeRegistry(): typeof windowsAdmissionRegistry {
-  const saved = new Map<string, { nonce: string; record: unknown }>();
+function fakeRegistry(): WindowsAdmissionRegistry {
+  const saved = new Map<string, string>();
   return async (request) => {
-    const current = saved.get(request.id);
-    if (request.operation === "read") return current ?? null;
-    if (request.operation === "release") {
-      if (current?.nonce !== request.nonce) return false;
-      return saved.delete(request.id);
+    const key = `${request.namespace}/${request.id}`;
+    const current = saved.get(key);
+    if (request.operation === "read")
+      return current ? JSON.parse(current) : null;
+    if (request.operation === "compare") {
+      if (current !== request.expected) return false;
+      if (request.value === null) return saved.delete(key);
+      saved.set(key, request.value);
+      return true;
+    } else if (request.operation !== "acquire") {
+      throw new Error("Unexpected registry operation");
+    } else if (current) {
+      return false;
     }
-    if (current) return false;
-    saved.set(request.id, JSON.parse(request.value));
+    saved.set(key, request.value);
     return true;
   };
 }
 
-describe("durable deployment admission", () => {
+describe("authoritative Windows deployment admission", () => {
   let base: string;
   let root: string;
+  let namespace: string;
 
   beforeEach(async () => {
     base = await mkdtemp(join(tmpdir(), "radius-durable-admission-"));
     root = join(base, "admissions");
+    namespace = `test-v2-${randomUUID().replaceAll("-", "")}`;
   });
 
   afterEach(async () => {
     await rm(base, { recursive: true, force: true });
   });
 
-  async function recoverAfterFileLoss(
-    registry?: typeof windowsAdmissionRegistry
+  async function checkAuthority(
+    registry: WindowsAdmissionRegistry,
+    alias = join(base, "other-spelling")
   ) {
-    const first = createDurableDeploymentAdmissionStore(root, base, registry);
-    const next = createDurableDeploymentAdmissionStore(root, base, registry);
+    const first = createDurableDeploymentAdmissionStore(
+      root,
+      base,
+      registry,
+      namespace
+    );
+    const next = createDurableDeploymentAdmissionStore(
+      alias,
+      base,
+      registry,
+      namespace
+    );
     const lease = await first.acquire(key, record);
-    if (!lease) throw new Error("Could not reserve the test environment.");
+    if (!lease) throw new Error("Missing test reservation.");
     try {
       expect(await next.acquire(key, record)).toBeNull();
       await rm(root, { force: true, recursive: true });
       expect(await next.read(key)).toEqual(lease);
-      expect(await next.acquire(key, record)).toBeNull();
-      expect(
-        await next.release(key, "00000000-0000-0000-0000-000000000000")
-      ).toBe(false);
-      expect(await next.read(key)).toEqual(lease);
+      expect(await next.arm(key, lease.nonce, "reserved", "issued")).toBe(true);
+      expect(await first.release(key, lease.nonce, "reserved")).toBe(false);
+      expect(await first.read(key)).toMatchObject({ phase: "issued" });
     } finally {
-      await next.release(key, lease.nonce);
+      const current = await next.read(key);
+      if (current) await next.release(key, current.nonce, current.phase);
     }
     expect(await first.read(key)).toBeNull();
   }
 
-  it("reconciles an exact registry reservation even when the file name is lost", async () => {
-    await recoverAfterFileLoss(fakeRegistry());
+  it("uses the registry across separate roots and refuses stale phase revocation", async () => {
+    await checkAuthority(fakeRegistry());
   });
 
   it.runIf(process.platform === "win32")(
-    "recovers a flushed real registry record in a fresh helper process",
+    "persists exact phase and nonce across fresh registry helper processes",
     async () => {
-      await recoverAfterFileLoss();
+      await checkAuthority(windowsAdmissionRegistry, toNamespacedPath(root));
     },
     30_000
   );
 
-  it("preserves reservations that predate the registry store", async () => {
-    const files = createDeploymentAdmissionStore(root);
-    const store = createDurableDeploymentAdmissionStore(
-      root,
-      base,
-      fakeRegistry()
-    );
-    const lease = await files.acquire(key, record);
-    if (!lease) throw new Error("Could not reserve the test environment.");
-    expect(await store.read(key)).toEqual(lease);
-    expect(await store.acquire(key, record)).toBeNull();
-    expect(await store.release(key, lease.nonce)).toBe(true);
-    expect(await store.read(key)).toBeNull();
-  });
-
-  it.each([false, true])(
-    "retires the exact nonce after a failed helper call, written=%s",
-    async (written) => {
-      const registry = fakeRegistry();
-      const store = createDurableDeploymentAdmissionStore(
-        root,
-        base,
-        async (request) => {
-          if (request.operation === "acquire") {
-            if (written) await registry(request);
-            throw new Error("Flush outcome unknown");
-          }
-          return registry(request);
-        }
-      );
-      await expect(store.acquire(key, record)).rejects.toThrow(
-        "Flush outcome unknown"
-      );
-      expect(await createDeploymentAdmissionStore(root).read(key)).toBeNull();
-      expect(await store.read(key)).toBeNull();
-      await expect(
-        createDurableDeploymentAdmissionStore(root, base, registry).acquire(
-          key,
-          record
-        )
-      ).resolves.toMatchObject({ record });
-    }
-  );
-
-  it("removes the file nonce even if the registry helper cannot start for cleanup", async () => {
-    const store = createDurableDeploymentAdmissionStore(
-      root,
-      base,
-      async () => {
-        throw new Error("Helper blocked");
-      }
-    );
-    await expect(store.acquire(key, record)).rejects.toMatchObject({
-      cause: expect.objectContaining({ message: "Helper blocked" }),
-      errors: [expect.any(Error), expect.any(Error)]
-    });
-    expect(await createDeploymentAdmissionStore(root).read(key)).toBeNull();
-  });
-
-  it("blocks reconciliation of malformed or contradictory registry values", async () => {
+  it("isolates test namespaces and protects a successor from a stale nonce", async () => {
     const registry = fakeRegistry();
-    const store = createDurableDeploymentAdmissionStore(root, base, registry);
-    const lease = await store.acquire(key, record);
-    if (!lease) throw new Error("Could not reserve the test environment.");
-    const invalid = createDurableDeploymentAdmissionStore(
+    const first = createDurableDeploymentAdmissionStore(
       root,
       base,
-      async () => ({})
+      registry,
+      namespace
     );
-    await expect(invalid.read(key)).rejects.toThrow(
-      "invalid; it remains blocked"
-    );
-    const conflicting = createDurableDeploymentAdmissionStore(
+    const independent = createDurableDeploymentAdmissionStore(
       root,
       base,
-      async () => ({
-        ...lease,
-        nonce: "00000000-0000-0000-0000-000000000000"
-      })
+      registry,
+      `${namespace}-other`
     );
-    await expect(conflicting.read(key)).rejects.toThrow("disagree");
+    const lease = await first.acquire(key, record);
+    if (!lease) throw new Error("Missing test admission.");
+    expect(await independent.acquire(key, record)).not.toBeNull();
+    expect(await first.release(key, lease.nonce, "reserved")).toBe(true);
+    const successor = await first.acquire(key, record);
+    expect(successor?.nonce).not.toBe(lease.nonce);
+    expect(await first.arm(key, lease.nonce, "reserved", "issued")).toBe(false);
+    expect(await first.read(key)).toEqual(successor);
   });
 
-  it("fails closed if the helper does not return explicit mutation results", async () => {
+  it("blocks records from the preview even when the new registry is empty", async () => {
+    const directory = join(root, admissionKeyHash(key));
+    await mkdir(directory, { recursive: true });
+    const nonce = randomUUID();
+    await writeFile(
+      join(directory, nonce),
+      JSON.stringify({ version: 1, record })
+    );
     const store = createDurableDeploymentAdmissionStore(
       root,
       base,
-      async ({ operation }) => (operation === "release" ? false : null)
+      fakeRegistry(),
+      namespace
     );
-    await expect(store.acquire(key, record)).rejects.toThrow(
-      "Invalid Windows deployment admission result"
+    await expect(store.read(key)).rejects.toThrow("from a preview");
+    await expect(store.acquire(key, record)).rejects.toThrow("from a preview");
+    await expect(store.release(key, nonce, "reserved")).rejects.toThrow(
+      "from a preview"
     );
-    expect(await store.read(key)).toBeNull();
-    const legacy = await createDeploymentAdmissionStore(root).acquire(
+  });
+
+  it("refuses a file-backed reservation and invalid nonce in registry mode", async () => {
+    const store = createDurableDeploymentAdmissionStore(
+      root,
+      base,
+      fakeRegistry(),
+      namespace
+    );
+    await expect(
+      store.arm(key, "invalid", "reserved", "issued")
+    ).rejects.toThrow("Invalid admission nonce");
+    await expect(store.release(key, "invalid", "reserved")).rejects.toThrow(
+      "Invalid admission nonce"
+    );
+    await expect(
+      store.acquire(key, record, "not-a-valid-v4-nonce")
+    ).rejects.toThrow("Invalid deployment admission");
+    const file = await createDeploymentAdmissionStore(root).acquire(
       key,
       record
     );
-    if (!legacy) throw new Error("Missing file reservation.");
-    const invalid = createDurableDeploymentAdmissionStore(
+    await expect(store.read(key)).rejects.toThrow(
+      "Unexpected Windows file admission"
+    );
+    expect(file).toMatchObject({ phase: "reserved" });
+  });
+
+  it("leaves a visible record blocked when flushing its acquisition failed", async () => {
+    const registry = fakeRegistry();
+    const first = createDurableDeploymentAdmissionStore(
       root,
       base,
-      async () => null
+      async (request) => {
+        if (request.operation !== "acquire")
+          throw new Error("Unexpected mutation");
+        await registry(request);
+        throw new Error("Flush outcome unknown");
+      },
+      namespace
     );
-    await expect(invalid.release(key, legacy.nonce)).rejects.toThrow(
-      "Invalid Windows deployment admission release"
+    await expect(first.acquire(key, record)).rejects.toThrow(
+      "Flush outcome unknown"
     );
-    await expect(store.release(key, "not-a-nonce")).rejects.toThrow(
+    const next = createDurableDeploymentAdmissionStore(
+      root,
+      base,
+      registry,
+      namespace
+    );
+    expect(await next.read(key)).toMatchObject({ phase: "reserved", record });
+    expect(await next.acquire(key, record)).toBeNull();
+  });
+
+  it("keeps a visible arm blocked when its flush outcome is unknown", async () => {
+    const registry = fakeRegistry();
+    const store = createDurableDeploymentAdmissionStore(
+      root,
+      base,
+      registry,
+      namespace
+    );
+    const lease = await store.acquire(key, record);
+    if (!lease) throw new Error("Missing test reservation.");
+    const broken = createDurableDeploymentAdmissionStore(
+      root,
+      base,
+      async (request) => {
+        const result = await registry(request);
+        if (request.operation === "compare")
+          throw new Error("Flush outcome unknown");
+        return result;
+      },
+      namespace
+    );
+    await expect(
+      broken.arm(key, lease.nonce, "reserved", "issued")
+    ).rejects.toThrow("Flush outcome unknown");
+    expect(await store.read(key)).toMatchObject({
+      nonce: lease.nonce,
+      phase: "issued"
+    });
+    expect(await store.release(key, lease.nonce, "reserved")).toBe(false);
+    expect(await store.acquire(key, record)).toBeNull();
+  });
+
+  it("does not use malformed records or non-boolean mutation results", async () => {
+    const store = createDurableDeploymentAdmissionStore(
+      root,
+      base,
+      async ({ operation }) => (operation === "read" ? {} : null),
+      namespace
+    );
+    await expect(store.read(key)).rejects.toThrow("remains blocked");
+    await expect(store.acquire(key, record)).rejects.toThrow(
+      "Invalid Windows deployment admission mutation"
+    );
+    await expect(store.release(key, "not-a-nonce", "reserved")).rejects.toThrow(
       "Invalid admission nonce"
     );
-    expect(await store.read(key)).toEqual(legacy);
   });
 });
