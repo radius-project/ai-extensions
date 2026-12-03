@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DELETE_APP_DISPATCHER_FILE,
@@ -25,6 +25,7 @@ import {
   isDeploymentDeletionSettled,
   DELETION_POLL_INTERVAL_MS,
   waitForDeploymentDeletion,
+  withReadTimeout,
   isKubernetesWorkloadReady,
   RADIUS_APPLICATION_LABEL,
   radiusApplicationSelector,
@@ -800,13 +801,20 @@ describe("waitForDeploymentDeletion", () => {
 
   // Answers each read from `script` in turn (the last entry repeats), on a
   // clock only `sleep` moves.
+  // A read that stalls until its limit, as the bounded real read does.
+  const STALL = Symbol("stall");
   function world(script: readonly unknown[]) {
     let clock = 0;
-    const reads: { at: number; fresh: boolean }[] = [];
+    const reads: { at: number; fresh: boolean; timeoutMs: number }[] = [];
     const port = {
-      readListing: async (fresh: boolean) => {
-        reads.push({ at: clock, fresh });
-        return script[Math.min(reads.length - 1, script.length - 1)];
+      readListing: async (fresh: boolean, timeoutMs: number) => {
+        reads.push({ at: clock, fresh, timeoutMs });
+        const answer = script[Math.min(reads.length - 1, script.length - 1)];
+        if (answer === STALL) {
+          clock += timeoutMs;
+          throw new Error(`stalled for ${timeoutMs} ms`);
+        }
+        return answer;
       },
       now: () => clock,
       sleep: async (ms: number) => {
@@ -834,6 +842,26 @@ describe("waitForDeploymentDeletion", () => {
       expect(
         reads.filter((read) => read.at >= at && read.at < at + 60_000).length
       ).toBeLessThanOrEqual(8);
+  });
+
+  it("gives each read only the time left before its deadline", async () => {
+    const { port, reads } = world([
+      { deployments: [row("deleting")] },
+      { deployments: [] },
+      { deployments: [] }
+    ]);
+    await waitForDeploymentDeletion(port, input);
+    for (const read of reads)
+      expect(read.timeoutMs).toBe(input.timeoutMs - read.at);
+  });
+
+  it("fails at its own deadline, naming the stall, when a read never answers", async () => {
+    const { port, reads } = world([{ deployments: [row("deleting")] }, STALL]);
+    await expect(waitForDeploymentDeletion(port, input)).rejects.toThrow(
+      `did not settle within 20 minutes. The listing last reported status "deleting".\n  The last attempt failed with: stalled for ${input.timeoutMs - DELETION_POLL_INTERVAL_MS} ms`
+    );
+    expect(port.now()).toBeLessThanOrEqual(input.timeoutMs);
+    expect(reads).toHaveLength(2);
   });
 
   it("uses the uncached listing only to confirm a settled delete", async () => {
@@ -887,6 +915,46 @@ describe("waitForDeploymentDeletion", () => {
     ).rejects.toThrow(
       /did not settle within 1 minutes\. The listing last reported status "deleting"\.\n  The last attempt failed with: The deployment listing carried environment diagnostics/
     );
+  });
+});
+
+describe("withReadTimeout", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rejects a read that never answers at the limit, and aborts its signal", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const pending = withReadTimeout(
+      (abort) => {
+        signal = abort;
+        return new Promise<never>(() => {});
+      },
+      30_000,
+      "the deployment listing"
+    );
+    const failure = expect(pending).rejects.toThrow(
+      "Reading the deployment listing took longer than 30 seconds."
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    await failure;
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("answers a read that finishes in time and leaves no timer behind", async () => {
+    vi.useFakeTimers();
+    await expect(
+      withReadTimeout(async () => "listing", 30_000, "the deployment listing")
+    ).resolves.toBe("listing");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("passes a read's own failure through", async () => {
+    const failure = new Error("page closed");
+    await expect(
+      withReadTimeout(() => Promise.reject(failure), 30_000, "x")
+    ).rejects.toBe(failure);
   });
 });
 

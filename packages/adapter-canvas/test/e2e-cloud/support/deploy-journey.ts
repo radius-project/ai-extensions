@@ -500,10 +500,43 @@ export function requireDeploymentDeleted(
 export const DELETION_POLL_INTERVAL_MS = 15_000;
 
 export interface DeletionWaitPort {
-  /** Reads `/api/list-deployments`; `fresh` bypasses the canvas's cache. */
-  readonly readListing: (fresh: boolean) => Promise<unknown>;
+  /**
+   * Reads `/api/list-deployments`; `fresh` bypasses the canvas's cache. Must
+   * reject once `timeoutMs` passes, so a stalled read can't outlast the wait.
+   */
+  readonly readListing: (fresh: boolean, timeoutMs: number) => Promise<unknown>;
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
+}
+
+/**
+ * Runs `read`, rejecting once `timeoutMs` passes. The signal aborts then, so
+ * a read that can cancel stops, and the timer is cleared either way.
+ */
+export async function withReadTimeout<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  what: string
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(
+            new Error(
+              `Reading ${what} took longer than ${Math.ceil(timeoutMs / 1000)} seconds.`
+            )
+          );
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -526,7 +559,9 @@ export async function waitForDeploymentDeletion(
   const read = async (fresh: boolean) =>
     classifyDeploymentDeletion(
       classifyDeploymentPresence(
-        readDeploymentRows(await port.readListing(fresh)),
+        readDeploymentRows(
+          await port.readListing(fresh, Math.max(1, deadline - port.now()))
+        ),
         input.application,
         input.environment
       )

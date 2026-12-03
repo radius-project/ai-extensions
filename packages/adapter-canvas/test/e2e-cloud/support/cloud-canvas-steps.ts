@@ -32,6 +32,7 @@ import {
   DELETE_ENVIRONMENT_WORKFLOW,
   quiesceOwnedWorkflowRuns,
   waitForDeploymentDeletion,
+  withReadTimeout,
   readDeploymentRows,
   readDeployStatusSnapshot,
   readOptionalDispatchedWorkflowRunId,
@@ -108,12 +109,19 @@ export async function runGhJson(
 /** One GET of the canvas's own API, from the page. */
 export async function readCanvasJson(
   target: CanvasTarget,
-  requestPath: string
+  requestPath: string,
+  timeoutMs?: number
 ): Promise<unknown> {
-  return target.evaluate(async (path) => {
-    const response = await fetch(path);
-    return (await response.json()) as unknown;
-  }, requestPath);
+  return target.evaluate(
+    async ({ path, timeout }) => {
+      const response = await fetch(
+        path,
+        timeout === undefined ? {} : { signal: AbortSignal.timeout(timeout) }
+      );
+      return (await response.json()) as unknown;
+    },
+    { path: requestPath, timeout: timeoutMs }
+  );
 }
 
 /** Polls `/api/operations/:id` until it is terminal and returns that payload. */
@@ -452,10 +460,18 @@ export async function deleteDeploymentThroughCanvas(
   // instead of running out the clock, and the failure names the run.
   const deletion = await waitForDeploymentDeletion(
     {
-      readListing: (fresh) =>
-        readCanvasJson(
-          page,
-          repositoryListingPath("/api/list-deployments", repository, fresh)
+      // The browser cancels its request at the limit; the Node side bounds
+      // the evaluate itself, in case the page stops answering.
+      readListing: (fresh, timeoutMs) =>
+        withReadTimeout(
+          () =>
+            readCanvasJson(
+              page,
+              repositoryListingPath("/api/list-deployments", repository, fresh),
+              timeoutMs
+            ),
+          timeoutMs,
+          "the deployment listing"
         ),
       now: () => Date.now(),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
