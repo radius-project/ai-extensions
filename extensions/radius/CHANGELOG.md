@@ -1,5 +1,31 @@
 # radius
 
+## 0.7.0
+
+### Minor Changes
+
+- [#1316](https://github.com/radius-project/ai-extensions/pull/1316) [@nellshamrell](https://github.com/nellshamrell) - **Changed:** Comparison and remote graph views are read-only: they no longer create missing models or refresh stale models. To create a missing model, check out the target branch in your workspace and open its modeled graph.
+
+### Patch Changes
+
+- [#1321](https://github.com/radius-project/ai-extensions/pull/1321) [@nicolejms](https://github.com/nicolejms) - **Fixed:** Retry temporary local Kubernetes API discovery failures during workflow setup without extending the node-readiness limit or repeating deployment and deletion commands.
+
+- [#1327](https://github.com/radius-project/ai-extensions/pull/1327) [@AzureMike](https://github.com/AzureMike) - **Fixed:** After you start a delete or a deploy, the Deployments page no longer shows the deployment's earlier status for up to 15 seconds when the deployments list was still loading at that moment.
+
+- [#1349](https://github.com/radius-project/ai-extensions/pull/1349) [@kachawla](https://github.com/kachawla) - **Fixed:** Open the "View source code", "View app definition", and Azure portal or AWS console links in a node's details panel on the Deployments page. In the GitHub Copilot app, clicking them did nothing.
+
+- [#1308](https://github.com/radius-project/ai-extensions/pull/1308) [@kachawla](https://github.com/kachawla) - **Fixed:** The canvas now keeps watching a deploy for 60 minutes instead of about 20, so a slow deploy, such as one creating several RDS databases, reports its real outcome instead of timing out while the workflow is still running. Long deploys and app deletes also use far fewer GitHub API requests: the Deployments page no longer starts a new deployment lookup every few seconds, and the canvas checks the workflow every 15 seconds after the first 5 minutes. An app delete is now followed for up to 30 minutes instead of 3, and a failed delete is reported instead of leaving the row deleting.
+
+- [#1331](https://github.com/radius-project/ai-extensions/pull/1331) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Radius releases stalled authoring requests when saved source changes. Cancelled runs show a stopped status and offer Refresh in the Modeled and Planned views without clearing an existing graph. Radius also avoids duplicate refreshes while Git stages the model and publishes queued recipes from the checkout where they were requested.
+
+- [#935](https://github.com/radius-project/ai-extensions/pull/935) [@willdavsmith](https://github.com/willdavsmith) - **Fixed:** Enable OCI for Radius Bicep configuration and use public GHCR `edge` for developer builds while preserving published ACR references through Radius v0.62.0. Recognize both registries in model provenance, preserve explicit extension pins, and select versioned GHCR references for later releases only when upgrading the managed CLI.
+
+- [#1316](https://github.com/radius-project/ai-extensions/pull/1316) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Within one running instance of Radius Canvas, recipe publications to the same GitHub Container Registry tag run in order, so an earlier publication cannot finish late and overwrite the newer recipe.
+
+- [#1332](https://github.com/radius-project/ai-extensions/pull/1332) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** When a Canvas application delete times out, check for the matching GitHub Actions run and warn if the outcome is still unknown instead of immediately offering a retry.
+
+- [#1316](https://github.com/radius-project/ai-extensions/pull/1316) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Radius validates new and refreshed application models before updating your worktree and refuses to start publication for that request if the saved source has changed. Reloading the graph no longer interrupts a refresh. If a refresh stops because Node.js is missing, install Node.js and reopen the graph to retry without changing the source.
+
 ## 0.6.1
 
 ### Patch Changes
