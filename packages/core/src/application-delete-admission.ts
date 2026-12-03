@@ -33,7 +33,7 @@ type ApplicationDeleteAdmission =
 
 export async function admitApplicationDelete(
   target: ApplicationDeleteTarget,
-  expected: { deploymentId?: string; runUrl?: string },
+  expected: { deploymentId?: string; runUrl?: string; provider: string },
   force: boolean,
   ports: {
     resolveDeployment(
@@ -65,6 +65,13 @@ export async function admitApplicationDelete(
     expected
   );
   if (refusal) return { kind: "identity-refused", ...refusal };
+  if (current && (!expected.provider || current.provider !== expected.provider))
+    return {
+      kind: "identity-refused",
+      status: 409,
+      error:
+        "The deployment provider changed. Refresh the deployment listing and confirm again."
+    };
   if (current && deploymentStatusBlocksMutation(current.status)) {
     return {
       kind:

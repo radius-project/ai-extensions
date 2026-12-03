@@ -742,6 +742,7 @@ export function initializeDeployedGraphPage(
     environment: string;
     deploymentId: string;
     runUrl: string;
+    provider: string;
     deleteLogin: string;
   };
   let confirmedDelete: DeleteSelection | undefined;
@@ -763,6 +764,7 @@ export function initializeDeployedGraphPage(
       expected.environment !== environment ||
       expected.deploymentId !== current?.deploymentId ||
       expected.runUrl !== current?.runUrl ||
+      expected.provider !== current?.provider ||
       expected.deleteLogin !== deleteLogin
     ) {
       setInline(
@@ -931,6 +933,7 @@ export function initializeDeployedGraphPage(
       deploymentStatesStale ||
       !selected?.deploymentId ||
       !selected.runUrl ||
+      !selected.provider ||
       !deleteLogin
     ) {
       setInline(
@@ -945,6 +948,7 @@ export function initializeDeployedGraphPage(
       environment,
       deploymentId: selected.deploymentId,
       runUrl: selected.runUrl,
+      provider: selected.provider,
       deleteLogin
     };
     if (selectedStatus() !== DELETE_FAILED_STATUS) {

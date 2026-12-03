@@ -77,6 +77,7 @@ export interface DeploymentInfo {
   status: string;
   runUrl: string;
   deploymentId?: string;
+  provider?: string;
   cleanupSelection?: {
     runId: number;
     runAttempt: number;
@@ -190,6 +191,7 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
   return readArray(payload, "deployments")
     .map((entry): DeploymentInfo => {
       const app = readString(entry, "app");
+      const provider = readString(entry, "provider");
       const identity = readRecord(entry, "identity");
       const known =
         readString(identity, "state") === "known" &&
@@ -250,6 +252,7 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
         status: readString(entry, "status"),
         runUrl: readString(entry, "runUrl"),
         deploymentId: readString(entry, "deploymentId"),
+        ...(provider ? { provider } : {}),
         ...(parsedRecovery ? { recovery: parsedRecovery } : {}),
         ...(cleanupSelection ? { cleanupSelection } : {}),
         identity:

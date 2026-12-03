@@ -355,7 +355,9 @@ async function routeDeployments(
                   },
                   environment: "fixture-environment",
                   status,
-                  ...(deleteLogin ? { deploymentId: "7" } : {}),
+                  ...(deleteLogin ?
+                    { deploymentId: "7", provider: "azure" }
+                  : {}),
                   runUrl: `https://github.com/${REPOSITORY}/actions/runs/1`
                 }
               ]

@@ -259,6 +259,7 @@ describe("shared deployment runtime through production Canvas HTTP", () => {
     const response = await post(entry, "/api/delete-deployment", {
       ...target,
       deploymentId: "42",
+      provider: "azure",
       runUrl: `https://github.com/${target.repo}/actions/runs/42`,
       deleteLogin: "fixture"
     });

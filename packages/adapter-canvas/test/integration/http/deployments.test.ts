@@ -462,10 +462,12 @@ function deleteBody(input: {
   deploymentId?: string;
   runUrl?: string;
   deleteLogin?: string;
+  provider?: string;
   force?: unknown;
 }) {
   return JSON.stringify({
     deploymentId: "42",
+    provider: "azure",
     runUrl: `https://github.com/${input.repo}/actions/runs/42`,
     deleteLogin: "fixture",
     ...input
@@ -1916,7 +1918,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(harness.resets).toEqual([]);
   });
 
-  it.each(["matching", "default-name", "stale", "unavailable"] as const)(
+  it.each([
+    "matching",
+    "default-name",
+    "stale",
+    "provider-changed",
+    "unavailable"
+  ] as const)(
     "revalidates %s application identity between an HTTP listing and Delete",
     async (scenario) => {
       const h = start();
@@ -1944,6 +1952,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       });
       const displayed = listing.deployments[0];
       if (scenario === "stale") recorded.deploymentId = "replacement";
+      if (scenario === "provider-changed") recorded.provider = "aws";
       if (scenario === "unavailable")
         recorded.identity = {
           state: "unavailable",
@@ -1957,10 +1966,16 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           environment: displayed.environment,
           application: scenario === "default-name" ? "todo-app" : displayed.app,
           deploymentId: displayed.deploymentId,
-          runUrl: displayed.runUrl
+          runUrl: displayed.runUrl,
+          provider: displayed.provider
         })
       );
       expect(response.status).toBe(scenario === "matching" ? 200 : 409);
+      if (scenario === "provider-changed") {
+        expect(await response.json()).toMatchObject({
+          error: expect.stringContaining("deployment provider changed")
+        });
+      }
       if (scenario === "matching") {
         expect(h.dispatches).toHaveLength(1);
         expect(h.dispatches[0]).toContain("application=custom-app");

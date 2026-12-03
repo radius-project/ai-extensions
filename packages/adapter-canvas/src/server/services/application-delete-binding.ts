@@ -199,7 +199,6 @@ export function createApplicationDeleteBinding(
             );
             if (
               refreshed.kind !== "admitted" ||
-              refreshed.identity.provider !== identity.provider ||
               (force &&
                 (refreshed.identity.forceProof?.artifactId !==
                   identity.forceProof?.artifactId ||

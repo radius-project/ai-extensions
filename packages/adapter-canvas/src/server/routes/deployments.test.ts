@@ -1798,6 +1798,7 @@ describe("deployments routes (SU-06)", () => {
       ...target,
       deploymentId: identity.deploymentId,
       runUrl: identity.runUrl,
+      provider: identity.provider,
       deleteLogin: "fixture"
     };
 
@@ -1905,6 +1906,9 @@ describe("deployments routes (SU-06)", () => {
       [{ deploymentId: "" }, 409],
       [{ runUrl: false }, 400],
       [{ deleteLogin: "" }, 409],
+      [{ provider: "" }, 409],
+      [{ provider: true }, 400],
+      [{ provider: "aws" }, 409],
       [{ deploymentId: "43" }, 409],
       [{ runUrl: "https://github.com/octo/todolist/actions/runs/70" }, 409]
     ])("refuses incomplete or stale approval %j", async (changes, status) => {

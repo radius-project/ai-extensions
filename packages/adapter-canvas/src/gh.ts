@@ -55,6 +55,7 @@ interface GhSnapshot {
   keyringAccts: GhAccount[];
   tokenAcct: GhAccount | null;
   keyringActive: GhAccount | null;
+  strategy: GhTokenStrategy;
 }
 
 export interface GhTokenStrategyInput {
@@ -294,13 +295,10 @@ function execGhFile(
 }
 
 // Memoized snapshot of `gh auth status` (default env + token-stripped env) and
-// the derived token strategy. `_ghSnapshotPromise` is the in-flight/settled
-// single-flight probe; `_ghSnapshot` is its resolved value, readable
-// synchronously by the hot path once primed. Reset by resetGhIdentityCache()
-// after a switch.
+// the derived token strategy. Keep the last complete pair available to
+// synchronous spawns while a refresh probes the accounts.
 let _ghSnapshot: GhSnapshot | null = null;
 let _ghSnapshotPromise: Promise<GhSnapshot> | null = null;
-let _ghStrategy: GhTokenStrategy | null = null;
 
 // Single-flight resolution of the credential GHCR/GitHub Packages calls use.
 // Memoized alongside the snapshot (and cleared by the same reset) so identity
@@ -408,13 +406,14 @@ export function isInjectedTokenSource(source: string): boolean {
 }
 
 // Snapshot the accounts gh sees with the injected token present vs stripped.
-// Single-flight and memoized: the FIRST caller starts one probe; every caller
-// (including ones that arrive while it is still in flight) awaits that same
-// Promise, so concurrent gh work never spawns duplicate `gh auth status` runs.
-// The resolved value is also cached in _ghSnapshot for the synchronous hot path.
-function ensureGhSnapshot(): Promise<GhSnapshot> {
+// Fresh reads share an in-flight probe; only an explicit reset supersedes it.
+// An explicit account switch discards the old pair and fences off any probe
+// that started before the switch.
+function ensureGhSnapshot(fresh = false): Promise<GhSnapshot> {
   if (_ghSnapshotPromise) return _ghSnapshotPromise;
-  _ghSnapshotPromise = (async () => {
+  if (!fresh && _ghSnapshot) return Promise.resolve(_ghSnapshot);
+  if (fresh) _ghPackageCredentialPromise = null;
+  const probe = (async (): Promise<GhSnapshot> => {
     const base = process.env;
     const hasToken = !!getInjectedGhToken(base);
     const stripped = { ...base };
@@ -432,33 +431,31 @@ function ensureGhSnapshot(): Promise<GhSnapshot> {
       : null;
     const keyringActive =
       keyringAccts.find((a) => a.active) || keyringAccts[0] || null;
-    _ghSnapshot = {
+    return {
       hasToken,
       withTokenAccts,
       keyringAccts,
       tokenAcct,
-      keyringActive
+      keyringActive,
+      strategy: decideGhTokenStrategy({
+        hasToken,
+        tokenHasWorkflow: tokenAcct?.scopes.includes("workflow"),
+        keyringLogin: keyringActive?.login,
+        keyringHasWorkflow: keyringActive?.scopes.includes("workflow")
+      })
     };
-    return _ghSnapshot;
   })();
-  return _ghSnapshotPromise;
-}
-
-// Resolve (memoized) the token strategy from the current snapshot + preference.
-async function ensureGhStrategy(): Promise<GhTokenStrategy> {
-  if (_ghStrategy) return _ghStrategy;
-  const s = await ensureGhSnapshot();
-  _ghStrategy = decideGhTokenStrategy({
-    hasToken: s.hasToken,
-    tokenHasWorkflow: !!(
-      s.tokenAcct && s.tokenAcct.scopes.includes("workflow")
-    ),
-    keyringLogin: s.keyringActive ? s.keyringActive.login : "",
-    keyringHasWorkflow: !!(
-      s.keyringActive && s.keyringActive.scopes.includes("workflow")
-    )
-  });
-  return _ghStrategy;
+  const pending: Promise<GhSnapshot> = probe
+    .then((snapshot) => {
+      if (_ghSnapshotPromise !== pending) return ensureGhSnapshot();
+      _ghSnapshot = snapshot;
+      return snapshot;
+    })
+    .finally(() => {
+      if (_ghSnapshotPromise === pending) _ghSnapshotPromise = null;
+    });
+  _ghSnapshotPromise = pending;
+  return pending;
 }
 
 // Synchronous read of the resolved strategy for the hot path (ghChildEnv, called
@@ -469,7 +466,10 @@ async function ensureGhStrategy(): Promise<GhTokenStrategy> {
 // flow (that flow resolves the identity up front).
 function ghStrategyCached(): GhTokenStrategy {
   return (
-    _ghStrategy || { useKeyring: false, reason: "identity-not-yet-resolved" }
+    _ghSnapshot?.strategy ?? {
+      useKeyring: false,
+      reason: "identity-not-yet-resolved"
+    }
   );
 }
 
@@ -477,8 +477,8 @@ function ghStrategyCached(): GhTokenStrategy {
 // strategy. Callers that need the token-stripping decision in effect for the gh
 // calls that follow (the deploy flow, the identity endpoints, server startup)
 // await this first. Single-flight/memoized, so calling it repeatedly is cheap.
-export function primeGhIdentity(): Promise<GhTokenStrategy> {
-  return ensureGhStrategy();
+export async function primeGhIdentity(): Promise<GhTokenStrategy> {
+  return (await ensureGhSnapshot()).strategy;
 }
 
 // Drop the memoized snapshot/strategy so the next gh call re-reads `gh auth
@@ -486,7 +486,6 @@ export function primeGhIdentity(): Promise<GhTokenStrategy> {
 export function resetGhIdentityCache(): void {
   _ghSnapshot = null;
   _ghSnapshotPromise = null;
-  _ghStrategy = null;
   _ghPackageCredentialPromise = null;
 }
 
@@ -547,7 +546,10 @@ function resolveActingLogin(
 //      surfaces with refresh guidance.
 // The resolved `source` is what the dialog and the GHCR preflight report, so a
 // failed keyring lookup is never presented as a keyring credential.
-function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
+function ensurePackageCredential(
+  fresh = false
+): Promise<GhPackageCredentialResolution> {
+  if (fresh) _ghPackageCredentialPromise = null;
   if (_ghPackageCredentialPromise) return _ghPackageCredentialPromise;
   _ghPackageCredentialPromise = (async () => {
     const packageToken = process.env.GH_PACKAGES_TOKEN?.trim();
@@ -573,9 +575,8 @@ function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
         }
       };
     }
-    const snapshot = await ensureGhSnapshot();
-    const strategy = await ensureGhStrategy();
-    const login = resolveActingLogin(snapshot, strategy);
+    const snapshot = await ensureGhSnapshot(fresh);
+    const login = resolveActingLogin(snapshot, snapshot.strategy);
     if (!login) {
       return {
         ok: false,
@@ -626,9 +627,8 @@ function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
 export async function getGitHubIdentity({
   fresh = false
 }: { fresh?: boolean } = {}): Promise<GitHubIdentity> {
-  if (fresh) resetGhIdentityCache();
-  const s = await ensureGhSnapshot();
-  const strat = await ensureGhStrategy();
+  const s = await ensureGhSnapshot(fresh);
+  const strat = s.strategy;
   const displayLogin =
     s.hasToken && s.tokenAcct ? s.tokenAcct.login
     : s.keyringActive ? s.keyringActive.login
@@ -1221,8 +1221,7 @@ export async function selectedCreatePullRequest(
 }
 
 export async function getActiveKeyringLogin(): Promise<string> {
-  resetGhIdentityCache();
-  const snapshot = await ensureGhSnapshot();
+  const snapshot = await ensureGhSnapshot(true);
   return snapshot.keyringActive?.login || "";
 }
 
@@ -1278,8 +1277,7 @@ export async function getGhPackageCredentials({
 }: {
   fresh?: boolean;
 } = {}): Promise<GhPackageCredentials> {
-  if (fresh) resetGhIdentityCache();
-  const resolution = await ensurePackageCredential();
+  const resolution = await ensurePackageCredential(fresh);
   if (!resolution.ok) throw new Error(resolution.error);
   return resolution.credentials;
 }

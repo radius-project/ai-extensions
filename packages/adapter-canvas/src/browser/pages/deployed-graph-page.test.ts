@@ -34,6 +34,7 @@ type Listing = "ok" | "empty" | "error";
 
 const approvedDelete = {
   deploymentId: "42",
+  provider: "azure",
   runUrl: "https://github.com/octo/app/actions/runs/42",
   deleteLogin: "fixture-user"
 };
@@ -174,6 +175,7 @@ function fixture(options: FixtureOptions = {}) {
         deleteLogin: approvedDelete.deleteLogin,
         deployments: deployments.map((deployment) => ({
           deploymentId: approvedDelete.deploymentId,
+          provider: approvedDelete.provider,
           runUrl: `https://github.com/${repo}/actions/runs/42`,
           identity: { state: "known", application: deployment.app },
           ...deployment
@@ -1799,6 +1801,7 @@ describe("initializeDeployedGraphPage", () => {
   it.each([
     ["deployment ID", { deploymentId: "" }, approvedDelete.deleteLogin],
     ["run URL", { runUrl: "" }, approvedDelete.deleteLogin],
+    ["provider", { provider: "" }, approvedDelete.deleteLogin],
     ["GitHub account", {}, ""]
   ] as const)(
     "does not open the delete dialog without a verifiable %s",
@@ -1830,6 +1833,59 @@ describe("initializeDeployedGraphPage", () => {
       expect(inlineStatus.textContent).toContain("could not be verified");
     }
   );
+
+  it("refuses confirmation when only the provider changes during the dialog", async () => {
+    const { browser, action, inlineStatus, envSelect } = fixture();
+    const { createDialog, confirm, wasOpened } = createConfirmingDialog();
+    let provider = "azure";
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deleteLogin: approvedDelete.deleteLogin,
+        deployments: [
+          {
+            ...approvedDelete,
+            app: "app",
+            environment: "dev",
+            status: "success",
+            identity: { state: "known", application: "app" },
+            provider
+          },
+          {
+            app: "app",
+            environment: "other-env",
+            status: "pending",
+            identity: { state: "known", application: "app" }
+          }
+        ]
+      })
+    );
+    initializeDeployedGraphPage(
+      browser.context,
+      globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+    );
+    await flushPromises();
+    action.dispatch("click");
+    expect(wasOpened()).toBe(true);
+
+    const listingCalls = () =>
+      browser.net.calls.filter(({ url }) =>
+        url.startsWith("/api/list-deployments?")
+      ).length;
+    const beforeRefresh = listingCalls();
+    provider = "aws";
+    envSelect.value = "other-env";
+    envSelect.dispatch("change");
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+    expect(listingCalls()).toBeGreaterThan(beforeRefresh);
+    envSelect.value = "dev";
+    envSelect.dispatch("change");
+    confirm();
+    expect(
+      browser.net.calls.some(({ url }) => url === "/api/delete-deployment")
+    ).toBe(false);
+    expect(inlineStatus.textContent).toContain("changed");
+  });
 
   // Only a server-proven stranded-resource conflict may escalate this button to
   // the forced delete, and only that delete may carry `force`.

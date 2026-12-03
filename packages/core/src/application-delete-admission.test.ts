@@ -75,11 +75,39 @@ describe("admitApplicationDelete", () => {
     async (_label, row, identity, force, kind) => {
       const probeConflict = vi.fn(unexpectedProbe);
       await expect(
-        admitApplicationDelete(target, identity, force, {
-          resolveDeployment: async () => row,
-          probeConflict
-        })
+        admitApplicationDelete(
+          target,
+          { provider: "azure", ...identity },
+          force,
+          {
+            resolveDeployment: async () => row,
+            probeConflict
+          }
+        )
       ).resolves.toMatchObject({ kind });
+      expect(probeConflict).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([false, true])(
+    "refuses a changed provider before probing (force=%s)",
+    async (force) => {
+      const probeConflict = vi.fn(unexpectedProbe);
+      await expect(
+        admitApplicationDelete(
+          target,
+          {
+            deploymentId: failed.deploymentId,
+            runUrl: failed.runUrl,
+            provider: "azure"
+          },
+          force,
+          {
+            resolveDeployment: async () => ({ ...failed, provider: "aws" }),
+            probeConflict
+          }
+        )
+      ).resolves.toMatchObject({ kind: "identity-refused", status: 409 });
       expect(probeConflict).not.toHaveBeenCalled();
     }
   );
@@ -108,10 +136,15 @@ describe("admitApplicationDelete", () => {
       const resolveDeployment = vi.fn(async () => failed);
       const probeConflict = vi.fn(async () => proof);
       await expect(
-        admitApplicationDelete(target, { runUrl: failed.runUrl }, true, {
-          resolveDeployment,
-          probeConflict
-        })
+        admitApplicationDelete(
+          target,
+          { runUrl: failed.runUrl, provider: "azure" },
+          true,
+          {
+            resolveDeployment,
+            probeConflict
+          }
+        )
       ).resolves.toEqual(outcome);
       expect(resolveDeployment).toHaveBeenCalledExactlyOnceWith(target);
       expect(probeConflict).toHaveBeenCalledExactlyOnceWith(target, {
@@ -136,14 +169,14 @@ describe("admitApplicationDelete", () => {
   ] as const)("refuses after a port's %s", async (_label, fail) => {
     const probeConflict = vi.fn(unexpectedProbe);
     await expect(
-      admitApplicationDelete(target, {}, true, {
+      admitApplicationDelete(target, { provider: "azure" }, true, {
         resolveDeployment: fail,
         probeConflict
       })
     ).resolves.toEqual({ kind: "state-unreadable" });
     expect(probeConflict).not.toHaveBeenCalled();
     await expect(
-      admitApplicationDelete(target, {}, true, {
+      admitApplicationDelete(target, { provider: "azure" }, true, {
         resolveDeployment: async () => failed,
         probeConflict: fail
       })

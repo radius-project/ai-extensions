@@ -641,7 +641,7 @@ export async function handleDeleteDeployment(
     // whose external resources may still exist — so only the exact boolean
     // `true` enables it. A truthy string from a hand-made request does not.
     const force = record(data).force === true;
-    for (const field of ["deploymentId", "runUrl", "deleteLogin"]) {
+    for (const field of ["deploymentId", "runUrl", "deleteLogin", "provider"]) {
       if (data[field] !== undefined && typeof data[field] !== "string") {
         respond(400, { error: `${field} must be a string.` });
         return;
@@ -704,6 +704,8 @@ export async function handleDeleteDeployment(
     if (
       !data.deploymentId ||
       !data.runUrl ||
+      typeof data.provider !== "string" ||
+      !data.provider ||
       typeof data.deleteLogin !== "string" ||
       !data.deleteLogin
     ) {
@@ -719,7 +721,11 @@ export async function handleDeleteDeployment(
     // deployment started from another canvas instance or browser session.
     const admission = await admitApplicationDelete(
       target,
-      { deploymentId: data.deploymentId, runUrl: data.runUrl },
+      {
+        deploymentId: data.deploymentId,
+        runUrl: data.runUrl,
+        provider: data.provider
+      },
       force,
       {
         resolveDeployment: selected.resolveDeployment,

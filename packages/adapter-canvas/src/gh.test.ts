@@ -3271,6 +3271,67 @@ describe("getGitHubIdentity", { concurrent: false }, () => {
     });
   });
 
+  it("uses the established keyring strategy until a shared refresh is complete", async () => {
+    const { cliExec, getGitHubIdentity } = await loadGh("linux", {
+      token: "fixture-token",
+      withToken: STATUS.tokenNoWorkflow,
+      keyring: STATUS.keyringWithWorkflow,
+      prime: true
+    });
+    let finishProbe!: () => void;
+    childProcess.execFile.mockImplementationOnce(
+      (_file, _args, _options, cb) => {
+        finishProbe = () => cb(null, STATUS.tokenWithWorkflow, "");
+        return {};
+      }
+    );
+
+    const refresh = getGitHubIdentity({ fresh: true });
+    const joined = getGitHubIdentity({ fresh: true });
+    expect(childProcess.execFile).toHaveBeenCalledTimes(2);
+    cliExec("gh", ["api", "repos/octo/app"], {}, vi.fn());
+    expect(
+      childProcess.execFile.mock.lastCall?.[2].env.GH_TOKEN
+    ).toBeUndefined();
+
+    finishProbe();
+    for (const result of [refresh, joined])
+      await expect(result).resolves.toMatchObject({ actingLogin: "tokuser" });
+    cliExec("gh", ["api", "repos/octo/app"], {}, vi.fn());
+    expect(childProcess.execFile.mock.lastCall?.[2].env.GH_TOKEN).toBe(
+      "fixture-token"
+    );
+  });
+
+  it("does not restore a superseded strategy when an old probe finishes after reset", async () => {
+    const { cliExec, getGitHubIdentity, resetGhIdentityCache } = await loadGh(
+      "linux",
+      {
+        token: "fixture-token",
+        withToken: STATUS.tokenWithWorkflow,
+        keyring: STATUS.keyringWithWorkflow,
+        prime: true
+      }
+    );
+    let finishProbe!: () => void;
+    childProcess.execFile.mockImplementationOnce(
+      (_file, _args, _options, cb) => {
+        finishProbe = () => cb(null, STATUS.tokenNoWorkflow, "");
+        return {};
+      }
+    );
+    const obsolete = getGitHubIdentity({ fresh: true });
+    resetGhIdentityCache();
+    await expect(getGitHubIdentity()).resolves.toMatchObject({
+      actingLogin: "tokuser"
+    });
+    finishProbe();
+    await expect(obsolete).resolves.toMatchObject({ actingLogin: "tokuser" });
+    cliExec("gh", ["api", "repos/octo/app"], {}, vi.fn());
+    expect(childProcess.execFile.mock.lastCall?.[2].env.GH_TOKEN).toBe(
+      "fixture-token"
+    );
+  });
   it("reports acting == display with no mismatch when the token keeps its identity", async () => {
     const { getGitHubIdentity } = await loadGh("linux", {
       token: "tok",

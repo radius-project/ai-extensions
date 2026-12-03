@@ -949,7 +949,12 @@ export function initializeDeployingPage(
   const probing = new Set<string>();
   const deletionTargets = new Map<
     string,
-    { deploymentId: string; runUrl: string; deleteLogin: string }
+    {
+      deploymentId: string;
+      runUrl: string;
+      provider: string;
+      deleteLogin: string;
+    }
   >();
 
   const setDeleteBusy = (
@@ -1015,6 +1020,7 @@ export function initializeDeployingPage(
       selected?.identity?.state !== "known" ||
       !selected.deploymentId ||
       !selected.runUrl ||
+      !selected.provider ||
       !deleteLogin
     ) {
       showInline(
@@ -1027,6 +1033,7 @@ export function initializeDeployingPage(
     const expected = {
       deploymentId: selected.deploymentId,
       runUrl: selected.runUrl,
+      provider: selected.provider,
       deleteLogin
     };
     probing.add(key);
@@ -1100,6 +1107,7 @@ export function initializeDeployingPage(
       !expected ||
       expected.deploymentId !== selected.deploymentId ||
       expected.runUrl !== selected.runUrl ||
+      expected.provider !== selected.provider ||
       expected.deleteLogin !== deleteLogin
     ) {
       showInline(
