@@ -1257,4 +1257,19 @@ describe("panel-independent deployment runtime", () => {
     expect(result.invocation.state.deployLogBase).toBe(2);
     expect(result.invocation.state.deployLogs).toHaveLength(4000);
   });
+
+  it("retains the logical log cursor when a resumed view has no previous cursor", async () => {
+    const { runtime } = fixture({}, async ({ entry, log }) => {
+      entry.state.deployLogs = undefined;
+      entry.state.deployLogBase = undefined;
+      for (let index = 0; index < 4001; index++) log(`line ${index}`);
+      entry.state.deployStatus = "complete";
+    });
+    const result = await runtime.start(target, {});
+    if (!result.ok) throw new Error(result.error);
+    await expect.poll(() => runtime.owner.hasActiveWork()).toBe(false);
+    expect(result.invocation.state.deployLogBase).toBe(1);
+    expect(result.invocation.state.deployLogs?.at(0)).toBe("line 1");
+    expect(result.invocation.state.deployLogs?.at(-1)).toBe("line 4000");
+  });
 });

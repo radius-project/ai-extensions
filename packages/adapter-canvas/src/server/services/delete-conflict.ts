@@ -18,6 +18,7 @@
 // refused download — is reported as `unknown` and never unlocks the force path.
 // This probe fails closed: it is the gate in front of a destructive operation.
 
+import { createHash } from "node:crypto";
 import type {
   ArtifactFiles,
   DownloadArtifact,
@@ -26,40 +27,27 @@ import type {
 } from "../../deploy-artifacts.js";
 import type { DeploymentRow } from "./deployment-resolver.js";
 import {
+  DELETE_FAILED_STATUS,
+  type AdmittedApplicationDelete,
   deploymentIdentityRefusal,
   deploymentRunId,
-  readDeleteApplicationName
+  evaluateDeleteConflictEvidence
 } from "@radius-project/core";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 /** Artifact the `delete-resource` composite action uploads, and its file. */
 export const DELETE_RESULT_ARTIFACT = "rad-delete-result";
 export const DELETE_RESULT_FILE = "rad-delete-result.json";
 
 /** The deployment status a failed delete run is reported under. */
-export const DELETE_FAILED_STATUS = "delete-failed";
-
-// The control plane's 409 gate (pkg/armrpc/frontend/controller/operation.go)
-// refuses any operation on a resource whose state is not terminal, and names
-// that state in the message. Matching the phrase rather than the status code
-// keeps this working through the CLI's own error wrapping, which reports the
-// message but not always a parseable status line.
-const IN_PROGRESS_STATE = /in progress state:\s*"?([A-Za-z]+)"?/i;
-
-/**
- * The non-terminal provisioning state a delete failure names, or `""` when the
- * output is not that failure.
- */
-export function readNonTerminalState(output: string): string {
-  const match = IN_PROGRESS_STATE.exec(output);
-  return match ? match[1] : "";
-}
+export { DELETE_FAILED_STATUS };
 
 export type DeleteConflictProbe =
-  | { state: "conflict"; resourceState: string; forced: boolean }
+  | {
+      state: "conflict";
+      resourceState: string;
+      forced: boolean;
+      forceProof?: AdmittedApplicationDelete["forceProof"];
+    }
   | { state: "clear" }
   | { state: "unknown"; detail: string };
 
@@ -77,6 +65,8 @@ export interface DeleteConflictRequest {
   repo: string;
   environment: string;
   application: string;
+  deploymentId?: string;
+  runUrl?: string;
 }
 
 function errorDetail(error: unknown): string {
@@ -88,25 +78,17 @@ function findResultArtifact(
   artifacts: readonly WorkflowArtifact[],
   runId: number
 ): WorkflowArtifact | null {
-  return (
-    artifacts.find(
-      (artifact) =>
-        artifact.name === DELETE_RESULT_ARTIFACT &&
-        artifact.expired !== true &&
-        (artifact.workflow_run?.id === undefined ||
-          artifact.workflow_run.id === runId)
-    ) ?? null
+  const results = artifacts.filter(
+    (artifact) => artifact.name === DELETE_RESULT_ARTIFACT
   );
-}
-
-function readResultPayload(files: ArtifactFiles): unknown {
-  const body = files[DELETE_RESULT_FILE];
-  if (typeof body !== "string" || body.trim() === "") return null;
-  try {
-    return JSON.parse(body);
-  } catch {
+  const result = results[0];
+  if (
+    results.length !== 1 ||
+    result.expired === true ||
+    (result.workflow_run && result.workflow_run.id !== runId)
+  )
     return null;
-  }
+  return result;
 }
 
 /**
@@ -122,8 +104,11 @@ function readResultPayload(files: ArtifactFiles): unknown {
  */
 export async function probeDeleteConflict(
   request: DeleteConflictRequest,
-  dependencies: DeleteConflictDependencies
+  dependencies: DeleteConflictDependencies,
+  admitted?: AdmittedApplicationDelete
 ): Promise<DeleteConflictProbe> {
+  if (admitted)
+    return readDeleteConflict(request, admitted.runId, dependencies);
   let current: DeploymentRow | null;
   try {
     current = await dependencies.resolveEnvDeployment(
@@ -140,7 +125,11 @@ export async function probeDeleteConflict(
   if (!current || current.status !== DELETE_FAILED_STATUS) {
     return { state: "clear" };
   }
-  const refusal = deploymentIdentityRefusal(current, request.application);
+  const refusal = deploymentIdentityRefusal(
+    current,
+    request.application,
+    request
+  );
   if (refusal) return { state: "unknown", detail: refusal.error };
 
   const runId = deploymentRunId(request.repo, current.runUrl);
@@ -152,6 +141,17 @@ export async function probeDeleteConflict(
     };
   }
 
+  return readDeleteConflict(request, runId, dependencies);
+}
+
+async function readDeleteConflict(
+  request: DeleteConflictRequest,
+  runId: number,
+  dependencies: Pick<
+    DeleteConflictDependencies,
+    "listArtifacts" | "downloadArtifact"
+  >
+): Promise<DeleteConflictProbe> {
   let artifacts: readonly WorkflowArtifact[];
   try {
     artifacts = await dependencies.listArtifacts(request.repo, runId);
@@ -188,29 +188,35 @@ export async function probeDeleteConflict(
     };
   }
 
-  const payload = readResultPayload(files);
-  if (!isRecord(payload)) {
+  const evidence = evaluateDeleteConflictEvidence(
+    files[DELETE_RESULT_FILE],
+    request.application
+  );
+  if (evidence.state === "unreadable") {
     return {
       state: "unknown",
       detail: `The ${DELETE_RESULT_FILE} written by the failed delete run could not be read.`
     };
   }
-  const application = readDeleteApplicationName(files[DELETE_RESULT_FILE]);
-  if (
-    !application ||
-    application.toLowerCase() !== request.application.trim().toLowerCase()
-  )
+  if (evidence.state === "wrong-application")
     return {
       state: "unknown",
       detail: "The delete result does not identify the requested application."
     };
-  if (payload.outcome !== "failed") return { state: "clear" };
-  const output = typeof payload.output === "string" ? payload.output : "";
-  const resourceState = readNonTerminalState(output);
-  if (!resourceState) return { state: "clear" };
-  return {
-    state: "conflict",
-    resourceState,
-    forced: payload.forced === true
-  };
+  return (
+      evidence.state === "conflict" &&
+        typeof artifact.id === "number" &&
+        Number.isSafeInteger(artifact.id) &&
+        artifact.id > 0
+    ) ?
+      {
+        ...evidence,
+        forceProof: {
+          artifactId: artifact.id,
+          digest: createHash("sha256")
+            .update(files[DELETE_RESULT_FILE])
+            .digest("hex")
+        }
+      }
+    : evidence;
 }

@@ -1,0 +1,220 @@
+import {
+  applicationDeleteRunTitle,
+  createDeploymentObservationBindings,
+  type createDeploymentLookup,
+  type createDeploymentRepository
+} from "@radius-project/adapter-shared";
+import {
+  admitApplicationDelete,
+  WORKFLOW_READ_LIMITS
+} from "@radius-project/core";
+import type { SelectedGhExecutor } from "../../gh.js";
+import {
+  deleteApplicationWorkflowFiles,
+  generateDeleteWorkflow
+} from "../../infra.js";
+import type { DeploymentsDependencies } from "../routes/deployments.js";
+import { probeDeleteConflict } from "./delete-conflict.js";
+import {
+  assertOriginalFailedDeleteRun,
+  createSelectedDeleteGitHub,
+  executeGuardedApplicationDelete,
+  resolveDeleteTemplateCommit
+} from "./guarded-application-delete.js";
+import { createWorkflowObservationScope } from "./workflow-observation-scope.js";
+
+type Execute = Parameters<typeof createDeploymentRepository>[0]["execute"];
+type ResolveDeployment = ReturnType<
+  typeof createDeploymentLookup
+>["resolveEnvDeployment"];
+type GuardedDelete = Parameters<typeof executeGuardedApplicationDelete>[0];
+type BindDelete = DeploymentsDependencies["bindDelete"];
+
+interface ApplicationDeleteBindingDependencies {
+  readDeleteLogin: DeploymentsDependencies["readDeleteLogin"];
+  createExecutor(login: string): Promise<SelectedGhExecutor>;
+  isShuttingDown(): boolean;
+  onExecutionShutdown(listener: () => void): () => void;
+  resolveDeploymentWith(
+    execute: Execute,
+    redact: SelectedGhExecutor["redact"]
+  ): ResolveDeployment;
+  awsEnabled: boolean;
+  now: GuardedDelete["now"];
+  id: GuardedDelete["id"];
+  sleep: GuardedDelete["sleep"];
+}
+
+const workflowFile = "delete-application.yml";
+const accountChanged =
+  "The GitHub account changed. Refresh the deployment listing and confirm again.";
+
+export function createApplicationDeleteBinding(
+  deps: ApplicationDeleteBindingDependencies
+): BindDelete {
+  return async (login) => {
+    const assertCurrent = () => {
+      if (deps.isShuttingDown())
+        throw new Error("The Radius deletion runtime has shut down.");
+    };
+    assertCurrent();
+    if (!login || login !== (await deps.readDeleteLogin()))
+      throw new Error(accountChanged);
+    const executor = await deps.createExecutor(login);
+    if (executor.login !== login)
+      throw new Error("GitHub deletion account could not be verified.");
+    await executor.verifyIdentity();
+    const execute: Execute = (command, args, options, callback) => {
+      if (command !== "gh")
+        throw new Error("Deletion observation only uses GitHub.");
+      void executor
+        .run(args, { ...options, beforeExecute: assertCurrent })
+        .then(
+          (result) =>
+            callback(
+              result.code === 0 ?
+                null
+              : { code: result.code, message: result.stderr },
+              result.stdout,
+              result.stderr
+            ),
+          (error: unknown) =>
+            callback({ code: 1, message: executor.errorMessage(error) }, "", "")
+        );
+      return {};
+    };
+    const resolveEnvDeployment = deps.resolveDeploymentWith(
+      execute,
+      executor.redact
+    );
+    const reads = createDeploymentObservationBindings({
+      execute,
+      redactDiagnostic: executor.redact
+    });
+    const selected: Awaited<ReturnType<BindDelete>> = {
+      resolveDeployment: (target) =>
+        resolveEnvDeployment(
+          target.repo,
+          target.environment,
+          target.application
+        ),
+      async probeConflict(target, admitted) {
+        const scope = createWorkflowObservationScope(
+          reads.createDeployStatusReader
+        );
+        const stopListening = deps.onExecutionShutdown(() => scope.stop());
+        try {
+          const read = scope.observe(
+            executor,
+            WORKFLOW_READ_LIMITS.deleteConflictMs
+          );
+          return await probeDeleteConflict(
+            target,
+            {
+              resolveEnvDeployment,
+              async listArtifacts(repo, runId) {
+                if (typeof runId !== "number")
+                  throw new Error("The failed delete run is required.");
+                await assertOriginalFailedDeleteRun(
+                  repo,
+                  runId,
+                  createSelectedDeleteGitHub(executor).read
+                );
+                return reads.listWorkflowArtifacts(
+                  repo,
+                  runId,
+                  undefined,
+                  read.context
+                );
+              },
+              downloadArtifact: (repo, artifact) =>
+                reads.downloadWorkflowArtifact(repo, artifact, read.context)
+            },
+            admitted
+          );
+        } finally {
+          stopListening();
+          scope.stop();
+        }
+      },
+      async execute(target, identity, force) {
+        const github = createSelectedDeleteGitHub(executor);
+        const sourceRevision = await resolveDeleteTemplateCommit(github.read);
+        const generated = await generateDeleteWorkflow(
+          target.environment,
+          {
+            includeAws: deps.awsEnabled,
+            fetchTemplate: async (name, ref) => {
+              const file = await github.file(
+                "radius-project/ai-extensions",
+                `.github/extension/${name}`,
+                ref
+              );
+              if (!file)
+                throw new Error(
+                  `The trusted ${name} workflow template is unavailable.`
+                );
+              return file.content;
+            }
+          },
+          sourceRevision
+        );
+        const workflows = Object.fromEntries(
+          deleteApplicationWorkflowFiles(deps.awsEnabled).map((name) => [
+            name,
+            generated[name]
+          ])
+        );
+        if (
+          !generated[workflowFile].includes("approved_force_proof:") ||
+          !workflows[`delete-${identity.provider}.yml`]?.includes(
+            "approved-force-proof:"
+          )
+        )
+          throw new Error(
+            "The configured Radius workflow source does not support guarded application deletion."
+          );
+        return executeGuardedApplicationDelete({
+          target,
+          identity,
+          force,
+          executor,
+          workflows,
+          now: deps.now,
+          id: deps.id,
+          sleep: deps.sleep,
+          assertCurrent,
+          verifyApproval: async () => {
+            if (login !== (await deps.readDeleteLogin()))
+              throw new Error(accountChanged);
+            const refreshed = await admitApplicationDelete(
+              target,
+              identity,
+              force,
+              selected
+            );
+            if (
+              refreshed.kind !== "admitted" ||
+              (force &&
+                (refreshed.identity.forceProof?.artifactId !==
+                  identity.forceProof?.artifactId ||
+                  refreshed.identity.forceProof?.digest !==
+                    identity.forceProof?.digest))
+            )
+              throw new Error(
+                "The deployment or force evidence changed. Refresh the deployment listing and confirm again."
+              );
+          }
+        });
+      },
+      discover(target, correlation, since) {
+        return createSelectedDeleteGitHub(executor).discover(
+          target.repo,
+          applicationDeleteRunTitle(target, correlation),
+          since
+        );
+      }
+    };
+    return selected;
+  };
+}

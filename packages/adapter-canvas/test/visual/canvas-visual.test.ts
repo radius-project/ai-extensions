@@ -334,7 +334,8 @@ async function openEnvironmentCreateForm(page: Page): Promise<void> {
 async function routeDeployments(
   page: Page,
   canvas: CanvasHarness,
-  status?: "failed" | "success"
+  status?: "failed" | "success",
+  deleteLogin?: string
 ): Promise<void> {
   await page.route(
     `${canvas.baseUrl}/api/list-deployments?*`,
@@ -342,6 +343,7 @@ async function routeDeployments(
       await route.fulfill({
         contentType: "application/json",
         body: JSON.stringify({
+          ...(deleteLogin ? { deleteLogin } : {}),
           deployments:
             status ?
               [
@@ -353,6 +355,9 @@ async function routeDeployments(
                   },
                   environment: "fixture-environment",
                   status,
+                  ...(deleteLogin ?
+                    { deploymentId: "7", provider: "azure", runAttempt: 1 }
+                  : {}),
                   runUrl: `https://github.com/${REPOSITORY}/actions/runs/1`
                 }
               ]
@@ -402,7 +407,7 @@ async function routeDeletionInventory(
       });
     }
   );
-  await routeDeployments(page, canvas, "success");
+  await routeDeployments(page, canvas, "success", "fixture");
   await page.route(`${canvas.baseUrl}/api/deployed-graph?*`, async (route) => {
     await route.fulfill({
       contentType: "application/json",

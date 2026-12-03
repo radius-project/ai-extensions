@@ -322,6 +322,40 @@ describe("scripts/validate-plugin-dist.mjs", () => {
     expect(result.stderr).toContain("skills does not exist");
   });
 
+  // Awesome Copilot's listing gate rejects a SKILL.md over 500 lines, counting
+  // "\n"-separated segments, so a file ending in a newline counts one extra.
+  it("accepts a SKILL.md at the Agent Skills line limit", () => {
+    const { root, dist } = repository();
+    mkdirSync(join(dist, "skills", "model"));
+    writeFileSync(join(dist, "skills", "model", "SKILL.md"), "x\n".repeat(499));
+    writeFileSync(join(dist, "skills", "README.md"), "Not a skill\n");
+
+    expect(run(root)).toMatchObject({ status: 0, stdout: "radius@1.2.0" });
+  });
+
+  it("rejects a SKILL.md over the Agent Skills line limit", () => {
+    const { root, dist } = repository();
+    mkdirSync(join(dist, "skills", "model"));
+    writeFileSync(join(dist, "skills", "model", "SKILL.md"), "x\n".repeat(500));
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "skills/model/SKILL.md has 501 lines; Agent Skills allows at most 500"
+    );
+  });
+
+  it("requires instructions in every skill directory", () => {
+    const { root, dist } = repository();
+    mkdirSync(join(dist, "skills", "model"));
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "skill instructions does not exist: skills/model/SKILL.md"
+    );
+  });
+
   it("rejects symlinks in the published tree", () => {
     const { root, dist } = repository();
     try {

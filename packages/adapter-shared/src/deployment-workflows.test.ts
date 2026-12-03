@@ -67,6 +67,47 @@ describe("deployment workflow production bindings", () => {
     });
   });
 
+  it.each(["azure", "aws"])(
+    "passes the force proof to the gated %s provider preflight before credentials",
+    async (provider) => {
+      const readWorkflow = async (file: string) =>
+        parseDocument(
+          await readFile(
+            new URL(`../../../.github/extension/${file}`, import.meta.url),
+            "utf8"
+          )
+        );
+      const dispatcher = await readWorkflow("delete-application.yml");
+      const providerWorkflow = await readWorkflow(`delete-${provider}.yml`);
+      const credentialStep =
+        provider === "azure" ? "Azure Login (OIDC)" : (
+          "Configure AWS Credentials (OIDC)"
+        );
+      const preflight = 2;
+      const steps = ["jobs", "delete", "steps"];
+      expect(
+        dispatcher.getIn(["jobs", provider, "with", "approved_force_proof"])
+      ).toBe("${{ inputs.approved_force_proof }}");
+      expect(providerWorkflow.getIn(["jobs", "delete", "environment"])).toBe(
+        "${{ inputs.environment }}"
+      );
+      expect(
+        providerWorkflow.getIn([
+          ...steps,
+          preflight,
+          "with",
+          "approved-force-proof"
+        ])
+      ).toBe("${{ inputs.approved_force_proof }}");
+      expect(
+        providerWorkflow.getIn([...steps, preflight, "with", "force-delete"])
+      ).toBe("${{ inputs.force }}");
+      expect(providerWorkflow.getIn([...steps, preflight + 1, "name"])).toBe(
+        credentialStep
+      );
+    }
+  );
+
   it.each([
     {
       name: "wrong application input type",
@@ -124,6 +165,12 @@ describe("deployment workflow production bindings", () => {
         if: "${{ always() }}"
       },
       error: "must not run teardown"
+    },
+    {
+      name: "missing Radius model-aware command runner",
+      path: ["jobs", "run", "steps", 2, "uses"],
+      value: "another/action@fixture",
+      error: "no model-aware command runner"
     }
   ])(
     "refuses $name on the selected provider",

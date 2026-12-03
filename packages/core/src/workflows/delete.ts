@@ -55,13 +55,14 @@ export type DeleteWorkflowFiles = Record<string, string>;
  */
 export function generateDeleteWorkflow(
   env: string,
-  templates: DeleteWorkflowFiles
+  templates: DeleteWorkflowFiles,
+  sourceRevision = DELETE_RADIUS_REF
 ): DeleteWorkflowFiles {
   const pick = (file: string): string => {
     const body = templates[file];
     if (!body) {
       throw new Error(
-        `Missing delete template "${file}". Templates must be fetched from radius-project/ai-extensions/.github/extension at "${DELETE_RADIUS_REF}".`
+        `Missing delete template "${file}". Templates must be fetched from radius-project/ai-extensions/.github/extension at "${sourceRevision}".`
       );
     }
     return body;
@@ -77,20 +78,20 @@ export function generateDeleteWorkflow(
     ),
     [DELETE_ENV_AZURE_FILE]: fillTemplate(pick(DELETE_ENV_AZURE_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF
+      RADIUS_REF: sourceRevision
     }),
     [DELETE_AZURE_FILE]: fillTemplate(pick(DELETE_AZURE_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF
+      RADIUS_REF: sourceRevision
     }),
     [DELETE_ENV_AWS_FILE]: fillTemplate(pick(DELETE_ENV_AWS_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF,
+      RADIUS_REF: sourceRevision,
       AWS_RADIUS_RELEASE_OVERRIDE
     }),
     [DELETE_AWS_FILE]: fillTemplate(pick(DELETE_AWS_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF,
+      RADIUS_REF: sourceRevision,
       AWS_RADIUS_RELEASE_OVERRIDE
     })
   };

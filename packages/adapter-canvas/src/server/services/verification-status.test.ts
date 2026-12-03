@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { redactCredentials } from "@radius-project/core";
+import type { SelectedGhExecutor } from "../../gh.js";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import {
   addLegacyStep,
@@ -100,7 +101,7 @@ describe("direct verification binding", () => {
     "handles unavailable production CLI logs without stale publication (stale=%s)",
     async (stale) => {
       const f = fixture();
-      const run = vi.fn(async () => {
+      const run = vi.fn<SelectedGhExecutor["run"]>(async () => {
         if (stale) f.operation.verification.runId = 18;
         return { code: 1, stdout: "", stderr: "logs not yet available" };
       });
@@ -119,8 +120,13 @@ describe("direct verification binding", () => {
       expect(run).toHaveBeenCalledOnce();
       expect(run).toHaveBeenCalledWith(
         ["run", "view", "17", "--log", "--repo", "fixture/app"],
-        expect.objectContaining({ timeout: 30000 })
+        expect.anything()
       );
+      // The read budget passes on what is left of its 30 seconds, so time
+      // spent before the call can trim it by a few milliseconds.
+      const timeout = run.mock.calls[0][1]?.timeout;
+      expect(timeout).toBeGreaterThan(25000);
+      expect(timeout).toBeLessThanOrEqual(30000);
       if (stale) {
         expect(result.body).toMatchObject({ state: "pending", runId: 18 });
         expect(f.dependencies.persistOperations).not.toHaveBeenCalled();

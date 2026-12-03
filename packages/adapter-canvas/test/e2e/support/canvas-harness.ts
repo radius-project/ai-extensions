@@ -783,6 +783,15 @@ export function defaultFakeCliScenario(): FakeCliScenario {
     commands: [
       {
         tool: "gh",
+        args: ["api", `/repos/${REPOSITORY}`],
+        stdout: JSON.stringify({
+          full_name: REPOSITORY,
+          id: 123,
+          default_branch: "main"
+        })
+      },
+      {
+        tool: "gh",
         args: ["--version"],
         stdout: "gh version 2.87.0 (2026-02-19)"
       },

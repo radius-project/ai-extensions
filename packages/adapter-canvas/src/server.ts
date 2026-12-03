@@ -61,12 +61,8 @@ import {
   remediationView,
   stateRegistryForEnvironment
 } from "@radius-project/core";
-import { WORKFLOW_READ_LIMITS } from "@radius-project/core";
 import type { Remediation, RemediationView } from "@radius-project/core";
-import {
-  buildGraphViaRad,
-  type WorkflowReadRequest
-} from "@radius-project/adapter-shared";
+import { buildGraphViaRad } from "@radius-project/adapter-shared";
 import {
   BARE_GH_COMMAND_PRESENTATION,
   displayGhCommand,
@@ -120,11 +116,7 @@ import {
   selectedFetchFileFromRepoResult,
   redactGhCredentials
 } from "./gh.js";
-import type {
-  CliOptions,
-  GitHubIdentityAccount,
-  SelectedGhExecutor
-} from "./gh.js";
+import type { GitHubIdentityAccount, SelectedGhExecutor } from "./gh.js";
 import {
   buildAppDeleteArgs,
   buildFederatedCredentialDeleteArgs,
@@ -255,7 +247,6 @@ import type { HostCallbackDependencies } from "./runtime/dependencies.js";
 import {
   generateVerifyWorkflow,
   syncRepoWorkflows,
-  deleteApplicationWorkflowFiles,
   deleteEnvironmentWorkflowFiles,
   workflowTemplates,
   LEGACY_DEPLOY_WORKFLOW_FILE
@@ -279,8 +270,6 @@ import {
   buildDeployMessageMap,
   buildDeployStatusMap,
   createDeployStatusReader,
-  downloadWorkflowArtifact,
-  listWorkflowArtifacts,
   settleDeployStatuses
 } from "./deploy-artifacts.js";
 import { graphPage } from "./pages/graph-page.js";
@@ -300,7 +289,7 @@ import { createProductionCanvasServerDependencies } from "./server/dependencies.
 import { createServerRouteTable } from "./server/route-table.js";
 import { createLivenessSourceRoutes } from "./server/routes/liveness-source.js";
 import { createDeploymentsRoutes } from "./server/routes/deployments.js";
-import { probeDeleteConflict } from "./server/services/delete-conflict.js";
+import { createApplicationDeleteBinding } from "./server/services/application-delete-binding.js";
 import {
   createOperationsStatusRoutes,
   type OperationActionDependencies
@@ -564,11 +553,6 @@ function runAwsCli(args: string[]): Promise<CommandResult> {
 interface ManagedEnvironment {
   name: string;
   provider?: string;
-}
-
-interface CachedPayload {
-  at: number;
-  payload: unknown;
 }
 
 interface AppBicepHandoffInput {
@@ -889,15 +873,18 @@ const envListCache = createEnvironmentListingCache();
 // Short-lived cache for the /api/list-deployments listing. The listing fans out
 // into many per-record `gh api` calls, so caching keeps the deploy page snappy
 // across re-opens and the workflow poll. Invalidated when a deploy or delete is
-// dispatched: the deployments route family is handed this same map and evicts
-// from there, while the deploy dispatch service evicts through the
-// `invalidateDeployListCache` seam bound below.
+// dispatched: the deployments route family is handed this same cache and
+// invalidates it there, while the deploy dispatch service invalidates through
+// the `invalidateDeployListCache` seam bound below. Like the environment
+// listing, a listing already in flight when that happens cannot cache what it
+// read.
 const DEPLOY_LIST_TTL_MS = 15000;
-const deployListCache = new Map<string, CachedPayload>();
+const deployListCache = createEnvironmentListingCache();
 
 // Both listing caches are module-scoped, so they outlive any single canvas
 // server instance. Callers that must not observe a listing captured under
-// different external state clear them wholesale through this seam.
+// different external state clear them wholesale through this seam. A clear also
+// stops a listing that is still in flight from caching what it read.
 export function resetListingCaches(
   environments: { clear(): void } = envListCache,
   deployments: { clear(): void } = deployListCache
@@ -3489,20 +3476,21 @@ async function resolveEnvDeployment(
   );
 }
 
-function deploymentLookupFor(execute: typeof cliExec) {
+function deploymentLookupFor(
+  execute: Parameters<typeof createDeploymentRepository>[0]["execute"],
+  redactDiagnostic = redactGhCredentials
+) {
+  const repository = createDeploymentRepository({ execute, redactDiagnostic });
   return createDeploymentLookup({
-    repository: createDeploymentRepository({
-      execute,
-      redactDiagnostic: redactGhCredentials
-    }),
+    repository,
     readApplicationIdentity: createDeploymentIdentityReader({
       ...createDeploymentObservationBindings({
         execute,
-        redactDiagnostic: redactGhCredentials
+        redactDiagnostic
       }),
-      redactDiagnostic: redactGhCredentials
+      redactDiagnostic
     }),
-    ghOrThrow: (args) => ghOrThrow(args, 12000, execute),
+    ghOrThrow: (args) => repository.ghOrThrow(args, 12000),
     deployWorkflowFile: DEPLOY_WORKFLOW_FILE,
     deleteWorkflowFile: DELETE_WORKFLOW_FILE,
     maxParallelRecords: DEPLOY_MAX_PARALLEL_RECORDS
@@ -5804,8 +5792,25 @@ export function createProductionCanvasServerRuntime(
   // temporal dead zone when this runtime's route dependencies are built.
   const { inspectRepoApplication, resolveRepoAppName } =
     deploymentLookupFor(cliExecPort);
+  const readDeleteLogin = async () =>
+    (await getGitHubIdentity({ fresh: true })).displayLogin;
   const deploymentsRoutes = createDeploymentsRoutes({
-    ghCommandPresentation: GH_COMMAND_PRESENTATION,
+    readDeleteLogin,
+    bindDelete: createApplicationDeleteBinding({
+      readDeleteLogin,
+      createExecutor: (login) =>
+        githubAccountCoordinator.createReadOnlyExecutor(login),
+      isShuttingDown: () =>
+        executionOwner.isShuttingDown() ||
+        deploymentRuntime.owner.isShuttingDown(),
+      onExecutionShutdown: (listener) => executionOwner.onShutdown(listener),
+      resolveDeploymentWith: (execute, redact) =>
+        deploymentLookupFor(execute, redact).resolveEnvDeployment,
+      awsEnabled,
+      now: Date.now,
+      id: randomUUID,
+      sleep: sleepMs
+    }),
     isValidRepoSlug,
     readInstanceEntry: (instanceId) => {
       const entry = canvasServer.instances.get(instanceId);
@@ -5834,35 +5839,16 @@ export function createProductionCanvasServerRuntime(
     get deployListTtlMs() {
       return DEPLOY_LIST_TTL_MS;
     },
+    scheduleDeleteLeaseRelease: (release, delay) => {
+      setTimeout(release, delay).unref();
+    },
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: (state, reservation) =>
       deploymentViews.reserve(state, reservation),
     releaseDeploymentMutation: deploymentViews.release,
     captureDeletedDeployment: deploymentViews.captureDeletion,
     logError: console.error,
-    deploymentStatusBlocksMutation,
     localDeploymentBlocksMutation: () => false,
-    ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(undefined, awsEnabled),
-    deleteApplicationWorkflowFiles: deleteApplicationWorkflowFiles(awsEnabled),
-    findWorkflowRun: (repo, file, since, known, correlation) =>
-      findWorkflowRun(
-        repo,
-        file,
-        since,
-        known,
-        undefined,
-        undefined,
-        correlation
-      ),
-    id: randomUUID,
-    runGh: (args, timeout = 20000, extraEnv) =>
-      new Promise((resolve) => {
-        const opts: CliOptions = { timeout };
-        if (extraEnv) opts.env = extraEnv;
-        cliExecPort("gh", args, opts, (err, stdout, stderr) => {
-          resolve(toGhCommandResult(err, stdout, stderr, { trimStdout: true }));
-        });
-      }),
     readProcessEnv: () => process.env,
     awsTrustRepair: createAwsTrustRepairService({
       awsEnabled,
@@ -5873,7 +5859,6 @@ export function createProductionCanvasServerRuntime(
       repair: (input) => awsEnvironmentAccess.repair(input),
       errorMessage
     }),
-    setTimer: (callback, ms) => setTimeout(callback, ms),
     // Declared as a getter for the same temporal-dead-zone reason as the cache
     // above: the deploy services are composed further down, after the workflow
     // file names and the instance container they narrow over exist.
@@ -5882,24 +5867,6 @@ export function createProductionCanvasServerRuntime(
     },
     get abandonment() {
       return deploymentAbandonmentService;
-    },
-    probeDeleteConflict: (request, instanceId) => {
-      const scope = canvasServer.instances.get(instanceId)?.observation;
-      if (!scope)
-        throw new Error("Workflow observation instance is unavailable.");
-      let observation: WorkflowReadRequest | undefined;
-      const read = () =>
-        (observation ??= scope.observe(
-          undefined,
-          WORKFLOW_READ_LIMITS.deleteConflictMs
-        ));
-      return probeDeleteConflict(request, {
-        resolveEnvDeployment,
-        listArtifacts: (repo, runId) =>
-          listWorkflowArtifacts(repo, runId, undefined, read().context),
-        downloadArtifact: (repo, artifact) =>
-          downloadWorkflowArtifact(repo, artifact, read().context)
-      });
     }
   });
 
@@ -6640,7 +6607,7 @@ export function createProductionCanvasServerRuntime(
       resolveEnvDeployment(repo, environment, application, cliExecPort),
     ghOrThrow: (args) => ghOrThrow(args, 12000, cliExecPort),
     invalidateDeployListCache: (repo) => {
-      deployListCache.delete(repo);
+      deployListCache.invalidate(repo);
     }
   });
   const deploymentAbandonmentService = createDeploymentAbandonmentViewService({
@@ -6780,5 +6747,5 @@ export { deploymentStatusBlocksMutation } from "@radius-project/core";
 export { createProductionDeploymentRuntime } from "./runtime/production-deployment.js";
 
 export function invalidateDeployListCache(repo: string): void {
-  deployListCache.delete(repo);
+  deployListCache.invalidate(repo);
 }

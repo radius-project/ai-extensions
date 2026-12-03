@@ -64,7 +64,7 @@ const PIN_0_60 = `${RADIUS_EXTENSION_REGISTRY}:0.60`;
 function bicepConfig(radius: unknown): string {
   return `${JSON.stringify(
     {
-      experimentalFeaturesEnabled: { extensibility: true },
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
       extensions: { radius, customTypes: "./custom-types.tgz" }
     },
     null,
@@ -364,17 +364,27 @@ describe("write-app-origin", () => {
   });
 
   it.each([
-    ["a stable release", "0.60", "0.60"],
-    ["a prerelease", "0.61.0-rc1", "0.61.0-rc1"],
-    ["an edge build", "latest", "latest"]
+    ["a stable ACR release", `${RADIUS_EXTENSION_REGISTRY}:0.60`, "0.60"],
+    [
+      "an ACR prerelease",
+      `${RADIUS_EXTENSION_REGISTRY}:0.61.0-rc1`,
+      "0.61.0-rc1"
+    ],
+    ["a legacy edge build", `${RADIUS_EXTENSION_REGISTRY}:latest`, "latest"],
+    [
+      "a GHCR edge build",
+      "br:ghcr.io/radius-project/bicep-types-radius:edge",
+      "edge"
+    ],
+    [
+      "a GHCR release",
+      "br:ghcr.io/radius-project/bicep-types-radius:0.63",
+      "0.63"
+    ]
   ])(
     "records the Radius version of %s from the pin beside the model",
-    (_label, tag, expected) => {
-      const repo = checkout(
-        MODEL,
-        true,
-        bicepConfig(`  ${RADIUS_EXTENSION_REGISTRY}:${tag}  `)
-      );
+    (_label, ref, expected) => {
+      const repo = checkout(MODEL, true, bicepConfig(`  ${ref}  `));
 
       const result = run([repo.appPath, "--skill-version", "1"], repo.root);
 
@@ -416,17 +426,17 @@ describe("write-app-origin", () => {
     [
       "the pin names another registry",
       bicepConfig("br:example.invalid/radius:0.60"),
-      /"br:example\.invalid\/radius:0\.60", which is not a br:biceptypes\.azurecr\.io\/radius:<version> reference/u
+      /"br:example\.invalid\/radius:0\.60", which is not a supported Radius registry <version> reference/u
     ],
     [
       "the pin is a local package",
       bicepConfig("./radius.tgz"),
-      /which is not a br:biceptypes\.azurecr\.io\/radius:<version> reference/u
+      /which is not a supported Radius registry <version> reference/u
     ],
     [
       "the pin has no version",
       bicepConfig(`${RADIUS_EXTENSION_REGISTRY}:`),
-      /which is not a br:biceptypes\.azurecr\.io\/radius:<version> reference/u
+      /which is not a supported Radius registry <version> reference/u
     ]
   ])(
     "records an unknown Radius version with a warning when %s",

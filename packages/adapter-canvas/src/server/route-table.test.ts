@@ -13,6 +13,7 @@ import {
 } from "./route-table.js";
 import { createLivenessSourceRoutes } from "./routes/liveness-source.js";
 import { createDeploymentsRoutes } from "./routes/deployments.js";
+import { createEnvironmentListingCache } from "./services/environment-listing-cache.js";
 import { createOperationsStatusRoutes } from "./routes/operations-status.js";
 import { createOperationsControlRoutes } from "./routes/operations-control.js";
 import { createRepositoriesRoutes } from "./routes/repositories.js";
@@ -120,8 +121,10 @@ const productionHandlers = {
     repoMatchesWorkspace: () => false
   }),
   ...createDeploymentsRoutes({
-    id: () => "fixture",
-    probeDeleteConflict: () => Promise.resolve({ state: "clear" as const }),
+    readDeleteLogin: async () => "fixture",
+    bindDelete: () => {
+      throw new Error("Unexpected deletion");
+    },
     isValidRepoSlug: () => true,
     readInstanceEntry: () => undefined,
     triggerDeployRepairHandoff: () => false,
@@ -145,19 +148,14 @@ const productionHandlers = {
     resetDeploymentViewState: () => {},
     captureDeletedDeployment: () => () => {},
     logError: () => {},
-    deployListCache: new Map(),
+    deployListCache: createEnvironmentListingCache(),
     deployListTtlMs: 0,
+    scheduleDeleteLeaseRelease: () => {},
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: () => null,
     releaseDeploymentMutation: () => {},
-    deploymentStatusBlocksMutation: () => false,
     localDeploymentBlocksMutation: () => false,
-    ensureWorkflowsCurrent: () => Promise.resolve({ created: [], failed: [] }),
-    deleteApplicationWorkflowFiles: [],
-    findWorkflowRun: () => Promise.resolve(null),
-    runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" }),
     readProcessEnv: () => ({}),
-    setTimer: () => ({}),
     // Construction-only: this suite asserts table shape and ownership, so the
     // deploy admission service is never invoked here. Its behavior is covered
     // by services/deploy-request.test.ts and by the loopback HTTP suite.
