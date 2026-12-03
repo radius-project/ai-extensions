@@ -7909,15 +7909,17 @@ test.describe("Radius Canvas in Chromium", () => {
           status: "in_progress",
           conclusion: null
         });
-        scenario.commands.push(
-          ...(await existingWorkflowCommands("aws", true)),
+        scenario.commands.unshift(
           ...retrySetupGitHubCommands([
             "RADIUS_MANAGED",
             "RADIUS_STATE_BACKEND",
             "RADIUS_STATE_REGISTRY",
             "RADIUS_STATE_ARCHIVE",
             "RADIUS_CREDENTIAL_PROFILE"
-          ]),
+          ])
+        );
+        scenario.commands.push(
+          ...(await existingWorkflowCommands("aws", true)),
           ghCommand(
             [
               "api",
@@ -9055,8 +9057,7 @@ test.describe("Radius Canvas in Chromium", () => {
         status: "in_progress",
         conclusion: null
       });
-      scenario.commands.push(
-        ...(await existingWorkflowCommands("azure", false)),
+      scenario.commands.unshift(
         ...retrySetupGitHubCommands([
           "RADIUS_MANAGED",
           "RADIUS_STATE_BACKEND",
@@ -9069,7 +9070,10 @@ test.describe("Radius Canvas in Chromium", () => {
           "AZURE_AKS_CLUSTER_NAME",
           "AZURE_AKS_RESOURCE_GROUP",
           "KUBERNETES_NAMESPACE"
-        ]),
+        ])
+      );
+      scenario.commands.push(
+        ...(await existingWorkflowCommands("azure", false)),
         ghCommand(
           [
             "api",
