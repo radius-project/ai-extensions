@@ -32,6 +32,9 @@ on:
       approved_run_id:
         type: string
         required: false
+      approved_run_attempt:
+        type: string
+        required: false
       approved_force_proof:
         type: string
         required: false
@@ -97,6 +100,7 @@ jobs:
           environment: ${{ inputs.environment }}
           approved-deployment-id: ${{ inputs.approved_deployment_id }}
           approved-run-id: ${{ inputs.approved_run_id }}
+          approved-run-attempt: ${{ inputs.approved_run_attempt }}
           approved-force-proof: ${{ inputs.approved_force_proof }}
           force-delete: ${{ inputs.force }}
           github-token: ${{ github.token }}

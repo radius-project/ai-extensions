@@ -14,7 +14,13 @@ type Ports = Parameters<typeof createApplicationDeleteBinding>[0];
 const target = { repo: "octo/todo", environment: "dev", application: "todo" };
 const login = "octocat";
 const runUrl = `https://github.com/${target.repo}/actions/runs/7`;
-const approved = { deploymentId: "42", runId: 7, runUrl, provider: "azure" };
+const approved = {
+  deploymentId: "42",
+  runId: 7,
+  runAttempt: 1,
+  runUrl,
+  provider: "azure"
+};
 const key = { host: "github.com", repositoryId: 5, environment: "dev" };
 const sha = "a".repeat(40);
 const workflowFile = "delete-application.yml";
@@ -26,6 +32,7 @@ const row: DeploymentRow = {
   provider: approved.provider,
   status: "deployed",
   deploymentId: approved.deploymentId,
+  runAttempt: approved.runAttempt,
   runUrl
 };
 const failedRun = {

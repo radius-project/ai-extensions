@@ -48,6 +48,7 @@ export async function verifyApprovedDeployment(env, read, downloadProof) {
   const {
     APPROVED_DEPLOYMENT_ID: deployment,
     APPROVED_RUN_ID: approvedRun,
+    APPROVED_RUN_ATTEMPT: approvedAttempt,
     GITHUB_RUN_ID: currentRun,
     GITHUB_RUN_ATTEMPT: attempt,
     GITHUB_REPOSITORY: repo,
@@ -56,7 +57,7 @@ export async function verifyApprovedDeployment(env, read, downloadProof) {
     FORCE_DELETE: force,
     APPROVED_FORCE_PROOF: proof
   } = env;
-  if (!deployment && !approvedRun && !proof) return;
+  if (!deployment && !approvedRun && !approvedAttempt && !proof) return;
   const [, artifactId, digest] =
     /^([1-9]\d*):([a-f0-9]{64})$/u.exec(proof ?? "") ?? [];
   const refuse = () => {
@@ -67,6 +68,7 @@ export async function verifyApprovedDeployment(env, read, downloadProof) {
   if (
     !id.test(deployment ?? "") ||
     !id.test(approvedRun ?? "") ||
+    !id.test(approvedAttempt ?? "") ||
     !id.test(currentRun ?? "") ||
     attempt !== "1" ||
     approvedRun === currentRun ||
@@ -94,20 +96,34 @@ export async function verifyApprovedDeployment(env, read, downloadProof) {
     return ids.map((value, i) => ({ id: String(value), node: nodes[i] }));
   }
 
+  const approvedPath = `/repos/${repo}/actions/runs/${approvedRun}`;
+  async function verifyApprovedRun() {
+    const original = await read(approvedPath);
+    if (
+      !Number.isSafeInteger(original?.id) ||
+      String(original.id) !== approvedRun ||
+      !Number.isSafeInteger(original.run_attempt) ||
+      String(original.run_attempt) !== approvedAttempt ||
+      original.event !== "workflow_dispatch" ||
+      ![
+        ".github/workflows/delete-application.yml",
+        ".github/workflows/run-rad-commands.yml"
+      ].includes(original.path) ||
+      typeof original.repository?.full_name !== "string" ||
+      original.repository.full_name.toLowerCase() !== repo.toLowerCase() ||
+      original.status !== "completed" ||
+      typeof original.conclusion !== "string" ||
+      !original.conclusion ||
+      (force === "true" &&
+        (original.run_attempt !== 1 ||
+          original.path !== ".github/workflows/delete-application.yml" ||
+          original.conclusion !== "failure"))
+    )
+      refuse();
+  }
   async function verifyForceProof(status) {
-    const approvedPath = `/repos/${repo}/actions/runs/${approvedRun}`;
     async function checkProof() {
-      const original = await read(approvedPath);
-      if (
-        String(original?.id) !== approvedRun ||
-        original.run_attempt !== 1 ||
-        original.path !== ".github/workflows/delete-application.yml" ||
-        original.event !== "workflow_dispatch" ||
-        original.repository?.full_name?.toLowerCase() !== repo.toLowerCase() ||
-        original.status !== "completed" ||
-        original.conclusion !== "failure"
-      )
-        refuse();
+      await verifyApprovedRun();
       const list = await read(`${approvedPath}/artifacts?per_page=100`);
       if (
         !Array.isArray(list?.artifacts) ||
@@ -225,4 +241,5 @@ export async function verifyApprovedDeployment(env, read, downloadProof) {
     )
   )
     refuse();
+  await verifyApprovedRun();
 }

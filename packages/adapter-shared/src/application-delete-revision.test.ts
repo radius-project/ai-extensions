@@ -1,5 +1,9 @@
+import { readFile } from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
-import { resolveApplicationDeleteRevision } from "./application-delete-revision.js";
+import {
+  matchesApplicationDeleteWorkflow,
+  resolveApplicationDeleteRevision
+} from "./application-delete-revision.js";
 
 const repo = "octo/todo";
 const root = `/repos/${repo}`;
@@ -56,6 +60,23 @@ function fixture() {
 }
 
 describe("verified delete workflow revision", () => {
+  it("matches the shipped dispatcher across rendered environment names", async () => {
+    const template = await readFile(
+      new URL(
+        "../../../.github/extension/delete-application.yml",
+        import.meta.url
+      ),
+      "utf8"
+    );
+    expect(
+      matchesApplicationDeleteWorkflow(
+        "delete-application.yml",
+        template.replaceAll("{{ENV}}", "production"),
+        template.replaceAll("{{ENV}}", "preview")
+      )
+    ).toBe(true);
+  });
+
   it("requires the expected dispatcher in the supplied workflow inventory", async () => {
     await expect(
       resolveApplicationDeleteRevision(

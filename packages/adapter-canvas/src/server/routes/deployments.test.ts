@@ -1791,6 +1791,7 @@ describe("deployments routes (SU-06)", () => {
     const identity = {
       deploymentId: "42",
       runId: 7,
+      runAttempt: 1,
       runUrl: "https://github.com/octo/todolist/actions/runs/7",
       provider: "azure"
     };
@@ -1798,6 +1799,7 @@ describe("deployments routes (SU-06)", () => {
       ...target,
       deploymentId: identity.deploymentId,
       runUrl: identity.runUrl,
+      runAttempt: identity.runAttempt,
       provider: identity.provider,
       deleteLogin: "fixture"
     };

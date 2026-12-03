@@ -15,6 +15,7 @@ type ApplicationDeleteTarget = {
 export interface AdmittedApplicationDelete {
   deploymentId: string;
   runId: number;
+  runAttempt: number;
   runUrl: string;
   provider: string;
   forceProof?: { artifactId: number; digest: string };
@@ -33,7 +34,12 @@ type ApplicationDeleteAdmission =
 
 export async function admitApplicationDelete(
   target: ApplicationDeleteTarget,
-  expected: { deploymentId?: string; runUrl?: string; provider: string },
+  expected: {
+    deploymentId?: string;
+    runUrl?: string;
+    provider: string;
+    runAttempt: number;
+  },
   force: boolean,
   ports: {
     resolveDeployment(
@@ -80,6 +86,18 @@ export async function admitApplicationDelete(
   }
   if (force && current?.status !== DELETE_FAILED_STATUS)
     return { kind: "no-failed-delete" };
+  if (
+    !Number.isSafeInteger(expected.runAttempt) ||
+    expected.runAttempt < 1 ||
+    current?.runAttempt !== expected.runAttempt
+  ) {
+    return {
+      kind: "identity-refused",
+      status: 409,
+      error:
+        "The deployment run attempt changed or could not be verified. Refresh the deployment listing and confirm again."
+    };
+  }
   const runId = current && deploymentRunId(target.repo, current.runUrl);
   if (!current || !runId || !/^[1-9]\d*$/.test(current.deploymentId)) {
     return {
@@ -92,6 +110,7 @@ export async function admitApplicationDelete(
   const identity = {
     deploymentId: current.deploymentId,
     runId,
+    runAttempt: expected.runAttempt,
     runUrl: current.runUrl,
     provider: current.provider
   };

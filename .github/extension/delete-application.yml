@@ -30,6 +30,10 @@ on:
         description: 'Exact conflict artifact identity and digest for a Canvas force delete'
         type: string
         required: false
+      approved_run_attempt:
+        description: 'Exact attempt of the approved Actions run'
+        type: string
+        required: false
       approved_provider:
         description: 'Provider approved for the environment'
         type: string
@@ -58,7 +62,7 @@ permissions:
 
 jobs:
   reject-incomplete-approval:
-    if: ${{ (inputs.approved_deployment_id != '' || inputs.approved_run_id != '' || inputs.approved_provider != '' || inputs.approved_force_proof != '') && (inputs.approved_deployment_id == '' || inputs.approved_run_id == '' || (inputs.approved_provider != 'azure' && inputs.approved_provider != 'aws')) }}
+    if: ${{ (inputs.approved_deployment_id != '' || inputs.approved_run_id != '' || inputs.approved_run_attempt != '' || inputs.approved_provider != '' || inputs.approved_force_proof != '') && (inputs.approved_deployment_id == '' || inputs.approved_run_id == '' || inputs.approved_run_attempt == '' || (inputs.approved_provider != 'azure' && inputs.approved_provider != 'aws')) }}
     runs-on: ubuntu-24.04
     permissions: {}
     steps:
@@ -70,7 +74,7 @@ jobs:
     name: Detect provider
     # Existing manual callers do not send Canvas approval inputs. Canvas
     # must skip this deployment-producing job and use its confirmed provider.
-    if: ${{ inputs.approved_deployment_id == '' && inputs.approved_run_id == '' && inputs.approved_provider == '' && inputs.approved_force_proof == '' }}
+    if: ${{ inputs.approved_deployment_id == '' && inputs.approved_run_id == '' && inputs.approved_run_attempt == '' && inputs.approved_provider == '' && inputs.approved_force_proof == '' }}
     runs-on: ubuntu-24.04
     environment: ${{ inputs.environment || '{{ENV}}' }}
     outputs:
@@ -94,7 +98,7 @@ jobs:
   azure:
     name: Azure
     needs: detect
-    if: ${{ !cancelled() && ((needs.detect.result == 'success' && needs.detect.outputs.provider == 'azure') || (needs.detect.result == 'skipped' && inputs.approved_deployment_id != '' && inputs.approved_run_id != '' && inputs.approved_provider == 'azure')) }}
+    if: ${{ !cancelled() && ((needs.detect.result == 'success' && needs.detect.outputs.provider == 'azure') || (needs.detect.result == 'skipped' && inputs.approved_deployment_id != '' && inputs.approved_run_id != '' && inputs.approved_run_attempt != '' && inputs.approved_provider == 'azure')) }}
     uses: ./.github/workflows/delete-azure.yml
     with:
       environment: ${{ inputs.environment || '{{ENV}}' }}
@@ -102,6 +106,7 @@ jobs:
       name: ${{ inputs.application }}
       approved_deployment_id: ${{ inputs.approved_deployment_id }}
       approved_run_id: ${{ inputs.approved_run_id }}
+      approved_run_attempt: ${{ inputs.approved_run_attempt }}
       approved_force_proof: ${{ inputs.approved_force_proof }}
       # The `inputs` context keeps a dispatch boolean as a boolean, while older
       # runners and `github.event.inputs` carry the string "true"/"false"
@@ -113,7 +118,7 @@ jobs:
   aws:
     name: AWS
     needs: detect
-    if: ${{ !cancelled() && ((needs.detect.result == 'success' && needs.detect.outputs.provider == 'aws') || (needs.detect.result == 'skipped' && inputs.approved_deployment_id != '' && inputs.approved_run_id != '' && inputs.approved_provider == 'aws')) }}
+    if: ${{ !cancelled() && ((needs.detect.result == 'success' && needs.detect.outputs.provider == 'aws') || (needs.detect.result == 'skipped' && inputs.approved_deployment_id != '' && inputs.approved_run_id != '' && inputs.approved_run_attempt != '' && inputs.approved_provider == 'aws')) }}
     uses: ./.github/workflows/delete-aws.yml
     with:
       environment: ${{ inputs.environment || '{{ENV}}' }}
@@ -121,6 +126,7 @@ jobs:
       name: ${{ inputs.application }}
       approved_deployment_id: ${{ inputs.approved_deployment_id }}
       approved_run_id: ${{ inputs.approved_run_id }}
+      approved_run_attempt: ${{ inputs.approved_run_attempt }}
       approved_force_proof: ${{ inputs.approved_force_proof }}
       # The `inputs` context keeps a dispatch boolean as a boolean, while older
       # runners and `github.event.inputs` carry the string "true"/"false"

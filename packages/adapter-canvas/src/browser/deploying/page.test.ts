@@ -62,6 +62,7 @@ const HOSTILE = '<img src=x onerror="alert(1)">';
 const deleteLogin = "fixture-user";
 const deleteRun = {
   deploymentId: "42",
+  runAttempt: 1,
   provider: "azure",
   runUrl: "https://github.com/octo/app/actions/runs/42"
 };
@@ -5472,6 +5473,7 @@ describe("pure helpers", () => {
         status: "success",
         runUrl: "u",
         deploymentId: deleteRun.deploymentId,
+        runAttempt: deleteRun.runAttempt,
         provider: deleteRun.provider,
         identity: { state: "known" }
       },

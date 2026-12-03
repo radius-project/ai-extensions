@@ -260,6 +260,7 @@ describe("shared deployment runtime through production Canvas HTTP", () => {
       ...target,
       deploymentId: "42",
       provider: "azure",
+      runAttempt: 1,
       runUrl: `https://github.com/${target.repo}/actions/runs/42`,
       deleteLogin: "fixture"
     });

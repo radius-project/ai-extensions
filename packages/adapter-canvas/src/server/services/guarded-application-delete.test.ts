@@ -336,6 +336,7 @@ describe("guarded application delete dispatch", () => {
               force,
               approved_deployment_id: "42",
               approved_run_id: "7",
+              approved_run_attempt: "1",
               approved_provider: "azure",
               ...(force ? { approved_force_proof: `9:${"a".repeat(64)}` } : {}),
               correlation_id: "dep-test"
@@ -465,6 +466,7 @@ describe("guarded application delete dispatch", () => {
         identity: {
           deploymentId: "42",
           runId: 7,
+          runAttempt: 1,
           runUrl: `https://github.com/${repo}/actions/runs/7`,
           provider:
             outcome === "unsupported provider" ? "other"

@@ -742,6 +742,7 @@ export function initializeDeployedGraphPage(
     environment: string;
     deploymentId: string;
     runUrl: string;
+    runAttempt: number;
     provider: string;
     deleteLogin: string;
   };
@@ -764,6 +765,7 @@ export function initializeDeployedGraphPage(
       expected.environment !== environment ||
       expected.deploymentId !== current?.deploymentId ||
       expected.runUrl !== current?.runUrl ||
+      expected.runAttempt !== current?.runAttempt ||
       expected.provider !== current?.provider ||
       expected.deleteLogin !== deleteLogin
     ) {
@@ -933,6 +935,7 @@ export function initializeDeployedGraphPage(
       deploymentStatesStale ||
       !selected?.deploymentId ||
       !selected.runUrl ||
+      !selected.runAttempt ||
       !selected.provider ||
       !deleteLogin
     ) {
@@ -948,6 +951,7 @@ export function initializeDeployedGraphPage(
       environment,
       deploymentId: selected.deploymentId,
       runUrl: selected.runUrl,
+      runAttempt: selected.runAttempt,
       provider: selected.provider,
       deleteLogin
     };

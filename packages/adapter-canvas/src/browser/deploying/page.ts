@@ -952,6 +952,7 @@ export function initializeDeployingPage(
     {
       deploymentId: string;
       runUrl: string;
+      runAttempt: number;
       provider: string;
       deleteLogin: string;
     }
@@ -1020,6 +1021,7 @@ export function initializeDeployingPage(
       selected?.identity?.state !== "known" ||
       !selected.deploymentId ||
       !selected.runUrl ||
+      !selected.runAttempt ||
       !selected.provider ||
       !deleteLogin
     ) {
@@ -1033,6 +1035,7 @@ export function initializeDeployingPage(
     const expected = {
       deploymentId: selected.deploymentId,
       runUrl: selected.runUrl,
+      runAttempt: selected.runAttempt,
       provider: selected.provider,
       deleteLogin
     };
@@ -1107,6 +1110,7 @@ export function initializeDeployingPage(
       !expected ||
       expected.deploymentId !== selected.deploymentId ||
       expected.runUrl !== selected.runUrl ||
+      expected.runAttempt !== selected.runAttempt ||
       expected.provider !== selected.provider ||
       expected.deleteLogin !== deleteLogin
     ) {

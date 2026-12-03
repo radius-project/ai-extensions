@@ -777,6 +777,7 @@ async function routeDeployedPage(
                 status,
                 deploymentId: "7",
                 provider: "azure",
+                runAttempt: 1,
                 runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
                 identity: { state: "known", application: "radius-app" }
               }
@@ -2988,7 +2989,8 @@ test.describe("Radius Canvas in Chromium", () => {
           correlation_id: expect.stringMatching(/^dep-/),
           approved_provider: "azure",
           approved_deployment_id: deploymentId,
-          approved_run_id: "1"
+          approved_run_id: "1",
+          approved_run_attempt: "1"
         }
       });
       if (toolObservationId) {
@@ -10083,6 +10085,7 @@ test.describe("Radius Canvas in Chromium", () => {
         deploymentId: "7",
         runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
         provider: "azure",
+        runAttempt: 1,
         deleteLogin: "fixture-user"
       });
   });
@@ -10200,6 +10203,7 @@ test.describe("Radius Canvas in Chromium", () => {
           deploymentId: "7",
           provider: "azure",
           runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+          runAttempt: 1,
           deleteLogin: "fixture-user"
         }
       ]);
@@ -10653,6 +10657,7 @@ test.describe("Radius Canvas in Chromium", () => {
       force: true,
       deploymentId: "7",
       provider: "azure",
+      runAttempt: 1,
       runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
       deleteLogin: "fixture-user"
     });

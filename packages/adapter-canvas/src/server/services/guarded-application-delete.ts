@@ -470,6 +470,7 @@ export async function executeGuardedApplicationDelete(input: {
             approved_provider: identity.provider,
             approved_deployment_id: identity.deploymentId,
             approved_run_id: String(identity.runId),
+            approved_run_attempt: String(identity.runAttempt),
             ...(input.force && proof ?
               { approved_force_proof: `${proof.artifactId}:${proof.digest}` }
             : {})

@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 const env = {
   APPROVED_DEPLOYMENT_ID: "42",
   APPROVED_RUN_ID: "7",
+  APPROVED_RUN_ATTEMPT: "1",
   GITHUB_RUN_ID: "8",
   GITHUB_RUN_ATTEMPT: "1",
   GITHUB_REPOSITORY: "octo/todo",
@@ -41,6 +42,8 @@ describe("application delete preflight in the provider workflow", () => {
     "wrong approved run",
     "changed reread",
     "rerun",
+    "approved run queued",
+    "approved run rerun",
     "valid force",
     "expired artifact",
     "missing artifact",
@@ -105,12 +108,24 @@ describe("application delete preflight in the provider workflow", () => {
         case "/repos/octo/todo/actions/runs/7":
           return {
             id: 7,
-            run_attempt: scenario === "original rerun" ? 2 : 1,
+            run_attempt:
+              (
+                scenario === "original rerun" ||
+                scenario === "approved run rerun"
+              ) ?
+                2
+              : 1,
             event: "workflow_dispatch",
-            path: ".github/workflows/delete-application.yml",
+            path:
+              forced ?
+                ".github/workflows/delete-application.yml"
+              : ".github/workflows/run-rad-commands.yml",
             repository: { full_name: "octo/todo" },
-            status: "completed",
-            conclusion: "failure"
+            status: scenario === "approved run queued" ? "queued" : "completed",
+            conclusion:
+              scenario === "approved run queued" ? null
+              : forced ? "failure"
+              : "success"
           };
         case "/repos/octo/todo/actions/runs/7/artifacts?per_page=100": {
           proofReads++;
@@ -193,6 +208,8 @@ describe("application delete preflight in the provider workflow", () => {
   });
 
   it.each([
+    { ...env, APPROVED_RUN_ATTEMPT: "" },
+    { APPROVED_RUN_ATTEMPT: "1" },
     { ...env, FORCE_DELETE: "true" },
     {
       ...env,

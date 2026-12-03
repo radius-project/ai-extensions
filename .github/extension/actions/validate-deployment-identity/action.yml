@@ -23,6 +23,9 @@ inputs:
   approved-run-id:
     required: false
     description: Workflow run attached to the approved deployment record.
+  approved-run-attempt:
+    required: false
+    description: Exact attempt of the approved workflow run.
   approved-force-proof:
     required: false
     description: Exact conflict artifact ID and SHA-256 digest.
@@ -48,6 +51,7 @@ runs:
         RAD_COMMANDS: ${{ inputs.rad-commands }}
         APPROVED_DEPLOYMENT_ID: ${{ inputs.approved-deployment-id }}
         APPROVED_RUN_ID: ${{ inputs.approved-run-id }}
+        APPROVED_RUN_ATTEMPT: ${{ inputs.approved-run-attempt }}
         APPROVED_FORCE_PROOF: ${{ inputs.approved-force-proof }}
         FORCE_DELETE: ${{ inputs.force-delete }}
         GH_TOKEN: ${{ inputs.github-token }}

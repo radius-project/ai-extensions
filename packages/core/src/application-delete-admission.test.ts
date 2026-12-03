@@ -9,6 +9,7 @@ const failed: DeploymentRow = {
   provider: "azure",
   status: "delete-failed",
   deploymentId: "42",
+  runAttempt: 1,
   runUrl: "https://github.com/octo/todo/actions/runs/7",
   identity: { state: "known", application: target.application }
 };
@@ -77,7 +78,7 @@ describe("admitApplicationDelete", () => {
       await expect(
         admitApplicationDelete(
           target,
-          { provider: "azure", ...identity },
+          { provider: "azure", runAttempt: 1, ...identity },
           force,
           {
             resolveDeployment: async () => row,
@@ -99,6 +100,7 @@ describe("admitApplicationDelete", () => {
           {
             deploymentId: failed.deploymentId,
             runUrl: failed.runUrl,
+            runAttempt: 1,
             provider: "azure"
           },
           force,
@@ -120,6 +122,7 @@ describe("admitApplicationDelete", () => {
         identity: {
           deploymentId: "42",
           runId: 7,
+          runAttempt: 1,
           runUrl: failed.runUrl,
           provider: "azure"
         }
@@ -138,7 +141,7 @@ describe("admitApplicationDelete", () => {
       await expect(
         admitApplicationDelete(
           target,
-          { runUrl: failed.runUrl, provider: "azure" },
+          { runUrl: failed.runUrl, provider: "azure", runAttempt: 1 },
           true,
           {
             resolveDeployment,
@@ -150,6 +153,7 @@ describe("admitApplicationDelete", () => {
       expect(probeConflict).toHaveBeenCalledExactlyOnceWith(target, {
         deploymentId: "42",
         runId: 7,
+        runAttempt: 1,
         runUrl: failed.runUrl,
         provider: "azure"
       });
@@ -157,6 +161,72 @@ describe("admitApplicationDelete", () => {
   );
 
   const cause = new Error("Workflow observation instance is unavailable");
+
+  it.each([undefined, 2])(
+    "refuses an unavailable or changed run attempt (%s)",
+    async (runAttempt) => {
+      const probeConflict = vi.fn(unexpectedProbe);
+      await expect(
+        admitApplicationDelete(
+          target,
+          { provider: "azure", runAttempt: 1 },
+          true,
+          {
+            resolveDeployment: async () => ({ ...failed, runAttempt }),
+            probeConflict
+          }
+        )
+      ).resolves.toMatchObject({
+        kind: "identity-refused",
+        status: 409,
+        error: expect.stringContaining("run attempt changed")
+      });
+      expect(probeConflict).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([0, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    "refuses an invalid approved attempt even when the listing matches (%s)",
+    async (runAttempt) => {
+      const probeConflict = vi.fn(unexpectedProbe);
+      await expect(
+        admitApplicationDelete(
+          target,
+          { provider: "azure", runAttempt },
+          true,
+          {
+            resolveDeployment: async () => ({ ...failed, runAttempt }),
+            probeConflict
+          }
+        )
+      ).resolves.toMatchObject({ kind: "identity-refused", status: 409 });
+      expect(probeConflict).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    { runUrl: "https://github.com/octo/other/actions/runs/7" },
+    { deploymentId: "unknown" }
+  ])("refuses an unverifiable source identity (%j)", async (invalid) => {
+    const probeConflict = vi.fn(unexpectedProbe);
+    await expect(
+      admitApplicationDelete(
+        target,
+        { provider: "azure", runAttempt: 1 },
+        true,
+        {
+          resolveDeployment: async () => ({ ...failed, ...invalid }),
+          probeConflict
+        }
+      )
+    ).resolves.toMatchObject({
+      kind: "identity-refused",
+      status: 409,
+      error:
+        "The current deployment has no verifiable deployment and run identity."
+    });
+    expect(probeConflict).not.toHaveBeenCalled();
+  });
 
   it.each([
     [
@@ -169,17 +239,27 @@ describe("admitApplicationDelete", () => {
   ] as const)("refuses after a port's %s", async (_label, fail) => {
     const probeConflict = vi.fn(unexpectedProbe);
     await expect(
-      admitApplicationDelete(target, { provider: "azure" }, true, {
-        resolveDeployment: fail,
-        probeConflict
-      })
+      admitApplicationDelete(
+        target,
+        { provider: "azure", runAttempt: 1 },
+        true,
+        {
+          resolveDeployment: fail,
+          probeConflict
+        }
+      )
     ).resolves.toEqual({ kind: "state-unreadable" });
     expect(probeConflict).not.toHaveBeenCalled();
     await expect(
-      admitApplicationDelete(target, { provider: "azure" }, true, {
-        resolveDeployment: async () => failed,
-        probeConflict: fail
-      })
+      admitApplicationDelete(
+        target,
+        { provider: "azure", runAttempt: 1 },
+        true,
+        {
+          resolveDeployment: async () => failed,
+          probeConflict: fail
+        }
+      )
     ).resolves.toEqual({ kind: "conflict-unreadable", cause });
   });
 });

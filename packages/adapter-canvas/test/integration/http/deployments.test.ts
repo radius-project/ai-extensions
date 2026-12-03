@@ -168,7 +168,8 @@ function row(environment: string, status = "deployed"): DeploymentRow {
     provider: "azure",
     status,
     deploymentId: "42",
-    runUrl: "https://github.com/octo/todo/actions/runs/42"
+    runUrl: "https://github.com/octo/todo/actions/runs/42",
+    runAttempt: 1
   };
 }
 
@@ -298,6 +299,7 @@ function start(
               `application=${target.application}`,
               `approved_deployment_id=${identity.deploymentId}`,
               `approved_run_id=${identity.runId}`,
+              `approved_run_attempt=${identity.runAttempt}`,
               ...(force ? ["force=true"] : []),
               ...(identity.forceProof ?
                 [
@@ -463,11 +465,13 @@ function deleteBody(input: {
   runUrl?: string;
   deleteLogin?: string;
   provider?: string;
+  runAttempt?: number;
   force?: unknown;
 }) {
   return JSON.stringify({
     deploymentId: "42",
     provider: "azure",
+    runAttempt: 1,
     runUrl: `https://github.com/${input.repo}/actions/runs/42`,
     deleteLogin: "fixture",
     ...input
@@ -1923,6 +1927,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     "default-name",
     "stale",
     "provider-changed",
+    "attempt-changed",
     "unavailable"
   ] as const)(
     "revalidates %s application identity between an HTTP listing and Delete",
@@ -1933,6 +1938,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         ...row("dev"),
         app: "custom-app",
         identity: { state: "known", application: "custom-app" },
+        runAttempt: 1,
         runUrl: "https://github.com/octo/todo/actions/runs/42"
       };
       h.setDeploymentResolver(async () => recorded);
@@ -1953,6 +1959,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       const displayed = listing.deployments[0];
       if (scenario === "stale") recorded.deploymentId = "replacement";
       if (scenario === "provider-changed") recorded.provider = "aws";
+      if (scenario === "attempt-changed") recorded.runAttempt = 2;
       if (scenario === "unavailable")
         recorded.identity = {
           state: "unavailable",
@@ -1967,6 +1974,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           application: scenario === "default-name" ? "todo-app" : displayed.app,
           deploymentId: displayed.deploymentId,
           runUrl: displayed.runUrl,
+          runAttempt: displayed.runAttempt,
           provider: displayed.provider
         })
       );
@@ -1974,6 +1982,11 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       if (scenario === "provider-changed") {
         expect(await response.json()).toMatchObject({
           error: expect.stringContaining("deployment provider changed")
+        });
+      }
+      if (scenario === "attempt-changed") {
+        expect(await response.json()).toMatchObject({
+          error: expect.stringContaining("run attempt changed")
         });
       }
       if (scenario === "matching") {
@@ -2019,7 +2032,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       [
         "application=todo-app",
         "approved_deployment_id=42",
-        "approved_run_id=42"
+        "approved_run_id=42",
+        "approved_run_attempt=1"
       ]
     ]);
     // The within-slice invalidation: the reader and the invalidator now live in
@@ -2223,6 +2237,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         provider: "azure",
         status: "delete-failed",
         deploymentId: "42",
+        runAttempt: 1,
         runUrl: "https://github.com/octo/todo/actions/runs/42"
       })
     );
@@ -2334,6 +2349,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           provider: "azure",
           status: "delete-failed",
           deploymentId: "42",
+          runAttempt: 1,
           runUrl: "https://github.com/octo/todo/actions/runs/42"
         })
       );
@@ -2665,7 +2681,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           provider: "azure",
           status: "pending",
           deploymentId: "2",
-          runUrl: "https://github.com/octo/todo/actions/runs/2"
+          runUrl: "https://github.com/octo/todo/actions/runs/2",
+          runAttempt: 1
         },
         {
           app: "todo-app",
@@ -2674,7 +2691,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           provider: "azure",
           status: "success",
           deploymentId: "3",
-          runUrl: "https://github.com/octo/todo/actions/runs/3"
+          runUrl: "https://github.com/octo/todo/actions/runs/3",
+          runAttempt: 1
         }
       ]
     });

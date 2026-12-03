@@ -704,6 +704,9 @@ export async function handleDeleteDeployment(
     if (
       !data.deploymentId ||
       !data.runUrl ||
+      typeof data.runAttempt !== "number" ||
+      !Number.isSafeInteger(data.runAttempt) ||
+      data.runAttempt < 1 ||
       typeof data.provider !== "string" ||
       !data.provider ||
       typeof data.deleteLogin !== "string" ||
@@ -724,6 +727,7 @@ export async function handleDeleteDeployment(
       {
         deploymentId: data.deploymentId,
         runUrl: data.runUrl,
+        runAttempt: data.runAttempt,
         provider: data.provider
       },
       force,
