@@ -3577,7 +3577,7 @@ test.describe("Radius Canvas in Chromium", () => {
     }
   });
 
-  test("hands every deployed graph link to the host's link bridge", async ({
+  test("hands every deployed details-panel link to the host's link bridge", async ({
     page,
     canvas
   }) => {
@@ -3668,16 +3668,13 @@ test.describe("Radius Canvas in Chromium", () => {
       expect((await hostOpened()).at(-1)).toBe(url);
     }
 
-    // The card's own console link stops its click so the card's panel stays
-    // shut, which also hides it from the bridge's document listener.
     await page.keyboard.press("Escape");
     const queue = page
       .locator(".rad-node")
       .filter({ hasText: "queue" })
       .first();
-    await queue
-      .getByRole("link", { name: "Open queue in AWS console" })
-      .click();
+    await queue.getByRole("button", { name: "Show details" }).click();
+    await panel.getByRole("link", { name: "Queue in AWS console" }).click();
     await expect
       .poll(async () => (await hostOpened()).at(-1))
       .toBe(

@@ -2,4 +2,4 @@
 "radius": patch
 ---
 
-**Fixed:** Open "View source code", "View app definition", and Azure portal or AWS console links from the Deployments page in the browser. Clicking them did nothing in the GitHub Copilot app.
+**Fixed:** Open the "View source code", "View app definition", and Azure portal or AWS console links in a node's details panel on the Deployments page. In the GitHub Copilot app, clicking them did nothing.

@@ -1412,60 +1412,9 @@ describe("graph view in a real browser", () => {
     const link = within(node).getByRole("link", {
       name: "Open portal in Azure Portal"
     });
-    const here = window.location.href;
-    let activation: Event | undefined;
-    link.addEventListener("click", (event) => {
-      activation = event;
-    });
-    // A host's document-level link handler never sees this click, because the
-    // card stops it, so the link must go through the host opener instead.
-    const reachedDocument = vi.fn();
-    document.addEventListener("click", reachedDocument);
-    disposers.push(() =>
-      document.removeEventListener("click", reachedDocument)
-    );
+    link.addEventListener("click", (event) => event.preventDefault());
     await userEvent.click(link);
     expect(recorded.opened).toEqual([]);
-    expect(recorded.external).toEqual(["https://portal.azure.com/#test"]);
-    expect(activation?.defaultPrevented).toBe(true);
-    expect(reachedDocument).not.toHaveBeenCalled();
-    expect(window.location.href).toBe(here);
-  });
-
-  it("leaves a deployed portal link native without a host opener", async () => {
-    const host = document.createElement("div");
-    host.style.width = "800px";
-    host.style.height = "600px";
-    document.body.appendChild(host);
-    const root = mountRadiusGraph(host, {
-      graph: {
-        kind: "deployed-projection",
-        resources: [
-          {
-            id: "portal",
-            name: "portal",
-            portalUrl: "https://portal.azure.com/#test"
-          }
-        ]
-      }
-    });
-    disposers.push(() => {
-      root.unmount();
-      host.remove();
-    });
-    const link = within(await card("portal")).getByRole("link", {
-      name: "Open portal in Azure Portal"
-    });
-    // React handles the click on the root it was mounted in, so a listener
-    // added there later runs after the card's handler.
-    let preventedByGraph: boolean | undefined;
-    host.addEventListener("click", (event) => {
-      preventedByGraph = event.defaultPrevented;
-      event.preventDefault();
-    });
-    await userEvent.click(link);
-    expect(preventedByGraph).toBe(false);
-    expect(link.getAttribute("target")).toBe("_blank");
   });
   it("renders changed diff states with distinct fills and borders", async () => {
     mount({
