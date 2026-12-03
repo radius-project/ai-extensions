@@ -449,31 +449,18 @@ function createFocusPort(document: DomDocument): FocusPort {
   };
 }
 
-function createExternalOpenPort(
-  scope: unknown,
-  document: DomDocument
-): ExternalOpenPort {
+// The Copilot app opens a canvas link from window.open or from a user's own
+// click on a target="_blank" anchor. It ignores a script-dispatched anchor
+// click because the event is untrusted, and WKWebView does not reliably open
+// that click's popup either. A "noopener" window.open returns null even when
+// it opens, so the result only says whether the request was handed off.
+function createExternalOpenPort(scope: unknown): ExternalOpenPort {
   const open = readMember(scope, "open");
   return {
     open(url) {
-      if (url === "") return false;
-      const anchor = document.createElement("a");
-      const body = document.body;
-      if (isClickableElement(anchor) && isContainerElement(body)) {
-        anchor.setAttribute("href", url);
-        anchor.setAttribute("target", "_blank");
-        anchor.setAttribute("rel", "noopener noreferrer");
-        body.appendChild(anchor);
-        try {
-          anchor.click();
-        } finally {
-          body.removeChild(anchor);
-        }
-        return true;
-      }
-      if (!isCallable(open)) return false;
-      const opened: unknown = open.call(scope, url, "_blank", "noopener");
-      return opened !== null && opened !== undefined && opened !== false;
+      if (url === "" || !isCallable(open)) return false;
+      open.call(scope, url, "_blank", "noopener,noreferrer");
+      return true;
     }
   };
 }
@@ -609,7 +596,7 @@ export function resolveBrowserContext(
     clock,
     storage: createStoragePort(scope),
     focus: createFocusPort(document),
-    external: createExternalOpenPort(scope, document),
+    external: createExternalOpenPort(scope),
     clipboard: createClipboardPort(scope),
     download: createDownloadPort(scope, document, clock),
     dialogs: createDialogPort(scope, logger),
