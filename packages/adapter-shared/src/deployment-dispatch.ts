@@ -57,6 +57,10 @@ export interface DeployCommandOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+export type DeploySecretWrite = (
+  invoke: () => Promise<DeployCommandResult>
+) => Promise<DeployCommandResult>;
+
 export interface DeployDispatchDependencies {
   id(): string;
   guardedDispatch?(request: {
@@ -67,7 +71,7 @@ export interface DeployDispatchDependencies {
     inputs: Record<string, string>;
     startedAt: number;
     assertCurrent(): void;
-    prepare?(): Promise<string | null>;
+    prepare?(writeSecret: DeploySecretWrite): Promise<string | null>;
   }): Promise<
     | {
         result: DeployCommandResult;
@@ -345,7 +349,8 @@ export function createDeployDispatchService(
     environment: string,
     secretParams: Record<string, string>,
     log: (message: string) => void,
-    assertCurrent: () => void
+    assertCurrent: () => void,
+    writeSecret: DeploySecretWrite
   ): Promise<string | null> => {
     const deployParamsPresent = async (): Promise<boolean> => {
       const r = await dependencies.runGh([
@@ -356,6 +361,10 @@ export function createDeployDispatchService(
         "--jq",
         ".secrets[].name"
       ]);
+      if (r.code !== 0 || r.timedOut)
+        throw new Error(
+          "Could not verify the environment's deployment secret."
+        );
       return (r.stdout || "")
         .split("\n")
         .map((s) => s.trim())
@@ -388,10 +397,11 @@ export function createDeployDispatchService(
     // produces ("Resource not accessible…", 403, 404) never identify a missing
     // `workflow` scope, so a retry could not be justified by the diagnostic
     // either. The real error is surfaced with the account guidance instead.
+    const setRes = await writeSecret(() =>
+      dependencies.runGhWithStdin(setArgs, payload)
+    );
     assertCurrent();
-    const setRes = await dependencies.runGhWithStdin(setArgs, payload);
-    assertCurrent();
-    if (setRes.code !== 0) {
+    if (setRes.code !== 0 || setRes.timedOut) {
       const env = dependencies.readProcessEnv();
       const accountHint =
         env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() ?
@@ -1027,14 +1037,15 @@ export function createDeployDispatchService(
       const prepare =
         Object.keys(secretParams).length === 0 ?
           undefined
-        : async () => {
+        : async (writeSecret: DeploySecretWrite) => {
             try {
               const secretError = await provisionSecretParams(
                 repo,
                 envForDeploy,
                 secretParams,
                 log,
-                () => assertDispatchCurrent(request)
+                () => assertDispatchCurrent(request),
+                writeSecret
               );
               assertDispatchCurrent(request);
               return secretError;
@@ -1044,7 +1055,10 @@ export function createDeployDispatchService(
             }
           };
       if (!dependencies.guardedDispatch && prepare) {
-        const error = await prepare();
+        const error = await prepare((invoke) => {
+          assertDispatchCurrent(request);
+          return invoke();
+        });
         if (error !== null) {
           failPreflight("model-preflight-failed", error);
           return { dispatched: false };

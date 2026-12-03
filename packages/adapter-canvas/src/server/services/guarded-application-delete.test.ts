@@ -455,7 +455,6 @@ describe("guarded application delete dispatch", () => {
               {}
             : [{ id: outcome === "newer record" ? 43 : 42, environment: "dev" }]
           ],
-          [`/repos/${repo}/actions/runs/8`, { run_attempt: 1 }],
           [
             `/repos/${repo}/actions/runs/8/attempts/1`,
             {
@@ -470,6 +469,21 @@ describe("guarded application delete dispatch", () => {
             }
           ]
         ] as [string, unknown][]);
+        if (route === `/repos/${repo}/actions/runs/8`)
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              id: 8,
+              run_attempt: 2,
+              repository: { full_name: repo, id: 5 },
+              event: "workflow_dispatch",
+              path: workflowPath,
+              status: "completed",
+              conclusion: "success",
+              display_title: "Radius - Delete dev [radius:v1 app=todo] dep-test"
+            }),
+            stderr: ""
+          };
         if (installs && route?.endsWith("?ref=main"))
           return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
         if (route?.includes("/runs?")) {

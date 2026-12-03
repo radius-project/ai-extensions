@@ -62,6 +62,21 @@ describe("host-local deployment admission", () => {
     expect(await store.read(key)).toEqual(replacement);
   });
 
+  it.skipIf(process.platform === "win32")(
+    "retains validated boot evidence across POSIX store reconstruction",
+    async () => {
+      const ownerBootId = "linux:11111111-2222-3333-4444-555555555555";
+      const first = createDeploymentAdmissionStore(root);
+      await expect(
+        first.acquire(key, { ...record, ownerBootId: "linux:bad" })
+      ).rejects.toThrow("Invalid deployment admission");
+      await first.acquire(key, { ...record, ownerBootId });
+      await expect(
+        createDeploymentAdmissionStore(root).read(key)
+      ).resolves.toMatchObject({ record: { ownerBootId } });
+    }
+  );
+
   it("allows exactly one winner when revocation races with issuance", async () => {
     const owner = createDeploymentAdmissionStore(root);
     const recovery = createDeploymentAdmissionStore(root);

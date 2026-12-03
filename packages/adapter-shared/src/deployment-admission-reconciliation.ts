@@ -13,6 +13,7 @@ export function exactTerminalDeploymentRun(
     runId: number;
     workflow: string;
     title?: string;
+    attempt?: number;
   }
 ): boolean {
   return Boolean(
@@ -30,7 +31,7 @@ export function exactTerminalDeploymentRun(
       ("id" in value.repository &&
         value.repository.id === expected.repositoryId)) &&
     "run_attempt" in value &&
-    value.run_attempt === 1 &&
+    value.run_attempt === (expected.attempt ?? 1) &&
     "event" in value &&
     value.event === "workflow_dispatch" &&
     "path" in value &&
@@ -62,7 +63,7 @@ type AdmissionObservationPorts = {
     since: number,
     workflow: string
   ): Promise<number | null>;
-  readRun(runId: number): Promise<unknown>;
+  readRun(runId: number, attempt?: number): Promise<unknown>;
 };
 
 export async function observeDeploymentAdmission(
@@ -81,17 +82,27 @@ export async function observeDeploymentAdmission(
   );
   if (runId === null) return "none";
   if (!Number.isSafeInteger(runId) || runId < 1) return "inconclusive";
-  return (
-      exactTerminalDeploymentRun(await ports.readRun(runId), {
-        repo,
-        repositoryId: key.repositoryId,
-        runId,
-        workflow,
-        title: deploymentAdmissionRunTitle(workflow, record)
-      })
-    ) ?
-      "terminal"
-    : "inconclusive";
+  const expected = {
+    repo,
+    repositoryId: key.repositoryId,
+    runId,
+    workflow,
+    title: deploymentAdmissionRunTitle(workflow, record)
+  };
+  if (!exactTerminalDeploymentRun(await ports.readRun(runId, 1), expected))
+    return "inconclusive";
+  const latest = await ports.readRun(runId);
+  if (!latest || typeof latest !== "object" || !("run_attempt" in latest))
+    return "inconclusive";
+  const attempt = latest.run_attempt;
+  if (
+    typeof attempt !== "number" ||
+    !Number.isSafeInteger(attempt) ||
+    attempt < 1 ||
+    !exactTerminalDeploymentRun(latest, { ...expected, attempt })
+  )
+    return "inconclusive";
+  return "terminal";
 }
 
 export async function reconcileDeploymentAdmission(

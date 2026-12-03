@@ -39,7 +39,8 @@ export function createGuardedDeployDispatch(
           correlation: inputs.correlation_id,
           environment,
           startedAt,
-          workflow
+          workflow,
+          ...(lease.ownerBootId ? { ownerBootId: lease.ownerBootId } : {})
         },
         lease.nonce
       );
@@ -58,7 +59,7 @@ export function createGuardedDeployDispatch(
         timedOut: true
       };
       let started = false;
-      let preparationStarted = false;
+      let secretWriteUncertain = false;
       let phase: "reserved" | "preparing" | "issued" = "reserved";
       try {
         const base = `/repos/${repo}/deployments`;
@@ -97,16 +98,30 @@ export function createGuardedDeployDispatch(
         }
         assertCurrent();
         if (request.prepare) {
-          if (!(await store.arm(key, pending.nonce, "reserved", "preparing")))
-            throw new Error(
-              "The deploy reservation changed before preparation."
-            );
-          phase = "preparing";
-          mayStillBeReserved = false;
-          assertCurrent();
-          preparationStarted = true;
-          const preDispatchError = await request.prepare();
-          if (preDispatchError !== null) return { preDispatchError };
+          const preDispatchError = await request.prepare(async (invoke) => {
+            assertCurrent();
+            if (!(await store.arm(key, pending.nonce, "reserved", "preparing")))
+              throw new Error(
+                "The deploy reservation changed before secret preparation."
+              );
+            phase = "preparing";
+            assertCurrent();
+            secretWriteUncertain = true;
+            const result = await invoke();
+            if (result.code === 0 && !result.timedOut)
+              secretWriteUncertain = false;
+            return result;
+          });
+          if (preDispatchError !== null) {
+            if (!secretWriteUncertain) {
+              mayStillBeReserved = !(await store.release(
+                key,
+                pending.nonce,
+                phase
+              ));
+            }
+            return { preDispatchError };
+          }
         }
         if (!(await store.arm(key, pending.nonce, phase, "issued")))
           throw new Error("The deploy reservation changed before dispatch.");
@@ -166,9 +181,12 @@ export function createGuardedDeployDispatch(
         };
       } catch (error) {
         if (started) return { credentialSource, result: uncertain };
-        if (phase !== "preparing" || !preparationStarted) {
-          await store.release(key, pending.nonce, phase);
-          mayStillBeReserved = false;
+        if (!secretWriteUncertain) {
+          mayStillBeReserved = !(await store.release(
+            key,
+            pending.nonce,
+            phase
+          ));
         }
         throw error;
       }

@@ -1,8 +1,34 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, unlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  statfs,
+  unlink,
+  writeFile
+} from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
+
+export const admissionBootIdPattern =
+  /^linux:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+async function readBootId(
+  platform: NodeJS.Platform
+): Promise<string | undefined> {
+  if (platform !== "linux") return undefined;
+  const path = "/proc/sys/kernel/random/boot_id";
+  try {
+    // Do not trust a boot ID supplied by a container's overlay mount.
+    if ((await statfs(path)).type !== 0x9fa0) return undefined;
+    const id = `linux:${(await readFile(path, "utf8")).trim()}`;
+    return admissionBootIdPattern.test(id) ? id : undefined;
+  } catch {
+    // Missing boot evidence must not turn socket absence into proof.
+    return undefined;
+  }
+}
 
 function isCode(error: unknown, ...codes: string[]): boolean {
   return Boolean(
@@ -29,7 +55,8 @@ async function connectToOwner(address: string): Promise<void> {
 export function createDeploymentAdmissionOwner(
   root?: string,
   platform = process.platform,
-  connect = connectToOwner
+  connect = connectToOwner,
+  bootId = readBootId
 ) {
   async function privateDirectory() {
     const uid = process.getuid?.();
@@ -69,6 +96,7 @@ export function createDeploymentAdmissionOwner(
   return {
     async bind() {
       const nonce = randomUUID();
+      const ownerBootId = await bootId(platform);
       const address = await endpoint(nonce);
       const server = createServer((client) => client.destroy());
       const listening = once(server, "listening");
@@ -77,6 +105,7 @@ export function createDeploymentAdmissionOwner(
       server.unref();
       return {
         nonce,
+        ...(ownerBootId ? { ownerBootId } : {}),
         async close(preserveEvidence = true) {
           await server[Symbol.asyncDispose]();
           if (preserveEvidence && platform !== "win32") {
@@ -90,7 +119,7 @@ export function createDeploymentAdmissionOwner(
         }
       };
     },
-    async isQuiesced(nonce: string): Promise<boolean> {
+    async isQuiesced(nonce: string, ownerBootId?: string): Promise<boolean> {
       const address = await endpoint(nonce);
       try {
         await connect(address);
@@ -100,8 +129,21 @@ export function createDeploymentAdmissionOwner(
         } else {
           if (isCode(error, "ECONNREFUSED"))
             return endpointExists(address, (info) => info.isSocket());
-          if (isCode(error, "ENOENT"))
+          if (isCode(error, "ENOENT")) {
+            if (
+              ownerBootId?.startsWith(`${platform}:`) &&
+              admissionBootIdPattern.test(ownerBootId)
+            ) {
+              const current = await bootId(platform);
+              if (
+                current &&
+                admissionBootIdPattern.test(current) &&
+                current !== ownerBootId
+              )
+                return true;
+            }
             return endpointExists(`${address}.closed`, (info) => info.isFile());
+          }
         }
         throw new Error("Could not verify the deployment owner.", {
           cause: error

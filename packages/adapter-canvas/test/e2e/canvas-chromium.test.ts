@@ -2852,6 +2852,16 @@ test.describe("Radius Canvas in Chromium", () => {
         "run-rad-commands.yml",
         admission.record
       );
+      const originalRun = {
+        id: runId,
+        repository: { id: 123, full_name: REPOSITORY },
+        run_attempt: 1,
+        event: "workflow_dispatch",
+        path: ".github/workflows/run-rad-commands.yml",
+        display_title: title,
+        status: "completed",
+        conclusion: "failure"
+      };
       scenario.commands.unshift(
         {
           ...command(
@@ -2872,21 +2882,16 @@ test.describe("Radius Canvas in Chromium", () => {
         },
         {
           ...read(`/repos/${REPOSITORY}/actions/runs/${runId}`, {
-            run_attempt: 1
+            ...originalRun,
+            run_attempt: launch === "explicit" ? 2 : 1
           }),
           env: { GH_TOKEN: "fixture-repo-token" }
         },
         {
-          ...read(`/repos/${REPOSITORY}/actions/runs/${runId}/attempts/1`, {
-            id: runId,
-            repository: { id: 123, full_name: REPOSITORY },
-            run_attempt: 1,
-            event: "workflow_dispatch",
-            path: ".github/workflows/run-rad-commands.yml",
-            display_title: title,
-            status: "completed",
-            conclusion: "failure"
-          }),
+          ...read(
+            `/repos/${REPOSITORY}/actions/runs/${runId}/attempts/1`,
+            originalRun
+          ),
           env: { GH_TOKEN: "fixture-repo-token" }
         },
         included(

@@ -109,9 +109,10 @@ describe("Canvas deployment host composition", () => {
         payload = [
           { total_count: 1, workflow_runs: [{ id: 42, display_title: title }] }
         ];
-      } else if (path === `/repos/${repo}/actions/runs/42`) {
-        payload = { run_attempt: 1 };
-      } else if (path === `/repos/${repo}/actions/runs/42/attempts/1`) {
+      } else if (
+        path === `/repos/${repo}/actions/runs/42` ||
+        path === `/repos/${repo}/actions/runs/42/attempts/1`
+      ) {
         payload = {
           id: 42,
           repository: { id: 7, full_name: repo },

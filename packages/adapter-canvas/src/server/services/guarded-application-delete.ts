@@ -234,11 +234,11 @@ function workflowRunObservationPorts(
         workflow,
         true
       ),
-    readRun: async (id: number) => {
+    readRun: (id: number, attempt?: number) => {
       const path = `/repos/${repo}/actions/runs/${id}`;
-      const latest = data(await github.read(path));
-      if (latest.run_attempt !== 1) return null;
-      return github.read(`${path}/attempts/1`);
+      return github.read(
+        attempt === undefined ? path : `${path}/attempts/${attempt}`
+      );
     }
   };
 }
@@ -454,7 +454,14 @@ export async function executeGuardedApplicationDelete(input: {
   const lease = await store.owner.bind();
   let mayStillBeReserved = true;
   try {
-    const pending = await store.acquire(key, record, lease.nonce);
+    const pending = await store.acquire(
+      key,
+      {
+        ...record,
+        ...(lease.ownerBootId ? { ownerBootId: lease.ownerBootId } : {})
+      },
+      lease.nonce
+    );
     if (!pending) {
       mayStillBeReserved = false;
       return {

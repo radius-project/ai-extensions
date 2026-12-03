@@ -1,7 +1,10 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDeploymentAdmissionStore } from "@radius-project/adapter-shared";
+import {
+  createDeploymentAdmissionStore,
+  type DeploySecretWrite
+} from "@radius-project/adapter-shared";
 import { expect, it, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
 import { createGuardedDeployDispatch } from "./guarded-deploy-dispatch.js";
@@ -64,6 +67,9 @@ it.each([
   "reservation revoked before preparation",
   "reservation revoked before dispatch",
   "secret provisioning failed",
+  "secret read-back failed after accepted write",
+  "secret write timed out",
+  "secret read failed",
   "cancelled during secret provisioning",
   "rate limited",
   "ambiguous gateway response",
@@ -74,16 +80,31 @@ it.each([
   const otherProcess = createDeploymentAdmissionStore(root);
   let finalReads = 0;
   let sends = 0;
+  let secretInvocations = 0;
   let cancelled = false;
-  const prepare = vi.fn(async () => {
+  const prepare = vi.fn(async (writeSecret: DeploySecretWrite) => {
     expect((await otherProcess.read(key))?.record.correlation).toBe("dep-test");
     const contender = createGuardedDeployDispatch(otherProcess, accounts);
     await expect(contender(request)).rejects.toThrow("already reserved");
-    if (scenario === "cancelled during secret provisioning")
-      throw new Error("Cancelled during preparation");
-    return scenario === "secret provisioning failed" ?
-        "Secret write refused"
-      : null;
+    expect(await otherProcess.read(key)).toMatchObject({ phase: "reserved" });
+    if (scenario === "secret read failed") return "Secret listing unavailable";
+    await writeSecret(async () => {
+      secretInvocations++;
+      if (scenario === "cancelled during secret provisioning")
+        throw new Error("Cancelled during preparation");
+      return {
+        code: scenario === "secret provisioning failed" ? 1 : 0,
+        timedOut: scenario === "secret write timed out",
+        stdout: "",
+        stderr: ""
+      };
+    });
+    if (scenario === "secret provisioning failed")
+      return "Secret write refused";
+    if (scenario === "secret read-back failed after accepted write")
+      return "Secret read-back unavailable";
+    if (scenario === "secret write timed out") return "Secret write timed out";
+    return null;
   });
   const run: SelectedGhExecutor["run"] = async (args, options) => {
     let payload: unknown;
@@ -241,20 +262,36 @@ it.each([
           "Cancelled"
         : "Could not verify the current environment deployment"
       );
-      expect(prepare).not.toHaveBeenCalled();
+      expect(prepare).toHaveBeenCalledTimes(
+        scenario === "cancelled before the armed preparation starts" ? 1 : 0
+      );
+      expect(secretInvocations).toBe(0);
       expect(sends).toBe(0);
     } else if (scenario.startsWith("reservation revoked")) {
       await expect(outcome).rejects.toThrow("reservation changed");
-      expect(prepare).not.toHaveBeenCalled();
+      expect(prepare).toHaveBeenCalledTimes(
+        scenario === "reservation revoked before preparation" ? 1 : 0
+      );
       expect(sends).toBe(0);
     } else if (scenario === "cancelled during secret provisioning") {
       await expect(outcome).rejects.toThrow("Cancelled during preparation");
       expect(sends).toBe(0);
-    } else if (scenario === "secret provisioning failed") {
+    } else if (
+      scenario === "secret provisioning failed" ||
+      scenario === "secret read failed" ||
+      scenario === "secret read-back failed after accepted write" ||
+      scenario === "secret write timed out"
+    ) {
       await expect(outcome).resolves.toEqual({
-        preDispatchError: "Secret write refused"
+        preDispatchError:
+          scenario === "secret read failed" ? "Secret listing unavailable"
+          : scenario === "secret read-back failed after accepted write" ?
+            "Secret read-back unavailable"
+          : scenario === "secret write timed out" ? "Secret write timed out"
+          : "Secret write refused"
       });
       expect(prepare).toHaveBeenCalledOnce();
+      expect(secretInvocations).toBe(scenario === "secret read failed" ? 0 : 1);
       expect(sends).toBe(0);
     } else {
       const completed = await outcome;
@@ -284,6 +321,7 @@ it.each([
       expect(sends).toBe(1);
     } else if (
       scenario === "secret provisioning failed" ||
+      scenario === "secret write timed out" ||
       scenario === "cancelled during secret provisioning"
     ) {
       expect(await otherProcess.read(key)).toMatchObject({

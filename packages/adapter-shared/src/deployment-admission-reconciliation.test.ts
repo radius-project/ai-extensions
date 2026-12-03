@@ -35,7 +35,7 @@ const evidence = {
 function fixture(run: unknown = evidence) {
   return {
     discover: vi.fn(async (): Promise<number | null> => 21),
-    readRun: vi.fn(async (_id: number) => run),
+    readRun: vi.fn(async (_id: number, _attempt?: number) => run),
     release: vi.fn(async () => true)
   };
 }
@@ -51,13 +51,38 @@ describe("reconciling a durable deployment admission", () => {
       123,
       "delete-application.yml"
     );
-    expect(ports.readRun).toHaveBeenCalledWith(21);
+    expect(ports.readRun.mock.calls).toEqual([[21, 1], [21]]);
     expect(ports.release).toHaveBeenCalledWith(
       input.key,
       input.pending.nonce,
       "issued"
     );
   });
+
+  it.each([
+    [{ ...evidence, run_attempt: 2, conclusion: "success" }, true],
+    [
+      { ...evidence, run_attempt: 3, status: "in_progress", conclusion: null },
+      false
+    ],
+    [{ ...evidence, run_attempt: 2, id: 99 }, false],
+    [{ ...evidence, run_attempt: "2" }, false],
+    [{ ...evidence, run_attempt: 0 }, false],
+    [{}, false],
+    [null, false]
+  ])(
+    "requires the latest attempt to match and be terminal (%o)",
+    async (latest, safe) => {
+      const ports = fixture();
+      ports.readRun
+        .mockResolvedValueOnce(evidence)
+        .mockResolvedValueOnce(latest);
+      await expect(reconcileDeploymentAdmission(input, ports)).resolves.toBe(
+        safe
+      );
+      expect(ports.release).toHaveBeenCalledTimes(safe ? 1 : 0);
+    }
+  );
 
   it.each([
     { id: 17 },

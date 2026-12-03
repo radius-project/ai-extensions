@@ -38,6 +38,7 @@ describe("Canvas deployment admission recovery", () => {
       account: record.account,
       count: 0,
       attempt: 1,
+      latestStatus: "completed",
       match: false,
       error: false,
       now: 0,
@@ -71,15 +72,17 @@ describe("Canvas deployment admission recovery", () => {
           }
         ];
         await remote.afterEvidence();
-      } else if (path === `${prefix}/actions/runs/21`)
-        payload = { run_attempt: remote.attempt };
-      else if (path === `${prefix}/actions/runs/21/attempts/1`) {
+      } else if (
+        path === `${prefix}/actions/runs/21` ||
+        path === `${prefix}/actions/runs/21/attempts/1`
+      ) {
+        const original = path.endsWith("/attempts/1");
         payload = {
           id: 21,
           repository: { full_name: target.repo, id: key.repositoryId },
-          run_attempt: 1,
+          run_attempt: original ? 1 : remote.attempt,
           event: "workflow_dispatch",
-          status: "completed",
+          status: original ? "completed" : remote.latestStatus,
           conclusion: "success",
           path: `.github/workflows/${record.workflow}`,
           display_title: title
@@ -115,6 +118,35 @@ describe("Canvas deployment admission recovery", () => {
     });
     return { store, recover, remote, run, state };
   }
+
+  it.skipIf(process.platform !== "linux").each([false, true])(
+    "uses persisted reboot evidence when the owner socket and close marker are gone (prior boot: %s)",
+    async (rebooted) => {
+      const { store, recover, run } = fixture();
+      const lease = await store.owner.bind();
+      await lease.close(false);
+      const current = lease.ownerBootId;
+      if (!current) throw new Error("Missing Linux boot evidence in fixture.");
+      const prior = `linux:${randomUUID()}`;
+      await store.acquire(
+        key,
+        { ...record, ownerBootId: rebooted ? prior : current },
+        lease.nonce
+      );
+
+      const response = await recover(input);
+      if (!rebooted) {
+        expect(response.body).not.toHaveProperty("token");
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(await store.read(key)).toMatchObject({ phase: "reserved" });
+        return;
+      }
+      const token = response.body.token;
+      if (!token) throw new Error("Missing reboot recovery confirmation.");
+      expect(await recover({ ...input, token })).toMatchObject({ status: 200 });
+      expect(await store.read(key)).toBeNull();
+    }
+  );
 
   it("checks a closed owner twice, consumes one confirmation, and never dispatches", async () => {
     const { store, recover, run } = fixture();
@@ -189,7 +221,7 @@ describe("Canvas deployment admission recovery", () => {
     }
   );
 
-  it("keeps issued state with no match or a rerun, and clears only an exact terminal original attempt", async () => {
+  it("keeps issued state with no match or an active rerun and rechecks both attempts before clearing", async () => {
     const { store, recover, remote } = fixture();
     const lease = await store.acquire(key, record);
     if (!lease) throw new Error("Missing test reservation");
@@ -198,11 +230,20 @@ describe("Canvas deployment admission recovery", () => {
     remote.match = true;
     remote.count = 1;
     remote.attempt = 2;
+    remote.latestStatus = "in_progress";
     expect((await recover(input)).body).not.toHaveProperty("token");
-    remote.attempt = 1;
+    remote.latestStatus = "completed";
     const token = (await recover(input)).body.token;
     if (!token) throw new Error("Expected a confirmation");
-    expect(await recover({ ...input, token })).toMatchObject({ status: 200 });
+    remote.attempt = 3;
+    remote.latestStatus = "queued";
+    expect(await recover({ ...input, token })).toMatchObject({ status: 409 });
+    remote.latestStatus = "completed";
+    const refreshed = (await recover(input)).body.token;
+    if (!refreshed) throw new Error("Expected a fresh confirmation");
+    expect(await recover({ ...input, token: refreshed })).toMatchObject({
+      status: 200
+    });
     expect(await store.read(key)).toBeNull();
   });
 
@@ -325,9 +366,7 @@ describe("Canvas deployment admission recovery", () => {
     if (!lease) throw new Error("Missing test reservation");
     await store.arm(key, lease.nonce, "reserved", "preparing");
     expect((await recover(input)).body).toEqual({
-      message: expect.stringContaining(
-        "Secret preparation may have changed GitHub"
-      )
+      message: expect.stringContaining("A secret write may have reached GitHub")
     });
     expect(run).toHaveBeenCalledTimes(1);
   });

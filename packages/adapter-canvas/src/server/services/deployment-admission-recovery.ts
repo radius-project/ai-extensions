@@ -131,9 +131,12 @@ export function createDeploymentAdmissionRecovery(ports: {
       return blocked(`Select @${record.account} to recheck this reservation.`);
     if (phase === "preparing")
       return blocked(
-        "Secret preparation may have changed GitHub. This reservation stays blocked; contact your repository administrator."
+        "A secret write may have reached GitHub. This reservation stays blocked. Ask your repository administrator to investigate; secret metadata alone cannot verify the write."
       );
-    if (phase === "reserved" && !(await ports.store.owner.isQuiesced(nonce)))
+    if (
+      phase === "reserved" &&
+      !(await ports.store.owner.isQuiesced(nonce, record.ownerBootId))
+    )
       return blocked(
         "Radius could not verify that the original process has stopped. Recheck after it finishes."
       );
@@ -162,7 +165,7 @@ export function createDeploymentAdmissionRecovery(ports: {
     )
       return blocked(
         observation === "none" ?
-          "No original run is visible, but a dispatch may have occurred. Recheck GitHub Actions or contact your repository administrator."
+          "No original run is visible, but a dispatch may have occurred. Ask your repository administrator to investigate using the correlation ID. Canvas cannot clear this reservation without terminal run evidence."
         : "GitHub could not verify a safe outcome. Recheck GitHub Actions."
       );
     if ((await ports.readLogin()).toLowerCase() !== login.toLowerCase())
@@ -216,7 +219,7 @@ export function createDeploymentAdmissionRecovery(ports: {
         message: `${label}: ${
           phase === "reserved" ?
             "The original owner has stopped and no workflow was issued."
-          : "GitHub verified that the original workflow attempt finished."
+          : "GitHub verified that the original and latest workflow attempts finished."
         } Clear this local reservation? This will not dispatch a workflow.`
       }
     };

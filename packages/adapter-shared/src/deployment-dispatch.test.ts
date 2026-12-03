@@ -1516,6 +1516,40 @@ describe("deploy dispatch rad commands and secrets", () => {
     ]);
   });
 
+  it.each([
+    { code: 1, stderr: "HTTP 403", stdout: "" },
+    { code: 0, timedOut: true, stderr: "", stdout: "" }
+  ])("does not arm a secret write when listing fails (%o)", async (failure) => {
+    const { input, state } = request();
+    const writeSecret = vi.fn(async () => OK);
+    const gh = recordingGh([failure]);
+    const service = createDeployDispatchService(
+      dependencies({
+        ...gh,
+        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { dbPassword: "generated" }
+        }),
+        guardedDispatch: async ({ prepare }) => {
+          const preDispatchError = await prepare?.(writeSecret);
+          if (!preDispatchError) throw new Error("Missing secret read error");
+          return { preDispatchError };
+        }
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toEqual({
+      dispatched: false
+    });
+    expect(state.deployError).toContain(
+      "Could not verify the environment's deployment secret"
+    );
+    expect(writeSecret).not.toHaveBeenCalled();
+    expect(gh.calls).toHaveLength(1);
+  });
+
   it("provisions the secret when the environment has none", async () => {
     const { input, logs } = request();
     const gh = recordingGh([
@@ -1601,7 +1635,7 @@ describe("deploy dispatch rad commands and secrets", () => {
         NonNullable<DeployDispatchDependencies["guardedDispatch"]>
       >(async ({ prepare }) => {
         expect(gh.calls).toEqual([]);
-        const preDispatchError = await prepare?.();
+        const preDispatchError = await prepare?.((invoke) => invoke());
         if (!preDispatchError)
           throw new Error("Expected secret preflight to refuse.");
         return { preDispatchError };

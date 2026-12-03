@@ -11,7 +11,10 @@ import {
   unlink
 } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { createDeploymentAdmissionOwner } from "./deployment-admission-owner.js";
+import {
+  admissionBootIdPattern,
+  createDeploymentAdmissionOwner
+} from "./deployment-admission-owner.js";
 
 export interface DeploymentAdmissionKey {
   host: string;
@@ -28,6 +31,7 @@ export interface DeploymentAdmissionRecord {
   deploymentId?: string;
   approvedRunId?: number;
   startedAt: number;
+  ownerBootId?: string;
 }
 
 export interface StoredDeploymentAdmission {
@@ -82,7 +86,10 @@ export function isRecord(value: unknown): value is DeploymentAdmissionRecord {
     "startedAt" in value &&
     typeof value.startedAt === "number" &&
     Number.isSafeInteger(value.startedAt) &&
-    value.startedAt > 0
+    value.startedAt > 0 &&
+    (!("ownerBootId" in value) ||
+      (typeof value.ownerBootId === "string" &&
+        admissionBootIdPattern.test(value.ownerBootId)))
   );
 }
 
@@ -261,6 +268,8 @@ export function createDeploymentAdmissionStore(
         saved.deploymentId = record.deploymentId;
       if (record.approvedRunId !== undefined)
         saved.approvedRunId = record.approvedRunId;
+      if (record.ownerBootId !== undefined)
+        saved.ownerBootId = record.ownerBootId;
       await fs.mkdir(root, { recursive: true, mode: 0o700 });
       await fs.mkdir(staging, { mode: 0o700 });
       let published = false;

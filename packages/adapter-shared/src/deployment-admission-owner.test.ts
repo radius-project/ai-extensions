@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import * as fs from "node:fs/promises";
 import {
   chmod,
   mkdir,
   mkdtemp,
+  readFile,
   rename,
   rm,
   symlink,
@@ -13,8 +15,17 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDeploymentAdmissionOwner } from "./deployment-admission-owner.js";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof fs>();
+  return {
+    ...actual,
+    statfs: vi.fn(actual.statfs),
+    readFile: vi.fn(actual.readFile)
+  };
+});
 
 describe("deployment admission owner", () => {
   let root: string;
@@ -146,10 +157,108 @@ describe("deployment admission owner", () => {
           throw error;
         }
       );
+
       const proof = owner.isQuiesced(nonce);
       if (code === "ENOENT") await expect(proof).resolves.toBe(true);
       else await expect(proof).rejects.toMatchObject({ cause: error });
       await owner.cleanQuiesced(nonce);
+    }
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "uses persisted Linux boot evidence without treating same-boot absence as quiescence",
+    async () => {
+      const original = `linux:${randomUUID()}`;
+      const nonce = randomUUID();
+      let boot: string | undefined = original;
+      const owner = createDeploymentAdmissionOwner(
+        join(root, "boots"),
+        "linux",
+        async () => {
+          throw Object.assign(new Error("Missing socket"), { code: "ENOENT" });
+        },
+        async () => boot
+      );
+      await expect(owner.isQuiesced(nonce, original)).resolves.toBe(false);
+      boot = undefined;
+      await expect(owner.isQuiesced(nonce, original)).resolves.toBe(false);
+      boot = "linux:corrupt";
+      await expect(owner.isQuiesced(nonce, original)).resolves.toBe(false);
+      boot = `linux:${randomUUID()}`;
+      await expect(owner.isQuiesced(nonce, undefined)).resolves.toBe(false);
+      await expect(owner.isQuiesced(nonce, "linux:corrupt")).resolves.toBe(
+        false
+      );
+      await expect(owner.isQuiesced(nonce, original)).resolves.toBe(true);
+    }
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "records the Linux kernel boot ID",
+    async () => {
+      const owner = createDeploymentAdmissionOwner(join(root, "boots"));
+      const lease = await owner.bind();
+      try {
+        expect(lease.ownerBootId).toBe(
+          `linux:${(await readFile("/proc/sys/kernel/random/boot_id", "utf8")).trim()}`
+        );
+      } finally {
+        await lease.close(false);
+      }
+    }
+  );
+
+  it
+    .skipIf(process.platform === "win32")
+    .each(["substituted proc mount", "missing boot ID", "malformed boot ID"])(
+    "has no Linux reboot evidence with a %s",
+    async (failure) => {
+      const statfs = vi.mocked(fs.statfs).mockClear();
+      const read = vi.mocked(fs.readFile).mockClear();
+      if (failure === "substituted proc mount") {
+        statfs.mockResolvedValueOnce({
+          type: 0xef53,
+          bsize: 4096,
+          blocks: 1,
+          bfree: 0,
+          bavail: 0,
+          files: 1,
+          ffree: 0
+        });
+      } else if (failure === "missing boot ID") {
+        statfs.mockRejectedValueOnce(
+          Object.assign(new Error("Missing proc entry"), { code: "ENOENT" })
+        );
+      } else {
+        statfs.mockResolvedValueOnce({
+          type: 0x9fa0,
+          bsize: 4096,
+          blocks: 1,
+          bfree: 0,
+          bavail: 0,
+          files: 1,
+          ffree: 0
+        });
+        read.mockResolvedValueOnce("not-a-boot-id");
+      }
+      try {
+        const owner = createDeploymentAdmissionOwner(
+          join(root, "boots"),
+          "linux"
+        );
+        const lease = await owner.bind();
+        try {
+          expect(lease).not.toHaveProperty("ownerBootId");
+          expect(read).toHaveBeenCalledTimes(
+            failure === "malformed boot ID" ? 1 : 0
+          );
+        } finally {
+          await lease.close(false);
+        }
+      } finally {
+        statfs.mockRestore();
+        read.mockRestore();
+      }
     }
   );
 
