@@ -583,6 +583,46 @@ async function seed(canvas: CanvasHarness): Promise<void> {
   await canvas.seedState(baseCanvasState(canvas.workspacePath));
 }
 
+// A delete check fires on the page's fake clock, but its listing is answered
+// and processed in real time before the next check is scheduled. Step the
+// clock until exactly one more listing arrives and the page has had time to
+// act on it, so neither a slow answer nor an extra listing goes unnoticed.
+async function nextDeleteCheck(
+  page: Page,
+  listings: readonly { fresh: boolean }[]
+): Promise<void> {
+  const before = listings.length;
+  await expect
+    .poll(
+      async () => {
+        if (listings.length === before) await page.clock.fastForward(1000);
+        return listings.length;
+      },
+      { intervals: [50], timeout: 20_000 }
+    )
+    .toBe(before + 1);
+  await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+  expect(listings).toHaveLength(before + 1);
+  expect(listings.at(-1)?.fresh).toBe(true);
+}
+
+async function expectNoMoreDeleteChecks(
+  page: Page,
+  listings: readonly { fresh: boolean }[]
+): Promise<void> {
+  const stopped = listings.length;
+  for (let minute = 0; minute < 5; minute++) {
+    await page.clock.fastForward(60_000);
+    await page.waitForTimeout(50);
+  }
+  await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+  expect(listings).toHaveLength(stopped);
+}
+
+// Real listings take a while; answering at once would hide a test that
+// advances the clock before the page has processed the previous answer.
+const LISTING_LATENCY_MS = 300;
+
 async function gotoCanvas(
   page: Page,
   canvas: CanvasHarness,
@@ -10386,7 +10426,7 @@ test.describe("Radius Canvas in Chromium", () => {
       identity: { state: "known", application: "radius-app" }
     });
     let current = deployment("11", "8");
-    let freshListings = 0;
+    const listings: { fresh: boolean }[] = [];
     const deletes: unknown[] = [];
     await page.clock.install();
     await routeDeployedPage(page, () => "delete-failed");
@@ -10394,7 +10434,8 @@ test.describe("Radius Canvas in Chromium", () => {
       const query = new URL(route.request().url()).searchParams;
       if (query.get("repo") !== REPOSITORY)
         throw new Error(`Unexpected listing: ${route.request().url()}`);
-      if (query.get("fresh") === "1") freshListings++;
+      listings.push({ fresh: query.get("fresh") === "1" });
+      await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
       await route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -10440,32 +10481,25 @@ test.describe("Radius Canvas in Chromium", () => {
     });
     await expect(status).toContainText("Force deleting deployment");
     await expect(row).toContainText("Deleting");
-    await expect.poll(() => freshListings).toBeGreaterThan(0);
+    // The redirected page's first load.
+    await expect.poll(() => listings.at(-1)?.fresh).toBe(true);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
 
     // The earlier failure is still the newest record, so the poll keeps going.
     for (let check = 0; check < 3; check++) {
-      const before = freshListings;
-      await page.clock.fastForward(15_000);
-      await expect.poll(() => freshListings).toBe(before + 1);
+      await nextDeleteCheck(page, listings);
+      await expect(row).toContainText("Deleting");
+      await expect(status).not.toContainText("failed.");
     }
-    await expect(row).toContainText("Deleting");
-    await expect(status).not.toContainText("failed.");
 
     current = deployment("12", "9");
-    const before = freshListings;
-    await page.clock.fastForward(15_000);
-    await expect.poll(() => freshListings).toBe(before + 1);
+    await nextDeleteCheck(page, listings);
     await expect(status).toContainText(
       "Force deleting deployment of application radius-app in environment fixture-environment failed."
     );
     await expect(row).toContainText("Delete failed");
 
-    const stopped = freshListings;
-    for (let minute = 0; minute < 5; minute++)
-      await page.clock.fastForward(60_000);
-    // Give any check that did fire a moment to reach the server.
-    await page.waitForTimeout(250);
-    expect(freshListings).toBe(stopped);
+    await expectNoMoreDeleteChecks(page, listings);
   });
 
   for (const outcome of ["deleted", "failed"] as const) {
@@ -10489,14 +10523,15 @@ test.describe("Radius Canvas in Chromium", () => {
           `https://github.com/${REPOSITORY}/actions/runs/8`
         )
       ];
-      let freshListings = 0;
+      const listings: { fresh: boolean }[] = [];
       await page.clock.install();
       await routeDeployedPage(page, () => "success");
       await page.route("**/api/list-deployments**", async (route) => {
         const query = new URL(route.request().url()).searchParams;
         if (query.get("repo") !== REPOSITORY)
           throw new Error(`Unexpected listing: ${route.request().url()}`);
-        if (query.get("fresh") === "1") freshListings++;
+        listings.push({ fresh: query.get("fresh") === "1" });
+        await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
         await route.fulfill({
           status: 200,
           contentType: "application/json",
@@ -10531,32 +10566,31 @@ test.describe("Radius Canvas in Chromium", () => {
       });
       await expect(status.getByRole("link")).toHaveAttribute("href", deleteRun);
       await expect(row).toContainText("Deleting");
+      // The listing that repaints the row as the delete starts.
+      await page.waitForTimeout(LISTING_LATENCY_MS + 300);
       // One listing per check: it both repaints the row and decides the
       // outcome.
       for (let check = 0; check < 2; check++) {
-        const before = freshListings;
-        await page.clock.fastForward(15_000);
-        await expect.poll(() => freshListings).toBe(before + 1);
+        await nextDeleteCheck(page, listings);
         await expect(row).toContainText("Deleting");
       }
 
       current =
         outcome === "deleted" ? [] : [record("delete-failed", "12", deleteRun)];
-      const before = freshListings;
-      await page.clock.fastForward(15_000);
-      await expect.poll(() => freshListings).toBe(before + 1);
+      await nextDeleteCheck(page, listings);
       await expect(status).toContainText(
         outcome === "deleted" ?
           "Deployment of application radius-app in environment fixture-environment has been successfully deleted."
         : "Deleting deployment of application radius-app in environment fixture-environment failed."
       );
       await expect(status.getByRole("link")).toHaveAttribute("href", deleteRun);
+      if (outcome === "deleted") await expect(row).toHaveCount(0);
+      else {
+        await expect(row).toContainText("Delete failed");
+        await expect(row).not.toContainText("Deleting");
+      }
 
-      const stopped = freshListings;
-      for (let minute = 0; minute < 5; minute++)
-        await page.clock.fastForward(60_000);
-      await page.waitForTimeout(250);
-      expect(freshListings).toBe(stopped);
+      await expectNoMoreDeleteChecks(page, listings);
     });
   }
 
