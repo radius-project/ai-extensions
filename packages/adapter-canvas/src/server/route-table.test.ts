@@ -150,6 +150,7 @@ const productionHandlers = {
     logError: () => {},
     deployListCache: createEnvironmentListingCache(),
     deployListTtlMs: 0,
+    scheduleDeleteLeaseRelease: () => {},
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: () => null,
     releaseDeploymentMutation: () => {},

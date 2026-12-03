@@ -3966,7 +3966,8 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           };
         },
         discover: async () => null,
-        logError: () => {}
+        logError: () => {},
+        scheduleDeleteLeaseRelease: (releaseLease) => releaseLease()
       }
     });
     const entry = await container!.getOrCreate("panel");
