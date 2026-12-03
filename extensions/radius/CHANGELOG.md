@@ -1,5 +1,13 @@
 # radius
 
+## 0.7.1
+
+### Patch Changes
+
+- [#1337](https://github.com/radius-project/ai-extensions/pull/1337) [@nellshamrell](https://github.com/nellshamrell) - **Fixed:** Keep Canvas application deletion tied to the deployment, workflow attempt, cloud provider, and GitHub account you confirmed. Canvas prefers a verified immutable delete workflow and does not automatically retry an unconfirmed dispatch.
+
+- [#1352](https://github.com/radius-project/ai-extensions/pull/1352) [@kachawla](https://github.com/kachawla) - **Fixed:** Keep the application modeling skill within the 500-line Agent Skills limit, so the plugin passes the Awesome Copilot listing checks. The deterministic naming tables moved to the skill's naming conventions reference without changing the rules.
+
 ## 0.7.0
 
 ### Minor Changes
