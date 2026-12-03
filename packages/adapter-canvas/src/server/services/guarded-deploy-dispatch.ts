@@ -12,12 +12,18 @@ type Dispatch = NonNullable<ProductionDeploymentPorts["guardedDispatch"]>;
 
 export function createGuardedDeployDispatch(
   store: ReturnType<typeof createCanvasDeleteAdmissionStore>,
-  selectExecutor: () => Promise<SelectedGhExecutor>
+  accounts: {
+    readActingLogin(): Promise<string>;
+    createExecutor(login: string): Promise<SelectedGhExecutor>;
+  }
 ): Dispatch {
   return async (request) => {
     const { repo, environment, workflow, inputs, startedAt, assertCurrent } =
       request;
-    const executor = await selectExecutor();
+    const login = await accounts.readActingLogin();
+    if (!login)
+      throw new Error("The GitHub deployment account could not be verified.");
+    const executor = await accounts.createExecutor(login);
     const github = createSelectedDeleteGitHub(executor);
     const { id } = await readDeleteRepository(repo, github.read);
     const key = { host: "github.com", repositoryId: id, environment };

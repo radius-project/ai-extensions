@@ -80,6 +80,8 @@ import {
 import { createUnconfirmedMonitor } from "../../support/server/unconfirmed-monitor.js";
 import { createDeferred } from "../../support/browser/fakes.js";
 import { createWorkflowObservationScope } from "../../../src/server/services/workflow-observation-scope.js";
+import { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
+import { createProductionDeploymentRuntime } from "../../../src/runtime/production-deployment.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
 import { deploymentTemplates } from "../../../../adapter-shared/test/fixtures/deployment-workflows.js";
@@ -177,6 +179,7 @@ function start(
       | "triggerDeployRepairHandoff"
       | "triggerDeployFailureNotice"
       | "listEnvDeployment"
+      | "bindDelete"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -266,6 +269,7 @@ function start(
     createDeploymentsRoutes({
       readDeleteLogin: async () => "fixture",
       bindDelete: async (login) => {
+        if (callbacks.bindDelete) return callbacks.bindDelete(login);
         if (login !== "fixture") throw new Error("GitHub account changed.");
         return {
           resolveDeployment: (target) =>
@@ -469,6 +473,58 @@ function deleteBody(input: {
 }
 
 describe("deployments routes real-loopback HIT (RF-05)", () => {
+  it("releases the local delete reservation when the bound runtime shuts down", async () => {
+    const unexpected = () => {
+      throw new Error("Unexpected external deletion work");
+    };
+    const store = {
+      read: unexpected,
+      acquire: unexpected,
+      release: unexpected
+    };
+    const deployment = createProductionDeploymentRuntime({
+      awsEnabled: false,
+      deleteAdmissionStore: store
+    });
+    const sdk = await createRuntimeSdkHarness({}, (deps) => {
+      deps.deployment = deployment;
+    });
+    const bindDelete = createApplicationDeleteBinding({
+      readDeleteLogin: async () => "fixture",
+      isShuttingDown: () => deployment.owner.isShuttingDown(),
+      createExecutor: unexpected,
+      resolveDeploymentWith: unexpected,
+      onExecutionShutdown: unexpected,
+      store,
+      selectReconciliationExecutor: unexpected,
+      awsEnabled: false,
+      now: unexpected,
+      id: unexpected,
+      sleep: unexpected
+    });
+    await sdk.extension.shutdown("test");
+    expect(deployment.owner.isShuttingDown()).toBe(true);
+    const harness = start({ bindDelete });
+    const entry = await container!.getOrCreate("panel-a");
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody(target)
+      );
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "The Radius deletion runtime has shut down."
+      });
+    }
+    expect(harness.dispatches).toEqual([]);
+  });
+
   it("keeps healthy environments visible over HTTP when peers are incomplete or unreadable", async () => {
     const cleanupSelection = {
       deploymentId: "7",

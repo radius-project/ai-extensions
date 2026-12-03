@@ -56,6 +56,36 @@ function fixture() {
 }
 
 describe("verified delete workflow revision", () => {
+  it("requires the expected dispatcher in the supplied workflow inventory", async () => {
+    await expect(
+      resolveApplicationDeleteRevision(
+        repo,
+        {
+          "delete-azure.yml": workflows["delete-azure.yml"]
+        },
+        fixture()
+      )
+    ).rejects.toThrow("expected delete dispatcher");
+  });
+
+  it("checks a pinned action only once even when several steps use it", async () => {
+    const ports = fixture();
+    const duplicateUses = {
+      ...workflows,
+      "delete-azure.yml": `${workflows["delete-azure.yml"]}\n      - uses: octo/composite/path@${action}`
+    };
+    ports.files.set(
+      `${repo}/${provider}@${commit}`,
+      duplicateUses["delete-azure.yml"]
+    );
+    await expect(
+      resolveApplicationDeleteRevision(repo, duplicateUses, ports)
+    ).resolves.toMatchObject({ kind: "verified", ref });
+    expect(
+      ports.file.mock.calls.filter(([owner]) => owner === "octo/composite")
+    ).toHaveLength(1);
+  });
+
   it("uses an exact qualified tag and walks its pinned action manifests", async () => {
     const ports = fixture();
     await expect(

@@ -82,7 +82,12 @@ function hasCode(error: unknown, code: string): boolean {
   );
 }
 
-export function createDeploymentAdmissionStore(root: string) {
+const nodeFs = { mkdir, open, readFile, readdir, rename, rmdir, stat, unlink };
+
+export function createDeploymentAdmissionStore(
+  root: string,
+  fs: typeof nodeFs = nodeFs
+) {
   function directory(key: DeploymentAdmissionKey): string {
     if (
       !key.host.trim() ||
@@ -105,7 +110,7 @@ export function createDeploymentAdmissionStore(root: string) {
 
   async function removeEmpty(path: string): Promise<void> {
     try {
-      await rmdir(path);
+      await fs.rmdir(path);
     } catch (error) {
       if (
         hasCode(error, "ENOENT") ||
@@ -130,11 +135,11 @@ export function createDeploymentAdmissionStore(root: string) {
       const path = directory(key);
       const nonce = randomUUID();
       const staging = join(root, `.stage-${nonce}`);
-      await mkdir(root, { recursive: true, mode: 0o700 });
-      await mkdir(staging, { mode: 0o700 });
+      await fs.mkdir(root, { recursive: true, mode: 0o700 });
+      await fs.mkdir(staging, { mode: 0o700 });
       let published = false;
       try {
-        const file = await open(join(staging, nonce), "wx", 0o600);
+        const file = await fs.open(join(staging, nonce), "wx", 0o600);
         try {
           await file.writeFile(
             JSON.stringify({
@@ -159,7 +164,7 @@ export function createDeploymentAdmissionStore(root: string) {
         // empty visible directory can only remain from a nonce removal.
         await removeEmpty(path);
         try {
-          await rename(staging, path);
+          await fs.rename(staging, path);
           published = true;
         } catch (error) {
           if (
@@ -167,7 +172,7 @@ export function createDeploymentAdmissionStore(root: string) {
             hasCode(error, "EEXIST") ||
             (hasCode(error, "EPERM") &&
               (
-                await stat(path).catch((cause: unknown) => {
+                await fs.stat(path).catch((cause: unknown) => {
                   if (hasCode(cause, "ENOENT")) return null;
                   throw cause;
                 })
@@ -179,7 +184,7 @@ export function createDeploymentAdmissionStore(root: string) {
         return { nonce, record };
       } finally {
         if (!published) {
-          await unlink(join(staging, nonce)).catch((error: unknown) => {
+          await fs.unlink(join(staging, nonce)).catch((error: unknown) => {
             if (!hasCode(error, "ENOENT")) throw error;
           });
           await removeEmpty(staging);
@@ -190,12 +195,12 @@ export function createDeploymentAdmissionStore(root: string) {
       key: DeploymentAdmissionKey
     ): Promise<StoredDeploymentAdmission | null> {
       const path = directory(key);
-      const entries = await readdir(path).catch((error: unknown) => {
+      const entries = await fs.readdir(path).catch((error: unknown) => {
         if (hasCode(error, "ENOENT")) return null;
         throw error;
       });
       if (!entries) {
-        const info = await stat(root).catch((error: unknown) => {
+        const info = await fs.stat(root).catch((error: unknown) => {
           if (hasCode(error, "ENOENT")) return null;
           throw error;
         });
@@ -210,7 +215,7 @@ export function createDeploymentAdmissionStore(root: string) {
           "Deployment admission is incomplete; it remains blocked."
         );
       const value: unknown = JSON.parse(
-        await readFile(join(path, nonce), "utf8")
+        await fs.readFile(join(path, nonce), "utf8")
       );
       if (
         typeof value !== "object" ||
@@ -232,7 +237,7 @@ export function createDeploymentAdmissionStore(root: string) {
         throw new Error("Invalid admission nonce.");
       const path = directory(key);
       try {
-        await unlink(join(path, nonce));
+        await fs.unlink(join(path, nonce));
       } catch (error) {
         if (hasCode(error, "ENOENT")) return false;
         throw error;

@@ -110,6 +110,7 @@ export default defineConfig({
       "src/server/services/{deployment-views,deployment-abandonment,deployment-abandonment-view,deployment-cleanup-details,deployed-view-state}.test.ts",
       "src/server/routes/deployments.test.ts",
       "src/server/services/guarded-application-delete.test.ts",
+      "src/server/services/application-delete-binding.test.ts",
       "src/server/services/guarded-deploy-dispatch.test.ts",
       "src/server/services/application-delete-reconciliation.test.ts",
       "test/integration/runtime/runtime-contracts.test.ts",

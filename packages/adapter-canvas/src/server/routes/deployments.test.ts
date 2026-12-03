@@ -1809,7 +1809,11 @@ describe("deployments routes (SU-06)", () => {
           ...row("dev", input.status ?? "deployed"),
           ...identity
         })),
-        probeConflict: vi.fn(async () =>
+        probeConflict: vi.fn<
+          Awaited<
+            ReturnType<DeploymentsDependencies["bindDelete"]>
+          >["probeConflict"]
+        >(async () =>
           input.proof === "conflict" ?
             {
               state: "conflict" as const,
@@ -1995,6 +1999,73 @@ describe("deployments routes (SU-06)", () => {
       await handleDeleteDeployment(ctx, h.deps);
       expect(recording.status).toBe(409);
       expect(h.bindDelete).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["missing instance", 503, "Canvas server state is unavailable"],
+      ["unreadable state", 503, "Could not verify the current deployment"],
+      ["deleting", 409, "already being deleted"],
+      ["in_progress", 409, "still being deployed"],
+      ["no failed delete", 409, "previous delete of this application failed"],
+      ["unknown proof", 409, "artifact expired"],
+      ["unreadable proof", 503, "artifact read failed"]
+    ] as const)("fails closed for %s", async (scenario, status, message) => {
+      const h = setup({
+        status: scenario.endsWith("proof") ? "delete-failed" : scenario
+      });
+      if (scenario === "missing instance")
+        h.deps.readInstanceEntry = () => undefined;
+      if (scenario === "unreadable state")
+        h.executor.resolveDeployment.mockRejectedValueOnce(
+          new Error("unavailable")
+        );
+      if (scenario === "unknown proof")
+        h.executor.probeConflict.mockResolvedValueOnce({
+          state: "unknown",
+          detail: "artifact expired"
+        });
+      if (scenario === "unreadable proof")
+        h.executor.probeConflict.mockRejectedValueOnce(
+          new Error("artifact read failed")
+        );
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify({
+          ...body,
+          force: scenario.endsWith("proof") || scenario === "no failed delete"
+        })
+      );
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(status);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: expect.stringContaining(message)
+      });
+      expect(h.executor.execute).not.toHaveBeenCalled();
+      expect(h.invalidate).not.toHaveBeenCalled();
+      expect(h.release).toHaveBeenCalledTimes(
+        scenario === "missing instance" ? 0 : 1
+      );
+    });
+
+    it("preserves accepted dispatch when discovery fails and reports the diagnostic", async () => {
+      const h = setup();
+      h.executor.discover.mockRejectedValueOnce(new Error("Runs unavailable"));
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify(body)
+      );
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(200);
+      expect(JSON.parse(recording.body)).toMatchObject({
+        success: true,
+        runUrl: ""
+      });
+      expect(h.deps.logError).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("Runs unavailable")
+      );
+      expect(h.release).toHaveBeenCalledOnce();
     });
   });
 

@@ -66,11 +66,10 @@ export function createProductionDeploymentRuntime(options: {
           "An earlier Radius deployment operation has not reached a verified terminal outcome."
         );
     },
-    guardedDispatch: createGuardedDeployDispatch(store, async () => {
-      const { actingLogin } = await getGitHubIdentity({ fresh: true });
-      if (!actingLogin)
-        throw new Error("The GitHub deployment account could not be verified.");
-      return createSelectedGhExecutor(actingLogin);
+    guardedDispatch: createGuardedDeployDispatch(store, {
+      readActingLogin: async () =>
+        (await getGitHubIdentity({ fresh: true })).actingLogin,
+      createExecutor: createSelectedGhExecutor
     }),
     delivery: delivery.ports
   });

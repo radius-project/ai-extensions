@@ -9,7 +9,8 @@ import {
   createSelectedDeleteGitHub,
   executeGuardedApplicationDelete,
   readDeleteRepository,
-  reconcilePendingDeployment
+  reconcilePendingDeployment,
+  resolveDeleteTemplateCommit
 } from "./guarded-application-delete.js";
 
 const repo = "octo/todo";
@@ -50,6 +51,55 @@ function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
 }
 
 describe("guarded application delete dispatch", () => {
+  it("uses a pinned template commit without a network lookup", async () => {
+    const read = vi.fn(async () => {
+      throw new Error("Unexpected lookup");
+    });
+    await expect(resolveDeleteTemplateCommit(read, sha)).resolves.toBe(sha);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([null, [], { sha: 42 }, { sha: "main" }])(
+    "does not accept an invalid resolved SHA: %j",
+    async (response) => {
+      await expect(
+        resolveDeleteTemplateCommit(async () => response, "release/current")
+      ).rejects.toThrow(
+        /invalid application deletion evidence|could not resolve/i
+      );
+    }
+  );
+
+  it("resolves a template ref to an exact commit", async () => {
+    const read = vi.fn(async () => ({ sha }));
+    await expect(
+      resolveDeleteTemplateCommit(read, "release/current")
+    ).resolves.toBe(sha);
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      "/repos/radius-project/ai-extensions/commits/release%2Fcurrent"
+    );
+  });
+
+  it.each([
+    ["missing pages", [], "run history"],
+    ["missing runs", [{}], "history page"],
+    ["incomplete run", [{ workflow_runs: [{ id: 8 }] }], "run identity"]
+  ] as const)(
+    "fails closed during discovery with %s",
+    async (_label, payload, detail) => {
+      const github = createSelectedDeleteGitHub(
+        selectedExecutor(async () => ({
+          code: 0,
+          stdout: JSON.stringify(payload),
+          stderr: ""
+        }))
+      );
+      await expect(
+        github.discover(repo, "title", 1800000000000)
+      ).rejects.toThrow(detail);
+    }
+  );
+
   it("does not accept metadata for a different repository", async () => {
     await expect(
       readDeleteRepository(repo, async () => ({
@@ -151,6 +201,14 @@ describe("guarded application delete dispatch", () => {
   });
   it.each([
     "accepted",
+    "ordinary delete",
+    "missing force proof",
+    "invalid artifact id",
+    "invalid digest",
+    "unsupported provider",
+    "disabled provider",
+    "long run title",
+    "malformed history",
     "accepted without details",
     "definitive rejection",
     "rate limited",
@@ -189,6 +247,7 @@ describe("guarded application delete dispatch", () => {
         startedAt: 1800000000000
       };
       const rollout = outcome.startsWith("rollout");
+      const force = outcome !== "ordinary delete";
       const installs = outcome === "rollout installs missing workflows";
       const updates =
         outcome === "rollout updated dispatcher still registering" ||
@@ -204,6 +263,7 @@ describe("guarded application delete dispatch", () => {
         if (outcome === "lost response") throw new Error("Connection dropped");
         const responses = {
           accepted: [200, '{"workflow_run_id":8}'],
+          "ordinary delete": [200, '{"workflow_run_id":8}'],
           "accepted without details": [204, ""],
           "definitive rejection": [403, '{"message":"Forbidden"}'],
           "rollout updated dispatcher still registering": [
@@ -266,20 +326,25 @@ describe("guarded application delete dispatch", () => {
         }
         if (args.includes("POST")) {
           expect(route).toBe(`/repos/${repo}/actions/workflows/21/dispatches`);
-          expect(JSON.parse(options?.stdin ?? "")).toEqual({
+          const dispatched = JSON.parse(options?.stdin ?? "");
+          expect(dispatched).toEqual({
             ref: rollout ? "refs/heads/main" : `refs/tags/${tag}`,
             return_run_details: true,
             inputs: {
               environment: "dev",
               application: "todo",
-              force: true,
+              force,
               approved_deployment_id: "42",
               approved_run_id: "7",
               approved_provider: "azure",
-              approved_force_proof: `9:${"a".repeat(64)}`,
+              ...(force ? { approved_force_proof: `9:${"a".repeat(64)}` } : {}),
               correlation_id: "dep-test"
             }
           });
+          if (!force)
+            expect(dispatched.inputs).not.toHaveProperty(
+              "approved_force_proof"
+            );
           return post();
         }
         const read = new Map([
@@ -345,7 +410,9 @@ describe("guarded application delete dispatch", () => {
           ],
           [
             `/repos/${repo}/deployments?environment=dev&per_page=1`,
-            [{ id: outcome === "newer record" ? 43 : 42, environment: "dev" }]
+            outcome === "malformed history" ?
+              {}
+            : [{ id: outcome === "newer record" ? 43 : 42, environment: "dev" }]
           ],
           [
             `/repos/${repo}/actions/runs/8/attempts/1`,
@@ -390,15 +457,28 @@ describe("guarded application delete dispatch", () => {
       };
       const executor = selectedExecutor(run);
       const input = {
-        target: { repo, application: "todo", environment: "dev" },
+        target: {
+          repo,
+          application: outcome === "long run title" ? "a".repeat(250) : "todo",
+          environment: "dev"
+        },
         identity: {
           deploymentId: "42",
           runId: 7,
           runUrl: `https://github.com/${repo}/actions/runs/7`,
-          provider: "azure",
-          forceProof: { artifactId: 9, digest: "a".repeat(64) }
+          provider:
+            outcome === "unsupported provider" ? "other"
+            : outcome === "disabled provider" ? "aws"
+            : "azure",
+          forceProof:
+            outcome === "missing force proof" ? undefined : (
+              {
+                artifactId: outcome === "invalid artifact id" ? 0 : 9,
+                digest: outcome === "invalid digest" ? "a" : "a".repeat(64)
+              }
+            )
         },
-        force: true,
+        force,
         executor,
         workflows,
         store,
@@ -415,7 +495,25 @@ describe("guarded application delete dispatch", () => {
             throw new Error("The confirmed force proof changed.");
         }
       };
-      if (outcome === "deploy acquires during preflight") {
+      if (
+        [
+          "missing force proof",
+          "invalid artifact id",
+          "invalid digest",
+          "unsupported provider",
+          "disabled provider",
+          "long run title"
+        ].includes(outcome)
+      ) {
+        await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
+          outcome === "unsupported provider" ? "supported provider"
+          : outcome === "disabled provider" ? "not enabled"
+          : outcome === "long run title" ? "workflow run title"
+          : /force|artifact/i
+        );
+        expect(await store.read(key)).toBeNull();
+        expect(post).not.toHaveBeenCalled();
+      } else if (outcome === "deploy acquires during preflight") {
         await expect(
           executeGuardedApplicationDelete(input)
         ).resolves.toMatchObject({
@@ -435,7 +533,10 @@ describe("guarded application delete dispatch", () => {
         );
         expect(await store.read(key)).toBeNull();
         expect(post).not.toHaveBeenCalled();
-      } else if (outcome === "newer record") {
+      } else if (
+        outcome === "newer record" ||
+        outcome === "malformed history"
+      ) {
         await expect(
           executeGuardedApplicationDelete(input)
         ).resolves.toMatchObject({
@@ -509,7 +610,8 @@ describe("guarded application delete dispatch", () => {
         await expect(
           executeGuardedApplicationDelete(input)
         ).resolves.toMatchObject({
-          ...(outcome === "accepted" ? { kind: "accepted", runId: 8 }
+          ...(outcome === "accepted" || outcome === "ordinary delete" ?
+            { kind: "accepted", runId: 8 }
           : outcome === "accepted without details" ?
             { kind: "accepted", runId: null }
           : { kind: "uncertain" })

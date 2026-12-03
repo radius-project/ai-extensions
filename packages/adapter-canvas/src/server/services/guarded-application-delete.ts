@@ -85,12 +85,13 @@ export async function readDeleteRepository(
 }
 
 export async function resolveDeleteTemplateCommit(
-  read: (path: string) => Promise<unknown>
+  read: (path: string) => Promise<unknown>,
+  ref = DELETE_RADIUS_REF
 ): Promise<string> {
-  if (commitId.test(DELETE_RADIUS_REF)) return DELETE_RADIUS_REF;
+  if (commitId.test(ref)) return ref;
   const { sha } = data(
     await read(
-      `/repos/radius-project/ai-extensions/commits/${encodeURIComponent(DELETE_RADIUS_REF)}`
+      `/repos/radius-project/ai-extensions/commits/${encodeURIComponent(ref)}`
     )
   );
   if (typeof sha !== "string" || !commitId.test(sha))

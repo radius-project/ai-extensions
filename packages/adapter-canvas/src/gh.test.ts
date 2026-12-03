@@ -3254,6 +3254,23 @@ describe("getGitHubIdentity", { concurrent: false }, () => {
     delete process.env.GH_PACKAGES_USER;
   });
 
+  it("refreshes the acting and displayed accounts when the session credential disappears", async () => {
+    const { getGitHubIdentity } = await loadGh("linux", {
+      token: "fixture-token",
+      withToken: STATUS.tokenWithWorkflow,
+      keyring: STATUS.keyringWithWorkflow
+    });
+    await expect(getGitHubIdentity()).resolves.toMatchObject({
+      actingLogin: "tokuser",
+      displayLogin: "tokuser"
+    });
+    delete process.env.GH_TOKEN;
+    await expect(getGitHubIdentity({ fresh: true })).resolves.toMatchObject({
+      actingLogin: "keyuser",
+      displayLogin: "keyuser"
+    });
+  });
+
   it("reports acting == display with no mismatch when the token keeps its identity", async () => {
     const { getGitHubIdentity } = await loadGh("linux", {
       token: "tok",

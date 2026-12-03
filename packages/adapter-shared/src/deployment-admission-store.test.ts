@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import * as fs from "node:fs/promises";
 import { mkdtemp, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,7 @@ const record = {
   approvedRunId: 17,
   startedAt: 123
 };
+const failure = (code: string) => Object.assign(new Error(code), { code });
 
 describe("host-local deployment admission", () => {
   let root: string;
@@ -181,5 +183,112 @@ describe("host-local deployment admission", () => {
     const lease = await store.acquire(key, record);
     expect(lease).not.toBeNull();
     await expect(store.read(key)).resolves.toEqual(lease);
+  });
+
+  it.each(["ENOTEMPTY", "EEXIST", "EPERM"])(
+    "keeps the existing record and cleans staging after a contended %s rename",
+    async (code) => {
+      const owner = createDeploymentAdmissionStore(root);
+      const lease = await owner.acquire(key, record);
+      const contender = createDeploymentAdmissionStore(root, {
+        ...fs,
+        rename: async () => {
+          throw failure(code);
+        }
+      });
+      await expect(contender.acquire(key, record)).resolves.toBeNull();
+      expect(await owner.read(key)).toEqual(lease);
+      expect(await readdir(root)).toHaveLength(1);
+    }
+  );
+
+  it.each([
+    ["missing destination", "ENOENT", "EPERM"],
+    ["stat failed", "EACCES", "EACCES"]
+  ])(
+    "propagates a failed rename with %s",
+    async (_label, statCode, expected) => {
+      const store = createDeploymentAdmissionStore(root, {
+        ...fs,
+        rename: async () => {
+          throw failure("EPERM");
+        },
+        stat: async () => {
+          throw failure(statCode);
+        }
+      });
+      await expect(store.acquire(key, record)).rejects.toMatchObject({
+        code: expected
+      });
+      expect(await readdir(root)).toEqual([]);
+    }
+  );
+
+  it("preserves the original error when opening the staging file failed", async () => {
+    const store = createDeploymentAdmissionStore(root, {
+      ...fs,
+      open: async () => {
+        throw failure("ENOSPC");
+      }
+    });
+    await expect(store.acquire(key, record)).rejects.toMatchObject({
+      code: "ENOSPC"
+    });
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it.each(["unlink", "rmdir"] as const)(
+    "reports a staging %s failure",
+    async (syscall) => {
+      const store = createDeploymentAdmissionStore(root, {
+        ...fs,
+        rename: async () => {
+          throw failure("ENOTEMPTY");
+        },
+        ...(syscall === "unlink" ?
+          {
+            unlink: async () => {
+              throw failure("EACCES");
+            }
+          }
+        : {
+            rmdir: async (path: Parameters<typeof fs.rmdir>[0]) => {
+              if (String(path).includes(".stage-")) throw failure("EACCES");
+              return fs.rmdir(path);
+            }
+          })
+      });
+      await expect(store.acquire(key, record)).rejects.toMatchObject({
+        code: "EACCES"
+      });
+      expect(await store.read(key)).toBeNull();
+    }
+  );
+
+  it("reports a non-directory root even when the child lookup reports ENOENT", async () => {
+    const file = join(root, "regular-file");
+    await writeFile(file, "");
+    const store = createDeploymentAdmissionStore(file, {
+      ...fs,
+      readdir: async () => {
+        throw failure("ENOENT");
+      }
+    });
+    await expect(store.read(key)).rejects.toThrow("not a directory");
+  });
+
+  it("keeps the lease when nonce removal is denied", async () => {
+    const store = createDeploymentAdmissionStore(root, {
+      ...fs,
+      unlink: async () => {
+        throw failure("EACCES");
+      }
+    });
+    const lease = await store.acquire(key, record);
+    if (!lease) throw new Error("Fixture could not acquire admission.");
+    await expect(store.release(key, lease.nonce)).rejects.toMatchObject({
+      code: "EACCES"
+    });
+    expect(await store.read(key)).toEqual(lease);
   });
 });

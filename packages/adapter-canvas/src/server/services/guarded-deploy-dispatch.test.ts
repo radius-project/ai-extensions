@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDeploymentAdmissionStore } from "@radius-project/adapter-shared";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
 import { createGuardedDeployDispatch } from "./guarded-deploy-dispatch.js";
 
@@ -28,6 +28,20 @@ const request = {
   assertCurrent: () => {}
 };
 
+it("refuses a deploy without an acting account before reading or reserving GitHub state", async () => {
+  const unexpected = vi.fn(() => {
+    throw new Error("Must not use an unverified account");
+  });
+  const dispatch = createGuardedDeployDispatch(
+    { read: unexpected, acquire: unexpected, release: unexpected },
+    { readActingLogin: async () => "", createExecutor: unexpected }
+  );
+  await expect(dispatch(request)).rejects.toThrow(
+    "deployment account could not be verified"
+  );
+  expect(unexpected).not.toHaveBeenCalled();
+});
+
 it.each([
   "accepted",
   "no prior deployment",
@@ -37,6 +51,7 @@ it.each([
   "active remote deployment",
   "cancelled before send",
   "rate limited",
+  "ambiguous gateway response",
   "lost response"
 ] as const)("guards deploy dispatch when %s", async (scenario) => {
   const root = await mkdtemp(join(tmpdir(), "radius-guarded-deploy-"));
@@ -101,6 +116,12 @@ it.each([
           stderr: ""
         };
       if (scenario === "lost response") throw new Error("Connection reset");
+      if (scenario === "ambiguous gateway response")
+        return {
+          code: 1,
+          stdout: "HTTP/2 504 Gateway Timeout\r\n\r\n",
+          stderr: ""
+        };
       return { code: 0, stdout: "HTTP/2 204 No Content\r\n\r\n", stderr: "" };
     } else {
       throw new Error(`Unexpected GitHub request: ${args.join(" ")}`);
@@ -121,7 +142,14 @@ it.each([
     redact: (message) => message,
     errorMessage: String
   };
-  const dispatch = createGuardedDeployDispatch(store, async () => executor);
+  const accounts = {
+    readActingLogin: async () => "requester",
+    createExecutor: async (login: string) => {
+      expect(login).toBe(executor.login);
+      return executor;
+    }
+  };
+  const dispatch = createGuardedDeployDispatch(store, accounts);
   try {
     if (scenario === "delete owns reservation") {
       const deleteRecord = await otherProcess.acquire(key, {
@@ -166,18 +194,20 @@ it.each([
         expect(result.code).toBe(0);
       if (scenario === "rate limited")
         expect(result.stderr).toContain("HTTP 429");
-      if (scenario === "lost response") expect(result.timedOut).toBe(true);
+      if (
+        scenario === "lost response" ||
+        scenario === "ambiguous gateway response"
+      )
+        expect(result.timedOut).toBe(true);
     }
     expect(finalReads).toBe(1);
     if (
       scenario === "accepted" ||
       scenario === "no prior deployment" ||
+      scenario === "ambiguous gateway response" ||
       scenario === "lost response"
     ) {
-      const restarted = createGuardedDeployDispatch(
-        otherProcess,
-        async () => executor
-      );
+      const restarted = createGuardedDeployDispatch(otherProcess, accounts);
       await expect(restarted(request)).rejects.toThrow("already reserved");
       expect(sends).toBe(1);
     } else {
