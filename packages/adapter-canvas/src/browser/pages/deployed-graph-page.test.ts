@@ -2768,11 +2768,14 @@ describe("initializeDeployedGraphPage", () => {
     }
   );
 
-  it("surfaces a delete failure returned by the server", async () => {
+  it.each([
+    [400, "in use"],
+    [504, "The delete may have started. Check the repository's Actions page."]
+  ])("surfaces a delete HTTP %s without navigating", async (status, error) => {
     const { browser, action, appSelect, envSelect, inlineStatus } = fixture();
     const { createDialog, confirm } = createConfirmingDialog();
     browser.net.handle("/api/delete-deployment", () =>
-      jsonResponse({ error: "in use" }, false, 400)
+      jsonResponse({ error }, false, status)
     );
     initializeDeployedGraphPage(
       browser.context,
@@ -2786,7 +2789,7 @@ describe("initializeDeployedGraphPage", () => {
     confirm();
     await flushPromises();
 
-    expect(inlineStatus.textContent).toBe("in use");
+    expect(inlineStatus.textContent).toBe(error);
     expect(browser.nav.assigned).toEqual([]);
   });
 

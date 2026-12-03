@@ -151,7 +151,6 @@ const productionHandlers = {
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: () => null,
     releaseDeploymentMutation: () => {},
-    deploymentStatusBlocksMutation: () => false,
     localDeploymentBlocksMutation: () => false,
     ensureWorkflowsCurrent: () => Promise.resolve({ created: [], failed: [] }),
     deleteApplicationWorkflowFiles: [],

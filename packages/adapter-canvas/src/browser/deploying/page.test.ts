@@ -1636,6 +1636,30 @@ describe("delete flow", () => {
       expect(done).toContain("orphaned external resources");
     });
 
+    it("shows an unconfirmed delete warning without starting deletion polling", async () => {
+      const { page, button, teardown } = await readyWithFailedRow();
+      handleConflict(page, { conflict: true, resourceState: "Updating" });
+      const error =
+        "The delete may have started. Check the repository's Actions page.";
+      page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+        jsonResponse({ dispatch: "unconfirmed", error }, false, 504)
+      );
+      try {
+        button.dispatch("click");
+        await flushPromises();
+        page.confirm["env-confirm-ok"].dispatch("click");
+        await flushPromises();
+        expect(inlineMessage(page.inlineStatus)).toContain(error);
+        const requestCount = page.browser.net.calls.length;
+        page.browser.clock.tick(DELETE_POLL_MAX_MS);
+        await flushPromises();
+        expect(page.browser.net.calls).toHaveLength(requestCount);
+        expect(inlineMessage(page.inlineStatus)).toContain(error);
+      } finally {
+        teardown();
+      }
+    });
+
     // The probe is a server-side artifact download, so the click has to say
     // something is happening and the second click must not start a second one.
     it("marks the row busy while probing and ignores a second click", async () => {

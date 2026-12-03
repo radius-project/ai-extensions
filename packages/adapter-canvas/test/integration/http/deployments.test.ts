@@ -176,6 +176,8 @@ function start(
       | "triggerDeployRepairHandoff"
       | "triggerDeployFailureNotice"
       | "listEnvDeployment"
+      | "findWorkflowRun"
+      | "setTimer"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -304,13 +306,9 @@ function start(
       logError: (message) => {
         throw new Error(message);
       },
-      // The destructive route's collaborators, wired to a permissive happy path
-      // so the HIT exercises real HTTP rather than re-proving refusal logic the
-      // unit tests already cover.
       activeDeploymentMutation,
       reserveDeploymentMutation,
       releaseDeploymentMutation,
-      deploymentStatusBlocksMutation,
       localDeploymentBlocksMutation,
       ensureWorkflowsCurrent: (...args) => {
         workflowSyncs.push(args);
@@ -320,7 +318,7 @@ function start(
         "delete-application.yml",
         "delete-azure.yml"
       ],
-      findWorkflowRun: () => Promise.resolve(7),
+      findWorkflowRun: callbacks.findWorkflowRun ?? (() => Promise.resolve(7)),
       runGh: (args) => {
         dispatches.push(args);
         return Promise.resolve(
@@ -335,7 +333,7 @@ function start(
         );
       },
       readProcessEnv: () => processEnv,
-      setTimer: () => ({}),
+      setTimer: callbacks.setTimer ?? (() => ({})),
       probeDeleteConflict: (request) =>
         probeDeleteConflict(request, {
           resolveEnvDeployment,
@@ -2028,11 +2026,17 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(harness.state.deployStatus).toBe("complete");
   });
 
-  it("does not re-dispatch a delete whose first attempt timed out", async () => {
-    // End to end over a real socket: a timed-out dispatch may already have been
-    // accepted by GitHub, so the scope failure must surface instead of starting
-    // a second delete run under the machine-wide account.
-    const harness = start();
+  it("holds the lease for an unconfirmed delete without re-dispatching", async () => {
+    let expire: () => void = () => {
+      throw new Error("Grace timer not scheduled");
+    };
+    const harness = start({
+      findWorkflowRun: async () => null,
+      setTimer: (callback) => {
+        expire = callback;
+        return {};
+      }
+    });
     harness.environments.push("dev");
     harness.processEnv.GH_TOKEN = "injected";
     harness.timeOutDispatch();
@@ -2051,17 +2055,39 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       })
     );
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(504);
     expect(harness.dispatches).toHaveLength(1);
-    const body = (await response.json()) as { error: string };
-    expect(body.error).toContain('missing the "workflow" scope');
+    expect(await response.json()).toEqual({
+      dispatch: "unconfirmed",
+      error: expect.stringContaining("The delete may have started")
+    });
+    const request = JSON.stringify({
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    });
+    expect(
+      (await post(entry.baseUrl, "/api/delete-deployment", request)).status
+    ).toBe(409);
+    expect(harness.dispatches).toHaveLength(1);
+    expire();
+    expect(
+      (await post(entry.baseUrl, "/api/delete-deployment", request)).status
+    ).toBe(504);
+    expect(harness.dispatches).toHaveLength(2);
   });
 
   // The force path is destructive in a way the ordinary delete is not: it drops
   // control-plane records whose external resources may still exist. These cases
   // prove the real probe, the real precondition and the real dispatch agree
   // over a real socket.
-  it("offers the force delete only once the failed run's artifact proves the conflict", async () => {
+  it.each([
+    [
+      "dispatches when the force POST independently verifies the preview",
+      false
+    ],
+    ["refuses when the artifact identifies a different app after preview", true]
+  ] as const)("%s", async (_description, replaceEvidence) => {
     const harness = start();
     harness.setDeploymentStatus("delete-failed");
     harness.setDeploymentResolver((_repo, environment) =>
@@ -2080,16 +2106,17 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       name: "rad-delete-result",
       workflow_run: { id: 7 }
     });
-    harness.setArtifactFiles({
+    const resultFor = (name: string) => ({
       "rad-delete-result.json": JSON.stringify({
         resourceType: "application",
-        name: "todo-app",
+        name,
         outcome: "failed",
         forced: false,
         output:
           'code Conflict: err the target resource is in progress state: "Updating"'
       })
     });
+    harness.setArtifactFiles(resultFor("todo-app"));
     const entry = await container!.getOrCreate("panel-a");
 
     const probe = await fetch(
@@ -2103,6 +2130,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       forced: false,
       detail: ""
     });
+    if (replaceEvidence) harness.setArtifactFiles(resultFor("other-app"));
 
     const response = await post(
       entry.baseUrl,
@@ -2114,6 +2142,17 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         force: true
       })
     );
+
+    if (replaceEvidence) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        error:
+          "The previous delete failure could not be verified, so this delete was not forced: The delete result does not identify the requested application."
+      });
+      expect(harness.workflowSyncs).toEqual([]);
+      expect(harness.dispatches).toEqual([]);
+      return;
+    }
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -2251,7 +2290,46 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     );
 
     expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "A delete can only be forced after a previous delete of this application failed. Run the delete normally first."
+    });
     expect(harness.dispatches).toEqual([]);
+    expect(harness.workflowSyncs).toEqual([]);
+  });
+
+  it("refuses a stale delete selection without evicting the cache or retaining the mutation lease", async () => {
+    const harness = start();
+    const entry = await container!.getOrCreate("panel-a");
+    const cached = { at: Date.now(), payload: [row("dev")] };
+    harness.cache.set("octo/todo", cached);
+
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    };
+    const refused = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      JSON.stringify({ ...target, deploymentId: "stale" })
+    );
+
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      error: "The deployment changed. Refresh the listing before trying again."
+    });
+    expect(harness.workflowSyncs).toEqual([]);
+    expect(harness.dispatches).toEqual([]);
+    expect(harness.cache.get(target.repo)).toBe(cached);
+
+    const accepted = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      JSON.stringify({ ...target, deploymentId: "dep-dev" })
+    );
+    expect(accepted.status).toBe(200);
+    expect(harness.dispatches).toHaveLength(1);
   });
 
   it("refuses an incomplete delete over a real socket", async () => {
@@ -2986,7 +3064,6 @@ function startDeploy(
       activeDeploymentMutation: () => undefined,
       reserveDeploymentMutation: views.reserve,
       releaseDeploymentMutation: views.release,
-      deploymentStatusBlocksMutation: () => false,
       localDeploymentBlocksMutation: () => false,
       ensureWorkflowsCurrent: () =>
         Promise.resolve({ created: [], failed: [] }),

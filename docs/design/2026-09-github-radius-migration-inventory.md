@@ -67,6 +67,20 @@ Canvas rechecks deployment identity after artifact reads so a superseded run can
 
 The authoring and publication unit suites exercise the refactored core entry points without an SDK or panel. Runtime contracts exercise registered tools and authoring transitions; loopback contracts exercise inspection, including run-scoped evidence and stale inventory. The built-extension fixture checks skill bootstrap, packaged assets and publication refusal against registered tools.
 
+## Stage 6 application deletion admission
+
+Core `application-delete-admission.ts` owns the current-deployment lookup decision, selection identity checks, blocking states, and the requirement for fresh force-conflict evidence. Core `delete-conflict-evidence.ts` interprets the downloaded result payload. Canvas retains deployment and run selection, artifact retrieval, and error messages through the same probe used by the preview and the forced POST. `POST /api/delete-deployment` also retains mutation reservations, workflow synchronization and dispatch, run correlation, and cache invalidation. The Canvas probe module forwards `DELETE_FAILED_STATUS` from core for existing callers; remove that export when those callers no longer import it.
+
+The two deployment reads remain independent. This slice does not change mutable workflow-ref dispatch, add a panel-free deletion entry point, move abandonment, or change environment deletion. Core unit tests exercise the policy without Canvas. The deployment loopback suite verifies that a stale selection does not synchronize workflows, dispatch, evict the cache, or retain the mutation reservation, and that positive preview evidence does not authorize force after the artifact changes.
+
+## Stage 6 application deletion execution
+
+Shared `application-delete-execution.ts` synchronizes and dispatches the existing application-delete workflow through injected ports. It owns dispatcher-specific synchronization refusal, dispatch arguments and correlation, registration and input-schema retries, and credential fallback without repeating a timed-out dispatch. Canvas adopts the service and retains admission, lease timers, response wording, view/cache invalidation, and best-effort run discovery after acceptance. No workflow templates, tool declarations, or environment deletion paths change.
+
+Shared unit tests cover command arguments, retry and fallback ordering, synchronization refusal, timeout, and correlation validation. Existing Canvas route and loopback tests preserve the accepted-dispatch boundary, including invalidation before run discovery and success when no run URL can be recovered. The exact force-evidence identity and mutable workflow-ref gaps remain open.
+
+If application-delete dispatch times out, Canvas retains its mutation reservation while it searches for an exactly correlated run within a fixed budget. A confirmed run follows normal acceptance; an unconfirmed outcome warns that deletion may have started and directs the user to GitHub Actions. Neither the primary nor credential-fallback timeout triggers another dispatch. The existing publication grace follows reconciliation; it is not durable recovery.
+
 ## Current delivery and reuse limits
 
 **Observation and setup:** Stage 1 observation and its redaction closure are merged. Core/shared supply independent read-only callers. Setup/status/control tools use shared setup services without opening Canvas; all four internal setup/verification/rollback transports are replaced and obsolete setup endpoints are removed. Shared verification now requires host redaction and core credential rules before composing excerpts and saved evidence, closing the historical raw-verification gap. Only the HTTP adapter retains the legacy panel run-ID fallback.

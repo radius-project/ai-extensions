@@ -137,9 +137,6 @@ function dependencies(
     releaseDeploymentMutation: () => {
       throw new Error("releaseDeploymentMutation not stubbed");
     },
-    deploymentStatusBlocksMutation: () => {
-      throw new Error("deploymentStatusBlocksMutation not stubbed");
-    },
     localDeploymentBlocksMutation: () => {
       throw new Error("localDeploymentBlocksMutation not stubbed");
     },
@@ -200,7 +197,6 @@ function deleteDependencies(
     localDeploymentBlocksMutation: () => false,
     reserveDeploymentMutation: () => LEASE,
     releaseDeploymentMutation: () => {},
-    deploymentStatusBlocksMutation: () => false,
     resolveEnvDeployment: () => Promise.resolve(null),
     ensureWorkflowsCurrent: () => Promise.resolve({ created: [], failed: [] }),
     runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" }),
@@ -1897,7 +1893,7 @@ describe("deployments routes (SU-06)", () => {
       },
       {
         name: "ambiguous dispatch timeout",
-        status: 400,
+        status: 504,
         overrides: {
           runGh: async () => ({
             code: 1,
@@ -1932,7 +1928,7 @@ describe("deployments routes (SU-06)", () => {
         expect(recording.status).toBe(status);
         expect(capture).toHaveBeenCalledOnce();
         expect(invalidate).not.toHaveBeenCalled();
-        expect(release).toHaveBeenCalledOnce();
+        expect(release).toHaveBeenCalledTimes(status === 504 ? 0 : 1);
       }
     );
 
@@ -2189,7 +2185,6 @@ describe("deployments routes (SU-06)", () => {
           ctx,
           deleteDependencies({
             resolveEnvDeployment: () => Promise.resolve(row("dev", status)),
-            deploymentStatusBlocksMutation: () => true,
             releaseDeploymentMutation: (_state, lease) => released.push(lease)
           })
         );
@@ -2635,8 +2630,84 @@ describe("deployments routes (SU-06)", () => {
       );
 
       expect(calls).toBe(1);
-      expect(recording.status).toBe(400);
+      expect(recording.status).toBe(504);
     });
+
+    it.each([
+      "found",
+      "expired",
+      "lookup-failed",
+      "diagnostic-failed"
+    ] as const)(
+      "retains publication grace after indeterminate discovery: %s",
+      async (outcome) => {
+        const { recording, context: ctx } = deleteContext();
+        const cache = createEnvironmentListingCache();
+        const listing = { at: Date.now(), payload: {} };
+        cache.set("octo/todolist", listing);
+        const invalidate = vi.fn();
+        const release = vi.fn();
+        const findWorkflowRun = vi.fn(async () => {
+          expect(release).not.toHaveBeenCalled();
+          expect(invalidate).not.toHaveBeenCalled();
+          expect(cache.get("octo/todolist")).toBe(listing);
+          if (outcome === "lookup-failed" || outcome === "diagnostic-failed")
+            throw new Error("Lookup failed");
+          return 42;
+        });
+        const setTimer = vi.fn(() => ({}));
+        const logError = vi.fn(() => {
+          if (outcome === "diagnostic-failed")
+            throw new Error("Diagnostic sink failed");
+        });
+        await handleDeleteDeployment(
+          ctx,
+          deleteDependencies({
+            reserveDeploymentMutation: () => ({
+              ...LEASE,
+              expiresAt: outcome === "expired" ? 0 : Date.now() + 30_000
+            }),
+            runGh: async () => ({
+              code: 1,
+              stdout: "",
+              stderr: "",
+              timedOut: true
+            }),
+            captureDeletedDeployment: () => invalidate,
+            deployListCache: cache,
+            releaseDeploymentMutation: release,
+            findWorkflowRun,
+            logError,
+            setTimer
+          })
+        );
+        expect(findWorkflowRun).toHaveBeenCalledExactlyOnceWith(
+          "octo/todolist",
+          "delete-application.yml",
+          expect.any(Number),
+          null,
+          expect.stringMatching(/^dep-/)
+        );
+        expect(setTimer).toHaveBeenCalledExactlyOnceWith(
+          expect.any(Function),
+          30_000
+        );
+        expect(release).not.toHaveBeenCalled();
+        expect(invalidate).toHaveBeenCalledTimes(outcome === "found" ? 1 : 0);
+        expect(cache.get("octo/todolist")).toBe(
+          outcome === "found" ? undefined : listing
+        );
+        expect(cache.generation("octo/todolist")).toBe(
+          outcome === "found" ? 1 : 0
+        );
+        expect(recording.status).toBe(outcome === "found" ? 200 : 504);
+        if (outcome === "lookup-failed" || outcome === "diagnostic-failed")
+          expect(logError).toHaveBeenCalledExactlyOnceWith(
+            "[radius delete] Timed-out dispatch observation failed: Lookup failed"
+          );
+        else expect(logError).not.toHaveBeenCalled();
+      }
+    );
 
     it("does not re-dispatch a failure the keyring credential cannot fix", async () => {
       const { recording, context: ctx } = deleteContext();
@@ -2726,9 +2797,9 @@ describe("deployments routes (SU-06)", () => {
         })
       );
 
-      expect(recording.status).toBe(400);
+      expect(recording.status).toBe(504);
       expect(calls).toBe(1);
-      expect(delays.filter((delay) => delay < 30_000)).toEqual([3000]);
+      expect(delays).toEqual([3000, 30_000]);
     });
 
     it("stops retrying a failure that is not the registration race", async () => {
