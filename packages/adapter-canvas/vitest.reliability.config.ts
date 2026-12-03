@@ -47,6 +47,7 @@ export default defineConfig({
       "../adapter-shared/src/workflow-artifacts*.test.ts",
       "../adapter-shared/src/workflow-read*.test.ts",
       "../adapter-shared/src/rad.test.ts",
+      "../adapter-shared/src/managed-bicep.test.ts",
       "../adapter-shared/src/rad-process.test.ts",
       "../adapter-shared/src/recipe-implementation.test.ts",
       "../adapter-shared/src/workflow-run-response.test.ts",

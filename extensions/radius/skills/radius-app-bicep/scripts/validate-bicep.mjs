@@ -1549,6 +1549,15 @@ async function check(app, staged) {
   // reports the check as unavailable (exit 2) instead of failing to load
   // (exit 1), without leaving a compile running.
   const securityRuleModule = await import("./bicep-security-rules.mjs");
+  const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
+  try {
+    await prepareGhcrBicep(app);
+  } catch (error) {
+    report(
+      `${app}: error checker-unavailable: could not prepare the managed Bicep compiler: ${error.message}`
+    );
+    return EXIT_CHECK_UNAVAILABLE;
+  }
   // A security rule that was turned off reports nothing, so a clean compile is
   // only evidence once the rules are known to have run. The inspection runs
   // alongside the compile, and its findings are reported first; a finding
@@ -1575,7 +1584,14 @@ async function check(app, staged) {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const compilerFindings = diagnostics(compiled.stderr ?? "");
+  // Bicep 0.46.1 prints its experimental-feature notice before SARIF on
+  // stderr. Preserve the notice, but do not parse it as part of the JSON.
+  const stderr = compiled.stderr ?? "";
+  const notice =
+    /^WARNING: The following experimental Bicep features have been enabled: [^\r\n]+\. Experimental features should be enabled for testing purposes only,[^\r\n]+\r?\n/u.exec(
+      stderr
+    );
+  const compilerFindings = diagnostics(stderr.slice(notice?.[0].length ?? 0));
   if (compilerFindings === null) {
     report(
       (compiled.stderr ?? "").trim() ||
@@ -1584,6 +1600,7 @@ async function check(app, staged) {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
+  if (notice) console.error(notice[0].trimEnd());
   compilerFindings.forEach(printDiagnostic);
   const compilerFailed = compilerFindings.some(isFailure);
   if (compiled.status !== EXIT_SUCCESS) {

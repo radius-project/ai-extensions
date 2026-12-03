@@ -692,6 +692,7 @@ describe("P0-C built Radius extension artifact", () => {
       "skills/radius-app-bicep/scripts/app-model-staging.mjs",
       "skills/radius-app-bicep/scripts/validate-bicep.mjs",
       "skills/radius-app-bicep/scripts/bicep-security-rules.mjs",
+      "skills/radius-app-bicep/scripts/prepare-ghcr-bicep.mjs",
       "skills/radius-report-issue/SKILL.md",
       "skills/radius-report-issue/references/bug-report.md"
     ];
@@ -817,8 +818,10 @@ describe("P0-C built Radius extension artifact", () => {
         join(REPO_ROOT, "extensions", "radius").length + 1
       );
       if (
-        relative.replaceAll("\\", "/") ===
-        "skills/radius-app-bicep/scripts/show-radius-type.mjs"
+        [
+          "skills/radius-app-bicep/scripts/show-radius-type.mjs",
+          "skills/radius-app-bicep/scripts/prepare-ghcr-bicep.mjs"
+        ].includes(relative.replaceAll("\\", "/"))
       ) {
         continue;
       }
@@ -1583,62 +1586,77 @@ describe("P0-C built Radius extension artifact", () => {
     );
   });
 
-  it("updates a legacy Radius pin with the packaged resolver without changing published files", () => {
-    assertCurrentArtifact();
-    const workspace = mkdtempSync(join(tmpdir(), "radius-legacy-pin-"));
-    try {
-      const radiusDir = join(workspace, ".radius");
-      const staging = join(radiusDir, ".staging-legacy");
-      mkdirSync(staging, { recursive: true });
-      writeFileSync(
-        join(staging, "run.json"),
-        JSON.stringify({ baseline: {} })
-      );
-      const current = join(radiusDir, "bicepconfig.json");
-      const origin = join(radiusDir, "app.origin.json");
-      const config = JSON.stringify({
-        extensions: {
-          radius: "br:biceptypes.azurecr.io/radius:0.61",
-          customTypes: "./custom-types.tgz"
-        }
-      });
-      const originText = JSON.stringify({ skillVersion: "0.1.1" });
-      writeFileSync(current, config);
-      writeFileSync(origin, originText);
+  it.each([
+    [
+      "br:biceptypes.azurecr.io/radius:0.61",
+      "br:biceptypes.azurecr.io/radius:0.62"
+    ],
+    [
+      "br:ghcr.io/radius-project/bicep-types-radius:0.63",
+      "br:ghcr.io/radius-project/bicep-types-radius:0.64"
+    ]
+  ])(
+    "updates %s with the packaged resolver without changing published files",
+    (pinned, target) => {
+      assertCurrentArtifact();
+      const workspace = mkdtempSync(join(tmpdir(), "radius-legacy-pin-"));
+      try {
+        const radiusDir = join(workspace, ".radius");
+        const staging = join(radiusDir, ".staging-legacy");
+        mkdirSync(staging, { recursive: true });
+        writeFileSync(
+          join(staging, "run.json"),
+          JSON.stringify({ baseline: {} })
+        );
+        const current = join(radiusDir, "bicepconfig.json");
+        const origin = join(radiusDir, "app.origin.json");
+        const config = JSON.stringify({
+          extensions: {
+            radius: pinned,
+            customTypes: "./custom-types.tgz"
+          }
+        });
+        const originText = JSON.stringify({ skillVersion: "0.1.1" });
+        writeFileSync(current, config);
+        writeFileSync(origin, originText);
 
-      const result = spawnSync(
-        process.execPath,
-        [
-          "--input-type=module",
-          "--eval",
-          `import { pathToFileURL } from "node:url";
+        const result = spawnSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "--eval",
+            `import { pathToFileURL } from "node:url";
 const resolver = await import(pathToFileURL(process.argv[2]).href);
 await resolver.writeStagedBicepConfig(
-  process.argv[3], "br:biceptypes.azurecr.io/radius:0.62"
+  process.argv[3], ${JSON.stringify(target)}
 );`,
-          "packaged-resolver-test",
-          join(DIST_SKILL, "scripts", "show-radius-type.mjs"),
-          staging
-        ],
-        { cwd: workspace, encoding: "utf8", timeout: 10_000 }
-      );
+            "packaged-resolver-test",
+            join(DIST_SKILL, "scripts", "show-radius-type.mjs"),
+            staging
+          ],
+          { cwd: workspace, encoding: "utf8", timeout: 10_000 }
+        );
 
-      expect(result.status, result.stderr).toBe(0);
-      expect(
-        JSON.parse(readFileSync(join(staging, "bicepconfig.json"), "utf8"))
-      ).toEqual({
-        experimentalFeaturesEnabled: { extensibility: true },
-        extensions: {
-          radius: "br:biceptypes.azurecr.io/radius:0.62",
-          customTypes: "./custom-types.tgz"
-        }
-      });
-      expect(readFileSync(current, "utf8")).toBe(config);
-      expect(readFileSync(origin, "utf8")).toBe(originText);
-    } finally {
-      rmSync(workspace, { recursive: true, force: true });
+        expect(result.status, result.stderr).toBe(0);
+        expect(
+          JSON.parse(readFileSync(join(staging, "bicepconfig.json"), "utf8"))
+        ).toEqual({
+          experimentalFeaturesEnabled: {
+            extensibility: true,
+            ociEnabled: true
+          },
+          extensions: {
+            radius: target,
+            customTypes: "./custom-types.tgz"
+          }
+        });
+        expect(readFileSync(current, "utf8")).toBe(config);
+        expect(readFileSync(origin, "utf8")).toBe(originText);
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   it("packages the checker's secure-value remedies", () => {
     assertCurrentArtifact();
