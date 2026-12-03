@@ -1516,12 +1516,32 @@ test.describe("Radius Canvas in Chromium", () => {
     await page.keyboard.press("Enter");
     await expect(status).toContainText("dep-recovery-journey");
     await expect(confirm).toBeVisible();
+    await expect(status).toHaveCSS("margin-top", "8px");
+    const buttonStyle = (button: HTMLElement | SVGElement) => {
+      const style = getComputedStyle(button);
+      return [
+        style.backgroundColor,
+        style.color,
+        style.borderRadius,
+        style.padding,
+        style.fontWeight
+      ];
+    };
+    expect(await confirm.evaluate(buttonStyle)).toEqual(
+      await check.evaluate(buttonStyle)
+    );
+    await expect(check).toHaveCSS("outline-offset", "4px");
+    await expect(confirm).toHaveCSS("outline-width", "2px");
+    await expect(confirm).toHaveCSS("outline-offset", "2px");
     expect(
       (await new AxeBuilder({ page }).include("#admission-recovery").analyze())
         .violations
     ).toEqual([]);
     await page.keyboard.press("Tab");
     await expect(confirm).toBeFocused();
+    await expect(check).toHaveCSS("outline-width", "2px");
+    await expect(check).toHaveCSS("outline-offset", "2px");
+    await expect(confirm).toHaveCSS("outline-offset", "4px");
     await page.keyboard.press("Enter");
     await expect(status).toContainText("Reservation cleared");
     await expect(check).toBeFocused();

@@ -43,9 +43,15 @@ export const ABANDON_DEPLOYMENT_DIALOG_HTML = deploymentDialogHtml(
 // graph) so the two copies of the markup cannot drift apart.
 export const GRAPH_DIFF_SUBTITLE = `<p class="rad-lede" id="graph-diff-subtitle" style="margin:0 0 20px;">The application graph diff compares the application model between branches, allowing you to visualize changes in your application to reveal added, removed, or modified components. Use it to review the impact of a pull request before it is merged.</p>`;
 export const DEPLOYMENT_ADMISSION_RECOVERY_HTML = `
-<div id="admission-recovery" class="rad-inline" style="margin:0 0 14px;">
-  <button id="admission-recovery-check" class="rad-btn rad-btn--secondary" type="button">Check pending deployment operation</button>
+<div id="admission-recovery" style="margin:0 0 14px;">
+  <button id="admission-recovery-check" class="rad-btn rad-btn--primary" type="button">Check pending deployment operation</button>
   <p id="admission-recovery-status" role="status" aria-live="polite"></p>
-  <button id="admission-recovery-confirm" class="rad-btn rad-btn--secondary" type="button" aria-describedby="admission-recovery-status" hidden>Clear local reservation</button>
-  <style>#admission-recovery-confirm[hidden] { display:none; }</style>
+  <button id="admission-recovery-confirm" class="rad-btn rad-btn--primary" type="button" aria-describedby="admission-recovery-status" hidden>Clear local reservation</button>
+  <style>
+    #admission-recovery-status:not(:empty) { margin:8px 0 0; }
+    #admission-recovery-confirm { margin-top:8px; }
+    #admission-recovery-confirm[hidden] { display:none; }
+    #admission-recovery .rad-btn { outline:2px solid var(--rad-text); outline-offset:2px; }
+    #admission-recovery .rad-btn:focus-visible { outline-color:var(--rad-link); outline-offset:4px; }
+  </style>
 </div>`;
