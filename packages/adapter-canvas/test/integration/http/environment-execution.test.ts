@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
 import { createProductionGitHubAccountContext } from "../../../src/runtime/production-github-account-context.js";
 import { createEnvironmentAccountContext } from "../../../src/runtime/environment-account-context.js";
@@ -1100,6 +1100,10 @@ describe("production environment owner HTTP binding", () => {
       await restoreAwsSetup(runtime, aws);
     }
   });
+
+  // The AWS rollback tests below wait up to 15 seconds per step. Their longer
+  // test timeouts let a stalled step fail in its wait, with evidence, and clean
+  // up inside the test.
   it("rolls back what an AWS setup created, under the lock, then its GitHub environment", async () => {
     const roleArn = "arn:aws:iam::123456789012:role/radius-deploy-fixture-app";
     const aws = await fakeAwsOnPath({
@@ -1214,9 +1218,14 @@ describe("production environment owner HTTP binding", () => {
         }
       });
       expect(response.status).toBe(202);
-      await vi.waitFor(() => expect(op.endedAt).toBeTruthy(), {
-        timeout: 15000
-      });
+      await waitForWithEvidence(
+        () => expect(op.endedAt).toBeTruthy(),
+        async () => ({
+          awsCalls: await aws.calls(),
+          state: op.state,
+          cleanup: op.setupArtifacts.cleanup
+        })
+      );
 
       expect(op.terminal).toMatchObject({ reason: "rollback-complete" });
       const calls = await aws.calls();
@@ -1250,7 +1259,7 @@ describe("production environment owner HTTP binding", () => {
       await runtime.stopServer("aws-rollback", true);
       await aws.restore();
     }
-  });
+  }, 60_000);
 
   it("keeps an AWS role whose policy rollback could not delete, then removes both on Retry deletion", async () => {
     const roleArn = "arn:aws:iam::123456789012:role/radius-deploy-fixture-app";
@@ -1346,14 +1355,21 @@ describe("production environment owner HTTP binding", () => {
         });
       };
 
+      const evidence = async () => ({
+        awsCalls: await aws.calls(),
+        state: op.state,
+        cleanup: op.setupArtifacts.cleanup,
+        pendingOperationIds: owner.pendingOperationIds()
+      });
+
       expect((await post("rollback")).status).toBe(202);
-      await vi.waitFor(
+      await waitForWithEvidence(
         () =>
           expect(op.setupArtifacts.cleanup).toMatchObject({
             attempts: 1,
             state: "succeeded_with_warnings"
           }),
-        { timeout: 15000 }
+        evidence
       );
       expect(op.state).toBe("failed_partial");
       expect(op.failure?.code).toBe("setup-cleanup-incomplete");
@@ -1369,21 +1385,22 @@ describe("production environment owner HTTP binding", () => {
         (await aws.calls()).some((call) => call.startsWith("iam delete-role "))
       ).toBe(false);
 
-      await vi.waitFor(() => expect(owner.pendingOperationIds()).toEqual([]), {
-        timeout: 15000
-      });
+      await waitForWithEvidence(
+        () => expect(owner.pendingOperationIds()).toEqual([]),
+        evidence
+      );
       await aws.restore();
       aws = await fakeAwsOnPath(answers({ stdout: "" }));
       expect((await post("retry-cleanup")).status).toBe(202);
       // The ledger records each removal as AWS answers it, before the lock
       // is released, so wait for the whole retry to finish.
-      await vi.waitFor(
+      await waitForWithEvidence(
         () =>
           expect(op.setupArtifacts.cleanup).toMatchObject({
             attempts: 2,
             state: "succeeded"
           }),
-        { timeout: 15000 }
+        evidence
       );
       expect(op.setupArtifacts.awsRole.state).toBe("deleted");
       expect(op.setupArtifacts.awsRolePolicies[0].state).toBe("deleted");
@@ -1398,7 +1415,7 @@ describe("production environment owner HTTP binding", () => {
       await runtime.stopServer("aws-retry", true);
       await aws.restore();
     }
-  });
+  }, 60_000);
 
   it.each([
     ["before any AWS change", 1],
@@ -2851,22 +2868,59 @@ async function fakeAwsOnPath(
   process.env.PATH = `${fakeBin}${path.delimiter}${originalPath ?? ""}`;
   process.env.PATHEXT = ".COM;.EXE;.BAT;.CMD";
   process.env.FAKE_AWS_LOG = log;
+  let restored = false;
+  const restore = async () => {
+    if (restored) return;
+    restored = true;
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    if (originalPathExt === undefined) delete process.env.PATHEXT;
+    else process.env.PATHEXT = originalPathExt;
+    if (originalLog === undefined) delete process.env.FAKE_AWS_LOG;
+    else process.env.FAKE_AWS_LOG = originalLog;
+    // Windows can briefly keep a lock on aws.cmd after the process exits.
+    await fs.rm(fakeBin, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100
+    });
+  };
+  // A timed-out test keeps running while Vitest starts the next one. Restoring
+  // when the test ends stops its late `finally` from undoing the next test's
+  // PATH.
+  onTestFinished(restore);
   return {
     calls: async () =>
       (await fs.readFile(log, "utf8"))
         .split(/\r?\n/)
         .filter(Boolean)
         .map((line) => line.trim()),
-    restore: async () => {
-      if (originalPath === undefined) delete process.env.PATH;
-      else process.env.PATH = originalPath;
-      if (originalPathExt === undefined) delete process.env.PATHEXT;
-      else process.env.PATHEXT = originalPathExt;
-      if (originalLog === undefined) delete process.env.FAKE_AWS_LOG;
-      else process.env.FAKE_AWS_LOG = originalLog;
-      await fs.rm(fakeBin, { recursive: true, force: true });
-    }
+    restore
   };
+}
+
+/**
+ * Like `vi.waitFor`, but a timeout also reports `evidence()`, such as the AWS
+ * calls made so far, so a stalled rollback shows where it stopped.
+ */
+async function waitForWithEvidence(
+  assertion: () => void,
+  evidence: () => Promise<unknown>,
+  timeout = 15000
+): Promise<void> {
+  try {
+    await vi.waitFor(assertion, { timeout });
+  } catch (error) {
+    const detail = await evidence().catch(
+      (reason: unknown) => `unavailable: ${String(reason)}`
+    );
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `${message}\nEvidence: ${JSON.stringify(detail, null, 2)}`,
+      { cause: error }
+    );
+  }
 }
 
 // A canvas runtime with the AWS switch on whose GitHub account answers the

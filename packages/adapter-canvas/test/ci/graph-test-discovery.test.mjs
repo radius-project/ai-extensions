@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { parse } from "yaml";
+import reliabilityConfig from "../../vitest.reliability.config.ts";
 
 const execFileAsync = promisify(execFile);
 // A nested Vitest process loads every project config. On a loaded machine that
@@ -101,5 +102,32 @@ describe("shared graph test discovery", () => {
     );
     expect(install).toBeGreaterThan(-1);
     expect(run).toBeGreaterThan(install);
+  });
+
+  it("uploads the reliability report even when the reliability run fails", () => {
+    const workflow = parse(
+      readFileSync(
+        join(repoRoot, ".github", "workflows", "canvas-reliability.yml"),
+        "utf8"
+      )
+    );
+    const steps = workflow.jobs.resilience.steps;
+    const run = steps.findIndex(
+      (step) => step.run === "pnpm run test:reliability"
+    );
+    const upload = steps.findIndex(
+      (step) => step.name === "Upload reliability test report"
+    );
+    const reportFile = join(
+      "packages",
+      "adapter-canvas",
+      reliabilityConfig.test.outputFile.json
+    );
+    expect(upload).toBeGreaterThan(run);
+    expect(steps[upload]).toMatchObject({
+      if: "always()",
+      with: { path: dirname(reportFile).replaceAll("\\", "/") }
+    });
+    expect(steps[upload].uses).toMatch(/^actions\/upload-artifact@/);
   });
 });
