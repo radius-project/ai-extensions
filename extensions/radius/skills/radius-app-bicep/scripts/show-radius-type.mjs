@@ -18,6 +18,7 @@ import {
   spawnRad
 } from "../../../../../packages/adapter-shared/src/rad-process.mjs";
 import {
+  RADIUS_EXTENSION_REGISTRY,
   isRadiusEdgeRelease,
   isRadiusPullRequestRelease,
   radiusEdgeAuthorizationError,
@@ -259,8 +260,8 @@ function savedRadiusVersion(radiusDir) {
 }
 
 // Decides what to do with a configured Radius pin that differs from the one the
-// managed CLI needs. Returns true when the pin may move to the CLI's, and throws
-// when it may not.
+// managed CLI needs. Keep an equivalent release pin, move an older one, and
+// throw on conflicts.
 //
 // Modeling owns release pins from the Radius registry, including legacy pins
 // whose origin record has no saved version. A pin NEWER than the CLI is never
@@ -275,13 +276,14 @@ function mayMoveRadiusPin(configured, extension, saved, source) {
       `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${extension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
     );
   }
-  if (order !== null && order < 0) return true;
-  // An edge pin has no order and still needs the saved origin record before
-  // it can move to a release. An edge CLI never replaces a released pin.
+  if (order !== null) return order < 0;
+  // Rolling pins need matching provenance, even for the ACR-to-GHCR rename.
   if (
-    pinVersion === "latest" &&
-    saved === "latest" &&
-    compareRadiusVersions(cliVersion, cliVersion) !== null
+    (pinVersion === "edge" || pinVersion === "latest") &&
+    saved === pinVersion &&
+    (compareRadiusVersions(cliVersion, cliVersion) !== null ||
+      (configured === `${RADIUS_EXTENSION_REGISTRY}:latest` &&
+        extension === radiusExtensionRefForRelease("edge")))
   ) {
     return true;
   }
@@ -342,7 +344,8 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
     ...config,
     experimentalFeaturesEnabled: {
       ...experimentalFeaturesEnabled,
-      extensibility: true
+      extensibility: true,
+      ociEnabled: true
     },
     extensions: {
       ...extensions,

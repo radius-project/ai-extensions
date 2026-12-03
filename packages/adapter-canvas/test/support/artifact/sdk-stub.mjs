@@ -36,6 +36,7 @@ const REQUIRED_SKILL_FILES = [
   "scripts/promote-app-model.mjs",
   "scripts/validate-bicep.mjs",
   "scripts/bicep-security-rules.mjs",
+  "scripts/prepare-ghcr-bicep.mjs",
   "scripts/write-app-origin.mjs",
   "references/source-code-references.md"
 ];
