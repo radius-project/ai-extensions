@@ -16,6 +16,8 @@ import { createJourneyWorld } from "../../support/aws/journey-scenario.js";
 import {
   readAwsEnvironment,
   readRecipeDatabases,
+  readSecretNames,
+  recipeSecretSelector,
   resolveAwsJourneyConfig,
   type AwsEnvironmentExpectation
 } from "./aws-environment-journey.js";
@@ -88,7 +90,8 @@ describe("readAwsEnvironment", () => {
     repository: REPO,
     deployRoleArn: ROLE_ARN,
     cluster: MAIN,
-    namespace: "default"
+    namespace: "default",
+    trustSubjects: [`repo:${REPO}:environment:${NAME}`]
   };
   const SUBJECT = `repo:${REPO}:environment:${NAME}`;
 
@@ -155,9 +158,78 @@ describe("readAwsEnvironment", () => {
         variables({ AWS_TRUST_SUBJECTS: JSON.stringify([SUBJECT, other]) })
       ).problems
     ).toEqual([
-      `GitHub environment ${NAME} records trust subject ${other}, which isn't scoped to it.`
+      `GitHub environment ${NAME} records trust subject ${other}, which isn't one this repository's environment presents.`
     ]);
   });
+
+  it("refuses a subject of another repository for the same environment, next to the right one", () => {
+    const foreign = `repo:someone/else:environment:${NAME}`;
+    const { live, problems } = readAwsEnvironment(
+      EXPECTED,
+      variables({ AWS_TRUST_SUBJECTS: JSON.stringify([SUBJECT, foreign]) })
+    );
+    expect(problems).toEqual([
+      `GitHub environment ${NAME} records trust subject ${foreign}, which isn't one this repository's environment presents.`
+    ]);
+    // The footprint check is held to the expected subjects, not the recorded.
+    expect(live.trustSubjects).toEqual([SUBJECT]);
+  });
+
+  it("names an expected subject the environment doesn't record", () => {
+    const immutable = `repo:owner@1/repo@${REPO_ID}:environment:${NAME}`;
+    expect(
+      readAwsEnvironment(
+        { ...EXPECTED, trustSubjects: [SUBJECT, immutable] },
+        variables()
+      ).problems
+    ).toEqual([
+      `GitHub environment ${NAME} doesn't record trust subject ${immutable}.`
+    ]);
+  });
+});
+
+describe("readSecretNames", () => {
+  // What the pinned kube-recipes/secrets recipe renders: named after the
+  // resource, labelled `resource` and `app`, with no radapp.io labels.
+  const secret = (name: string) => ({
+    kind: "Secret",
+    metadata: {
+      name,
+      namespace: "default",
+      labels: { resource: name, app: "cloud-e2e" }
+    }
+  });
+
+  it("selects the recipe's Secrets by their app label", () => {
+    expect(recipeSecretSelector("cloud-e2e")).toBe("app=cloud-e2e");
+  });
+
+  it("names each Secret, sorted, and reads an empty listing as none left", () => {
+    expect(
+      readSecretNames({
+        items: [
+          secret("cloud-e2e-mysql-client"),
+          secret("cloud-e2e-late-write")
+        ]
+      })
+    ).toEqual(["cloud-e2e-late-write", "cloud-e2e-mysql-client"]);
+    expect(readSecretNames({ kind: "List", items: [] })).toEqual([]);
+  });
+
+  it.each([
+    ["no items array", {}, 'carried no "items" array'],
+    ["a non-object listing", null, 'carried no "items" array'],
+    [
+      "an entry with no name",
+      { items: [{ metadata: {} }] },
+      "index 0 with no name"
+    ]
+  ])(
+    "refuses %s, so it can't read as no Secrets left",
+    (_label, payload, message) => {
+      expect(() => readSecretNames(payload)).toThrow(message);
+    }
+  );
 });
 
 describe("readRecipeDatabases", () => {

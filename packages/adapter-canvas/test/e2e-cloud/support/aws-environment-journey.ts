@@ -24,10 +24,7 @@ import {
   text,
   type AwsJourneyPorts
 } from "./aws-journey-support.js";
-import {
-  environmentSubjectSuffix,
-  REQUIRED_DEFAULT_BRANCH_WORKFLOWS
-} from "./create-environment-journey.js";
+import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
 import {
   AWS_ENVIRONMENT_NAME_PREFIX,
   FIXTURE_APPLICATION_NAME,
@@ -116,13 +113,19 @@ export interface AwsEnvironmentExpectation {
   readonly cluster: AwsCleanupCluster;
   // The namespace picked in the form.
   readonly namespace: string;
+  /**
+   * The subjects the deploy role must trust for this environment, derived
+   * from the repository's identity and OIDC settings rather than from what
+   * the product recorded.
+   */
+  readonly trustSubjects: readonly string[];
 }
 
 /**
  * The environment the product created, as its GitHub variables describe it,
  * and everything in them that differs from what the form asked for. The
- * trust subjects come from the variables, so the footprint check then proves
- * the deploy role trusts exactly those.
+ * recorded trust subjects must be exactly the expected ones, and the
+ * footprint check then proves the deploy role trusts exactly those.
  */
 export function readAwsEnvironment(
   expected: AwsEnvironmentExpectation,
@@ -150,26 +153,70 @@ export function readAwsEnvironment(
     "RADIUS_STATE_REGISTRY",
     stateRegistryForEnvironment(expected.repository, expected.name)
   );
-  const trustSubjects = parseTrustSubjects(variables.get("AWS_TRUST_SUBJECTS"));
-  const suffix = `:${environmentSubjectSuffix(expected.name)}`;
-  if (trustSubjects.length === 0)
+  const recorded = parseTrustSubjects(variables.get("AWS_TRUST_SUBJECTS"));
+  if (recorded.length === 0)
     problems.push(
       `GitHub environment ${expected.name} has no AWS_TRUST_SUBJECTS, so its removal can't tell which subjects it added.`
     );
-  for (const subject of trustSubjects)
-    if (!subject.toLowerCase().endsWith(suffix.toLowerCase()))
+  for (const subject of recorded)
+    if (!expected.trustSubjects.includes(subject))
       problems.push(
-        `GitHub environment ${expected.name} records trust subject ${subject}, which isn't scoped to it.`
+        `GitHub environment ${expected.name} records trust subject ${subject}, which isn't one this repository's environment presents.`
       );
+  if (recorded.length > 0)
+    for (const subject of expected.trustSubjects)
+      if (!recorded.includes(subject))
+        problems.push(
+          `GitHub environment ${expected.name} doesn't record trust subject ${subject}.`
+        );
   return {
     live: {
       name: expected.name,
       region: expected.cluster.region,
       cluster: expected.cluster.name,
-      trustSubjects
+      trustSubjects: [...expected.trustSubjects]
     },
     problems
   };
+}
+
+export interface AwsSecretKubernetes {
+  // `kubectl get secrets --namespace <namespace> --selector <selector> -o json`.
+  listSecrets(
+    cluster: AwsCleanupCluster,
+    namespace: string,
+    selector: string
+  ): Promise<unknown>;
+}
+
+/**
+ * The selector for the Secrets the `Radius.Security/secrets` recipe renders
+ * for `application`. The recipe labels them `app` and `resource`, not with
+ * the `radapp.io` labels Radius's own workloads carry, so the label reads
+ * the cleanup uses don't see them.
+ */
+export function recipeSecretSelector(application: string): string {
+  return `app=${application}`;
+}
+
+/**
+ * The names in a `kubectl get secrets -o json` listing, sorted. A listing
+ * without an items array throws, so it can't read as "no Secrets left".
+ */
+export function readSecretNames(payload: unknown): string[] {
+  const items = asRecord(payload)?.items;
+  if (!Array.isArray(items))
+    throw new Error('kubectl get secrets carried no "items" array.');
+  return items
+    .map((item, index) => {
+      const name = text(asRecord(asRecord(item)?.metadata)?.name);
+      if (!name)
+        throw new Error(
+          `kubectl get secrets carried an entry at index ${index} with no name.`
+        );
+      return name;
+    })
+    .sort();
 }
 
 export interface RecipeDatabase {

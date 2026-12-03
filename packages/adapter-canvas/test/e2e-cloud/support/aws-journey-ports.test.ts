@@ -104,6 +104,18 @@ describe("createKubectlJourneyKubernetes", () => {
     ]);
   });
 
+  it("lists a namespace's Secrets by selector", async () => {
+    const { calls, port } = harness((command) =>
+      command === "kubectl" ? { stdout: '{"items":[]}' } : {}
+    );
+    expect(await port.listSecrets(MAIN, "default", "app=cloud-e2e")).toEqual({
+      items: []
+    });
+    expect(calls.slice(1)).toEqual([
+      `kubectl --kubeconfig ${MAIN_CONFIG} get secrets --namespace default --selector app=cloud-e2e --output json --request-timeout=60s`
+    ]);
+  });
+
   it("throws what kubectl said, or that it didn't answer JSON", async () => {
     const failing = harness((command) =>
       command === "kubectl" ? KUBECTL_NOT_FOUND : {}

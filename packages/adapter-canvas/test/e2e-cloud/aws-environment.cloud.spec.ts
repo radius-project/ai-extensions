@@ -70,6 +70,8 @@ import {
   AWS_REQUIRED_LIFECYCLE_WORKFLOWS,
   readAwsEnvironment,
   readRecipeDatabases,
+  readSecretNames,
+  recipeSecretSelector,
   resolveAwsJourneyConfig,
   type AwsJourneyConfig,
   type RecipeDatabase
@@ -106,6 +108,7 @@ import {
   type CloudCanvasSession
 } from "./support/cloud-canvas-test.js";
 import {
+  beginTrackedDispatch,
   createWorkflowRunLedger,
   deleteDeploymentThroughCanvas,
   deleteEnvironmentThroughCanvas,
@@ -131,10 +134,13 @@ import {
   describeWorkflowPublication,
   environmentVariablesApiPath,
   evaluateCloudJourneyGate,
+  expectedFederatedCredentialSubjects,
   readEnvironmentVariables,
   readOperationHttpResponse,
   readOperationId,
   readOperationSnapshot,
+  readOidcSubjectCustomization,
+  readRepositoryIdentity,
   readWorkflowDirectory,
   runCleanupSteps,
   selectFallbackBranches,
@@ -156,6 +162,7 @@ import { classifyGitHubEnvironmentProbe } from "./support/environment-edge-cases
 import {
   describeUnprovisionedFixtureRepository,
   FIXTURE_APPLICATION_NAME,
+  FIXTURE_AWS_SECRET_NAMES,
   FIXTURE_KUBERNETES_NAMESPACE,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
   isContinuousIntegration,
@@ -457,6 +464,37 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     });
   }
 
+  // From GitHub's subject format and the fixture's own identity and OIDC
+  // settings, never from what the product derived, so a product that trusts
+  // the wrong repository can't agree with itself.
+  async function expectedTrustSubjects(
+    environmentName: string
+  ): Promise<readonly string[]> {
+    const { cloud } = requireRun();
+    const identity = readRepositoryIdentity(
+      await runGhJson(
+        ports.commands,
+        ["api", `repos/${cloud.repository}`],
+        `gh api repos/${cloud.repository}`
+      )
+    );
+    const subjects = expectedFederatedCredentialSubjects({
+      fullName: cloud.repository,
+      ownerId: identity.ownerId,
+      repoId: identity.repoId,
+      environmentName,
+      customization: readOidcSubjectCustomization(
+        await runGhJson(
+          ports.commands,
+          ["api", `repos/${cloud.repository}/actions/oidc/customization/sub`],
+          "gh api the repository's OIDC subject customization"
+        )
+      )
+    });
+    if (!subjects.supported) throw new Error(subjects.reason);
+    return subjects.required;
+  }
+
   async function createEnvironment(
     cloudCanvas: CloudCanvas,
     index: 0 | 1,
@@ -507,7 +545,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           repository: cloud.repository,
           deployRoleArn: cloud.deployRoleArn,
           cluster,
-          namespace: FIXTURE_KUBERNETES_NAMESPACE
+          namespace: FIXTURE_KUBERNETES_NAMESPACE,
+          trustSubjects: await expectedTrustSubjects(environmentName)
         },
         readEnvironmentVariables(
           await runGhJson(
@@ -601,6 +640,17 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     );
     expect(application).toBe(FIXTURE_APPLICATION_NAME);
     return application;
+  }
+
+  // The Secrets the app's `Radius.Security/secrets` resources render.
+  async function readAppSecrets(cluster: AwsCleanupCluster) {
+    return readSecretNames(
+      await kubernetes.listSecrets(
+        cluster,
+        FIXTURE_KUBERNETES_NAMESPACE,
+        recipeSecretSelector(FIXTURE_APPLICATION_NAME)
+      )
+    );
   }
 
   async function readWorkloads(cluster: AwsCleanupCluster) {
@@ -863,6 +913,12 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
             );
           });
 
+        // The delete stage proves these go, so first prove the read finds
+        // them: the recipe's own labels select them, not Radius's.
+        expect(await readAppSecrets(main)).toEqual([
+          ...FIXTURE_AWS_SECRET_NAMES
+        ]);
+
         const identity = await checkAwsPodIdentity(
           awsPorts,
           {
@@ -1019,6 +1075,14 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       workloads,
       describeProblems("The app delete left workloads on EKS:", workloads)
     ).toEqual([]);
+    const secrets = await settle(
+      async () => (await readAppSecrets(main)).map((name) => `Secret ${name}`),
+      2 * MINUTE_MS
+    );
+    expect(
+      secrets,
+      describeProblems("The app delete left Secrets on EKS:", secrets)
+    ).toEqual([]);
   });
 
   test("deletes the second environment, and the main one still verifies and is allowed only its region", async ({
@@ -1059,7 +1123,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       cloud.repository,
       VERIFY_WORKFLOW
     );
-    runs.untracked = true;
+    const dispatch = beginTrackedDispatch(runs);
     expectSuccess(
       await ports.commands.runGh([
         "workflow",
@@ -1074,14 +1138,14 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       ]),
       `gh workflow run ${VERIFY_WORKFLOW}`
     );
-    const runId = await discoverNewWorkflowRunId(
-      ports.commands,
-      cloud.repository,
-      VERIFY_WORKFLOW,
-      before
+    const runId = await dispatch.track(() =>
+      discoverNewWorkflowRunId(
+        ports.commands,
+        cloud.repository,
+        VERIFY_WORKFLOW,
+        before
+      )
     );
-    runs.owned.add(runId);
-    runs.untracked = false;
     const view = async () =>
       (await runGhJson(
         ports.commands,

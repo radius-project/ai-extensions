@@ -36,6 +36,15 @@ export const FIXTURE_AWS_BASELINE_SHA =
  * branch also keeps the failed-deploy commits for the stage #1301 put on hold.
  */
 export const FIXTURE_AWS_BASELINES_BRANCH = "baselines/aws";
+/**
+ * The Kubernetes Secrets the AWS baseline's `Radius.Security/secrets`
+ * resources render: the client's database password and the late write.
+ * The pinned recipe names each after its resource.
+ */
+export const FIXTURE_AWS_SECRET_NAMES = [
+  "cloud-e2e-late-write",
+  "cloud-e2e-mysql-client"
+] as const;
 
 /** `owner/name`, the form both `gh` and the product's OIDC lookup use. */
 export const FIXTURE_REPOSITORY = `${FIXTURE_REPO_OWNER}/${FIXTURE_REPO_NAME}`;

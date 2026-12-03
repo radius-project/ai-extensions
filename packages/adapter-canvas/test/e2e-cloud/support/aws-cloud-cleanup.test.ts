@@ -1858,6 +1858,17 @@ describe("findAwsLeftovers", () => {
       });
     });
 
+    it("names an unlabelled ServiceAccount other than default", async () => {
+      const s = createCleanupScenario();
+      s.kube.addWorkload(MAIN_KEY, workload("ServiceAccount", "default"));
+      s.kube.addWorkload(MAIN_KEY, workload("ServiceAccount", "left"));
+      expect(
+        (await runVerify(s, { ownedNamespace: NAMESPACE })).findings
+      ).toEqual([
+        `namespace ${NAMESPACE} on cluster ${MAIN.name}, which still holds ServiceAccount/left`
+      ]);
+    });
+
     it("names any other namespace the check reads", async () => {
       const s = createCleanupScenario();
       s.kube.addNamespace(MAIN_KEY, NAMESPACE);

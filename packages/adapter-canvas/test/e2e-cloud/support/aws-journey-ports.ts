@@ -5,6 +5,7 @@ import type {
   CommandRunner
 } from "./aws-cloud-cleanup-ports.js";
 import type { AwsProbeKubernetes } from "./aws-connection-probe.js";
+import type { AwsSecretKubernetes } from "./aws-environment-journey.js";
 import type { AwsNodeKubernetes } from "./aws-node-groups.js";
 
 // The journey's Kubernetes port over `kubectl`: the nodes the node groups
@@ -33,7 +34,7 @@ function json(result: CommandResult, what: string): unknown {
 
 export function createKubectlJourneyKubernetes(
   options: KubectlJourneyOptions
-): AwsNodeKubernetes & AwsProbeKubernetes {
+): AwsNodeKubernetes & AwsProbeKubernetes & AwsSecretKubernetes {
   const configs = new Map<string, Promise<string>>();
 
   function kubeconfig(cluster: AwsCleanupCluster): Promise<string> {
@@ -137,6 +138,22 @@ export function createKubectlJourneyKubernetes(
           namespace
         ])
       ).stdout;
+    },
+
+    async listSecrets(cluster, namespace, selector) {
+      return json(
+        await kubectl(cluster, `Listing Secrets in ${namespace}`, [
+          "get",
+          "secrets",
+          "--namespace",
+          namespace,
+          "--selector",
+          selector,
+          "--output",
+          "json"
+        ]),
+        "kubectl get secrets"
+      );
     },
 
     async deleteJob(cluster, namespace, job) {

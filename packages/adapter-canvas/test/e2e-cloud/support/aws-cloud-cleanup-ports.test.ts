@@ -766,14 +766,14 @@ describe("createKubectlCleanupKubernetes", () => {
     ]);
   });
 
-  it("reads everything in one namespace, whatever its labels, including replicasets and pods", async () => {
+  it("reads everything in one namespace, whatever its labels, including serviceaccounts, replicasets, and pods", async () => {
     const { port, calls } = kubectl({ "kubectl get": OK({ items: [] }) });
     expect(await port.listNamespaceWorkloads(CLUSTER, "ns")).toEqual({
       items: []
     });
     expect(calls[1].slice(3)).toEqual([
       "get",
-      "deployments,statefulsets,daemonsets,services,horizontalpodautoscalers,jobs,replicasets,pods",
+      "deployments,statefulsets,daemonsets,services,horizontalpodautoscalers,jobs,serviceaccounts,replicasets,pods",
       "--namespace",
       "ns",
       "--request-timeout=60s",

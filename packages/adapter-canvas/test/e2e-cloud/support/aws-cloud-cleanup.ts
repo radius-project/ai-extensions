@@ -1530,12 +1530,15 @@ export async function deleteOwnedNamespace(
   return deleted;
 }
 
-// Every object a namespace listing returned, as `kind/name`.
+// Every object a namespace listing returned, as `kind/name`, but the
+// `default` ServiceAccount Kubernetes makes in every namespace.
 function namespaceContents(payload: unknown): string[] {
-  return requireList(payload, "items", "kubectl get -n").map((entry) => {
-    const item = asRecord(entry);
-    return `${text(item?.kind)}/${text(asRecord(item?.metadata)?.name)}`;
-  });
+  return requireList(payload, "items", "kubectl get -n")
+    .map((entry) => {
+      const item = asRecord(entry);
+      return `${text(item?.kind)}/${text(asRecord(item?.metadata)?.name)}`;
+    })
+    .filter((item) => item !== "ServiceAccount/default");
 }
 
 export interface AppRole extends AppRoleCandidate {

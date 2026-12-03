@@ -514,11 +514,9 @@ export function createGhCleanupGitHub(
 const WORKLOAD_KINDS = RADIUS_CLEANUP_KINDS.join(",");
 
 // Everything that can be left in the fixture-owned namespace, labelled or not.
-// ServiceAccounts are left out: every namespace holds an unlabelled `default`,
-// and the label read still finds one Radius made.
-export const NAMESPACE_CONTENT_KINDS = RADIUS_CLEANUP_KINDS.filter(
-  (kind) => kind !== "serviceaccounts"
-).join(",");
+// Every namespace holds an unlabelled `default` ServiceAccount, which the
+// leftover check ignores; any other ServiceAccount is a leftover.
+export const NAMESPACE_CONTENT_KINDS = WORKLOAD_KINDS;
 
 export interface KubectlCleanupOptions {
   run: CommandRunner;

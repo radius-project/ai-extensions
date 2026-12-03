@@ -64,22 +64,33 @@ export function createWorkflowRunLedger(): WorkflowRunLedger {
   return { owned: new Set(), untracked: false };
 }
 
-/** Records the run `find` names, or marks the dispatch untracked. */
-async function trackRun(
+/** One dispatch whose workflow run the ledger doesn't own yet. */
+export interface TrackedDispatch {
+  /** Records the run `find` names. A failure leaves the dispatch untracked. */
+  track(find: () => string | Promise<string>): Promise<string>;
+}
+
+/**
+ * Marks the ledger untracked before a dispatch, so a failure anywhere after
+ * the click, before the run is found, keeps the fixture's state and lease.
+ * Naming the run restores the mark as it was, so a dispatch an earlier stage
+ * never found stays untracked.
+ */
+export function beginTrackedDispatch(
   runs: WorkflowRunLedger,
-  stageRunIds: Set<string> | undefined,
-  find: () => string | Promise<string>
-): Promise<string> {
-  try {
-    const runId = await find();
-    runs.owned.add(runId);
-    stageRunIds?.add(runId);
-    runs.untracked = false;
-    return runId;
-  } catch (error) {
-    runs.untracked = true;
-    throw error;
-  }
+  stageRunIds?: Set<string>
+): TrackedDispatch {
+  const earlier = runs.untracked;
+  runs.untracked = true;
+  return {
+    async track(find) {
+      const runId = await find();
+      runs.owned.add(runId);
+      stageRunIds?.add(runId);
+      runs.untracked = earlier;
+      return runId;
+    }
+  };
 }
 
 /** Runs `gh` and parses its JSON output. */
@@ -307,7 +318,7 @@ export async function deployThroughCanvas(
   );
   const deployButton = page.locator("#deploy-now-btn:not([disabled])");
   await expect(deployButton).toHaveText("Deploy");
-  runs.untracked = true;
+  const dispatch = beginTrackedDispatch(runs, stageRunIds);
   observer.record("dispatch", { workflow: "deploy", action: "click" });
   await deployButton.click();
   const response = await deployResponse;
@@ -322,7 +333,7 @@ export async function deployThroughCanvas(
       await readCanvasJson(page, "/api/deploy-status")
     );
     if (current.runUrl)
-      await trackRun(runs, stageRunIds, () =>
+      await dispatch.track(() =>
         requireWorkflowRunId(current.runUrl, input.repository)
       );
     return current;
@@ -336,7 +347,7 @@ export async function deployThroughCanvas(
     .toBe(true);
   const finished = await trackedSnapshot();
   observer.record("operation", finished);
-  await trackRun(runs, undefined, () =>
+  await dispatch.track(() =>
     requireWorkflowRunId(finished.runUrl, input.repository)
   );
   return finished;
@@ -421,14 +432,12 @@ export async function deleteDeploymentThroughCanvas(
       new URL(response.url()).pathname === "/api/delete-deployment" &&
       response.request().method() === "POST"
   );
-  runs.untracked = true;
+  const dispatch = beginTrackedDispatch(runs);
   await page.locator("#del-confirm-btn").click();
   const response = await deleteResponse;
   const payload = (await response.json()) as unknown;
   expect(response.ok()).toBe(true);
-  await trackRun(
-    runs,
-    undefined,
+  await dispatch.track(
     async () =>
       readOptionalDispatchedWorkflowRunId(payload, repository) ??
       (await discoverNewWorkflowRunId(
@@ -497,7 +506,7 @@ export async function deleteEnvironmentThroughCanvas(
       response.request().method() === "POST"
   );
   const runsBefore = await observer.listRunIds(DELETE_ENVIRONMENT_WORKFLOW);
-  runs.untracked = true;
+  const dispatch = beginTrackedDispatch(runs, input.stageRunIds);
   observer.record("dispatch", {
     workflow: DELETE_ENVIRONMENT_WORKFLOW,
     action: "confirm",
@@ -525,7 +534,7 @@ export async function deleteEnvironmentThroughCanvas(
     await waitForTerminalOperation(page, operationId, input.operationTimeoutMs)
   );
   observer.record("operation", finished);
-  await trackRun(runs, input.stageRunIds, () =>
+  await dispatch.track(() =>
     discoverNewWorkflowRunId(
       input.commands,
       input.repository,
