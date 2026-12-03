@@ -136,6 +136,15 @@ export default defineConfig({
     ],
     environment: "node",
     testTimeout: 15_000,
+    // Every test's result and duration, not only the failing files the default
+    // reporter lists. The Canvas Reliability workflow uploads it, so a timeout
+    // can be compared with the same test's passing runs. Naming reporters drops
+    // Vitest's automatic GitHub Actions annotations, so keep them explicitly.
+    reporters:
+      process.env.GITHUB_ACTIONS === "true" ?
+        ["default", "github-actions", "json"]
+      : ["default", "json"],
+    outputFile: { json: "reliability-report/vitest.json" },
     projects: [
       {
         extends: true,

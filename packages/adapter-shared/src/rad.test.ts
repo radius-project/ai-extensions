@@ -68,16 +68,25 @@ const isolatedHome = vi.hoisted(() => {
   return { home, previous };
 });
 
+// Tests run a copy of node.exe from the managed bin directory, and Windows can
+// briefly keep it locked after the process exits.
+const WINDOWS_LOCKED_REMOVAL = {
+  recursive: true,
+  force: true,
+  maxRetries: 10,
+  retryDelay: 100
+};
+
 afterAll(() => {
   for (const [key, value] of Object.entries(isolatedHome.previous)) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
   }
-  fs.rmSync(isolatedHome.home, { recursive: true, force: true });
+  fs.rmSync(isolatedHome.home, WINDOWS_LOCKED_REMOVAL);
 });
 
 function resetManagedBin(): void {
-  fs.rmSync(path.dirname(MANAGED_RAD_PATH), { recursive: true, force: true });
+  fs.rmSync(path.dirname(MANAGED_RAD_PATH), WINDOWS_LOCKED_REMOVAL);
 }
 
 function writeManagedBicepStub(bicepPath: string = MANAGED_BICEP_PATH): void {
