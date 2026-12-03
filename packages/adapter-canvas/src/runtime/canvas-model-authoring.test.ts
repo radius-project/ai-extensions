@@ -119,7 +119,7 @@ describe("createCanvasModelAuthoring", () => {
         `import { readFileSync, realpathSync } from "node:fs";
          import { join } from "node:path";
          const [, , appFile, flag] = process.argv;
-         if (flag !== "--managed-final" ||
+         if (flag !== "--require-staged" ||
              realpathSync(appFile) !== realpathSync(join(process.cwd(), ".radius", ".staging-managed-fixture", "app.bicep")) ||
              readFileSync(appFile, "utf8") !== "fixture model") {
            throw new Error("Unexpected validator inputs");
@@ -247,7 +247,7 @@ describe("createCanvasModelAuthoring", () => {
       [
         join(SKILL, "scripts", "validate-bicep.mjs"),
         h.appFile,
-        "--managed-final"
+        "--require-staged"
       ],
       {
         cwd: WORKSPACE,
