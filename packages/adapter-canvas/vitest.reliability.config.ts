@@ -107,6 +107,7 @@ export default defineConfig({
       "src/server/services/deploy-request.test.ts",
       "src/server/services/{deployment-views,deployment-abandonment,deployment-abandonment-view,deployment-cleanup-details,deployed-view-state}.test.ts",
       "src/server/routes/deployments.test.ts",
+      "src/server/services/application-delete-reconciliation.test.ts",
       "test/integration/runtime/runtime-contracts.test.ts",
       "test/integration/runtime/authoring-lifecycle.test.ts",
       "test/integration/runtime/managed-authoring-observer.test.ts",

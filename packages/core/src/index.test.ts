@@ -35,6 +35,8 @@ const EXPECTED_FUNCTIONS = [
   "deploymentHandoffEligible",
   "deploymentNoticeEligible",
   "deploymentStatusBlocksMutation",
+  "admitApplicationDelete",
+  "evaluateDeleteConflictEvidence",
   "displayGhCommand",
   "extractAppName",
   "literalWorkflowApplication",
@@ -257,6 +259,7 @@ const EXPECTED_FUNCTIONS = [
 ] as const;
 
 const EXPECTED_VALUES = [
+  "DELETE_FAILED_STATUS",
   "ABANDONED_DEPLOYMENT_DESCRIPTION",
   "BARE_GH_COMMAND_PRESENTATION",
   "DEPLOYMENT_MONITOR_LIMITS",
