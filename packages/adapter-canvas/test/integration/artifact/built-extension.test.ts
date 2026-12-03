@@ -1267,6 +1267,7 @@ describe("P0-C built Radius extension artifact", () => {
       "references/bicep-structure-rules.md"
     );
     const skillGuidance = readGuidance("SKILL.md");
+    const namingGuidance = readGuidance("references/naming-conventions.md");
 
     for (const guidance of [
       secretsGuidance,
@@ -1346,7 +1347,7 @@ describe("P0-C built Radius extension artifact", () => {
     expect(secretsGuidance).toContain(
       "This applies to every run that writes over an existing `.radius/app.bicep`, whether the canvas asked for a refresh or the user asked to regenerate."
     );
-    expect(skillGuidance).toContain(
+    expect(namingGuidance).toContain(
       "When an existing `.radius/app.bicep` already sets it on the same resource, keep that value, whether the run is a refresh or a regenerate."
     );
     expect(secretsGuidance).toContain(
@@ -1410,8 +1411,8 @@ describe("P0-C built Radius extension artifact", () => {
     const azureGuidance = readGuidance(
       "references/azure-provider-value-rules.md"
     );
-    expect(skillGuidance).toContain(
-      "(references/secrets-handling.md#provisioned-service-usernames)"
+    expect(namingGuidance).toContain(
+      "(secrets-handling.md#provisioned-service-usernames)"
     );
     expect(azureGuidance).toContain(
       "(secrets-handling.md#provisioned-service-usernames)"
