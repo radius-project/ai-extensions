@@ -1383,7 +1383,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(script).toContain(
       '[[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]'
     );
-    expect(script).toContain('cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago"');
+    expect(script).toContain('cutoff="$CLEANUP_CUTOFF"');
     expect(script).toContain(
       "orphaned GHCR package $package_name is still readable after deletion"
     );
@@ -1436,7 +1436,7 @@ describe("cloud-e2e-cleanup.yml", () => {
           GH_PACKAGES_TOKEN: "packages-token",
           FIXTURE_OWNER: "owner",
           FIXTURE_REPOSITORY: "owner/fixture-repo",
-          MAX_AGE_HOURS: "6",
+          CLEANUP_CUTOFF: "2026-09-17T06:00:00Z",
           ENVIRONMENT_PREFIX: ENVIRONMENT_NAME_PREFIX
         },
         input: `${stubs}\n${sweep?.run}`
@@ -1490,7 +1490,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     // A workload is stranded here precisely when that delete fails.
     expect(clusterCleanup?.if).not.toContain("steps.radius-app-cleanup");
-    expect(script).toContain('cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago"');
+    expect(script).toContain('cutoff="$CLEANUP_CUTOFF"');
     expect(clusterCleanup?.env?.FIXTURE_APPLICATION).toBe(
       "${{ needs.scope.outputs.fixture-application }}"
     );
@@ -1961,7 +1961,56 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     expect(ageGatedDestructiveSteps).toHaveLength(3);
     for (const step of ageGatedDestructiveSteps)
-      expect(step.run).toContain("MAX_AGE_HOURS hours ago");
+      expect(step.run).toMatch(
+        /MAX_AGE_HOURS hours ago|cutoff="\$CLEANUP_CUTOFF"/
+      );
+  });
+
+  // The cluster sweep keeps the workloads of environments younger than its
+  // cutoff. A later step with its own, later cutoff would count one of those
+  // environments as expired and remove its state while its Pods still run.
+  it("gives every purge-azure step the one cutoff the job picks first", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const purge = steps(workflow.jobs?.["purge-azure"]);
+    const [pick, ...rest] = purge;
+    const directory = await mkdtemp(path.join(tmpdir(), "cleanup-cutoff-"));
+    const environment = path.join(directory, "github-env");
+    try {
+      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+        cwd: REPOSITORY_ROOT,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_ENV: environment,
+          MAX_AGE_HOURS: "6"
+        },
+        input: [
+          'date() { [[ "$*" == "-u -d 6 hours ago +%Y-%m-%dT%H:%M:%SZ" ]] || return 99; echo 2026-09-17T06:00:00Z; }',
+          pick?.run
+        ].join("\n")
+      });
+      expect(result.status).toBe(0);
+      expect(await readFile(environment, "utf8")).toBe(
+        "CLEANUP_CUTOFF=2026-09-17T06:00:00Z\n"
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+
+    const cutoffSteps = rest.filter((step) => step.run?.includes("cutoff="));
+    expect(cutoffSteps.map((step) => step.id)).toEqual([
+      "radius-app-cleanup",
+      "cluster-workload-cleanup",
+      "stale-ghcr-state-cleanup",
+      "ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup"
+    ]);
+    for (const step of cutoffSteps)
+      expect(step.run, step.id).toContain('cutoff="$CLEANUP_CUTOFF"');
+    for (const step of rest)
+      expect(step.run ?? "", step.name).not.toContain("MAX_AGE_HOURS");
   });
 
   it("deletes age-eligible service principals before applications", async () => {

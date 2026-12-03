@@ -62,7 +62,7 @@ async function runSweep(kube: FakeKubernetes, options: SweepOptions = {}) {
       PATH: process.env.PATH,
       RUNNER_TEMP: directory,
       GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
-      MAX_AGE_HOURS: "6",
+      CLEANUP_CUTOFF: hoursAgo(6),
       ENVIRONMENT_PREFIX: "radtest-",
       RADIUS_CLEANUP_KINDS: jobEnv.RADIUS_CLEANUP_KINDS,
       FIXTURE_APPLICATION: FIXTURE_APP,

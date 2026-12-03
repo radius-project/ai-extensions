@@ -220,6 +220,16 @@ jobs:
       # in the background, so Pods can outlive their Deployment.
       RADIUS_CLEANUP_KINDS: deployments,statefulsets,daemonsets,services,horizontalpodautoscalers,jobs,serviceaccounts,replicasets,pods
     steps:
+      # One cutoff for the whole job. The cluster sweep keeps the workloads of
+      # environments younger than it, so the environment and recovery steps
+      # must not count anything older than the same instant.
+      - name: Pick the cleanup cutoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          echo "CLEANUP_CUTOFF=$cutoff" >>"$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -275,7 +285,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/radius-cleanup-environments.json"
           expired_environments="$RUNNER_TEMP/radius-cleanup-expired-environments.json"
           list_error="$RUNNER_TEMP/radius-cleanup-environments.stderr"
@@ -501,7 +511,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           # A cutoff in the future selects every workload, whatever its age.
           any_age="$(date -u -d "1 day" +%Y-%m-%dT%H:%M:%SZ)"
           objects="$RUNNER_TEMP/cluster-cleanup-objects.json"
@@ -873,7 +883,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/state-cleanup-environments.json"
           expired_environments="$RUNNER_TEMP/state-cleanup-expired-environments.json"
           gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments" >"$environments"
@@ -1001,7 +1011,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           packages="$RUNNER_TEMP/orphan-state-packages.json"
           orphans="$RUNNER_TEMP/orphan-state-orphans.json"
 
@@ -1107,7 +1117,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           principals="$RUNNER_TEMP/service-principals.json"
           applications="$RUNNER_TEMP/applications.json"
           expired_principals="$RUNNER_TEMP/expired-service-principals.json"
@@ -1366,7 +1376,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           deployments="$RUNNER_TEMP/deployments.json"
           expired_deployments="$RUNNER_TEMP/expired-deployments.json"
           gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/deployments?per_page=100" >"$deployments"
@@ -1457,7 +1467,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/environments.json"
           all_environments="$RUNNER_TEMP/radius-environments.json"
           expired_environments="$RUNNER_TEMP/expired-environments.json"
