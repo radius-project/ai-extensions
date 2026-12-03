@@ -1,0 +1,15 @@
+{
+  "name": "radius",
+  "version": "0.7.1",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "main": "com.github.copilot/extensions/radius/extension.mjs",
+  "description": "Radius canvas extension: application modeling, graph visualization, and deployment for GitHub Copilot.",
+  "dependencies": {
+    "@github/copilot-sdk": "1.0.28"
+  },
+  "radiusSourceRef": "f2fde12375d95145aed5a1dd3e448d71e43d11b2"
+}
