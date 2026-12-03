@@ -20,7 +20,6 @@
 import type { CanvasState } from "../../../src/shared.js";
 import { TERMINAL_STATES } from "../../../src/operations.js";
 import { describeError, isGitHubApiNotFound } from "./cloud-command-port.js";
-import type { CloudCanvasHost } from "./cloud-canvas-host.js";
 import type { GitHubSignIn } from "./github-sign-in.js";
 
 /** The verify workflow the product publishes, named as a stable anchor. */
@@ -65,9 +64,6 @@ export interface JourneyGateInput {
   readonly githubAppClientId?: string;
   /** `CLOUD_E2E_BOT_PRIVATE_KEY`. */
   readonly githubAppPrivateKey?: string;
-  readonly canvasHost?: CloudCanvasHost;
-  readonly copilotGithubToken?: string;
-  readonly copilotGithubUser?: string;
 }
 
 const LOCAL_SIGN_IN_HINT =
@@ -131,16 +127,6 @@ export function evaluateCloudJourneyGate(
       disposition: "fail",
       reason:
         "GH_TOKEN is not set; the cloud harness needs a token for the fixture repository."
-    };
-  if (
-    input.canvasHost === "copilot-app" &&
-    (!isSet(input.copilotGithubToken) || !isSet(input.copilotGithubUser))
-  )
-    return {
-      enabled: false,
-      disposition: "fail",
-      reason:
-        "COPILOT_GITHUB_TOKEN and COPILOT_GITHUB_USER are required for desktop sign-in before cloud fixture setup."
     };
   if (input.githubSignIn === "gh-session") return { enabled: true };
   if (!isSet(input.githubAppClientId))

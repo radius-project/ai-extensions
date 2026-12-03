@@ -28,6 +28,11 @@ export {
 } from "./workflow-readback.js";
 export * from "./deployment-command-result.js";
 export * from "./deployment-lookup-policy.js";
+export {
+  admitApplicationDelete,
+  type AdmittedApplicationDelete
+} from "./application-delete-admission.js";
+export { evaluateDeleteConflictEvidence } from "./delete-conflict-evidence.js";
 export * from "./workflow-application-identity.js";
 export {
   selectLatestWorkflowRunId,
@@ -81,6 +86,7 @@ export {
   DEPLOY_HANDOFF_RETRY_DELAY_MS,
   DEPLOY_REPAIR_ATTEMPT_CAP,
   DEPLOYMENT_MONITOR_LIMITS,
+  nextDeployRunPollDelay,
   shouldRetryWithKeyringCredential,
   classifyDeployDispatchFailure,
   deploymentHandoffEligible,

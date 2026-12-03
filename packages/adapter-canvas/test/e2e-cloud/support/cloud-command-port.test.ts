@@ -529,7 +529,13 @@ describe("createNodeCloudFixturePorts", () => {
       else process.env.GITHUB_TOKEN = originalGitHubToken;
       if (originalNodeOptions === undefined) delete process.env.NODE_OPTIONS;
       else process.env.NODE_OPTIONS = originalNodeOptions;
-      await fs.rm(fakeBin, { recursive: true, force: true });
+      // Windows can briefly keep a lock on an executable after its process exits.
+      await fs.rm(fakeBin, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100
+      });
     }
   });
 
@@ -1279,7 +1285,13 @@ describe("createNodeCloudFixturePorts", () => {
       await expect(fs.stat(marker)).rejects.toThrow();
     } finally {
       process.env.PATH = priorPath;
-      await fs.rm(directory, { recursive: true, force: true });
+      // Windows can briefly keep a lock on an executable after its process exits.
+      await fs.rm(directory, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100
+      });
     }
   });
 
@@ -1369,7 +1381,13 @@ describe("createNodeCloudFixturePorts", () => {
       else process.env.PATHEXT = originalPathExt;
       if (originalToken === undefined) delete process.env.AZURE_FEDERATED_TOKEN;
       else process.env.AZURE_FEDERATED_TOKEN = originalToken;
-      await fs.rm(fakeBin, { recursive: true, force: true });
+      // Windows can briefly keep a lock on an executable after its process exits.
+      await fs.rm(fakeBin, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100
+      });
     }
   });
 });

@@ -84,7 +84,13 @@ describeWindows("cliExec Windows process integration", () => {
 
   afterAll(async () => {
     if (directory) {
-      await rm(directory, { recursive: true, force: true });
+      // Windows can briefly keep a lock on radius-native.exe after it exits.
+      await rm(directory, {
+        recursive: true,
+        force: true,
+        maxRetries: 10,
+        retryDelay: 100
+      });
     }
   });
 

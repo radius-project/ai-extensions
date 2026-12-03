@@ -89,16 +89,15 @@ export const test = base.extend<object, { copilotApp: CopilotAppSession }>({
           },
           maxBuffer: 32 * 1024 * 1024
         });
-        // Desktop sign-in needs a user with a Copilot entitlement, not the
-        // workflow token used for package operations.
+        // The bot PAT signs in to the app. The GitHub App installation token
+        // expires after one hour and the app cannot receive a refreshed one.
         const packagesToken = requireEnv("GH_PACKAGES_TOKEN");
         const hostPorts = createNodeCopilotAppHostPorts();
         const appEnv = buildCopilotAppEnvironment(process.env, {
           cdpPort: COPILOT_APP_DEFAULT_CDP_PORT,
           profileDir,
           azureConfigDir,
-          signInToken: requireEnv("COPILOT_GITHUB_TOKEN"),
-          signInUser: requireEnv("COPILOT_GITHUB_USER"),
+          signInToken: packagesToken,
           packagesToken,
           packagesUser: requireEnv("GH_PACKAGES_USER")
         });

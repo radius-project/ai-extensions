@@ -67,6 +67,20 @@ Canvas rechecks deployment identity after artifact reads so a superseded run can
 
 The authoring and publication unit suites exercise the refactored core entry points without an SDK or panel. Runtime contracts exercise registered tools and authoring transitions; loopback contracts exercise inspection, including run-scoped evidence and stale inventory. The built-extension fixture checks skill bootstrap, packaged assets and publication refusal against registered tools.
 
+## Stage 6 application deletion admission
+
+Core `application-delete-admission.ts` checks the current deployment against the user's selection and returns the exact deployment ID, run ID and provider. Core `delete-conflict-evidence.ts` interprets the result payload. The Canvas preview is advisory; the forced POST reads fresh evidence from the admitted run, not from a second selection. The Canvas probe module forwards `DELETE_FAILED_STATUS` from core for existing callers; remove that export when those callers no longer import it.
+
+Both Canvas entry points capture deployment and account evidence when confirmation opens. Core unit tests exercise admission without Canvas. The deployment loopback suite verifies that a stale selection does not dispatch, evict the cache, or retain the mutation reservation, and that positive preview evidence does not authorize force after the artifact changes.
+
+## Stage 6 application deletion execution
+
+Canvas `guarded-application-delete.ts` pins the selected GitHub account and checks the trusted workflow revision. Shared policy verifies a qualified immutable release tag and its action chain. During rollout the positively absent case retains default-branch workflow synchronization and dispatch; a failed verification does not switch refs or accounts. The default branch remains mutable. The provider workflow checks that the approved deployment and exact workflow attempt are still current and terminal under workflow concurrency before cloud work.
+
+Deploy and delete share an in-memory lease within the Canvas runtime. The lease allows time for GitHub to publish a deployment record after a delete dispatch; it does not survive restart. Absence of a discoverable run alone does not prove a dispatch failed. Known acceptance invalidates captured matching views before best-effort URL discovery. Existing direct workflow dispatches without Canvas approval inputs retain their legacy path. The chat tool remains unregistered pending real-host evidence of affirmative human confirmation; environment deletion and abandonment are unchanged.
+
+If application-delete dispatch times out, Canvas retains its mutation reservation while it searches for an exactly correlated run within a fixed budget. A confirmed run follows normal acceptance; an unconfirmed outcome warns that deletion may have started and directs the user to GitHub Actions. Neither the primary nor credential-fallback timeout triggers another dispatch. The existing publication grace follows reconciliation; it is not durable recovery.
+
 ## Current delivery and reuse limits
 
 **Observation and setup:** Stage 1 observation and its redaction closure are merged. Core/shared supply independent read-only callers. Setup/status/control tools use shared setup services without opening Canvas; all four internal setup/verification/rollback transports are replaced and obsolete setup endpoints are removed. Shared verification now requires host redaction and core credential rules before composing excerpts and saved evidence, closing the historical raw-verification gap. Only the HTTP adapter retains the legacy panel run-ID fallback.

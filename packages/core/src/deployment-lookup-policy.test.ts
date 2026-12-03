@@ -61,14 +61,17 @@ describe("deployment record selection", () => {
   };
 
   it("returns the actual application name and run evidence", () => {
-    expect(selectDeploymentRecord(record, context)).toEqual({
+    expect(
+      selectDeploymentRecord({ ...record, runAttempt: 2 }, context)
+    ).toEqual({
       app: "modeled-app",
       identity: context.identity,
       environment: "production",
       provider: "azure",
       status: "success",
       deploymentId: "42",
-      runUrl: record.runUrl
+      runUrl: record.runUrl,
+      runAttempt: 2
     });
   });
 

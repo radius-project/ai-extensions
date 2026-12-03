@@ -70,6 +70,9 @@ export interface DeleteConflictRequest {
   readonly repo: string;
   readonly environment: string;
   readonly application: string;
+  readonly deploymentId?: string;
+  readonly runUrl?: string;
+  readonly deleteLogin?: string;
 }
 
 export interface DeleteConflictResult {
@@ -90,7 +93,14 @@ export function deleteConflictUrl(request: DeleteConflictRequest): string {
   const query = [
     `repo=${encodeURIComponent(request.repo)}`,
     `environment=${encodeURIComponent(request.environment)}`,
-    `application=${encodeURIComponent(request.application)}`
+    `application=${encodeURIComponent(request.application)}`,
+    ...(request.deploymentId ?
+      [`deploymentId=${encodeURIComponent(request.deploymentId)}`]
+    : []),
+    ...(request.runUrl ? [`runUrl=${encodeURIComponent(request.runUrl)}`] : []),
+    ...(request.deleteLogin ?
+      [`deleteLogin=${encodeURIComponent(request.deleteLogin)}`]
+    : [])
   ].join("&");
   return `${DELETE_CONFLICT_PATH}?${query}`;
 }

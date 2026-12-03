@@ -189,5 +189,8 @@ playwright-report-cloud-aws/
 playwright-visual-report/
 .playwright/
 
+# Vitest report from the scheduled reliability run (vitest.reliability.config.ts)
+packages/adapter-canvas/reliability-report/
+
 # Isolated Chromium journey workspaces (swept by the Playwright global teardown)
 packages/adapter-canvas/test/e2e/.tmp/
