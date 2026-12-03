@@ -1485,7 +1485,7 @@ test.describe("Radius Canvas in Chromium", () => {
       {
         tool: "gh",
         args: ["api", `/repos/${REPOSITORY}`],
-        env: { GH_TOKEN: PLACEHOLDER_SECRET },
+        env: { GH_TOKEN: "fixture-acting-token" },
         exitCode: 1,
         stderr: "HTTP 404: Not Found"
       },
