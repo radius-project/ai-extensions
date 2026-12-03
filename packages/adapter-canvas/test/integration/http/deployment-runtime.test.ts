@@ -3,7 +3,10 @@ import { ChildProcess, execFileSync, execFile } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorkflowObservationScope } from "@radius-project/adapter-shared";
+import {
+  createDeploymentAdmissionStore,
+  createWorkflowObservationScope
+} from "@radius-project/adapter-shared";
 import type {
   DeployMonitorRequest,
   WorkflowObservationScope,
@@ -188,18 +191,24 @@ function harness(
     return new ChildProcess();
   });
   const executionOwner = createEnvironmentExecutionOwner();
+  const admissionRoot = mkdtempSync(join(tmpdir(), "radius-deploy-admission-"));
   const server = createTestCanvasServerRuntime({
     executionOwner,
     deploymentRuntime: deployment,
+    deleteAdmissionStore: createDeploymentAdmissionStore(admissionRoot),
     buildGraphViaRad: graphBuild,
     cliExec: cli
   });
   cleanups.push(async () => {
     finished.resolve();
-    await deployment.owner.shutdown(1000);
-    await Promise.all(
-      [...server.servers.keys()].map((id) => server.stopServer(id, true))
-    );
+    try {
+      await deployment.owner.shutdown(1000);
+      await Promise.all(
+        [...server.servers.keys()].map((id) => server.stopServer(id, true))
+      );
+    } finally {
+      rmSync(admissionRoot, { recursive: true, force: true });
+    }
   });
   return {
     server,
