@@ -82,6 +82,12 @@ export function createGuardedDeployDispatch(
             "The current environment deployment is active or could not be verified."
           );
       }
+      assertCurrent();
+      const preDispatchError = request.prepare ? await request.prepare() : null;
+      if (preDispatchError !== null) {
+        await store.release(key, pending.nonce);
+        return { preDispatchError };
+      }
       const result = await executor.run(
         [
           "api",

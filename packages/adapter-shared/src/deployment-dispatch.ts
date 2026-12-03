@@ -67,10 +67,14 @@ export interface DeployDispatchDependencies {
     inputs: Record<string, string>;
     startedAt: number;
     assertCurrent(): void;
-  }): Promise<{
-    result: DeployCommandResult;
-    credentialSource: "injected" | "keyring";
-  }>;
+    prepare?(): Promise<string | null>;
+  }): Promise<
+    | {
+        result: DeployCommandResult;
+        credentialSource: "injected" | "keyring";
+      }
+    | { preDispatchError: string }
+  >;
   ghCommandPresentation?: GhCommandPresentation;
   // The workflow that actually runs `rad` commands, injected so the file name
   // stays owned by `server.ts`.
@@ -1020,26 +1024,29 @@ export function createDeployDispatchService(
         );
         return { dispatched: false };
       }
-      if (Object.keys(secretParams).length > 0) {
-        try {
-          const secretError = await provisionSecretParams(
-            repo,
-            envForDeploy,
-            secretParams,
-            log,
-            () => assertDispatchCurrent(request)
-          );
-          assertDispatchCurrent(request);
-          if (secretError) {
-            failPreflight("model-preflight-failed", secretError);
-            return { dispatched: false };
-          }
-        } catch (error) {
-          assertDispatchCurrent(request);
-          failPreflight(
-            "model-preflight-failed",
-            `Could not provision parameters for "${request.appFile}": ${dependencies.errorMessage(error)}`
-          );
+      const prepare =
+        Object.keys(secretParams).length === 0 ?
+          undefined
+        : async () => {
+            try {
+              const secretError = await provisionSecretParams(
+                repo,
+                envForDeploy,
+                secretParams,
+                log,
+                () => assertDispatchCurrent(request)
+              );
+              assertDispatchCurrent(request);
+              return secretError;
+            } catch (error) {
+              assertDispatchCurrent(request);
+              return `Could not provision parameters for "${request.appFile}": ${dependencies.errorMessage(error)}`;
+            }
+          };
+      if (!dependencies.guardedDispatch && prepare) {
+        const error = await prepare();
+        if (error !== null) {
+          failPreflight("model-preflight-failed", error);
           return { dispatched: false };
         }
       }
@@ -1062,10 +1069,7 @@ export function createDeployDispatchService(
           envForDeploy +
           '"...'
       );
-      const dispatchOnce = async (): Promise<{
-        result: DeployCommandResult;
-        credentialSource: "injected" | "keyring";
-      }> => {
+      const dispatchOnce = async () => {
         assertDispatchCurrent(request);
         if (dependencies.guardedDispatch) {
           return dependencies.guardedDispatch({
@@ -1075,7 +1079,8 @@ export function createDeployDispatchService(
             workflow: deployWorkflowFile,
             inputs,
             startedAt: deployDispatchedAt,
-            assertCurrent: () => assertDispatchCurrent(request)
+            assertCurrent: () => assertDispatchCurrent(request),
+            ...(prepare ? { prepare } : {})
           });
         }
         const dispatchArgs = [
@@ -1146,6 +1151,10 @@ export function createDeployDispatchService(
         assertDispatchCurrent(request);
         deployDispatchedAt = dependencies.now();
         const attempt = await dispatchOnce();
+        if ("preDispatchError" in attempt) {
+          failPreflight("model-preflight-failed", attempt.preDispatchError);
+          return { dispatched: false };
+        }
         dispatchDeployRes = attempt.result;
         dispatchCredentialSource = attempt.credentialSource;
         if (

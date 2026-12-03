@@ -1589,36 +1589,50 @@ describe("deploy dispatch rad commands and secrets", () => {
     );
   });
 
-  it("refuses to start a run whose secret write failed", async () => {
-    const { input, state, logs } = request();
-    const gh = recordingGh([
-      OK,
-      { code: 1, stderr: "  forbidden  ", stdout: "" }
-    ]);
-    const service = createDeployDispatchService(
-      dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
-        appParams: () => [SECRET_PARAM],
-        partitionParams: () => ({
-          public: {},
-          secret: { dbPassword: "generated" }
+  it.each([false, true])(
+    "refuses to start a run whose secret write failed (guarded: %s)",
+    async (guarded) => {
+      const { input, state, logs } = request();
+      const gh = recordingGh([
+        OK,
+        { code: 1, stderr: "  forbidden  ", stdout: "" }
+      ]);
+      const guardedDispatch = vi.fn<
+        NonNullable<DeployDispatchDependencies["guardedDispatch"]>
+      >(async ({ prepare }) => {
+        expect(gh.calls).toEqual([]);
+        const preDispatchError = await prepare?.();
+        if (!preDispatchError)
+          throw new Error("Expected secret preflight to refuse.");
+        return { preDispatchError };
+      });
+      const service = createDeployDispatchService(
+        dependencies({
+          ...gh,
+          ...(guarded ? { guardedDispatch } : {}),
+          fetchFileForSelection: () => Promise.resolve("bicep source"),
+          appParams: () => [SECRET_PARAM],
+          partitionParams: () => ({
+            public: {},
+            secret: { dbPassword: "generated" }
+          })
         })
-      })
-    );
+      );
 
-    expect(await service.prepareAndDispatch(input)).toEqual({
-      dispatched: false
-    });
-    expect(state.deployStatus).toBe("failed");
-    expect(state.deployError).toContain(
-      'Could not provision RADIUS_DEPLOY_PARAMS on environment "production": forbidden'
-    );
-    expect(state.deployError).toContain("so it was not started");
-    // The failure is recorded, but the dispatch itself never happens.
-    expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
-    expect(logs.some((line) => line.startsWith("❌"))).toBe(true);
-  });
+      expect(await service.prepareAndDispatch(input)).toEqual({
+        dispatched: false
+      });
+      expect(state.deployStatus).toBe("failed");
+      expect(guardedDispatch).toHaveBeenCalledTimes(guarded ? 1 : 0);
+      expect(state.deployError).toContain(
+        'Could not provision RADIUS_DEPLOY_PARAMS on environment "production": forbidden'
+      );
+      expect(state.deployError).toContain("so it was not started");
+      // The failure is recorded, but the dispatch itself never happens.
+      expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
+      expect(logs.some((line) => line.startsWith("❌"))).toBe(true);
+    }
+  );
 
   it("does not provision secrets when command construction throws", async () => {
     const { input, state } = request();

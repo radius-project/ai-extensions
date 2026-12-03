@@ -50,6 +50,8 @@ it.each([
   "wrong environment in remote history",
   "active remote deployment",
   "cancelled before send",
+  "secret provisioning failed",
+  "cancelled during secret provisioning",
   "rate limited",
   "ambiguous gateway response",
   "lost response"
@@ -60,6 +62,16 @@ it.each([
   let finalReads = 0;
   let sends = 0;
   let cancelled = false;
+  const prepare = vi.fn(async () => {
+    expect((await otherProcess.read(key))?.record.correlation).toBe("dep-test");
+    const contender = createGuardedDeployDispatch(otherProcess, accounts);
+    await expect(contender(request)).rejects.toThrow("already reserved");
+    if (scenario === "cancelled during secret provisioning")
+      throw new Error("Cancelled during preparation");
+    return scenario === "secret provisioning failed" ?
+        "Secret write refused"
+      : null;
+  });
   const run: SelectedGhExecutor["run"] = async (args, options) => {
     let payload: unknown;
     if (args[1] === base) {
@@ -162,7 +174,10 @@ it.each([
         deploymentId: "8",
         approvedRunId: 17
       });
-      await expect(dispatch(request)).rejects.toThrow("already reserved");
+      await expect(dispatch({ ...request, prepare })).rejects.toThrow(
+        "already reserved"
+      );
+      expect(prepare).not.toHaveBeenCalled();
       expect(finalReads).toBe(0);
       expect(sends).toBe(0);
       expect(await store.read(key)).toEqual(deleteRecord);
@@ -170,6 +185,7 @@ it.each([
     }
     const outcome = dispatch({
       ...request,
+      prepare,
       assertCurrent: () => {
         if (cancelled) throw new Error("Cancelled");
       }
@@ -186,9 +202,22 @@ it.each([
         : scenario === "cancelled before send" ? "Cancelled"
         : "Could not verify the current environment deployment"
       );
+      expect(prepare).not.toHaveBeenCalled();
+      expect(sends).toBe(0);
+    } else if (scenario === "cancelled during secret provisioning") {
+      await expect(outcome).rejects.toThrow("Cancelled during preparation");
+      expect(sends).toBe(0);
+    } else if (scenario === "secret provisioning failed") {
+      await expect(outcome).resolves.toEqual({
+        preDispatchError: "Secret write refused"
+      });
+      expect(prepare).toHaveBeenCalledOnce();
       expect(sends).toBe(0);
     } else {
-      const { result } = await outcome;
+      const completed = await outcome;
+      if ("preDispatchError" in completed)
+        throw new Error(completed.preDispatchError);
+      const { result } = completed;
       expect(sends).toBe(1);
       if (scenario === "accepted" || scenario === "no prior deployment")
         expect(result.code).toBe(0);
