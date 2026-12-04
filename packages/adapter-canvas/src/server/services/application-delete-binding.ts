@@ -2,6 +2,8 @@ import {
   applicationDeleteRunTitle,
   createDeploymentObservationBindings,
   resolveDeleteTemplateCommit,
+  readDeploymentMutationRepository,
+  type ApplicationDeleteRecovery,
   type createDeploymentLookup,
   type createDeploymentRepository
 } from "@radius-project/adapter-shared";
@@ -19,6 +21,7 @@ import { probeDeleteConflict } from "./delete-conflict.js";
 import {
   assertOriginalFailedDeleteRun,
   createSelectedDeleteGitHub,
+  createSelectedDeleteRecoveryGitHub,
   executeGuardedApplicationDelete
 } from "./guarded-application-delete.js";
 import { createWorkflowObservationScope } from "./workflow-observation-scope.js";
@@ -43,6 +46,7 @@ interface ApplicationDeleteBindingDependencies {
   now: GuardedDelete["now"];
   id: GuardedDelete["id"];
   sleep: GuardedDelete["sleep"];
+  recovery?: ApplicationDeleteRecovery;
 }
 
 const workflowFile = "delete-application.yml";
@@ -92,6 +96,25 @@ export function createApplicationDeleteBinding(
       redactDiagnostic: executor.redact
     });
     const selected: Awaited<ReturnType<BindDelete>> = {
+      ...(deps.recovery ?
+        {
+          async reconcile(target) {
+            const github = createSelectedDeleteRecoveryGitHub(executor);
+            const { id } = await readDeploymentMutationRepository(
+              target.repo,
+              github.read
+            );
+            const observed = await deps.recovery?.reconcile(
+              { ...target, host: "github.com", repositoryId: id },
+              github
+            );
+            if (!observed) return null;
+            if (observed.run?.terminal)
+              return "The original delete workflow finished. Refresh the deployment and confirm again before sending a new request.";
+            return `The original delete may still be in progress (${observed.pending.intent.correlationId}). The target remains blocked. Radius did not resend it.`;
+          }
+        }
+      : {}),
       resolveDeployment: (target) =>
         resolveEnvDeployment(
           target.repo,
@@ -113,8 +136,6 @@ export function createApplicationDeleteBinding(
             {
               resolveEnvDeployment,
               async listArtifacts(repo, runId) {
-                if (typeof runId !== "number")
-                  throw new Error("The failed delete run is required.");
                 await assertOriginalFailedDeleteRun(
                   repo,
                   runId,
@@ -183,6 +204,7 @@ export function createApplicationDeleteBinding(
           now: deps.now,
           id: deps.id,
           sleep: deps.sleep,
+          recovery: deps.recovery,
           assertCurrent,
           verifyApproval: async () => {
             if (login !== (await deps.readDeleteLogin()))

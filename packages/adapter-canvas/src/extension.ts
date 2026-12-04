@@ -32,6 +32,8 @@ import {
   runRadBicepPublish,
   spawnRad,
   createDeploymentRepository,
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims,
   createGraphSourceBindings
 } from "@radius-project/adapter-shared";
 import { createRadiusCliVersionReader } from "./radius-cli-version.js";
@@ -72,6 +74,7 @@ import {
   setOpenSourceHandler
 } from "./server.js";
 import { createProductionDeploymentRuntime } from "./runtime/production-deployment.js";
+import { bindDeploymentMutationReservation } from "./server/services/guarded-application-delete.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import {
   getSourceRefResources,
@@ -133,7 +136,27 @@ const executionOwner = createEnvironmentExecutionOwner();
 const accountContext = createProductionGitHubAccountContext();
 const ghCommandPresentation = resolveGhCommandPresentation();
 const awsEnabled = readAwsSwitch(process.env);
-const deploymentRuntime = createProductionDeploymentRuntime({ awsEnabled });
+const deploymentMutationClaims = createDeploymentMutationClaims(
+  join(
+    process.env.USERPROFILE || os.homedir(),
+    ".copilot",
+    "radius",
+    "deployment-claims"
+  )
+);
+const applicationDeleteRecovery = createApplicationDeleteRecovery(
+  deploymentMutationClaims
+);
+const reserveDeploymentMutation = bindDeploymentMutationReservation({
+  recovery: applicationDeleteRecovery,
+  activeLogin: async () =>
+    (await getGitHubIdentity({ fresh: true })).displayLogin,
+  createReadOnlyExecutor: accountContext.coordinator.createReadOnlyExecutor
+});
+const deploymentRuntime = createProductionDeploymentRuntime({
+  awsEnabled,
+  reserveMutation: reserveDeploymentMutation
+});
 const graphSources = createGraphSourceBindings(graphSourceOptions(cliExec));
 const readDeploymentModel = createDeployModelSource({
   readWorkspace: fetchWorkspaceFile,
@@ -174,6 +197,8 @@ const {
   executionOwner,
   accountContext,
   deploymentRuntime,
+  applicationDeleteRecovery,
+  reserveDeploymentMutation,
   awsEnabled
 });
 const dependencies: RadiusExtensionDependencies = {

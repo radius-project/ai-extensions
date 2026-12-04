@@ -1,0 +1,302 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it, onTestFinished, vi } from "vitest";
+import {
+  createApplicationDeleteRecovery,
+  deleteWorkflowDigest,
+  observeRecordedDelete,
+  type PrepareDeleteJournal
+} from "./application-delete-recovery.js";
+import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
+
+const target = {
+  host: "github.com",
+  repo: "octo/todo",
+  repositoryId: 7,
+  environment: "preview"
+};
+const path = "/repos/octo/todo/actions/runs/42";
+const account = { id: 17, login: "operator" };
+const sha = "a".repeat(40);
+const alternate = "b".repeat(40);
+const run = {
+  id: 42,
+  run_attempt: 1,
+  repository: { id: 7 },
+  workflow_id: 11,
+  event: "workflow_dispatch",
+  path: ".github/workflows/delete-application.yml",
+  display_title: "Radius - Delete preview [radius:v1 app=checkout] dep-one",
+  head_sha: sha,
+  status: "in_progress",
+  conclusion: null
+};
+const evidence = {
+  environment: target.environment,
+  application: "checkout",
+  deploymentId: "9",
+  sourceRunId: 3,
+  sourceRunAttempt: 1,
+  provider: "azure",
+  workflowId: 11,
+  ref: "refs/tags/release",
+  commit: sha
+};
+const correlation = { correlationId: "dep-one", dispatchedAt: 1_000_000 };
+
+function fixture() {
+  const directory = mkdtempSync(join(tmpdir(), "radius-delete-recovery-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  const claims = createDeploymentMutationClaims(directory);
+  const make = () =>
+    createApplicationDeleteRecovery(createDeploymentMutationClaims(directory));
+  const gh = {
+    login: "operator",
+    verifyIdentity: vi.fn(async () => {}),
+    read: vi.fn<(request: string) => Promise<unknown>>(async (request) => {
+      if (request === "/user") return account;
+      if (request === `/repos/${target.repo}`)
+        return {
+          id: target.repositoryId,
+          full_name: target.repo,
+          default_branch: "main"
+        };
+      if (request === path) return run;
+      return { total_count: 0, workflow_runs: [] };
+    }),
+    file: vi.fn<
+      (repo: string, file: string, commit: string) => Promise<string | null>
+    >(async () => {
+      throw new Error("Unexpected workflow read.");
+    }),
+    reportError: vi.fn()
+  };
+  return { claims, make, gh };
+}
+
+it("refuses an unverifiable numeric account before preparing the send", async () => {
+  const { claims, make, gh } = fixture();
+  gh.read.mockResolvedValueOnce({ login: gh.login });
+  const send = vi.fn();
+  await expect(make().execute(target, gh, send)).rejects.toThrow(
+    "could not be verified"
+  );
+  expect(send).not.toHaveBeenCalled();
+  expect(claims.pendingDelete(target)).toBeNull();
+  const release = claims.acquireTransient(target);
+  expect(release).not.toBeNull();
+  release?.();
+});
+
+it("holds an ambiguous dispatch through restart and only reconciles later requests", async () => {
+  const { claims, make, gh } = fixture();
+  const send = vi.fn(async (prepare: PrepareDeleteJournal) => {
+    const journal = prepare(evidence);
+    journal.beforeSend(correlation);
+    expect(claims.pendingDelete(target)?.intent.correlationId).toBe("dep-one");
+    return { kind: "accepted", runId: null, ...correlation } as const;
+  });
+  await expect(make().execute(target, gh, send)).resolves.toMatchObject({
+    kind: "uncertain"
+  });
+  await expect(make().execute(target, gh, send)).resolves.toMatchObject({
+    kind: "refused",
+    error: expect.stringContaining("dep-one")
+  });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(claims.acquireTransient(target)).toBeNull();
+  gh.read.mockImplementation(async (request) =>
+    request === "/user" ? account
+    : request === path ? { ...run, status: "completed", conclusion: "failure" }
+    : { total_count: 1, workflow_runs: [run] }
+  );
+  await expect(make().execute(target, gh, send)).resolves.toMatchObject({
+    kind: "refused",
+    error: expect.stringContaining("confirm again")
+  });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(claims.pendingDelete(target)).toBeNull();
+});
+
+it("holds an identified deployment mutation throughout the caller's work", async () => {
+  const { claims, make, gh } = fixture();
+  const release = await make().reserveMutation(target, gh);
+  if (!release) throw new Error("Missing mutation lease");
+  try {
+    expect(await make().reserveMutation(target, gh)).toBeNull();
+    expect(claims.prepareDelete(target)).toBeNull();
+  } finally {
+    release();
+  }
+  const prepared = claims.prepareDelete(target);
+  if (!prepared) throw new Error("Missing delete preparation");
+  prepared.close();
+  gh.read.mockResolvedValueOnce({
+    id: 8,
+    full_name: "other/target",
+    default_branch: "main"
+  });
+  await expect(make().reserveMutation(target, gh)).rejects.toThrow(
+    "could not verify"
+  );
+});
+
+it("blocks during a rerun and lets a verified reader reserve the target after both attempts finish", async () => {
+  const { claims, make, gh } = fixture();
+  let latest: Omit<typeof run, "conclusion"> & { conclusion: string | null } = {
+    ...run,
+    run_attempt: 2
+  };
+  const completed = { ...run, status: "completed", conclusion: "failure" };
+  let original = completed;
+  gh.read.mockImplementation(async (request) => {
+    if (request === "/user") return account;
+    if (request === `/repos/${target.repo}`)
+      return {
+        id: target.repositoryId,
+        full_name: target.repo,
+        default_branch: "main"
+      };
+    expect(claims.pendingDelete(target)?.receipt).toBe(42);
+    return request === path ? latest : original;
+  });
+  await expect(
+    make().execute(target, gh, async (prepare) => {
+      const journal = prepare(evidence);
+      journal.beforeSend(correlation);
+      journal.received(42);
+      return { kind: "accepted", runId: 42, ...correlation };
+    })
+  ).resolves.toMatchObject({ kind: "accepted", runId: 42 });
+  expect(claims.acquireTransient(target)).toBeNull();
+  const reader = {
+    ...gh,
+    login: "other",
+    verifyIdentity: vi.fn(async () => {})
+  };
+  expect(await make().reserveMutation(target, reader)).toBeNull();
+  latest = { ...completed, run_attempt: 2, conclusion: "success" };
+  original = { ...completed, head_sha: alternate };
+  expect(await make().reserveMutation(target, reader)).toBeNull();
+  expect(claims.pendingDelete(target)?.receipt).toBe(42);
+  original = completed;
+  const release = await make().reserveMutation(target, reader);
+  if (!release) throw new Error("Missing mutation lease after reconciliation");
+  release();
+  expect(reader.verifyIdentity).toHaveBeenCalled();
+  expect(claims.pendingDelete(target)).toBeNull();
+});
+
+it("checks enough pages to establish a unique original run", async () => {
+  const { claims, make, gh } = fixture();
+  const prepared = claims.prepareDelete(target);
+  if (!prepared) throw new Error("Expected claim");
+  prepared.recordSend({
+    ...evidence,
+    ...correlation,
+    account: gh.login,
+    accountId: account.id
+  });
+  const pageOne = Array.from({ length: 100 }, (_, index) => ({
+    id: 1000 + index,
+    display_title: `Other run ${index}`
+  }));
+  gh.read.mockImplementation(async (request) => {
+    if (request === "/user") return account;
+    if (request === path)
+      return { ...run, status: "completed", conclusion: "success" };
+    const params = new URLSearchParams(request.split("?")[1]);
+    expect(params.get("created")).toBe(
+      `${new Date(400_000).toISOString()}..${new Date(1_600_000).toISOString()}`
+    );
+    return {
+      total_count: 101,
+      workflow_runs: params.get("page") === "1" ? pageOne : [run]
+    };
+  });
+  await expect(make().reconcile(target, gh)).resolves.toMatchObject({
+    run: { id: 42, terminal: true }
+  });
+  expect(claims.pendingDelete(target)).toBeNull();
+});
+
+it.each([
+  { total_count: 1000, workflow_runs: [] },
+  { total_count: 2, workflow_runs: [run] },
+  { total_count: 2, workflow_runs: [run, run] },
+  { total_count: 2, workflow_runs: [run, { ...run, id: 43 }] }
+])(
+  "keeps the claim when history is capped, incomplete, or ambiguous (%#)",
+  async (history) => {
+    const { claims, make, gh } = fixture();
+    const prepared = claims.prepareDelete(target);
+    if (!prepared) throw new Error("Expected claim");
+    prepared.recordSend({
+      ...evidence,
+      ...correlation,
+      account: gh.login,
+      accountId: account.id
+    });
+    gh.read.mockResolvedValue(history);
+    await expect(make().reconcile(target, gh)).resolves.toMatchObject({
+      run: null
+    });
+    expect(gh.read).toHaveBeenCalledOnce();
+    expect(claims.pendingDelete(target)?.intent.correlationId).toBe("dep-one");
+  }
+);
+
+it("keeps the claim when a recorded run cannot be read", async () => {
+  const { claims, make, gh } = fixture();
+  const error = new Error("GitHub read unavailable");
+  gh.read.mockImplementation(async (request) => {
+    if (request === "/user") return account;
+    throw error;
+  });
+  await expect(
+    make().execute(target, gh, async (prepare) => {
+      const journal = prepare(evidence);
+      journal.beforeSend(correlation);
+      journal.received(42);
+      return { kind: "accepted", runId: 42, ...correlation };
+    })
+  ).resolves.toMatchObject({ kind: "uncertain", correlationId: "dep-one" });
+  expect(gh.reportError).toHaveBeenCalledWith(error);
+  expect(claims.pendingDelete(target)?.receipt).toBe(42);
+});
+
+it("checks the exact expected Canvas workflow chain if a branch moves before dispatch", async () => {
+  const { claims, gh } = fixture();
+  const prepared = claims.prepareDelete(target);
+  if (!prepared) throw new Error("Expected claim");
+  const claim = prepared.recordSend({
+    ...evidence,
+    ...correlation,
+    account: gh.login,
+    accountId: account.id,
+    ref: "refs/heads/main",
+    workflowDigests: {
+      "delete-application.yml": deleteWorkflowDigest("dispatcher"),
+      "delete-azure.yml": deleteWorkflowDigest("provider")
+    }
+  });
+  claims.recordReceipt(claim, 42);
+  const pending = claims.pendingDelete(target);
+  if (!pending) throw new Error("Expected pending delete");
+  gh.read.mockImplementation(async (request) =>
+    request === "/user" ? account : { ...run, head_sha: alternate }
+  );
+  gh.file.mockResolvedValueOnce("dispatcher").mockResolvedValueOnce("changed");
+  await expect(observeRecordedDelete(target, pending, gh)).resolves.toBeNull();
+  gh.file.mockResolvedValueOnce("dispatcher").mockResolvedValueOnce("provider");
+  await expect(observeRecordedDelete(target, pending, gh)).resolves.toEqual({
+    id: 42,
+    terminal: false
+  });
+  expect(gh.file).toHaveBeenLastCalledWith(
+    target.repo,
+    ".github/workflows/delete-azure.yml",
+    alternate
+  );
+});

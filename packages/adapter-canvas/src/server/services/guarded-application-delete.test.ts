@@ -1,7 +1,15 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims
+} from "@radius-project/adapter-shared";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
 import {
   assertOriginalFailedDeleteRun,
+  bindDeploymentMutationReservation,
   createSelectedDeleteGitHub,
   executeGuardedApplicationDelete,
   readDeleteRepository
@@ -45,6 +53,44 @@ function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
 }
 
 describe("guarded application delete dispatch", () => {
+  it("uses the active read-only account to reserve the canonical deployment target", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "radius-reservation-"));
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    const claims = createDeploymentMutationClaims(directory);
+    const run = vi.fn<SelectedGhExecutor["run"]>(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        id: 5,
+        full_name: repo,
+        default_branch: "main"
+      }),
+      stderr: ""
+    }));
+    const createReadOnlyExecutor = vi.fn(async () => selectedExecutor(run));
+    const reserve = bindDeploymentMutationReservation({
+      recovery: createApplicationDeleteRecovery(claims),
+      activeLogin: async () => "octocat",
+      createReadOnlyExecutor
+    });
+    const release = await reserve({ repo, environment: "preview" });
+    if (!release) throw new Error("Missing mutation reservation.");
+    try {
+      expect(createReadOnlyExecutor).toHaveBeenCalledWith("octocat");
+      expect(run).toHaveBeenCalledWith(["api", `/repos/${repo}`], {
+        timeout: 15000
+      });
+      expect(
+        claims.prepareDelete({
+          host: "github.com",
+          repositoryId: 5,
+          environment: "preview"
+        })
+      ).toBeNull();
+    } finally {
+      release();
+    }
+  });
+
   it.each([
     ["missing pages", [], "run history"],
     ["missing runs", [{}], "history page"],

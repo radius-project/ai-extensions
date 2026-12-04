@@ -122,6 +122,7 @@ export async function fixture(
     }
     if (path === `/repos/${target.repo}`)
       return ok({ id: 5, full_name: target.repo, default_branch: "main" });
+    if (path === "/user") return ok({ id: 17, login });
     if (path.includes("/releases?")) return ok([]);
     if (path.includes("/deployments?"))
       return ok([{ id: 42, environment: target.environment }]);

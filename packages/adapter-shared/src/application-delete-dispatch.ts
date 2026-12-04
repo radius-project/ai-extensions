@@ -11,6 +11,14 @@ type Send = (
   timedOut?: boolean;
 }>;
 
+export interface ApplicationDeleteDispatchJournal {
+  verifyAccount(): Promise<void>;
+  beforeSend(evidence: { correlationId: string; dispatchedAt: number }): void;
+  noSend(): void;
+  rejected(): void;
+  received(runId: number): void;
+}
+
 export type ApplicationDeleteDispatchResult =
   | {
       kind: "accepted";
@@ -78,7 +86,8 @@ export async function dispatchApprovedApplicationDelete(input: {
   now(): number;
   id(): string;
   assertCurrent(): void;
-  verifyApproval(): Promise<void>;
+  verifyApproval(evidence: { correlationId: string }): Promise<void>;
+  journal?: ApplicationDeleteDispatchJournal;
   rejectionHint?(status: string, detail: string): string;
 }): Promise<ApplicationDeleteDispatchResult> {
   const { target, identity, force, assertCurrent } = input;
@@ -94,19 +103,13 @@ export async function dispatchApprovedApplicationDelete(input: {
     throw new Error("The force deletion has no verifiable conflict artifact.");
 
   const correlation = `dep-${input.id()}`;
-  const dispatchedAt = input.now();
   if (applicationDeleteRunTitle(target, correlation).length > 256)
     throw new Error(
       "The deletion target cannot fit the supported workflow run title."
     );
   assertCurrent();
-  const uncertain = {
-    kind: "uncertain" as const,
-    correlationId: correlation,
-    dispatchedAt,
-    error: `GitHub did not confirm the delete dispatch (${correlation}). The delete may already have started. Check GitHub Actions for the original run before taking further action. Radius did not resend this request.`
-  };
-  await input.verifyApproval();
+  await input.verifyApproval({ correlationId: correlation });
+  await input.journal?.verifyAccount();
   const history = await input.read(
     `${base}/deployments?environment=${encodeURIComponent(environment)}&per_page=1`
   );
@@ -125,6 +128,15 @@ export async function dispatchApprovedApplicationDelete(input: {
     };
   }
 
+  assertCurrent();
+  const dispatchedAt = input.now();
+  const uncertain = {
+    kind: "uncertain" as const,
+    correlationId: correlation,
+    dispatchedAt,
+    error: `GitHub did not confirm the delete dispatch (${correlation}). The delete may already have started. Check GitHub Actions for the original run before taking further action. Radius did not resend this request.`
+  };
+  input.journal?.beforeSend({ correlationId: correlation, dispatchedAt });
   // The selected executor invokes this hook immediately before starting the subprocess.
   let dispatchStarted = false;
   let response;
@@ -167,12 +179,16 @@ export async function dispatchApprovedApplicationDelete(input: {
       }
     );
   } catch (error) {
-    if (!dispatchStarted) throw error;
+    if (!dispatchStarted) {
+      input.journal?.noSend();
+      throw error;
+    }
     return uncertain;
   }
   const raw = readDispatchResponse(response.stdout);
   if (response.timedOut || !raw) return uncertain;
   const { status, headers, body } = raw;
+  if (dispatchWasRejected(status)) input.journal?.rejected();
   if (status === "429") {
     const retryHeaders = headers
       .split(/\r?\n/u)
@@ -215,6 +231,7 @@ export async function dispatchApprovedApplicationDelete(input: {
     )
       return uncertain;
     runId = value.workflow_run_id;
+    input.journal?.received(runId);
   }
   return { kind: "accepted", runId, correlationId: correlation, dispatchedAt };
 }

@@ -109,6 +109,8 @@ export default defineConfig({
       "src/server/routes/deployments.test.ts",
       "src/server/services/application-delete-reconciliation.test.ts",
       "../adapter-shared/src/immutable-delete-bundle.test.ts",
+      "../adapter-shared/src/application-delete-recovery.test.ts",
+      "../adapter-shared/src/deployment-mutation-claims.test.ts",
       "test/integration/runtime/runtime-contracts.test.ts",
       "test/integration/runtime/authoring-lifecycle.test.ts",
       "test/integration/runtime/managed-authoring-observer.test.ts",

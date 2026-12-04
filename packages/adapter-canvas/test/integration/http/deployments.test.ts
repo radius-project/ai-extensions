@@ -6,7 +6,10 @@ import { redactGhCredentials } from "../../../src/gh.js";
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { parseDocument } from "yaml";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
@@ -69,6 +72,8 @@ import {
   createWorkflowArtifactReader,
   createDeploymentRepository,
   createDeploymentWorkflows,
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims,
   type WorkflowExecution
 } from "@radius-project/adapter-shared";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
@@ -663,6 +668,135 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
               approved_force_proof: `${deleteFixtureProof.artifactId}:${deleteFixtureProof.digest}`
             })
           })
+        );
+      });
+    }
+  );
+
+  it.each([false, true])(
+    "holds the durable claim across panels with or without a received run ID (%s)",
+    async (received) => {
+      const directory = await mkdtemp(join(tmpdir(), "radius-delete-http-"));
+      onTestFinished(() => rm(directory, { recursive: true, force: true }));
+      await withDeleteFixture(async ({ ports, run }) => {
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        const sent = vi.fn();
+        const originalRun = {
+          id: 8,
+          run_attempt: 1,
+          workflow_id: 21,
+          display_title: "Radius - Delete dev [radius:v1 app=todo] dep-fixture",
+          repository: { id: 5 },
+          event: "workflow_dispatch",
+          path: ".github/workflows/delete-application.yml",
+          head_sha: "b".repeat(40)
+        };
+        let published = received;
+        let terminal = false;
+        let historyUnavailable = !received;
+        let providerAvailable = true;
+        const observationFailure = new Error("Run history unavailable");
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        onTestFinished(() => {
+          log.mockRestore();
+        });
+        run.mockImplementation(async (args, options) => {
+          if (
+            !providerAvailable &&
+            args[1]?.endsWith(
+              `/contents/.github/workflows/delete-azure.yml?ref=${originalRun.head_sha}`
+            )
+          )
+            return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+          if (args.includes("POST")) {
+            options?.beforeExecute?.();
+            sent();
+            if (received)
+              return {
+                code: 0,
+                stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+                stderr: ""
+              };
+            throw new Error("Lost response");
+          }
+          if (args[1]?.includes("/runs?")) {
+            if (historyUnavailable) {
+              historyUnavailable = false;
+              throw observationFailure;
+            }
+            return deleteFixtureResponse({
+              total_count: published ? 1 : 0,
+              workflow_runs: published ? [originalRun] : []
+            });
+          }
+          if (args[1]?.endsWith("/actions/runs/8"))
+            return deleteFixtureResponse({
+              ...originalRun,
+              status: terminal ? "completed" : "in_progress",
+              conclusion: terminal ? "failure" : null
+            });
+          return read(args, options);
+        });
+        start({
+          bindDelete: createApplicationDeleteBinding({
+            ...ports,
+            recovery: createApplicationDeleteRecovery(
+              createDeploymentMutationClaims(directory)
+            )
+          }),
+          readDeleteLogin: ports.readDeleteLogin
+        });
+        const request = deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: deleteFixtureLogin
+        });
+        const first = await container!.getOrCreate("panel-a");
+        const second = await container!.getOrCreate("panel-b");
+        const send = (baseUrl: string) =>
+          post(baseUrl, "/api/delete-deployment", request);
+        const initial = await send(first.baseUrl);
+        if (received) {
+          expect(initial.status).toBe(200);
+          expect(await initial.json()).toMatchObject({
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+          });
+        } else {
+          expect(initial.status).toBe(504);
+          expect(await initial.json()).toMatchObject({
+            dispatch: "unconfirmed"
+          });
+          expect(log).toHaveBeenCalledWith(
+            expect.stringContaining(observationFailure.message)
+          );
+        }
+        const blocked = await send(second.baseUrl);
+        expect(blocked.status).toBe(409);
+        expect(await blocked.json()).toMatchObject({
+          error: expect.stringContaining("dep-fixture")
+        });
+        published = true;
+        terminal = true;
+        providerAvailable = false;
+        const missingWorkflow = await send(second.baseUrl);
+        expect(missingWorkflow.status).toBe(409);
+        expect(await missingWorkflow.json()).toMatchObject({
+          error: expect.stringContaining("remains blocked")
+        });
+        providerAvailable = true;
+        const observed = await send(second.baseUrl);
+        expect(observed.status).toBe(409);
+        expect(await observed.json()).toMatchObject({
+          error: expect.stringContaining("confirm again")
+        });
+        expect(sent).toHaveBeenCalledOnce();
+        expect(run).toHaveBeenCalledWith(
+          [
+            "api",
+            `/repos/${deleteFixtureTarget.repo}/contents/.github/workflows/delete-azure.yml?ref=${originalRun.head_sha}`
+          ],
+          expect.anything()
         );
       });
     }

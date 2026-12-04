@@ -4,7 +4,6 @@ import {
   type DeploymentRow
 } from "@radius-project/core";
 import {
-  applicationDeleteRunTitle,
   dispatchApprovedApplicationDelete,
   type ApplicationDeleteDispatchResult
 } from "./application-delete-dispatch.js";
@@ -12,6 +11,11 @@ import {
   resolveDeleteTemplateCommit,
   resolveImmutableDeleteBundle
 } from "./application-delete-revision.js";
+import {
+  readDeploymentMutationRepository,
+  type ApplicationDeleteRecovery,
+  type PrepareDeleteJournal
+} from "./application-delete-recovery.js";
 
 type Dispatch = Parameters<typeof dispatchApprovedApplicationDelete>[0];
 type Target = Dispatch["target"];
@@ -26,67 +30,8 @@ type SelectedGitHub = Parameters<typeof resolveImmutableDeleteBundle>[1] &
     resolveDeployment(target: Target): Promise<DeploymentRow | null>;
   };
 
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ?
-      Object.fromEntries(Object.entries(value))
-    : null;
-}
-
-function runId(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
-}
-
 function refuseForce(): never {
   throw new Error("Force deletion is not supported by this entry point.");
-}
-
-async function findVerifiedRun(
-  target: Target,
-  bundle: Awaited<ReturnType<typeof resolveImmutableDeleteBundle>>,
-  result: Exclude<ApplicationDeleteDispatchResult, { kind: "refused" }>,
-  read: SelectedGitHub["read"]
-): Promise<number | null> {
-  const base = `/repos/${target.repo}/actions`;
-  const workflow = bundle.workflowIds.application;
-  const title = applicationDeleteRunTitle(target, result.correlationId);
-  let candidate = result.kind === "accepted" ? result.runId : null;
-  if (candidate === null) {
-    const since = new Date(result.dispatchedAt - 10 * 60 * 1000).toISOString();
-    const search = new URLSearchParams({
-      event: "workflow_dispatch",
-      created: `>=${since}`,
-      per_page: "100"
-    });
-    const history = record(
-      await read(`${base}/workflows/${workflow}/runs?${search}`)
-    );
-    const runs: unknown = history?.workflow_runs;
-    if (!Array.isArray(runs) || history?.total_count !== runs.length)
-      return null;
-    for (const entry of runs as unknown[]) {
-      const run = record(entry);
-      if (!run || !runId(run.id) || typeof run.display_title !== "string")
-        return null;
-      if (run.display_title === title) {
-        if (candidate !== null) return null;
-        candidate = run.id;
-      }
-    }
-    if (candidate === null) return null;
-  }
-  const run = record(await read(`${base}/runs/${candidate}`));
-  const repository = record(run?.repository)?.full_name;
-  return (
-      run?.id === candidate &&
-        run.workflow_id === workflow &&
-        run.event === "workflow_dispatch" &&
-        run.head_sha === bundle.commit &&
-        run.display_title === title &&
-        typeof repository === "string" &&
-        repository.toLowerCase() === target.repo.toLowerCase()
-    ) ?
-      candidate
-    : null;
 }
 
 export async function executeImmutableApplicationDelete(input: {
@@ -97,14 +42,18 @@ export async function executeImmutableApplicationDelete(input: {
   awsEnabled: boolean;
   github: SelectedGitHub;
   verifyApproval(context: {
+    accountId: number;
+    correlationId: string;
     target: Target;
     identity: AdmittedApplicationDelete;
     login: string;
     workflow: { ref: string; commit: string; id: number };
-  }): Promise<void>;
+  }): Promise<boolean>;
   now: Dispatch["now"];
   id: Dispatch["id"];
   assertCurrent: Dispatch["assertCurrent"];
+  recovery: ApplicationDeleteRecovery;
+  reportError(error: unknown): void;
 }): Promise<ApplicationDeleteDispatchResult> {
   const {
     github,
@@ -140,17 +89,6 @@ export async function executeImmutableApplicationDelete(input: {
 
   assertCurrent();
   await github.verifyIdentity();
-  const sourceRevision = await resolveDeleteTemplateCommit((path) =>
-    github.read(path)
-  );
-  const bundle = await resolveImmutableDeleteBundle(
-    {
-      repo: target.repo,
-      sourceRevision,
-      variant: awsEnabled ? "azure-aws" : "azure"
-    },
-    github
-  );
   const admit = () =>
     admitApplicationDelete(target, selection, false, {
       async resolveDeployment() {
@@ -159,76 +97,95 @@ export async function executeImmutableApplicationDelete(input: {
       },
       probeConflict: refuseForce
     });
-  const admitted = await admit();
-  if (admitted.kind !== "admitted")
-    return {
-      kind: "refused",
-      error:
-        admitted.kind === "identity-refused" ?
-          admitted.error
-        : `Deletion admission refused: ${admitted.kind}.`
-    };
-
-  const result = await dispatchApprovedApplicationDelete({
-    target,
-    identity: admitted.identity,
-    force: false,
-    ref: bundle.ref,
-    workflowId: bundle.workflowIds.application,
-    read: (path) => github.read(path),
-    send: (args, options) => github.send(args, options),
-    redact: (value) => github.redact(value),
-    now,
-    id,
-    assertCurrent,
-    async verifyApproval() {
-      await verifyApproval({
-        target: { ...target },
-        identity: { ...admitted.identity },
-        login: approvedLogin,
-        workflow: {
-          ref: bundle.ref,
-          commit: bundle.commit,
-          id: bundle.workflowIds.application
-        }
-      });
-      if (github.login !== approvedLogin)
-        throw new Error(
-          "The selected GitHub account does not match the approval."
-        );
-      await github.verifyIdentity();
-      if ((await admit()).kind !== "admitted")
-        throw new Error(
-          "The approved deployment changed or could not be revalidated."
-        );
-    }
-  });
-  if (result.kind === "refused") return result;
-
-  let verified: number | null;
-  try {
-    verified = await findVerifiedRun(target, bundle, result, (path) =>
+  const dispatch = async (
+    journal: PrepareDeleteJournal,
+    accountId: number
+  ): Promise<ApplicationDeleteDispatchResult> => {
+    const sourceRevision = await resolveDeleteTemplateCommit((path) =>
       github.read(path)
     );
-  } catch {
-    return {
-      kind: "uncertain",
-      correlationId: result.correlationId,
-      dispatchedAt: result.dispatchedAt,
-      error: `Could not read the GitHub run evidence (${result.correlationId}). The deletion may have started; Radius did not resend it.`
-    };
-  }
-  if (verified === null)
-    return {
-      kind: "uncertain",
-      correlationId: result.correlationId,
-      dispatchedAt: result.dispatchedAt,
-      error: `No unique delete run could be verified (${result.correlationId}). GitHub may not have listed the run yet, or the run evidence did not match. The deletion may have started; Radius did not resend it.`
-    };
-  return {
-    kind: "accepted",
-    runId: verified,
-    correlationId: result.correlationId,
-    dispatchedAt: result.dispatchedAt
+    const bundle = await resolveImmutableDeleteBundle(
+      {
+        repo: target.repo,
+        sourceRevision,
+        variant: awsEnabled ? "azure-aws" : "azure"
+      },
+      github
+    );
+    const admitted = await admit();
+    if (admitted.kind !== "admitted")
+      return {
+        kind: "refused",
+        error:
+          admitted.kind === "identity-refused" ?
+            admitted.error
+          : `Deletion admission refused: ${admitted.kind}.`
+      };
+    return dispatchApprovedApplicationDelete({
+      target,
+      identity: admitted.identity,
+      force: false,
+      ref: bundle.ref,
+      workflowId: bundle.workflowIds.application,
+      read: (path) => github.read(path),
+      send: (args, options) => github.send(args, options),
+      redact: (value) => github.redact(value),
+      now,
+      id,
+      assertCurrent,
+      journal: journal({
+        environment: target.environment,
+        application: target.application,
+        deploymentId: admitted.identity.deploymentId,
+        sourceRunId: admitted.identity.runId,
+        sourceRunAttempt: admitted.identity.runAttempt,
+        provider: admitted.identity.provider,
+        workflowId: bundle.workflowIds.application,
+        ref: bundle.ref,
+        commit: bundle.commit
+      }),
+      async verifyApproval({ correlationId }) {
+        const approved = await verifyApproval({
+          accountId,
+          correlationId,
+          target: { ...target },
+          identity: { ...admitted.identity },
+          login: approvedLogin,
+          workflow: {
+            ref: bundle.ref,
+            commit: bundle.commit,
+            id: bundle.workflowIds.application
+          }
+        });
+        if (approved !== true)
+          throw new Error(
+            "The current delete request was not explicitly approved."
+          );
+        if (github.login !== approvedLogin)
+          throw new Error(
+            "The selected GitHub account does not match the approval."
+          );
+        await github.verifyIdentity();
+        if ((await admit()).kind !== "admitted")
+          throw new Error(
+            "The approved deployment changed or could not be revalidated."
+          );
+      }
+    });
   };
+  const repository = await readDeploymentMutationRepository(
+    target.repo,
+    (path) => github.read(path)
+  );
+  return input.recovery.execute(
+    { ...target, host: "github.com", repositoryId: repository.id },
+    {
+      login: approvedLogin,
+      verifyIdentity: () => github.verifyIdentity(),
+      read: (path) => github.read(path),
+      file: github.file.bind(github),
+      reportError: input.reportError
+    },
+    dispatch
+  );
 }

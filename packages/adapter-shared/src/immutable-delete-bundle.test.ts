@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { parse } from "yaml";
 import {
   immutableDeleteBundleTag,
@@ -14,6 +14,9 @@ import {
 } from "./application-delete-revision.js";
 import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
 import { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
+import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
+import { createApplicationDeleteRecovery } from "./application-delete-recovery.js";
+import { createDeploymentDeferred } from "../test/support/deployment.js";
 
 const repo = "octo/todo";
 const root = `/repos/${repo}`;
@@ -91,7 +94,10 @@ describe("unregistered immutable application deletion", () => {
     workflow_id: 1,
     head_sha: target,
     event: "workflow_dispatch",
-    repository: { full_name: repo }
+    repository: { id: 64, full_name: repo },
+    path: ".github/workflows/delete-application.yml",
+    run_attempt: 1,
+    status: "in_progress"
   };
   const deployment = {
     app: "todo",
@@ -106,6 +112,14 @@ describe("unregistered immutable application deletion", () => {
 
   async function execution(includeAws = false) {
     const ports = await fixture(includeAws);
+    const dir = await mkdtemp(join(tmpdir(), "radius-delete-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    ports.replies.set(root, {
+      id: 64,
+      full_name: repo,
+      default_branch: "main"
+    });
+    ports.replies.set("/user", { id: 17, login: "operator" });
     ports.replies.set(`${root}/deployments?environment=staging&per_page=1`, [
       { id: 7, environment: "staging" }
     ]);
@@ -122,7 +136,7 @@ describe("unregistered immutable application deletion", () => {
     });
     const verifyIdentity = vi.fn(async () => {});
     const assertCurrent = vi.fn();
-    const verifyApproval = vi.fn(async () => {});
+    const verifyApproval = vi.fn(async () => true);
     const request = {
       target: { repo, application: "todo", environment: "staging" },
       selection: { ...deployment },
@@ -138,17 +152,109 @@ describe("unregistered immutable application deletion", () => {
           return ports.read(path);
         },
         verifyIdentity,
-        resolveDeployment: vi.fn(async () => deployment),
+        resolveDeployment: vi.fn(
+          async (): Promise<typeof deployment | null> => deployment
+        ),
         send,
         redact: (value: string) => value
       },
       verifyApproval,
+      recovery: createApplicationDeleteRecovery(
+        createDeploymentMutationClaims(dir)
+      ),
+      reportError: vi.fn(),
       assertCurrent,
       now: () => 1_000_000,
       id: () => "one"
     };
-    return { request, ports, send };
+    return { request, ports, send, dir };
   }
+
+  it("shares active preparation with a separately bound delete caller in both race orders", async () => {
+    const { request, send, dir } = await execution();
+    const peer = createApplicationDeleteRecovery(
+      createDeploymentMutationClaims(dir)
+    );
+    const peerTarget = {
+      ...request.target,
+      host: "github.com",
+      repositoryId: 64
+    };
+    const peerGitHub = { ...request.github, reportError: request.reportError };
+    const peerEntered = createDeploymentDeferred<void>();
+    const releasePeer = createDeploymentDeferred<void>();
+    const peerDispatch = vi.fn(async () => {
+      peerEntered.resolve();
+      await releasePeer.promise;
+      return { kind: "refused", error: "Peer did not confirm" } as const;
+    });
+    const pendingPeer = peer.execute(peerTarget, peerGitHub, peerDispatch);
+    try {
+      await Promise.race([peerEntered.promise, pendingPeer]);
+      await expect(
+        executeImmutableApplicationDelete(request)
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("already owns")
+      });
+      expect(request.verifyApproval).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      releasePeer.resolve();
+      await pendingPeer;
+    }
+
+    const approving = createDeploymentDeferred<void>();
+    const approval = createDeploymentDeferred<boolean>();
+    request.verifyApproval.mockImplementationOnce(async () => {
+      approving.resolve();
+      return approval.promise;
+    });
+    const pendingImmutable = executeImmutableApplicationDelete(request);
+    try {
+      await Promise.race([approving.promise, pendingImmutable]);
+      await expect(
+        peer.execute(peerTarget, peerGitHub, peerDispatch)
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("already owns")
+      });
+      expect(peerDispatch).toHaveBeenCalledOnce();
+    } finally {
+      approval.resolve(true);
+      await pendingImmutable;
+    }
+    expect(await pendingImmutable).toMatchObject({
+      kind: "accepted",
+      runId: 99
+    });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("reconciles an earlier delete after the deployment and bundle are gone", async () => {
+    const { request, ports, send } = await execution();
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "accepted",
+      runId: 99
+    });
+    ports.replies.set(runPath, {
+      ...run,
+      status: "completed",
+      conclusion: "success"
+    });
+    ports.file.mockRejectedValue(new Error("Bundle no longer available"));
+    request.github.resolveDeployment.mockResolvedValue(null);
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "refused",
+      error: expect.stringContaining("confirm again")
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(request.verifyApproval).toHaveBeenCalledOnce();
+  });
 
   it("uses the verified workflow and tag and corroborates the exact returned run", async () => {
     const { request, send } = await execution();
@@ -171,6 +277,8 @@ describe("unregistered immutable application deletion", () => {
       }
     });
     expect(request.verifyApproval).toHaveBeenCalledWith({
+      accountId: 17,
+      correlationId: "dep-one",
       target: request.target,
       identity: expect.objectContaining({
         deploymentId: "7",
@@ -180,7 +288,7 @@ describe("unregistered immutable application deletion", () => {
       login: request.approvedLogin,
       workflow: { ref: `refs/tags/${tag}`, commit: target, id: 1 }
     });
-    expect(request.github.verifyIdentity).toHaveBeenCalledTimes(2);
+    expect(request.github.verifyIdentity).toHaveBeenCalledTimes(3);
   });
 
   it.each([
@@ -251,9 +359,39 @@ describe("unregistered immutable application deletion", () => {
     const { request, send } = await execution();
     request.verifyApproval.mockImplementationOnce(async () => {
       request.github.login = "other";
+      return true;
     });
+
     await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
       "account does not match"
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("requires a fresh affirmative reply to the dispatch-bound approval", async () => {
+    const { request, send } = await execution();
+    request.verifyApproval.mockResolvedValueOnce(false);
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "not explicitly approved"
+    );
+    expect(send).not.toHaveBeenCalled();
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "accepted"
+    });
+    expect(request.verifyApproval).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a different GitHub user ID even if the login string is unchanged", async () => {
+    const { request, ports, send } = await execution();
+    request.verifyApproval.mockImplementationOnce(async () => {
+      ports.replies.set("/user", { id: 21, login: "operator" });
+      return true;
+    });
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "account changed before the approved dispatch"
     );
     expect(send).not.toHaveBeenCalled();
   });
@@ -319,6 +457,7 @@ describe("unregistered immutable application deletion", () => {
         ...deployment,
         runAttempt: 2
       });
+      return true;
     });
     await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
       "approved deployment changed"
@@ -361,7 +500,7 @@ describe("unregistered immutable application deletion", () => {
     ).resolves.toMatchObject({
       kind: "uncertain",
       correlationId: "dep-one",
-      error: expect.stringContaining("Could not read the GitHub run evidence")
+      error: expect.stringContaining("Could not read or save evidence")
     });
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -382,7 +521,7 @@ describe("unregistered immutable application deletion", () => {
     ).resolves.toMatchObject({
       kind: "uncertain",
       correlationId: "dep-one",
-      error: expect.stringContaining("the run evidence did not match")
+      error: expect.stringContaining("The target remains blocked")
     });
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -421,8 +560,9 @@ describe("unregistered immutable application deletion", () => {
           });
           const search = new URLSearchParams({
             event: "workflow_dispatch",
-            created: `>=${new Date(400_000).toISOString()}`,
-            per_page: "100"
+            created: `${new Date(400_000).toISOString()}..${new Date(1_600_000).toISOString()}`,
+            per_page: "100",
+            page: "1"
           });
           const history = `${root}/actions/workflows/1/runs?${search}`;
           ports.replies.set(
@@ -442,7 +582,7 @@ describe("unregistered immutable application deletion", () => {
             : {
                 kind: "uncertain",
                 correlationId: "dep-one",
-                error: expect.stringContaining("The deletion may have started")
+                error: expect.stringContaining("The target remains blocked")
               }
           );
           expect(

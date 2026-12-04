@@ -44,6 +44,42 @@ function fixture() {
 }
 
 describe("delete dispatch transport", () => {
+  it("journals the time at the send boundary, even when confirmation takes a while", async () => {
+    const { input, send } = fixture();
+    let time = 1;
+    const journal = {
+      verifyAccount: vi.fn(async () => {}),
+      beforeSend: vi.fn(),
+      noSend: vi.fn(),
+      rejected: vi.fn(),
+      received: vi.fn()
+    };
+    input.now = () => time;
+    input.verifyApproval = async () => {
+      time = 2_000_000;
+    };
+    input.journal = journal;
+    send.mockImplementationOnce(async (_args, options) => {
+      expect(journal.beforeSend).toHaveBeenCalledExactlyOnceWith({
+        correlationId: "dep-one",
+        dispatchedAt: 2_000_000
+      });
+      options.beforeExecute();
+      return {
+        code: 0,
+        stdout: 'HTTP/2 200\n\n{"workflow_run_id":42}',
+        stderr: ""
+      };
+    });
+    await expect(
+      dispatchApprovedApplicationDelete(input)
+    ).resolves.toMatchObject({
+      kind: "accepted",
+      dispatchedAt: 2_000_000
+    });
+    expect(journal.received).toHaveBeenCalledExactlyOnceWith(42);
+  });
+
   it("uses the workflow's exact correlation title", () => {
     expect(
       applicationDeleteRunTitle(

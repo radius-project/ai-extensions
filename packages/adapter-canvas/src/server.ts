@@ -5352,6 +5352,12 @@ export interface ProductionCanvasServerRuntimeOptions {
   accountContext: EnvironmentAccountContext;
   environmentOperationRunner?: EnvironmentOperationRunner;
   environmentDeletionPorts?: EnvironmentDeletionCoordinatorPorts;
+  applicationDeleteRecovery?: Parameters<
+    typeof createApplicationDeleteBinding
+  >[0]["recovery"];
+  reserveDeploymentMutation?: Parameters<
+    typeof createDeploymentAbandonmentService
+  >[0]["reserveMutation"];
   cliExec?: typeof cliExec;
   buildGraphViaRad?: typeof buildGraphViaRad;
   // The developer-only AWS switch, read once by the composition root. Off, AWS
@@ -5809,7 +5815,8 @@ export function createProductionCanvasServerRuntime(
       awsEnabled,
       now: Date.now,
       id: randomUUID,
-      sleep: sleepMs
+      sleep: sleepMs,
+      recovery: options.applicationDeleteRecovery
     }),
     isValidRepoSlug,
     readInstanceEntry: (instanceId) => {
@@ -6593,6 +6600,7 @@ export function createProductionCanvasServerRuntime(
   });
 
   const abandonment = createDeploymentAbandonmentService({
+    reserveMutation: options.reserveDeploymentMutation,
     ghCommandPresentation: GH_COMMAND_PRESENTATION,
     isValidRepoSlug,
     readInstanceState: (instanceId) =>

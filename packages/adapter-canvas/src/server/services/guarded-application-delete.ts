@@ -1,8 +1,11 @@
 import {
+  deleteWorkflowDigest,
   dispatchApprovedApplicationDelete,
   matchesApplicationDeleteWorkflow,
   resolveApplicationDeleteRevision,
-  type ApplicationDeleteDispatchResult
+  type ApplicationDeleteDispatchResult,
+  type ApplicationDeleteRecovery,
+  type PrepareDeleteJournal
 } from "@radius-project/adapter-shared";
 import {
   confirmedWorkflowConclusion,
@@ -149,7 +152,34 @@ export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
   return { read, file, discover };
 }
 
-export async function executeGuardedApplicationDelete(input: {
+export function createSelectedDeleteRecoveryGitHub(
+  executor: SelectedGhExecutor
+) {
+  const github = createSelectedDeleteGitHub(executor);
+  return {
+    login: executor.login,
+    verifyIdentity: () => executor.verifyIdentity(),
+    read: github.read,
+    file: async (...args: Parameters<typeof github.file>) =>
+      (await github.file(...args))?.content ?? null
+  };
+}
+
+export function bindDeploymentMutationReservation(input: {
+  recovery: ApplicationDeleteRecovery;
+  activeLogin(): Promise<string>;
+  createReadOnlyExecutor(login: string): Promise<SelectedGhExecutor>;
+}) {
+  return async (target: Pick<Target, "repo" | "environment">) => {
+    const executor = await input.createReadOnlyExecutor(
+      await input.activeLogin()
+    );
+    const github = createSelectedDeleteRecoveryGitHub(executor);
+    return input.recovery.reserveMutation(target, github);
+  };
+}
+
+type GuardedDeleteInput = {
   target: Target;
   identity: AdmittedApplicationDelete;
   force: boolean;
@@ -160,8 +190,13 @@ export async function executeGuardedApplicationDelete(input: {
   sleep(ms: number): Promise<void>;
   assertCurrent(): void;
   verifyApproval(): Promise<void>;
-}): Promise<ApplicationDeleteDispatchResult> {
-  const { target, identity, executor, workflows, assertCurrent } = input;
+  recovery?: ApplicationDeleteRecovery;
+};
+
+export async function executeGuardedApplicationDelete(
+  input: GuardedDeleteInput
+): Promise<ApplicationDeleteDispatchResult> {
+  const { target, identity, executor } = input;
   const proof = identity.forceProof;
   if (
     input.force &&
@@ -172,8 +207,29 @@ export async function executeGuardedApplicationDelete(input: {
     throw new Error("The force deletion has no verifiable conflict artifact.");
   const { repo } = target;
   const github = createSelectedDeleteGitHub(executor);
+  const { id, branch } = await readDeleteRepository(repo, github.read);
+  const execute = (journal?: PrepareDeleteJournal) =>
+    executePreparedDelete(input, github, branch, journal);
+  if (!input.recovery) return execute();
+  return input.recovery.execute(
+    { ...target, host: "github.com", repositoryId: id },
+    {
+      ...createSelectedDeleteRecoveryGitHub(executor),
+      reportError: (error) => console.error(executor.errorMessage(error))
+    },
+    execute
+  );
+}
+
+async function executePreparedDelete(
+  input: GuardedDeleteInput,
+  github: ReturnType<typeof createSelectedDeleteGitHub>,
+  branch: string,
+  journal?: PrepareDeleteJournal
+): Promise<ApplicationDeleteDispatchResult> {
+  const { target, identity, executor, workflows, assertCurrent } = input;
+  const { repo } = target;
   const base = `/repos/${repo}`;
-  const { branch } = await readDeleteRepository(repo, github.read);
   if (identity.provider !== "azure" && identity.provider !== "aws")
     throw new Error(
       "The approved deployment does not identify a supported provider."
@@ -187,9 +243,12 @@ export async function executeGuardedApplicationDelete(input: {
   });
   let ref: string;
   let registration: number;
+  let commit: string;
+  let workflowDigests: Record<string, string> | undefined;
   if (revision.kind === "verified") {
     ref = revision.ref;
     registration = revision.workflowId;
+    commit = revision.commit;
   } else {
     // Commit providers before the dispatcher so registration never points at
     // an incomplete reusable workflow set.
@@ -236,6 +295,8 @@ export async function executeGuardedApplicationDelete(input: {
       !commitId.test(head.sha)
     )
       throw new Error("Could not verify the current default branch commit.");
+    commit = head.sha;
+    workflowDigests = {};
     for (const name of files) {
       const current = await github.file(
         repo,
@@ -251,6 +312,7 @@ export async function executeGuardedApplicationDelete(input: {
         )
       )
         throw new Error(`Could not verify the synchronized ${name}.`);
+      workflowDigests[name] = deleteWorkflowDigest(current.content);
     }
     if (updatedDispatcher) await input.sleep(3000);
     const active = data(
@@ -281,6 +343,18 @@ export async function executeGuardedApplicationDelete(input: {
     id: input.id,
     assertCurrent,
     verifyApproval: input.verifyApproval,
+    journal: journal?.({
+      environment: target.environment,
+      application: target.application,
+      deploymentId: identity.deploymentId,
+      sourceRunId: identity.runId,
+      sourceRunAttempt: identity.runAttempt,
+      provider: identity.provider,
+      workflowId: registration,
+      ref,
+      commit,
+      workflowDigests
+    }),
     rejectionHint: (status, detail) =>
       (
         revision.kind === "rollout" &&

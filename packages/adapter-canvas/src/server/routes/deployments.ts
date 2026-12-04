@@ -78,6 +78,7 @@ export interface DeploymentsInstanceEntry {
 export interface DeploymentsDependencies {
   readDeleteLogin(): Promise<string>;
   bindDelete(login: string): Promise<{
+    reconcile?(target: DeleteConflictRequest): Promise<string | null>;
     resolveDeployment(
       target: DeleteConflictRequest
     ): Promise<DeploymentRow | null>;
@@ -728,6 +729,14 @@ export async function handleDeleteDeployment(
       return;
     }
     const selected = await dependencies.bindDelete(data.deleteLogin);
+    if (selected.reconcile) {
+      const blocked = await selected.reconcile(target);
+      if (blocked) {
+        releaseReservation();
+        respond(409, { error: blocked });
+        return;
+      }
+    }
     // Backstop the UI with GitHub's persisted state too. This covers a
     // deployment started from another canvas instance or browser session.
     const admission = await admitApplicationDelete(
@@ -765,6 +774,11 @@ export async function handleDeleteDeployment(
         execution.dispatchedAt
       );
     if (execution.kind === "uncertain") {
+      if (selected.reconcile) {
+        releaseReservation();
+        respond(504, { dispatch: "unconfirmed", error: execution.error });
+        return;
+      }
       let runId: number | string | null = null;
       try {
         runId = await reconcileApplicationDelete(findRun);
@@ -810,7 +824,8 @@ export async function handleDeleteDeployment(
           ).slice(0, 2000)
       );
     }
-    retainPublicationGrace();
+    if (selected.reconcile) releaseReservation();
+    else retainPublicationGrace();
     respond(200, { success: true, runUrl, forced: force });
   } catch (e) {
     releaseReservation();
