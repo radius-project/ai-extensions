@@ -830,6 +830,53 @@ describe("--begin", () => {
     expect(fs.existsSync(begin(target))).toBe(true);
   });
 
+  // Publish and abort canonicalize .radius before confining the staging
+  // directory to it, so the path a first run prints must already be canonical.
+  // The "junction" type is ignored on POSIX and lets Windows create the
+  // directory link without Developer Mode or administrator rights.
+  it.each([
+    ["publish", ["--staging"]],
+    ["abort", ["--abort", "--staging"]]
+  ])(
+    "prints a path %s accepts when it creates .radius under a symlinked parent",
+    (_, flags) => {
+      const target = repo();
+      fs.rmSync(target.radiusDir, { recursive: true, force: true });
+      const linked = path.join(
+        fs.realpathSync(
+          fs.mkdtempSync(path.join(os.tmpdir(), "promote-link-"))
+        ),
+        "repo"
+      );
+      temporaryDirectories.add(path.dirname(linked));
+      fs.symlinkSync(target.root, linked, "junction");
+      const radiusDir = path.join(linked, ".radius");
+
+      const started = run(linked, [
+        "--begin",
+        "--run-id",
+        "linked",
+        "--radius-dir",
+        radiusDir
+      ]);
+      expect(started.status, started.stderr).toBe(0);
+      expect(started.stdout).toBe(
+        path.join(target.radiusDir, `${STAGING_DIR_PREFIX}linked`)
+      );
+      stageCompleteRun(started.stdout);
+
+      const finished = run(linked, [
+        ...flags,
+        started.stdout,
+        "--radius-dir",
+        radiusDir
+      ]);
+
+      expect(finished.status, finished.stderr).toBe(0);
+      expect(fs.existsSync(started.stdout)).toBe(false);
+    }
+  );
+
   // Starting a run writes NOTHING outside its staging directory, including the
   // ignore rule. That is what lets a failed run be byte-identical by
   // construction rather than by a revert that has to be correct.
