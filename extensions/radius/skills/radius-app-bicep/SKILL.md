@@ -156,7 +156,7 @@ Rules:
 
 - Never write, copy, or move a generated file into `.radius/` yourself, and never hand-write the files the script publishes. A file you place there directly is exactly the partial write staging exists to prevent.
 - Never re-run modeling "to finish the job" after a refusal without starting a new run with `--begin`. A retry starts from a clean slate.
-- Only the files listed above are published. Anything else you leave in the staging directory is discarded with it, so never keep notes, scratch output, or intermediate files there and expect them to survive.
+- Only the files listed above are published. Anything else you leave in the staging directory is discarded with it, so never keep notes, scratch output, or intermediate files there and expect them to survive. When it publishes (exit `0` or `2`), the script names each discarded file on stderr after `Not published:`, leaving out its own bookkeeping. Discarded scratch output needs no action. Treat a discarded `.bicep`, `.yaml`, or `.tgz` file as a model file the published model lacks: start a new run that writes it under a listed name, or tell the user which file was not published.
 - If the script refuses because a file in `.radius/` changed during the run, the user edited it while you were working. Report that their version is intact, that nothing was published, and offer to re-run modeling. Do not attempt to merge, restore, or overwrite their file.
 
 ### When a step fails

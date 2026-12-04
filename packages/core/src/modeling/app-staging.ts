@@ -70,6 +70,18 @@ export const CUSTOM_TYPE_STAGED_FILES: readonly string[] = [
 // rather than being another required member of it.
 export const STAGING_RUN_RECORD = "run.json";
 
+// Files the run's tooling writes into the staging directory for its own use
+// rather than for the repository: the ignore file that hides it from git, the
+// run record, and the type resolutions `show-radius-type.mjs` stages for the
+// Bicep checker. Every successful run discards them, so the discard report
+// leaves them out; listing them would bury a file that matters under files that
+// never do.
+const STAGING_BOOKKEEPING_FILES: readonly string[] = [
+  STAGING_SELF_IGNORE_FILE,
+  STAGING_RUN_RECORD,
+  "resolved-types.json"
+];
+
 // A run id is interpolated into a directory name, so it is reduced to a bounded
 // inert token first. Anything outside the allowed set collapses to a hyphen,
 // which keeps a caller-supplied id from introducing a path separator, a
@@ -305,6 +317,45 @@ export function isPublishableExtraArtifact(name: unknown): boolean {
     typeof name === "string" &&
     (name === "custom-recipe-pack.bicep" ||
       /^(?:[a-z0-9-]+|[a-z][A-Za-z0-9]*)-recipe\.bicep$/u.test(name))
+  );
+}
+
+// Staged entries a publish leaves behind in the staging directory, to be
+// discarded with it, in a stable order. The run's own bookkeeping is left out.
+//
+// Discarding them is deliberate (see isPublishableExtraArtifact); discarding
+// them silently is not. A model file whose name misses the allowlist would
+// otherwise vanish while the run reports success, and nobody would learn that
+// part of the model never arrived.
+export function discardedStagedFiles(
+  stagedFiles: ReadonlyArray<unknown> | null | undefined
+): string[] {
+  const names = (Array.isArray(stagedFiles) ? stagedFiles : []).filter(
+    (name): name is string => typeof name === "string"
+  );
+  const published = new Set(publishableFiles(names));
+  return [...new Set(names)]
+    .filter(
+      (name) =>
+        !published.has(name) && !STAGING_BOOKKEEPING_FILES.includes(name)
+    )
+    .sort();
+}
+
+// What a successful publish says about the entries it did not publish, or an
+// empty string when there were none. The published model is valid and most
+// discards are scratch output, so this is a note rather than a refusal; naming
+// every entry is what lets the reader spot the one that was not scratch.
+export function discardedFilesMessage(
+  discarded: ReadonlyArray<string>
+): string {
+  if (discarded.length === 0) return "";
+  return (
+    `Not published: ${discarded.join(", ")}. Only the files listed in the ` +
+    "radius-app-bicep skill are published, and anything else in the staging " +
+    "directory is discarded with it. If one of these belongs to the " +
+    "application model, the published model is missing it: rename it to a " +
+    "listed name and re-run modeling."
   );
 }
 
