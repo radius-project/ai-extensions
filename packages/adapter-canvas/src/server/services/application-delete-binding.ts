@@ -143,7 +143,11 @@ export function createApplicationDeleteBinding(
               await identify(target),
               github,
               recoveryRunId === undefined ? undefined : (
-                { application: target.application, runId: recoveryRunId }
+                {
+                  application: target.application,
+                  runId: recoveryRunId,
+                  now: deps.now
+                }
               )
             );
             if (!observed) return null;

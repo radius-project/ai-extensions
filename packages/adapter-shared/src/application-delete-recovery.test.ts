@@ -481,7 +481,11 @@ it("does not reveal a pending claim for a different application or a nonexistent
 it("settles an operator-supplied run only with exact original and terminal evidence, without relying on history", async () => {
   const { claims, make, gh } = fixture();
   const claim = seedUnconfirmed(claims);
-  const candidate = { application: evidence.application, runId: 42 };
+  const candidate = {
+    application: evidence.application,
+    runId: 42,
+    now: () => correlation.dispatchedAt
+  };
   const completed = {
     ...run,
     status: "completed",
@@ -504,6 +508,7 @@ it("settles an operator-supplied run only with exact original and terminal evide
   expect(gh.read).not.toHaveBeenCalled();
   for (const unproven of [
     { ...completed, display_title: "A different delete" },
+    { ...completed, workflow_id: 12 },
     { ...completed, actor: { ...account, id: 8 } },
     { ...completed, created_at: undefined },
     { ...completed, created_at: new Date(1).toISOString() }
@@ -537,8 +542,89 @@ it("settles an operator-supplied run only with exact original and terminal evide
     run: { id: 42, terminal: true },
     settled: true
   });
-  expect(gh.read.mock.calls).toEqual(Array.from({ length: 7 }, () => [path]));
+  expect(gh.read.mock.calls).toEqual(Array.from({ length: 8 }, () => [path]));
   expect(claims.pendingDelete(target)).toBeNull();
+});
+
+it.each([
+  [-600_001, false],
+  [-600_000, true],
+  [day + 600_000, true],
+  [day + 600_001, false]
+])(
+  "applies the explicit recovery time bounds at offset %s",
+  async (offset, settles) => {
+    const { claims, make, gh } = fixture();
+    seedUnconfirmed(claims);
+    const now = vi.fn(() => correlation.dispatchedAt + day);
+    gh.read.mockResolvedValueOnce({
+      ...run,
+      actor: account,
+      created_at: new Date(correlation.dispatchedAt + offset).toISOString(),
+      status: "completed",
+      conclusion: "success"
+    });
+    await expect(
+      make().reconcile(target, gh, {
+        application: evidence.application,
+        runId: 42,
+        now
+      })
+    ).resolves.toMatchObject({ settled: settles });
+    expect(now).toHaveBeenCalledOnce();
+    expect(gh.read.mock.calls).toEqual([[path]]);
+    expect(claims.pendingDelete(target) === null).toBe(settles);
+  }
+);
+
+it.each([NaN, Number.MAX_SAFE_INTEGER, 399_999])(
+  "keeps the claim when the host clock cannot verify a run (%s)",
+  async (now) => {
+    const { claims, make, gh } = fixture();
+    seedUnconfirmed(claims);
+    gh.read.mockResolvedValueOnce({
+      ...run,
+      actor: account,
+      created_at: new Date(correlation.dispatchedAt).toISOString(),
+      status: "completed",
+      conclusion: "success"
+    });
+    await expect(
+      make().reconcile(target, gh, {
+        application: evidence.application,
+        runId: 42,
+        now: () => now
+      })
+    ).rejects.toThrow("Check the host clock");
+    expect(claims.pendingDelete(target)).not.toBeNull();
+  }
+);
+
+it("does not settle a replacement claim after reading the original run", async () => {
+  const { claims, make, gh } = fixture();
+  const original = seedUnconfirmed(claims);
+  gh.read.mockImplementationOnce(async () => {
+    claims.releaseRejected(original);
+    seedUnconfirmed(claims);
+    return {
+      ...run,
+      actor: account,
+      created_at: new Date(correlation.dispatchedAt + day).toISOString(),
+      status: "completed",
+      conclusion: "success"
+    };
+  });
+  await expect(
+    make().reconcile(target, gh, {
+      application: evidence.application,
+      runId: 42,
+      now: () => correlation.dispatchedAt + day
+    })
+  ).resolves.toMatchObject({
+    run: { id: 42, terminal: true },
+    settled: false
+  });
+  expect(claims.pendingDelete(target)?.claim.token).not.toBe(original.token);
 });
 
 it("checks the exact expected Canvas workflow chain if a branch moves before dispatch", async () => {

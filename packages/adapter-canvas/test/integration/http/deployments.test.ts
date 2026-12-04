@@ -878,121 +878,205 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     }
   );
 
-  it("lets the authenticated operator abandon an old receiptless claim over loopback without sending a delete", async () => {
-    const directory = await mkdtemp(
-      join(tmpdir(), "radius-abandon-delete-http-")
-    );
-    onTestFinished(() => rm(directory, { recursive: true, force: true }));
-    await withDeleteFixture(async ({ ports, run }) => {
-      const read = run.getMockImplementation();
-      if (!read) throw new Error("Missing GitHub fixture");
-      let switchAfterHistory = false;
-      let selectedLogin = deleteFixtureLogin;
-      run.mockImplementation(async (args, options) => {
-        if (args[1]?.includes("/runs?")) {
-          if (switchAfterHistory) selectedLogin = "different-user";
-          return deleteFixtureResponse({ total_count: 0, workflow_runs: [] });
-        }
-        return read(args, options);
-      });
-      const claims = createDeploymentMutationClaims(directory);
-      const target = {
-        ...deleteFixtureTarget,
-        host: "github.com",
-        repositoryId: 5
-      };
-      const preparation = claims.prepareDelete(target);
-      if (!preparation) throw new Error("Missing preparation lock");
-      const eligibleAt = ports.now();
-      preparation.recordSend({
-        ...deleteFixtureTarget,
-        account: deleteFixtureLogin,
-        accountId: 17,
-        workflowId: 21,
-        ref: "refs/heads/main",
-        commit: "a".repeat(40),
-        deploymentId: deleteFixtureApproval.deploymentId,
-        sourceRunId: deleteFixtureApproval.runId,
-        sourceRunAttempt: deleteFixtureApproval.runAttempt,
-        provider: deleteFixtureApproval.provider,
-        correlationId: "dep-manual",
-        dispatchedAt: eligibleAt - 24 * 60 * 60 * 1000
-      });
-      const recoveryNonce = "fixture-recovery-nonce";
-      start(
-        {
-          bindDelete: createApplicationDeleteBinding({
-            ...ports,
-            readDeleteLogin: async () => selectedLogin,
-            recovery: createApplicationDeleteRecovery(claims)
-          }),
-          readDeleteLogin: ports.readDeleteLogin
-        },
-        { recoveryNonce }
+  it.each([false, true])(
+    "recovers an old receiptless claim over loopback without sending a delete (late run: %s)",
+    async (lateRun) => {
+      const directory = await mkdtemp(
+        join(tmpdir(), "radius-abandon-delete-http-")
       );
-      const entry = await container!.getOrCreate("panel-a");
-      const recover = (payload: Record<string, unknown>) =>
-        fetch(`${entry.baseUrl}/api/recover-application-delete`, {
-          method: "POST",
-          headers: {
-            Origin: entry.baseUrl,
-            "Sec-Fetch-Site": "same-origin",
-            "X-Radius-Mutation-Nonce": recoveryNonce
-          },
-          body: JSON.stringify({
-            ...deleteFixtureTarget,
-            deleteLogin: deleteFixtureLogin,
-            ...payload
-          })
+      onTestFinished(() => rm(directory, { recursive: true, force: true }));
+      await withDeleteFixture(async ({ ports, run }) => {
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        let switchAfterHistory = false;
+        let selectedLogin = deleteFixtureLogin;
+        const eligibleAt = ports.now();
+        const dispatchedAt = eligibleAt - 24 * 60 * 60 * 1000;
+        const lateOriginal = {
+          id: 8,
+          run_attempt: 1,
+          workflow_id: 21,
+          display_title: "Radius - Delete dev [radius:v1 app=todo] dep-manual",
+          repository: { id: 5 },
+          event: "workflow_dispatch",
+          path: ".github/workflows/delete-application.yml",
+          head_sha: "a".repeat(40),
+          actor: { id: 17 },
+          created_at: new Date(dispatchedAt + 11 * 60 * 1000).toISOString(),
+          status: "completed",
+          conclusion: "success"
+        };
+        run.mockImplementation(async (args, options) => {
+          if (args[1]?.includes("/runs?")) {
+            if (switchAfterHistory) selectedLogin = "different-user";
+            const created = new URL(
+              args[1],
+              "https://api.github.com"
+            ).searchParams
+              .get("created")
+              ?.split("..");
+            const visible =
+              lateRun &&
+              created?.[1] &&
+              Date.parse(lateOriginal.created_at) <= Date.parse(created[1]);
+            return deleteFixtureResponse({
+              total_count: visible ? 1 : 0,
+              workflow_runs: visible ? [lateOriginal] : []
+            });
+          }
+          if (lateRun && args[1]?.endsWith("/actions/runs/8"))
+            return deleteFixtureResponse(lateOriginal);
+          return read(args, options);
         });
-      const inspection = await recover({ action: "inspect" });
-      expect(inspection.status).toBe(200);
-      expect(await inspection.json()).toEqual({
-        correlationId: "dep-manual",
-        eligibleAt
-      });
-      const action = {
-        action: "abandon-unconfirmed",
-        correlationId: "dep-manual"
-      };
-      expect(
-        (await recover({ ...action, acceptLateDeleteRisk: "true" })).status
-      ).toBe(400);
-      expect(
-        (
-          await recover({
+        const claims = createDeploymentMutationClaims(directory);
+        const target = {
+          ...deleteFixtureTarget,
+          host: "github.com",
+          repositoryId: 5
+        };
+        const preparation = claims.prepareDelete(target);
+        if (!preparation) throw new Error("Missing preparation lock");
+        preparation.recordSend({
+          ...deleteFixtureTarget,
+          account: deleteFixtureLogin,
+          accountId: 17,
+          workflowId: 21,
+          ref: "refs/heads/main",
+          commit: "a".repeat(40),
+          deploymentId: deleteFixtureApproval.deploymentId,
+          sourceRunId: deleteFixtureApproval.runId,
+          sourceRunAttempt: deleteFixtureApproval.runAttempt,
+          provider: deleteFixtureApproval.provider,
+          correlationId: "dep-manual",
+          dispatchedAt
+        });
+        const recoveryNonce = "fixture-recovery-nonce";
+        start(
+          {
+            bindDelete: createApplicationDeleteBinding({
+              ...ports,
+              readDeleteLogin: async () => selectedLogin,
+              recovery: createApplicationDeleteRecovery(claims)
+            }),
+            readDeleteLogin: ports.readDeleteLogin
+          },
+          { recoveryNonce }
+        );
+        const entry = await container!.getOrCreate("panel-a");
+        const recover = (payload: Record<string, unknown>) =>
+          fetch(`${entry.baseUrl}/api/recover-application-delete`, {
+            method: "POST",
+            headers: {
+              Origin: entry.baseUrl,
+              "Sec-Fetch-Site": "same-origin",
+              "X-Radius-Mutation-Nonce": recoveryNonce
+            },
+            body: JSON.stringify({
+              ...deleteFixtureTarget,
+              deleteLogin: deleteFixtureLogin,
+              ...payload
+            })
+          });
+        const inspection = await recover({ action: "inspect" });
+        expect(inspection.status).toBe(200);
+        expect(await inspection.json()).toEqual({
+          correlationId: "dep-manual",
+          eligibleAt
+        });
+        const action = {
+          action: "abandon-unconfirmed",
+          correlationId: "dep-manual"
+        };
+        expect(
+          (await recover({ ...action, acceptLateDeleteRisk: "true" })).status
+        ).toBe(400);
+        expect(
+          (
+            await recover({
+              ...action,
+              correlationId: "dep-old",
+              acceptLateDeleteRisk: true
+            })
+          ).status
+        ).toBe(400);
+        expect(claims.pendingDelete(target)).not.toBeNull();
+        if (lateRun) {
+          const request = deleteBody({
+            ...deleteFixtureTarget,
+            runUrl: deleteFixtureApproval.runUrl,
+            deleteLogin: deleteFixtureLogin
+          });
+          const blocked = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            request
+          );
+          expect(blocked.status).toBe(409);
+          expect(await blocked.json()).toMatchObject({
+            error: expect.stringContaining("remains blocked")
+          });
+          const refused = await recover({
             ...action,
-            correlationId: "dep-old",
             acceptLateDeleteRisk: true
-          })
-        ).status
-      ).toBe(400);
-      expect(claims.pendingDelete(target)).not.toBeNull();
-      switchAfterHistory = true;
-      const changed = await recover({ ...action, acceptLateDeleteRisk: true });
-      expect(changed.status).toBe(400);
-      expect(await changed.json()).toMatchObject({
-        error: expect.stringContaining("account changed")
+          });
+          expect(refused.status).toBe(400);
+          expect(await refused.json()).toMatchObject({
+            error: expect.stringContaining("lists a run with this correlation")
+          });
+          expect(claims.pendingDelete(target)).not.toBeNull();
+          const verified = await recover({ recoveryRunId: 8 });
+          expect(verified.status).toBe(200);
+          expect(await verified.json()).toMatchObject({ recovered: true });
+          expect(claims.pendingDelete(target)).toBeNull();
+          const withoutApproval = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            deleteBody({
+              ...deleteFixtureTarget,
+              deleteLogin: undefined
+            })
+          );
+          expect(withoutApproval.status).toBe(409);
+          expect(await withoutApproval.json()).toMatchObject({
+            error: expect.stringContaining("Select and confirm")
+          });
+          expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
+            false
+          );
+          return;
+        }
+        switchAfterHistory = true;
+        const changed = await recover({
+          ...action,
+          acceptLateDeleteRisk: true
+        });
+        expect(changed.status).toBe(400);
+        expect(await changed.json()).toMatchObject({
+          error: expect.stringContaining("account changed")
+        });
+        expect(claims.pendingDelete(target)).not.toBeNull();
+        selectedLogin = deleteFixtureLogin;
+        switchAfterHistory = false;
+        const response = await recover({
+          ...action,
+          acceptLateDeleteRisk: true
+        });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          abandoned: true,
+          correlationId: "dep-manual",
+          abandonedAt: eligibleAt
+        });
+        expect(
+          (await recover({ ...action, acceptLateDeleteRisk: true })).status
+        ).toBe(400);
+        expect(claims.pendingDelete(target)).toBeNull();
+        expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
+          false
+        );
       });
-      expect(claims.pendingDelete(target)).not.toBeNull();
-      selectedLogin = deleteFixtureLogin;
-      switchAfterHistory = false;
-      const response = await recover({ ...action, acceptLateDeleteRisk: true });
-      expect(response.status).toBe(200);
-      expect(await response.json()).toEqual({
-        abandoned: true,
-        correlationId: "dep-manual",
-        abandonedAt: eligibleAt
-      });
-      expect(
-        (await recover({ ...action, acceptLateDeleteRisk: true })).status
-      ).toBe(400);
-      expect(claims.pendingDelete(target)).toBeNull();
-      expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
-        false
-      );
-    });
-  });
+    }
+  );
 
   it("keeps healthy environments visible over HTTP when peers are incomplete or unreadable", async () => {
     const cleanupSelection = {

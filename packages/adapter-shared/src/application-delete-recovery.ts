@@ -37,6 +37,11 @@ const workflowPath = `.github/workflows/${DELETE_APP_DISPATCHER_FILE}`;
 const clockSkew = 10 * 60 * 1000;
 const minimumAbandonmentAge = 24 * 60 * 60 * 1000;
 
+interface ExplicitRunCandidate {
+  runId: number;
+  now(): number;
+}
+
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ?
       Object.fromEntries(Object.entries(value))
@@ -142,9 +147,10 @@ export async function observeRecordedDelete(
   target: Target,
   pending: PendingDelete,
   github: GitHubReader,
-  recoveryRunId?: number
+  explicit?: ExplicitRunCandidate
 ): Promise<{ id: number; terminal: boolean } | null> {
   const { intent } = pending;
+  const recoveryRunId = explicit?.runId;
   await github.verifyIdentity();
   const base = `/repos/${target.repo}/actions`;
   const title = applicationDeleteRunTitle(
@@ -201,18 +207,6 @@ export async function observeRecordedDelete(
     latest.head_sha !== original.head_sha
   )
     return null;
-  if (recoveryRunId !== undefined && pending.receipt === null) {
-    // A supplied candidate bypasses listing, not original dispatch provenance.
-    const createdAt =
-      typeof original.created_at === "string" ?
-        Date.parse(original.created_at)
-      : NaN;
-    if (
-      record(original.actor)?.id !== intent.accountId ||
-      !(Math.abs(createdAt - intent.dispatchedAt) <= clockSkew)
-    )
-      return null;
-  }
   if (original.head_sha !== intent.commit) {
     if (!intent.ref.startsWith("refs/heads/") || !intent.workflowDigests)
       return null;
@@ -225,6 +219,30 @@ export async function observeRecordedDelete(
       if (actual === null || deleteWorkflowDigest(actual) !== digest)
         return null;
     }
+  }
+  if (explicit && pending.receipt === null) {
+    // A supplied run bypasses listing, not original dispatch provenance.
+    const createdAt =
+      typeof original.created_at === "string" ?
+        Date.parse(original.created_at)
+      : NaN;
+    if (
+      record(original.actor)?.id !== intent.accountId ||
+      !Number.isFinite(createdAt)
+    )
+      return null;
+    const now = explicit.now();
+    const earliest = intent.dispatchedAt - clockSkew;
+    const latestAllowed = now + clockSkew;
+    if (
+      !Number.isSafeInteger(now) ||
+      !Number.isSafeInteger(latestAllowed) ||
+      now < earliest
+    )
+      throw new Error(
+        "Radius could not verify the recovery time window. Check the host clock and try again. The target remains blocked."
+      );
+    if (createdAt < earliest || createdAt > latestAllowed) return null;
   }
   return {
     id: candidate,
@@ -258,14 +276,14 @@ export function createApplicationDeleteRecovery(
   async function reconcile(
     target: Target,
     github: GitHubReader,
-    candidate?: { application: string; runId: number }
+    candidate?: ExplicitRunCandidate & { application: string }
   ) {
     const pending = claims.pendingDelete(target);
     if (!pending) return null;
     const run =
       candidate && pending.intent.application !== candidate.application ?
         null
-      : await observeRecordedDelete(target, pending, github, candidate?.runId);
+      : await observeRecordedDelete(target, pending, github, candidate);
     const settled = run?.terminal === true && claims.settleDelete(pending);
     return { pending, run, settled };
   }
