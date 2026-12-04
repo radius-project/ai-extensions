@@ -80,10 +80,11 @@ export function initializeDeleteRecovery(
   const submit = async (action: RecoveryAction): Promise<void> => {
     const current = target();
     const version = targetVersion;
+    status.textContent = "Checking application delete recovery…";
+    context.focus.focus(status);
     clearConfirmation();
     running = true;
     refresh();
-    status.textContent = "Checking application delete recovery…";
     try {
       const response = await context.net.fetch(
         "/api/recover-application-delete",

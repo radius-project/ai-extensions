@@ -27,6 +27,7 @@ type SelectedGitHub = Parameters<typeof resolveImmutableDeleteBundle>[1] &
   Pick<Dispatch, "send" | "redact"> & {
     login: string;
     verifyIdentity(): Promise<void>;
+    readAccount?(): Promise<unknown>;
     resolveDeployment(target: Target): Promise<DeploymentRow | null>;
   };
 
@@ -183,6 +184,7 @@ export async function executeImmutableApplicationDelete(input: {
       login: approvedLogin,
       verifyIdentity: () => github.verifyIdentity(),
       read: (path) => github.read(path),
+      readAccount: github.readAccount?.bind(github),
       file: github.file.bind(github),
       reportError: input.reportError
     },

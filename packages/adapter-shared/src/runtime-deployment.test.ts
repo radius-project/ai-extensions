@@ -6,7 +6,10 @@ import {
 } from "./runtime-deployment.js";
 import { createWorkflowObservationScope } from "./workflow-observation-scope.js";
 import type { DeployMonitorRequest } from "./deployment-monitor.js";
-import { createDeploymentDeferred } from "../test/support/deployment.js";
+import {
+  createDeploymentDeferred,
+  testDeploymentReservation
+} from "../test/support/deployment.js";
 
 const target = {
   repo: "fixture/app",
@@ -46,6 +49,7 @@ function fixture(
     })
   }));
   const runtime = createDeploymentRuntime({
+    reserveMutation: overrides.reserveMutation ?? testDeploymentReservation(),
     now: () => 0,
     id: () => String(++id),
     reportError,

@@ -86,7 +86,7 @@ function deployLandingView(state: CanvasState): string {
   </div>
   <button id="delete-recovery-verify" type="button" class="rad-btn rad-btn--neutral" disabled>Verify original run</button>
   <button id="delete-recovery-inspect" type="button" class="rad-btn rad-btn--neutral" disabled>Inspect unconfirmed delete</button>
-  <p id="delete-recovery-status" role="status" aria-live="polite"></p>
+  <p id="delete-recovery-status" role="status" aria-live="polite" tabindex="-1"></p>
   <div id="delete-recovery-confirmation" hidden>
     <p>A missing run does not prove that the original delete was never sent. It could still start later, including after a new operation.</p>
     <div class="rad-field">

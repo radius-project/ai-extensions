@@ -45,6 +45,7 @@ import {
   fetchFileFromRepo,
   getBranchHeadSha,
   getGitHubIdentity,
+  primeGhIdentity,
   resetGhIdentityCache,
   redactGhCredentials
 } from "./gh.js";
@@ -149,8 +150,9 @@ const applicationDeleteRecovery = createApplicationDeleteRecovery(
 );
 const reserveDeploymentMutation = bindDeploymentMutationReservation({
   recovery: applicationDeleteRecovery,
-  readIdentity: () => getGitHubIdentity({ fresh: true }),
-  createReadOnlyExecutor: accountContext.coordinator.createReadOnlyExecutor
+  prepareCredential: primeGhIdentity,
+  execute: cliExec,
+  redact: redactGhCredentials
 });
 const deploymentRuntime = createProductionDeploymentRuntime({
   awsEnabled,

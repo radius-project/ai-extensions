@@ -3,6 +3,7 @@ import {
   redactCredentials
 } from "@radius-project/core";
 import { redactGhCredentials } from "../../../src/gh.js";
+import { createTestMutationClaims } from "../../support/server/mutation-claims.js";
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -258,7 +259,9 @@ function start(
     roleName: "radius-deploy-octo-todolist",
     added: []
   };
+  const mutations = createTestMutationClaims();
   const awsTrustRepair = createAwsTrustRepairService({
+    reserveMutation: mutations.reserveDeploymentMutation,
     awsEnabled,
     readInstanceState: () => readInstanceState(),
     cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
@@ -272,6 +275,7 @@ function start(
     errorMessage: (error) => String(error)
   });
   const abandonment = createDeploymentAbandonmentService({
+    reserveMutation: mutations.reserveDeploymentMutation,
     isValidRepoSlug,
     readInstanceState: () => readInstanceState(),
     activeDeploymentMutation,
@@ -565,13 +569,16 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const unexpected = () => {
       throw new Error("Unexpected external deletion work");
     };
+    const mutations = createTestMutationClaims();
     const deployment = createProductionDeploymentRuntime({
-      awsEnabled: false
+      awsEnabled: false,
+      reserveMutation: mutations.reserveDeploymentMutation
     });
     const sdk = await createRuntimeSdkHarness({}, (deps) => {
       deps.deployment = deployment;
     });
     const bindDelete = createApplicationDeleteBinding({
+      recovery: mutations.applicationDeleteRecovery,
       readDeleteLogin: async () => "fixture",
       isShuttingDown: () => deployment.owner.isShuttingDown(),
       createExecutor: unexpected,
@@ -630,7 +637,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             };
           }
           if (args[1]?.includes("/runs?"))
-            return deleteFixtureResponse([{ workflow_runs: [] }]);
+            return deleteFixtureResponse({ total_count: 0, workflow_runs: [] });
           return read(args, options);
         });
         start({
@@ -669,9 +676,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           );
           expect(repeated.status).toBe(409);
           expect(await repeated.json()).toMatchObject({
-            error: expect.stringContaining(
-              `A delete operation for ${deleteFixtureTarget.repo} in environment ${deleteFixtureTarget.environment} is already in progress.`
-            )
+            error: expect.stringContaining("The target remains blocked")
           });
         }
         expect(sent).toHaveBeenCalledExactlyOnceWith(
@@ -901,6 +906,63 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       });
     }
   );
+
+  it("tracks a delete published only after the first durable history scan", async () => {
+    await withDeleteFixture(async ({ ports, run }) => {
+      const read = run.getMockImplementation();
+      if (!read) throw new Error("Missing GitHub fixture");
+      const sends = vi.fn();
+      let scans = 0;
+      const originalRun = {
+        id: 8,
+        run_attempt: 1,
+        workflow_id: 21,
+        display_title: "Radius - Delete dev [radius:v1 app=todo] dep-fixture",
+        repository: { id: 5 },
+        event: "workflow_dispatch",
+        path: ".github/workflows/delete-application.yml",
+        head_sha: "a".repeat(40),
+        actor: { id: 17 },
+        status: "in_progress"
+      };
+      run.mockImplementation(async (args, options) => {
+        if (args.includes("POST")) {
+          sends();
+          return { code: 0, stdout: "HTTP/2 204\r\n\r\n", stderr: "" };
+        }
+        if (args[1]?.includes("/runs?")) {
+          scans += 1;
+          return deleteFixtureResponse({
+            total_count: scans === 1 ? 0 : 1,
+            workflow_runs: scans === 1 ? [] : [originalRun]
+          });
+        }
+        if (args[1]?.endsWith("/actions/runs/8"))
+          return deleteFixtureResponse(originalRun);
+        return read(args, options);
+      });
+      start({
+        bindDelete: createApplicationDeleteBinding(ports),
+        readDeleteLogin: ports.readDeleteLogin
+      });
+      const entry = await container!.getOrCreate("panel-a");
+      const response = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: deleteFixtureLogin
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+      });
+      expect(scans).toBe(2);
+      expect(sends).toHaveBeenCalledOnce();
+    });
+  });
 
   it.each([false, true])(
     "recovers an old receiptless claim over loopback without sending a delete (late run: %s)",

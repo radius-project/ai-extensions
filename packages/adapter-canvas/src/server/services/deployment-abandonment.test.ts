@@ -7,6 +7,7 @@ import {
 import type { DeploymentRow } from "./deployment-resolver.js";
 import type { CanvasState } from "../../shared.js";
 import { cleanupMarker } from "@radius-project/adapter-shared";
+import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
 
 const PAYLOAD = {
   repo: "octo/todolist",
@@ -36,6 +37,9 @@ function dependencies(
   overrides: Partial<DeploymentAbandonmentDependencies> = {}
 ): DeploymentAbandonmentDependencies {
   return {
+    reserveMutation:
+      overrides.reserveMutation ??
+      createTestMutationClaims().reserveDeploymentMutation,
     isValidRepoSlug: (value) => value === PAYLOAD.repo,
     readInstanceState: () => ({}),
     activeDeploymentMutation: () => undefined,

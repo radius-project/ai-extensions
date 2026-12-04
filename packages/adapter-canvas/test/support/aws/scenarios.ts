@@ -1,3 +1,4 @@
+import { createTestMutationClaims } from "../server/mutation-claims.js";
 import {
   applySetupProviderConfiguration,
   AWS_EKS_CLUSTER_ADMIN_POLICY_ARN,
@@ -527,6 +528,7 @@ export async function runRepair(
   scenario: AwsScenario
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const service = createAwsTrustRepairService({
+    reserveMutation: createTestMutationClaims().reserveDeploymentMutation,
     awsEnabled: true,
     readInstanceState: () => ({
       deployStatus: "failed",

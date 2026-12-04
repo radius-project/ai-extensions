@@ -13,7 +13,7 @@ import { createDeploymentDelivery } from "../server/services/deployment-delivery
 
 export function createProductionDeploymentRuntime(options: {
   awsEnabled: boolean;
-  reserveMutation?: ProductionDeploymentPorts["reserveMutation"];
+  reserveMutation: ProductionDeploymentPorts["reserveMutation"];
   delivery?: ProductionDeploymentPorts["delivery"];
 }) {
   const delivery = createDeploymentDelivery(options.delivery);

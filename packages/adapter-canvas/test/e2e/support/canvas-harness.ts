@@ -1870,20 +1870,41 @@ export class CanvasHarness {
       const { createProductionGitHubAccountContext } =
         await import("../../../src/runtime/production-github-account-context.js");
       const accountContext = createProductionGitHubAccountContext();
-      const { createTestCanvasServerRuntime } =
-        await import("../../support/server/production-runtime.js");
+      const {
+        createApplicationDeleteRecovery,
+        createDeploymentMutationClaims
+      } = await import("@radius-project/adapter-shared");
+      const { bindDeploymentMutationReservation } =
+        await import("../../../src/server/services/guarded-application-delete.js");
+      ghModule = await import("../../../src/gh.js");
+      const applicationDeleteRecovery = createApplicationDeleteRecovery(
+        createDeploymentMutationClaims(path.join(rootParent, "mutation-claims"))
+      );
+      const reserveDeploymentMutation = bindDeploymentMutationReservation({
+        recovery: applicationDeleteRecovery,
+        prepareCredential: ghModule.primeGhIdentity,
+        execute: ghModule.cliExec,
+        redact: ghModule.redactGhCredentials
+      });
       deploymentRuntime = production.createProductionDeploymentRuntime({
-        awsEnabled: options.awsEnabled ?? false
+        awsEnabled: options.awsEnabled ?? false,
+        reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
       let environmentOperationRunner: EnvironmentOperationRunner | undefined;
       serverModule = {
         ...production,
-        ...createTestCanvasServerRuntime({
+        ...production.createProductionCanvasServerRuntime({
           executionOwner: createEnvironmentExecutionOwner(),
+          applicationDeleteRecovery,
+          reserveDeploymentMutation,
           accountContext,
           awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
+          serverDependencies: {
+            preferredPort: async () => 0,
+            prepareIdentity: () => {}
+          },
           get environmentOperationRunner() {
             return environmentOperationRunner;
           }
@@ -1895,7 +1916,6 @@ export class CanvasHarness {
           environmentOperationRunner = runner ?? undefined;
         }
       };
-      ghModule = await import("../../../src/gh.js");
       sharedModule = await import("../../../src/shared.js");
       if (
         !credentialIsolationVerified &&

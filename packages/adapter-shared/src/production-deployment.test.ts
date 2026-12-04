@@ -20,7 +20,10 @@ import {
   stripWorkflowRunTrigger
 } from "@radius-project/core";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
-import { createDeploymentDeferred } from "../test/support/deployment.js";
+import {
+  createDeploymentDeferred,
+  testDeploymentReservation
+} from "../test/support/deployment.js";
 import {
   createProductionDeploymentRuntime,
   type ProductionDeploymentPorts
@@ -324,6 +327,7 @@ function fixture(
   const sendRepair = vi.fn();
   const sendNotice = vi.fn();
   const ports: ProductionDeploymentPorts = {
+    reserveMutation: testDeploymentReservation(),
     awsEnabled: false,
     execute,
     readProcessEnv: () => ({}),

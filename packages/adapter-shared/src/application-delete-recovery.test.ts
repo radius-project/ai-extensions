@@ -29,6 +29,7 @@ const run = {
   path: ".github/workflows/delete-application.yml",
   display_title: "Radius - Delete preview [radius:v1 app=checkout] dep-one",
   head_sha: sha,
+  actor: { id: account.id },
   status: "in_progress",
   conclusion: null
 };
@@ -155,6 +156,74 @@ it("holds an ambiguous dispatch through restart and only reconciles later reques
   expect(send).toHaveBeenCalledTimes(1);
   expect(claims.pendingDelete(target)).toBeNull();
 });
+
+it("keeps a receiptless claim blocked when automatic lookup finds a different actor", async () => {
+  const { claims, make, gh } = fixture();
+  seedUnconfirmed(claims);
+  const completed = { ...run, status: "completed", conclusion: "success" };
+  let actor = { id: 21 };
+  gh.read.mockImplementation(async (request) => {
+    if (request === path) return { ...completed, actor };
+    if (request === `/repos/${target.repo}`)
+      return {
+        id: target.repositoryId,
+        full_name: target.repo,
+        default_branch: "main"
+      };
+    return { total_count: 1, workflow_runs: [completed] };
+  });
+  expect(await make().reserveMutation(target, gh)).toBeNull();
+  expect(claims.pendingDelete(target)).not.toBeNull();
+  actor = { id: account.id };
+  const release = await make().reserveMutation(target, gh);
+  expect(release).not.toBeNull();
+  release?.();
+  expect(claims.pendingDelete(target)).toBeNull();
+});
+
+it.each(["published", "replaced", "budget expired"] as const)(
+  "does not resend while observing a receiptless dispatch: %s",
+  async (outcome) => {
+    const { claims, make, gh } = fixture();
+    const send = vi.fn(async (prepare: PrepareDeleteJournal) => {
+      prepare(evidence).beforeSend(correlation);
+      return { kind: "accepted", runId: null, ...correlation } as const;
+    });
+    const completed = { ...run, status: "completed", conclusion: "success" };
+    let published = false;
+    gh.read.mockImplementation(async (request) => {
+      if (request === "/user") return account;
+      if (request === path) return completed;
+      return published ?
+          { total_count: 1, workflow_runs: [completed] }
+        : { total_count: 0, workflow_runs: [] };
+    });
+    const result = await make().execute(target, gh, send, async (observe) => {
+      expect(await observe()).toBeNull();
+      published = true;
+      if (outcome === "replaced") {
+        const prior = claims.pendingDelete(target);
+        if (!prior || !claims.settleDelete(prior))
+          throw new Error("Missing original test claim");
+        seedUnconfirmed(claims);
+      }
+      const observed = await observe();
+      if (outcome === "budget expired") return null;
+      return observed;
+    });
+    expect(send).toHaveBeenCalledOnce();
+    if (outcome === "published") {
+      expect(result).toMatchObject({ kind: "accepted", runId: run.id });
+      expect(claims.pendingDelete(target)).toBeNull();
+    } else {
+      expect(result).toMatchObject({ kind: "uncertain" });
+      expect(claims.pendingDelete(target)).not.toBeNull();
+      expect(gh.read.mock.calls.some(([request]) => request === path)).toBe(
+        outcome === "budget expired"
+      );
+    }
+  }
+);
 
 it("holds an identified deployment mutation throughout the caller's work", async () => {
   const { claims, make, gh } = fixture();

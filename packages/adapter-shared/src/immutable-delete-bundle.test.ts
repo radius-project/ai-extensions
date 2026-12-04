@@ -97,6 +97,7 @@ describe("unregistered immutable application deletion", () => {
     repository: { id: 64, full_name: repo },
     path: ".github/workflows/delete-application.yml",
     run_attempt: 1,
+    actor: { id: 17 },
     status: "in_progress"
   };
   const deployment = {
@@ -381,6 +382,33 @@ describe("unregistered immutable application deletion", () => {
       kind: "accepted"
     });
     expect(request.verifyApproval).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("binds immutable approval and dispatch to the installation bot returned by the account reader", async () => {
+    const { request, send } = await execution();
+    const login = "radius-delete[bot]";
+    const readAccount = vi.fn(async () => ({ id: 73, login }));
+    await expect(
+      executeImmutableApplicationDelete({
+        ...request,
+        approvedLogin: login,
+        github: {
+          ...request.github,
+          login,
+          readAccount,
+          read(path) {
+            if (path === "/user")
+              throw new Error("Installation cannot read /user");
+            return request.github.read(path);
+          }
+        }
+      })
+    ).resolves.toMatchObject({ kind: "accepted", runId: 99 });
+    expect(request.verifyApproval).toHaveBeenCalledWith(
+      expect.objectContaining({ accountId: 73 })
+    );
+    expect(readAccount).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledOnce();
   });
 

@@ -52,7 +52,7 @@ import { createDeployOutcomeService } from "./deployment-outcome.js";
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 
 export interface ProductionDeploymentPorts {
-  reserveMutation?: DeploymentRuntimePorts["reserveMutation"];
+  reserveMutation: DeploymentRuntimePorts["reserveMutation"];
   awsEnabled: boolean;
   execute: DeploymentObservationExecutor & DeploymentCommandExecutor;
   ghCommandPresentation?: GhCommandPresentation;
@@ -77,6 +77,7 @@ export function createProductionDeploymentRuntime(
   ports: ProductionDeploymentPorts
 ) {
   assertDeployDependencies("createProductionDeploymentRuntime", ports, [
+    "reserveMutation",
     "execute",
     "readProcessEnv",
     "ghCredentialSource",

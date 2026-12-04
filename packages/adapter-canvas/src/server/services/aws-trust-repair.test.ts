@@ -5,6 +5,7 @@ import {
   type AwsTrustRepairState
 } from "./aws-trust-repair.js";
 import type { EnvironmentTarget } from "./environment-target.js";
+import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
 
 const DRIFT = "cloud-auth-drift";
 const ROLE_ARN = "arn:aws:iam::123456789012:role/radius-deploy-octo-shop";
@@ -35,6 +36,9 @@ function service(
   const reads: unknown[] = [];
   const repairs: unknown[] = [];
   const repair = createAwsTrustRepairService({
+    reserveMutation:
+      overrides.reserveMutation ??
+      createTestMutationClaims().reserveDeploymentMutation,
     awsEnabled: true,
     readInstanceState: (instanceId) => {
       expect(instanceId).toBe("panel-a");
@@ -62,6 +66,97 @@ function service(
 }
 
 describe("AWS trust repair service", () => {
+  it("refuses a pending delete before reading or changing the AWS role", async () => {
+    const mutations = createTestMutationClaims();
+    const prepared = mutations.claims.prepareDelete({
+      host: "github.com",
+      repositoryId: mutations.repositoryIdFor("octo/shop"),
+      environment: "dev"
+    });
+    if (!prepared) throw new Error("Missing delete claim.");
+    prepared.recordSend({
+      environment: "dev",
+      application: "shop",
+      account: "operator",
+      accountId: 17,
+      deploymentId: "9",
+      sourceRunId: 3,
+      sourceRunAttempt: 1,
+      provider: "aws",
+      workflowId: 11,
+      ref: "refs/heads/main",
+      commit: "a".repeat(40),
+      dispatchedAt: 1_000_000,
+      correlationId: "dep-test"
+    });
+    const test = service(failedSignIn, {
+      reserveMutation: mutations.reserveDeploymentMutation
+    });
+    await expect(test.run()).resolves.toMatchObject({
+      status: 409,
+      body: { code: "repair-mutation-blocked" }
+    });
+    expect(test.reads).toEqual([]);
+    expect(test.repairs).toEqual([]);
+  });
+
+  it("releases admission without reading the role if the deploy changed while waiting", async () => {
+    const state = { ...failedSignIn };
+    const mutations = createTestMutationClaims();
+    const test = service(state, {
+      async reserveMutation(target) {
+        const release = await mutations.reserveDeploymentMutation(target);
+        state.deployGeneration = 5;
+        return release;
+      }
+    });
+    await expect(test.run()).resolves.toMatchObject({
+      status: 409,
+      body: { code: "repair-stale" }
+    });
+    expect(test.reads).toEqual([]);
+    expect(test.repairs).toEqual([]);
+    const release = await mutations.reserveDeploymentMutation({
+      repo: "octo/shop",
+      environment: "dev"
+    });
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("holds the claim through repair and releases it after a failure", async () => {
+    const mutations = createTestMutationClaims();
+    const target = { repo: "octo/shop", environment: "dev" };
+    const test = service(failedSignIn, {
+      reserveMutation: mutations.reserveDeploymentMutation,
+      async repair() {
+        expect(await mutations.reserveDeploymentMutation(target)).toBeNull();
+        throw new Error("AWS unavailable");
+      }
+    });
+    await expect(test.run()).resolves.toMatchObject({
+      status: 502,
+      body: { code: "aws-trust-repair-failed" }
+    });
+    const release = await mutations.reserveDeploymentMutation(target);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reports an unavailable admission check without reading the role", async () => {
+    const test = service(failedSignIn, {
+      async reserveMutation() {
+        throw new Error("Repository unavailable");
+      }
+    });
+    await expect(test.run()).resolves.toMatchObject({
+      status: 503,
+      body: { code: "repair-admission-unavailable" }
+    });
+    expect(test.reads).toEqual([]);
+    expect(test.repairs).toEqual([]);
+  });
+
   it("refuses while the AWS developer switch is off, without reading anything", async () => {
     const test = service(failedSignIn, {
       awsEnabled: false,
@@ -208,6 +303,22 @@ describe("AWS trust repair service", () => {
       ["octo/shop", "dev"]
     ]);
     expect(writes).toEqual([ROLE_ARN]);
+  });
+
+  it("makes no IAM write if the deploy changes before the locked recheck", async () => {
+    const state = { ...failedSignIn };
+    const writes: string[] = [];
+    const test = service(state, {
+      async repair(input) {
+        state.deployGeneration = 5;
+        return lockedRepair(writes)(input);
+      }
+    });
+    await expect(test.run()).resolves.toMatchObject({
+      status: 409,
+      body: { code: "repair-stale" }
+    });
+    expect(writes).toEqual([]);
   });
 
   it("changes nothing when the environment was deleted before the lock", async () => {

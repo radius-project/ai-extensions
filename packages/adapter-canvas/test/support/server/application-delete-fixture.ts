@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { vi } from "vitest";
 import { successfulSelectedGhExecutor } from "./selected-gh.js";
+import { createTestMutationClaims } from "./mutation-claims.js";
 import type { SelectedGhExecutor } from "../../../src/gh.js";
 import { generateDeleteWorkflow } from "../../../src/infra.js";
 import type { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
@@ -159,6 +160,7 @@ export async function fixture(
   });
   const executor = successfulSelectedGhExecutor({ run });
   const ports: Ports = {
+    recovery: createTestMutationClaims().applicationDeleteRecovery,
     createExecutor: async () => executor,
     isShuttingDown: () => false,
     readDeleteLogin: async () => login,

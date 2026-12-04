@@ -14,7 +14,7 @@ import {
   type AdmittedApplicationDelete
 } from "@radius-project/core";
 import type {
-  GitHubIdentity,
+  cliExec,
   SelectedGhCommandResult,
   SelectedGhExecutor
 } from "../../gh.js";
@@ -22,6 +22,8 @@ import {
   isGitHubAppBotLogin,
   isGitHubAppUserEndpointFailure
 } from "../../github-app-installation.js";
+import { reconcileApplicationDelete } from "./application-delete-reconciliation.js";
+import { toGhCommandResult } from "./gh-command-result.js";
 
 type Target = { repo: string; environment: string; application: string };
 const workflowFile = DELETE_APP_DISPATCHER_FILE;
@@ -83,7 +85,9 @@ export async function assertOriginalFailedDeleteRun(
     );
 }
 
-export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
+function createDeleteGitHubReads(
+  executor: Pick<SelectedGhExecutor, "run" | "redact">
+) {
   const run = (args: string[]) => executor.run(args, { timeout: 15000 });
   const decode = (result: SelectedGhCommandResult): unknown => {
     if (result.code !== 0 || result.timedOut)
@@ -95,28 +99,6 @@ export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
   };
   const readArgs = async (args: string[]) => decode(await run(args));
   const read = (path: string) => readArgs(["api", path]);
-
-  async function readAccount() {
-    const user = await run(["api", "/user"]);
-    const detail = user.stderr || user.stdout;
-    if (
-      user.code !== 0 &&
-      !user.timedOut &&
-      isGitHubAppBotLogin(executor.login) &&
-      parseGhHttpStatus(detail) === 403 &&
-      isGitHubAppUserEndpointFailure(detail)
-    ) {
-      // The executor pins the credential selected for this login.
-      // Resolve its bot user ID, not the App or installation ID.
-      const bot = data(
-        await read(`/users/${encodeURIComponent(executor.login)}`)
-      );
-      if (bot.type !== "Bot")
-        throw new Error("GitHub did not return the selected installation bot.");
-      return bot;
-    }
-    return decode(user);
-  }
 
   async function file(repo: string, path: string, ref: string) {
     const result = await run([
@@ -179,7 +161,40 @@ export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
       throw new Error("The delete workflow run cannot be identified uniquely.");
     return matches[0] ?? null;
   }
-  return { read, readAccount, file, discover };
+  return { read, file, discover, run, decode };
+}
+
+export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
+  const { read, file, discover, run, decode } =
+    createDeleteGitHubReads(executor);
+  return {
+    read,
+    file,
+    discover,
+    async readAccount() {
+      const user = await run(["api", "/user"]);
+      const detail = user.stderr || user.stdout;
+      if (
+        user.code !== 0 &&
+        !user.timedOut &&
+        isGitHubAppBotLogin(executor.login) &&
+        parseGhHttpStatus(detail) === 403 &&
+        isGitHubAppUserEndpointFailure(detail)
+      ) {
+        // The executor pins the credential selected for this login.
+        // Resolve its bot user ID, not the App or installation ID.
+        const bot = data(
+          await read(`/users/${encodeURIComponent(executor.login)}`)
+        );
+        if (bot.type !== "Bot")
+          throw new Error(
+            "GitHub did not return the selected installation bot."
+          );
+        return bot;
+      }
+      return decode(user);
+    }
+  };
 }
 
 export function createSelectedDeleteRecoveryGitHub(
@@ -198,15 +213,28 @@ export function createSelectedDeleteRecoveryGitHub(
 
 export function bindDeploymentMutationReservation(input: {
   recovery: ApplicationDeleteRecovery;
-  readIdentity(): Promise<Pick<GitHubIdentity, "actingLogin">>;
-  createReadOnlyExecutor(login: string): Promise<SelectedGhExecutor>;
+  prepareCredential(): Promise<unknown>;
+  execute: typeof cliExec;
+  redact(value: string): string;
 }) {
+  const github = createDeleteGitHubReads({
+    redact: input.redact,
+    run: (args, options) =>
+      new Promise((resolve) => {
+        input.execute("gh", args, options ?? {}, (error, stdout, stderr) =>
+          resolve(toGhCommandResult(error, stdout, stderr))
+        );
+      })
+  });
   return async (target: Pick<Target, "repo" | "environment">) => {
-    const executor = await input.createReadOnlyExecutor(
-      (await input.readIdentity()).actingLogin
-    );
-    const github = createSelectedDeleteRecoveryGitHub(executor);
-    return input.recovery.reserveMutation(target, github);
+    await input.prepareCredential();
+    return input.recovery.reserveMutation(target, {
+      verifyIdentity: async () => {
+        await input.prepareCredential();
+      },
+      read: github.read,
+      file: async (...args) => (await github.file(...args))?.content ?? null
+    });
   };
 }
 
@@ -221,7 +249,7 @@ type GuardedDeleteInput = {
   sleep(ms: number): Promise<void>;
   assertCurrent(): void;
   verifyApproval(): Promise<void>;
-  recovery?: ApplicationDeleteRecovery;
+  recovery: ApplicationDeleteRecovery;
 };
 
 export async function executeGuardedApplicationDelete(
@@ -241,14 +269,14 @@ export async function executeGuardedApplicationDelete(
   const { id, branch } = await readDeleteRepository(repo, github.read);
   const execute = (journal?: PrepareDeleteJournal) =>
     executePreparedDelete(input, github, branch, journal);
-  if (!input.recovery) return execute();
   return input.recovery.execute(
     { ...target, host: "github.com", repositoryId: id },
     {
       ...createSelectedDeleteRecoveryGitHub(executor),
       reportError: (error) => console.error(executor.errorMessage(error))
     },
-    execute
+    execute,
+    reconcileApplicationDelete
   );
 }
 

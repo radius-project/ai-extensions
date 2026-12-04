@@ -10,6 +10,7 @@ import { successfulSelectedGhExecutor } from "../../support/server/selected-gh.j
 import * as gh from "../../../src/gh.js";
 import { createProductionCanvasServerRuntime } from "../../../src/server.js";
 import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
+import { createTestMutationClaims } from "../../support/server/mutation-claims.js";
 import { createFakeDeploymentRuntime } from "../../support/runtime/deployment.js";
 import {
   configureOperationStore,
@@ -2552,6 +2553,7 @@ describe("production environment owner HTTP binding", () => {
 
   it("refuses construction without the shared owner", () => {
     const options = {
+      ...createTestMutationClaims(),
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
@@ -2565,6 +2567,7 @@ describe("production environment owner HTTP binding", () => {
 
   it("refuses construction without the shared account context", () => {
     const options = {
+      ...createTestMutationClaims(),
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
@@ -2578,6 +2581,7 @@ describe("production environment owner HTTP binding", () => {
 
   it("refuses construction without the AWS switch", () => {
     const options = {
+      ...createTestMutationClaims(),
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),

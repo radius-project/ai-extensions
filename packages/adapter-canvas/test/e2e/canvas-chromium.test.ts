@@ -2853,6 +2853,14 @@ test.describe("Radius Canvas in Chromium", () => {
           ...entry,
           args: entry.args?.map((arg) => arg.replace("dep-1", deploymentId))
         })),
+        read("/user", { id: 17, login: "acting-user" }),
+        {
+          ...read(`${repositoryEndpoint}/actions/runs/103`, {
+            message: "Not Found"
+          }),
+          exitCode: 1,
+          stderr: "gh: Not Found (HTTP 404)"
+        },
         read(
           `${sourceEndpoint}/commits/${encodeURIComponent(DELETE_RADIUS_REF)}`,
           { sha: sourceCommit }
@@ -2917,7 +2925,10 @@ test.describe("Radius Canvas in Chromium", () => {
       await page.locator("#del-confirm-btn").click();
       const deleted = await accepted;
       expect(deleted.status(), await deleted.text()).toBe(200);
-      expect(await deleted.json()).toMatchObject({ success: true });
+      expect(await deleted.json()).toMatchObject({
+        success: true,
+        runUrl: `https://github.com/${REPOSITORY}/actions/runs/103`
+      });
       const dispatch = (await canvas.cliCalls()).find(({ args }) =>
         args.includes(dispatchEndpoint)
       );
@@ -10757,6 +10768,7 @@ test.describe("Radius Canvas in Chromium", () => {
     await page.keyboard.press("Enter");
     const status = panel.getByRole("status");
     await expect(status).toHaveText("The original run is not terminal.");
+    await expect(status).toBeFocused();
     const heading = await panel.locator("summary").boundingBox();
     const instructions = await panel
       .getByText("Use this only when", {
@@ -10790,6 +10802,7 @@ test.describe("Radius Canvas in Chromium", () => {
       .getByRole("button", { name: "Inspect unconfirmed delete" })
       .press("Enter");
     await expect(status).toContainText("dep-original");
+    await expect(status).toBeFocused();
     const abandon = panel.getByRole("button", {
       name: "Abandon unconfirmed delete"
     });
@@ -10815,6 +10828,7 @@ test.describe("Radius Canvas in Chromium", () => {
     expect(requests).toHaveLength(2);
     await page.keyboard.press("Enter");
     await expect(status).toContainText("No workflow was sent");
+    await expect(status).toBeFocused();
     expect(requests).toEqual([
       expect.objectContaining({ recoveryRunId: 42 }),
       expect.objectContaining({ action: "inspect" }),

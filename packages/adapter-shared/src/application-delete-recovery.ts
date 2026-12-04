@@ -225,17 +225,18 @@ export async function observeRecordedDelete(
         return null;
     }
   }
+  if (
+    pending.receipt === null &&
+    record(original.actor)?.id !== intent.accountId
+  )
+    return null;
   if (explicit && pending.receipt === null) {
     // A supplied run bypasses listing, not original dispatch provenance.
     const createdAt =
       typeof original.created_at === "string" ?
         Date.parse(original.created_at)
       : NaN;
-    if (
-      record(original.actor)?.id !== intent.accountId ||
-      !Number.isFinite(createdAt)
-    )
-      return null;
+    if (!Number.isFinite(createdAt)) return null;
     const now = explicit.now();
     const earliest = intent.dispatchedAt - clockSkew;
     const latestAllowed = now + clockSkew;
@@ -405,7 +406,10 @@ export function createApplicationDeleteRecovery(
       dispatch: (
         journal: PrepareDeleteJournal,
         accountId: number
-      ) => Promise<ApplicationDeleteDispatchResult>
+      ) => Promise<ApplicationDeleteDispatchResult>,
+      retryObservation: <T>(
+        findRun: () => Promise<T | null>
+      ) => Promise<T | null> = (findRun) => findRun()
     ): Promise<ApplicationDeleteDispatchResult> {
       const prepared = claims.prepareDelete(target);
       if (!prepared) {
@@ -470,11 +474,17 @@ export function createApplicationDeleteRecovery(
           accountId
         );
         if (!intent || released) return result;
-        const observed = await reconcile(target, github);
-        if (
-          observed?.pending.claim.token === sentClaim().token &&
-          observed.run
-        ) {
+        const findRun = async () => {
+          const pending = claims.pendingDelete(target);
+          if (pending?.claim.token !== sentClaim().token) return null;
+          const run = await observeRecordedDelete(target, pending, github);
+          return run ? { pending, run } : null;
+        };
+        const observed =
+          receipt ? await findRun() : await retryObservation(findRun);
+        if (observed) {
+          // A read that finishes after the retry budget must not settle the claim.
+          if (observed.run.terminal) claims.settleDelete(observed.pending);
           return {
             kind: "accepted",
             runId: observed.run.id,

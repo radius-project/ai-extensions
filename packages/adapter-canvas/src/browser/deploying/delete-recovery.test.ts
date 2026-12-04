@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createDeferred,
   createFakeBrowser,
@@ -56,6 +56,16 @@ function fixture(nonce = "page-nonce") {
 describe("Deployments delete recovery controls", () => {
   it("only sends audited abandonment after fresh inspection, exact re-entry and a separate acknowledgement and click", async () => {
     const page = fixture();
+    const focusStates: {
+      inspectingDisabled: boolean;
+      confirmationHidden: boolean;
+    }[] = [];
+    vi.spyOn(page.status, "focus").mockImplementation(() => {
+      focusStates.push({
+        inspectingDisabled: page.inspect.disabled,
+        confirmationHidden: page.confirmation.hidden
+      });
+    });
     const inspected = createDeferred<HttpResponse>();
     page.net.handle(PATH, () => inspected.promise);
     page.abandon.dispatch("click");
@@ -98,6 +108,10 @@ describe("Deployments delete recovery controls", () => {
     expect(page.confirmation.hidden).toBe(true);
     expect(page.status.textContent).toContain("No workflow was sent");
     expect(page.net.calls.map(({ url }) => url)).toEqual([PATH, PATH]);
+    expect(focusStates).toEqual([
+      { inspectingDisabled: false, confirmationHidden: true },
+      { inspectingDisabled: false, confirmationHidden: false }
+    ]);
   });
 
   it.each([

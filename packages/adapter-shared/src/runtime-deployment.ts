@@ -41,7 +41,7 @@ export interface DeploymentStartContext {
 }
 
 export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
-  reserveMutation?(
+  reserveMutation(
     target: Pick<DeploymentTarget, "repo" | "environment">
   ): Promise<(() => void) | null>;
   awsEnabled: boolean;
@@ -99,6 +99,7 @@ function clonePending(resources: DeploymentResource[]): DeploymentResource[] {
 /** One runtime/session authority, shared by panel and direct-tool consumers. */
 export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
   assertDeployDependencies("createDeploymentRuntime", ports, [
+    "reserveMutation",
     "now",
     "id",
     "reportError",
@@ -235,17 +236,15 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
       const compatibilityApplicationName = repo.slice(repo.indexOf("/") + 1);
       let remote: { status: string } | null;
       try {
-        if (ports.reserveMutation) {
-          const release = await ports.reserveMutation(target);
-          if (!release)
-            return {
-              ok: false,
-              status: 409,
-              error:
-                "Another deployment mutation owns this environment. No deployment was dispatched."
-            };
-          releaseMutation = release;
-        }
+        const release = await ports.reserveMutation(target);
+        if (!release)
+          return {
+            ok: false,
+            status: 409,
+            error:
+              "Another deployment mutation owns this environment. No deployment was dispatched."
+          };
+        releaseMutation = release;
         remote = await ports.resolveDeployment(
           repo,
           target.environment,

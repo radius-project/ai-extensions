@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync } from "node:fs";
+import { ChildProcess } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,6 +8,7 @@ import {
 } from "@radius-project/adapter-shared";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
+import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
 import {
   assertOriginalFailedDeleteRun,
   bindDeploymentMutationReservation,
@@ -53,40 +55,44 @@ function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
 }
 
 describe("guarded application delete dispatch", () => {
-  it("reserves the canonical target as the acting account, not the displayed account", async () => {
+  it("reserves the canonical target using the deployment CLI without selecting an executor", async () => {
     const directory = mkdtempSync(join(tmpdir(), "radius-reservation-"));
     onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
     const claims = createDeploymentMutationClaims(directory);
-    const run = vi.fn<SelectedGhExecutor["run"]>(async () => ({
-      code: 0,
-      stdout: JSON.stringify({
-        id: 5,
-        full_name: repo,
-        default_branch: "main"
-      }),
-      stderr: ""
-    }));
-    const createReadOnlyExecutor = vi.fn(async (login: string) => {
-      if (login !== "octocat")
-        throw new Error("Private repository unavailable");
-      return { ...selectedExecutor(run), credentialSource: "keyring" as const };
+    const execute = vi.fn<
+      Parameters<typeof bindDeploymentMutationReservation>[0]["execute"]
+    >((_tool, _args, _options, callback) => {
+      callback(
+        null,
+        JSON.stringify({
+          id: 5,
+          full_name: repo,
+          default_branch: "main"
+        }),
+        ""
+      );
+      return new ChildProcess();
     });
+    const prepareCredential = vi.fn(async () => {});
     const reserve = bindDeploymentMutationReservation({
       recovery: createApplicationDeleteRecovery(claims),
-      readIdentity: async () => ({
-        actingLogin: "octocat",
-        displayLogin: "token-user"
-      }),
-      createReadOnlyExecutor
+      prepareCredential,
+      execute,
+      redact: String
     });
 
     const release = await reserve({ repo, environment: "preview" });
     if (!release) throw new Error("Missing mutation reservation.");
     try {
-      expect(createReadOnlyExecutor).toHaveBeenCalledWith("octocat");
-      expect(run).toHaveBeenCalledWith(["api", `/repos/${repo}`], {
-        timeout: 15000
-      });
+      expect(prepareCredential).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledWith(
+        "gh",
+        ["api", `/repos/${repo}`],
+        {
+          timeout: 15000
+        },
+        expect.any(Function)
+      );
       expect(
         claims.prepareDelete({
           host: "github.com",
@@ -382,6 +388,8 @@ describe("guarded application delete dispatch", () => {
         throw new Error("Execution did not start");
       options?.beforeExecute?.();
       const route = args.find((arg) => arg.startsWith("/repos/"));
+      if (args[1] === "/user")
+        return { code: 0, stdout: '{"id":17,"login":"octocat"}', stderr: "" };
       if (args.includes("PUT")) {
         expect(installs || updates).toBe(true);
         const name =
@@ -423,6 +431,20 @@ describe("guarded application delete dispatch", () => {
       }
       const read = new Map([
         [`/repos/${repo}`, { id: 5, full_name: repo, default_branch: "main" }],
+        [
+          `/repos/${repo}/actions/runs/8`,
+          {
+            id: 8,
+            run_attempt: 1,
+            workflow_id: 21,
+            display_title: "Radius - Delete dev [radius:v1 app=todo] dep-test",
+            repository: { id: 5 },
+            event: "workflow_dispatch",
+            path: workflowPath,
+            head_sha: sha,
+            status: "in_progress"
+          }
+        ],
         [
           `/repos/${repo}/releases?per_page=100&page=1`,
           rollout ? [] : [{ tag_name: tag, draft: false, immutable: true }]
@@ -497,6 +519,7 @@ describe("guarded application delete dispatch", () => {
     };
     const executor = selectedExecutor(run);
     const input = {
+      recovery: createTestMutationClaims().applicationDeleteRecovery,
       target: {
         repo,
         application: "todo",

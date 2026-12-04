@@ -22,7 +22,7 @@ export interface DeploymentAbandonmentReservation {
 }
 
 export interface DeploymentAbandonmentDependencies {
-  reserveMutation?(target: {
+  reserveMutation(target: {
     repo: string;
     environment: string;
   }): Promise<(() => void) | null>;
@@ -68,6 +68,7 @@ export interface DeploymentAbandonmentService {
 
 const REQUIRED_DEPENDENCIES: readonly (keyof DeploymentAbandonmentDependencies)[] =
   [
+    "reserveMutation",
     "isValidRepoSlug",
     "readInstanceState",
     "activeDeploymentMutation",
@@ -248,21 +249,19 @@ export function createDeploymentAbandonmentService(
       try {
         let current: DeploymentRow | null;
         try {
-          if (dependencies.reserveMutation) {
-            const release = await dependencies.reserveMutation({
-              repo,
-              environment
-            });
-            if (!release)
-              return {
-                status: 409,
-                body: {
-                  error:
-                    "Another deployment mutation owns this environment. Tracking was not changed."
-                }
-              };
-            releaseMutation = release;
-          }
+          const release = await dependencies.reserveMutation({
+            repo,
+            environment
+          });
+          if (!release)
+            return {
+              status: 409,
+              body: {
+                error:
+                  "Another deployment mutation owns this environment. Tracking was not changed."
+              }
+            };
+          releaseMutation = release;
           current = await dependencies.resolveEnvDeployment(
             repo,
             environment,

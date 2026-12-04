@@ -1,10 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { createProductionDeploymentRuntime } from "./production-deployment.js";
+import { createTestMutationClaims } from "../../test/support/server/mutation-claims.js";
 
 describe("Canvas deployment host composition", () => {
   it("constructs independent owners without opening a panel or issuing commands", async () => {
-    const first = createProductionDeploymentRuntime({ awsEnabled: false });
-    const second = createProductionDeploymentRuntime({ awsEnabled: false });
+    const make = () =>
+      createProductionDeploymentRuntime({
+        awsEnabled: false,
+        reserveMutation: createTestMutationClaims().reserveDeploymentMutation
+      });
+    const first = make();
+    const second = make();
     try {
       expect(first.owner).not.toBe(second.owner);
       first.setDeployRepairHandoff(vi.fn());
