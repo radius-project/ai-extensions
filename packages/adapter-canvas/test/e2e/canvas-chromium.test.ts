@@ -10757,6 +10757,35 @@ test.describe("Radius Canvas in Chromium", () => {
     await page.keyboard.press("Enter");
     const status = panel.getByRole("status");
     await expect(status).toHaveText("The original run is not terminal.");
+    const heading = await panel.locator("summary").boundingBox();
+    const instructions = await panel
+      .getByText("Use this only when", {
+        exact: false
+      })
+      .boundingBox();
+    const verifyButton = await panel
+      .getByRole("button", { name: "Verify original run" })
+      .boundingBox();
+    const inspectButton = await panel
+      .getByRole("button", { name: "Inspect unconfirmed delete" })
+      .boundingBox();
+    const message = await status.boundingBox();
+    if (
+      !heading ||
+      !instructions ||
+      !verifyButton ||
+      !inspectButton ||
+      !message
+    ) {
+      throw new Error("Missing recovery panel layout");
+    }
+    const instructionGap = instructions.y - heading.y - heading.height;
+    const controlsBottom = Math.max(
+      verifyButton.y + verifyButton.height,
+      inspectButton.y + inspectButton.height
+    );
+    expect(instructionGap).toBeCloseTo(8);
+    expect(message.y - controlsBottom).toBeCloseTo(instructionGap);
     await panel
       .getByRole("button", { name: "Inspect unconfirmed delete" })
       .press("Enter");
