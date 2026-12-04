@@ -766,6 +766,51 @@ describe("createKubectlCleanupKubernetes", () => {
     ]);
   });
 
+  it("reads everything in one namespace, whatever its labels, including serviceaccounts, replicasets, and pods", async () => {
+    const { port, calls } = kubectl({ "kubectl get": OK({ items: [] }) });
+    expect(await port.listNamespaceWorkloads(CLUSTER, "ns")).toEqual({
+      items: []
+    });
+    expect(calls[1].slice(3)).toEqual([
+      "get",
+      "deployments,statefulsets,daemonsets,services,horizontalpodautoscalers,jobs,serviceaccounts,replicasets,pods",
+      "--namespace",
+      "ns",
+      "--request-timeout=60s",
+      "--output",
+      "json"
+    ]);
+  });
+
+  it("lists Secrets by selector in every namespace, and deletes one without waiting", async () => {
+    const { port, calls } = kubectl({ "kubectl get": OK({ items: [] }) });
+    expect(await port.listSecrets(CLUSTER, "app=cloud-e2e,resource")).toEqual({
+      items: []
+    });
+    await port.deleteSecret(CLUSTER, "default", "cloud-e2e-mysql-client");
+    expect(calls.slice(1).map((call) => call.slice(3))).toEqual([
+      [
+        "get",
+        "secrets",
+        "--all-namespaces",
+        "--selector",
+        "app=cloud-e2e,resource",
+        "--request-timeout=60s",
+        "--output",
+        "json"
+      ],
+      [
+        "delete",
+        "secret/cloud-e2e-mysql-client",
+        "--namespace",
+        "default",
+        "--ignore-not-found",
+        "--wait=false",
+        "--request-timeout=60s"
+      ]
+    ]);
+  });
+
   it("reads whether a namespace exists", async () => {
     const present = kubectl({
       "kubectl get": { code: 0, stdout: "namespace/ns\n", stderr: "" }
@@ -780,8 +825,10 @@ describe("createKubectlCleanupKubernetes", () => {
   it.each([
     "listWorkloads",
     "namespaceExists",
+    "listNamespaceWorkloads",
     "deleteWorkload",
-    "deleteNamespace"
+    "deleteNamespace",
+    "listSecrets"
   ] as const)("reports a kubectl failure from %s", async (method) => {
     const port = createKubectlCleanupKubernetes({
       run: async (command) => (command === "aws" ? OK({}) : KUBECTL_FORBIDDEN),

@@ -22,6 +22,7 @@ import {
   CLOUD_E2E_LEASE_REF,
   cloudE2ELeaseCommitMessage,
   ENVIRONMENT_NAME_PREFIX,
+  FIXTURE_AWS_BASELINES_BRANCH,
   WORKFLOW_FALLBACK_BRANCH_PREFIX
 } from "./fixture-repository.js";
 
@@ -195,6 +196,19 @@ export async function cloneFixtureAtBaseline(
     await commands.runGh(["repo", "clone", repository, workspacePath]),
     `gh repo clone ${repository}`
   );
+  // The pin is only reachable while a branch keeps it, so a missing one
+  // means the fixture repository was never given the commit, not that the
+  // run did anything wrong.
+  const pinned = await commands.runGit(
+    ["cat-file", "-e", `${baselineSha}^{commit}`],
+    workspacePath
+  );
+  if (pinned.code !== 0)
+    throw new Error(
+      `The pinned baseline ${baselineSha} isn't in ${repository}. ` +
+        `Push it to the branch that keeps it (${fixture.defaultBranch} for the Azure baseline, ` +
+        `${FIXTURE_AWS_BASELINES_BRANCH} for the AWS one) before running. Nothing was changed.`
+    );
   // Pin the clone to the reviewed baseline rather than trusting the branch
   // head, so a run that starts against a repository someone left dirty fails
   // at the clean-slate check instead of quietly testing a different app.
@@ -486,6 +500,67 @@ export async function reclaimGitHubEnvironment(
 }
 
 /**
+ * Deletes one environment's GHCR state package when it is a private package
+ * of the fixture, and confirms it is gone.
+ */
+export async function reclaimStatePackage(
+  ledger: ReclaimLedger,
+  fixture: GitHubFixtureRepository,
+  statePackage: string
+): Promise<void> {
+  const { commands, repository } = fixture;
+  const { failures } = ledger;
+  const packageRecord = await readStatePackage(
+    commands,
+    repository,
+    statePackage
+  ).catch((error: unknown) => {
+    failures.push(
+      `probe GHCR state package ${statePackage}: ${describeError(error)}`
+    );
+    return null;
+  });
+  if (packageRecord) {
+    const packageSafetyError = validateStatePackageForDeletion(
+      packageRecord,
+      repository
+    );
+    if (packageSafetyError) {
+      failures.push(
+        `refuse GHCR state package ${statePackage}: ${packageSafetyError}`
+      );
+    } else {
+      await attemptReclaim(
+        ledger,
+        `GHCR state package ${statePackage}`,
+        async () => {
+          const deletion = await commands.runGhPackage([
+            "api",
+            "--method",
+            "DELETE",
+            packageRecord.apiPath
+          ]);
+          if (isGitHubApiNotFound(deletion)) {
+            const remaining = await readStatePackage(
+              commands,
+              repository,
+              statePackage
+            );
+            if (remaining)
+              throw new Error(
+                `gh api DELETE ${packageRecord.apiPath} returned HTTP 404, but the package is still readable. ` +
+                  "The package credential does not have effective delete access."
+              );
+            return;
+          }
+          expectSuccess(deletion, `gh api DELETE ${packageRecord.apiPath}`);
+        }
+      );
+    }
+  }
+}
+
+/**
  * The GitHub part of teardown, after every cloud's part: the run's environment,
  * its state package, fallback pull requests and branches, and the default
  * branch.
@@ -510,50 +585,7 @@ export async function reclaimGitHubRunState(
     `GitHub environment ${run.environmentName}`
   );
 
-  const packageRecord = await readStatePackage(
-    commands,
-    repository,
-    run.statePackage
-  ).catch((error: unknown) => {
-    failures.push(
-      `probe GHCR state package ${run.statePackage}: ${describeError(error)}`
-    );
-    return null;
-  });
-  if (packageRecord) {
-    const packageSafetyError = validateStatePackageForDeletion(
-      packageRecord,
-      repository
-    );
-    if (packageSafetyError) {
-      failures.push(
-        `refuse GHCR state package ${run.statePackage}: ${packageSafetyError}`
-      );
-    } else {
-      await attempt(`GHCR state package ${run.statePackage}`, async () => {
-        const deletion = await commands.runGhPackage([
-          "api",
-          "--method",
-          "DELETE",
-          packageRecord.apiPath
-        ]);
-        if (isGitHubApiNotFound(deletion)) {
-          const remaining = await readStatePackage(
-            commands,
-            repository,
-            run.statePackage
-          );
-          if (remaining)
-            throw new Error(
-              `gh api DELETE ${packageRecord.apiPath} returned HTTP 404, but the package is still readable. ` +
-                "The package credential does not have effective delete access."
-            );
-          return;
-        }
-        expectSuccess(deletion, `gh api DELETE ${packageRecord.apiPath}`);
-      });
-    }
-  }
+  await reclaimStatePackage(ledger, fixture, run.statePackage);
 
   // Close pull requests before removing their head branches so cleanup does
   // not rely on GitHub implicitly changing pull-request state.

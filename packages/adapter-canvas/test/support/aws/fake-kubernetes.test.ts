@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { FakeKubernetes } from "./fake-kubernetes.js";
 
 const KINDS = ["deployments", "jobs"];
+const SELECTOR = "radapp.io/environment";
 
 const LABELS = {
   "radapp.io/environment": "env",
@@ -26,7 +27,7 @@ describe("FakeKubernetes", () => {
       labels: {},
       creationTimestamp: "2026-01-01T00:00:00Z"
     });
-    expect(kube.list("c", KINDS)).toEqual({
+    expect(kube.list("c", KINDS, SELECTOR)).toEqual({
       kind: "List",
       items: [
         {
@@ -40,6 +41,36 @@ describe("FakeKubernetes", () => {
         }
       ]
     });
+  });
+
+  it("lists only what the selector's equality and existence terms match, and refuses any other form", () => {
+    const kube = new FakeKubernetes();
+    kube.addCluster("c");
+    for (const [name, labels] of [
+      ["recipe", { app: "cloud-e2e", resource: "recipe" }],
+      ["no-resource", { app: "cloud-e2e" }],
+      ["other-app", { app: "other", resource: "other-app" }],
+      ["unlabelled", {}]
+    ] as const)
+      kube.addWorkload("c", {
+        kind: "Secret",
+        name,
+        namespace: "default",
+        labels,
+        creationTimestamp: ""
+      });
+    const names = (selector: string) =>
+      (
+        kube.list("c", ["secrets"], selector) as {
+          items: Array<{ metadata: { name: string } }>;
+        }
+      ).items.map((item) => item.metadata.name);
+    expect(names("app=cloud-e2e,resource")).toEqual(["recipe"]);
+    expect(names("app=cloud-e2e")).toEqual(["recipe", "no-resource"]);
+    expect(names("resource")).toEqual(["recipe", "other-app"]);
+    expect(() => names("app!=other")).toThrow(
+      'The fake can\'t apply the selector term "app!=other".'
+    );
   });
 
   it("deletes one workload by kind in any case, and a namespace with its workloads, each after it terminates", () => {
@@ -58,7 +89,7 @@ describe("FakeKubernetes", () => {
     // Still listed while it terminates, with a deletionTimestamp.
     const listed = (key: string) =>
       (
-        kube.list(key, KINDS) as {
+        kube.list(key, KINDS, SELECTOR) as {
           items: Array<{
             metadata: { name: string; deletionTimestamp?: string };
           }>;
@@ -100,6 +131,34 @@ describe("FakeKubernetes", () => {
     expect(kube.namespaceExists("d", "x")).toBe(true);
   });
 
+  it("lists a namespace's objects of the asked-for types only, in the order asked, whatever their labels", () => {
+    const kube = new FakeKubernetes();
+    kube.addCluster("c");
+    for (const [kind, namespace] of [
+      ["Pod", "ns"],
+      ["ServiceAccount", "ns"],
+      ["Deployment", "ns"],
+      ["Deployment", "elsewhere"]
+    ])
+      kube.addWorkload("c", {
+        kind,
+        name: "x",
+        namespace,
+        labels: {},
+        creationTimestamp: "2026-01-01T00:00:00Z"
+      });
+    expect(kube.listNamespace("c", "ns", ["deployments", "pods"])).toEqual({
+      kind: "List",
+      items: [
+        { kind: "Deployment", metadata: { name: "x", namespace: "ns" } },
+        { kind: "Pod", metadata: { name: "x", namespace: "ns" } }
+      ]
+    });
+    expect(() => kube.listNamespace("c", "ns", ["pod"])).toThrow(
+      'the server doesn\'t have a resource type "pod"'
+    );
+  });
+
   it("finishes every delete at once when it settles, and at once with no terminating reads", () => {
     const kube = new FakeKubernetes();
     kube.addCluster("c");
@@ -139,11 +198,13 @@ describe("FakeKubernetes", () => {
       });
     const kinds = (resources: string[]) =>
       (
-        kube.list("c", resources) as { items: Array<{ kind: string }> }
+        kube.list("c", resources, SELECTOR) as {
+          items: Array<{ kind: string }>;
+        }
       ).items.map((item) => item.kind);
     expect(kinds(["deployments", "jobs"])).toEqual(["Deployment", "Job"]);
     expect(kinds(["pods", "deployments"])).toEqual(["Pod", "Deployment"]);
-    expect(() => kube.list("c", ["deployment"])).toThrow(
+    expect(() => kube.list("c", ["deployment"], SELECTOR)).toThrow(
       'error: the server doesn\'t have a resource type "deployment"'
     );
   });
@@ -174,7 +235,7 @@ describe("FakeKubernetes", () => {
     }
     const names = (kube: FakeKubernetes) =>
       (
-        kube.list("c", ["deployments", "replicasets", "pods"]) as {
+        kube.list("c", ["deployments", "replicasets", "pods"], SELECTOR) as {
           items: Array<{ metadata: { name: string } }>;
         }
       ).items.map((item) => item.metadata.name);
@@ -224,7 +285,7 @@ describe("FakeKubernetes", () => {
     kube.addWorkload("us-east-2/main", workload);
     const typo = "us-east-2/mian";
     for (const call of [
-      () => kube.list(typo, KINDS),
+      () => kube.list(typo, KINDS, SELECTOR),
       () => kube.objects(typo),
       () => kube.delete(typo, "Deployment", "web", "ns"),
       () => kube.namespaceExists(typo, "ns"),
