@@ -44,6 +44,25 @@ const evidence = {
   commit: sha
 };
 const correlation = { correlationId: "dep-one", dispatchedAt: 1_000_000 };
+const day = 24 * 60 * 60 * 1000;
+const operatorConfirmation = {
+  application: evidence.application,
+  correlationId: correlation.correlationId,
+  acceptLateDeleteRisk: true as const
+};
+
+function seedUnconfirmed(
+  claims: ReturnType<typeof createDeploymentMutationClaims>
+) {
+  const prepared = claims.prepareDelete(target);
+  if (!prepared) throw new Error("Missing claim");
+  return prepared.recordSend({
+    ...evidence,
+    ...correlation,
+    account: account.login,
+    accountId: account.id
+  });
+}
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "radius-delete-recovery-"));
@@ -247,23 +266,279 @@ it.each([
   }
 );
 
-it("keeps the claim when a recorded run cannot be read", async () => {
-  const { claims, make, gh } = fixture();
-  const error = new Error("GitHub read unavailable");
-  gh.read.mockImplementation(async (request) => {
-    if (request === "/user") return account;
-    throw error;
+it.each(["unavailable", "mismatched"])(
+  "returns a durable receipt but keeps the claim when corroboration is %s",
+  async (observation) => {
+    const { claims, make, gh } = fixture();
+    const error = new Error("GitHub read unavailable");
+    gh.read.mockImplementation(async (request) => {
+      if (request === "/user") return account;
+      if (observation === "mismatched") return { ...run, workflow_id: 12 };
+      throw error;
+    });
+    await expect(
+      make().execute(target, gh, async (prepare) => {
+        const journal = prepare(evidence);
+        journal.beforeSend(correlation);
+        journal.received(42);
+        return { kind: "accepted", runId: 42, ...correlation };
+      })
+    ).resolves.toEqual({ kind: "accepted", runId: 42, ...correlation });
+    if (observation === "unavailable")
+      expect(gh.reportError).toHaveBeenCalledWith(error);
+    else expect(gh.reportError).not.toHaveBeenCalled();
+    expect(claims.pendingDelete(target)?.receipt).toBe(42);
+    expect(claims.acquireTransient(target)).toBeNull();
+  }
+);
+
+it("does not return a run receipt if the durable write fails", async () => {
+  const { claims, gh } = fixture();
+  const error = new Error("Storage unavailable");
+  const recovery = createApplicationDeleteRecovery({
+    ...claims,
+    recordReceipt() {
+      throw error;
+    }
   });
   await expect(
-    make().execute(target, gh, async (prepare) => {
+    recovery.execute(target, gh, async (prepare) => {
       const journal = prepare(evidence);
       journal.beforeSend(correlation);
       journal.received(42);
       return { kind: "accepted", runId: 42, ...correlation };
     })
-  ).resolves.toMatchObject({ kind: "uncertain", correlationId: "dep-one" });
+  ).resolves.toMatchObject({
+    kind: "uncertain",
+    error: expect.stringContaining("GitHub returned run ID 42")
+  });
   expect(gh.reportError).toHaveBeenCalledWith(error);
+  expect(claims.pendingDelete(target)?.receipt).toBeNull();
+  expect(claims.acquireTransient(target)).toBeNull();
+});
+
+it.each(["receipt", "rejection"])(
+  "refuses an executor's premature %s without leaving a durable claim",
+  async (event) => {
+    const { claims, make, gh } = fixture();
+    await expect(
+      make().execute(target, gh, async (prepare) => {
+        const journal = prepare(evidence);
+        if (event === "receipt") journal.received(42);
+        else journal.rejected();
+        throw new Error("Unreachable after a premature response.");
+      })
+    ).rejects.toThrow("intent was not recorded");
+    expect(claims.pendingDelete(target)).toBeNull();
+    const release = claims.acquireTransient(target);
+    expect(release).not.toBeNull();
+    release?.();
+  }
+);
+
+it("allows only an explicit operator decision after the wait when no run is visible", async () => {
+  const { claims, make, gh } = fixture();
+  seedUnconfirmed(claims);
+  const recovery = make();
+  const now = correlation.dispatchedAt + day;
+  await expect(
+    recovery.inspectUnconfirmed(target, evidence.application, gh)
+  ).resolves.toEqual({
+    correlationId: correlation.correlationId,
+    eligibleAt: now
+  });
+  await expect(recovery.reconcile(target, gh)).resolves.toMatchObject({
+    settled: false
+  });
+  await expect(recovery.reserveMutation(target, gh)).resolves.toBeNull();
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, () => now - 1)
+  ).rejects.toThrow("at least 24 hours");
+  expect(claims.pendingDelete(target)).not.toBeNull();
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, () => now)
+  ).resolves.toEqual({
+    correlationId: correlation.correlationId,
+    abandonedAt: now
+  });
+  expect(claims.pendingDelete(target)).toBeNull();
+  expect(gh.read).toHaveBeenCalledWith(
+    expect.stringContaining(
+      encodeURIComponent(new Date(now + 600_000).toISOString())
+    )
+  );
+  expect(
+    gh.read.mock.calls.every(
+      ([request]) => request.startsWith("/repos/") || request === "/user"
+    )
+  ).toBe(true);
+});
+
+it.each([
+  [1000, [], "complete bounded"],
+  [2, [run], "complete bounded"],
+  [1, [run], "Use exact-run"],
+  [1, [{ ...run, display_title: "Different title dep-one" }], "Use exact-run"],
+  [2, [run, { ...run, id: 43 }], "Use exact-run"]
+] as const)(
+  "refuses exceptional release without complete history or when correlation is visible (%#)",
+  async (total_count, workflow_runs, error) => {
+    const { claims, make, gh } = fixture();
+    seedUnconfirmed(claims);
+    gh.read.mockImplementation(async (request) =>
+      request === "/user" ? account : { total_count, workflow_runs }
+    );
+    await expect(
+      make().abandonUnconfirmed(
+        target,
+        operatorConfirmation,
+        gh,
+        () => correlation.dispatchedAt + day
+      )
+    ).rejects.toThrow(error);
+    expect(claims.pendingDelete(target)).not.toBeNull();
+  }
+);
+
+it("refuses stale confirmation, an account change, and a receipt added during the listing", async () => {
+  const { claims, make, gh } = fixture();
+  const claim = seedUnconfirmed(claims);
+  const recovery = make();
+  const now = () => correlation.dispatchedAt + day;
+  await expect(
+    recovery.abandonUnconfirmed(
+      target,
+      { ...operatorConfirmation, correlationId: "dep-stale" },
+      gh,
+      now
+    )
+  ).rejects.toThrow("Re-enter the exact correlation");
+  gh.read.mockResolvedValueOnce({ ...account, id: 99 });
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, now)
+  ).rejects.toThrow("Only the original GitHub account");
+  gh.read
+    .mockResolvedValueOnce(account)
+    .mockResolvedValueOnce({ total_count: 0, workflow_runs: [] })
+    .mockResolvedValueOnce({ ...account, id: 99 });
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, now)
+  ).rejects.toThrow("account changed");
+  gh.read.mockImplementation(async (request) => {
+    if (request === "/user") return account;
+    claims.recordReceipt(claim, 42);
+    return { total_count: 0, workflow_runs: [] };
+  });
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, now)
+  ).rejects.toThrow("claim changed");
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, now)
+  ).rejects.toThrow("receipt is on file");
   expect(claims.pendingDelete(target)?.receipt).toBe(42);
+});
+
+it("requires explicit acceptance before reading history and refuses a clock that invalidates the search window", async () => {
+  const { claims, make, gh } = fixture();
+  seedUnconfirmed(claims);
+  const recovery = make();
+  const ready = correlation.dispatchedAt + day;
+  await expect(
+    recovery.abandonUnconfirmed(
+      target,
+      { ...operatorConfirmation, acceptLateDeleteRisk: false },
+      gh,
+      () => ready
+    )
+  ).rejects.toThrow("Explicit acknowledgement");
+  expect(gh.read).not.toHaveBeenCalled();
+  await expect(
+    recovery.abandonUnconfirmed(target, operatorConfirmation, gh, () => NaN)
+  ).rejects.toThrow("at least 24 hours");
+  for (const finalTime of [ready - 1, ready + 600_001, NaN]) {
+    const now = vi.fn(() => finalTime).mockReturnValueOnce(ready);
+    await expect(
+      recovery.abandonUnconfirmed(target, operatorConfirmation, gh, now)
+    ).rejects.toThrow("clock changed");
+  }
+  expect(claims.pendingDelete(target)).not.toBeNull();
+});
+
+it("does not reveal a pending claim for a different application or a nonexistent claim", async () => {
+  const { claims, make, gh } = fixture();
+  const recovery = make();
+  await expect(
+    recovery.inspectUnconfirmed(target, evidence.application, gh)
+  ).rejects.toThrow("No pending delete");
+  seedUnconfirmed(claims);
+  await expect(
+    recovery.inspectUnconfirmed(target, "different-app", gh)
+  ).rejects.toThrow("No pending delete");
+  expect(gh.read).not.toHaveBeenCalled();
+  expect(claims.pendingDelete(target)).not.toBeNull();
+});
+
+it("settles an operator-supplied run only with exact original and terminal evidence, without relying on history", async () => {
+  const { claims, make, gh } = fixture();
+  const claim = seedUnconfirmed(claims);
+  const candidate = { application: evidence.application, runId: 42 };
+  const completed = {
+    ...run,
+    status: "completed",
+    conclusion: "success",
+    actor: account,
+    created_at: new Date(correlation.dispatchedAt).toISOString()
+  };
+  await expect(make().reconcile(target, gh)).resolves.toMatchObject({
+    run: null
+  });
+  gh.read.mockClear();
+  for (const invalid of [
+    { ...candidate, application: "another" },
+    { ...candidate, runId: 0 }
+  ]) {
+    await expect(make().reconcile(target, gh, invalid)).resolves.toMatchObject({
+      run: null
+    });
+  }
+  expect(gh.read).not.toHaveBeenCalled();
+  for (const unproven of [
+    { ...completed, display_title: "A different delete" },
+    { ...completed, actor: { ...account, id: 8 } },
+    { ...completed, created_at: undefined },
+    { ...completed, created_at: new Date(1).toISOString() }
+  ]) {
+    gh.read.mockResolvedValueOnce(unproven);
+    await expect(
+      make().reconcile(target, gh, candidate)
+    ).resolves.toMatchObject({
+      run: null
+    });
+  }
+  gh.read.mockResolvedValueOnce({ ...completed, status: "in_progress" });
+  await expect(make().reconcile(target, gh, candidate)).resolves.toMatchObject({
+    run: { id: 42, terminal: false }
+  });
+  expect(claims.pendingDelete(target)?.claim).toEqual(claim);
+  gh.read.mockImplementationOnce(async () => {
+    claims.recordReceipt(claim, 42);
+    return completed;
+  });
+  await expect(make().reconcile(target, gh, candidate)).resolves.toMatchObject({
+    run: { id: 42, terminal: true },
+    settled: false
+  });
+  expect(claims.pendingDelete(target)?.receipt).toBe(42);
+  await expect(
+    make().reconcile(target, gh, { ...candidate, runId: 43 })
+  ).resolves.toMatchObject({ run: null, settled: false });
+  gh.read.mockResolvedValueOnce(completed);
+  await expect(make().reconcile(target, gh, candidate)).resolves.toMatchObject({
+    run: { id: 42, terminal: true },
+    settled: true
+  });
+  expect(gh.read.mock.calls).toEqual(Array.from({ length: 7 }, () => [path]));
+  expect(claims.pendingDelete(target)).toBeNull();
 });
 
 it("checks the exact expected Canvas workflow chain if a branch moves before dispatch", async () => {

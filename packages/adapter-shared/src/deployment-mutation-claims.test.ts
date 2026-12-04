@@ -37,7 +37,7 @@ function fixture() {
 }
 
 it.each([false, true])(
-  "recovers safely after the sender exits (recorded: %s)",
+  "recovers safely after the executor exits (passed the pre-spawn hook: %s)",
   (recorded) => {
     const { directory, first } = fixture();
     const { status, stderr } = spawnSync(
@@ -48,12 +48,33 @@ it.each([false, true])(
         `import {createDeploymentMutationClaims as create} from ${JSON.stringify(
           new URL("./deployment-mutation-claims.ts", import.meta.url).href
         )};
+    import {dispatchApprovedApplicationDelete as dispatch} from ${JSON.stringify(
+      new URL("./application-delete-dispatch.ts", import.meta.url).href
+    )};
     const [directory, key, evidence, recorded] = process.argv.slice(1);
     const store = create(directory);
     const prepared = store.prepareDelete(JSON.parse(key));
     if (!prepared) process.exit(2);
-    if (recorded === "true") prepared.recordSend(JSON.parse(evidence));
-    process.exit(0);`,
+    const intent = JSON.parse(evidence);
+    await dispatch({
+      target: { repo: "octo/todo", ...intent },
+      identity: { deploymentId: intent.deploymentId, provider: intent.provider,
+        runId: intent.sourceRunId, runAttempt: intent.sourceRunAttempt },
+      ref: intent.ref, workflowId: intent.workflowId, force: false,
+      read: async () => [{ id: Number(intent.deploymentId), environment: intent.environment }],
+      verifyApproval: async () => {}, assertCurrent() {},
+      id: () => "test", now: () => intent.dispatchedAt,
+      journal: {
+        verifyAccount: async () => {},
+        beforeSend: (boundary) => prepared.recordSend({ ...intent, ...boundary })
+      },
+      send: async (_args, options) => {
+        await Promise.resolve();
+        if (recorded === "true") options.beforeExecute();
+        process.exit(0);
+      }
+    });
+    process.exit(3);`,
         directory,
         JSON.stringify(target),
         JSON.stringify(intent),
@@ -109,12 +130,12 @@ it("keeps the original send intent and receipt and refuses stale-owner writes", 
   if (!beforeReceipt) throw new Error("Missing intent");
   expect(() => prepared.recordSend(intent)).toThrow("no longer owns");
   first.recordReceipt(claim, 42);
-  second.settleDelete(beforeReceipt);
+  expect(second.settleDelete(beforeReceipt)).toBe(false);
   const withReceipt = second.pendingDelete(target);
   if (!withReceipt) throw new Error("Missing receipt");
   expect(withReceipt.receipt).toBe(42);
   expect(() => first.releaseRejected(claim)).toThrow("no longer owns");
-  second.settleDelete(withReceipt);
+  expect(second.settleDelete(withReceipt)).toBe(true);
   const next = second.prepareDelete(target);
   expect(next).not.toBeNull();
   next?.close();
@@ -133,6 +154,56 @@ it("allows a new claim only after the owner proves that no dispatch can exist", 
   const release = first.acquireTransient(target);
   expect(release).not.toBeNull();
   release?.();
+});
+
+it("atomically audits operator abandonment of only the original receiptless claim", () => {
+  const { directory, first, second } = fixture();
+  const prepared = first.prepareDelete(target);
+  if (!prepared) throw new Error("Missing claim");
+  const claim = prepared.recordSend(intent);
+  const pending = first.pendingDelete(target);
+  if (!pending) throw new Error("Missing pending claim");
+  const operator = {
+    accountId: intent.accountId,
+    login: intent.account,
+    at: 90_000_000
+  };
+  expect(second.abandonUnconfirmedDelete(pending, operator)).toBe(true);
+  const db = new DatabaseSync(join(directory, readdirSync(directory)[0]));
+  try {
+    expect(db.prepare("SELECT * FROM delete_abandonment_audit").all()).toEqual([
+      {
+        token: claim.token,
+        target: claim.key,
+        correlation: intent.correlationId,
+        operator_id: operator.accountId,
+        operator_login: operator.login,
+        abandoned_at: operator.at
+      }
+    ]);
+    const next = first.prepareDelete(target);
+    if (!next) throw new Error("Missing next claim");
+    next.recordSend({ ...intent, correlationId: "dep-next" });
+    expect(second.abandonUnconfirmedDelete(pending, operator)).toBe(false);
+    const nextPending = first.pendingDelete(target);
+    if (!nextPending) throw new Error("Missing new pending claim");
+    db.exec(`CREATE TRIGGER fail_delete BEFORE DELETE ON deployment_claims
+      BEGIN SELECT RAISE(ABORT, 'delete failed'); END;`);
+    expect(() =>
+      second.abandonUnconfirmedDelete(nextPending, operator)
+    ).toThrow("delete failed");
+    expect(first.pendingDelete(target)).toEqual(nextPending);
+    expect(
+      db.prepare("SELECT correlation FROM delete_abandonment_audit").all()
+    ).toEqual([{ correlation: intent.correlationId }]);
+    first.recordReceipt(nextPending.claim, 42);
+    const receipt = first.pendingDelete(target);
+    if (!receipt) throw new Error("Missing claim with receipt");
+    expect(second.abandonUnconfirmedDelete(receipt, operator)).toBe(false);
+    expect(first.pendingDelete(target)).toEqual(receipt);
+  } finally {
+    db.close();
+  }
 });
 
 it("fails closed on unavailable storage and refuses to journal evidence for another target", () => {

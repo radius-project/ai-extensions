@@ -71,6 +71,33 @@ function deployLandingView(state: CanvasState): string {
   </table>
 </div>
 
+<details class="rad-card" id="delete-recovery">
+  <summary>Recover a blocked application delete</summary>
+  <p>Use this only when a previous delete is blocking operations. These controls do not send a delete.</p>
+  <div class="rad-field">
+    <label for="delete-recovery-application">Application name</label>
+    <input id="delete-recovery-application" type="text" autocomplete="off">
+    <label for="delete-recovery-environment">Environment name</label>
+    <input id="delete-recovery-environment" type="text" autocomplete="off">
+    <label for="delete-recovery-login">Verified GitHub login</label>
+    <input id="delete-recovery-login" type="text" autocomplete="off">
+    <label for="delete-recovery-run">Original GitHub Actions run ID (if known)</label>
+    <input id="delete-recovery-run" type="text" inputmode="numeric" autocomplete="off">
+  </div>
+  <button id="delete-recovery-verify" type="button" class="rad-btn rad-btn--neutral" disabled>Verify original run</button>
+  <button id="delete-recovery-inspect" type="button" class="rad-btn rad-btn--neutral" disabled>Inspect unconfirmed delete</button>
+  <p id="delete-recovery-status" role="status" aria-live="polite" style="overflow-wrap:anywhere;"></p>
+  <div id="delete-recovery-confirmation" hidden>
+    <p>A missing run does not prove that the original delete was never sent. It could still start later, including after a new operation.</p>
+    <div class="rad-field">
+      <label for="delete-recovery-correlation">Retype the displayed correlation</label>
+      <input id="delete-recovery-correlation" type="text" autocomplete="off">
+      <label><input id="delete-recovery-risk" type="checkbox"> I accept that the original delete could still start later.</label>
+    </div>
+    <button id="delete-recovery-abandon" type="button" class="rad-btn rad-btn--danger-outline" disabled>Abandon unconfirmed delete</button>
+  </div>
+</details>
+
 <!-- Deploying (transition) modal -->
 <div id="deploy-progress-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:60; align-items:center; justify-content:center;">
   <div class="rad-card" style="max-width:520px; width:90%; max-height:calc(100vh - 32px); box-sizing:border-box; overflow-y:auto; margin:0; display:flex; align-items:flex-start; gap:18px;">

@@ -492,16 +492,24 @@ describe("unregistered immutable application deletion", () => {
     });
   });
 
-  it("retains correlation and does not resend when the run evidence is unreadable", async () => {
-    const { request, ports, send } = await execution();
+  it("returns the saved link and does not resend when the run evidence is unreadable", async () => {
+    const { request, ports, send, dir } = await execution();
     ports.replies.delete(runPath);
     await expect(
       executeImmutableApplicationDelete(request)
     ).resolves.toMatchObject({
-      kind: "uncertain",
+      kind: "accepted",
       correlationId: "dep-one",
-      error: expect.stringContaining("Could not read or save evidence")
+      runId: 99
     });
+    expect(request.reportError).toHaveBeenCalledOnce();
+    expect(
+      createDeploymentMutationClaims(dir).acquireTransient({
+        ...request.target,
+        host: "github.com",
+        repositoryId: 64
+      })
+    ).toBeNull();
     expect(send).toHaveBeenCalledTimes(1);
   });
 
@@ -513,18 +521,33 @@ describe("unregistered immutable application deletion", () => {
     { display_title: "another request" },
     { repository: undefined },
     { repository: { full_name: "fixture/other" } }
-  ])("does not accept unrelated run evidence (%j)", async (change) => {
-    const { request, ports, send } = await execution();
-    ports.replies.set(runPath, { ...run, ...change });
-    await expect(
-      executeImmutableApplicationDelete(request)
-    ).resolves.toMatchObject({
-      kind: "uncertain",
-      correlationId: "dep-one",
-      error: expect.stringContaining("The target remains blocked")
-    });
-    expect(send).toHaveBeenCalledTimes(1);
-  });
+  ])(
+    "does not settle a saved receipt using unrelated run evidence (%j)",
+    async (change) => {
+      const { request, ports, send, dir } = await execution();
+      ports.replies.set(runPath, {
+        ...run,
+        status: "completed",
+        conclusion: "success",
+        ...change
+      });
+      await expect(
+        executeImmutableApplicationDelete(request)
+      ).resolves.toMatchObject({
+        kind: "accepted",
+        correlationId: "dep-one",
+        runId: 99
+      });
+      expect(
+        createDeploymentMutationClaims(dir).acquireTransient({
+          ...request.target,
+          host: "github.com",
+          repositoryId: 64
+        })
+      ).toBeNull();
+      expect(send).toHaveBeenCalledTimes(1);
+    }
+  );
 
   describe.each(["lost response", "HTTP 204"] as const)(
     "%s",

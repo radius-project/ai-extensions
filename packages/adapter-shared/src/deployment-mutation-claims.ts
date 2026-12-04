@@ -46,7 +46,11 @@ export interface DeploymentMutationClaims {
   pendingDelete(target: DeploymentMutationTarget): PendingDelete | null;
   recordReceipt(claim: DeploymentMutationClaim, runId: number): void;
   releaseRejected(claim: DeploymentMutationClaim): void;
-  settleDelete(pending: PendingDelete): void;
+  settleDelete(pending: PendingDelete): boolean;
+  abandonUnconfirmedDelete(
+    pending: PendingDelete,
+    operator: { accountId: number; login: string; at: number }
+  ): boolean;
 }
 
 function isId(value: unknown): value is number {
@@ -241,8 +245,8 @@ export function createDeploymentMutationClaims(
           db.prepare(
             "INSERT INTO deployment_claims (target, token, intent) VALUES (?, ?, ?)"
           ).run(key, token, json);
-          // A crash before this commit rolls back preparation. After it, only positive
-          // run evidence or a definitive no-send result can release the claim.
+          // A crash before this commit rolls back preparation. Automatic release
+          // after it requires positive run evidence or a definitive no-send result.
           db.exec("COMMIT");
           close();
           return Object.freeze({ key, token });
@@ -307,10 +311,60 @@ export function createDeploymentMutationClaims(
       );
     },
     settleDelete({ claim: { key, token }, receipt }) {
-      access(key, (db) => {
-        db.prepare(
-          "DELETE FROM deployment_claims WHERE target = ? AND token = ? AND receipt IS ?"
-        ).run(key, token, receipt);
+      return access(
+        key,
+        (db) =>
+          db
+            .prepare(
+              "DELETE FROM deployment_claims WHERE target = ? AND token = ? AND receipt IS ?"
+            )
+            .run(key, token, receipt).changes === 1
+      );
+    },
+    abandonUnconfirmedDelete(
+      { claim: { key, token }, intent, receipt },
+      operator
+    ) {
+      if (receipt !== null) return false;
+      return access(key, (db) => {
+        db.exec("BEGIN IMMEDIATE");
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS delete_abandonment_audit (
+            token TEXT PRIMARY KEY NOT NULL,
+            target TEXT NOT NULL,
+            correlation TEXT NOT NULL,
+            operator_id INTEGER NOT NULL,
+            operator_login TEXT NOT NULL,
+            abandoned_at INTEGER NOT NULL
+          ) STRICT;
+        `);
+        const inserted = db
+          .prepare(
+            `
+          INSERT INTO delete_abandonment_audit
+            (token, target, correlation, operator_id, operator_login, abandoned_at)
+          SELECT token, target, ?, ?, ?, ?
+            FROM deployment_claims WHERE target = ? AND token = ? AND receipt IS NULL
+        `
+          )
+          .run(
+            intent.correlationId,
+            operator.accountId,
+            operator.login,
+            operator.at,
+            key,
+            token
+          );
+        if (inserted.changes !== 1) return false;
+        requireOwner(
+          db
+            .prepare(
+              "DELETE FROM deployment_claims WHERE target = ? AND token = ? AND receipt IS NULL"
+            )
+            .run(key, token).changes
+        );
+        db.exec("COMMIT");
+        return true;
       });
     }
   };

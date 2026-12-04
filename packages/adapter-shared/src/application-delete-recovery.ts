@@ -22,8 +22,8 @@ type GitHubReader = {
   read(path: string): Promise<unknown>;
   file(repo: string, path: string, commit: string): Promise<string | null>;
 };
-type GitHub = GitHubReader & {
-  login: string;
+type OperatorGitHub = GitHubReader & { login: string };
+type GitHub = OperatorGitHub & {
   reportError(error: unknown): void;
 };
 export type PrepareDeleteJournal = (
@@ -35,6 +35,7 @@ export type PrepareDeleteJournal = (
 
 const workflowPath = `.github/workflows/${DELETE_APP_DISPATCHER_FILE}`;
 const clockSkew = 10 * 60 * 1000;
+const minimumAbandonmentAge = 24 * 60 * 60 * 1000;
 
 function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ?
@@ -68,7 +69,9 @@ export function deleteWorkflowDigest(content: string): string {
   return createHash("sha256").update(content).digest("hex");
 }
 
-async function selectedAccountId(github: GitHub): Promise<number> {
+async function selectedAccountId(
+  github: Pick<GitHub, "read" | "login">
+): Promise<number> {
   const account = record(await github.read("/user"));
   if (
     !isId(account?.id) ||
@@ -79,10 +82,67 @@ async function selectedAccountId(github: GitHub): Promise<number> {
   return account.id;
 }
 
+async function scanRecordedDeleteHistory(
+  target: Target,
+  intent: DeleteSendIntent,
+  github: GitHubReader,
+  until: number
+): Promise<{ exactRuns: number[]; correlationVisible: boolean } | null> {
+  const title = applicationDeleteRunTitle(intent, intent.correlationId);
+  const created = `${new Date(intent.dispatchedAt - clockSkew).toISOString()}..${new Date(until).toISOString()}`;
+  let total: number | undefined;
+  const seen = new Set<number>();
+  const exactRuns: number[] = [];
+  let correlationVisible = false;
+  // The validated count is below GitHub's 1000-result cap, and every
+  // nonterminal page must contribute 100 new rows.
+  for (let page = 1; ; page++) {
+    const params = new URLSearchParams({
+      event: "workflow_dispatch",
+      created,
+      per_page: "100",
+      page: String(page)
+    });
+    const data = record(
+      await github.read(
+        `/repos/${target.repo}/actions/workflows/${intent.workflowId}/runs?${params}`
+      )
+    );
+    const rows: unknown = data?.workflow_runs;
+    const count = data?.total_count;
+    if (
+      !Array.isArray(rows) ||
+      typeof count !== "number" ||
+      !Number.isSafeInteger(count) ||
+      count < 0 ||
+      count >= 1000
+    )
+      return null;
+    total ??= count;
+    if (count !== total || rows.length !== Math.min(100, total - seen.size))
+      return null;
+    for (const value of rows as unknown[]) {
+      const run = record(value);
+      if (
+        !isId(run?.id) ||
+        typeof run.display_title !== "string" ||
+        seen.has(run.id)
+      )
+        return null;
+      seen.add(run.id);
+      if (run.display_title === title) exactRuns.push(run.id);
+      if (run.display_title.split(/\s+/u).includes(intent.correlationId))
+        correlationVisible = true;
+    }
+    if (seen.size === total) return { exactRuns, correlationVisible };
+  }
+}
+
 export async function observeRecordedDelete(
   target: Target,
   pending: PendingDelete,
-  github: GitHubReader
+  github: GitHubReader,
+  recoveryRunId?: number
 ): Promise<{ id: number; terminal: boolean } | null> {
   const { intent } = pending;
   await github.verifyIdentity();
@@ -91,57 +151,22 @@ export async function observeRecordedDelete(
     { environment: intent.environment, application: intent.application },
     intent.correlationId
   );
-  let candidate = pending.receipt;
+  if (
+    recoveryRunId !== undefined &&
+    (!isId(recoveryRunId) ||
+      (pending.receipt !== null && pending.receipt !== recoveryRunId))
+  )
+    return null;
+  let candidate = pending.receipt ?? recoveryRunId ?? null;
   if (candidate === null) {
-    const from = new Date(intent.dispatchedAt - clockSkew).toISOString();
-    const until = new Date(intent.dispatchedAt + clockSkew).toISOString();
-    let remaining: number | undefined;
-    let total: number | undefined;
-    const seen = new Set<number>();
-    for (let page = 1; page <= 10; page++) {
-      const params = new URLSearchParams({
-        event: "workflow_dispatch",
-        created: `${from}..${until}`,
-        per_page: "100",
-        page: String(page)
-      });
-      const data = record(
-        await github.read(
-          `${base}/workflows/${intent.workflowId}/runs?${params}`
-        )
-      );
-      const rows: unknown = data?.workflow_runs;
-      const count = data?.total_count;
-      if (
-        !Array.isArray(rows) ||
-        typeof count !== "number" ||
-        !Number.isSafeInteger(count) ||
-        count < 0 ||
-        count >= 1000
-      )
-        return null;
-      total ??= count;
-      remaining ??= count;
-      if (count !== total || rows.length !== Math.min(100, remaining))
-        return null;
-      for (const value of rows as unknown[]) {
-        const run = record(value);
-        if (
-          !isId(run?.id) ||
-          typeof run.display_title !== "string" ||
-          seen.has(run.id)
-        )
-          return null;
-        seen.add(run.id);
-        if (run.display_title === title) {
-          if (candidate !== null) return null;
-          candidate = run.id;
-        }
-      }
-      remaining -= rows.length;
-      if (remaining === 0) break;
-    }
-    if (remaining !== 0 || candidate === null) return null;
+    const matches = await scanRecordedDeleteHistory(
+      target,
+      intent,
+      github,
+      intent.dispatchedAt + clockSkew
+    );
+    if (matches?.exactRuns.length !== 1) return null;
+    candidate = matches.exactRuns[0];
   }
   const runPath = `${base}/runs/${candidate}`;
   const latest = record(await github.read(runPath));
@@ -176,6 +201,18 @@ export async function observeRecordedDelete(
     latest.head_sha !== original.head_sha
   )
     return null;
+  if (recoveryRunId !== undefined && pending.receipt === null) {
+    // A supplied candidate bypasses listing, not original dispatch provenance.
+    const createdAt =
+      typeof original.created_at === "string" ?
+        Date.parse(original.created_at)
+      : NaN;
+    if (
+      record(original.actor)?.id !== intent.accountId ||
+      !(Math.abs(createdAt - intent.dispatchedAt) <= clockSkew)
+    )
+      return null;
+  }
   if (original.head_sha !== intent.commit) {
     if (!intent.ref.startsWith("refs/heads/") || !intent.workflowDigests)
       return null;
@@ -198,16 +235,131 @@ export async function observeRecordedDelete(
 export function createApplicationDeleteRecovery(
   claims: DeploymentMutationClaims
 ) {
-  async function reconcile(target: Target, github: GitHubReader) {
+  async function readUnconfirmedForOperator(
+    target: Target,
+    application: string,
+    github: OperatorGitHub
+  ) {
+    const pending = claims.pendingDelete(target);
+    if (!pending || pending.intent.application !== application)
+      throw new Error("No pending delete was found for this application.");
+    if (pending.receipt !== null)
+      throw new Error(
+        "A run receipt is on file. Use exact-run recovery instead."
+      );
+    await github.verifyIdentity();
+    if ((await selectedAccountId(github)) !== pending.intent.accountId)
+      throw new Error(
+        "Only the original GitHub account may abandon this claim."
+      );
+    return pending;
+  }
+
+  async function reconcile(
+    target: Target,
+    github: GitHubReader,
+    candidate?: { application: string; runId: number }
+  ) {
     const pending = claims.pendingDelete(target);
     if (!pending) return null;
-    const run = await observeRecordedDelete(target, pending, github);
-    if (run?.terminal) claims.settleDelete(pending);
-    return { pending, run };
+    const run =
+      candidate && pending.intent.application !== candidate.application ?
+        null
+      : await observeRecordedDelete(target, pending, github, candidate?.runId);
+    const settled = run?.terminal === true && claims.settleDelete(pending);
+    return { pending, run, settled };
   }
 
   return {
     reconcile,
+    async inspectUnconfirmed(
+      target: Target,
+      application: string,
+      github: OperatorGitHub
+    ) {
+      const { intent } = await readUnconfirmedForOperator(
+        target,
+        application,
+        github
+      );
+      return {
+        correlationId: intent.correlationId,
+        eligibleAt: intent.dispatchedAt + minimumAbandonmentAge
+      };
+    },
+    async abandonUnconfirmed(
+      target: Target,
+      confirmation: {
+        application: string;
+        correlationId: string;
+        acceptLateDeleteRisk: boolean;
+      },
+      github: OperatorGitHub,
+      now: () => number
+    ) {
+      if (confirmation.acceptLateDeleteRisk !== true)
+        throw new Error(
+          "Explicit acknowledgement of the late-delete risk is required."
+        );
+      const pending = await readUnconfirmedForOperator(
+        target,
+        confirmation.application,
+        github
+      );
+      if (confirmation.correlationId !== pending.intent.correlationId)
+        throw new Error(
+          "Re-enter the exact correlation of the pending delete."
+        );
+      const beforeScan = now();
+      if (
+        !Number.isSafeInteger(beforeScan) ||
+        beforeScan - pending.intent.dispatchedAt < minimumAbandonmentAge
+      )
+        throw new Error(
+          "Wait at least 24 hours from the original delete dispatch before abandoning its claim."
+        );
+      const matches = await scanRecordedDeleteHistory(
+        target,
+        pending.intent,
+        github,
+        beforeScan + clockSkew
+      );
+      if (!matches)
+        throw new Error(
+          "GitHub did not provide complete bounded run history. The claim remains blocked."
+        );
+      if (matches.correlationVisible)
+        throw new Error(
+          "GitHub lists a run with this correlation. Use exact-run recovery instead."
+        );
+      await github.verifyIdentity();
+      const accountId = await selectedAccountId(github);
+      if (accountId !== pending.intent.accountId)
+        throw new Error("The original GitHub account changed during recovery.");
+      const at = now();
+      if (
+        !Number.isSafeInteger(at) ||
+        at < beforeScan ||
+        at - beforeScan > clockSkew
+      )
+        throw new Error(
+          "The recovery clock changed during verification. The claim remains blocked."
+        );
+      if (
+        !claims.abandonUnconfirmedDelete(pending, {
+          accountId,
+          login: github.login,
+          at
+        })
+      )
+        throw new Error(
+          "The deployment mutation claim changed during recovery. Refresh before deciding again."
+        );
+      return {
+        correlationId: pending.intent.correlationId,
+        abandonedAt: at
+      };
+    },
     async reserveMutation(
       target: Pick<Target, "repo" | "environment">,
       github: GitHubReader
@@ -238,13 +390,15 @@ export function createApplicationDeleteRecovery(
         return {
           kind: "refused",
           error:
-            observed?.run?.terminal ?
+            observed?.settled ?
               "The original delete workflow finished. Refresh the deployment and confirm again before sending a new request."
             : `A deployment mutation already owns this environment${observed ? ` (${observed.pending.intent.correlationId})` : ""}. Radius did not send another delete.`
         };
       }
       let claim: DeploymentMutationClaim | undefined;
       let intent: DeleteSendIntent | undefined;
+      let returnedRunId: number | undefined;
+      let receipt: ApplicationDeleteDispatchResult | undefined;
       let released = false;
       const sentClaim = () => {
         if (!claim)
@@ -275,9 +429,20 @@ export function createApplicationDeleteRecovery(
               claim = prepared.recordSend(next);
               intent = next;
             },
-            noSend: releaseRejected,
             rejected: releaseRejected,
-            received: (runId) => claims.recordReceipt(sentClaim(), runId)
+            received(runId) {
+              if (!intent)
+                throw new Error("The delete dispatch intent was not recorded.");
+              const { correlationId, dispatchedAt } = intent;
+              returnedRunId = runId;
+              claims.recordReceipt(sentClaim(), runId);
+              receipt = {
+                kind: "accepted",
+                correlationId,
+                dispatchedAt,
+                runId
+              };
+            }
           }),
           accountId
         );
@@ -294,11 +459,11 @@ export function createApplicationDeleteRecovery(
             dispatchedAt: intent.dispatchedAt
           };
         }
-        return uncertain(intent);
+        return receipt ?? uncertain(intent);
       } catch (error) {
         if (!intent || released) throw error;
         github.reportError(error);
-        return uncertain(intent, true);
+        return receipt ?? uncertain(intent, true, returnedRunId);
       } finally {
         prepared.close();
       }
@@ -308,13 +473,14 @@ export function createApplicationDeleteRecovery(
 
 function uncertain(
   intent: DeleteSendIntent,
-  observationFailed = false
+  observationFailed = false,
+  returnedRunId?: number
 ): ApplicationDeleteDispatchResult {
   return {
     kind: "uncertain",
     correlationId: intent.correlationId,
     dispatchedAt: intent.dispatchedAt,
-    error: `Could not ${observationFailed ? "read or save evidence for" : "confirm"} the original GitHub delete run (${intent.correlationId}). The target remains blocked. Check GitHub Actions for the original run; Radius did not resend it.`
+    error: `Could not ${observationFailed ? "read or save evidence for" : "confirm"} the original GitHub delete run (${intent.correlationId}). ${returnedRunId === undefined ? "The target remains blocked." : `GitHub returned run ID ${returnedRunId}, but Radius could not save its receipt or confirm the claim's current state.`} Check GitHub Actions for the original run; Radius did not resend it.`
   };
 }
 

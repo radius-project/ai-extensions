@@ -193,6 +193,7 @@ describe("compiled page entry API contracts", () => {
         "/api/deploy",
         "/api/deployment-cleanup-details",
         "/api/delete-conflict",
+        "/api/recover-application-delete",
         "/api/delete-deployment",
         "/api/deploy-status",
         "/api/deployed-graph",
