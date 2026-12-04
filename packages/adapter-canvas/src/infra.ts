@@ -6,7 +6,6 @@
 import {
   assertTrustedGeneratedWorkflow as validateGeneratedWorkflow,
   deployWorkflowFiles,
-  stripAwsDispatcherJob,
   synchronizeWorkflowCandidates,
   type WorkflowCandidate,
   getPlatform,
@@ -19,7 +18,6 @@ import {
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_AWS_FILE,
-  generateDeleteWorkflow as coreGenerateDeleteWorkflow,
   DELETE_RADIUS_REF,
   DELETE_APP_DISPATCHER_FILE,
   DELETE_ENV_DISPATCHER_FILE,
@@ -32,7 +30,10 @@ import { VERIFY_OPERATION_INPUT } from "./verification-run-identity.js";
 import {
   createDeploymentTemplates,
   createDeploymentRepository,
-  createDeploymentWorkflows
+  createDeploymentWorkflows,
+  deleteApplicationWorkflowFiles,
+  deleteEnvironmentWorkflowFiles,
+  renderDeleteWorkflowBundle
 } from "@radius-project/adapter-shared";
 
 import { parse as parseYaml } from "yaml";
@@ -169,17 +170,7 @@ export {
   DELETE_AWS_FILE
 };
 
-export function deleteApplicationWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE, DELETE_AWS_FILE]
-    : [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE];
-}
-
-export function deleteEnvironmentWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE, DELETE_ENV_AWS_FILE]
-    : [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE];
-}
+export { deleteApplicationWorkflowFiles, deleteEnvironmentWorkflowFiles };
 
 /**
  * Fetch a workflow template from radius-project/ai-extensions `.github/extension/` at
@@ -395,52 +386,12 @@ export async function generateDeleteWorkflow(
   options: ProviderWorkflowOptions = {},
   sourceRevision = DELETE_RADIUS_REF
 ): Promise<Record<string, string>> {
-  const includeAws = options.includeAws ?? false;
-  const applicationFiles = deleteApplicationWorkflowFiles(includeAws);
-  const environmentFiles = deleteEnvironmentWorkflowFiles(includeAws);
-  const fetched = [...applicationFiles, ...environmentFiles];
-  const fetchedBodies = await Promise.all(
-    fetched.map((f) =>
-      (options.fetchTemplate ?? fetchRadiusTemplate)(f, sourceRevision)
-    )
+  return renderDeleteWorkflowBundle(
+    env,
+    options.includeAws ?? false,
+    sourceRevision,
+    options.fetchTemplate ?? fetchRadiusTemplate
   );
-  const templates: Record<string, string> = {};
-  fetched.forEach((f, i) => {
-    templates[f] = fetchedBodies[i];
-  });
-  if (!includeAws) {
-    templates[DELETE_AWS_FILE] = templates[DELETE_AZURE_FILE];
-    templates[DELETE_ENV_AWS_FILE] = templates[DELETE_ENV_AZURE_FILE];
-  }
-  const generated = coreGenerateDeleteWorkflow(env, templates, sourceRevision);
-  if (!includeAws) {
-    delete generated[DELETE_AWS_FILE];
-    delete generated[DELETE_ENV_AWS_FILE];
-    // The dispatchers reference the AWS provider files through their `aws:`
-    // jobs; strip them so GitHub can parse the committed workflows.
-    for (const dispatcher of [
-      DELETE_APP_DISPATCHER_FILE,
-      DELETE_ENV_DISPATCHER_FILE
-    ]) {
-      generated[dispatcher] = stripAwsDispatcherJob(generated[dispatcher]);
-    }
-  }
-  for (const [file, workflow] of Object.entries(generated)) {
-    const isDispatcher =
-      file === DELETE_APP_DISPATCHER_FILE ||
-      file === DELETE_ENV_DISPATCHER_FILE;
-    const providerWorkflows =
-      file === DELETE_APP_DISPATCHER_FILE ? applicationFiles.slice(1)
-      : file === DELETE_ENV_DISPATCHER_FILE ? environmentFiles.slice(1)
-      : [];
-    assertTrustedGeneratedWorkflow(
-      workflow,
-      isDispatcher ? "dispatcher" : "provider",
-      `delete workflow "${file}"`,
-      providerWorkflows
-    );
-  }
-  return generated;
 }
 
 export interface WorkflowTemplates {

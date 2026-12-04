@@ -1,9 +1,100 @@
-import { DELETE_APP_DISPATCHER_FILE } from "@radius-project/core";
+import {
+  DELETE_APP_DISPATCHER_FILE,
+  DELETE_ENV_AZURE_FILE,
+  DELETE_ENV_DISPATCHER_FILE,
+  RADIUS_WORKFLOW_DIR,
+  RADIUS_WORKFLOW_REPO
+} from "@radius-project/core";
 import { parse } from "yaml";
+import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
 
 const sha = /^[0-9a-f]{40}$/u;
 const workflowDir = ".github/workflows";
 const releaseTag = /^radius-delete-workflows-[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/u;
+const canonicalEnvironment = "radius-delete-bundle-default";
+
+type BundleVariant = "azure" | "azure-aws";
+type RevisionPorts = {
+  read(path: string): Promise<unknown>;
+  file(repo: string, path: string, commit: string): Promise<string | null>;
+};
+type BundleInput = {
+  repo: string;
+  sourceRevision: string;
+  variant: BundleVariant;
+};
+
+export class ImmutableDeleteBundleError extends Error {
+  constructor(
+    readonly kind:
+      "release-missing-or-inaccessible" | "invalid-or-unreadable-evidence",
+    message: string,
+    options?: ErrorOptions
+  ) {
+    super(message, options);
+  }
+}
+
+export function immutableDeleteBundleTag(
+  sourceRevision: string,
+  variant: BundleVariant
+): string {
+  if (!sha.test(sourceRevision))
+    throw new Error(
+      "Delete workflow verification requires a full Radius source commit."
+    );
+  if (variant !== "azure" && variant !== "azure-aws")
+    throw new Error("Specify an Azure or Azure/AWS delete workflow bundle.");
+  return `radius-delete-bundle-${sourceRevision}-${variant}`;
+}
+
+export async function renderImmutableDeleteBundle(
+  environment: string,
+  sourceRevision: string,
+  variant: BundleVariant,
+  file: RevisionPorts["file"]
+): Promise<{ tag: string; workflows: Record<string, string> }> {
+  const tag = immutableDeleteBundleTag(sourceRevision, variant);
+  if (!/^[a-zA-Z0-9_. -]{1,255}$/u.test(environment))
+    throw new Error(
+      "The generated default environment must use letters, numbers, underscores, dots, spaces, or hyphens."
+    );
+  const workflows = await renderDeleteWorkflowBundle(
+    environment,
+    variant === "azure-aws",
+    sourceRevision,
+    async (name, revision) => {
+      const body = await file(
+        RADIUS_WORKFLOW_REPO,
+        `${RADIUS_WORKFLOW_DIR}/${name}`,
+        revision
+      );
+      if (!body)
+        throw new Error(
+          `The trusted delete workflow template ${name} is unavailable.`
+        );
+      return body;
+    }
+  );
+  if (
+    !workflows[DELETE_APP_DISPATCHER_FILE].includes(
+      "      approved_provider:"
+    ) ||
+    !workflows[DELETE_ENV_DISPATCHER_FILE].includes(
+      "EXPECTED_PROVIDER: ${{ inputs.expected_provider }}"
+    ) ||
+    !workflows[DELETE_ENV_DISPATCHER_FILE].includes(
+      "expected_provider: ${{ inputs.expected_provider }}"
+    ) ||
+    !workflows[DELETE_ENV_AZURE_FILE].includes(
+      "EXPECTED_PROVIDER: ${{ inputs.expected_provider }}"
+    )
+  )
+    throw new Error(
+      "The trusted delete dispatchers lack the required provider guards."
+    );
+  return { tag, workflows };
+}
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -45,10 +136,7 @@ export function matchesApplicationDeleteWorkflow(
 export async function resolveApplicationDeleteRevision(
   repo: string,
   expected: Readonly<Record<string, string>>,
-  ports: {
-    read(path: string): Promise<unknown>;
-    file(repo: string, path: string, commit: string): Promise<string | null>;
-  }
+  ports: RevisionPorts
 ): Promise<
   { kind: "rollout" } | { kind: "verified"; ref: string; workflowId: number }
 > {
@@ -81,8 +169,202 @@ export async function resolveApplicationDeleteRevision(
   if (!tag)
     throw new Error("The delete workflow release inventory is incomplete.");
 
+  const { ref, commit } = await readTag(base, tag, ports);
+  const workflowId = await readRegistration(
+    base,
+    DELETE_APP_DISPATCHER_FILE,
+    ports
+  );
+  await verifyWorkflows(
+    repo,
+    commit,
+    expected,
+    [DELETE_APP_DISPATCHER_FILE],
+    ports,
+    matchesApplicationDeleteWorkflow
+  );
+  return { kind: "verified", ref, workflowId };
+}
+
+function createBundleMatcher(): typeof matchesApplicationDeleteWorkflow {
+  let bundleDefault: string | undefined;
+  return (name, actual, expected) => {
+    const content = actual.replaceAll("\r\n", "\n");
+    const normalized = expected.replaceAll("\r\n", "\n");
+    if (
+      name !== DELETE_APP_DISPATCHER_FILE &&
+      name !== DELETE_ENV_DISPATCHER_FILE
+    )
+      return content === normalized;
+    const environment = /^ {8}default: '([a-zA-Z0-9_. -]{1,255})'$/m.exec(
+      content
+    )?.[1];
+    if (
+      !environment ||
+      (bundleDefault !== undefined && environment !== bundleDefault)
+    )
+      return false;
+    bundleDefault = environment;
+    const rendered = normalized.replace(
+      /^(\s*(?:default:|(?:environment|name): \$\{\{ inputs\.(?:environment_name \|\| inputs\.)?environment \|\|) ')radius-delete-bundle-default('(?: \}\})?)$/gm,
+      (_match, prefix: string, suffix: string) =>
+        `${prefix}${environment}${suffix}`
+    );
+    return content === rendered;
+  };
+}
+
+function bundleRepository(repo: string): string {
+  if (
+    !/^[\w.-]+\/[\w.-]+$/u.test(repo) ||
+    repo.split("/").some((part) => part === "." || part === "..")
+  )
+    throw new Error("Specify a GitHub repository as owner/repo.");
+  return `/repos/${repo}`;
+}
+
+/**
+ * Dispatch only the qualified ref and the selected numeric workflow ID.
+ * Corroborate the resulting run's commit; head_branch alone is ambiguous.
+ * The selected-account release reader returns null for HTTP 404 only.
+ */
+export async function resolveImmutableDeleteBundle(
+  input: BundleInput,
+  ports: RevisionPorts & { readRelease(path: string): Promise<unknown> }
+): Promise<
+  BundleInput & {
+    ref: string;
+    commit: string;
+    workflowIds: { application: number; environment: number };
+  }
+> {
+  const { repo, sourceRevision, variant } = input;
+  const base = bundleRepository(repo);
+  const tag = immutableDeleteBundleTag(sourceRevision, variant);
+  try {
+    const raw = await ports.readRelease(`${base}/releases/tags/${tag}`);
+    if (raw === null)
+      throw new ImmutableDeleteBundleError(
+        "release-missing-or-inaccessible",
+        `Delete workflow bundle release "${tag}" is missing or inaccessible to the selected GitHub account.`
+      );
+    const release = object(raw);
+    if (
+      release.tag_name !== tag ||
+      release.draft !== false ||
+      release.immutable !== true
+    )
+      throw new Error(
+        "The exact delete workflow bundle release is not published and immutable."
+      );
+    const { ref, commit } = await readTag(base, tag, ports);
+    const verified = await verifyDeleteBundleCommit(
+      { ...input, commit },
+      ports
+    );
+    return { ...verified, ref };
+  } catch (error) {
+    if (error instanceof ImmutableDeleteBundleError) throw error;
+    throw new ImmutableDeleteBundleError(
+      "invalid-or-unreadable-evidence",
+      error instanceof Error ?
+        error.message
+      : "The delete workflow evidence could not be verified.",
+      { cause: error }
+    );
+  }
+}
+
+/** Checks a candidate before publishing. Does not grant a dispatch ref. */
+export async function verifyDeleteBundleCommit(
+  input: BundleInput & { commit: string },
+  ports: RevisionPorts
+): Promise<
+  BundleInput & {
+    commit: string;
+    workflowIds: { application: number; environment: number };
+  }
+> {
+  const { repo, sourceRevision, variant, commit } = input;
+  const base = bundleRepository(repo);
+  if (!sha.test(commit))
+    throw new Error("Specify the full deployment repository commit.");
+  const { workflows: expected } = await renderImmutableDeleteBundle(
+    canonicalEnvironment,
+    sourceRevision,
+    variant,
+    ports.file
+  );
+  const [application, environment] = await Promise.all([
+    readRegistration(base, DELETE_APP_DISPATCHER_FILE, ports),
+    readRegistration(base, DELETE_ENV_DISPATCHER_FILE, ports)
+  ]);
+  await verifyWorkflows(
+    repo,
+    commit,
+    expected,
+    [DELETE_APP_DISPATCHER_FILE, DELETE_ENV_DISPATCHER_FILE],
+    ports,
+    createBundleMatcher()
+  );
+  return {
+    repo,
+    commit,
+    sourceRevision,
+    variant,
+    workflowIds: { application, environment }
+  };
+}
+
+/** Checks a draft and any already-created tag immediately before publication. */
+export async function verifyDeleteBundleDraft(
+  input: BundleInput & { commit: string; releaseId: string },
+  ports: Pick<RevisionPorts, "read"> & {
+    readTagRef(path: string): Promise<unknown>;
+  }
+): Promise<void> {
+  const { repo, sourceRevision, variant, commit, releaseId } = input;
+  const base = bundleRepository(repo);
+  const tag = immutableDeleteBundleTag(sourceRevision, variant);
+  if (!sha.test(commit))
+    throw new Error("Specify the full deployment repository commit.");
+  if (
+    !/^[1-9][0-9]*$/u.test(releaseId) ||
+    !Number.isSafeInteger(Number(releaseId))
+  )
+    throw new Error("Specify the numeric draft release ID.");
+  const draft = object(await ports.read(`${base}/releases/${releaseId}`));
+  if (
+    draft.id !== Number(releaseId) ||
+    draft.draft !== true ||
+    draft.tag_name !== tag
+  )
+    throw new Error(
+      "GitHub did not return the expected draft delete bundle release."
+    );
+  const tagPath = `${base}/git/ref/tags/${tag}`;
+  const tagged = await ports.readTagRef(tagPath);
+  // An existing tag wins over target_commitish when a draft is published.
+  const target =
+    tagged === null ?
+      draft.target_commitish
+    : (await readTag(base, tag, ports, tagged)).commit;
+  if (target !== commit)
+    throw new Error(
+      "The draft delete bundle release does not target the verified workflow commit."
+    );
+}
+
+async function readTag(
+  base: string,
+  tag: string,
+  ports: Pick<RevisionPorts, "read">,
+  knownRef?: unknown
+) {
   const ref = `refs/tags/${tag}`;
-  const tagged = object(await ports.read(`${base}/git/ref/tags/${tag}`));
+  const tagged = object(
+    knownRef ?? (await ports.read(`${base}/git/ref/tags/${tag}`))
+  );
   if (tagged.ref !== ref)
     throw new Error("GitHub did not resolve the exact delete workflow tag.");
   let target = object(tagged.object);
@@ -103,10 +385,17 @@ export async function resolveApplicationDeleteRevision(
   )
     throw new Error("The delete workflow tag does not identify a full commit.");
   const commit = target.sha;
+  return { ref, commit };
+}
 
-  const dispatcher = `${workflowDir}/${DELETE_APP_DISPATCHER_FILE}`;
+async function readRegistration(
+  base: string,
+  name: string,
+  ports: RevisionPorts
+) {
+  const dispatcher = `${workflowDir}/${name}`;
   const workflow = object(
-    await ports.read(`${base}/actions/workflows/${DELETE_APP_DISPATCHER_FILE}`)
+    await ports.read(`${base}/actions/workflows/${name}`)
   );
   const workflowId = workflow.id;
   if (
@@ -126,10 +415,20 @@ export async function resolveApplicationDeleteRevision(
     throw new Error(
       "The delete dispatcher is missing from the default branch."
     );
+  return workflowId;
+}
 
+async function verifyWorkflows(
+  repo: string,
+  commit: string,
+  expected: Readonly<Record<string, string>>,
+  dispatchers: readonly string[],
+  ports: RevisionPorts,
+  matches: typeof matchesApplicationDeleteWorkflow
+): Promise<void> {
   const checked = new Set<string>();
   const workflowFiles = Object.keys(expected);
-  if (!Object.hasOwn(expected, DELETE_APP_DISPATCHER_FILE))
+  if (!dispatchers.every((file) => Object.hasOwn(expected, file)))
     throw new Error("The expected delete dispatcher was not supplied.");
   async function checkUses(
     text: string,
@@ -142,7 +441,7 @@ export async function resolveApplicationDeleteRevision(
         allowProviders &&
         workflowFiles.some(
           (file) =>
-            file !== DELETE_APP_DISPATCHER_FILE &&
+            !dispatchers.includes(file) &&
             refValue === `./${workflowDir}/${file}`
         )
       )
@@ -178,11 +477,10 @@ export async function resolveApplicationDeleteRevision(
   }
   for (const [file, text] of Object.entries(expected)) {
     const actual = await ports.file(repo, `${workflowDir}/${file}`, commit);
-    if (!actual || !matchesApplicationDeleteWorkflow(file, actual, text))
+    if (!actual || !matches(file, actual, text))
       throw new Error(
         `The immutable release does not contain the expected ${file}.`
       );
-    await checkUses(actual, file === DELETE_APP_DISPATCHER_FILE);
+    await checkUses(actual, dispatchers.includes(file));
   }
-  return { kind: "verified", ref, workflowId };
 }
