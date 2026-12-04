@@ -20,7 +20,7 @@ Neither layer uses jsdom. Both drive real Chromium events, layout, focus and nav
 | Tab order                | Sequential tabbing reaches the control on every rendered card.                                            |
 | Update and unmount       | `update()` re-renders through the real root; `unmount()` detaches and the controller stops answering.     |
 
-The `Space` case exists because it found a real defect. React Flow treats `Enter`, `Space` and `Escape` as node-selection keys and calls `preventDefault` on them for a selectable node, so the browser never synthesised the click and the details button did nothing on `Space`. The fix adds React Flow's own `nokey` opt-out class to the interactive controls in `src/browser/graph/view.ts`. No jsdom or fake-React layer could have observed this.
+The `Space` case exists because it found a real defect. React Flow treats `Enter`, `Space` and `Escape` as node-selection keys and calls `preventDefault` on them for a selectable node, so the browser never synthesized the click and the details button did nothing on `Space`. The fix adds React Flow's own `nokey` opt-out class to the interactive controls in `src/browser/graph/view.ts`. No jsdom or fake-React layer could have observed this.
 
 ## Critical journey, keyboard and accessibility layers
 
