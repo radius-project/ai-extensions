@@ -7,7 +7,7 @@
 //
 // Deletes finish late, as Kubernetes's graceful deletion does: a deleted
 // workload is still listed, with a deletionTimestamp, and a deleted namespace
-// still exists, while it terminates. Each read moves it one step closer to
+// still exists, while it terminates and until everything in it is gone. Each read moves it one step closer to
 // gone. How long finalizers take isn't documented, so the fake takes
 // `terminatingReads` reads, and `settle()` ends every delete, as a day does.
 // https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/
@@ -228,6 +228,9 @@ export class FakeKubernetes {
         cluster.terminatingNamespaces.set(namespace, reads - 1);
         continue;
       }
+      // A namespace stays until everything in it is gone.
+      if (cluster.workloads.some((item) => item.namespace === namespace))
+        continue;
       cluster.terminatingNamespaces.delete(namespace);
       cluster.namespaces.delete(namespace);
     }

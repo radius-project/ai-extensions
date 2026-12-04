@@ -129,6 +129,8 @@ export default defineConfig({
       "test/e2e-cloud/support/cloud-discovery-diagnostics.test.ts",
       "test/e2e-cloud/support/aws-cloud-cleanup{,-ports}.test.ts",
       "test/integration/runtime/aws-cleanup-stop-points.test.ts",
+      "test/ci/cloud-e2e-azure-cluster-sweep.test.ts",
+      "test/support/fake-kubectl.test.ts",
       "test/e2e-cloud/support/copilot-app-*.test.ts",
       "test/e2e/support/**/*.test.ts",
       "test/integration/http/**/*.test.ts",
