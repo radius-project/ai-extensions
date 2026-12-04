@@ -512,6 +512,8 @@ export function createGhCleanupGitHub(
 
 // Every kind the label rule reclaims, owners first.
 const WORKLOAD_KINDS = RADIUS_CLEANUP_KINDS.join(",");
+// The label every object Radius renders for an environment carries.
+export const WORKLOAD_SELECTOR = "radapp.io/environment";
 
 // Everything that can be left in the fixture-owned namespace, labelled or not.
 // Every namespace holds an unlabelled `default` ServiceAccount, which the
@@ -580,7 +582,7 @@ export function createKubectlCleanupKubernetes(
         WORKLOAD_KINDS,
         "--all-namespaces",
         "--selector",
-        "radapp.io/environment",
+        WORKLOAD_SELECTOR,
         "--request-timeout=60s",
         "--output",
         "json"
@@ -645,6 +647,37 @@ export function createKubectlCleanupKubernetes(
       const result = await kubectl(cluster, [
         "delete",
         "namespace",
+        namespace,
+        "--ignore-not-found",
+        "--wait=false",
+        "--request-timeout=60s"
+      ]);
+      if (result.code !== 0) throw new Error(detail(result));
+    },
+
+    async listSecrets(cluster, selector) {
+      const result = await kubectl(cluster, [
+        "get",
+        "secrets",
+        "--all-namespaces",
+        "--selector",
+        selector,
+        "--request-timeout=60s",
+        "--output",
+        "json"
+      ]);
+      if (result.code !== 0)
+        throw new Error(
+          `Listing Secrets on ${cluster.name}: ${detail(result)}`
+        );
+      return parse(result, "kubectl get secrets");
+    },
+
+    async deleteSecret(cluster, namespace, name) {
+      const result = await kubectl(cluster, [
+        "delete",
+        `secret/${name}`,
+        "--namespace",
         namespace,
         "--ignore-not-found",
         "--wait=false",

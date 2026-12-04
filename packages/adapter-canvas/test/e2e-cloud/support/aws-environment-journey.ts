@@ -180,45 +180,6 @@ export function readAwsEnvironment(
   };
 }
 
-export interface AwsSecretKubernetes {
-  // `kubectl get secrets --namespace <namespace> --selector <selector> -o json`.
-  listSecrets(
-    cluster: AwsCleanupCluster,
-    namespace: string,
-    selector: string
-  ): Promise<unknown>;
-}
-
-/**
- * The selector for the Secrets the `Radius.Security/secrets` recipe renders
- * for `application`. The recipe labels them `app` and `resource`, not with
- * the `radapp.io` labels Radius's own workloads carry, so the label reads
- * the cleanup uses don't see them.
- */
-export function recipeSecretSelector(application: string): string {
-  return `app=${application}`;
-}
-
-/**
- * The names in a `kubectl get secrets -o json` listing, sorted. A listing
- * without an items array throws, so it can't read as "no Secrets left".
- */
-export function readSecretNames(payload: unknown): string[] {
-  const items = asRecord(payload)?.items;
-  if (!Array.isArray(items))
-    throw new Error('kubectl get secrets carried no "items" array.');
-  return items
-    .map((item, index) => {
-      const name = text(asRecord(asRecord(item)?.metadata)?.name);
-      if (!name)
-        throw new Error(
-          `kubectl get secrets carried an entry at index ${index} with no name.`
-        );
-      return name;
-    })
-    .sort();
-}
-
 export interface RecipeDatabase {
   /** The Radius resource the instance belongs to. */
   readonly resource: string;

@@ -5,6 +5,7 @@ import {
   ACCOUNT,
   addAwsEnvironment,
   addUntaggedAppRole,
+  APP_NAMESPACE,
   APP_ROLES_POLICY,
   addOrphanedAppRole,
   appBoundary,
@@ -26,6 +27,7 @@ import {
   recipeTags,
   REPO,
   REPO_ID,
+  recipeSecrets,
   retryInputs,
   ROLE,
   runSweep,
@@ -49,7 +51,9 @@ import {
   findAwsLeftovers,
   LEFTOVER_SETTLE_MS,
   RDS_DELETE_TIMEOUT_MS,
+  readRecipeSecrets,
   recipeEnvironment,
+  recipeSecretSelector,
   resolveAwsCleanupConfig,
   selectAppBoundaries,
   selectAppRoleCandidates,
@@ -70,6 +74,7 @@ const PREFIX = AWS_ENVIRONMENT_NAME_PREFIX;
 const OLD = "radtest-aws-aaaa11112222";
 const SECOND_ENV = "radtest-aws-bbbb33334444";
 const ORPHAN_ENV = "radtest-aws-cccc55556666";
+const NEWER_ENV = "radtest-aws-dddd77778888";
 const REGION = MAIN.region;
 const SCOPE = { region: REGION, vpcIds: new Set([MAIN_VPC]), prefix: PREFIX };
 const ARN = (type: string, name: string, region = REGION) =>
@@ -1801,6 +1806,169 @@ describe("sweepAwsCloudE2E", () => {
   });
 });
 
+describe("recipe Secrets", () => {
+  const MAIN_KEY = `${MAIN.region}/${MAIN.name}`;
+  // Secrets in the app's namespace the recipe didn't write: one with no
+  // labels, one missing the recipe's resource label, and another app's.
+  const LOOK_ALIKES = [
+    ["registry-credentials", {}],
+    ["cloud-e2e-notes", { app: APPLICATION }],
+    ["other-db", { app: "other", resource: "other-db" }]
+  ] as const;
+
+  function addLookAlikes(s: CleanupScenario) {
+    for (const [name, labels] of LOOK_ALIKES)
+      s.kube.addWorkload(MAIN_KEY, {
+        kind: "Secret",
+        name,
+        namespace: APP_NAMESPACE,
+        labels,
+        creationTimestamp: "2026-11-01T00:00:00Z"
+      });
+  }
+
+  function secrets(s: CleanupScenario): string[] {
+    return s.kube
+      .objects(MAIN_KEY)
+      .filter((item) => item.kind === "Secret")
+      .map((item) => `${item.namespace}/${item.name}`)
+      .sort();
+  }
+
+  const RECIPE = [
+    `${MAIN_KEY} Secret ${APP_NAMESPACE}/cloud-e2e-late-write`,
+    `${MAIN_KEY} Secret ${APP_NAMESPACE}/cloud-e2e-mysql-client`
+  ];
+
+  it("deletes both Secrets a run that died after its deploy left, and no other Secret", async () => {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, OLD, { deployed: true });
+    // Radius lost track of the app, so its delete leaves the Secrets.
+    s.appDelete.set(OLD, "leave");
+    addLookAlikes(s);
+    expect(recipeSecrets(s)).toEqual(RECIPE);
+
+    const report = await runSweep(s);
+    expect(report.failures).toEqual([]);
+    expect(report.done).toContain(
+      `Deleted 2 recipe Secrets on cluster ${MAIN.name} (${MAIN.region})`
+    );
+    expect(recipeSecrets(s)).toEqual([]);
+    expect(secrets(s)).toEqual(
+      LOOK_ALIKES.map(([name]) => `${APP_NAMESPACE}/${name}`).sort()
+    );
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+
+  it("keeps them while a newer environment is live, names them in the leftover check, and deletes them once it is stale", async () => {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, OLD, { deployed: true });
+    await addAwsEnvironment(s, NEWER_ENV, {
+      cluster: "second",
+      deployed: true,
+      ageHours: 1
+    });
+    s.appDelete.set(OLD, "leave");
+    s.appDelete.set(NEWER_ENV, "leave");
+    const both = [
+      ...RECIPE,
+      `${SECOND.region}/${SECOND.name} Secret ${APP_NAMESPACE}/cloud-e2e-late-write`,
+      `${SECOND.region}/${SECOND.name} Secret ${APP_NAMESPACE}/cloud-e2e-mysql-client`
+    ].sort();
+    expect(recipeSecrets(s)).toEqual(both);
+
+    // Nothing on a Secret says whose it is, so the old environment's stay
+    // too while the newer one is live.
+    expect((await runSweep(s)).failures).toEqual([]);
+    expect(recipeSecrets(s)).toEqual(both);
+    expect((await runVerify(s)).findings).toEqual(
+      expect.arrayContaining(
+        ["cloud-e2e-late-write", "cloud-e2e-mysql-client"].flatMap((name) =>
+          [MAIN, SECOND].map(
+            (cluster) =>
+              `Secret ${APP_NAMESPACE}/${name} on cluster ${cluster.name}`
+          )
+        )
+      )
+    );
+
+    nextDay(s);
+    expect((await runSweep(s)).failures).toEqual([]);
+    expect(recipeSecrets(s)).toEqual([]);
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+
+  it("keeps the environment's access when a Secret can't be deleted", async () => {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, OLD, { deployed: true });
+    s.appDelete.set(OLD, "leave");
+    s.ports.kubernetes.deleteSecret = async () => {
+      throw new Error("Error from server (Forbidden)");
+    };
+    const report = await runSweep(s);
+    expect(report.failures).toContain(
+      `Deleting Secret ${APP_NAMESPACE}/cloud-e2e-late-write on cluster ${MAIN.name} (${MAIN.region}): Error from server (Forbidden)`
+    );
+    expect(report.failures).toContain(
+      `Recipe Secrets on cluster ${MAIN.name} (${MAIN.region}) were still there after deletion.`
+    );
+    expect(retryInputs(s, OLD)).toHaveLength(7);
+  });
+
+  it("selects the recipe's Secrets by both labels it writes", () => {
+    expect(recipeSecretSelector("cloud-e2e")).toBe("app=cloud-e2e,resource");
+  });
+
+  it("reads each Secret's namespace and name, sorted, and an empty listing as none left", () => {
+    const secret = (namespace: string, name: string) => ({
+      kind: "Secret",
+      metadata: {
+        name,
+        namespace,
+        labels: { resource: name, app: "cloud-e2e" }
+      }
+    });
+    expect(
+      readRecipeSecrets({
+        items: [
+          secret("default", "cloud-e2e-mysql-client"),
+          secret("apps", "cloud-e2e-late-write"),
+          secret("default", "cloud-e2e-late-write")
+        ]
+      })
+    ).toEqual([
+      { namespace: "apps", name: "cloud-e2e-late-write" },
+      { namespace: "default", name: "cloud-e2e-late-write" },
+      { namespace: "default", name: "cloud-e2e-mysql-client" }
+    ]);
+    expect(readRecipeSecrets({ kind: "List", items: [] })).toEqual([]);
+  });
+
+  it.each([
+    ["no items array", {}, "kubectl get secrets did not include a items array"],
+    [
+      "a non-object listing",
+      null,
+      "kubectl get secrets did not include a items array"
+    ],
+    [
+      "an entry with no name",
+      { items: [{ metadata: { namespace: "default" } }] },
+      "index 0 with no name or namespace"
+    ],
+    [
+      "an entry with no namespace",
+      { items: [{ metadata: { name: "s" } }] },
+      "index 0 with no name or namespace"
+    ]
+  ])(
+    "refuses %s, so it can't read as no Secrets left",
+    (_label, payload, message) => {
+      expect(() => readRecipeSecrets(payload)).toThrow(message);
+    }
+  );
+});
+
 describe("findAwsLeftovers", () => {
   // The journey's fixture owns its app namespace and deletes it at teardown,
   // so its leftover check accepts that namespace while it holds nothing.
@@ -1969,6 +2137,8 @@ describe("findAwsLeftovers", () => {
       `ServiceAccount ${NAMESPACE}/radius-app-web on cluster ${MAIN.name}`,
       `ReplicaSet ${NAMESPACE}/web-aaaa11112222 on cluster ${MAIN.name}`,
       `Pod ${NAMESPACE}/web-aaaa11112222-a on cluster ${MAIN.name}`,
+      `Secret ${APP_NAMESPACE}/cloud-e2e-late-write on cluster ${MAIN.name}`,
+      `Secret ${APP_NAMESPACE}/cloud-e2e-mysql-client on cluster ${MAIN.name}`,
       `namespace ${NAMESPACE} on cluster ${MAIN.name}`,
       `app role ${appRole.Arn}`,
       `Pod Identity association ${association.associationId} (${NAMESPACE}/radius-app-web) on cluster ${MAIN.name}, for ${appRole.Arn}`,

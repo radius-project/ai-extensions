@@ -44,6 +44,7 @@ import {
   FIXTURE_AWS_BASELINE_SHA,
   FIXTURE_BASELINE_SHA
 } from "./fixture-repository.js";
+import { WORKLOAD_SELECTOR } from "./aws-cloud-cleanup-ports.js";
 import { RADIUS_CLEANUP_KINDS } from "./radius-workload-kinds.js";
 
 const MAIN_LABEL = `${MAIN.name} (${MAIN.region})`;
@@ -92,9 +93,11 @@ function world(): World {
       log: () => {},
       kubernetes: {
         listWorkloads: async (cluster) =>
-          kube.list(key(cluster), RADIUS_CLEANUP_KINDS),
+          kube.list(key(cluster), RADIUS_CLEANUP_KINDS, WORKLOAD_SELECTOR),
         namespaceExists: async (cluster, namespace) =>
           kube.namespaceExists(key(cluster), namespace),
+        listSecrets: async (cluster, selector) =>
+          kube.list(key(cluster), ["secrets"], selector),
         listNodes: async (cluster, selector) => {
           const pool = selector.split("=")[1] ?? "";
           const count =
@@ -449,7 +452,7 @@ describe("collectAwsPreflightFindings", () => {
       ]
     ],
     [
-      "an earlier run's database, workload, and namespace",
+      "an earlier run's database, workload, recipe Secret, and namespace",
       (w) => {
         const name = "radtest-aws-old-main";
         w.aws.rds.addRecipeDatabase({
@@ -468,6 +471,14 @@ describe("collectAwsPreflightFindings", () => {
           },
           creationTimestamp: "2026-11-17T04:00:00Z"
         });
+        // Labelled as the secrets recipe labels it, with no environment.
+        w.kube.addWorkload(`${MAIN.region}/${MAIN.name}`, {
+          kind: "Secret",
+          name: "cloud-e2e-mysql-client",
+          namespace: "default",
+          labels: { app: "cloud-e2e", resource: "cloud-e2e-mysql-client" },
+          creationTimestamp: "2026-11-17T04:00:00Z"
+        });
         w.kube.addNamespace(`${SECOND.region}/${SECOND.name}`, NAMESPACE);
       },
       [
@@ -475,6 +486,7 @@ describe("collectAwsPreflightFindings", () => {
         `RDS DB subnet group ${databaseName("radtest-aws-old-main")} in ${MAIN.region} is left from an earlier run. ${CLEANUP}`,
         `RDS DB parameter group ${databaseName("radtest-aws-old-main")} in ${MAIN.region} is left from an earlier run. ${CLEANUP}`,
         `Job default/radius-probe-default-0-old on cluster ${MAIN_LABEL} is left from an earlier run. ${CLEANUP}`,
+        `Secret default/cloud-e2e-mysql-client on cluster ${MAIN_LABEL} is left from an earlier run. ${CLEANUP}`,
         `Namespace ${NAMESPACE} on cluster ${SECOND_LABEL} is left from an earlier run. ${CLEANUP}`
       ]
     ],

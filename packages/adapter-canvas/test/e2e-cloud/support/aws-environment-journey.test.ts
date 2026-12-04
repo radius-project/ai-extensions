@@ -16,8 +16,6 @@ import { createJourneyWorld } from "../../support/aws/journey-scenario.js";
 import {
   readAwsEnvironment,
   readRecipeDatabases,
-  readSecretNames,
-  recipeSecretSelector,
   resolveAwsJourneyConfig,
   type AwsEnvironmentExpectation
 } from "./aws-environment-journey.js";
@@ -186,50 +184,6 @@ describe("readAwsEnvironment", () => {
       `GitHub environment ${NAME} doesn't record trust subject ${immutable}.`
     ]);
   });
-});
-
-describe("readSecretNames", () => {
-  // What the pinned kube-recipes/secrets recipe renders: named after the
-  // resource, labelled `resource` and `app`, with no radapp.io labels.
-  const secret = (name: string) => ({
-    kind: "Secret",
-    metadata: {
-      name,
-      namespace: "default",
-      labels: { resource: name, app: "cloud-e2e" }
-    }
-  });
-
-  it("selects the recipe's Secrets by their app label", () => {
-    expect(recipeSecretSelector("cloud-e2e")).toBe("app=cloud-e2e");
-  });
-
-  it("names each Secret, sorted, and reads an empty listing as none left", () => {
-    expect(
-      readSecretNames({
-        items: [
-          secret("cloud-e2e-mysql-client"),
-          secret("cloud-e2e-late-write")
-        ]
-      })
-    ).toEqual(["cloud-e2e-late-write", "cloud-e2e-mysql-client"]);
-    expect(readSecretNames({ kind: "List", items: [] })).toEqual([]);
-  });
-
-  it.each([
-    ["no items array", {}, 'carried no "items" array'],
-    ["a non-object listing", null, 'carried no "items" array'],
-    [
-      "an entry with no name",
-      { items: [{ metadata: {} }] },
-      "index 0 with no name"
-    ]
-  ])(
-    "refuses %s, so it can't read as no Secrets left",
-    (_label, payload, message) => {
-      expect(() => readSecretNames(payload)).toThrow(message);
-    }
-  );
 });
 
 describe("readRecipeDatabases", () => {

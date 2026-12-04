@@ -23,6 +23,9 @@ import {
   rdsScopes,
   readAws,
   readRdsFootprint,
+  readRecipeSecrets,
+  recipeSecretLabel,
+  recipeSecretSelector,
   succeeded,
   type AwsCleanupCluster,
   type AwsCleanupKubernetes
@@ -116,7 +119,7 @@ export interface AwsPreflightPorts extends Pick<
 > {
   readonly kubernetes: Pick<
     AwsCleanupKubernetes,
-    "listWorkloads" | "namespaceExists"
+    "listWorkloads" | "namespaceExists" | "listSecrets"
   >;
 }
 
@@ -416,6 +419,17 @@ async function leftoverFindings(
     ))
       findings.push(
         `${item.kind} ${item.namespace}/${item.name} ${where} is left from an earlier run. ${CLEANUP}`
+      );
+    // A Secret left with the names this run's recipe writes would pass the
+    // deploy's check for them without the deploy.
+    for (const secret of readRecipeSecrets(
+      await ports.kubernetes.listSecrets(
+        cluster,
+        recipeSecretSelector(config.application)
+      )
+    ))
+      findings.push(
+        `Secret ${recipeSecretLabel(secret)} ${where} is left from an earlier run. ${CLEANUP}`
       );
     if (await ports.kubernetes.namespaceExists(cluster, config.namespace))
       findings.push(

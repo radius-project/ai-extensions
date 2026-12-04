@@ -17,6 +17,7 @@ import { awsAppBoundary } from "../../src/aws-deploy-role-name.js";
 import { AWS_MAIN_NODE_GROUPS } from "../e2e-cloud/support/aws-cloud-cleanup.js";
 import { collectAwsPreflightFindings } from "../e2e-cloud/support/aws-cloud-fixture.js";
 import { checkAwsFootprint } from "../e2e-cloud/support/aws-footprint.js";
+import { WORKLOAD_SELECTOR } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import { RADIUS_CLEANUP_KINDS } from "../e2e-cloud/support/radius-workload-kinds.js";
 import {
   scaleAwsNodeGroupsToZero,
@@ -809,11 +810,20 @@ describe("build/cloud-e2e/aws", () => {
       log: () => {},
       kubernetes: {
         listWorkloads: async (target: { region: string; name: string }) =>
-          kube.list(`${target.region}/${target.name}`, RADIUS_CLEANUP_KINDS),
+          kube.list(
+            `${target.region}/${target.name}`,
+            RADIUS_CLEANUP_KINDS,
+            WORKLOAD_SELECTOR
+          ),
         namespaceExists: async (
           target: { region: string; name: string },
           namespace: string
         ) => kube.namespaceExists(`${target.region}/${target.name}`, namespace),
+        listSecrets: async (
+          target: { region: string; name: string },
+          selector: string
+        ) =>
+          kube.list(`${target.region}/${target.name}`, ["secrets"], selector),
         // Every desired node is Ready.
         listNodes: async (
           target: { region: string; name: string },

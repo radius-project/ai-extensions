@@ -57,6 +57,9 @@ import {
   readRdsFootprint,
   rdsLabels,
   rdsScopes,
+  readRecipeSecrets,
+  recipeSecretLabel,
+  recipeSecretSelector,
   type AwsCleanupCluster
 } from "./support/aws-cloud-cleanup.js";
 import { createAwsCleanupPorts } from "./support/aws-cloud-cleanup-main.js";
@@ -70,8 +73,6 @@ import {
   AWS_REQUIRED_LIFECYCLE_WORKFLOWS,
   readAwsEnvironment,
   readRecipeDatabases,
-  readSecretNames,
-  recipeSecretSelector,
   resolveAwsJourneyConfig,
   type AwsJourneyConfig,
   type RecipeDatabase
@@ -642,15 +643,15 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     return application;
   }
 
-  // The Secrets the app's `Radius.Security/secrets` resources render.
+  // The Secrets the app's `Radius.Security/secrets` resources render, as
+  // `namespace/name`, read as the cleanup reads them: in every namespace.
   async function readAppSecrets(cluster: AwsCleanupCluster) {
-    return readSecretNames(
+    return readRecipeSecrets(
       await kubernetes.listSecrets(
         cluster,
-        FIXTURE_KUBERNETES_NAMESPACE,
         recipeSecretSelector(FIXTURE_APPLICATION_NAME)
       )
-    );
+    ).map(recipeSecretLabel);
   }
 
   async function readWorkloads(cluster: AwsCleanupCluster) {
@@ -915,9 +916,11 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
 
         // The delete stage proves these go, so first prove the read finds
         // them: the recipe's own labels select them, not Radius's.
-        expect(await readAppSecrets(main)).toEqual([
-          ...FIXTURE_AWS_SECRET_NAMES
-        ]);
+        expect(await readAppSecrets(main)).toEqual(
+          FIXTURE_AWS_SECRET_NAMES.map(
+            (name) => `${FIXTURE_KUBERNETES_NAMESPACE}/${name}`
+          )
+        );
 
         const identity = await checkAwsPodIdentity(
           awsPorts,
