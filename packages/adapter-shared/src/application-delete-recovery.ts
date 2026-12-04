@@ -22,7 +22,10 @@ type GitHubReader = {
   read(path: string): Promise<unknown>;
   file(repo: string, path: string, commit: string): Promise<string | null>;
 };
-type OperatorGitHub = GitHubReader & { login: string };
+type OperatorGitHub = GitHubReader & {
+  login: string;
+  readAccount?(): Promise<unknown>;
+};
 type GitHub = OperatorGitHub & {
   reportError(error: unknown): void;
 };
@@ -75,9 +78,11 @@ export function deleteWorkflowDigest(content: string): string {
 }
 
 async function selectedAccountId(
-  github: Pick<GitHub, "read" | "login">
+  github: Pick<OperatorGitHub, "read" | "login" | "readAccount">
 ): Promise<number> {
-  const account = record(await github.read("/user"));
+  const account = record(
+    await (github.readAccount ? github.readAccount() : github.read("/user"))
+  );
   if (
     !isId(account?.id) ||
     typeof account.login !== "string" ||

@@ -108,6 +108,24 @@ it("refuses an unverifiable numeric account before preparing the send", async ()
   release?.();
 });
 
+it("rejects account evidence for a different login even when the adapter resolves the account", async () => {
+  const { claims, make, gh } = fixture();
+  const send = vi.fn();
+  await expect(
+    make().execute(
+      target,
+      {
+        ...gh,
+        readAccount: async () => ({ id: account.id, login: "different" })
+      },
+      send
+    )
+  ).rejects.toThrow("could not be verified");
+  expect(send).not.toHaveBeenCalled();
+  expect(claims.pendingDelete(target)).toBeNull();
+  expect(gh.read).not.toHaveBeenCalledWith("/user");
+});
+
 it("holds an ambiguous dispatch through restart and only reconciles later requests", async () => {
   const { claims, make, gh } = fixture();
   const send = vi.fn(async (prepare: PrepareDeleteJournal) => {
@@ -372,6 +390,27 @@ it("allows only an explicit operator decision after the wait when no run is visi
       ([request]) => request.startsWith("/repos/") || request === "/user"
     )
   ).toBe(true);
+});
+
+it("uses adapter-resolved account evidence for audited abandonment", async () => {
+  const { claims, make, gh } = fixture();
+  seedUnconfirmed(claims);
+  const now = correlation.dispatchedAt + day;
+  const readAccount = vi.fn(async () => account);
+  await expect(
+    make().abandonUnconfirmed(
+      target,
+      operatorConfirmation,
+      { ...gh, readAccount },
+      () => now
+    )
+  ).resolves.toEqual({
+    correlationId: correlation.correlationId,
+    abandonedAt: now
+  });
+  expect(readAccount).toHaveBeenCalledTimes(2);
+  expect(gh.read).not.toHaveBeenCalledWith("/user");
+  expect(claims.pendingDelete(target)).toBeNull();
 });
 
 it.each([

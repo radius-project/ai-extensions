@@ -10,9 +10,18 @@ import {
 import {
   confirmedWorkflowConclusion,
   DELETE_APP_DISPATCHER_FILE,
+  parseGhHttpStatus,
   type AdmittedApplicationDelete
 } from "@radius-project/core";
-import type { SelectedGhExecutor } from "../../gh.js";
+import type {
+  GitHubIdentity,
+  SelectedGhCommandResult,
+  SelectedGhExecutor
+} from "../../gh.js";
+import {
+  isGitHubAppBotLogin,
+  isGitHubAppUserEndpointFailure
+} from "../../github-app-installation.js";
 
 type Target = { repo: string; environment: string; application: string };
 const workflowFile = DELETE_APP_DISPATCHER_FILE;
@@ -76,17 +85,38 @@ export async function assertOriginalFailedDeleteRun(
 
 export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
   const run = (args: string[]) => executor.run(args, { timeout: 15000 });
-  const readArgs = async (args: string[]) => {
-    const result = await run(args);
+  const decode = (result: SelectedGhCommandResult): unknown => {
     if (result.code !== 0 || result.timedOut)
       throw new Error(
         "Could not verify GitHub deletion evidence: " +
           executor.redact(result.stderr)
       );
-    const value: unknown = JSON.parse(result.stdout);
-    return value;
+    return JSON.parse(result.stdout);
   };
+  const readArgs = async (args: string[]) => decode(await run(args));
   const read = (path: string) => readArgs(["api", path]);
+
+  async function readAccount() {
+    const user = await run(["api", "/user"]);
+    const detail = user.stderr || user.stdout;
+    if (
+      user.code !== 0 &&
+      !user.timedOut &&
+      isGitHubAppBotLogin(executor.login) &&
+      parseGhHttpStatus(detail) === 403 &&
+      isGitHubAppUserEndpointFailure(detail)
+    ) {
+      // The executor pins the credential selected for this login.
+      // Resolve its bot user ID, not the App or installation ID.
+      const bot = data(
+        await read(`/users/${encodeURIComponent(executor.login)}`)
+      );
+      if (bot.type !== "Bot")
+        throw new Error("GitHub did not return the selected installation bot.");
+      return bot;
+    }
+    return decode(user);
+  }
 
   async function file(repo: string, path: string, ref: string) {
     const result = await run([
@@ -149,7 +179,7 @@ export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
       throw new Error("The delete workflow run cannot be identified uniquely.");
     return matches[0] ?? null;
   }
-  return { read, file, discover };
+  return { read, readAccount, file, discover };
 }
 
 export function createSelectedDeleteRecoveryGitHub(
@@ -160,6 +190,7 @@ export function createSelectedDeleteRecoveryGitHub(
     login: executor.login,
     verifyIdentity: () => executor.verifyIdentity(),
     read: github.read,
+    readAccount: github.readAccount,
     file: async (...args: Parameters<typeof github.file>) =>
       (await github.file(...args))?.content ?? null
   };
@@ -167,12 +198,12 @@ export function createSelectedDeleteRecoveryGitHub(
 
 export function bindDeploymentMutationReservation(input: {
   recovery: ApplicationDeleteRecovery;
-  activeLogin(): Promise<string>;
+  readIdentity(): Promise<Pick<GitHubIdentity, "actingLogin">>;
   createReadOnlyExecutor(login: string): Promise<SelectedGhExecutor>;
 }) {
   return async (target: Pick<Target, "repo" | "environment">) => {
     const executor = await input.createReadOnlyExecutor(
-      await input.activeLogin()
+      (await input.readIdentity()).actingLogin
     );
     const github = createSelectedDeleteRecoveryGitHub(executor);
     return input.recovery.reserveMutation(target, github);

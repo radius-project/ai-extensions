@@ -686,15 +686,21 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     }
   );
 
-  it.each([false, true])(
-    "holds the durable claim across panels with or without a received run ID (%s)",
-    async (received) => {
+  it.each([
+    { login: deleteFixtureLogin, received: false },
+    { login: deleteFixtureLogin, received: true },
+    { login: "radius-app[bot]", received: false }
+  ])(
+    "holds and reconciles the durable claim across panels as $login (receipt: $received)",
+    async ({ login, received }) => {
       const directory = await mkdtemp(join(tmpdir(), "radius-delete-http-"));
       onTestFinished(() => rm(directory, { recursive: true, force: true }));
-      await withDeleteFixture(async ({ ports, run }) => {
+      await withDeleteFixture(async ({ ports, run, executor }) => {
         const read = run.getMockImplementation();
         if (!read) throw new Error("Missing GitHub fixture");
         const sent = vi.fn();
+        const installation = login !== deleteFixtureLogin;
+        const actorId = installation ? 73 : 17;
         const originalRun = {
           id: 8,
           run_attempt: 1,
@@ -704,7 +710,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           event: "workflow_dispatch",
           path: ".github/workflows/delete-application.yml",
           head_sha: "b".repeat(40),
-          actor: { id: 17 },
+          actor: { id: actorId },
           created_at: new Date(ports.now()).toISOString()
         };
         let published = received;
@@ -719,6 +725,14 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           log.mockRestore();
         });
         run.mockImplementation(async (args, options) => {
+          if (installation && args[1] === "/user")
+            return {
+              code: 1,
+              stdout: "",
+              stderr: "gh: Resource not accessible by integration (HTTP 403)"
+            };
+          if (installation && args[1] === "/users/radius-app%5Bbot%5D")
+            return deleteFixtureResponse({ id: actorId, login, type: "Bot" });
           if (
             !providerAvailable &&
             args[1]?.endsWith(
@@ -777,20 +791,23 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           return read(args, options);
         });
         const recoveryNonce = "fixture-recovery-nonce";
+        const readDeleteLogin = async () => login;
         start(
           {
             bindDelete: createApplicationDeleteBinding({
               ...ports,
+              readDeleteLogin,
+              createExecutor: async () => ({ ...executor, login }),
               recovery: createApplicationDeleteRecovery(claims)
             }),
-            readDeleteLogin: ports.readDeleteLogin
+            readDeleteLogin
           },
           { recoveryNonce }
         );
         const request = deleteBody({
           ...deleteFixtureTarget,
           runUrl: deleteFixtureApproval.runUrl,
-          deleteLogin: deleteFixtureLogin
+          deleteLogin: login
         });
         const first = await container!.getOrCreate("panel-a");
         const second = await container!.getOrCreate("panel-b");
@@ -811,6 +828,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         expect(log).toHaveBeenCalledWith(
           expect.stringContaining(observationFailure.message)
         );
+        expect(
+          claims.pendingDelete({
+            ...deleteFixtureTarget,
+            host: "github.com",
+            repositoryId: 5
+          })?.intent
+        ).toMatchObject({ account: login, accountId: actorId });
         const blocked = await send(second.baseUrl);
         expect(blocked.status).toBe(409);
         expect(await blocked.json()).toMatchObject({
@@ -846,7 +870,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
                 : {},
               body: JSON.stringify({
                 ...deleteFixtureTarget,
-                deleteLogin: deleteFixtureLogin,
+                deleteLogin: login,
                 recoveryRunId
               })
             });

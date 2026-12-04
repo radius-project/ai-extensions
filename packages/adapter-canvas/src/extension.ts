@@ -149,8 +149,7 @@ const applicationDeleteRecovery = createApplicationDeleteRecovery(
 );
 const reserveDeploymentMutation = bindDeploymentMutationReservation({
   recovery: applicationDeleteRecovery,
-  activeLogin: async () =>
-    (await getGitHubIdentity({ fresh: true })).displayLogin,
+  readIdentity: () => getGitHubIdentity({ fresh: true }),
   createReadOnlyExecutor: accountContext.coordinator.createReadOnlyExecutor
 });
 const deploymentRuntime = createProductionDeploymentRuntime({

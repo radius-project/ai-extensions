@@ -53,7 +53,7 @@ function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
 }
 
 describe("guarded application delete dispatch", () => {
-  it("uses the active read-only account to reserve the canonical deployment target", async () => {
+  it("reserves the canonical target as the acting account, not the displayed account", async () => {
     const directory = mkdtempSync(join(tmpdir(), "radius-reservation-"));
     onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
     const claims = createDeploymentMutationClaims(directory);
@@ -66,12 +66,20 @@ describe("guarded application delete dispatch", () => {
       }),
       stderr: ""
     }));
-    const createReadOnlyExecutor = vi.fn(async () => selectedExecutor(run));
+    const createReadOnlyExecutor = vi.fn(async (login: string) => {
+      if (login !== "octocat")
+        throw new Error("Private repository unavailable");
+      return { ...selectedExecutor(run), credentialSource: "keyring" as const };
+    });
     const reserve = bindDeploymentMutationReservation({
       recovery: createApplicationDeleteRecovery(claims),
-      activeLogin: async () => "octocat",
+      readIdentity: async () => ({
+        actingLogin: "octocat",
+        displayLogin: "token-user"
+      }),
       createReadOnlyExecutor
     });
+
     const release = await reserve({ repo, environment: "preview" });
     if (!release) throw new Error("Missing mutation reservation.");
     try {
@@ -89,6 +97,72 @@ describe("guarded application delete dispatch", () => {
     } finally {
       release();
     }
+  });
+
+  it.each([
+    [
+      "a non-bot login",
+      "octocat",
+      "Resource not accessible by integration (HTTP 403)",
+      false
+    ],
+    [
+      "an ordinary permission failure",
+      "radius-app[bot]",
+      "Forbidden (HTTP 403)",
+      false
+    ],
+    [
+      "a non-403 error",
+      "radius-app[bot]",
+      "Resource not accessible by integration (HTTP 500)",
+      false
+    ],
+    [
+      "a timeout",
+      "radius-app[bot]",
+      "Resource not accessible by integration (HTTP 403)",
+      true
+    ]
+  ])(
+    "does not use a public actor lookup for %s",
+    async (_label, login, stderr, timedOut) => {
+      const run = vi.fn<SelectedGhExecutor["run"]>(async () => ({
+        code: 1,
+        stdout: "",
+        stderr,
+        timedOut
+      }));
+      const github = createSelectedDeleteGitHub({
+        ...selectedExecutor(run),
+        login
+      });
+      await expect(github.readAccount()).rejects.toThrow(stderr);
+      expect(run.mock.calls.map(([args]) => args)).toEqual([["api", "/user"]]);
+    }
+  );
+
+  it("rejects a non-bot user record for an installation login", async () => {
+    const login = "radius-app[bot]";
+    const run: SelectedGhExecutor["run"] = async ([, path]) => {
+      if (path === "/user")
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "gh: Resource not accessible by integration (HTTP 403)"
+        };
+      expect(path).toBe("/users/radius-app%5Bbot%5D");
+      return {
+        code: 0,
+        stdout: JSON.stringify({ id: 17, login, type: "User" }),
+        stderr: ""
+      };
+    };
+    const github = createSelectedDeleteGitHub({
+      ...selectedExecutor(run),
+      login
+    });
+    await expect(github.readAccount()).rejects.toThrow("installation bot");
   });
 
   it.each([
