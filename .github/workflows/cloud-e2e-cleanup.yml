@@ -215,7 +215,21 @@ jobs:
       # Azure environments only. AWS environment names extend this prefix, and
       # the selectors in cloud-cleanup.ts leave them to the AWS job.
       ENVIRONMENT_PREFIX: ${{ needs.scope.outputs.environment-prefix }}
+      # Every kind the label rule reclaims, owners first: RADIUS_CLEANUP_KINDS
+      # in radius-workload-kinds.ts, which a test keeps equal. Radius deletes
+      # in the background, so Pods can outlive their Deployment.
+      RADIUS_CLEANUP_KINDS: deployments,statefulsets,daemonsets,services,horizontalpodautoscalers,jobs,serviceaccounts,replicasets,pods
     steps:
+      # One cutoff for the whole job. The cluster sweep keeps the workloads of
+      # environments younger than it, so the environment and recovery steps
+      # must not count anything older than the same instant.
+      - name: Pick the cleanup cutoff
+        shell: bash
+        run: |
+          set -euo pipefail
+          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          echo "CLEANUP_CUTOFF=$cutoff" >>"$GITHUB_ENV"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -271,7 +285,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/radius-cleanup-environments.json"
           expired_environments="$RUNNER_TEMP/radius-cleanup-expired-environments.json"
           list_error="$RUNNER_TEMP/radius-cleanup-environments.stderr"
@@ -452,236 +466,6 @@ jobs:
             printf '  - %s\n' "${failures[@]}" >&2
             exit 1
           fi
-      # The package credential is deliberately separate from the installation
-      # token. cloud-e2e.yml mints its journey token without permission inputs,
-      # so it inherits the App's whole installation grant - granting the App
-      # Packages write here would hand package-write to the journey token too.
-      - name: Purge stale GHCR deployment state
-        id: stale-ghcr-state-cleanup
-        if: always() && steps.app-token.outcome == 'success' && steps.radius-app-cleanup.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
-          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
-          FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
-          source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
-          environments="$RUNNER_TEMP/state-cleanup-environments.json"
-          expired_environments="$RUNNER_TEMP/state-cleanup-expired-environments.json"
-          gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments" >"$environments"
-
-          node --input-type=module - \
-            "$environments" "$ENVIRONMENT_PREFIX" "$cutoff" "$expired_environments" <<'NODE'
-          import { readFile, writeFile } from "node:fs/promises";
-          const [environmentsFile, prefix, cutoff, outputFile] = process.argv.slice(2);
-          const { selectExpiredEnvironments } = await import(
-            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
-          );
-          const environments = JSON.parse(await readFile(environmentsFile, "utf8"));
-          await writeFile(
-            outputFile,
-            JSON.stringify(selectExpiredEnvironments(environments, prefix, cutoff))
-          );
-          NODE
-
-          deleted=0
-          failures=()
-          while read -r environment; do
-            [[ -n "$environment" ]] || continue
-            package_name="$(
-              FIXTURE_REPOSITORY="$FIXTURE_REPOSITORY" ENVIRONMENT="$environment" \
-                node --input-type=module -e '
-                  const { stateRegistryForEnvironment } = await import(
-                    "./packages/core/src/workflows/state.ts"
-                  );
-                  const registry = stateRegistryForEnvironment(
-                    process.env.FIXTURE_REPOSITORY,
-                    process.env.ENVIRONMENT
-                  );
-                  process.stdout.write(registry.split("/").at(-1));
-                '
-            )"
-            package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
-            package="$RUNNER_TEMP/state-package-$environment.json"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
-              if grep -q "HTTP 404" "$package.stderr"; then
-                continue
-              fi
-              failures+=("inspect GHCR package $package_name for $environment")
-              continue
-            fi
-            visibility="$(jq -r '.visibility // ""' "$package")"
-            linked_repository="$(jq -r '.repository.full_name // ""' "$package")"
-            if [[ "$visibility" != "private" && "$visibility" != "internal" ]]; then
-              failures+=("refuse GHCR package $package_name with visibility ${visibility:-unknown}")
-              continue
-            fi
-            if [[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]; then
-              failures+=("refuse GHCR package $package_name linked to ${linked_repository:-no repository}")
-              continue
-            fi
-            delete_stderr="$package.stderr"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
-              ! grep -q "HTTP 404" "$delete_stderr"; then
-              cleanup_fail_if_terminal "$delete_stderr" "Deleting GHCR package $package_name for $environment" \
-                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
-              failures+=("delete GHCR package $package_name for $environment")
-              continue
-            fi
-            absent=0
-            verification_failed=0
-            for _ in {1..6}; do
-              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
-                sleep 2
-                continue
-              fi
-              if grep -q "HTTP 404" "$package.stderr"; then
-                absent=1
-                break
-              fi
-              failures+=("verify deletion of GHCR package $package_name for $environment")
-              verification_failed=1
-              break
-            done
-            if (( absent == 0 && verification_failed == 0 )); then
-              failures+=("GHCR package $package_name for $environment is still readable after deletion")
-              continue
-            fi
-            if (( verification_failed == 1 )); then
-              continue
-            fi
-            deleted=$((deleted + 1))
-          done < <(jq -r '.[]' "$expired_environments")
-
-          echo "- GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
-          if (( ${#failures[@]} > 0 )); then
-            printf 'GHCR state cleanup failures:\n' >&2
-            printf '  - %s\n' "${failures[@]}" >&2
-            exit 1
-          fi
-
-      # The step above can only reach a package it can name, and it names them
-      # by walking the fixture's environments. Once an environment is deleted -
-      # by the step below, by the suite's own teardown, or by hand - the twelve
-      # hex characters the package name ends in are unrecoverable, so the
-      # package becomes permanently invisible to every environment-driven sweep.
-      #
-      # This lists the organisation's packages instead and reclaims the state
-      # packages whose environment part starts with the Azure prefix. It skips
-      # `radtest-aws-` names, which belong to AWS. Every environment the suite
-      # creates starts with `radtest-`, so a package for any other environment
-      # name is not the suite's: neither this sweep nor the final gate in
-      # reset-fixture selects it. Cleanup exists to return the fixture to a
-      # pristine baseline and no run shares it, so there is no live state to
-      # preserve; the age threshold is only here so a sweep cannot delete state
-      # out from under a run that is still going.
-      #
-      # It is deliberately not gated on the Radius application delete
-      # succeeding, because that delete failing is one of the ways state is
-      # orphaned in the first place.
-      - name: Purge orphaned GHCR deployment state
-        id: ghcr-state-cleanup
-        if: always() && steps.app-token.outcome == 'success'
-        env:
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
-          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
-          FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
-          source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
-          packages="$RUNNER_TEMP/orphan-state-packages.json"
-          orphans="$RUNNER_TEMP/orphan-state-orphans.json"
-
-          # Matches the package name the deploy workflow writes for this
-          # repository, whose shape the selector below re-checks in full.
-          repository_name="${FIXTURE_REPOSITORY##*/}"
-          package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"
-          GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --paginate --slurp \
-            "orgs/$FIXTURE_OWNER/packages?package_type=container" >"$packages"
-
-          node --input-type=module - \
-            "$packages" "$package_prefix" "$cutoff" "$orphans" <<'NODE'
-          import { readFile, writeFile } from "node:fs/promises";
-          const [packagesFile, prefix, cutoff, outputFile] = process.argv.slice(2);
-          const { selectStaleStatePackages } = await import(
-            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
-          );
-          const packages = JSON.parse(await readFile(packagesFile, "utf8"));
-          await writeFile(
-            outputFile,
-            JSON.stringify(selectStaleStatePackages(packages, prefix, cutoff))
-          );
-          NODE
-
-          deleted=0
-          failures=()
-          while read -r package_name; do
-            [[ -n "$package_name" ]] || continue
-            package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
-            package="$RUNNER_TEMP/orphan-state-$package_name.json"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
-              if grep -q "HTTP 404" "$package.stderr"; then
-                continue
-              fi
-              failures+=("inspect orphaned GHCR package $package_name")
-              continue
-            fi
-            visibility="$(jq -r '.visibility // ""' "$package")"
-            linked_repository="$(jq -r '.repository.full_name // ""' "$package")"
-            if [[ "$visibility" != "private" && "$visibility" != "internal" ]]; then
-              failures+=("refuse GHCR package $package_name with visibility ${visibility:-unknown}")
-              continue
-            fi
-            if [[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]; then
-              failures+=("refuse GHCR package $package_name linked to ${linked_repository:-no repository}")
-              continue
-            fi
-            delete_stderr="$package.stderr"
-            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
-              ! grep -q "HTTP 404" "$delete_stderr"; then
-              cleanup_fail_if_terminal "$delete_stderr" "Deleting orphaned GHCR package $package_name" \
-                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
-              failures+=("delete orphaned GHCR package $package_name")
-              continue
-            fi
-            absent=0
-            verification_failed=0
-            for _ in {1..6}; do
-              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
-                sleep 2
-                continue
-              fi
-              if grep -q "HTTP 404" "$package.stderr"; then
-                absent=1
-                break
-              fi
-              failures+=("verify deletion of orphaned GHCR package $package_name")
-              verification_failed=1
-              break
-            done
-            if (( absent == 0 && verification_failed == 0 )); then
-              failures+=("orphaned GHCR package $package_name is still readable after deletion")
-              continue
-            fi
-            if (( verification_failed == 1 )); then
-              continue
-            fi
-            deleted=$((deleted + 1))
-          done < <(jq -r '.[]' "$orphans")
-
-          echo "- Orphaned GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
-          if (( ${#failures[@]} > 0 )); then
-            printf 'Orphaned GHCR state cleanup failures:\n' >&2
-            printf '  - %s\n' "${failures[@]}" >&2
-            exit 1
-          fi
 
       # Deleting the Radius application is what removes the workloads it
       # rendered, and when that fails nothing else looks at the cluster at all.
@@ -698,6 +482,17 @@ jobs:
       # the creation timestamp of the run that first rendered it, so a leak
       # stays reclaimable however often it is rolled.
       #
+      # Radius renders into the shared `default` namespace, which this never
+      # deletes, and its delete runs in the background: a Deployment goes
+      # before its ReplicaSets and Pods. So the sweep reads and deletes those
+      # too, owners first and in the foreground, and waits until nothing it
+      # deleted is listed, and nothing of the fixture's whatever its age,
+      # unless its environment is a current one. Current environments are the
+      # ones the environment step keeps. Every other environment's state can
+      # go in the later steps, which select it by their own rules, so its
+      # workloads must be gone first. Identity and GitHub recovery wait for
+      # this step.
+      #
       # This is not gated on the Radius application delete succeeding, because
       # that failing is precisely what strands a workload here.
       - name: Reclaim leaked Radius workloads from the shared cluster
@@ -706,6 +501,8 @@ jobs:
         env:
           AKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME }}
           FIXTURE_APPLICATION: ${{ needs.scope.outputs.fixture-application }}
+          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           RADIUS_ENVIRONMENT_NAMESPACE: ${{ needs.scope.outputs.radius-environment-namespace }}
           RESOURCE_GROUP: ${{ vars.AIEXT_CLOUD_E2E_RESOURCE_GROUP }}
           SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -714,7 +511,9 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
+          # A cutoff in the future selects every workload, whatever its age.
+          any_age="$(date -u -d "1 day" +%Y-%m-%dT%H:%M:%SZ)"
           objects="$RUNNER_TEMP/cluster-cleanup-objects.json"
           leaked="$RUNNER_TEMP/cluster-cleanup-leaked.json"
 
@@ -724,8 +523,7 @@ jobs:
             --name "$AKS_CLUSTER_NAME" \
             --overwrite-existing \
             --only-show-errors
-          kubectl get \
-            deployments,statefulsets,daemonsets,services,horizontalpodautoscalers \
+          kubectl get "$RADIUS_CLEANUP_KINDS" \
             --all-namespaces \
             --selector radapp.io/environment \
             --request-timeout=60s \
@@ -750,12 +548,19 @@ jobs:
 
           deleted=0
           failures=()
+          # Owners first, in RADIUS_CLEANUP_KINDS order, so a ReplicaSet can't
+          # replace a Pod this deletes. In the foreground an owner stays listed
+          # until its dependents are gone, so the wait below covers them.
+          # Kubernetes's default, background, removes the owner at once.
           while IFS=$'\t' read -r kind name namespace environment; do
             [[ -n "$kind" ]] || continue
             delete_error="$RUNNER_TEMP/cluster-delete-$kind-$name.stderr"
             if ! kubectl delete "${kind,,}/$name" \
                 --namespace "$namespace" \
-                --ignore-not-found 2>"$delete_error"; then
+                --ignore-not-found \
+                --cascade=foreground \
+                --wait=false \
+                --request-timeout=60s 2>"$delete_error"; then
               cat "$delete_error" >&2
               if grep -qiE 'forbidden|unauthorized' "$delete_error"; then
                 echo "::error::Deleting $kind $namespace/$name was refused by the cluster. A retry cannot fix this, so cleanup stops now. Check the cleanup identity's AKS RBAC role."
@@ -765,15 +570,53 @@ jobs:
               continue
             fi
             deleted=$((deleted + 1))
-          done < <(jq -r '.[] | [.kind, .name, .namespace, .environment] | @tsv' "$leaked")
+          done < <(jq -r --arg kinds "$RADIUS_CLEANUP_KINDS" '
+            ($kinds | split(",")) as $order
+            | sort_by(((.kind | ascii_downcase) + "s") as $resource | $order | index($resource))
+            | .[] | [.kind, .name, .namespace, .environment] | @tsv' "$leaked")
+
+          # The current environments: the ones the environment step keeps,
+          # because they are not yet expired. Without them, nothing tells this
+          # step which workloads recovery may leave, so the step fails, after
+          # its deletes, and recovery waits.
+          environments="$RUNNER_TEMP/cluster-cleanup-environments.json"
+          current_environments="$RUNNER_TEMP/cluster-cleanup-current-environments.json"
+          environments_error="$RUNNER_TEMP/cluster-cleanup-environments.stderr"
+          echo '[]' >"$current_environments"
+          if gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments?per_page=100" \
+              >"$environments" 2>"$environments_error"; then
+            node --input-type=module - \
+              "$environments" "$ENVIRONMENT_PREFIX" "$cutoff" "$current_environments" <<'NODE'
+          import { readFile, writeFile } from "node:fs/promises";
+          const [environmentsFile, prefix, cutoff, outputFile] = process.argv.slice(2);
+          const { selectExpiredEnvironments, selectPrefixedEnvironments } = await import(
+            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
+          );
+          const environments = JSON.parse(await readFile(environmentsFile, "utf8"));
+          const expired = new Set(selectExpiredEnvironments(environments, prefix, cutoff));
+          await writeFile(
+            outputFile,
+            JSON.stringify(
+              selectPrefixedEnvironments(environments, prefix).filter(
+                (name) => !expired.has(name)
+              )
+            )
+          );
+          NODE
+          else
+            cat "$environments_error" >&2
+            failures+=("list environments in $FIXTURE_REPOSITORY, so recovery cannot tell which workloads it may leave")
+          fi
 
           # Probe 0 = present, 1 = gone, 2 = terminal, 3 = transient. A workload
-          # counts only when the same selector would still delete it.
+          # counts while the same selector would still delete it, or, whatever
+          # its age, while its environment isn't a current one. Once Radius's
+          # delete has removed the owners, a Pod made after the cutoff can
+          # still run before the garbage collector starts deleting it.
           leaked_workloads_probe() {
             local remaining="$RUNNER_TEMP/cluster-cleanup-remaining.json"
             local output
-            if ! output="$(kubectl get \
-                deployments,statefulsets,daemonsets,services,horizontalpodautoscalers \
+            if ! output="$(kubectl get "$RADIUS_CLEANUP_KINDS" \
                 --all-namespaces \
                 --selector radapp.io/environment \
                 --request-timeout=30s \
@@ -785,22 +628,37 @@ jobs:
               return 3
             fi
             printf '%s' "$output" >"$objects"
-            node --input-type=module - \
-              "$objects" "$ENVIRONMENT_PREFIX" "$FIXTURE_APPLICATION" "$cutoff" "$remaining" <<'NODE'
+            if ! node --input-type=module - \
+              "$objects" "$ENVIRONMENT_PREFIX" "$FIXTURE_APPLICATION" "$cutoff" "$any_age" \
+              "$current_environments" "$remaining" <<'NODE'
           import { readFile, writeFile } from "node:fs/promises";
-          const [objectsFile, prefix, application, cutoff, outputFile] =
+          const [objectsFile, prefix, application, cutoff, anyAge, currentFile, outputFile] =
             process.argv.slice(2);
           const { selectLeakedClusterWorkloads } = await import(
             "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
           );
           const objects = JSON.parse(await readFile(objectsFile, "utf8"));
-          await writeFile(
-            outputFile,
-            JSON.stringify(
-              selectLeakedClusterWorkloads(objects, prefix, application, cutoff)
-            )
+          const current = new Set(
+            JSON.parse(await readFile(currentFile, "utf8")).map((name) => name.toLowerCase())
           );
+          const leaked = selectLeakedClusterWorkloads(objects, prefix, application, cutoff);
+          const unkept = selectLeakedClusterWorkloads(
+            objects,
+            prefix,
+            application,
+            anyAge
+          ).filter((item) => !current.has(item.environment.toLowerCase()));
+          const remaining = new Map(
+            [...leaked, ...unkept].map((item) => [
+              `${item.kind}/${item.namespace}/${item.name}`,
+              item
+            ])
+          );
+          await writeFile(outputFile, JSON.stringify([...remaining.values()]));
           NODE
+            then
+              return 3
+            fi
             # Remove a CR, as the other jq reads in this workflow do.
             local remaining_count
             remaining_count="$(jq 'length' "$remaining")"
@@ -811,16 +669,16 @@ jobs:
             return 0
           }
 
-          if (( deleted > 0 )); then
-            verify_status=0
-            cleanup_wait_until_absent "every leaked Radius workload" 180 10 \
-              leaked_workloads_probe || verify_status=$?
-            if (( verify_status == 2 )); then
-              exit 1
-            fi
-            if (( verify_status != 0 )); then
-              failures+=("verify leaked Radius workloads are gone")
-            fi
+          # Also when nothing was deleted here: Radius's own delete may have
+          # left Pods terminating.
+          verify_status=0
+          cleanup_wait_until_absent "every leaked Radius workload" 180 10 \
+            leaked_workloads_probe || verify_status=$?
+          if (( verify_status == 2 )); then
+            exit 1
+          fi
+          if (( verify_status != 0 )); then
+            failures+=("verify leaked Radius workloads are gone")
           fi
 
           namespace_error="$RUNNER_TEMP/cluster-delete-namespace.stderr"
@@ -1005,13 +863,249 @@ jobs:
             exit 1
           fi
 
+      # A retry of the Radius delete needs this state, so it stays while the
+      # cluster sweep fails, as the identity and environment below do.
+      #
+      # The package credential is deliberately separate from the installation
+      # token. cloud-e2e.yml mints its journey token without permission inputs,
+      # so it inherits the App's whole installation grant - granting the App
+      # Packages write here would hand package-write to the journey token too.
+      - name: Purge stale GHCR deployment state
+        id: stale-ghcr-state-cleanup
+        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success' && steps.radius-app-cleanup.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
+          FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
+          source build/scripts/cloud-e2e-cleanup-lib.sh
+          cutoff="$CLEANUP_CUTOFF"
+          environments="$RUNNER_TEMP/state-cleanup-environments.json"
+          expired_environments="$RUNNER_TEMP/state-cleanup-expired-environments.json"
+          gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/environments" >"$environments"
+
+          node --input-type=module - \
+            "$environments" "$ENVIRONMENT_PREFIX" "$cutoff" "$expired_environments" <<'NODE'
+          import { readFile, writeFile } from "node:fs/promises";
+          const [environmentsFile, prefix, cutoff, outputFile] = process.argv.slice(2);
+          const { selectExpiredEnvironments } = await import(
+            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
+          );
+          const environments = JSON.parse(await readFile(environmentsFile, "utf8"));
+          await writeFile(
+            outputFile,
+            JSON.stringify(selectExpiredEnvironments(environments, prefix, cutoff))
+          );
+          NODE
+
+          deleted=0
+          failures=()
+          while read -r environment; do
+            [[ -n "$environment" ]] || continue
+            package_name="$(
+              FIXTURE_REPOSITORY="$FIXTURE_REPOSITORY" ENVIRONMENT="$environment" \
+                node --input-type=module -e '
+                  const { stateRegistryForEnvironment } = await import(
+                    "./packages/core/src/workflows/state.ts"
+                  );
+                  const registry = stateRegistryForEnvironment(
+                    process.env.FIXTURE_REPOSITORY,
+                    process.env.ENVIRONMENT
+                  );
+                  process.stdout.write(registry.split("/").at(-1));
+                '
+            )"
+            package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
+            package="$RUNNER_TEMP/state-package-$environment.json"
+            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
+              if grep -q "HTTP 404" "$package.stderr"; then
+                continue
+              fi
+              failures+=("inspect GHCR package $package_name for $environment")
+              continue
+            fi
+            visibility="$(jq -r '.visibility // ""' "$package")"
+            linked_repository="$(jq -r '.repository.full_name // ""' "$package")"
+            if [[ "$visibility" != "private" && "$visibility" != "internal" ]]; then
+              failures+=("refuse GHCR package $package_name with visibility ${visibility:-unknown}")
+              continue
+            fi
+            if [[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]; then
+              failures+=("refuse GHCR package $package_name linked to ${linked_repository:-no repository}")
+              continue
+            fi
+            delete_stderr="$package.stderr"
+            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
+              ! grep -q "HTTP 404" "$delete_stderr"; then
+              cleanup_fail_if_terminal "$delete_stderr" "Deleting GHCR package $package_name for $environment" \
+                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
+              failures+=("delete GHCR package $package_name for $environment")
+              continue
+            fi
+            absent=0
+            verification_failed=0
+            for _ in {1..6}; do
+              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
+                sleep 2
+                continue
+              fi
+              if grep -q "HTTP 404" "$package.stderr"; then
+                absent=1
+                break
+              fi
+              failures+=("verify deletion of GHCR package $package_name for $environment")
+              verification_failed=1
+              break
+            done
+            if (( absent == 0 && verification_failed == 0 )); then
+              failures+=("GHCR package $package_name for $environment is still readable after deletion")
+              continue
+            fi
+            if (( verification_failed == 1 )); then
+              continue
+            fi
+            deleted=$((deleted + 1))
+          done < <(jq -r '.[]' "$expired_environments")
+
+          echo "- GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
+          if (( ${#failures[@]} > 0 )); then
+            printf 'GHCR state cleanup failures:\n' >&2
+            printf '  - %s\n' "${failures[@]}" >&2
+            exit 1
+          fi
+
+      # The step above can only reach a package it can name, and it names them
+      # by walking the fixture's environments. Once an environment is deleted -
+      # by the step below, by the suite's own teardown, or by hand - the twelve
+      # hex characters the package name ends in are unrecoverable, so the
+      # package becomes permanently invisible to every environment-driven sweep.
+      #
+      # This lists the organisation's packages instead and reclaims the state
+      # packages whose environment part starts with the Azure prefix. It skips
+      # `radtest-aws-` names, which belong to AWS. Every environment the suite
+      # creates starts with `radtest-`, so a package for any other environment
+      # name is not the suite's: neither this sweep nor the final gate in
+      # reset-fixture selects it. Cleanup exists to return the fixture to a
+      # pristine baseline and no run shares it, so there is no live state to
+      # preserve; the age threshold is only here so a sweep cannot delete state
+      # out from under a run that is still going.
+      #
+      # It is deliberately not gated on the Radius application delete
+      # succeeding, because that delete failing is one of the ways state is
+      # orphaned in the first place. It selects a package whose environment
+      # still exists too, so it waits for the cluster sweep, as the step above
+      # does.
+      - name: Purge orphaned GHCR deployment state
+        id: ghcr-state-cleanup
+        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success'
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
+          FIXTURE_OWNER: ${{ needs.scope.outputs.owner }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
+          source build/scripts/cloud-e2e-cleanup-lib.sh
+          cutoff="$CLEANUP_CUTOFF"
+          packages="$RUNNER_TEMP/orphan-state-packages.json"
+          orphans="$RUNNER_TEMP/orphan-state-orphans.json"
+
+          # Matches the package name the deploy workflow writes for this
+          # repository, whose shape the selector below re-checks in full.
+          repository_name="${FIXTURE_REPOSITORY##*/}"
+          package_prefix="${repository_name,,}-radius-state-${ENVIRONMENT_PREFIX}"
+          GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --paginate --slurp \
+            "orgs/$FIXTURE_OWNER/packages?package_type=container" >"$packages"
+
+          node --input-type=module - \
+            "$packages" "$package_prefix" "$cutoff" "$orphans" <<'NODE'
+          import { readFile, writeFile } from "node:fs/promises";
+          const [packagesFile, prefix, cutoff, outputFile] = process.argv.slice(2);
+          const { selectStaleStatePackages } = await import(
+            "./packages/adapter-canvas/test/e2e-cloud/support/cloud-cleanup.ts"
+          );
+          const packages = JSON.parse(await readFile(packagesFile, "utf8"));
+          await writeFile(
+            outputFile,
+            JSON.stringify(selectStaleStatePackages(packages, prefix, cutoff))
+          );
+          NODE
+
+          deleted=0
+          failures=()
+          while read -r package_name; do
+            [[ -n "$package_name" ]] || continue
+            package_path="orgs/$FIXTURE_OWNER/packages/container/$package_name"
+            package="$RUNNER_TEMP/orphan-state-$package_name.json"
+            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >"$package" 2>"$package.stderr"; then
+              if grep -q "HTTP 404" "$package.stderr"; then
+                continue
+              fi
+              failures+=("inspect orphaned GHCR package $package_name")
+              continue
+            fi
+            visibility="$(jq -r '.visibility // ""' "$package")"
+            linked_repository="$(jq -r '.repository.full_name // ""' "$package")"
+            if [[ "$visibility" != "private" && "$visibility" != "internal" ]]; then
+              failures+=("refuse GHCR package $package_name with visibility ${visibility:-unknown}")
+              continue
+            fi
+            if [[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]; then
+              failures+=("refuse GHCR package $package_name linked to ${linked_repository:-no repository}")
+              continue
+            fi
+            delete_stderr="$package.stderr"
+            if ! GH_TOKEN="$GH_PACKAGES_TOKEN" gh api --method DELETE "$package_path" 2>"$delete_stderr" &&
+              ! grep -q "HTTP 404" "$delete_stderr"; then
+              cleanup_fail_if_terminal "$delete_stderr" "Deleting orphaned GHCR package $package_name" \
+                "Check that GH_RAD_CI_BOT_PAT can delete packages in $FIXTURE_OWNER."
+              failures+=("delete orphaned GHCR package $package_name")
+              continue
+            fi
+            absent=0
+            verification_failed=0
+            for _ in {1..6}; do
+              if GH_TOKEN="$GH_PACKAGES_TOKEN" gh api "$package_path" >/dev/null 2>"$package.stderr"; then
+                sleep 2
+                continue
+              fi
+              if grep -q "HTTP 404" "$package.stderr"; then
+                absent=1
+                break
+              fi
+              failures+=("verify deletion of orphaned GHCR package $package_name")
+              verification_failed=1
+              break
+            done
+            if (( absent == 0 && verification_failed == 0 )); then
+              failures+=("orphaned GHCR package $package_name is still readable after deletion")
+              continue
+            fi
+            if (( verification_failed == 1 )); then
+              continue
+            fi
+            deleted=$((deleted + 1))
+          done < <(jq -r '.[]' "$orphans")
+
+          echo "- Orphaned GHCR state packages deleted: $deleted" >>"$GITHUB_STEP_SUMMARY"
+          if (( ${#failures[@]} > 0 )); then
+            printf 'Orphaned GHCR state cleanup failures:\n' >&2
+            printf '  - %s\n' "${failures[@]}" >&2
+            exit 1
+          fi
+
       # Both object types are matched by the exact display name the product
       # derives from the fixture repository, never by prefix. Service principals
       # go first because deleting an application can leave an orphaned principal
       # that still fails the next clean-slate probe.
       - name: Purge leaked Entra service principals and applications
         id: entra-identity-cleanup
-        if: always() && steps.azure-login.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || (steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success'))
+        if: always() && steps.azure-login.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || steps.shared-resource-cleanup.outcome == 'success')
         env:
           APPLICATION_NAME: ${{ needs.scope.outputs.application-name }}
           AKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME }}
@@ -1023,7 +1117,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           principals="$RUNNER_TEMP/service-principals.json"
           applications="$RUNNER_TEMP/applications.json"
           expired_principals="$RUNNER_TEMP/expired-service-principals.json"
@@ -1273,7 +1367,7 @@ jobs:
       # whose environment has already gone.
       - name: Purge stale GitHub deployment records
         id: deployment-records-cleanup
-        if: always() && steps.app-token.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || (steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success'))
+        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || steps.shared-resource-cleanup.outcome == 'success')
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
@@ -1282,7 +1376,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           deployments="$RUNNER_TEMP/deployments.json"
           expired_deployments="$RUNNER_TEMP/expired-deployments.json"
           gh api --paginate --slurp "repos/$FIXTURE_REPOSITORY/deployments?per_page=100" >"$deployments"
@@ -1364,7 +1458,7 @@ jobs:
       # lets the next sweep retry both.
       - name: List and delete Radius environments
         id: environment-cleanup
-        if: always() && steps.app-token.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || (steps.cluster-workload-cleanup.outcome == 'success' && steps.shared-resource-cleanup.outcome == 'success')) && steps.deployment-records-cleanup.outcome == 'success'
+        if: always() && steps.app-token.outcome == 'success' && steps.cluster-workload-cleanup.outcome == 'success' && (steps.radius-app-cleanup.outcome == 'success' || steps.shared-resource-cleanup.outcome == 'success') && steps.deployment-records-cleanup.outcome == 'success'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           FIXTURE_REPOSITORY: ${{ needs.scope.outputs.repository }}
@@ -1373,7 +1467,7 @@ jobs:
           set -euo pipefail
           # shellcheck source=build/scripts/cloud-e2e-cleanup-lib.sh
           source build/scripts/cloud-e2e-cleanup-lib.sh
-          cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago" +%Y-%m-%dT%H:%M:%SZ)"
+          cutoff="$CLEANUP_CUTOFF"
           environments="$RUNNER_TEMP/environments.json"
           all_environments="$RUNNER_TEMP/radius-environments.json"
           expired_environments="$RUNNER_TEMP/expired-environments.json"
@@ -1473,8 +1567,7 @@ jobs:
             --filter "displayName eq '$APPLICATION_NAME'" \
             --query '[].{id:id,appId:appId,displayName:displayName,createdDateTime:createdDateTime,tags:tags}' \
             -o json >"$applications"
-          kubectl get \
-            deployments,statefulsets,daemonsets,services,horizontalpodautoscalers \
+          kubectl get "$RADIUS_CLEANUP_KINDS" \
             --all-namespaces \
             --selector radapp.io/environment \
             --request-timeout=60s \
