@@ -121,8 +121,10 @@ const productionHandlers = {
     repoMatchesWorkspace: () => false
   }),
   ...createDeploymentsRoutes({
-    id: () => "fixture",
-    probeDeleteConflict: () => Promise.resolve({ state: "clear" as const }),
+    readDeleteLogin: async () => "fixture",
+    bindDelete: () => {
+      throw new Error("Unexpected deletion");
+    },
     isValidRepoSlug: () => true,
     readInstanceEntry: () => undefined,
     triggerDeployRepairHandoff: () => false,
@@ -148,17 +150,12 @@ const productionHandlers = {
     logError: () => {},
     deployListCache: createEnvironmentListingCache(),
     deployListTtlMs: 0,
+    scheduleDeleteLeaseRelease: () => {},
     activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: () => null,
     releaseDeploymentMutation: () => {},
-    deploymentStatusBlocksMutation: () => false,
     localDeploymentBlocksMutation: () => false,
-    ensureWorkflowsCurrent: () => Promise.resolve({ created: [], failed: [] }),
-    deleteApplicationWorkflowFiles: [],
-    findWorkflowRun: () => Promise.resolve(null),
-    runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" }),
     readProcessEnv: () => ({}),
-    setTimer: () => ({}),
     // Construction-only: this suite asserts table shape and ownership, so the
     // deploy admission service is never invoked here. Its behavior is covered
     // by services/deploy-request.test.ts and by the loopback HTTP suite.

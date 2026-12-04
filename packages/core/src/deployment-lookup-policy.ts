@@ -1,9 +1,13 @@
+import { deleteApplicationNameFromResult } from "./delete-conflict-evidence.js";
+
 export const ABANDONED_DEPLOYMENT_DESCRIPTION =
   "Tracking abandoned in Radius Canvas; cloud resources were not deleted.";
 
 export type DeploymentApplicationIdentity =
   | { state: "known"; application: string }
   | { state: "unavailable"; reason: string; readFailed?: boolean };
+
+export const DELETE_FAILED_STATUS = "delete-failed";
 
 export interface DeploymentRow {
   app: string;
@@ -12,6 +16,7 @@ export interface DeploymentRow {
   status: string;
   deploymentId: string;
   runUrl: string;
+  runAttempt?: number;
   identity?: DeploymentApplicationIdentity;
   recovery?: {
     runId: number;
@@ -100,11 +105,14 @@ export function selectDeploymentRecord(
     status:
       record.workflow === "delete" ?
         record.runConclusion ?
-          "delete-failed"
+          DELETE_FAILED_STATUS
         : "deleting"
       : resolveDeployStatus(record),
     deploymentId: record.id,
-    runUrl: record.runUrl
+    runUrl: record.runUrl,
+    ...(record.runAttempt === undefined ?
+      {}
+    : { runAttempt: record.runAttempt })
   };
 }
 
@@ -153,17 +161,7 @@ export function readDeleteApplicationName(
   } catch {
     return null;
   }
-  if (
-    !value ||
-    typeof value !== "object" ||
-    !("resourceType" in value) ||
-    value.resourceType !== "application" ||
-    !("name" in value) ||
-    typeof value.name !== "string" ||
-    !value.name.trim()
-  )
-    return null;
-  return value.name.trim();
+  return deleteApplicationNameFromResult(value);
 }
 
 export function deploymentRunId(repo: string, runUrl: string): number | null {

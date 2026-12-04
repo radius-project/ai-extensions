@@ -47,6 +47,7 @@ export default defineConfig({
       "../adapter-shared/src/workflow-artifacts*.test.ts",
       "../adapter-shared/src/workflow-read*.test.ts",
       "../adapter-shared/src/rad.test.ts",
+      "../adapter-shared/src/managed-bicep.test.ts",
       "../adapter-shared/src/rad-process.test.ts",
       "../adapter-shared/src/recipe-implementation.test.ts",
       "../adapter-shared/src/workflow-run-response.test.ts",
@@ -106,6 +107,8 @@ export default defineConfig({
       "src/server/services/deploy-request.test.ts",
       "src/server/services/{deployment-views,deployment-abandonment,deployment-abandonment-view,deployment-cleanup-details,deployed-view-state}.test.ts",
       "src/server/routes/deployments.test.ts",
+      "src/server/services/application-delete-reconciliation.test.ts",
+      "../adapter-shared/src/immutable-delete-bundle.test.ts",
       "test/integration/runtime/runtime-contracts.test.ts",
       "test/integration/runtime/authoring-lifecycle.test.ts",
       "test/integration/runtime/managed-authoring-observer.test.ts",
@@ -127,6 +130,8 @@ export default defineConfig({
       "test/e2e-cloud/support/cloud-discovery-diagnostics.test.ts",
       "test/e2e-cloud/support/aws-cloud-cleanup{,-ports}.test.ts",
       "test/integration/runtime/aws-cleanup-stop-points.test.ts",
+      "test/ci/cloud-e2e-azure-cluster-sweep.test.ts",
+      "test/support/fake-kubectl.test.ts",
       "test/e2e-cloud/support/copilot-app-*.test.ts",
       "test/e2e/support/**/*.test.ts",
       "test/integration/http/**/*.test.ts",
@@ -134,6 +139,15 @@ export default defineConfig({
     ],
     environment: "node",
     testTimeout: 15_000,
+    // Every test's result and duration, not only the failing files the default
+    // reporter lists. The Canvas Reliability workflow uploads it, so a timeout
+    // can be compared with the same test's passing runs. Naming reporters drops
+    // Vitest's automatic GitHub Actions annotations, so keep them explicitly.
+    reporters:
+      process.env.GITHUB_ACTIONS === "true" ?
+        ["default", "github-actions", "json"]
+      : ["default", "json"],
+    outputFile: { json: "reliability-report/vitest.json" },
     projects: [
       {
         extends: true,

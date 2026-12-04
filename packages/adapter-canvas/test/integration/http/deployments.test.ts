@@ -5,6 +5,7 @@ import {
 import { redactGhCredentials } from "../../../src/gh.js";
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseDocument } from "yaml";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
@@ -79,6 +80,17 @@ import {
 import { createUnconfirmedMonitor } from "../../support/server/unconfirmed-monitor.js";
 import { createDeferred } from "../../support/browser/fakes.js";
 import { createWorkflowObservationScope } from "../../../src/server/services/workflow-observation-scope.js";
+import { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
+import {
+  approved as deleteFixtureApproval,
+  fixture as withDeleteFixture,
+  login as deleteFixtureLogin,
+  ok as deleteFixtureResponse,
+  proof as deleteFixtureProof,
+  row as deleteFixtureRow,
+  target as deleteFixtureTarget
+} from "../../support/server/application-delete-fixture.js";
+import { createProductionDeploymentRuntime } from "../../../src/runtime/production-deployment.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
 import { deploymentTemplates } from "../../../../adapter-shared/test/fixtures/deployment-workflows.js";
@@ -90,6 +102,13 @@ import {
   buildDeployRadCommand,
   buildAppGraphRadCommand
 } from "../../../src/bicep.js";
+
+// The monitor polls every 5 seconds for 5 minutes, then every 15 seconds up to
+// its 60-minute watch window.
+const FULL_WATCH_DELAYS = [
+  ...Array<number>(60).fill(5000),
+  ...Array<number>(220).fill(15000)
+];
 
 let container: CanvasServerContainer | undefined;
 const fixtureRuntimes: DeploymentRuntime[] = [];
@@ -157,8 +176,9 @@ function row(environment: string, status = "deployed"): DeploymentRow {
     environment,
     provider: "azure",
     status,
-    deploymentId: `dep-${environment}`,
-    runUrl: `https://example.test/${environment}`
+    deploymentId: "42",
+    runUrl: "https://github.com/octo/todo/actions/runs/42",
+    runAttempt: 1
   };
 }
 
@@ -169,6 +189,9 @@ function start(
       | "triggerDeployRepairHandoff"
       | "triggerDeployFailureNotice"
       | "listEnvDeployment"
+      | "bindDelete"
+      | "readDeleteLogin"
+      | "logError"
     >
   > = {},
   { awsEnabled = true }: { awsEnabled?: boolean } = {}
@@ -256,7 +279,67 @@ function start(
 
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
-      id: () => "fixture",
+      readDeleteLogin: callbacks.readDeleteLogin ?? (async () => "fixture"),
+      bindDelete: async (login) => {
+        if (callbacks.bindDelete) return callbacks.bindDelete(login);
+        if (login !== "fixture") throw new Error("GitHub account changed.");
+        return {
+          resolveDeployment: (target) =>
+            resolveEnvDeployment(
+              target.repo,
+              target.environment,
+              target.application
+            ),
+          probeConflict: (target, admitted) =>
+            probeDeleteConflict(
+              target,
+              {
+                resolveEnvDeployment,
+                listArtifacts: async () => artifacts,
+                downloadArtifact: async () => artifactFiles
+              },
+              admitted
+            ),
+          execute: async (target, identity, force) => {
+            workflowSyncs.push([
+              target.repo,
+              target.environment,
+              identity.provider
+            ]);
+            dispatches.push([
+              `application=${target.application}`,
+              `approved_deployment_id=${identity.deploymentId}`,
+              `approved_run_id=${identity.runId}`,
+              `approved_run_attempt=${identity.runAttempt}`,
+              ...(force ? ["force=true"] : []),
+              ...(identity.forceProof ?
+                [
+                  `approved_force_proof=${identity.forceProof.artifactId}:${identity.forceProof.digest}`
+                ]
+              : [])
+            ]);
+            if (dispatchTimedOut)
+              return {
+                kind: "uncertain",
+                error: dispatchStderr,
+                correlationId: "dep-fixture",
+                dispatchedAt: 0
+              };
+            if (dispatchStderr)
+              return { kind: "refused", error: dispatchStderr };
+            return {
+              kind: "accepted",
+              runId: 7,
+              correlationId: "dep-fixture",
+              dispatchedAt: 0
+            };
+          },
+          discover: async () => {
+            if (dispatchTimedOut) return null;
+            throw new Error("A run ID was returned by dispatch");
+          }
+        };
+      },
       isValidRepoSlug,
       readInstanceEntry: (instanceId) => {
         if (entryMissing) return undefined;
@@ -293,48 +376,20 @@ function start(
       },
       deployListCache: cache,
       deployListTtlMs: 15000,
-      captureDeletedDeployment: views.captureDeletion,
-      logError: (message) => {
-        throw new Error(message);
+      scheduleDeleteLeaseRelease: (release, delay) => {
+        setTimeout(release, delay).unref();
       },
-      // The destructive route's collaborators, wired to a permissive happy path
-      // so the HIT exercises real HTTP rather than re-proving refusal logic the
-      // unit tests already cover.
+      captureDeletedDeployment: views.captureDeletion,
+      logError:
+        callbacks.logError ??
+        ((message) => {
+          throw new Error(message);
+        }),
       activeDeploymentMutation,
       reserveDeploymentMutation,
       releaseDeploymentMutation,
-      deploymentStatusBlocksMutation,
       localDeploymentBlocksMutation,
-      ensureWorkflowsCurrent: (...args) => {
-        workflowSyncs.push(args);
-        return Promise.resolve({ created: [], failed: [] });
-      },
-      deleteApplicationWorkflowFiles: [
-        "delete-application.yml",
-        "delete-azure.yml"
-      ],
-      findWorkflowRun: () => Promise.resolve(7),
-      runGh: (args) => {
-        dispatches.push(args);
-        return Promise.resolve(
-          dispatchStderr ?
-            {
-              code: 1,
-              stdout: "",
-              stderr: dispatchStderr,
-              timedOut: dispatchTimedOut
-            }
-          : { code: 0, stdout: "", stderr: "" }
-        );
-      },
       readProcessEnv: () => processEnv,
-      setTimer: () => ({}),
-      probeDeleteConflict: (request) =>
-        probeDeleteConflict(request, {
-          resolveEnvDeployment,
-          listArtifacts: () => Promise.resolve(artifacts),
-          downloadArtifact: () => Promise.resolve(artifactFiles)
-        }),
       // The deploy route has its own harness below, which drives the real
       // admission service. Reaching it from this one is a wiring bug.
       deployRequest: {
@@ -418,7 +473,201 @@ function post(baseUrl: string, path: string, body: string): Promise<Response> {
   return fetch(`${baseUrl}${path}`, { method: "POST", body });
 }
 
+function deleteBody(input: {
+  repo: string;
+  environment: string;
+  application: string;
+  deploymentId?: string;
+  runUrl?: string;
+  deleteLogin?: string;
+  provider?: string;
+  runAttempt?: number;
+  force?: unknown;
+}) {
+  return JSON.stringify({
+    deploymentId: "42",
+    provider: "azure",
+    runAttempt: 1,
+    runUrl: `https://github.com/${input.repo}/actions/runs/42`,
+    deleteLogin: "fixture",
+    ...input
+  });
+}
+
 describe("deployments routes real-loopback HIT (RF-05)", () => {
+  it.each(["initial", "recheck", "changed"] as const)(
+    "keeps listing available without deletion authority when the GitHub account read is %s",
+    async (stage) => {
+      const token = "fixture-private-account-token";
+      const error = new Error(`Account lookup failed: ${token}`);
+      const logError = vi.fn();
+      const readDeleteLogin = vi.fn(async () => "fixture");
+      if (stage === "initial") readDeleteLogin.mockRejectedValueOnce(error);
+      else if (stage === "recheck")
+        readDeleteLogin
+          .mockResolvedValueOnce("fixture")
+          .mockRejectedValueOnce(error);
+      else
+        readDeleteLogin
+          .mockResolvedValueOnce("fixture")
+          .mockResolvedValueOnce("another-account");
+      const h = start({ readDeleteLogin, logError });
+      h.processEnv.GH_TOKEN = token;
+      h.environments.push("dev");
+      const entry = await container!.getOrCreate("panel-a");
+      const response = await fetch(
+        `${entry.baseUrl}/api/list-deployments?repo=octo/todo`
+      );
+      expect(response.status).toBe(200);
+      const payload = await response.json();
+      expect(payload).toMatchObject({
+        deployments: [{ environment: "dev", deploymentId: "42" }]
+      });
+      expect(payload).not.toHaveProperty("deleteLogin");
+      expect(readDeleteLogin).toHaveBeenCalledTimes(
+        stage === "initial" ? 1 : 2
+      );
+      if (stage === "changed") {
+        expect(logError).not.toHaveBeenCalled();
+      } else {
+        expect(logError).toHaveBeenCalledExactlyOnceWith(
+          expect.stringContaining(
+            stage === "initial" ?
+              "identify the listing account"
+            : "recheck the listing account"
+          )
+        );
+        expect(logError.mock.calls[0][0]).not.toContain(token);
+      }
+    }
+  );
+
+  it("refuses deletion when the bound runtime shuts down", async () => {
+    const unexpected = () => {
+      throw new Error("Unexpected external deletion work");
+    };
+    const deployment = createProductionDeploymentRuntime({
+      awsEnabled: false
+    });
+    const sdk = await createRuntimeSdkHarness({}, (deps) => {
+      deps.deployment = deployment;
+    });
+    const bindDelete = createApplicationDeleteBinding({
+      readDeleteLogin: async () => "fixture",
+      isShuttingDown: () => deployment.owner.isShuttingDown(),
+      createExecutor: unexpected,
+      resolveDeploymentWith: unexpected,
+      onExecutionShutdown: unexpected,
+      awsEnabled: false,
+      now: unexpected,
+      id: unexpected,
+      sleep: unexpected
+    });
+    await sdk.extension.shutdown("test");
+    expect(deployment.owner.isShuttingDown()).toBe(true);
+    const harness = start({ bindDelete });
+    const entry = await container!.getOrCreate("panel-a");
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody(target)
+      );
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "The Radius deletion runtime has shut down."
+      });
+    }
+    expect(harness.dispatches).toEqual([]);
+  });
+
+  it.each(["accepted", "unconfirmed"] as const)(
+    "forwards fresh force proof through the real loopback binding when dispatch is %s",
+    async (outcome) => {
+      await withDeleteFixture(async ({ ports, run }) => {
+        ports.resolveDeploymentWith = () => async () => ({
+          ...deleteFixtureRow,
+          status: "delete-failed"
+        });
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        const sent = vi.fn();
+        run.mockImplementation(async (args, options) => {
+          if (args.includes("POST")) {
+            options?.beforeExecute?.();
+            expect(args).toContain(
+              `/repos/${deleteFixtureTarget.repo}/actions/workflows/21/dispatches`
+            );
+            sent(JSON.parse(options?.stdin ?? ""));
+            if (outcome === "unconfirmed") throw new Error("Lost response");
+            return {
+              code: 0,
+              stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+              stderr: ""
+            };
+          }
+          if (args[1]?.includes("/runs?"))
+            return deleteFixtureResponse([{ workflow_runs: [] }]);
+          return read(args, options);
+        });
+        start({
+          bindDelete: createApplicationDeleteBinding(ports),
+          readDeleteLogin: ports.readDeleteLogin
+        });
+        const entry = await container!.getOrCreate("panel-a");
+        const body = deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: deleteFixtureLogin,
+          force: true
+        });
+        const response = await post(
+          entry.baseUrl,
+          "/api/delete-deployment",
+          body
+        );
+        if (outcome === "accepted") {
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual({
+            success: true,
+            forced: true,
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+          });
+        } else {
+          expect(response.status).toBe(504);
+          expect(await response.json()).toMatchObject({
+            dispatch: "unconfirmed",
+            error: expect.stringContaining("did not resend")
+          });
+          const repeated = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            body
+          );
+          expect(repeated.status).toBe(409);
+          expect(await repeated.json()).toMatchObject({
+            error: expect.stringContaining(
+              `A delete operation for ${deleteFixtureTarget.repo} in environment ${deleteFixtureTarget.environment} is already in progress.`
+            )
+          });
+        }
+        expect(sent).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            inputs: expect.objectContaining({
+              force: true,
+              approved_force_proof: `${deleteFixtureProof.artifactId}:${deleteFixtureProof.digest}`
+            })
+          })
+        );
+      });
+    }
+  );
+
   it("keeps healthy environments visible over HTTP when peers are incomplete or unreadable", async () => {
     const cleanupSelection = {
       deploymentId: "7",
@@ -515,7 +764,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app"
@@ -1048,8 +1297,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
   );
 
   it.each([
-    { conclusion: "future_conclusion", reads: 1, sleeps: 0 },
-    { conclusion: null, reads: 240, sleeps: 240 }
+    { conclusion: "future_conclusion", reads: 1, sleeps: [] },
+    { conclusion: null, reads: 281, sleeps: FULL_WATCH_DELAYS }
   ])(
     "publishes completed+$conclusion as run-unconfirmed and refuses repair through the real guard",
     async ({ conclusion, reads, sleeps }) => {
@@ -1092,7 +1341,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           ]
         });
         expect(observed.reads).toHaveLength(reads);
-        expect(observed.sleeps).toEqual(Array<number>(sleeps).fill(5000));
+        expect(observed.sleeps).toEqual(sleeps);
         expect(observed.dispatches).toBe(1);
         expect(repairs).toBe(0);
         expect(harness.dispatches).toEqual([]);
@@ -1740,7 +1989,10 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     );
     expect(first.status).toBe(200);
     expect(first.headers.get("cache-control")).toBe("no-store");
-    expect(await first.json()).toEqual({ deployments: [row("dev")] });
+    expect(await first.json()).toEqual({
+      deployments: [row("dev")],
+      deleteLogin: "fixture"
+    });
     expect(harness.cache.get("octo/todolist")).toBeDefined();
 
     // Poison the cache entry: a second plain request must serve it verbatim,
@@ -1757,9 +2009,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const fresh = await fetch(
       `${entry.baseUrl}/api/list-deployments?repo=octo/todolist&fresh=1`
     );
-    expect(await fresh.json()).toEqual({ deployments: [row("dev")] });
+    expect(await fresh.json()).toEqual({
+      deployments: [row("dev")],
+      deleteLogin: "fixture"
+    });
     expect(harness.cache.get("octo/todolist")?.payload).toEqual({
-      deployments: [row("dev")]
+      deployments: [row("dev")],
+      deleteLogin: "fixture"
     });
   });
 
@@ -1803,7 +2059,14 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(harness.resets).toEqual([]);
   });
 
-  it.each(["matching", "default-name", "stale", "unavailable"] as const)(
+  it.each([
+    "matching",
+    "default-name",
+    "stale",
+    "provider-changed",
+    "attempt-changed",
+    "unavailable"
+  ] as const)(
     "revalidates %s application identity between an HTTP listing and Delete",
     async (scenario) => {
       const h = start();
@@ -1812,6 +2075,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         ...row("dev"),
         app: "custom-app",
         identity: { state: "known", application: "custom-app" },
+        runAttempt: 1,
         runUrl: "https://github.com/octo/todo/actions/runs/42"
       };
       h.setDeploymentResolver(async () => recorded);
@@ -1825,9 +2089,14 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       const listing = (await (
         await fetch(`${entry.baseUrl}/api/list-deployments?repo=octo/todo`)
       ).json()) as { deployments: DeploymentRow[] };
-      expect(listing).toEqual({ deployments: [recorded] });
+      expect(listing).toEqual({
+        deployments: [recorded],
+        deleteLogin: "fixture"
+      });
       const displayed = listing.deployments[0];
       if (scenario === "stale") recorded.deploymentId = "replacement";
+      if (scenario === "provider-changed") recorded.provider = "aws";
+      if (scenario === "attempt-changed") recorded.runAttempt = 2;
       if (scenario === "unavailable")
         recorded.identity = {
           state: "unavailable",
@@ -1836,15 +2105,27 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       const response = await post(
         entry.baseUrl,
         "/api/delete-deployment",
-        JSON.stringify({
+        deleteBody({
           repo: "octo/todo",
           environment: displayed.environment,
           application: scenario === "default-name" ? "todo-app" : displayed.app,
           deploymentId: displayed.deploymentId,
-          runUrl: displayed.runUrl
+          runUrl: displayed.runUrl,
+          runAttempt: displayed.runAttempt,
+          provider: displayed.provider
         })
       );
       expect(response.status).toBe(scenario === "matching" ? 200 : 409);
+      if (scenario === "provider-changed") {
+        expect(await response.json()).toMatchObject({
+          error: expect.stringContaining("deployment provider changed")
+        });
+      }
+      if (scenario === "attempt-changed") {
+        expect(await response.json()).toMatchObject({
+          error: expect.stringContaining("run attempt changed")
+        });
+      }
       if (scenario === "matching") {
         expect(h.dispatches).toHaveLength(1);
         expect(h.dispatches[0]).toContain("application=custom-app");
@@ -1870,7 +2151,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app"
@@ -1886,17 +2167,10 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     });
     expect(harness.dispatches).toEqual([
       [
-        "workflow",
-        "run",
-        "delete-application.yml",
-        "-f",
-        "environment=dev",
-        "-f",
         "application=todo-app",
-        "-f",
-        "correlation_id=dep-fixture",
-        "--repo",
-        "octo/todo"
+        "approved_deployment_id=42",
+        "approved_run_id=42",
+        "approved_run_attempt=1"
       ]
     ]);
     // The within-slice invalidation: the reader and the invalidator now live in
@@ -1933,29 +2207,36 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       `${entry.baseUrl}/api/list-deployments?repo=octo/todo&fresh=1`
     );
     await listingEntered;
-    const deleted = await post(
-      entry.baseUrl,
-      "/api/delete-deployment",
-      JSON.stringify({
-        repo: "octo/todo",
-        environment: "dev",
-        application: "todo-app"
-      })
-    );
-    expect(deleted.status).toBe(200);
-    status = "deleting";
-    releaseListing();
+    try {
+      const deleted = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody({
+          repo: "octo/todo",
+          environment: "dev",
+          application: "todo-app"
+        })
+      );
+      expect(deleted.status).toBe(200);
+      status = "deleting";
+    } finally {
+      releaseListing();
+    }
 
     const overtaken = await inFlight;
     expect(overtaken.status).toBe(200);
-    expect(await overtaken.json()).toEqual({ deployments: [row("dev")] });
+    expect(await overtaken.json()).toEqual({
+      deployments: [row("dev")],
+      deleteLogin: "fixture"
+    });
     expect(harness.cache.get("octo/todo")).toBeUndefined();
 
     const next = await fetch(
       `${entry.baseUrl}/api/list-deployments?repo=octo/todo`
     );
     expect(await next.json()).toEqual({
-      deployments: [row("dev", "deleting")]
+      deployments: [row("dev", "deleting")],
+      deleteLogin: "fixture"
     });
   });
 
@@ -1980,7 +2261,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app"
@@ -2009,7 +2290,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app"
@@ -2037,24 +2318,63 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app"
       })
     );
 
-    expect(response.status).toBe(400);
+    expect(response.status).toBe(504);
     expect(harness.dispatches).toHaveLength(1);
-    const body = (await response.json()) as { error: string };
-    expect(body.error).toContain('missing the "workflow" scope');
+    const body = (await response.json()) as { error: string; dispatch: string };
+    expect(body.dispatch).toBe("unconfirmed");
+    expect(body.error).toContain("HTTP 403");
+    const duringPublicationGrace = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app"
+      })
+    );
+    expect(duringPublicationGrace.status).toBe(409);
+    expect(harness.dispatches).toHaveLength(1);
+  });
+
+  it("reports a refused delete with rate-limit guidance rather than an uncertain dispatch", async () => {
+    const harness = start();
+    harness.environments.push("dev");
+    const error =
+      "GitHub rate limited the delete dispatch (HTTP 429). Wait at least 30 seconds before retrying.";
+    harness.failDispatchWith(error);
+    const entry = await container!.getOrCreate("panel-a");
+    const response = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app"
+      })
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error });
+    expect(harness.dispatches).toHaveLength(1);
   });
 
   // The force path is destructive in a way the ordinary delete is not: it drops
   // control-plane records whose external resources may still exist. These cases
   // prove the real probe, the real precondition and the real dispatch agree
   // over a real socket.
-  it("offers the force delete only once the failed run's artifact proves the conflict", async () => {
+  it.each([
+    [
+      "dispatches when the force POST independently verifies the preview",
+      false
+    ],
+    ["refuses when the artifact identifies a different app after preview", true]
+  ] as const)("%s", async (_description, replaceEvidence) => {
     const harness = start();
     harness.setDeploymentStatus("delete-failed");
     harness.setDeploymentResolver((_repo, environment) =>
@@ -2064,25 +2384,27 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         environment,
         provider: "azure",
         status: "delete-failed",
-        deploymentId: `dep-${environment}`,
-        runUrl: "https://github.com/octo/todo/actions/runs/7"
+        deploymentId: "42",
+        runAttempt: 1,
+        runUrl: "https://github.com/octo/todo/actions/runs/42"
       })
     );
     harness.artifacts.push({
       id: 11,
       name: "rad-delete-result",
-      workflow_run: { id: 7 }
+      workflow_run: { id: 42 }
     });
-    harness.setArtifactFiles({
+    const resultFor = (name: string) => ({
       "rad-delete-result.json": JSON.stringify({
         resourceType: "application",
-        name: "todo-app",
+        name,
         outcome: "failed",
         forced: false,
         output:
           'code Conflict: err the target resource is in progress state: "Updating"'
       })
     });
+    harness.setArtifactFiles(resultFor("todo-app"));
     const entry = await container!.getOrCreate("panel-a");
 
     const probe = await fetch(
@@ -2096,17 +2418,29 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       forced: false,
       detail: ""
     });
+    if (replaceEvidence) harness.setArtifactFiles(resultFor("other-app"));
 
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app",
         force: true
       })
     );
+
+    if (replaceEvidence) {
+      expect(response.status).toBe(409);
+      expect(await response.json()).toEqual({
+        error:
+          "The previous delete failure could not be verified, so this delete was not forced: The delete result does not identify the requested application."
+      });
+      expect(harness.workflowSyncs).toEqual([]);
+      expect(harness.dispatches).toEqual([]);
+      return;
+    }
 
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
@@ -2115,6 +2449,12 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       forced: true
     });
     expect(harness.dispatches[0]).toContain("force=true");
+    const digest = createHash("sha256")
+      .update(resultFor("todo-app")["rad-delete-result.json"])
+      .digest("hex");
+    expect(harness.dispatches[0]).toContain(
+      `approved_force_proof=11:${digest}`
+    );
   });
 
   // The POST must stand on its own evidence. A client that skips the probe, or
@@ -2156,14 +2496,15 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           environment,
           provider: "azure",
           status: "delete-failed",
-          deploymentId: `dep-${environment}`,
-          runUrl: "https://github.com/octo/todo/actions/runs/7"
+          deploymentId: "42",
+          runAttempt: 1,
+          runUrl: "https://github.com/octo/todo/actions/runs/42"
         })
       );
       harness.artifacts.push({
         id: 11,
         name: "rad-delete-result",
-        workflow_run: { id: 7 }
+        workflow_run: { id: 42 }
       });
       harness.setArtifactFiles(files);
       const entry = await container!.getOrCreate("panel-a");
@@ -2171,7 +2512,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       const response = await post(
         entry.baseUrl,
         "/api/delete-deployment",
-        JSON.stringify({
+        deleteBody({
           repo: "octo/todo",
           environment: "dev",
           application: "todo-app",
@@ -2235,7 +2576,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const response = await post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "octo/todo",
         environment: "dev",
         application: "todo-app",
@@ -2244,7 +2585,46 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     );
 
     expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "A delete can only be forced after a previous delete of this application failed. Run the delete normally first."
+    });
     expect(harness.dispatches).toEqual([]);
+    expect(harness.workflowSyncs).toEqual([]);
+  });
+
+  it("refuses a stale delete selection without evicting the cache or retaining the mutation lease", async () => {
+    const harness = start();
+    const entry = await container!.getOrCreate("panel-a");
+    const cached = { at: Date.now(), payload: [row("dev")] };
+    harness.cache.set("octo/todo", cached);
+
+    const target = {
+      repo: "octo/todo",
+      environment: "dev",
+      application: "todo-app"
+    };
+    const refused = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({ ...target, deploymentId: "stale" })
+    );
+
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({
+      error: "The deployment changed. Refresh the listing before trying again."
+    });
+    expect(harness.workflowSyncs).toEqual([]);
+    expect(harness.dispatches).toEqual([]);
+    expect(harness.cache.get(target.repo)).toBe(cached);
+
+    const accepted = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody(target)
+    );
+    expect(accepted.status).toBe(200);
+    expect(harness.dispatches).toHaveLength(1);
   });
 
   it("refuses an incomplete delete over a real socket", async () => {
@@ -2287,13 +2667,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       "api",
       "--method",
       "POST",
-      "/repos/octo/todo/deployments/dep-dev/statuses",
+      "/repos/octo/todo/deployments/42/statuses",
       "-f",
       "state=inactive",
       "-f",
       "description=Tracking abandoned in Radius Canvas; cloud resources were not deleted.",
       "-f",
-      "log_url=https://example.test/dev"
+      "log_url=https://github.com/octo/todo/actions/runs/42"
     ]);
     expect(harness.cache.get("octo/todo")).toBeUndefined();
   });
@@ -2440,6 +2820,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     );
     expect(listing.status).toBe(200);
     expect(await listing.json()).toEqual({
+      deleteLogin: "fixture",
       deployments: [
         {
           app: "todo-app",
@@ -2448,7 +2829,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           provider: "azure",
           status: "pending",
           deploymentId: "2",
-          runUrl: "https://github.com/octo/todo/actions/runs/2"
+          runUrl: "https://github.com/octo/todo/actions/runs/2",
+          runAttempt: 1
         },
         {
           app: "todo-app",
@@ -2457,7 +2839,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           provider: "azure",
           status: "success",
           deploymentId: "3",
-          runUrl: "https://github.com/octo/todo/actions/runs/3"
+          runUrl: "https://github.com/octo/todo/actions/runs/3",
+          runAttempt: 1
         }
       ]
     });
@@ -2825,9 +3208,10 @@ function startDeploy(
   callbacks: {
     readModelForSelection?: DeployRequestDependencies["readModelForSelection"];
     deletion?: Pick<
-      DeploymentsDependencies,
-      "runGh" | "findWorkflowRun" | "logError" | "setTimer"
-    >;
+      Awaited<ReturnType<DeploymentsDependencies["bindDelete"]>>,
+      "execute" | "discover"
+    > &
+      Pick<DeploymentsDependencies, "logError" | "scheduleDeleteLeaseRelease">;
     delivery?: Pick<
       DeploymentRuntimePorts["delivery"],
       "sendRepair" | "sendNotice"
@@ -2942,9 +3326,26 @@ function startDeploy(
 
   const routes = createTestRouteTable(
     createDeploymentsRoutes({
-      id: () => "fixture",
+      readDeleteLogin: async () => "",
+      bindDelete: async (login) => {
+        const deletion = callbacks.deletion;
+        if (login !== "fixture" || !deletion)
+          throw new Error("Unexpected deletion in the deploy harness");
+        return {
+          resolveDeployment: async (target) => ({
+            ...row(target.environment),
+            app: target.application,
+            identity: { state: "known", application: target.application },
+            runUrl: `https://github.com/${target.repo}/actions/runs/42`
+          }),
+          probeConflict: () => {
+            throw new Error("Unexpected force in the deploy harness");
+          },
+          execute: deletion.execute,
+          discover: deletion.discover
+        };
+      },
       isValidRepoSlug,
-      deleteApplicationWorkflowFiles: [],
       readInstanceEntry: (instanceId) => {
         const entry = container?.instances.get(instanceId);
         if (entry) views.refresh(instanceId, entry.state);
@@ -2971,27 +3372,23 @@ function startDeploy(
       ghOrThrow: () => Promise.resolve(""),
       resetDeploymentViewState: views.reset,
       captureDeletedDeployment: views.captureDeletion,
-      logError: (message) => {
-        throw new Error(message);
-      },
+      logError:
+        callbacks.deletion?.logError ??
+        ((message) => {
+          throw new Error(message);
+        }),
       deployListCache: createEnvironmentListingCache(),
       deployListTtlMs: 15000,
+      scheduleDeleteLeaseRelease: (release, delay) => {
+        if (!callbacks.deletion)
+          throw new Error("Unexpected deletion in the deploy harness");
+        callbacks.deletion.scheduleDeleteLeaseRelease(release, delay);
+      },
       activeDeploymentMutation: () => undefined,
       reserveDeploymentMutation: views.reserve,
       releaseDeploymentMutation: views.release,
-      deploymentStatusBlocksMutation: () => false,
       localDeploymentBlocksMutation: () => false,
-      ensureWorkflowsCurrent: () =>
-        Promise.resolve({ created: [], failed: [] }),
-      findWorkflowRun: () => Promise.resolve(null),
-      runGh: () => {
-        throw new Error("the deploy harness must not run gh");
-      },
-      probeDeleteConflict: () => {
-        throw new Error("the deploy harness must not probe delete conflicts");
-      },
       readProcessEnv: () => ({}),
-      setTimer: () => ({}),
       deployRequest,
       abandonment: {
         abandon: () => {
@@ -3002,8 +3399,7 @@ function startDeploy(
         repair: () => {
           throw new Error("the deploy harness must not repair AWS trust");
         }
-      },
-      ...callbacks.deletion
+      }
     })
   );
 
@@ -3701,14 +4097,19 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     const release = createDeferred<void>();
     startDeploy(undefined, {
       deletion: {
-        async runGh() {
+        async execute() {
           entered.resolve();
           await release.promise;
-          return { code: 0, stdout: "", stderr: "" };
+          return {
+            kind: "accepted",
+            runId: null,
+            correlationId: "dep-fixture",
+            dispatchedAt: 0
+          };
         },
-        findWorkflowRun: async () => null,
+        discover: async () => null,
         logError: () => {},
-        setTimer: () => ({})
+        scheduleDeleteLeaseRelease: (releaseLease) => releaseLease()
       }
     });
     const entry = await container!.getOrCreate("panel");
@@ -3733,7 +4134,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     const response = post(
       entry.baseUrl,
       "/api/delete-deployment",
-      JSON.stringify({
+      deleteBody({
         repo: "acme/widgets",
         environment: "dev",
         application: "widgets"
@@ -3757,9 +4158,17 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     async (discovery) => {
       const findingRun = createDeferred<void>();
       const finishDiscovery = createDeferred<void>();
-      let expire: (() => void) | undefined;
-      const dispatch = vi.fn(async () => ({ code: 0, stdout: "", stderr: "" }));
+      const dispatch = vi.fn<
+        Awaited<ReturnType<DeploymentsDependencies["bindDelete"]>>["execute"]
+      >(async () => ({
+        kind: "accepted",
+        runId: null,
+        correlationId: "dep-fixture",
+        dispatchedAt: 0
+      }));
       const logError = vi.fn();
+      const scheduleDeleteLeaseRelease =
+        vi.fn<DeploymentsDependencies["scheduleDeleteLeaseRelease"]>();
       const h = startDeploy(
         {
           async run({ entry }) {
@@ -3773,13 +4182,10 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         },
         {
           deletion: {
-            runGh: dispatch,
+            execute: dispatch,
             logError,
-            setTimer(callback) {
-              expire = callback;
-              return {};
-            },
-            async findWorkflowRun() {
+            scheduleDeleteLeaseRelease,
+            async discover() {
               findingRun.resolve();
               await finishDiscovery.promise;
               if (discovery === "throwing")
@@ -3827,7 +4233,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         const deletion = post(
           a.baseUrl,
           "/api/delete-deployment",
-          JSON.stringify({
+          deleteBody({
             ...target,
             environment: "PRODUCTION",
             application: "widgets"
@@ -3835,9 +4241,9 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         );
         await findingRun.promise;
         expect(dispatch).toHaveBeenCalledOnce();
-        expect(dispatch.mock.calls[0]).toEqual([
-          expect.arrayContaining(["environment=PRODUCTION"])
-        ]);
+        expect(dispatch.mock.calls[0]?.[0]).toMatchObject({
+          environment: "PRODUCTION"
+        });
         expect(
           await status.handler({ observationId: first.observationId })
         ).toContain("No matching");
@@ -3874,17 +4280,9 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         expect(logError).toHaveBeenCalledTimes(
           discovery === "throwing" ? 1 : 0
         );
-        const blocked = await post(
-          b.baseUrl,
-          "/api/delete-deployment",
-          JSON.stringify({
-            ...target,
-            application: "widgets"
-          })
-        );
-        expect(blocked.status).toBe(409);
-        expect(dispatch).toHaveBeenCalledOnce();
-        expire?.();
+        expect(await deploy.handler(target)).toContain("in progress");
+        expect(scheduleDeleteLeaseRelease).toHaveBeenCalledOnce();
+        scheduleDeleteLeaseRelease.mock.calls[0][0]();
         await deploy.handler(target);
         await vi.waitFor(() =>
           expect(h.runtime.owner.hasActiveWork()).toBe(false)
@@ -4075,8 +4473,8 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
   );
 
   it.each([
-    { conclusion: "future_conclusion", reads: 1, sleeps: 0 },
-    { conclusion: null, reads: 240, sleeps: 240 }
+    { conclusion: "future_conclusion", reads: 1, sleeps: [] },
+    { conclusion: null, reads: 281, sleeps: FULL_WATCH_DELAYS }
   ])(
     "cleans up completed+$conclusion once, only after dispatch, and never repairs it",
     async ({ conclusion, reads, sleeps }) => {
@@ -4169,9 +4567,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
               ])
           )
         ).toBe(true);
-        expect(harness.observationDelays).toEqual(
-          Array<number>(sleeps).fill(5000)
-        );
+        expect(harness.observationDelays).toEqual(sleeps);
         expect(observed.sleeps).toEqual([]);
         expect(notices).toEqual([state.deployError]);
         expect(state.deployNoticeState).toBe("pending");

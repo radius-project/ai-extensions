@@ -108,7 +108,11 @@ export function createDeploymentOwner<State>(ports: DeploymentOwnerPorts) {
         return null;
     }
     const previous = reservations.get(targetKey);
-    if (previous && previous.expiresAt > ports.now()) return null;
+    if (
+      previous &&
+      (previous.kind === "delete" || previous.expiresAt > ports.now())
+    )
+      return null;
     const reservation: DeploymentReservation = Object.freeze({
       target: Object.freeze({ ...target }),
       kind,

@@ -35,6 +35,9 @@ const DNS_LABEL = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const CANVAS_KEYWORD = "canvas";
 const CANVAS_LOGO = "assets/preview.png";
 const COPILOT_CLIENT_NAMESPACE = "com.github.copilot";
+// The Agent Skills spec limit that Awesome Copilot's listing gate enforces,
+// counted the way its linter does: the number of "\n"-separated segments.
+const MAX_SKILL_FILE_LINES = 500;
 
 class Failure extends Error {}
 
@@ -268,6 +271,24 @@ function requirePath(root, declared, label, type) {
   }
 }
 
+function requireSkillFileLengths(dist) {
+  for (const entry of readdirSync(resolve(dist, "skills"), {
+    withFileTypes: true
+  })) {
+    if (!entry.isDirectory()) continue;
+    const declared = `skills/${entry.name}/SKILL.md`;
+    requirePath(dist, declared, "skill instructions", "file");
+    const lines = readFileSync(resolve(dist, declared), "utf8").split(
+      "\n"
+    ).length;
+    if (lines > MAX_SKILL_FILE_LINES) {
+      fail(
+        `${declared} has ${lines} lines; Agent Skills allows at most ${MAX_SKILL_FILE_LINES}`
+      );
+    }
+  }
+}
+
 function rejectSymlinks(directory, root = directory) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = resolve(directory, entry.name);
@@ -363,6 +384,8 @@ async function main() {
   }
 
   rejectSymlinks(dist);
+  // After the symlink check, so a skill file cannot be read from outside the dist.
+  requireSkillFileLengths(dist);
   console.log(`${plugin.name}@${packageJson.version}`);
 }
 

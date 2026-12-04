@@ -373,7 +373,7 @@ describe("resource selection and release identity", () => {
     );
   });
 
-  it("allows edge from an executable RADIUS_RAD_BINARY override and warns that latest is mutable", async () => {
+  it("allows edge from an executable RADIUS_RAD_BINARY override and warns that edge is mutable", async () => {
     const cacheRoot = temporaryDirectory();
     const warn = vi.fn();
     seedCache(cacheRoot);
@@ -394,9 +394,11 @@ describe("resource selection and release identity", () => {
       }
     );
 
-    expect(contract.extension).toBe("br:biceptypes.azurecr.io/radius:latest");
+    expect(contract.extension).toBe(
+      "br:ghcr.io/radius-project/bicep-types-radius:edge"
+    );
     expect(warn).toHaveBeenCalledWith(
-      expect.stringMatching(/mutable.*latest.*may not match.*binary/iu)
+      expect.stringMatching(/mutable.*:edge.*may not match.*binary/iu)
     );
   });
 
@@ -1866,8 +1868,10 @@ describe("command boundary", () => {
     fs.writeFileSync(managedBinary, binaryContents);
     if (process.platform !== "win32") fs.chmodSync(managedBinary, 0o755);
     const stagedConfig = JSON.stringify({
-      experimentalFeaturesEnabled: { extensibility: true },
-      extensions: { radius: "br:biceptypes.azurecr.io/radius:latest" }
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
+      extensions: {
+        radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
+      }
     });
     const stagedConfigPath = path.join(staging, "bicepconfig.json");
     fs.writeFileSync(stagedConfigPath, stagedConfig);
@@ -2216,7 +2220,7 @@ describe("command boundary", () => {
     expect(configured).toBe(identity.extension);
   });
 
-  it("routes an edge override warning while staging mutable latest", async () => {
+  it("routes an edge override warning while staging mutable edge", async () => {
     const staging = stagingDirectory();
     const cacheRoot = temporaryDirectory();
     const calls: string[] = [];
@@ -2267,7 +2271,7 @@ describe("command boundary", () => {
 
     expect(status).toBe(0);
     expect(stderr).toMatch(
-      /Warning:.*edge.*mutable.*latest.*may not match.*configured Radius binary/iu
+      /Warning:.*edge.*mutable.*:edge.*may not match.*configured Radius binary/iu
     );
     expect(runRadImpl).toHaveBeenCalledExactlyOnceWith(
       process.execPath,
@@ -2286,9 +2290,9 @@ describe("command boundary", () => {
       fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
     );
     expect(stagedConfig).toEqual({
-      experimentalFeaturesEnabled: { extensibility: true },
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
       extensions: {
-        radius: "br:biceptypes.azurecr.io/radius:latest"
+        radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
       }
     });
     expect(calls).toEqual(
@@ -2683,7 +2687,7 @@ describe("command boundary", () => {
         fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
       )
     ).toEqual({
-      experimentalFeaturesEnabled: { extensibility: true },
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
       extensions: { radius: identity.extension }
     });
   });
@@ -2770,7 +2774,7 @@ describe("command boundary", () => {
         fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
       )
     ).toEqual({
-      experimentalFeaturesEnabled: { extensibility: true },
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
       extensions: { radius: identity.extension }
     });
     expect(result.stderr).toBe("");
@@ -2788,7 +2792,7 @@ describe("staged Bicep configuration", () => {
         fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
       )
     ).toEqual({
-      experimentalFeaturesEnabled: { extensibility: true },
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
       extensions: { radius: identity.extension }
     });
     const blankRoot = temporaryDirectory();
@@ -2812,9 +2816,13 @@ describe("staged Bicep configuration", () => {
       path.join(root, ".radius", "bicepconfig.json"),
       JSON.stringify({
         analyzers: { core: { enabled: false } },
-        experimentalFeaturesEnabled: { symbolicNameCodegen: true },
+        experimentalFeaturesEnabled: {
+          symbolicNameCodegen: true,
+          ociEnabled: false
+        },
         extensions: {
           radius: `  ${identity.extension}  `,
+          aws: "br:ghcr.io/radius-project/bicep-types-aws:0.61.0",
           customTypes: "./custom-types.tgz"
         }
       })
@@ -2830,10 +2838,12 @@ describe("staged Bicep configuration", () => {
       analyzers: { core: { enabled: false } },
       experimentalFeaturesEnabled: {
         symbolicNameCodegen: true,
-        extensibility: true
+        extensibility: true,
+        ociEnabled: true
       },
       extensions: {
         radius: identity.extension,
+        aws: "br:ghcr.io/radius-project/bicep-types-aws:0.61.0",
         customTypes: "./custom-types.tgz"
       }
     });
@@ -2855,7 +2865,7 @@ describe("staged Bicep configuration", () => {
         fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
       )
     ).toEqual({
-      experimentalFeaturesEnabled: { extensibility: true },
+      experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
       extensions: {
         customTypes: "./custom-types.tgz",
         radius: identity.extension
@@ -2887,6 +2897,25 @@ describe("staged Bicep configuration", () => {
     await expect(
       resolver.writeStagedBicepConfig(root, identity.extension)
     ).rejects.toThrow(/Invalid Radius staging/u);
+  });
+
+  it("preserves a compatible released ACR Radius pin without rewriting the current config", async () => {
+    const root = temporaryDirectory();
+    const staging = stagingDirectory(root);
+    const config = path.join(root, ".radius", "bicepconfig.json");
+    const original = JSON.stringify({
+      extensions: { radius: "br:biceptypes.azurecr.io/radius:0.60" }
+    });
+    fs.writeFileSync(config, original);
+
+    await resolver.writeStagedBicepConfig(staging, identity.extension);
+
+    expect(fs.readFileSync(config, "utf8")).toBe(original);
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions.radius
+    ).toBe("br:biceptypes.azurecr.io/radius:0.60");
   });
 
   it("rejects malformed config sections, aliases, and staging records", async () => {
@@ -2966,6 +2995,7 @@ describe("staged Bicep configuration", () => {
 
 describe("updating Radius-owned release pins", () => {
   const registry = "br:biceptypes.azurecr.io/radius";
+  const edge = "br:ghcr.io/radius-project/bicep-types-radius:edge";
 
   interface PinCase {
     pin: string;
@@ -2991,7 +3021,7 @@ describe("updating Radius-owned release pins", () => {
     const currentText = `${JSON.stringify(
       {
         analyzers: { core: { enabled: true } },
-        experimentalFeaturesEnabled: { extensibility: true },
+        experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
         extensions: { radius: pin, customTypes: "./custom-types.tgz" }
       },
       null,
@@ -3009,7 +3039,14 @@ describe("updating Radius-owned release pins", () => {
 
   it.each([
     ["a stable pin", `${registry}:0.59`, origin("0.59"), identity.extension],
-    ["an edge pin", `${registry}:latest`, origin("latest"), identity.extension],
+    ["an edge pin", edge, origin("edge"), identity.extension],
+    ["a legacy developer pin", `${registry}:latest`, origin("latest"), edge],
+    [
+      "a legacy edge pin",
+      `${registry}:latest`,
+      origin("latest"),
+      identity.extension
+    ],
     [
       "a prerelease pin",
       `${registry}:0.61.0-rc1`,
@@ -3017,7 +3054,7 @@ describe("updating Radius-owned release pins", () => {
       `${registry}:0.61`
     ]
   ])(
-    "moves %s the last run saved to the newer managed extension",
+    "moves %s the last run saved to the managed extension",
     async (_label, pin, originText, cli) => {
       const { staging, current, currentText } = arrange({
         pin,
@@ -3032,7 +3069,7 @@ describe("updating Radius-owned release pins", () => {
         )
       ).toEqual({
         analyzers: { core: { enabled: true } },
-        experimentalFeaturesEnabled: { extensibility: true },
+        experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
         extensions: { radius: cli, customTypes: "./custom-types.tgz" }
       });
       // The move is staged like every other file in the run. `.radius/` stays
@@ -3070,7 +3107,7 @@ describe("updating Radius-owned release pins", () => {
         )
       ).toEqual({
         analyzers: { core: { enabled: true } },
-        experimentalFeaturesEnabled: { extensibility: true },
+        experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
         extensions: { radius: cli, customTypes: "./custom-types.tgz" }
       });
       expect(fs.readFileSync(current, "utf8")).toBe(currentText);
@@ -3103,16 +3140,12 @@ describe("updating Radius-owned release pins", () => {
   });
 
   it.each([
-    [
-      "an edge pin has a different saved version",
-      `${registry}:latest`,
-      origin("0.58")
-    ],
-    ["an edge pin has no origin record", `${registry}:latest`, null],
-    ["an edge origin record is not JSON", `${registry}:latest`, "{"],
-    ["an edge origin record is not an object", `${registry}:latest`, "[]"],
-    ["an edge saved version is not a string", `${registry}:latest`, origin(59)],
-    ["an edge pin has no saved version", `${registry}:latest`, origin("")],
+    ["an edge pin has a different saved version", edge, origin("0.58")],
+    ["an edge pin has no origin record", edge, null],
+    ["an edge origin record is not JSON", edge, "{"],
+    ["an edge origin record is not an object", edge, "[]"],
+    ["an edge saved version is not a string", edge, origin(59)],
+    ["an edge pin has no saved version", edge, origin("")],
     ["the pin is a local package", "./radius.tgz", origin("")],
     [
       "the pin has an unrecognized version",
@@ -3159,19 +3192,35 @@ describe("updating Radius-owned release pins", () => {
     }
   );
 
-  // An edge CLI resolves the mutable `latest` tag. Writing it over a released
-  // pin would commit a value that names no real version.
-  it("never moves a released pin to an edge extension", async () => {
-    const { staging } = arrange({
-      pin: identity.extension,
-      origin: origin("0.60")
-    });
-
-    await expect(
-      resolver.writeStagedBicepConfig(staging, `${registry}:latest`)
-    ).rejects.toThrow(/cannot be updated automatically/u);
-    expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+  it("preserves the published ACR channel across the v0.62.1 registry switch", async () => {
+    const pin = `${registry}:0.62`;
+    const { staging, current, currentText } = arrange({ pin, origin: null });
+    await resolver.writeStagedBicepConfig(
+      staging,
+      resolver.deriveExtensionReference("v0.62.1")
+    );
+    expect(
+      JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions.radius
+    ).toBe(pin);
+    expect(fs.readFileSync(current, "utf8")).toBe(currentText);
   });
+
+  it.each([
+    [identity.extension, origin("0.60")],
+    [`${registry}:latest`, null],
+    [`${registry}:latest`, origin("edge")]
+  ])(
+    "rejects moving %s to edge without a verified legacy rolling pin",
+    async (pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
+      await expect(
+        resolver.writeStagedBicepConfig(staging, edge)
+      ).rejects.toThrow(/cannot be updated automatically/u);
+      expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    }
+  );
 });
 
 describe("staged resolved types", () => {
