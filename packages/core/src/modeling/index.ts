@@ -37,6 +37,8 @@ export {
   UNRECORDED_RUN_MESSAGE,
   changedManagedFiles,
   concurrentEditMessage,
+  discardedFilesMessage,
+  discardedStagedFiles,
   evaluateRepairAttempt,
   evaluateStagedRun,
   fingerprintCompilerOutput,
