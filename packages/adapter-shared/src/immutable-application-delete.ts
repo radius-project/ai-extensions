@@ -97,6 +97,7 @@ export async function executeImmutableApplicationDelete(input: {
     target: Target;
     identity: AdmittedApplicationDelete;
     login: string;
+    workflow: { ref: string; commit: string; id: number };
   }): Promise<void>;
   now: Dispatch["now"];
   id: Dispatch["id"];
@@ -170,7 +171,12 @@ export async function executeImmutableApplicationDelete(input: {
       await input.verifyApproval({
         target: { ...target },
         identity: { ...admitted.identity },
-        login: approvedLogin
+        login: approvedLogin,
+        workflow: {
+          ref: bundle.ref,
+          commit: bundle.commit,
+          id: bundle.workflowIds.application
+        }
       });
       if (github.login !== approvedLogin)
         throw new Error(
@@ -203,7 +209,7 @@ export async function executeImmutableApplicationDelete(input: {
       kind: "uncertain",
       correlationId: result.correlationId,
       dispatchedAt: result.dispatchedAt,
-      error: `No unique delete run matches the verified workflow and commit (${result.correlationId}). The deletion may have started; Radius did not resend it.`
+      error: `No unique delete run could be verified (${result.correlationId}). GitHub may not have listed the run yet, or the run evidence did not match. The deletion may have started; Radius did not resend it.`
     };
   return {
     kind: "accepted",

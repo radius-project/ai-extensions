@@ -177,7 +177,8 @@ describe("unregistered immutable application deletion", () => {
         runId: 12,
         runAttempt: 1
       }),
-      login: request.approvedLogin
+      login: request.approvedLogin,
+      workflow: { ref: `refs/tags/${tag}`, commit: target, id: 1 }
     });
     expect(request.github.verifyIdentity).toHaveBeenCalledTimes(2);
   });
@@ -348,7 +349,8 @@ describe("unregistered immutable application deletion", () => {
       executeImmutableApplicationDelete(request)
     ).resolves.toMatchObject({
       kind: "uncertain",
-      correlationId: "dep-one"
+      correlationId: "dep-one",
+      error: expect.stringContaining("the run evidence did not match")
     });
     expect(send).toHaveBeenCalledTimes(1);
   });
@@ -357,6 +359,7 @@ describe("unregistered immutable application deletion", () => {
     ["unique", 1, [run], "accepted"],
     ["duplicate", 2, [run, { ...run, id: 100 }], "uncertain"],
     ["incomplete page", 2, [run], "uncertain"],
+    ["run not listed yet", 0, [], "uncertain"],
     ["missing identifier", 1, [{ ...run, id: null }], "uncertain"],
     ["malformed history", 0, null, "uncertain"],
     ["not a history object", 0, null, "uncertain"]
@@ -373,8 +376,9 @@ describe("unregistered immutable application deletion", () => {
         created: `>=${new Date(400_000).toISOString()}`,
         per_page: "100"
       });
+      const history = `${root}/actions/workflows/1/runs?${search}`;
       ports.replies.set(
-        `${root}/actions/workflows/1/runs?${search}`,
+        history,
         name === "not a history object" ?
           []
         : {
@@ -387,8 +391,15 @@ describe("unregistered immutable application deletion", () => {
       ).resolves.toMatchObject(
         kind === "accepted" ?
           { kind: "accepted", runId: 99 }
-        : { kind: "uncertain", correlationId: "dep-one" }
+        : {
+            kind: "uncertain",
+            correlationId: "dep-one",
+            error: expect.stringContaining("The deletion may have started")
+          }
       );
+      expect(
+        ports.read.mock.calls.filter(([path]) => path === history)
+      ).toHaveLength(1);
       expect(send).toHaveBeenCalledTimes(1);
     }
   );

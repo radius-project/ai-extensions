@@ -54,7 +54,7 @@ describe("guarded application delete dispatch", () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it.each([null, [], { sha: 42 }, { sha: "main" }])(
+  it.each([null, [], {}, { sha: 42 }, { sha: "main" }])(
     "does not accept an invalid resolved SHA: %j",
     async (response) => {
       await expect(
