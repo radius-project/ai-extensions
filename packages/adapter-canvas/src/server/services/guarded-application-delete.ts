@@ -45,8 +45,6 @@ export async function readDeleteRepository(
   return { id, branch: default_branch };
 }
 
-export { resolveDeleteTemplateCommit } from "@radius-project/adapter-shared";
-
 export async function assertOriginalFailedDeleteRun(
   repo: string,
   runId: number,

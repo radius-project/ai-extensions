@@ -63,13 +63,16 @@ async function findVerifiedRun(
     const runs: unknown = history?.workflow_runs;
     if (!Array.isArray(runs) || history?.total_count !== runs.length)
       return null;
-    const matches = runs.filter(
-      (entry: unknown) => record(entry)?.display_title === title
-    );
-    if (matches.length !== 1) return null;
-    const id = record(matches[0])?.id;
-    if (!runId(id)) return null;
-    candidate = id;
+    for (const entry of runs as unknown[]) {
+      const run = record(entry);
+      if (!run || !runId(run.id) || typeof run.display_title !== "string")
+        return null;
+      if (run.display_title === title) {
+        if (candidate !== null) return null;
+        candidate = run.id;
+      }
+    }
+    if (candidate === null) return null;
   }
   const run = record(await read(`${base}/runs/${candidate}`));
   const repository = record(run?.repository)?.full_name;
@@ -103,8 +106,19 @@ export async function executeImmutableApplicationDelete(input: {
   id: Dispatch["id"];
   assertCurrent: Dispatch["assertCurrent"];
 }): Promise<ApplicationDeleteDispatchResult> {
-  const { target, selection, github, approvedLogin } = input;
-  if (input.force) refuseForce();
+  const {
+    github,
+    approvedLogin,
+    force,
+    awsEnabled,
+    verifyApproval,
+    now,
+    id,
+    assertCurrent
+  } = input;
+  const target = { ...input.target };
+  const selection = { ...input.selection };
+  if (force) refuseForce();
   if (!approvedLogin || approvedLogin !== github.login)
     return {
       kind: "refused",
@@ -117,14 +131,14 @@ export async function executeImmutableApplicationDelete(input: {
     };
   if (
     selection.provider !== "azure" &&
-    !(selection.provider === "aws" && input.awsEnabled)
+    !(selection.provider === "aws" && awsEnabled)
   )
     return {
       kind: "refused",
       error: "The approved deployment provider is not enabled."
     };
 
-  input.assertCurrent();
+  assertCurrent();
   await github.verifyIdentity();
   const sourceRevision = await resolveDeleteTemplateCommit((path) =>
     github.read(path)
@@ -133,14 +147,14 @@ export async function executeImmutableApplicationDelete(input: {
     {
       repo: target.repo,
       sourceRevision,
-      variant: input.awsEnabled ? "azure-aws" : "azure"
+      variant: awsEnabled ? "azure-aws" : "azure"
     },
     github
   );
   const admit = () =>
     admitApplicationDelete(target, selection, false, {
       async resolveDeployment() {
-        const row = await github.resolveDeployment(target);
+        const row = await github.resolveDeployment({ ...target });
         return row?.environment === target.environment ? row : null;
       },
       probeConflict: refuseForce
@@ -164,11 +178,11 @@ export async function executeImmutableApplicationDelete(input: {
     read: (path) => github.read(path),
     send: (args, options) => github.send(args, options),
     redact: (value) => github.redact(value),
-    now: input.now,
-    id: input.id,
-    assertCurrent: input.assertCurrent,
+    now,
+    id,
+    assertCurrent,
     async verifyApproval() {
-      await input.verifyApproval({
+      await verifyApproval({
         target: { ...target },
         identity: { ...admitted.identity },
         login: approvedLogin,

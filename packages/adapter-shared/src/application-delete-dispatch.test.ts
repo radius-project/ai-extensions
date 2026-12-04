@@ -6,6 +6,43 @@ import {
   readDispatchResponse
 } from "./application-delete-dispatch.js";
 
+type Dispatch = Parameters<typeof dispatchApprovedApplicationDelete>[0];
+
+function fixture() {
+  const send = vi.fn<Dispatch["send"]>(async (_args, options) => {
+    options.beforeExecute();
+    return { code: 0, stdout: "HTTP/2 204\n\n", stderr: "" };
+  });
+  const read = vi.fn<Dispatch["read"]>(async () => [
+    { id: 7, environment: "staging" }
+  ]);
+  const input: Dispatch = {
+    target: {
+      repo: "fixture/app",
+      application: "checkout",
+      environment: "staging"
+    },
+    identity: {
+      deploymentId: "7",
+      runId: 12,
+      runAttempt: 1,
+      runUrl: "https://github.com/fixture/app/actions/runs/12",
+      provider: "azure"
+    },
+    force: false,
+    ref: "refs/tags/verified",
+    workflowId: 1,
+    read,
+    send,
+    redact: (value) => value.replace("opaque-witness", "[redacted]"),
+    now: () => 1,
+    id: () => "one",
+    assertCurrent() {},
+    async verifyApproval() {}
+  };
+  return { input, read, send };
+}
+
 describe("delete dispatch transport", () => {
   it("uses the workflow's exact correlation title", () => {
     expect(
@@ -50,6 +87,184 @@ describe("delete dispatch transport", () => {
     "classifies dispatch acknowledgement status %s",
     (status, rejected) => {
       expect(dispatchWasRejected(status)).toBe(rejected);
+    }
+  );
+
+  it.each([
+    [
+      "accepted run",
+      'HTTP/2 200\n\n{"workflow_run_id":8}',
+      0,
+      false,
+      { kind: "accepted", runId: 8 }
+    ],
+    [
+      "no run details",
+      "HTTP/2 204\n\n",
+      0,
+      false,
+      { kind: "accepted", runId: null }
+    ],
+    [
+      "rate limited",
+      "HTTP/2 429\nRetry-After: 30\n\n",
+      1,
+      false,
+      {
+        kind: "refused",
+        error: expect.stringContaining("Wait at least 30 seconds")
+      }
+    ],
+    [
+      "invalid retry delay",
+      "HTTP/2 429\nRetry-After: -1\n\n",
+      1,
+      false,
+      {
+        kind: "refused",
+        error: expect.stringContaining("Wait before retrying")
+      }
+    ],
+    [
+      "missing retry delay",
+      "HTTP/2 429\n\n",
+      1,
+      false,
+      {
+        kind: "refused",
+        error: expect.stringContaining("Wait before retrying")
+      }
+    ],
+    [
+      "conflicting retry delays",
+      "HTTP/2 429\nRetry-After: 30\nRetry-After: 60\n\n",
+      1,
+      false,
+      {
+        kind: "refused",
+        error: expect.stringContaining("Wait before retrying")
+      }
+    ],
+    [
+      "ambiguous rate limit",
+      "HTTP/2 429\n\nHTTP/2 502\n\n",
+      1,
+      false,
+      { kind: "uncertain" }
+    ],
+    [
+      "definitive rejection",
+      "HTTP/2 403\n\n",
+      1,
+      false,
+      { kind: "refused", error: expect.stringContaining("[redacted]") }
+    ],
+    ["server failure", "HTTP/2 503\n\n", 1, false, { kind: "uncertain" }],
+    [
+      "invalid run ID",
+      'HTTP/2 200\n\n{"workflow_run_id":"8"}',
+      0,
+      false,
+      { kind: "uncertain" }
+    ],
+    [
+      "malformed JSON",
+      'HTTP/2 200\n\n{"workflow_run_id":',
+      0,
+      false,
+      { kind: "uncertain" }
+    ],
+    [
+      "timeout despite a response",
+      "HTTP/2 204\n\n",
+      0,
+      true,
+      { kind: "uncertain" }
+    ],
+    [
+      "nonzero exit despite a response",
+      "HTTP/2 204\n\n",
+      1,
+      false,
+      { kind: "uncertain" }
+    ]
+  ] as const)(
+    "classifies %s without resending",
+    async (_name, stdout, code, timedOut, expected) => {
+      const { input, send } = fixture();
+      send.mockImplementationOnce(async (_args, options) => {
+        options.beforeExecute();
+        return { stdout, code, timedOut, stderr: "opaque-witness" };
+      });
+      const result = await dispatchApprovedApplicationDelete(input);
+      expect(result).toMatchObject(expected);
+      if (result.kind === "refused")
+        expect(result.error).not.toContain("opaque-witness");
+      else
+        expect(result).toMatchObject({
+          correlationId: "dep-one",
+          dispatchedAt: 1
+        });
+      expect(send).toHaveBeenCalledOnce();
+    }
+  );
+
+  it.each([
+    { history: [{ id: 8, environment: "staging" }] },
+    { history: [{ id: 7, environment: "different" }] },
+    { history: [{ id: "7", environment: "staging" }] },
+    { history: [] },
+    { history: {} }
+  ])(
+    "refuses when newest deployment evidence is $history",
+    async ({ history }) => {
+      const { input, read, send } = fixture();
+      read.mockResolvedValueOnce(history);
+      await expect(
+        dispatchApprovedApplicationDelete(input)
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("not the newest")
+      });
+
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it("reports a lost response after send as uncertain without resending", async () => {
+    const { input, send } = fixture();
+    send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      throw new Error("Lost response");
+    });
+    await expect(
+      dispatchApprovedApplicationDelete(input)
+    ).resolves.toMatchObject({
+      kind: "uncertain",
+      correlationId: "dep-one",
+      error: expect.stringContaining("did not resend")
+    });
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each([256, 257])(
+    "enforces the workflow title limit at length %i",
+    async (length) => {
+      const { input, read, send } = fixture();
+      const overhead = applicationDeleteRunTitle(
+        { ...input.target, application: "" },
+        "dep-one"
+      ).length;
+      input.target.application = "a".repeat(length - overhead);
+      const result = dispatchApprovedApplicationDelete(input);
+      if (length === 256) {
+        await expect(result).resolves.toMatchObject({ kind: "accepted" });
+        expect(send).toHaveBeenCalledOnce();
+      } else {
+        await expect(result).rejects.toThrow("supported workflow run title");
+        expect(read).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      }
     }
   );
 

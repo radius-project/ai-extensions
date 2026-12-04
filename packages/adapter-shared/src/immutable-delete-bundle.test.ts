@@ -125,7 +125,7 @@ describe("unregistered immutable application deletion", () => {
     const verifyApproval = vi.fn(async () => {});
     const request = {
       target: { repo, application: "todo", environment: "staging" },
-      selection: deployment,
+      selection: { ...deployment },
       approvedLogin: "operator",
       force: false,
       awsEnabled: includeAws,
@@ -314,6 +314,7 @@ describe("unregistered immutable application deletion", () => {
   it("rechecks the source attempt after the authorization callback", async () => {
     const { request, send } = await execution();
     request.verifyApproval.mockImplementationOnce(async () => {
+      request.selection.runAttempt = 2;
       request.github.resolveDeployment.mockResolvedValue({
         ...deployment,
         runAttempt: 2
@@ -323,6 +324,33 @@ describe("unregistered immutable application deletion", () => {
       "approved deployment changed"
     );
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it("uses the original AWS rollout and target across identity verification", async () => {
+    const { request, send } = await execution(true);
+    request.selection.provider = "aws";
+    request.github.resolveDeployment.mockResolvedValue({
+      ...deployment,
+      provider: "aws"
+    });
+    request.github.verifyIdentity.mockImplementationOnce(async () => {
+      request.awsEnabled = false;
+      request.target.repo = "fixture/other";
+      request.target.environment = "another";
+    });
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "accepted",
+      runId: 99
+    });
+    expect(send.mock.calls[0][0]).toContain(
+      `${root}/actions/workflows/1/dispatches`
+    );
+    expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
+      ref: `refs/tags/${immutableDeleteBundleTag(source, "azure-aws")}`,
+      inputs: { environment: "staging", approved_provider: "aws" }
+    });
   });
 
   it("retains correlation and does not resend when the run evidence is unreadable", async () => {
@@ -339,9 +367,13 @@ describe("unregistered immutable application deletion", () => {
   });
 
   it.each([
+    { id: 100 },
+    { event: "push" },
     { head_sha: source },
     { workflow_id: 2 },
-    { display_title: "another request" }
+    { display_title: "another request" },
+    { repository: undefined },
+    { repository: { full_name: "fixture/other" } }
   ])("does not accept unrelated run evidence (%j)", async (change) => {
     const { request, ports, send } = await execution();
     ports.replies.set(runPath, { ...run, ...change });
@@ -355,52 +387,70 @@ describe("unregistered immutable application deletion", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    ["unique", 1, [run], "accepted"],
-    ["duplicate", 2, [run, { ...run, id: 100 }], "uncertain"],
-    ["incomplete page", 2, [run], "uncertain"],
-    ["run not listed yet", 0, [], "uncertain"],
-    ["missing identifier", 1, [{ ...run, id: null }], "uncertain"],
-    ["malformed history", 0, null, "uncertain"],
-    ["not a history object", 0, null, "uncertain"]
-  ] as const)(
-    "reconciles an indeterminate send only with unique exact evidence (%s)",
-    async (name, count, runs, kind) => {
-      const { request, ports, send } = await execution();
-      send.mockImplementationOnce(async (_args, options) => {
-        options.beforeExecute();
-        throw new Error("lost response");
-      });
-      const search = new URLSearchParams({
-        event: "workflow_dispatch",
-        created: `>=${new Date(400_000).toISOString()}`,
-        per_page: "100"
-      });
-      const history = `${root}/actions/workflows/1/runs?${search}`;
-      ports.replies.set(
-        history,
-        name === "not a history object" ?
-          []
-        : {
-            total_count: count,
-            workflow_runs: runs
-          }
+  describe.each(["lost response", "HTTP 204"] as const)(
+    "%s",
+    (acknowledgement) => {
+      it.each([
+        ["unique", 1, [run], "accepted"],
+        ["unique with mismatched details", 1, [run], "uncertain"],
+        ["duplicate", 2, [run, { ...run, id: 100 }], "uncertain"],
+        ["incomplete page", 2, [run], "uncertain"],
+        ["run not listed yet", 0, [], "uncertain"],
+        ["missing identifier", 1, [{ ...run, id: null }], "uncertain"],
+        ["mixed valid and malformed", 2, [run, { id: 100 }], "uncertain"],
+        ["mixed valid and null", 2, [run, null], "uncertain"],
+        [
+          "invalid nonmatching identifier",
+          2,
+          [run, { id: "100", display_title: "other" }],
+          "uncertain"
+        ],
+        ["malformed history", 0, null, "uncertain"],
+        ["not a history object", 0, null, "uncertain"]
+      ] as const)(
+        "reconciles an indeterminate send only with unique exact evidence (%s)",
+        async (name, count, runs, kind) => {
+          const { request, ports, send } = await execution();
+          if (name === "unique with mismatched details")
+            ports.replies.set(runPath, { ...run, head_sha: source });
+          send.mockImplementationOnce(async (_args, options) => {
+            options.beforeExecute();
+            if (acknowledgement === "lost response")
+              throw new Error("lost response");
+            return { code: 0, stdout: "HTTP/2 204\n\n", stderr: "" };
+          });
+          const search = new URLSearchParams({
+            event: "workflow_dispatch",
+            created: `>=${new Date(400_000).toISOString()}`,
+            per_page: "100"
+          });
+          const history = `${root}/actions/workflows/1/runs?${search}`;
+          ports.replies.set(
+            history,
+            name === "not a history object" ?
+              []
+            : {
+                total_count: count,
+                workflow_runs: runs
+              }
+          );
+          await expect(
+            executeImmutableApplicationDelete(request)
+          ).resolves.toMatchObject(
+            kind === "accepted" ?
+              { kind: "accepted", runId: 99 }
+            : {
+                kind: "uncertain",
+                correlationId: "dep-one",
+                error: expect.stringContaining("The deletion may have started")
+              }
+          );
+          expect(
+            ports.read.mock.calls.filter(([path]) => path === history)
+          ).toHaveLength(1);
+          expect(send).toHaveBeenCalledTimes(1);
+        }
       );
-      await expect(
-        executeImmutableApplicationDelete(request)
-      ).resolves.toMatchObject(
-        kind === "accepted" ?
-          { kind: "accepted", runId: 99 }
-        : {
-            kind: "uncertain",
-            correlationId: "dep-one",
-            error: expect.stringContaining("The deletion may have started")
-          }
-      );
-      expect(
-        ports.read.mock.calls.filter(([path]) => path === history)
-      ).toHaveLength(1);
-      expect(send).toHaveBeenCalledTimes(1);
     }
   );
 });
