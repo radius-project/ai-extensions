@@ -81,6 +81,15 @@ import { createUnconfirmedMonitor } from "../../support/server/unconfirmed-monit
 import { createDeferred } from "../../support/browser/fakes.js";
 import { createWorkflowObservationScope } from "../../../src/server/services/workflow-observation-scope.js";
 import { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
+import {
+  approved as deleteFixtureApproval,
+  fixture as withDeleteFixture,
+  login as deleteFixtureLogin,
+  ok as deleteFixtureResponse,
+  proof as deleteFixtureProof,
+  row as deleteFixtureRow,
+  target as deleteFixtureTarget
+} from "../../support/server/application-delete-fixture.js";
 import { createProductionDeploymentRuntime } from "../../../src/runtime/production-deployment.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
@@ -576,6 +585,88 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     }
     expect(harness.dispatches).toEqual([]);
   });
+
+  it.each(["accepted", "unconfirmed"] as const)(
+    "forwards fresh force proof through the real loopback binding when dispatch is %s",
+    async (outcome) => {
+      await withDeleteFixture(async ({ ports, run }) => {
+        ports.resolveDeploymentWith = () => async () => ({
+          ...deleteFixtureRow,
+          status: "delete-failed"
+        });
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        const sent = vi.fn();
+        run.mockImplementation(async (args, options) => {
+          if (args.includes("POST")) {
+            options?.beforeExecute?.();
+            expect(args).toContain(
+              `/repos/${deleteFixtureTarget.repo}/actions/workflows/21/dispatches`
+            );
+            sent(JSON.parse(options?.stdin ?? ""));
+            if (outcome === "unconfirmed") throw new Error("Lost response");
+            return {
+              code: 0,
+              stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+              stderr: ""
+            };
+          }
+          if (args[1]?.includes("/runs?"))
+            return deleteFixtureResponse([{ workflow_runs: [] }]);
+          return read(args, options);
+        });
+        start({
+          bindDelete: createApplicationDeleteBinding(ports),
+          readDeleteLogin: ports.readDeleteLogin
+        });
+        const entry = await container!.getOrCreate("panel-a");
+        const body = deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: deleteFixtureLogin,
+          force: true
+        });
+        const response = await post(
+          entry.baseUrl,
+          "/api/delete-deployment",
+          body
+        );
+        if (outcome === "accepted") {
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual({
+            success: true,
+            forced: true,
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+          });
+        } else {
+          expect(response.status).toBe(504);
+          expect(await response.json()).toMatchObject({
+            dispatch: "unconfirmed",
+            error: expect.stringContaining("did not resend")
+          });
+          const repeated = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            body
+          );
+          expect(repeated.status).toBe(409);
+          expect(await repeated.json()).toMatchObject({
+            error: expect.stringContaining(
+              `A delete operation for ${deleteFixtureTarget.repo} in environment ${deleteFixtureTarget.environment} is already in progress.`
+            )
+          });
+        }
+        expect(sent).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            inputs: expect.objectContaining({
+              force: true,
+              approved_force_proof: `${deleteFixtureProof.artifactId}:${deleteFixtureProof.digest}`
+            })
+          })
+        );
+      });
+    }
+  );
 
   it("keeps healthy environments visible over HTTP when peers are incomplete or unreadable", async () => {
     const cleanupSelection = {

@@ -2,6 +2,7 @@ import {
   DELETE_APP_DISPATCHER_FILE,
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
+  DELETE_RADIUS_REF,
   RADIUS_WORKFLOW_DIR,
   RADIUS_WORKFLOW_REPO
 } from "@radius-project/core";
@@ -12,6 +13,24 @@ const sha = /^[0-9a-f]{40}$/u;
 const workflowDir = ".github/workflows";
 const releaseTag = /^radius-delete-workflows-[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/u;
 const canonicalEnvironment = "radius-delete-bundle-default";
+
+export async function resolveDeleteTemplateCommit(
+  read: (path: string) => Promise<unknown>,
+  ref = DELETE_RADIUS_REF
+): Promise<string> {
+  if (sha.test(ref)) return ref;
+  const value = await read(
+    `/repos/${RADIUS_WORKFLOW_REPO}/commits/${encodeURIComponent(ref)}`
+  );
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error("GitHub returned invalid application deletion evidence.");
+  const commit = "sha" in value ? value.sha : undefined;
+  if (typeof commit !== "string" || !sha.test(commit))
+    throw new Error(
+      "Could not resolve the trusted Radius delete templates to a commit."
+    );
+  return commit;
+}
 
 type BundleVariant = "azure" | "azure-aws";
 type RevisionPorts = {

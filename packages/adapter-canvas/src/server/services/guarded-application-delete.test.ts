@@ -4,8 +4,7 @@ import {
   assertOriginalFailedDeleteRun,
   createSelectedDeleteGitHub,
   executeGuardedApplicationDelete,
-  readDeleteRepository,
-  resolveDeleteTemplateCommit
+  readDeleteRepository
 } from "./guarded-application-delete.js";
 
 const repo = "octo/todo";
@@ -46,35 +45,6 @@ function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
 }
 
 describe("guarded application delete dispatch", () => {
-  it("uses a pinned template commit without a network lookup", async () => {
-    const read = vi.fn(async () => {
-      throw new Error("Unexpected lookup");
-    });
-    await expect(resolveDeleteTemplateCommit(read, sha)).resolves.toBe(sha);
-    expect(read).not.toHaveBeenCalled();
-  });
-
-  it.each([null, [], { sha: 42 }, { sha: "main" }])(
-    "does not accept an invalid resolved SHA: %j",
-    async (response) => {
-      await expect(
-        resolveDeleteTemplateCommit(async () => response, "release/current")
-      ).rejects.toThrow(
-        /invalid application deletion evidence|could not resolve/i
-      );
-    }
-  );
-
-  it("resolves a template ref to an exact commit", async () => {
-    const read = vi.fn(async () => ({ sha }));
-    await expect(
-      resolveDeleteTemplateCommit(read, "release/current")
-    ).resolves.toBe(sha);
-    expect(read).toHaveBeenCalledExactlyOnceWith(
-      "/repos/radius-project/ai-extensions/commits/release%2Fcurrent"
-    );
-  });
-
   it.each([
     ["missing pages", [], "run history"],
     ["missing runs", [{}], "history page"],
@@ -163,6 +133,34 @@ describe("guarded application delete dispatch", () => {
     ).rejects.toThrow("cannot be identified uniquely");
   });
 
+  it("does not attach an unrelated run while waiting for the dispatched run", async () => {
+    const github = createSelectedDeleteGitHub(
+      selectedExecutor(async () => ({
+        code: 0,
+        stdout: JSON.stringify([
+          { workflow_runs: [{ id: 8, display_title: "other-request" }] }
+        ]),
+        stderr: ""
+      }))
+    );
+    await expect(
+      github.discover(repo, "current-request", 1800000000000)
+    ).resolves.toBeNull();
+  });
+
+  it("does not treat malformed run history as an empty result", async () => {
+    const github = createSelectedDeleteGitHub(
+      selectedExecutor(async () => ({
+        code: 0,
+        stdout: "[null]",
+        stderr: ""
+      }))
+    );
+    await expect(
+      github.discover(repo, "current-request", 1800000000000)
+    ).rejects.toThrow("invalid application deletion evidence");
+  });
+
   it("accepts force evidence tied to the original terminal failure", async () => {
     await expect(
       assertOriginalFailedDeleteRun(repo, 8, async () => ({
@@ -226,22 +224,9 @@ describe("guarded application delete dispatch", () => {
     "invalid digest",
     "unsupported provider",
     "disabled provider",
-    "long run title",
-    "malformed history",
-    "accepted without details",
-    "definitive rejection",
-    "rate limited",
-    "rate limited invalid delay",
-    "rate limited no delay",
-    "ambiguous rate limit",
-    "server failure",
-    "invalid run details",
-    "malformed run details",
-    "lost response",
-    "uncertain",
     "before execution",
     "approval revoked before dispatch",
-    "newer record",
+    "immutable workflow file disappeared",
     "rollout",
     "rollout installs missing workflows",
     "rollout updated dispatcher still registering",
@@ -259,39 +244,17 @@ describe("guarded application delete dispatch", () => {
     const writes: string[] = [];
     const sleep = vi.fn(async (_delay: number) => {});
     const post = vi.fn(async () => {
-      if (outcome === "lost response") throw new Error("Connection dropped");
-      const responses = {
-        accepted: [200, '{"workflow_run_id":8}'],
-        "ordinary delete": [200, '{"workflow_run_id":8}'],
-        "accepted without details": [204, ""],
-        "definitive rejection": [403, '{"message":"Forbidden"}'],
-        "rollout updated dispatcher still registering": [
-          422,
-          '{"message":"Unexpected inputs provided: [approved_force_proof]"}'
-        ],
-        "rate limited": [429, '{"message":"Rate limited"}'],
-        "rate limited invalid delay": [429, '{"message":"Rate limited"}'],
-        "rate limited no delay": [429, '{"message":"Rate limited"}'],
-        "ambiguous rate limit": [429, "HTTP/2 502\r\n\r\n"],
-        "server failure": [503, '{"message":"Unavailable"}'],
-        "invalid run details": [200, '{"workflow_run_id":"8"}'],
-        "malformed run details": [200, '{"workflow_run_id":']
-      } as const;
-      if (!(outcome in responses))
-        return { code: 1, stdout: "", stderr: "timed out", timedOut: true };
-      const statusAndBody = Object.entries(responses).find(
-        ([name]) => name === outcome
-      )?.[1];
-      if (!statusAndBody) throw new Error(`Unexpected outcome: ${outcome}`);
-      const [status, body] = statusAndBody;
-      const retry =
-        outcome === "rate limited" ? "Retry-After: 30\r\n"
-        : outcome === "rate limited invalid delay" ? "Retry-After: -1\r\n"
-        : "";
+      if (outcome === "rollout updated dispatcher still registering")
+        return {
+          code: 1,
+          stdout:
+            'HTTP/2 422\n\n{"message":"Unexpected inputs provided: [approved_force_proof]"}',
+          stderr: ""
+        };
       return {
-        code: status >= 400 ? 1 : 0,
-        stdout: `HTTP/2.0 ${status}\r\nContent-Type: application/json\r\n${retry}\r\n${body}`,
-        stderr: status === 403 ? "workflow scope required" : ""
+        code: 0,
+        stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+        stderr: ""
       };
     });
     const run: SelectedGhExecutor["run"] = async (args, options) => {
@@ -398,12 +361,15 @@ describe("guarded application delete dispatch", () => {
         ],
         [
           `/repos/${repo}/deployments?environment=dev&per_page=1`,
-          outcome === "malformed history" ?
-            {}
-          : [{ id: outcome === "newer record" ? 43 : 42, environment: "dev" }]
+          [{ id: 42, environment: "dev" }]
         ]
       ] as [string, unknown][]);
       if (installs && route?.endsWith("?ref=main"))
+        return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+      if (
+        outcome === "immutable workflow file disappeared" &&
+        route === `/repos/${repo}/contents/${workflowPath}?ref=${sha}`
+      )
         return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       if (!route || !read.has(route))
         throw new Error(`Unexpected read: ${route}`);
@@ -413,7 +379,7 @@ describe("guarded application delete dispatch", () => {
     const input = {
       target: {
         repo,
-        application: outcome === "long run title" ? "a".repeat(250) : "todo",
+        application: "todo",
         environment: "dev"
       },
       identity: {
@@ -451,14 +417,12 @@ describe("guarded application delete dispatch", () => {
         "invalid artifact id",
         "invalid digest",
         "unsupported provider",
-        "disabled provider",
-        "long run title"
+        "disabled provider"
       ].includes(outcome)
     ) {
       await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
         outcome === "unsupported provider" ? "supported provider"
         : outcome === "disabled provider" ? "not enabled"
-        : outcome === "long run title" ? "workflow run title"
         : /force|artifact/i
       );
       expect(post).not.toHaveBeenCalled();
@@ -472,30 +436,12 @@ describe("guarded application delete dispatch", () => {
         )
       );
       expect(post).not.toHaveBeenCalled();
-    } else if (outcome === "newer record" || outcome === "malformed history") {
-      await expect(
-        executeGuardedApplicationDelete(input)
-      ).resolves.toMatchObject({
-        kind: "refused",
-        error: expect.stringContaining("newest")
-      });
+    } else if (outcome === "immutable workflow file disappeared") {
+      await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
+        /delete-application\.yml/
+      );
+      expect(writes).toEqual([]);
       expect(post).not.toHaveBeenCalled();
-    } else if (
-      outcome === "rate limited" ||
-      outcome === "rate limited invalid delay" ||
-      outcome === "rate limited no delay"
-    ) {
-      await expect(
-        executeGuardedApplicationDelete(input)
-      ).resolves.toMatchObject({
-        kind: "refused",
-        error: expect.stringContaining(
-          outcome === "rate limited" ?
-            "Wait at least 30 seconds"
-          : "Wait before retrying"
-        )
-      });
-      expect(post).toHaveBeenCalledOnce();
     } else if (
       outcome === "rollout inactive dispatcher" ||
       outcome === "rollout cannot write the dispatcher" ||
@@ -521,14 +467,6 @@ describe("guarded application delete dispatch", () => {
       expect(writes).toEqual([dispatcher]);
       expect(sleep).toHaveBeenCalledExactlyOnceWith(3000);
       expect(post).toHaveBeenCalledOnce();
-    } else if (outcome === "definitive rejection") {
-      await expect(
-        executeGuardedApplicationDelete(input)
-      ).resolves.toMatchObject({
-        kind: "refused",
-        error: expect.stringContaining("workflow scope required")
-      });
-      expect(post).toHaveBeenCalledOnce();
     } else if (outcome === "rollout branch changed") {
       await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
         "Could not verify the synchronized"
@@ -538,11 +476,8 @@ describe("guarded application delete dispatch", () => {
       await expect(
         executeGuardedApplicationDelete(input)
       ).resolves.toMatchObject({
-        ...(outcome === "accepted" || outcome === "ordinary delete" ?
-          { kind: "accepted", runId: 8 }
-        : outcome === "accepted without details" ?
-          { kind: "accepted", runId: null }
-        : { kind: "uncertain" })
+        kind: "accepted",
+        runId: 8
       });
       expect(post).toHaveBeenCalledOnce();
     }

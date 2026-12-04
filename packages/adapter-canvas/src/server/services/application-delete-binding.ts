@@ -1,6 +1,7 @@
 import {
   applicationDeleteRunTitle,
   createDeploymentObservationBindings,
+  resolveDeleteTemplateCommit,
   type createDeploymentLookup,
   type createDeploymentRepository
 } from "@radius-project/adapter-shared";
@@ -18,8 +19,7 @@ import { probeDeleteConflict } from "./delete-conflict.js";
 import {
   assertOriginalFailedDeleteRun,
   createSelectedDeleteGitHub,
-  executeGuardedApplicationDelete,
-  resolveDeleteTemplateCommit
+  executeGuardedApplicationDelete
 } from "./guarded-application-delete.js";
 import { createWorkflowObservationScope } from "./workflow-observation-scope.js";
 
