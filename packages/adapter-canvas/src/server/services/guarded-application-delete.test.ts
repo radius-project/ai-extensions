@@ -163,6 +163,34 @@ describe("guarded application delete dispatch", () => {
     ).rejects.toThrow("cannot be identified uniquely");
   });
 
+  it("does not attach an unrelated run while waiting for the dispatched run", async () => {
+    const github = createSelectedDeleteGitHub(
+      selectedExecutor(async () => ({
+        code: 0,
+        stdout: JSON.stringify([
+          { workflow_runs: [{ id: 8, display_title: "other-request" }] }
+        ]),
+        stderr: ""
+      }))
+    );
+    await expect(
+      github.discover(repo, "current-request", 1800000000000)
+    ).resolves.toBeNull();
+  });
+
+  it("does not treat malformed run history as an empty result", async () => {
+    const github = createSelectedDeleteGitHub(
+      selectedExecutor(async () => ({
+        code: 0,
+        stdout: "[null]",
+        stderr: ""
+      }))
+    );
+    await expect(
+      github.discover(repo, "current-request", 1800000000000)
+    ).rejects.toThrow("invalid application deletion evidence");
+  });
+
   it("accepts force evidence tied to the original terminal failure", async () => {
     await expect(
       assertOriginalFailedDeleteRun(repo, 8, async () => ({
@@ -241,6 +269,7 @@ describe("guarded application delete dispatch", () => {
     "uncertain",
     "before execution",
     "approval revoked before dispatch",
+    "immutable workflow file disappeared",
     "newer record",
     "rollout",
     "rollout installs missing workflows",
@@ -405,6 +434,11 @@ describe("guarded application delete dispatch", () => {
       ] as [string, unknown][]);
       if (installs && route?.endsWith("?ref=main"))
         return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+      if (
+        outcome === "immutable workflow file disappeared" &&
+        route === `/repos/${repo}/contents/${workflowPath}?ref=${sha}`
+      )
+        return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       if (!route || !read.has(route))
         throw new Error(`Unexpected read: ${route}`);
       return { code: 0, stdout: JSON.stringify(read.get(route)), stderr: "" };
@@ -471,6 +505,12 @@ describe("guarded application delete dispatch", () => {
           "confirmed force proof changed"
         )
       );
+      expect(post).not.toHaveBeenCalled();
+    } else if (outcome === "immutable workflow file disappeared") {
+      await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
+        /delete-application\.yml/
+      );
+      expect(writes).toEqual([]);
       expect(post).not.toHaveBeenCalled();
     } else if (outcome === "newer record" || outcome === "malformed history") {
       await expect(

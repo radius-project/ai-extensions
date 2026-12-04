@@ -125,6 +125,7 @@ export {
 export {
   matchesApplicationDeleteWorkflow,
   resolveApplicationDeleteRevision,
+  resolveDeleteTemplateCommit,
   renderImmutableDeleteBundle,
   resolveImmutableDeleteBundle,
   immutableDeleteBundleTag,
@@ -138,6 +139,9 @@ export {
 } from "./delete-workflow-templates.js";
 export {
   applicationDeleteRunTitle,
+  dispatchApprovedApplicationDelete,
   dispatchWasRejected,
-  readDispatchResponse
+  readDispatchResponse,
+  type ApplicationDeleteDispatchResult
 } from "./application-delete-dispatch.js";
+export { executeImmutableApplicationDelete } from "./immutable-application-delete.js";

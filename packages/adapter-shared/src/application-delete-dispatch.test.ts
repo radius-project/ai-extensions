@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applicationDeleteRunTitle,
+  dispatchApprovedApplicationDelete,
   dispatchWasRejected,
   readDispatchResponse
 } from "./application-delete-dispatch.js";
@@ -49,6 +50,43 @@ describe("delete dispatch transport", () => {
     "classifies dispatch acknowledgement status %s",
     (status, rejected) => {
       expect(dispatchWasRejected(status)).toBe(rejected);
+    }
+  );
+
+  it.each([
+    [true, [], "no verifiable conflict artifact"],
+    [false, [null], "invalid application deletion evidence"]
+  ] as const)(
+    "does not send with insufficient dispatch evidence (force=%s)",
+    async (force, history, expected) => {
+      const send = vi.fn();
+      await expect(
+        dispatchApprovedApplicationDelete({
+          target: {
+            repo: "fixture/app",
+            application: "checkout",
+            environment: "staging"
+          },
+          identity: {
+            deploymentId: "7",
+            runId: 12,
+            runAttempt: 1,
+            runUrl: "https://github.com/fixture/app/actions/runs/12",
+            provider: "azure"
+          },
+          force,
+          ref: "refs/tags/verified",
+          workflowId: 1,
+          read: async () => history,
+          send,
+          redact: (value) => value,
+          now: () => 1,
+          id: () => "one",
+          assertCurrent() {},
+          async verifyApproval() {}
+        })
+      ).rejects.toThrow(expected);
+      expect(send).not.toHaveBeenCalled();
     }
   );
 });

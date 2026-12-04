@@ -13,6 +13,7 @@ import {
   verifyDeleteBundleDraft
 } from "./application-delete-revision.js";
 import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
+import { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
 
 const repo = "octo/todo";
 const root = `/repos/${repo}`;
@@ -80,6 +81,318 @@ async function fixture(includeAws = false) {
   const readRelease = vi.fn(async (path: string) => replies.get(path) ?? null);
   return { replies, workflows, read, readRelease, file };
 }
+
+describe("unregistered immutable application deletion", () => {
+  const runPath = `${root}/actions/runs/99`;
+  const title = "Radius - Delete staging [radius:v1 app=todo] dep-one";
+  const run = {
+    id: 99,
+    display_title: title,
+    workflow_id: 1,
+    head_sha: target,
+    event: "workflow_dispatch",
+    repository: { full_name: repo }
+  };
+  const deployment = {
+    app: "todo",
+    environment: "staging",
+    provider: "azure",
+    status: "deployed",
+    deploymentId: "7",
+    runUrl: `https://github.com/${repo}/actions/runs/12`,
+    runAttempt: 1,
+    identity: { state: "known", application: "todo" } as const
+  };
+
+  async function execution(includeAws = false) {
+    const ports = await fixture(includeAws);
+    ports.replies.set(`${root}/deployments?environment=staging&per_page=1`, [
+      { id: 7, environment: "staging" }
+    ]);
+    ports.replies.set(runPath, run);
+    const send = vi.fn<
+      Parameters<typeof executeImmutableApplicationDelete>[0]["github"]["send"]
+    >(async (_args, options) => {
+      options.beforeExecute();
+      return {
+        code: 0,
+        stdout: 'HTTP/2 200\n\n{"workflow_run_id":99}',
+        stderr: ""
+      };
+    });
+    const verifyIdentity = vi.fn(async () => {});
+    const assertCurrent = vi.fn();
+    const verifyApproval = vi.fn(async () => {});
+    const request = {
+      target: { repo, application: "todo", environment: "staging" },
+      selection: deployment,
+      approvedLogin: "operator",
+      force: false,
+      awsEnabled: includeAws,
+      github: {
+        login: "operator",
+        ...ports,
+        read(path: string) {
+          if (path.startsWith("/repos/radius-project/ai-extensions/commits/"))
+            return Promise.resolve({ sha: source });
+          return ports.read(path);
+        },
+        verifyIdentity,
+        resolveDeployment: vi.fn(async () => deployment),
+        send,
+        redact: (value: string) => value
+      },
+      verifyApproval,
+      assertCurrent,
+      now: () => 1_000_000,
+      id: () => "one"
+    };
+    return { request, ports, send };
+  }
+
+  it("uses the verified workflow and tag and corroborates the exact returned run", async () => {
+    const { request, send } = await execution();
+    await expect(executeImmutableApplicationDelete(request)).resolves.toEqual({
+      kind: "accepted",
+      runId: 99,
+      dispatchedAt: 1_000_000,
+      correlationId: "dep-one"
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0]).toContain(
+      `${root}/actions/workflows/1/dispatches`
+    );
+    expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
+      ref: `refs/tags/${tag}`,
+      inputs: {
+        force: false,
+        approved_deployment_id: "7",
+        approved_run_id: "12"
+      }
+    });
+    expect(request.verifyApproval).toHaveBeenCalledWith({
+      target: request.target,
+      identity: expect.objectContaining({
+        deploymentId: "7",
+        runId: 12,
+        runAttempt: 1
+      }),
+      login: request.approvedLogin
+    });
+    expect(request.github.verifyIdentity).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    { approvedLogin: "other" },
+    { selection: { ...deployment, deploymentId: "" } },
+    { selection: { ...deployment, provider: "aws" } },
+    { selection: { ...deployment, runAttempt: 2 } }
+  ])("refuses an unsafe request before dispatch (%j)", async (change) => {
+    const { request, send } = await execution();
+    await expect(
+      executeImmutableApplicationDelete({ ...request, ...change })
+    ).resolves.toMatchObject({
+      kind: "refused"
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("rejects force without reading evidence or sending", async () => {
+    const { request, send } = await execution();
+    await expect(
+      executeImmutableApplicationDelete({ ...request, force: true })
+    ).rejects.toThrow("Force deletion is not supported");
+    expect(request.github.verifyIdentity).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("uses the combined bundle for an admitted AWS deployment", async () => {
+    const { request, send } = await execution(true);
+    const aws = { ...deployment, provider: "aws" };
+    request.github.resolveDeployment.mockResolvedValue(aws);
+    await expect(
+      executeImmutableApplicationDelete({ ...request, selection: aws })
+    ).resolves.toMatchObject({ kind: "accepted", runId: 99 });
+    expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
+      ref: `refs/tags/${immutableDeleteBundleTag(source, "azure-aws")}`,
+      inputs: { approved_provider: "aws" }
+    });
+  });
+
+  it("refuses an unavailable selection without attempting dispatch", async () => {
+    const { request, send } = await execution();
+    request.github.resolveDeployment.mockRejectedValue(new Error("offline"));
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "refused",
+      error: expect.stringContaining("state-unreadable")
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("refuses evidence from another environment", async () => {
+    const { request, send } = await execution();
+    request.github.resolveDeployment.mockResolvedValue({
+      ...deployment,
+      environment: "other"
+    });
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "refused",
+      error: expect.stringContaining("deployment changed")
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("does not accept an account change during the authorization recheck", async () => {
+    const { request, send } = await execution();
+    request.verifyApproval.mockImplementationOnce(async () => {
+      request.github.login = "other";
+    });
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "account does not match"
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("returns a definitive dispatch refusal without checking for a run", async () => {
+    const { request, ports, send } = await execution();
+    send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      return { code: 1, stdout: "HTTP/2 403\n\n", stderr: "forbidden" };
+    });
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "refused",
+      error: expect.stringContaining("HTTP 403")
+    });
+    expect(ports.read).not.toHaveBeenCalledWith(runPath);
+  });
+
+  it.each([
+    [undefined, "missing or inaccessible"],
+    [
+      { tag_name: tag, draft: false, immutable: false },
+      "published and immutable"
+    ]
+  ])(
+    "does not fall back when bundle evidence is missing or invalid (%j)",
+    async (release, message) => {
+      const { request, ports, send } = await execution();
+      ports.replies.set(releasePath, release);
+      await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+        message
+      );
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it("preserves pre-send cancellation even when authorization already passed", async () => {
+    const { request, send } = await execution();
+    const sent = vi.fn();
+    request.assertCurrent
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {})
+      .mockImplementation(() => {
+        throw new Error("cancelled");
+      });
+    send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      sent();
+      throw new Error("unexpected send");
+    });
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "cancelled"
+    );
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the source attempt after the authorization callback", async () => {
+    const { request, send } = await execution();
+    request.verifyApproval.mockImplementationOnce(async () => {
+      request.github.resolveDeployment.mockResolvedValue({
+        ...deployment,
+        runAttempt: 2
+      });
+    });
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "approved deployment changed"
+    );
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("retains correlation and does not resend when the run evidence is unreadable", async () => {
+    const { request, ports, send } = await execution();
+    ports.replies.delete(runPath);
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "uncertain",
+      correlationId: "dep-one",
+      error: expect.stringContaining("Could not read the GitHub run evidence")
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { head_sha: source },
+    { workflow_id: 2 },
+    { display_title: "another request" }
+  ])("does not accept unrelated run evidence (%j)", async (change) => {
+    const { request, ports, send } = await execution();
+    ports.replies.set(runPath, { ...run, ...change });
+    await expect(
+      executeImmutableApplicationDelete(request)
+    ).resolves.toMatchObject({
+      kind: "uncertain",
+      correlationId: "dep-one"
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["unique", 1, [run], "accepted"],
+    ["duplicate", 2, [run, { ...run, id: 100 }], "uncertain"],
+    ["incomplete page", 2, [run], "uncertain"],
+    ["missing identifier", 1, [{ ...run, id: null }], "uncertain"],
+    ["malformed history", 0, null, "uncertain"],
+    ["not a history object", 0, null, "uncertain"]
+  ] as const)(
+    "reconciles an indeterminate send only with unique exact evidence (%s)",
+    async (name, count, runs, kind) => {
+      const { request, ports, send } = await execution();
+      send.mockImplementationOnce(async (_args, options) => {
+        options.beforeExecute();
+        throw new Error("lost response");
+      });
+      const search = new URLSearchParams({
+        event: "workflow_dispatch",
+        created: `>=${new Date(400_000).toISOString()}`,
+        per_page: "100"
+      });
+      ports.replies.set(
+        `${root}/actions/workflows/1/runs?${search}`,
+        name === "not a history object" ?
+          []
+        : {
+            total_count: count,
+            workflow_runs: runs
+          }
+      );
+      await expect(
+        executeImmutableApplicationDelete(request)
+      ).resolves.toMatchObject(
+        kind === "accepted" ?
+          { kind: "accepted", runId: 99 }
+        : { kind: "uncertain", correlationId: "dep-one" }
+      );
+      expect(send).toHaveBeenCalledTimes(1);
+    }
+  );
+});
 
 describe("immutable delete bundle draft", () => {
   const releaseId = "42";
