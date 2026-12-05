@@ -1271,6 +1271,13 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       throw new Error(
         `The deploy's token refresh couldn't be measured: ${tokenGap ?? "the deploy stage didn't run."}`
       );
+    // The measured gap goes in the job log and on this stage whether it
+    // passes or fails, so every run records the late write's real time.
+    console.info(tokenGap.report);
+    await testInfo.attach("token-refresh.txt", {
+      body: tokenGap.report,
+      contentType: "text/plain"
+    });
     expect(tokenGap.exceedsTokenLifetime, tokenGap.report).toBe(true);
   });
 });
