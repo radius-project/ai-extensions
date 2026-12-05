@@ -26,9 +26,10 @@
 //     the second region.
 //  8. Delete the main environment.
 //  9. Nothing the run made is left in AWS, read from AWS itself.
-// 10. The deploy proved EKS token refresh: its last Kubernetes write came
-//     more than 15 minutes after its first token. Checked last, so a run that
-//     can't prove it still cleans up after itself.
+// 10. The deploy proved EKS token refresh: the API server created its late
+//     Secret more than 17 minutes after its first token, past the token's 15
+//     minutes and the API server's 2-minute token review cache. Checked last,
+//     so a run that can't prove it still cleans up after itself.
 //
 // The design's failed deploy is out until #1301: Radius can't delete an app
 // whose recipe failed once its control plane is restored, so the failed app
@@ -98,6 +99,7 @@ import {
 } from "./support/aws-timeout-budget.js";
 import {
   measureTokenRefreshGap,
+  readKubernetesCreation,
   type TokenRefreshGap
 } from "./support/aws-token-refresh-check.js";
 import {
@@ -163,6 +165,7 @@ import { classifyGitHubEnvironmentProbe } from "./support/environment-edge-cases
 import {
   describeUnprovisionedFixtureRepository,
   FIXTURE_APPLICATION_NAME,
+  FIXTURE_AWS_LATE_WRITE_SECRET,
   FIXTURE_AWS_SECRET_NAMES,
   FIXTURE_KUBERNETES_NAMESPACE,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
@@ -807,7 +810,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     await expectRegionScope(testInfo);
   });
 
-  test("deploys the app to the main environment, where its client reaches RDS through Pod Identity", async ({
+  test("deploys the app to the main environment, where its client reaches RDS and has its Pod Identity role", async ({
     cloudCanvas
   }, testInfo) => {
     testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.deploy);
@@ -833,7 +836,9 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           observer,
           timeoutMs: AWS_STAGE_TIMEOUTS_MS.deploy - 8 * MINUTE_MS
         });
-        // Measured before any assertion, and judged in the last stage.
+        // Measured before any assertion, and judged in the last stage. The
+        // write's time is the API server's, read before the app delete
+        // removes the Secret.
         const [runId] = stageRunIds;
         try {
           tokenGap = measureTokenRefreshGap(
@@ -847,7 +852,16 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
                 "--log"
               ]),
               `gh run view ${runId ?? ""} --log`
-            ).stdout
+            ).stdout,
+            readKubernetesCreation(
+              await kubernetes.listSecrets(
+                main,
+                recipeSecretSelector(FIXTURE_APPLICATION_NAME)
+              ),
+              "Secret",
+              FIXTURE_KUBERNETES_NAMESPACE,
+              FIXTURE_AWS_LATE_WRITE_SECRET
+            )
           );
           await testInfo.attach("token-refresh.txt", {
             body: tokenGap.report,

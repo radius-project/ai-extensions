@@ -45,6 +45,11 @@ export const FIXTURE_AWS_SECRET_NAMES = [
   "cloud-e2e-late-write",
   "cloud-e2e-mysql-client"
 ] as const;
+/**
+ * The Secret the AWS baseline writes last, only after its second database
+ * exists. Its creation time is the deploy's proof of EKS token refresh.
+ */
+export const FIXTURE_AWS_LATE_WRITE_SECRET = FIXTURE_AWS_SECRET_NAMES[0];
 
 /** `owner/name`, the form both `gh` and the product's OIDC lookup use. */
 export const FIXTURE_REPOSITORY = `${FIXTURE_REPO_OWNER}/${FIXTURE_REPO_NAME}`;
