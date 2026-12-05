@@ -11,6 +11,11 @@ import {
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims
+} from "@radius-project/adapter-shared";
+import { bindDeploymentMutationReservation } from "./server/services/guarded-application-delete.js";
 import { providerMutationOutcomeUnknown } from "./server/services/provider-mutation-recovery.js";
 
 const childProcess = vi.hoisted(() => ({
@@ -786,6 +791,65 @@ describe("cliExec", { concurrent: false }, () => {
     expect(options.env.GH_TOKEN).toBeUndefined();
     expect(options.env.GITHUB_TOKEN).toBeUndefined();
   });
+
+  it.each([
+    {
+      label:
+        "the injected token when the same-login keyring token has more scopes",
+      withToken: STATUS.tokenPubWithWorkflow,
+      keyring: STATUS.keyringPubWithWorkflow,
+      expected: "ambient-gh"
+    },
+    {
+      label: "the keyring when the displayed token lacks workflow scope",
+      withToken: STATUS.tokenNoWorkflow,
+      keyring: STATUS.keyringWithWorkflow,
+      expected: undefined
+    }
+  ])(
+    "reserves on an older CLI with $label",
+    async ({ withToken, keyring, expected }) => {
+      const gh = await loadGh("linux", {
+        ghVersion: "gh version 2.86.0",
+        token: "ambient-gh",
+        withToken,
+        keyring,
+        commandResult: {
+          stdout: '{"id":5,"full_name":"octo/private","default_branch":"main"}'
+        }
+      });
+      const reserve = bindDeploymentMutationReservation({
+        recovery: createApplicationDeleteRecovery(
+          createDeploymentMutationClaims(join(shimDir, "deployment-claims"))
+        ),
+        prepareCredential: gh.primeGhIdentity,
+        execute: gh.cliExec,
+        redact: gh.redactGhCredentials
+      });
+      const release = await reserve({
+        repo: "octo/private",
+        environment: "dev"
+      });
+      try {
+        expect(release).not.toBeNull();
+        const read = childProcess.execFile.mock.calls.find(
+          ([, args]) => args.join(" ") === "api /repos/octo/private"
+        );
+        expect(read).toBeDefined();
+        expect(read?.[2].env.GH_TOKEN).toBe(expected);
+        expect(
+          childProcess.execFile.mock.calls.some(([, args]) =>
+            args.includes("--version")
+          )
+        ).toBe(false);
+      } finally {
+        release?.();
+      }
+      await expect(gh.createSelectedGhExecutor("pubuser")).rejects.toThrow(
+        "2.87"
+      );
+    }
+  );
 
   it("preserves an explicitly selected GitHub token when keyring fallback is active", async () => {
     const { cliExec } = await loadGh("win32", {

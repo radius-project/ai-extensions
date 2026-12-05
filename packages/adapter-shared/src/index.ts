@@ -145,3 +145,5 @@ export {
   type ApplicationDeleteDispatchResult
 } from "./application-delete-dispatch.js";
 export { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
+export * from "./deployment-mutation-claims.js";
+export * from "./application-delete-recovery.js";
