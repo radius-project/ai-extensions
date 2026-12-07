@@ -38,6 +38,7 @@ export interface AzureEnvironmentDeleteDispatch {
 
 export interface AzureEnvironmentDeleteDispatchPorts {
   readGitHub(path: string): Promise<unknown>;
+  // The executor must call beforeExecute immediately before starting the send.
   send(
     args: string[],
     options: { timeout: number; stdin: string; beforeExecute(): void }
@@ -279,10 +280,11 @@ export async function runAzureEnvironmentDeleteDispatch(
     }
     ports.assertOwner();
     await ports.save(evidence);
-    await ports.revalidate(target);
-    await ports.assertWorkflowCurrent(workflow);
     let response: GhCommandResult | undefined;
+    let started = false;
     try {
+      await ports.revalidate(target);
+      await ports.assertWorkflowCurrent(workflow);
       response = await ports.send(
         [
           "api",
@@ -297,7 +299,10 @@ export async function runAzureEnvironmentDeleteDispatch(
         ],
         {
           timeout: 20000,
-          beforeExecute: () => ports.assertOwner(),
+          beforeExecute: () => {
+            ports.assertOwner();
+            started = true;
+          },
           stdin: JSON.stringify({
             ref: workflow.ref,
             return_run_details: true,
@@ -309,14 +314,23 @@ export async function runAzureEnvironmentDeleteDispatch(
           })
         }
       );
-    } catch {
-      // The executor may have started the subprocess before losing its reply.
+    } catch (error) {
+      if (!started) {
+        ports.assertOwner();
+        await ports.save({ ...evidence, state: "rejected" });
+        throw error;
+      }
+      // Once the executor crosses beforeExecute, a lost reply is ambiguous.
+    }
+    if (!started) {
+      throw new Error("The executor did not report the delete send boundary.");
     }
     const raw =
       response && !response.timedOut ?
         readDispatchResponse(response.stdout)
       : null;
     if (raw && dispatchWasRejected(raw.status)) {
+      ports.assertOwner();
       await ports.save({ ...evidence, state: "rejected" });
       return {
         outcome: "failed",
@@ -331,6 +345,7 @@ export async function runAzureEnvironmentDeleteDispatch(
         // Reconcile the prepared record without trusting malformed receipts.
       }
       if (positiveId(runId)) {
+        ports.assertOwner();
         evidence = { ...evidence, state: "received", runId };
         await ports.save(evidence);
       }
@@ -345,23 +360,50 @@ export async function runAzureEnvironmentDeleteDispatch(
     const proof: AzureEnvironmentDeleteDispatch = pending;
     let runId = proof.runId;
     if (!runId) {
-      const response = object(
-        await ports.readGitHub(
-          `${base}/workflows/${proof.workflow.id}/runs?event=workflow_dispatch&per_page=100`
-        )
-      );
-      if (!Array.isArray(response.workflow_runs)) {
-        throw new Error(
-          "GitHub returned invalid environment delete run evidence."
-        );
-      }
       // Match the fresh dispatch nonce and the bound workflow identity.
       // GitHub's clock and the local journal clock are not comparable.
-      const candidates = response.workflow_runs
-        .map(object)
-        .filter((run) => matchesRun(run, target, proof));
-      if (candidates.length === 1 && positiveId(candidates[0].id)) {
-        runId = candidates[0].id;
+      const pageSize = 100;
+      const maxPages = 10;
+      let candidate: number | undefined;
+      let total: number | undefined;
+      for (let page = 1; page <= maxPages; page += 1) {
+        ports.assertOwner();
+        const response = object(
+          await ports.readGitHub(
+            `${base}/workflows/${proof.workflow.id}/runs?event=workflow_dispatch&per_page=${pageSize}&page=${page}`
+          )
+        );
+        const runs = response.workflow_runs;
+        const count = response.total_count;
+        if (
+          !Array.isArray(runs) ||
+          runs.length > pageSize ||
+          typeof count !== "number" ||
+          !Number.isSafeInteger(count) ||
+          count < 0
+        ) {
+          throw new Error(
+            "GitHub returned invalid environment delete run evidence."
+          );
+        }
+        if (total !== undefined && count !== total) break;
+        total = count;
+        const matches = runs
+          .map(object)
+          .filter((run) => matchesRun(run, target, proof));
+        if (matches.length > 0) {
+          if (
+            candidate !== undefined ||
+            matches.length !== 1 ||
+            !positiveId(matches[0].id)
+          )
+            break;
+          candidate = matches[0].id;
+        }
+        if (runs.length < pageSize) {
+          if ((page - 1) * pageSize + runs.length === total) runId = candidate;
+          break;
+        }
       }
     }
     if (runId) {
@@ -381,6 +423,7 @@ export async function runAzureEnvironmentDeleteDispatch(
       }
       if (run.id === runId && matchesRun(run, target, proof)) {
         if (proof.runId === undefined) {
+          ports.assertOwner();
           pending = { ...proof, state: "received", runId };
           await ports.save(pending);
         }

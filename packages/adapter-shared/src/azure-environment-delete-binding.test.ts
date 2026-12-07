@@ -1,5 +1,7 @@
+import { readFile } from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
 import { bindAzureEnvironmentDelete } from "./azure-environment-delete-binding.js";
+import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
 
 const target = {
   repo: "octo/project",
@@ -121,6 +123,59 @@ describe("selected Azure environment delete binding", () => {
     expect(ports.readWorkflow).not.toHaveBeenCalled();
     expect(ports.send).not.toHaveBeenCalled();
   });
+
+  it.each([false, true])(
+    "verifies only the environment chain from the rendered bundle (AWS: %s)",
+    async (includeAws) => {
+      const { bound, ports } = fixture();
+      const bundle = await renderDeleteWorkflowBundle(
+        target.environment,
+        includeAws,
+        revision,
+        (file) =>
+          readFile(
+            new URL(`../../../.github/extension/${file}`, import.meta.url),
+            "utf8"
+          )
+      );
+      ports.workflowTemplates.mockResolvedValue(bundle);
+      ports.readWorkflow.mockImplementation(async (_repo, path, sha) => {
+        expect(sha).toBe(revision);
+        return bundle[path.replace(".github/workflows/", "")] ?? null;
+      });
+      await expect(bound.prepareWorkflow()).resolves.toEqual({
+        id: 30,
+        ref: "main",
+        revision
+      });
+      expect(ports.readWorkflow.mock.calls.map(([, path]) => path)).toEqual([
+        ".github/workflows/delete-environment.yml",
+        ".github/workflows/delete-environment-azure.yml",
+        ...(includeAws ? [".github/workflows/delete-environment-aws.yml"] : [])
+      ]);
+    }
+  );
+
+  it.each(["AZURE_CLIENT_ID", "AZURE_TENANT_ID"])(
+    "refuses missing or mismatched %s",
+    async (name) => {
+      const { bound, ports, documents } = fixture();
+      const path =
+        "/repos/octo/project/environments/dev/variables?per_page=100";
+      const other = variables.filter((variable) => variable.name !== name);
+      for (const supplied of [other, [...other, { name, value: "changed" }]]) {
+        documents.set(path, {
+          total_count: supplied.length,
+          variables: supplied
+        });
+        await expect(bound.revalidate(target)).rejects.toThrow(
+          "Azure provider, client or tenant changed"
+        );
+      }
+      expect(ports.hasActiveDeployment).not.toHaveBeenCalled();
+      expect(ports.send).not.toHaveBeenCalled();
+    }
+  );
 
   it.each([
     ["", { id: 11, full_name: "octo/project" }, "changed"],

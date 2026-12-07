@@ -239,6 +239,21 @@ describe("path risk policy", () => {
     ["packages/core/src/environment-delete-admission.ts", "high", false],
     ["packages/core/src/delete-env-run-classifier.ts", "high", false],
     [
+      "packages/adapter-shared/src/azure-environment-delete-binding.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-shared/src/azure-environment-delete-dispatch.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-shared/src/azure-environment-delete-dispatch.test.ts",
+      "high",
+      false
+    ],
+    [
       "packages/adapter-shared/src/radius-environment-workflow-deletion.ts",
       "high",
       false

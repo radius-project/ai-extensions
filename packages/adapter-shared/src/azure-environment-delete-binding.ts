@@ -1,7 +1,12 @@
 import {
+  DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
   verifyWorkflowFilesMatchSource
 } from "@radius-project/core";
+import {
+  deleteApplicationWorkflowFiles,
+  deleteEnvironmentWorkflowFiles
+} from "./delete-workflow-templates.js";
 import {
   readAzureEnvironmentDeleteTarget,
   type AzureEnvironmentDeleteDispatchPorts,
@@ -156,13 +161,15 @@ export function bindAzureEnvironmentDelete(
         throw new Error("GitHub returned no trusted delete workflow revision.");
       }
       const templates = await ports.workflowTemplates(target.environment);
-      const files = Object.keys(templates);
+      const applicationFiles = deleteApplicationWorkflowFiles(true);
+      const environmentFiles = deleteEnvironmentWorkflowFiles(true);
+      const files = Object.keys(templates).filter(
+        (file) => !applicationFiles.includes(file)
+      );
       if (
         !files.includes(DELETE_ENV_DISPATCHER_FILE) ||
-        !files.includes("delete-environment-azure.yml") ||
-        files.some(
-          (file) => !/^delete-environment(?:-azure|-aws)?\.yml$/u.test(file)
-        )
+        !files.includes(DELETE_ENV_AZURE_FILE) ||
+        files.some((file) => !environmentFiles.includes(file))
       ) {
         throw new Error(
           "The expected environment delete workflow chain is incomplete."

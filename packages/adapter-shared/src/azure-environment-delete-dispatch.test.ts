@@ -68,14 +68,19 @@ function setup() {
     readGitHub: vi.fn(async (path: string): Promise<unknown> => {
       if (path.endsWith("/runs/55")) return runFor(saved ?? prepared);
       if (path.includes("/44/runs?"))
-        return { workflow_runs: [runFor(saved ?? prepared)] };
+        return { total_count: 1, workflow_runs: [runFor(saved ?? prepared)] };
       throw new Error(`Unexpected read: ${path}`);
     }),
-    send: vi.fn<AzureEnvironmentDeleteDispatchPorts["send"]>(async () => ({
-      code: 0,
-      stderr: "",
-      stdout: 'HTTP/2 200 OK\r\n\r\n{"workflow_run_id":55}'
-    })),
+    send: vi.fn<AzureEnvironmentDeleteDispatchPorts["send"]>(
+      async (_args, options) => {
+        options.beforeExecute();
+        return {
+          code: 0,
+          stderr: "",
+          stdout: 'HTTP/2 200 OK\r\n\r\n{"workflow_run_id":55}'
+        };
+      }
+    ),
     prepareWorkflow: vi.fn(async () => workflow),
     revalidate: vi.fn<AzureEnvironmentDeleteDispatchPorts["revalidate"]>(
       async () => {}
@@ -123,6 +128,7 @@ describe("Azure environment delete dispatch", () => {
           expected_provider: "azure"
         }
       });
+      options.beforeExecute();
       return {
         code: 0,
         stderr: "",
@@ -159,10 +165,36 @@ describe("Azure environment delete dispatch", () => {
     }
   );
 
+  it.each(["revalidate", "assertWorkflowCurrent", "send"] as const)(
+    "records a retryable rejection when %s fails before the send boundary",
+    async (boundary) => {
+      const { ports, saved } = setup();
+      if (boundary !== "send") ports[boundary].mockResolvedValueOnce(undefined);
+      if (boundary === "revalidate")
+        ports.revalidate.mockResolvedValueOnce(undefined);
+      ports[boundary].mockRejectedValueOnce(new Error("Pre-send failure"));
+
+      await expect(
+        runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
+      ).rejects.toThrow("Pre-send failure");
+      expect(saved()).toMatchObject({ state: "rejected" });
+      expect(ports.readGitHub).not.toHaveBeenCalled();
+      await expect(
+        runAzureEnvironmentDeleteDispatch(target, saved(), ports, 0)
+      ).resolves.toEqual({ outcome: "deleted" });
+    }
+  );
+
   it("reconciles a lost send via exact run identity without sending again", async () => {
     const { ports, saved } = setup();
-    ports.send.mockRejectedValueOnce(new Error("lost response"));
-    ports.readGitHub.mockResolvedValueOnce({ workflow_runs: [] });
+    ports.send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      throw new Error("Lost response");
+    });
+    ports.readGitHub.mockResolvedValueOnce({
+      total_count: 0,
+      workflow_runs: []
+    });
     expect(
       await runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
     ).toMatchObject({ outcome: "failed" });
@@ -177,7 +209,8 @@ describe("Azure environment delete dispatch", () => {
 
   it("recovers after persistence of an accepted receipt failed", async () => {
     const { ports, saved } = setup();
-    ports.send.mockImplementationOnce(async () => {
+    ports.send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
       ports.save.mockRejectedValueOnce(new Error("Disk unavailable"));
       return {
         code: 0,
@@ -197,10 +230,9 @@ describe("Azure environment delete dispatch", () => {
 
   it("permits a later explicit attempt only after a positive rejection", async () => {
     const { ports, saved } = setup();
-    ports.send.mockResolvedValueOnce({
-      code: 1,
-      stderr: "",
-      stdout: "HTTP/2 403\r\n\r\n"
+    ports.send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      return { code: 1, stderr: "", stdout: "HTTP/2 403\r\n\r\n" };
     });
     expect(
       await runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
@@ -213,6 +245,20 @@ describe("Azure environment delete dispatch", () => {
     ).toEqual({ outcome: "deleted" });
     expect(saved()?.correlationId).not.toBe(rejected?.correlationId);
     expect(ports.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not trust a response from an executor that omitted the send boundary", async () => {
+    const { ports, saved } = setup();
+    ports.send.mockResolvedValueOnce({
+      code: 1,
+      stderr: "",
+      stdout: "HTTP/2 403\r\n\r\n"
+    });
+    await expect(
+      runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
+    ).rejects.toThrow("did not report the delete send boundary");
+    expect(saved()).toMatchObject({ state: "prepared" });
+    expect(ports.readGitHub).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -253,8 +299,12 @@ describe("Azure environment delete dispatch", () => {
         created_at: "2026-01-01T11:55:00Z"
       });
       if (mode === "lost reply") {
-        ports.send.mockRejectedValueOnce(new Error("Lost response"));
+        ports.send.mockImplementationOnce(async (_args, options) => {
+          options.beforeExecute();
+          throw new Error("Lost response");
+        });
         ports.readGitHub.mockImplementationOnce(async () => ({
+          total_count: 2,
           workflow_runs: [
             { ...skewedRun(), id: 56, display_title: "Other run" },
             skewedRun()
@@ -297,6 +347,7 @@ describe("Azure environment delete dispatch", () => {
   it("refuses ambiguity even if both candidate runs match the dispatch", async () => {
     const { ports } = setup();
     ports.readGitHub.mockResolvedValue({
+      total_count: 2,
       workflow_runs: [run, { ...run, id: 56 }]
     });
     expect(
@@ -306,6 +357,58 @@ describe("Azure environment delete dispatch", () => {
     expect(ports.save).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "later match",
+    "duplicate",
+    "incomplete",
+    "count changed",
+    "budget"
+  ] as const)("reconciles paginated lost replies safely: %s", async (mode) => {
+    const { ports, saved } = setup();
+    const unrelated = Array.from({ length: 100 }, (_, index) => ({
+      id: 1000 + index,
+      display_title: "Unrelated run"
+    }));
+    ports.readGitHub.mockImplementation(async (path) => {
+      if (path.endsWith("/runs/55")) return run;
+      if (path.endsWith("&page=1"))
+        return {
+          total_count: mode === "budget" ? 1001 : 101,
+          workflow_runs:
+            mode === "later match" ? unrelated : [run, ...unrelated.slice(1)]
+        };
+      if (mode === "budget")
+        return { total_count: 1001, workflow_runs: unrelated };
+      if (path.endsWith("&page=2"))
+        return {
+          total_count: mode === "count changed" ? 102 : 101,
+          workflow_runs:
+            mode === "incomplete" ?
+              []
+            : [{ ...run, id: mode === "duplicate" ? 56 : 55 }]
+        };
+      throw new Error(`Unexpected read: ${path}`);
+    });
+
+    const result = await runAzureEnvironmentDeleteDispatch(
+      target,
+      prepared,
+      ports,
+      0
+    );
+    expect(ports.send).not.toHaveBeenCalled();
+    if (mode === "later match") {
+      expect(result).toEqual({ outcome: "deleted" });
+      expect(saved()).toMatchObject({ state: "received", runId: 55 });
+    } else {
+      expect(result.outcome).toBe("failed");
+      expect(ports.save).not.toHaveBeenCalled();
+      expect(ports.readProviderJobs).not.toHaveBeenCalled();
+      expect(ports.readGitHub).toHaveBeenCalledTimes(
+        mode === "budget" ? 10 : 2
+      );
+    }
+  });
   it("reports the live application guard from the matched run", async () => {
     const { ports, saved } = setup();
     ports.readGitHub.mockResolvedValue({ ...run, conclusion: "failure" });
@@ -332,6 +435,7 @@ describe("Azure environment delete dispatch", () => {
         saved()?.correlationId
       );
       expect(saved()?.correlationId).not.toBe(blocked.correlationId);
+      options.beforeExecute();
       return { code: 1, stdout: "HTTP/2 403\r\n\r\n", stderr: "" };
     });
     await runAzureEnvironmentDeleteDispatch(target, blocked, ports, 0);
@@ -340,9 +444,13 @@ describe("Azure environment delete dispatch", () => {
 
   it("does not adopt an earlier attempt after the retry reply is lost", async () => {
     const { ports, saved } = setup();
-    ports.send.mockRejectedValueOnce(new Error("Lost response"));
+    ports.send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      throw new Error("Lost response");
+    });
     ports.readGitHub.mockImplementation(async (path) => {
-      if (path.includes("/44/runs?")) return { workflow_runs: [run] };
+      if (path.includes("/44/runs?"))
+        return { total_count: 1, workflow_runs: [run] };
       if (path.endsWith("/runs/55")) return run;
       throw new Error(`Unexpected read: ${path}`);
     });

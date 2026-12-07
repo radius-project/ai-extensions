@@ -2,8 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { readAzureEnvironmentDeleteDispatch } from "@radius-project/adapter-shared";
 import { DELETE_ENV_GUARD_STEP_NAME } from "@radius-project/core";
 import {
+  addStep,
   applyDeletionRetry,
+  beginRetryAttempt,
   buildDeleteStages,
+  canRetryDeletion,
   createOperation,
   fromPersistedOperation,
   reconcileRestoredOperation,
@@ -55,11 +58,16 @@ function fixture() {
     readGitHub: vi.fn(async (): Promise<unknown> => {
       throw new Error("Unexpected observation");
     }),
-    send: vi.fn(async () => ({
-      code: 1,
-      stdout: "HTTP/2 403\r\n\r\n",
-      stderr: ""
-    })),
+    send: vi.fn(
+      async (_args: string[], { beforeExecute }: { beforeExecute(): void }) => {
+        beforeExecute();
+        return {
+          code: 1,
+          stdout: "HTTP/2 403\r\n\r\n",
+          stderr: ""
+        };
+      }
+    ),
     prepareWorkflow: vi.fn(async () => workflow),
     revalidate: vi.fn(async () => {}),
     assertWorkflowCurrent: vi.fn(async () => {}),
@@ -87,7 +95,8 @@ describe("Canvas Azure environment delete journal", () => {
     ports.persist.mockImplementation(async () => {
       beforeSend = restore(op);
     });
-    ports.send.mockImplementationOnce(async () => {
+    ports.send.mockImplementationOnce(async (_args, { beforeExecute }) => {
+      beforeExecute();
       expect(beforeSend?.request?.azureDeleteDispatch).toMatchObject({
         state: "prepared",
         target,
@@ -433,6 +442,59 @@ describe("Canvas Azure environment delete journal", () => {
       expect(ports.package.deletePackage).toHaveBeenCalledOnce();
       expect(ports.github.runGh.mock.calls.flat()).not.toContain("DELETE");
       expect(ports.runner.runAz).not.toHaveBeenCalled();
+    });
+
+    it("preserves a settled credential warning while retrying package cleanup after restart", async () => {
+      const op = packageRetry();
+      const credential = op.stages.find(
+        (stage) => stage.id === STAGE_DELETE_CREDENTIAL
+      );
+      if (!credential) throw new Error("Expected credential cleanup");
+      credential.state = "warning";
+      addStep(op, {
+        stage: STAGE_DELETE_CREDENTIAL,
+        kind: "warning",
+        label: "Credential retained",
+        state: "warning",
+        warning: {
+          code: "credential-retained",
+          message: "Credential ownership could not be confirmed.",
+          impact: "The credential was not removed."
+        }
+      });
+      const first = boundFixture();
+      first.github.runGh.mockResolvedValue({ code: 0, stdout: "" });
+      first.package.verifyIdentity.mockResolvedValueOnce("another");
+      await runBoundAzureEnvironmentDeletion(op, first);
+      expect(op.state).toBe("failed_partial");
+      const resumed = restore(op);
+      expect(canRetryDeletion(resumed)).toMatchObject({
+        ok: true,
+        resumeFrom: STAGE_DELETE_STATE_PACKAGE
+      });
+      beginRetryAttempt(resumed, "deletion");
+      applyDeletionRetry(resumed);
+      const ports = boundFixture();
+      ports.github.runGh.mockResolvedValue({ code: 0, stdout: "" });
+
+      await runBoundAzureEnvironmentDeletion(resumed, ports);
+
+      expect(
+        resumed.stages.find((stage) => stage.id === STAGE_DELETE_CREDENTIAL)
+          ?.state
+      ).toBe("warning");
+      expect(
+        resumed.stages.find((stage) => stage.id === STAGE_DELETE_STATE_PACKAGE)
+          ?.state
+      ).toBe("succeeded");
+      expect(ports.github.runGh).toHaveBeenCalledOnce();
+      expect(ports.runner.runAz).not.toHaveBeenCalled();
+      expect(ports.package.deletePackage).toHaveBeenCalledOnce();
+      expect(resumed.state).toBe("succeeded_with_warnings");
+      expect(canRetryDeletion(resumed)).toEqual({
+        ok: false,
+        code: "deletion-retry-nothing-unresolved"
+      });
     });
 
     it("converges a lost DELETE response after restart without replaying GitHub or Azure deletion", async () => {
