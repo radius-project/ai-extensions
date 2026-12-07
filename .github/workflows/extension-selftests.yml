@@ -119,9 +119,10 @@ jobs:
           node-version-file: .node-version
 
       # Use pnpm installed above from the repository root's packageManager.
-      # --dir and --ignore-workspace preserve the uploader's standalone lockfile.
+      # --dir picks up the uploader's own pnpm-workspace.yaml, so its lockfile
+      # and overrides stay separate from the root workspace.
       - name: Install uploader dependencies
-        run: pnpm --dir "$UPLOADER_DIRECTORY" install --frozen-lockfile --ignore-workspace
+        run: pnpm --dir "$UPLOADER_DIRECTORY" install --frozen-lockfile
 
       - name: Test uploader
         run: pnpm --dir "$UPLOADER_DIRECTORY" run test
