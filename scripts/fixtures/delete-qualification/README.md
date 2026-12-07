@@ -17,21 +17,23 @@ Load the isolated extension through the Copilot app's local extension loader, no
 
 ## GitHub: protected tag dispatch
 
-1. Copy only the files in `workflows/` to `.github/workflows/` in the approved fixture. Keep them on the default branch for `workflow_dispatch` registration. Configure `radius-delete-qualification` with required reviewers, no self-review, no administrator bypass, and a custom tag rule for `radius-delete-workflows-*`. Use a fixture without repository or environment secrets.
+1. Copy only the files in `workflows/` to `.github/workflows/` in the approved fixture. Publish the exact LF bytes committed in the source repository, not an editor copy or a checkout with line-ending conversion. Keep the files on the default branch for `workflow_dispatch` registration. Configure `radius-delete-qualification` with required reviewers, no self-review, no administrator bypass, and a custom tag rule for `radius-delete-workflows-*`. Use a fixture without repository or environment secrets.
 2. Publish an immutable, non-draft release for the reviewed fixture commit and verify the release and tag-to-commit mapping in GitHub. Resolve the numeric workflow ID for `qualify-application-delete.yml`. The approved dispatch skips the provider detection job, as production does. Only the job in the reusable workflow reaches the protected environment on this path. The fixture is not itself a production Radius bundle.
-3. A fixture operator runs the probe manually with an approved non-personal dispatcher identity; it is not a live PR gate. Set `FIXTURE_REPOSITORY`, `FIXTURE_WORKFLOW_ID`, `FIXTURE_TAG`, and `FIXTURE_COMMIT` to the approved fixture values. Use a fresh `dep-<uuid>` for `FIXTURE_CORRELATION_ID` and record the newest deployment ID before dispatch. Run from the source worktree. The preflight checks the workflow path, release, and both harmless workflow files before dispatch. The synthetic approved IDs are not production admission evidence.
+3. A human requester starts the probe using an approved non-personal dispatcher; it is not a live PR gate. Record the human requester, the downstream dispatch actor, and the reviewer separately. For bot dispatch, record the launcher run ID and its `triggering_actor` and corroborate the downstream reviewer with the approvals API. GitHub's no-self-review setting compares the reviewer to the downstream actor, not the human who started the launcher. The reviewer must still be a different person from the requester. Set `FIXTURE_REPOSITORY`, `FIXTURE_WORKFLOW_ID`, `FIXTURE_TAG`, and `FIXTURE_COMMIT` to the approved fixture values. Use a fresh `dep-<uuid>` for `FIXTURE_CORRELATION_ID` and record the newest deployment ID before dispatch. Run from the source checkout and set `SOURCE_COMMIT` to the reviewed full source SHA. The preflight checks the source revision, workflow path, release, and both harmless workflow blobs byte for byte. The synthetic approved IDs are not production admission evidence.
 
    ```sh
    set -eu
    api="/repos/${FIXTURE_REPOSITORY:?}"
    workflow="$api/actions/workflows/${FIXTURE_WORKFLOW_ID:?}"
    files="scripts/fixtures/delete-qualification/workflows"
+   test "$(git rev-parse HEAD)" = "${SOURCE_COMMIT:?}"
    test "$(gh api "$workflow" --jq .path)" = ".github/workflows/qualify-application-delete.yml"
    test "$(gh api "$api/releases/tags/${FIXTURE_TAG:?}" --jq '.immutable and (.draft | not)')" = true
    test "$(gh api "$api/commits/$FIXTURE_TAG" --jq .sha)" = "${FIXTURE_COMMIT:?}"
    for file in qualify-application-delete.yml qualify-application-delete-reusable.yml; do
+     expected="$(git rev-parse --verify "HEAD:$files/$file")"
      test "$(gh api "$api/contents/.github/workflows/$file?ref=$FIXTURE_COMMIT" --jq .sha)" \
-       = "$(git hash-object --no-filters "$files/$file")"
+       = "$expected"
    done
    jq -n --arg ref "$FIXTURE_TAG" --arg id "$FIXTURE_CORRELATION_ID" \
      '{ref: $ref, return_run_details: true, inputs: {
@@ -47,3 +49,7 @@ Load the isolated extension through the Copilot app's local extension loader, no
 5. Record the deployment list before and after each run. Use sanitized observations to exercise the existing claim reconciliation and latest-deployment check with fixture bindings. Terminal rejection should settle the original claim without another send; a newer deployment record may still prevent a new request. Treat those as separate results. A run ID that arrives before review is accepted and pending, not proof of deletion.
 
 Record the result in the Stage 6 migration inventory. The tool stays unregistered if host approval, protected-tag dispatch, or safe rejection recovery is unproven. Production deployment repositories also need a verified bundle for their trusted source revision and an environment policy allowing its immutable tag. This fixture qualifies neither a live cloud deletion nor panel-free force.
+
+### Exploratory launcher
+
+The contributor-owned fixture used [`dispatch-delete-qualification.yml`](https://github.com/nellshamrell/deployment-provenance-public-fixture/blob/504b169b40dfab6160552f6b343841f8779b3c2b/.github/workflows/dispatch-delete-qualification.yml). A human started the launcher on `main`; the launcher checked the release and commit, compared both workflow blobs against pinned hashes, then used its repository-scoped `GITHUB_TOKEN` with `actions: write` to dispatch the harmless tagged workflow. GitHub recorded `github-actions[bot]` as the downstream actor. The same human started the launcher and reviewed the downstream runs, so those results are exploratory. The [replacement tag](https://github.com/nellshamrell/deployment-provenance-public-fixture/releases/tag/radius-delete-workflows-qualification-20261207) contains the byte-exact LF workflow blobs from source commit `e7a0301649205942d3eb597468cd7832d88c481c`; it was not dispatched.
