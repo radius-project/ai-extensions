@@ -1,0 +1,18 @@
+{
+  "name": "radius-plugins",
+  "owner": { "name": "Radius", "email": "radiuscoreteam@service.microsoft.com" },
+  "metadata": { "description": "Radius plugins for Claude Code and Codex." },
+  "plugins": [
+    {
+      "name": "radius-skills",
+      "description": "Model an application for Radius, plan it for a cloud provider, and make it deployable.",
+      "category": "development",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/radius-project/ai-extensions.git",
+        "path": "plugins/radius-skills",
+        "ref": "radius-skills@edge"
+      }
+    }
+  ]
+}

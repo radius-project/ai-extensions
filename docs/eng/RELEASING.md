@@ -49,12 +49,15 @@ The plugin's `package.json` is the **single source of truth** for that plugin: [
 | `plugins/<plugin>/plugin.json`                                    | Derived - `version`.                                                                                 |
 | `.github/plugin/marketplace.json` plugin entry                    | Derived; an edge publish retargets and restamps its generated catalog copy.                          |
 | `.github/plugin/marketplace.json` `metadata`                      | Independent marketplace version; plugin release commands preserve it.                                |
+| `.claude-plugin/marketplace.json` plugin entry                    | No version. `version:check` requires the same `source.path` and `source.ref` as the Copilot catalog. |
 | `packages/core/package.json`, `packages/graph-react/package.json` | Bumped separately by `pnpm run version:libraries`.                                                   |
 | Internal adapter `package.json` files                             | Not versioned - ignored by Changesets.                                                               |
 
 `pnpm run version` remains the all-plugin local command. The release workflow uses `scripts/release-version.mjs`, which temporarily extends `.changeset/config.json`'s existing ignore list with every plugin outside the selected scope, invokes the Changesets CLI without `--ignore`, restores the original config bytes even when versioning fails, and then runs the same manifest synchronization. The temporary config is necessary because Changesets rejects CLI `--ignore` when the checked-in config already ignores internal packages. CI runs `pnpm run version:check`; `pnpm run version:sync` repairs drift across all plugins.
 
 Per-plugin commands take `--plugin <name>`. It may be omitted only while the repo ships exactly one plugin; the moment a second appears, every caller must say which one it means rather than silently acting on the wrong one.
+
+There are two catalogs on `main`. The GitHub Copilot app and CLI read [`.github/plugin/marketplace.json`](../../.github/plugin/marketplace.json), which lists `radius` and `radius-skills`. Claude Code and Codex read [`.claude-plugin/marketplace.json`](../../.claude-plugin/marketplace.json), which lists only `radius-skills`, because only GitHub Copilot clients load a Canvas extension. The Claude catalog has no `version` field, and no script writes one. For a plugin that both catalogs list, `pnpm run version:check` fails when they name a different `source.path` or `source.ref`.
 
 The catalog on `main` is the manifest end users add, and a release never rewrites it: both `version` and `source.ref` there are hand-managed, and every publish stamps its own generated copy instead. During the preview period an entry's `source.ref` is `<plugin>@edge`, which the edge publish restamps in a workspace that never reaches `main`. After a plugin's first stable release, changing its `source.ref` to that release's `<plugin>@<version>` makes stable the default for that plugin alone; because no stable ref moves, that field names the current stable version and is re-pointed when a newer one ships.
 
@@ -137,7 +140,7 @@ Only the Claude Code validation in `build.yml` names `radius-skills`. Nothing el
 
    Do not create a `package.json` in both places. The manifest targets [Agent Plugins](https://agent-plugins.org) 1.0.0, so it declares `$schema` and only the fields that closed schema permits - skills load from the fixed `skills/` directory rather than a manifest path. Both manifest names must equal the lowercase, ref-safe directory name; consecutive `.` or `-` separators are rejected. Add the `canvas` keyword only to a Canvas plugin.
 2. Give that `package.json` a `build` script that assembles `.artifacts/<name>/` and a `test:artifact` script that smoke-tests the built output. For a plugin without the `canvas` keyword, the build must also write `.claude-plugin/plugin.json` from the stamped `plugin.json` with every field except `$schema`. Each skill folder in the build must run on its own: `validate-plugin-dist.mjs` rejects a skill script that imports anything other than a `node:` built-in or a file in the same skill folder, and rejects symbolic links.
-3. Add its entry to `.github/plugin/marketplace.json` with `source.ref` of `<name>@edge`, then run `pnpm run version:sync`.
+3. Add its entry to `.github/plugin/marketplace.json` with `source.ref` of `<name>@edge`, then run `pnpm run version:sync`. If Claude Code and Codex can use the plugin, also add an entry to `.claude-plugin/marketplace.json` with the same `source.path` and `source.ref` and no `version`.
 
 `scripts/plugins.mjs` discovers it from there: `pnpm run version:check` covers it, the publish matrix builds and ships its own `releases/<name>/edge` and `<name>@edge`, and **Actions → Release** can cut it independently of every other plugin.
 
@@ -158,7 +161,7 @@ Because Changesets owns the version, an edge build cannot claim to be a release:
 
 `assets/` is tracked extension source copied verbatim; `extension.mjs` and its source map are generated directly at the canonical path named by `package.json#main`.
 
-A release does **not** touch `.github/plugin/marketplace.json`. Changesets owns the plugin's `package.json`, `scripts/version.mjs` derives `plugins/<plugin>/plugin.json` from it, and each publish stamps the version and its own install ref into the throwaway catalog copy it ships — so the entry on `main` never has to be kept in step with a release.
+A release does **not** touch `.github/plugin/marketplace.json` or `.claude-plugin/marketplace.json`. Changesets owns the plugin's `package.json`, `scripts/version.mjs` derives `plugins/<plugin>/plugin.json` from it, and each publish stamps the version and its own install ref into the throwaway catalog copy it ships — so the entry on `main` never has to be kept in step with a release.
 
 Because the branch is an orphan, it carries **no monorepo source and no history** - a clone of `releases/<plugin>/edge` contains only the plugin artifact, the catalog, and for a Canvas plugin the root workflow/action assets. In a Canvas plugin's branch, the complete workflow tree appears twice: under `plugins/<plugin>/workflows/` and at root `.github/extension/`, preserving the canonical repository paths on the self-contained branch. Generated `radius-project/ai-extensions/.github/extension/actions/...@<source-sha>` references resolve from the immutable source commit, not the orphan branch commit. Verification requires those two workflow trees to match and rejects any repository-root `extensions/<plugin>/` files. The commit message and built package independently record the full source SHA.
 

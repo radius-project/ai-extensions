@@ -1,19 +1,19 @@
 # Copilot CLI modeling run
 
-This harness runs Copilot CLI with the Radius plugin built from this checkout. For one case from [`cases`](cases), it sends the dataset prompt, `Model my app as a Radius application`. The run passes when the agent loads the plugin's `radius-app-bicep` skill and the skill publishes `.radius/app.bicep` in the case's app. It does not grade the model.
+This harness runs Copilot CLI with the `radius-skills` plugin built from this checkout. That plugin has the three modeling skills and no Canvas. For one case from [`cases`](cases), it sends the dataset prompt, `Model my app as a Radius application`. The run passes when the agent loads the plugin's `radius-app-model` skill and the skill publishes `.radius/app.bicep` in the case's app. It does not grade the model.
 
 The [Copilot CLI Modeling](../../.github/workflows/copilot-cli-modeling.yml) workflow runs every case on `ubuntu-24.04`, each in its own job. It runs daily at 05:53 UTC, and you can start it by hand from the Actions tab. A scheduled failure opens or updates the issue "Copilot CLI Modeling scheduled failure" with the `test-failure` label, and the next passing scheduled run closes it.
 
 ## How it works
 
-1. The workflow builds the plugin and installs the pinned Copilot CLI version from npm.
+1. The workflow builds the plugin, installs the `rad` CLI of the Radius release that the Canvas pins in `packages/adapter-shared/src/radius-release.json`, and installs the pinned Copilot CLI version from npm. The skills need `rad`, and without the Canvas no extension installs it. The workflow sets `RADIUS_RAD_BINARY` to the installed `rad`.
 2. `run-modeling.mjs` makes a new checkout of the case's app at its pinned commit. It deletes the case's excluded paths, and it stops if the app already has `.radius/app.bicep`.
-3. It copies the plugin from `.artifacts/radius` into a local plugin marketplace and installs the plugin from there.
+3. It copies the plugin from `.artifacts/radius-skills` into a local plugin marketplace and installs the plugin from there.
 4. It runs `copilot --prompt` in the app's directory, with the settings in the next section.
 5. It waits up to 30 minutes for the CLI to exit. Then it copies the evidence to the output directory.
 6. It reads the session events. The run passes only if all of these are true:
    - The CLI exited with code 0 in 30 minutes, and the session did not fail.
-   - The agent loaded the `radius-app-bicep` skill from the `radius` plugin. A project skill with the same name does not count.
+   - The agent loaded the `radius-app-model` skill from the `radius-skills` plugin. A project skill with the same name, or a skill with that name from another plugin, does not count.
    - `.radius/app.bicep` exists and is not empty.
    - `.radius/app.origin.json` records the hash of that `app.bicep`. The skill writes this record when it publishes a model, so an `app.bicep` that the agent writes outside the skill fails.
    - The session events, `app.bicep`, and `app.origin.json` are regular files. The run does not read a symbolic link or a file under one.
@@ -31,7 +31,7 @@ The GitHub Copilot app has no sign-in for CI, so this harness runs Copilot CLI. 
 | Setting              | Value                                                                                      |
 |----------------------|--------------------------------------------------------------------------------------------|
 | CLI version          | `1.0.99-2`, the version that GitHub Copilot app 1.1.30 bundles                             |
-| Plugin               | The plugin built from this checkout, from a local marketplace                              |
+| Plugin               | The `radius-skills` plugin built from this checkout, from a local marketplace              |
 | Prompt               | `Model my app as a Radius application`, the only message sent                              |
 | Model                | `gpt-6.1-sol` for mongo-express and `gpt-6-astra` for pgweb, unless you choose another one |
 | Reasoning effort     | `medium` unless you choose another one                                                     |
@@ -43,6 +43,7 @@ These differences remain:
 - The system prompt is different. The CLI tells the model that it runs in non-interactive mode and cannot ask the user questions.
 - The app adds its own built-in skills and canvases. The CLI does not have them.
 - The run does not test the app itself, such as its install, sign-in, plugin install, or canvas UI.
+- The run installs `radius-skills`, not the `radius` Canvas plugin. It does not test the Canvas handoff or the `rad` that the Canvas manages.
 
 ## Reliability
 
@@ -88,11 +89,11 @@ The run removes GitHub tokens and the Copilot token from every text file it writ
 
 ## Run it locally
 
-From the repository root, build the plugin and install the CLI version that the workflow pins. Then run the harness with your own token. The run uses your Copilot requests.
+From the repository root, build the plugin and install the CLI version that the workflow pins. Set `RADIUS_RAD_BINARY` to a `rad` of the pinned Radius release, unless that `rad` is on `PATH`. Then run the harness with your own token. The run uses your Copilot requests.
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm build
+pnpm --filter radius-skills run build
 npm install --global @github/copilot@1.0.99-2
 
 COPILOT_GITHUB_TOKEN="$(gh auth token)" node scripts/copilot-cli-modeling/run-modeling.mjs \

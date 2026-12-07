@@ -148,8 +148,9 @@ jobs:
       - name: Run radius-skills artifact tests on Windows
         run: pnpm --filter radius-skills run test:artifact
 
-  # Claude Code reads radius-skills' .claude-plugin/plugin.json. This job runs
-  # a third-party CLI, so it holds no secrets and uploads nothing. It builds the plugin it checks
+  # Claude Code and Codex install radius-skills from
+  # .claude-plugin/marketplace.json. This job runs a third-party CLI, so it
+  # holds no secrets and uploads nothing. It builds the plugin it checks
   # instead of sharing a workspace with the job that builds the release
   # artifact.
   claude-plugin-validation:
@@ -198,11 +199,12 @@ jobs:
       # In a plugin directory, Claude Code validates .claude-plugin/plugin.json,
       # which the build writes from the root plugin.json without $schema, and
       # the SKILL.md files of the skills it finds.
-      - name: Validate the radius-skills plugin
+      - name: Validate the radius-skills plugin and the Claude catalog
         run: |
           set -euo pipefail
           claude="$RUNNER_TEMP/claude-code/package/claude"
           "$claude" plugin validate --strict .artifacts/radius-skills
+          "$claude" plugin validate --strict .claude-plugin/marketplace.json
 
   canvas-chromium:
     name: Canvas Chromium (shard ${{ matrix.shard }})

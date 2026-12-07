@@ -298,8 +298,8 @@ describe("summarizeSessionEvents", () => {
     const events = [
       { type: "session.start", data: { selectedModel: "model-a" } },
       { type: "assistant.message", data: { model: "model-a", content: "a" } },
-      { type: "skill.invoked", data: { name: "radius-app-bicep" } },
-      { type: "skill.invoked", data: { name: "radius-app-bicep" } },
+      { type: "skill.invoked", data: { name: "radius-app-model" } },
+      { type: "skill.invoked", data: { name: "radius-app-model" } },
       { type: "tool.execution_start", data: { toolName: "bash" } },
       { type: "tool.execution_start", data: { toolName: "bash" } },
       { type: "tool.execution_start", data: { toolName: "view" } },
@@ -310,7 +310,7 @@ describe("summarizeSessionEvents", () => {
     expect(summarizeSessionEvents(`${jsonl(events)}\n{"type":`)).toEqual({
       state: { kind: "completed" },
       models: ["model-a", "model-b"],
-      skills: ["radius-app-bicep"],
+      skills: ["radius-app-model"],
       tools: { bash: 2, view: 1 },
       usage: {
         calls: 0,
@@ -365,18 +365,18 @@ describe("summarizeSessionEvents", () => {
       jsonl([
         {
           type: "skill.invoked",
-          data: { name: "radius-app-bicep", pluginName: "radius" }
+          data: { name: "radius-app-model", pluginName: "radius" }
         },
         {
           type: "skill.invoked",
-          data: { name: "radius-app-bicep", pluginName: " " }
+          data: { name: "radius-app-model", pluginName: " " }
         }
       ])
     );
 
     expect(summary.skills).toEqual([
-      "radius:radius-app-bicep",
-      "radius-app-bicep"
+      "radius:radius-app-model",
+      "radius-app-model"
     ]);
   });
 
@@ -420,7 +420,7 @@ describe("stageMarketplace", () => {
     await mkdir(path.join(pluginDir, "skills"), { recursive: true });
     await writeFile(
       path.join(pluginDir, "plugin.json"),
-      JSON.stringify({ name: "radius", version: "1.2.3" })
+      JSON.stringify({ name: "radius-skills", version: "1.2.3" })
     );
     await writeFile(path.join(pluginDir, "skills", "SKILL.md"), "skill");
     const marketplaceDir = path.join(root, "marketplace");
@@ -433,12 +433,17 @@ describe("stageMarketplace", () => {
 
     expect(JSON.parse(manifest)).toMatchObject({
       name: MARKETPLACE_NAME,
-      plugins: [expect.objectContaining({ name: "radius", source: "./radius" })]
+      plugins: [
+        expect.objectContaining({
+          name: "radius-skills",
+          source: "./radius-skills"
+        })
+      ]
     });
-    expect(PLUGIN_SOURCE).toBe(`radius@${MARKETPLACE_NAME}`);
+    expect(PLUGIN_SOURCE).toBe(`radius-skills@${MARKETPLACE_NAME}`);
     expect(
       await readFile(
-        path.join(marketplaceDir, "radius", "skills", "SKILL.md"),
+        path.join(marketplaceDir, "radius-skills", "skills", "SKILL.md"),
         "utf8"
       )
     ).toBe("skill");
@@ -448,14 +453,14 @@ describe("stageMarketplace", () => {
     const root = await temporaryDirectory();
     await writeFile(
       path.join(root, "plugin.json"),
-      JSON.stringify({ name: "other" })
+      JSON.stringify({ name: "radius" })
     );
     await expect(
       stageMarketplace({
         pluginDir: root,
         marketplaceDir: path.join(root, "m")
       })
-    ).rejects.toThrow(/radius/);
+    ).rejects.toThrow('names plugin "radius", not "radius-skills"');
   });
 
   it("reports a malformed manifest without asking for a build", async () => {

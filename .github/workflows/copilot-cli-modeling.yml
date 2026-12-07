@@ -2,10 +2,10 @@
 ---
 name: Copilot CLI Modeling
 
-# Runs Copilot CLI with the Radius plugin built from this checkout. The CLI
+# Runs Copilot CLI with the radius-skills plugin built from this checkout. The CLI
 # uses the version and the settings of the GitHub Copilot app. For each case
 # in scripts/copilot-cli-modeling/cases, the run sends the dataset prompt and
-# passes when the agent loads the radius-app-bicep skill and the skill
+# passes when the agent loads the radius-app-model skill and the skill
 # publishes .radius/app.bicep. See scripts/copilot-cli-modeling/README.md.
 #
 # Daily and by hand only, never on a push or a pull request. The agent runs in
@@ -103,8 +103,36 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build the Radius plugin
-        run: pnpm build
+      - name: Build the radius-skills plugin
+        run: pnpm --filter radius-skills run build
+
+      # The Canvas extension installs rad for the skills. Without the Canvas,
+      # the skills need a rad, so the run installs the Radius release that the
+      # Canvas pins.
+      - name: Install the pinned Radius CLI
+        # The download is public, so this step gets no token.
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$(jq -r .tag packages/adapter-shared/src/radius-release.json)"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::radius-release.json has no release tag."
+            exit 1
+          fi
+          install_dir="$RUNNER_TEMP/radius-cli"
+          mkdir -p "$install_dir"
+          cd "$install_dir"
+          for asset in rad_linux_amd64 rad_linux_amd64.sha256; do
+            curl --fail --silent --show-error --location --retry 3 \
+              --output "$asset" \
+              "https://github.com/radius-project/radius/releases/download/$tag/$asset"
+          done
+          sha256sum --check rad_linux_amd64.sha256
+          chmod +x rad_linux_amd64
+          mv rad_linux_amd64 rad
+          ./rad version --cli
+          echo "RADIUS_RAD_BINARY=$install_dir/rad" >> "$GITHUB_ENV"
 
       - name: Install Copilot CLI
         # npm retries failed downloads. A stalled registry fails here, not at

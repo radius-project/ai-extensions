@@ -215,7 +215,7 @@ describe("run options", () => {
     requestedReasoningEffort: "medium",
     sessionId: "s1",
     models: ["model-a"],
-    skills: ["radius-app-bicep"],
+    skills: ["radius-app-model"],
     tools: { view: 2, bash: 1 },
     usage: {
       calls: 3,
@@ -285,7 +285,7 @@ describe("run options", () => {
 });
 
 describe("the pass rule", () => {
-  const PLUGIN_SKILL = `radius:${MODELING_SKILL}`;
+  const PLUGIN_SKILL = `radius-skills:${MODELING_SKILL}`;
 
   const session = (skills, state = { kind: "completed" }) => ({
     state,
@@ -313,10 +313,11 @@ describe("the pass rule", () => {
     ["no skill", []],
     ["only other skills", ["git-commit"]],
     ["a skill with the same name from the project", [MODELING_SKILL]],
-    ["the same skill name from another plugin", ["other:radius-app-bicep"]]
+    ["the same skill name from another plugin", ["other:radius-app-model"]],
+    ["the Canvas plugin's copy of the skill", ["radius:radius-app-model"]]
   ])("fails when the agent writes app.bicep but loads %s", (_name, skills) => {
     expect(outcomeFailure({ session: session(skills), ...published })).toBe(
-      "The agent wrote .radius/app.bicep without loading the radius-app-bicep skill from the radius plugin."
+      "The agent wrote .radius/app.bicep without loading the radius-app-model skill from the radius-skills plugin."
     );
   });
 
@@ -339,13 +340,13 @@ describe("the pass rule", () => {
     expect(
       outcomeFailure({ session: session([PLUGIN_SKILL]), appBicep, appOrigin })
     ).toBe(
-      "The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so the radius-app-bicep skill did not publish it."
+      "The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so the radius-app-model skill did not publish it."
     );
   });
 
   it("fails when the run finds no session events to check", () => {
     expect(outcomeFailure({ session: undefined, ...published })).toBe(
-      "The run found no session events, so it cannot tell whether the agent loaded the radius-app-bicep skill."
+      "The run found no session events, so it cannot tell whether the agent loaded the radius-app-model skill."
     );
   });
 
@@ -400,7 +401,11 @@ describe("the run output", () => {
       path.join(sessionDir, "events.jsonl"),
       `${JSON.stringify({
         type: "skill.invoked",
-        data: { name: MODELING_SKILL, pluginName: "radius", note: SECRET }
+        data: {
+          name: MODELING_SKILL,
+          pluginName: "radius-skills",
+          note: SECRET
+        }
       })}\n`
     );
     const logDir = path.join(root, "logs");
@@ -430,7 +435,7 @@ describe("the run output", () => {
 
     expect(evidence).toMatchObject({
       sessionId: "s1",
-      session: { skills: [`radius:${MODELING_SKILL}`] },
+      session: { skills: [`radius-skills:${MODELING_SKILL}`] },
       appBicep: model,
       appOrigin: origin(model),
       refused: [],
@@ -552,7 +557,7 @@ const sessionDir = path.join(process.env.HOME, ".copilot", "session-state", "s1"
 fs.mkdirSync(sessionDir, { recursive: true });
 fs.writeFileSync(
   path.join(sessionDir, "events.jsonl"),
-  JSON.stringify({ type: "skill.invoked", data: { name: "radius-app-bicep", pluginName: "radius" } }) + "\\n"
+  JSON.stringify({ type: "skill.invoked", data: { name: "radius-app-model", pluginName: "radius-skills" } }) + "\\n"
 );
 console.log("token " + token);
 const mode = process.env.FAKE_COPILOT_MODE;
@@ -599,7 +604,10 @@ describe.skipIf(process.platform === "win32")("a modeling run", () => {
     );
     const pluginDir = path.join(root, "plugin");
     await mkdir(pluginDir);
-    await writeFile(path.join(pluginDir, "plugin.json"), '{"name":"radius"}');
+    await writeFile(
+      path.join(pluginDir, "plugin.json"),
+      '{"name":"radius-skills"}'
+    );
     const bin = path.join(root, "bin");
     await mkdir(bin);
     await writeFile(path.join(bin, "copilot"), FAKE_COPILOT);
@@ -655,7 +663,7 @@ describe.skipIf(process.platform === "win32")("a modeling run", () => {
       result: "succeeded",
       cliVersion: "1.0.99-2",
       sessionId: "s1",
-      skills: [`radius:${MODELING_SKILL}`],
+      skills: [`radius-skills:${MODELING_SKILL}`],
       appBicepWritten: true
     });
     expect(
@@ -870,6 +878,26 @@ describe("the Copilot CLI Modeling workflow", () => {
         )
       }
     ]);
+  });
+
+  it("builds only radius-skills and installs the pinned rad before the session", async () => {
+    const { steps } = (await load()).jobs.model;
+    const names = steps.map((candidate) => candidate.name);
+    const install = step({ steps }, "Install the pinned Radius CLI");
+
+    expect(step({ steps }, "Build the radius-skills plugin").run).toBe(
+      "pnpm --filter radius-skills run build"
+    );
+    expect(names.indexOf("Install the pinned Radius CLI")).toBeLessThan(
+      names.indexOf("Model the sample with Copilot CLI")
+    );
+    expect(install.run).toContain(
+      "jq -r .tag packages/adapter-shared/src/radius-release.json"
+    );
+    expect(install.run).toContain("sha256sum --check rad_linux_amd64.sha256");
+    expect(install.run).toContain(
+      'echo "RADIUS_RAD_BINARY=$install_dir/rad" >> "$GITHUB_ENV"'
+    );
   });
 
   it("installs the Copilot CLI version that the README documents", async () => {

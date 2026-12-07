@@ -28,17 +28,20 @@ describe("Claude Code plugin validation", () => {
     );
   });
 
-  it("validates the built radius-skills plugin strictly", () => {
+  it("validates the built radius-skills plugin and the Claude catalog strictly", () => {
     const steps = job.steps.map((candidate) => candidate.name);
-    const commands = step("Validate the radius-skills plugin")
+    const commands = step(
+      "Validate the radius-skills plugin and the Claude catalog"
+    )
       .run.split("\n")
       .filter((line) => line.includes("plugin validate"));
 
     expect(steps.indexOf("Build the radius-skills plugin")).toBeLessThan(
-      steps.indexOf("Validate the radius-skills plugin")
+      steps.indexOf("Validate the radius-skills plugin and the Claude catalog")
     );
     expect(commands).toEqual([
-      '"$claude" plugin validate --strict .artifacts/radius-skills'
+      '"$claude" plugin validate --strict .artifacts/radius-skills',
+      '"$claude" plugin validate --strict .claude-plugin/marketplace.json'
     ]);
   });
 

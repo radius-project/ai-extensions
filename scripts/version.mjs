@@ -2,25 +2,28 @@
 // plugin.
 //
 // The plugin's package.json is that source: `plugins/<name>/package.json` for
-// a colocated plugin, or `extensions/<name>/package.json` for the split layout
-// of the Canvas plugin (see scripts/plugins.mjs). Changesets owns it (see
-// docs/eng/RELEASING.md) and nothing else may be hand-edited. This file is
-// derived:
+// a colocated plugin such as radius-skills, or `extensions/<name>/package.json`
+// for the split layout of the Canvas plugin (see scripts/plugins.mjs).
+// Changesets owns it (see docs/eng/RELEASING.md) and nothing else may be
+// hand-edited. This file is derived:
 //
 //   plugins/<name>/plugin.json      version                 (manifest clients read)
 //
 // The catalog entry in .github/plugin/marketplace.json is deliberately NOT
 // derived: a release leaves it alone, and each publish stamps the version into
-// the throwaway catalog copy it ships.
+// the throwaway catalog copy it ships. The Claude Code and Codex catalog,
+// .claude-plugin/marketplace.json, has no version field at all.
 //
 // The shared marketplace metadata.version is managed independently and plugin
 // version commands preserve it.
 //
-// The catalog on main is the manifest end users add. Each plugin entry's source
-// ref selects what a plain `marketplace add` installs: `<name>@edge` now, and a
-// released `<name>@<version>` after its stable launch. Edge publishes retarget
-// and restamp their throwaway catalog copy so the generated edge branch remains
-// independently installable after that switch.
+// The catalogs on main are the manifests end users add. Each plugin entry's
+// source ref selects what a plain `marketplace add` installs: `<name>@edge`
+// now, and a released `<name>@<version>` after its stable launch. Edge
+// publishes retarget and restamp their throwaway catalog copy so the generated
+// edge branch remains independently installable after that switch. A plugin
+// listed in both catalogs must name the same source path and ref in each, and
+// `--check` fails when they differ.
 //
 // Plugins version and release independently, so every per-plugin command takes
 // `--plugin <name>`; it may be omitted only while the repo ships exactly one.
@@ -28,6 +31,7 @@
 // Usage:
 //   node scripts/version.mjs [--plugin <name>]  print the source-of-truth version
 //   node scripts/version.mjs --check            fail if a derived file has drifted
+//                                                or the two catalogs disagree
 //   node scripts/version.mjs --sync             rewrite derived files from the sources
 //   node scripts/version.mjs --set <version> [--plugin <name>]
 //                                                write a stable version everywhere
@@ -43,11 +47,12 @@
 // Only the resolved version goes to stdout, so callers can do
 // `VERSION="$(node scripts/version.mjs)"`; everything else goes to stderr.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { listPlugins, repoRoot, requirePlugin } from "./plugins.mjs";
 
 const MARKETPLACE = ".github/plugin/marketplace.json";
+const CLAUDE_MARKETPLACE = ".claude-plugin/marketplace.json";
 
 // CI stamps prerelease versions such as 0.1.0-edge-0b33186, so this must
 // accept the full semver grammar rather than a bare MAJOR.MINOR.PATCH.
@@ -131,6 +136,28 @@ function derivedTargets() {
   }
 
   return targets;
+}
+
+// Copilot reads one catalog, and Claude Code and Codex read the other. A
+// plugin listed in both must install the same source from each.
+function catalogMismatches() {
+  if (!existsSync(join(repoRoot, CLAUDE_MARKETPLACE))) return [];
+  const copilot = read(MARKETPLACE).json.plugins ?? [];
+  const mismatches = [];
+  for (const entry of read(CLAUDE_MARKETPLACE).json.plugins ?? []) {
+    const other = copilot.find((candidate) => candidate.name === entry.name);
+    if (!other) continue;
+    for (const field of ["path", "ref"]) {
+      const copilotValue = other.source?.[field];
+      const claudeValue = entry.source?.[field];
+      if (copilotValue !== claudeValue) {
+        mismatches.push(
+          `  ${entry.name} source.${field}: ${JSON.stringify(copilotValue)} in ${MARKETPLACE}, ${JSON.stringify(claudeValue)} in ${CLAUDE_MARKETPLACE}`
+        );
+      }
+    }
+  }
+  return mismatches;
 }
 
 // An edge publish owns only the active catalog entry for the plugin it ships;
@@ -289,6 +316,7 @@ if (printReleaseNotes) {
   const drifted = derivedTargets().filter(
     (target) => target.get() !== target.expected
   );
+  const problems = [];
   if (drifted.length > 0) {
     const detail = drifted
       .map(
@@ -296,12 +324,20 @@ if (printReleaseNotes) {
           `  ${t.where} = ${JSON.stringify(t.get())}, expected ${JSON.stringify(t.expected)}`
       )
       .join("\n");
-    fail(
+    problems.push(
       `derived versions have drifted from the plugin manifests:\n${detail}\n` +
         `run \`pnpm run version:sync\` to repair them.`
     );
   }
-  console.error("every derived version is consistent");
+  const mismatches = catalogMismatches();
+  if (mismatches.length > 0) {
+    problems.push(
+      `the plugin catalogs install different sources:\n${mismatches.join("\n")}\n` +
+        `edit both catalogs so that they name the same path and ref.`
+    );
+  }
+  if (problems.length > 0) fail(problems.join("\n"));
+  console.error("every derived version and catalog source is consistent");
   const version = reportedVersion(pluginName);
   if (version) console.log(version);
 } else {

@@ -20,6 +20,7 @@ const SCRIPTS = ["version.mjs", "plugins.mjs", "module-entry.mjs"].map(
 );
 
 const MANIFEST = ".github/plugin/marketplace.json";
+const CLAUDE_MANIFEST = ".claude-plugin/marketplace.json";
 const PLUGIN_MANIFEST = "plugins/radius/plugin.json";
 const SOURCE_OF_TRUTH = "extensions/radius/package.json";
 
@@ -383,6 +384,107 @@ describe("scripts/version.mjs with a colocated plugin", () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).toBe("Skill notes.");
+  });
+});
+
+describe("scripts/version.mjs --check across both catalogs", () => {
+  const claudeEntry = (name, ref, path = `plugins/${name}`) => ({
+    name,
+    description: "Model an application for Radius.",
+    category: "development",
+    source: {
+      source: "git-subdir",
+      url: "https://github.com/radius-project/ai-extensions.git",
+      path,
+      ref
+    }
+  });
+
+  function bothCatalogs(claudePlugins) {
+    const root = writeRepository(
+      [
+        catalogEntry(objectSource("radius@edge")),
+        catalogEntry(
+          objectSource("radius-skills@edge", "radius-skills"),
+          "radius-skills"
+        )
+      ],
+      {
+        pluginDirs: [
+          { name: "radius" },
+          { name: "radius-skills", colocated: true }
+        ]
+      }
+    );
+    mkdirSync(join(root, ".claude-plugin"));
+    writeJson(join(root, CLAUDE_MANIFEST), {
+      name: "radius-plugins",
+      owner: { name: "Radius" },
+      plugins: claudePlugins
+    });
+    return root;
+  }
+
+  it("accepts catalogs that install the same source", () => {
+    const root = bothCatalogs([
+      claudeEntry("radius-skills", "radius-skills@edge")
+    ]);
+
+    expect(runVersion(root, "--check").status).toBe(0);
+  });
+
+  it.each([
+    [
+      "ref",
+      claudeEntry("radius-skills", "radius-skills@0.2.0"),
+      'radius-skills source.ref: "radius-skills@edge" in .github/plugin/marketplace.json, "radius-skills@0.2.0" in .claude-plugin/marketplace.json'
+    ],
+    [
+      "path",
+      claudeEntry("radius-skills", "radius-skills@edge", "plugins/skills"),
+      'radius-skills source.path: "plugins/radius-skills" in .github/plugin/marketplace.json, "plugins/skills" in .claude-plugin/marketplace.json'
+    ]
+  ])("fails when the catalogs name a different %s", (_field, entry, detail) => {
+    const root = bothCatalogs([entry]);
+
+    const result = runVersion(root, "--check");
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(
+      "the plugin catalogs install different sources"
+    );
+    expect(result.stderr).toContain(detail);
+  });
+
+  it("ignores a plugin that only one catalog lists", () => {
+    const root = bothCatalogs([claudeEntry("radius-aws", "radius-aws@0.1.0")]);
+
+    expect(runVersion(root, "--check").status).toBe(0);
+  });
+
+  it("never writes a version into the Claude catalog", () => {
+    const root = bothCatalogs([
+      claudeEntry("radius-skills", "radius-skills@edge")
+    ]);
+    const before = readFileSync(join(root, CLAUDE_MANIFEST), "utf8");
+
+    expect(runVersion(root, "--sync").status).toBe(0);
+    expect(
+      runVersion(root, "--set", "0.3.0", "--plugin", "radius-skills").status
+    ).toBe(0);
+    expect(
+      runVersion(
+        root,
+        "--set",
+        SNAPSHOT,
+        "--plugin",
+        "radius-skills",
+        "--channel",
+        "edge"
+      ).status
+    ).toBe(0);
+
+    expect(readFileSync(join(root, CLAUDE_MANIFEST), "utf8")).toBe(before);
   });
 });
 

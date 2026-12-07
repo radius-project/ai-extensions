@@ -1,6 +1,6 @@
-// Runs Copilot CLI on one case from `cases/` with the Radius plugin built
-// from this checkout. It sends the dataset prompt and checks that the agent
-// loads the `radius-app-bicep` skill and publishes `.radius/app.bicep`.
+// Runs Copilot CLI on one case from `cases/` with the radius-skills plugin
+// built from this checkout. It sends the dataset prompt and checks that the agent
+// loads the `radius-app-model` skill and publishes `.radius/app.bicep`.
 //
 // The CLI runs with the settings that the GitHub Copilot app uses: the CLI
 // version that the app bundles, Autopilot, and all permissions allowed. See
@@ -46,7 +46,7 @@ export const DATASET_PROMPT = "Model my app as a Radius application";
 export const TOKEN_VARIABLE = "COPILOT_GITHUB_TOKEN";
 
 /** The plugin skill that models the app. A passing run must load it. */
-export const MODELING_SKILL = "radius-app-bicep";
+export const MODELING_SKILL = "radius-app-model";
 
 /**
  * The time from the start of the run to the end of the session, including
@@ -121,7 +121,7 @@ export function parseRunOptions(argv, env) {
   return {
     caseFile,
     pluginDir: path.resolve(
-      values["plugin-dir"] ?? path.join(repoRoot, ".artifacts", "radius")
+      values["plugin-dir"] ?? path.join(repoRoot, ".artifacts", "radius-skills")
     ),
     workDir,
     outputDir,
@@ -213,7 +213,7 @@ export function copilotArgs({ model, reasoningEffort, logDir }) {
     "--autopilot",
     "--allow-all",
     // The app loads plugin extensions by default. This CLI version loads them
-    // only with this flag, and the skill needs the Radius extension.
+    // only with this flag.
     "--experimental",
     "--no-auto-update",
     `--secret-env-vars=${TOKEN_VARIABLE}`,

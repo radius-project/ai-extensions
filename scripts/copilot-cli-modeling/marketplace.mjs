@@ -1,9 +1,10 @@
-// Stages the locally built Radius plugin as a one-plugin local marketplace.
+// Stages the locally built radius-skills plugin as a one-plugin local
+// marketplace.
 //
 // Copilot installs plugins from marketplaces. A direct install from a path
 // still works, but Copilot reports it as deprecated. A local marketplace
 // directory that holds the built plugin uses the supported path and installs
-// the code under test, not the published `radius@edge` build.
+// the code under test, not the published `radius-skills@edge` build.
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -11,7 +12,7 @@ import path from "node:path";
 import { isJsonObject, parseJson } from "./json.mjs";
 
 export const MARKETPLACE_NAME = "radius-ci";
-export const PLUGIN_NAME = "radius";
+export const PLUGIN_NAME = "radius-skills";
 
 /** The source that `copilot plugin install` takes: `<plugin>@<marketplace>`. */
 export const PLUGIN_SOURCE = `${PLUGIN_NAME}@${MARKETPLACE_NAME}`;
@@ -25,14 +26,14 @@ export function marketplaceManifest() {
       {
         name: PLUGIN_NAME,
         source: `./${PLUGIN_NAME}`,
-        description: "Radius plugin built from this checkout"
+        description: "radius-skills plugin built from this checkout"
       }
     ]
   };
 }
 
 /**
- * Copies the built plugin into `marketplaceDir/radius` and writes the
+ * Copies the built plugin into `marketplaceDir/radius-skills` and writes the
  * manifest. Fails if the build output is missing or names another plugin.
  */
 export async function stageMarketplace({ pluginDir, marketplaceDir }) {
