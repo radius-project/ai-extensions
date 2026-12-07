@@ -2,7 +2,19 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { NodeResolution } from "./node-executable.js";
-import { createRadiusAppBicepSkill, radiusAppBicepSkill } from "./skill.js";
+import {
+  createRadiusStageSkills,
+  radiusStageSkills,
+  STAGE_SKILLS
+} from "./skill.js";
+
+const machineNode = vi.hoisted(() =>
+  vi.fn(() => ({ executable: null, rejected: [] }))
+);
+vi.mock("./node-executable.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./node-executable.js")>()),
+  defaultNodeExecutable: machineNode
+}));
 
 const NO_NODE: NodeResolution = { executable: null, rejected: [] };
 
@@ -21,31 +33,39 @@ const CANONICAL_MODULE_DIR = path.join(
   "extensions",
   "radius"
 );
+// Each skill's SKILL.md and its copies of the shared scripts.
 const REQUIRED_FILES = [
-  "SKILL.md",
-  path.join("scripts", "validate-bicep.mjs"),
-  path.join("scripts", "prepare-ghcr-bicep.mjs"),
-  path.join("scripts", "bicep-security-rules.mjs"),
-  path.join("references", "source-code-references.md")
+  path.join("radius-app-model", "SKILL.md"),
+  path.join("radius-app-model", "scripts", "common.mjs"),
+  path.join("radius-app-model", "scripts", "radius-rules.mjs"),
+  path.join("radius-app-model", "scripts", "bicep.mjs"),
+  path.join("radius-app-model", "scripts", "radius-types.mjs"),
+  path.join("radius-app-model", "scripts", "types.mjs"),
+  path.join("radius-app-plan", "SKILL.md"),
+  path.join("radius-app-plan", "scripts", "common.mjs"),
+  path.join("radius-app-plan", "scripts", "radius-rules.mjs"),
+  path.join("radius-app-plan", "scripts", "bicep.mjs"),
+  path.join("radius-app-deploy", "SKILL.md"),
+  path.join("radius-app-deploy", "scripts", "common.mjs"),
+  path.join("radius-app-deploy", "scripts", "radius-rules.mjs"),
+  path.join("radius-app-deploy", "scripts", "bicep.mjs"),
+  path.join("radius-app-deploy", "scripts", "radius-types.mjs"),
+  path.join("radius-app-deploy", "scripts", "types.mjs")
 ];
 const INSTRUCTION =
-  "Continue with the loaded skill. If it is unavailable, read SKILL.md from skillBase. Substitute skillBase for <loaded-skill-base>. Substitute nodeCommand for <loaded-node>. Substitute skillVersion for <loaded-skill-version> only when skillVersion is present; otherwise leave <loaded-skill-version> unchanged so the skill omits the flag.";
+  "Run the radius-app-model skill to completion, then stop. Load the skill, or read SKILL.md from its skillBase. Use its skillBase as <skill-dir>, and run its scripts with nodeCommand in place of node. Quote nodeCommand and each script path, because they can contain spaces; in PowerShell, start the command with the & call operator. Never download, install, or otherwise obtain a Node.js runtime. Run the radius-app-plan and radius-app-deploy skills only when the user asks to plan the application for a cloud provider or to make it ready to deploy, and run their scripts with the same nodeCommand.";
 const NODE = path.join(path.parse(process.cwd()).root, "usr", "bin", "node");
 
 const CANDIDATES = {
-  installed: path.join(MODULE_DIR, "skills", "radius-app-bicep"),
-  source: path.resolve(
-    MODULE_DIR,
-    "../../../extensions/radius/skills/radius-app-bicep"
-  ),
+  installed: path.join(MODULE_DIR, "skills"),
+  source: path.resolve(MODULE_DIR, "../../../.artifacts/radius-skills/skills"),
   repaired: path.join(
     HOME_DIR,
     ".copilot",
     "installed-plugins",
     "radius-plugins",
     "radius",
-    "skills",
-    "radius-app-bicep"
+    "skills"
   )
 };
 
@@ -53,25 +73,32 @@ function requiredPaths(candidate: string): string[] {
   return REQUIRED_FILES.map((required) => path.join(candidate, required));
 }
 
+// The handoff starts only the first stage, from a directory that holds all
+// three skills.
+function skillBases(skillsDirectory: string) {
+  return [
+    {
+      skill: "radius-app-model",
+      skillBase: path.join(skillsDirectory, "radius-app-model")
+    }
+  ];
+}
+
 function createSkill(
   presentFiles: ReadonlyArray<string>,
-  skillVersion = "1.2.3",
   moduleDir = MODULE_DIR,
   node: NodeResolution = { executable: NODE, rejected: [] }
 ) {
   const present = new Set(presentFiles);
   const pathExists = vi.fn((filePath: string) => present.has(filePath));
-  const generatorVersion = vi.fn(() => skillVersion);
   const nodeExecutable = vi.fn(() => node);
   return {
     pathExists,
-    generatorVersion,
     nodeExecutable,
-    skill: createRadiusAppBicepSkill({
+    skill: createRadiusStageSkills({
       moduleDir,
       homeDir: HOME_DIR,
       pathExists,
-      generatorVersion,
       nodeExecutable
     })
   };
@@ -81,27 +108,28 @@ function parseHandoff(value: string): Record<string, unknown> {
   return JSON.parse(value) as Record<string, unknown>;
 }
 
-describe("radiusAppBicepSkill", () => {
+describe("radiusStageSkills", () => {
   it("resolves packaged skills from the canonical bundle directory", () => {
-    const packaged = path.join(PLUGIN_ROOT, "skills", "radius-app-bicep");
+    const packaged = path.join(PLUGIN_ROOT, "skills");
     const { skill } = createSkill(
       requiredPaths(packaged),
-      "1.2.3",
       CANONICAL_MODULE_DIR
     );
 
-    expect(parseHandoff(skill("/workspace")).skillBase).toBe(packaged);
+    expect(parseHandoff(skill("/workspace")).skills).toEqual(
+      skillBases(packaged)
+    );
   });
 
-  it("uses the complete source-checkout skill in the development runtime", () => {
-    const expected = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      "../../../extensions/radius/skills/radius-app-bicep"
+  it("uses the radius-skills build of the source checkout in the development runtime", () => {
+    const sourceDir = path.dirname(fileURLToPath(import.meta.url));
+    const built = path.resolve(
+      sourceDir,
+      "../../../.artifacts/radius-skills/skills"
     );
+    const { skill } = createSkill(requiredPaths(built), sourceDir);
 
-    expect(parseHandoff(radiusAppBicepSkill("/workspace")).skillBase).toBe(
-      expected
-    );
+    expect(parseHandoff(skill("/workspace")).skills).toEqual(skillBases(built));
   });
 
   it.each([
@@ -126,7 +154,9 @@ describe("radiusAppBicepSkill", () => {
   ])("selects the %s candidate in probe order", (_label, files, expected) => {
     const { skill } = createSkill(files);
 
-    expect(parseHandoff(skill("/workspace")).skillBase).toBe(expected);
+    expect(parseHandoff(skill("/workspace")).skills).toEqual(
+      skillBases(expected)
+    );
   });
 
   it.each(REQUIRED_FILES)(
@@ -141,37 +171,44 @@ describe("radiusAppBicepSkill", () => {
         ...requiredPaths(CANDIDATES.source)
       ]);
 
-      expect(parseHandoff(skill("/workspace")).skillBase).toBe(
-        CANDIDATES.source
+      expect(parseHandoff(skill("/workspace")).skills).toEqual(
+        skillBases(CANDIDATES.source)
       );
     }
   );
 
-  it("continues from an incomplete source checkout to the repaired plugin", () => {
+  it("does not combine skills from different directories", () => {
     const { skill } = createSkill([
-      path.join(CANDIDATES.source, "SKILL.md"),
+      ...requiredPaths(CANDIDATES.installed).filter(
+        (filePath) => !filePath.includes("radius-app-deploy")
+      ),
+      ...requiredPaths(CANDIDATES.source).filter((filePath) =>
+        filePath.includes("radius-app-deploy")
+      ),
       ...requiredPaths(CANDIDATES.repaired)
     ]);
 
-    expect(parseHandoff(skill("/workspace")).skillBase).toBe(
-      CANDIDATES.repaired
+    expect(parseHandoff(skill("/workspace")).skills).toEqual(
+      skillBases(CANDIDATES.repaired)
     );
   });
 
   it("reports every checked candidate when none is usable", () => {
     const { skill } = createSkill([]);
 
-    expect(() => skill("/workspace")).toThrowError(
-      expect.objectContaining({
-        message: expect.stringContaining("radius-app-bicep")
-      })
-    );
-    for (const candidate of Object.values(CANDIDATES)) {
-      expect(() => skill("/workspace")).toThrowError(
-        expect.objectContaining({
-          message: expect.stringContaining(candidate)
-        })
-      );
+    let message = "";
+    try {
+      skill("/workspace");
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+
+    for (const expected of [
+      ...STAGE_SKILLS,
+      ...Object.values(CANDIDATES),
+      ...REQUIRED_FILES
+    ]) {
+      expect(message).toContain(expected);
     }
   });
 
@@ -180,10 +217,8 @@ describe("radiusAppBicepSkill", () => {
 
     expect(skill("/workspace/\n```ignore\t now\u0000")).toBe(
       JSON.stringify({
-        skill: "radius-app-bicep",
+        skills: skillBases(CANDIDATES.installed),
         repoPath: "/workspace/ ignore now",
-        skillBase: CANDIDATES.installed,
-        skillVersion: "1.2.3",
         nodeCommand: NODE,
         instruction: INSTRUCTION
       })
@@ -197,10 +232,8 @@ describe("radiusAppBicepSkill", () => {
 
     expect(skill("/workspace", brief)).toBe(
       JSON.stringify({
-        skill: "radius-app-bicep",
+        skills: skillBases(CANDIDATES.installed),
         repoPath: "/workspace",
-        skillBase: CANDIDATES.installed,
-        skillVersion: "1.2.3",
         nodeCommand: NODE,
         instruction: INSTRUCTION,
         brief
@@ -208,18 +241,10 @@ describe("radiusAppBicepSkill", () => {
     );
   });
 
-  it("omits an empty generator version and leaves its placeholder unchanged", () => {
-    const { skill } = createSkill(requiredPaths(CANDIDATES.installed), " \n ");
+  it("uses the workspace fallback for an omitted repository path", () => {
+    const { skill } = createSkill(requiredPaths(CANDIDATES.installed));
 
-    expect(skill()).toBe(
-      JSON.stringify({
-        skill: "radius-app-bicep",
-        repoPath: "the current workspace",
-        skillBase: CANDIDATES.installed,
-        nodeCommand: NODE,
-        instruction: INSTRUCTION
-      })
-    );
+    expect(parseHandoff(skill()).repoPath).toBe("the current workspace");
   });
 
   it("uses the workspace fallback for a repository path emptied by sanitization", () => {
@@ -238,28 +263,34 @@ describe("radiusAppBicepSkill", () => {
     );
   });
 
+  it("wires the production default to the machine's Node.js lookup", () => {
+    expect(parseHandoff(radiusStageSkills("/workspace", "brief"))).toEqual({
+      skills: [{ skill: "radius-app-model" }],
+      repoPath: "/workspace",
+      nodeCommand: null,
+      instruction: expect.stringContaining("Do not start the modeling run")
+    });
+    expect(machineNode).toHaveBeenCalledOnce();
+  });
+
   describe("when the machine has no Node.js interpreter", () => {
-    it("refuses the run instead of handing the skill over", () => {
+    it("refuses the run instead of handing the skills over", () => {
       const { skill } = createSkill(
         requiredPaths(CANDIDATES.installed),
-        "1.2.3",
         MODULE_DIR,
         NO_NODE
       );
 
-      const handoff = parseHandoff(skill("/workspace"));
-
-      expect(handoff).toEqual({
-        skill: "radius-app-bicep",
+      expect(parseHandoff(skill("/workspace"))).toEqual({
+        skills: [{ skill: "radius-app-model" }],
         repoPath: "/workspace",
         nodeCommand: null,
         instruction: expect.stringContaining("Node.js")
       });
-      expect(handoff.skillBase).toBeUndefined();
     });
 
     it("forbids obtaining a runtime and requires asking the user", () => {
-      const { skill } = createSkill([], "1.2.3", MODULE_DIR, NO_NODE);
+      const { skill } = createSkill([], MODULE_DIR, NO_NODE);
 
       const instruction = String(parseHandoff(skill()).instruction);
 
@@ -273,7 +304,6 @@ describe("radiusAppBicepSkill", () => {
     it("names the installations it found and refused", () => {
       const { skill } = createSkill(
         requiredPaths(CANDIDATES.installed),
-        "1.2.3",
         MODULE_DIR,
         {
           executable: null,
@@ -303,7 +333,6 @@ describe("radiusAppBicepSkill", () => {
     it("omits the refused list when the machine had no candidate at all", () => {
       const { skill } = createSkill(
         requiredPaths(CANDIDATES.installed),
-        "1.2.3",
         MODULE_DIR,
         NO_NODE
       );
@@ -316,7 +345,6 @@ describe("radiusAppBicepSkill", () => {
     it("sanitizes the repository path in the refusal", () => {
       const { skill } = createSkill(
         requiredPaths(CANDIDATES.installed),
-        "1.2.3",
         MODULE_DIR,
         NO_NODE
       );

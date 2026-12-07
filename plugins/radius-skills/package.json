@@ -9,7 +9,8 @@
   "description": "Radius application modeling skills: model an application for Radius, plan it for a cloud provider, and make it deployable.",
   "exports": {
     "./layout": "./layout.mjs",
-    "./assemble": "./assemble.mjs"
+    "./assemble": "./assemble.mjs",
+    "./test/harness": "./test/support/harness.ts"
   },
   "scripts": {
     "build": "node build.mjs",

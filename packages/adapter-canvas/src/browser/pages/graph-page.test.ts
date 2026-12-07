@@ -184,7 +184,10 @@ describe("initializeGraphPage", () => {
       bodies.push(JSON.parse(String(init?.body)));
       return jsonResponse(
         bodies.length === 1 ?
-          { modelingFailed: true, error: "Recipe unavailable. Click Refresh." }
+          {
+            modelingFailed: true,
+            error: "Recipe unavailable. Click Refresh."
+          }
         : { needsAppBicep: true }
       );
     });
@@ -345,36 +348,6 @@ describe("initializeGraphPage", () => {
     expect(bodies.at(-1)).toMatchObject({ retryModeling: true });
     teardown();
   });
-
-  it.each([false, true])(
-    "shows a stopped notice alongside the graph (preloaded: %s)",
-    async (loaded) => {
-      const { browser, button, status } = fixture({ loaded });
-      withEnvironment(browser);
-      const render = vi.fn();
-      const resources = [{ id: "app/web" }];
-      const authoringStopped =
-        "Application modeling stopped. Select Refresh to try again.";
-      browser.net.handle("/api/load-graph", () =>
-        jsonResponse({ resources, authoringStopped })
-      );
-      const teardown = initializeGraphPage(
-        browser.context,
-        globals({ radiusRenderGraph: render })
-      );
-      await flushPromises();
-      expect(render).toHaveBeenLastCalledWith(
-        "graph-container",
-        resources,
-        expect.anything()
-      );
-      expect(status?.textContent).toBe(authoringStopped);
-      expect(status?.style.display).not.toBe("none");
-      expect(button.textContent).toBe(GRAPH_RETRY_LABEL);
-      expect(button.disabled).toBe(false);
-      teardown();
-    }
-  );
 
   it("keeps working on pages without a primary button", async () => {
     const { browser } = fixture({ withButton: false });

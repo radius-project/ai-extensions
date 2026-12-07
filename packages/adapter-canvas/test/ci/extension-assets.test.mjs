@@ -106,7 +106,6 @@ describe(".github/extension release assets", () => {
 
   it("routes all owning skills to the same reviewed failure-report flow", () => {
     const skills = [
-      "radius-app-bicep",
       "radius-app-graph",
       "radius-deploy",
       "radius-environment",

@@ -2,14 +2,22 @@
 ---
 name: Changesets
 
-# Changeset feedback for pull requests. This workflow only comments; it never
-# fails a pull request, following the Changesets project's own recommendation
-# against blocking contributions over a missing changeset.
+# Changeset feedback for pull requests. The status and comment jobs only
+# comment; they never fail a pull request, following the Changesets project's
+# own recommendation against blocking contributions over a missing changeset.
 #
 # Label a pull request `pr:no-changeset` to record that the omission is
 # deliberate. The reminder is then replaced by a note saying so, rather than
 # left behind to look unaddressed. `labeled`/`unlabeled` are triggers so the
 # label takes effect immediately instead of waiting for the next push.
+#
+# One rule does fail a pull request, and the label does not waive it. The
+# radius-skills plugin and the Canvas plugin, radius, both ship the modeling
+# skills, so a change under plugins/radius-skills/skills/ or
+# plugins/radius-skills/shared/, to plugins/radius-skills/layout.mjs or
+# assemble.mjs, or to packages/core/src/modeling/radius-rules.mjs needs
+# changesets for both. Otherwise only one plugin ships the change, and the next
+# radius release fails its skill parity check.
 
 on:
   pull_request_target:
@@ -51,6 +59,40 @@ jobs:
       - name: Generate changeset status
         id: status
         uses: changesets/action/pr-status@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
+
+  modeling-skills:
+    name: Require changesets for the modeling skills
+    if: github.event.pull_request.head.ref != 'changeset-release/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      # The trusted base checkout supplies the script. The pull request head is
+      # fetched only as Git objects that the script reads as data: nothing from
+      # it is checked out or run.
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch the pull request head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+
+      - name: Require changesets for radius-skills and radius
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: >-
+          node scripts/skills-changesets.mjs
+          --base "$BASE_SHA" --head "$HEAD_SHA"
 
   comment:
     name: Report changeset status

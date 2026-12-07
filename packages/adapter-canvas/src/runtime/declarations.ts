@@ -175,12 +175,12 @@ export const RADIUS_SESSION_START_CONTEXT = `When opening the Radius Canvas (can
 3. Treat the current Copilot session worktree branch as the graph branch. Do not default graph views to main for the session repo.
 In every example below, "<radius-instance>" means the existing Radius Canvas instanceId when one is open, or "${RADIUS_CANVAS_INSTANCE_ID}" only when none is open.
 
-When the user explicitly asks to create or update the application model, use radius_generate_app and follow the radius-app-bicep skill to completion. For a combined request such as "generate the model and show me the graph", this explicit-authoring instruction takes precedence over the graph-only flow below: complete authoring successfully, then open the requested graph.
+When the user explicitly asks to create or update the application model, use radius_generate_app and follow the radius-app-model skill to completion. Run the radius-app-plan skill only when the user asks to plan the application for a cloud provider, and the radius-app-deploy skill only when they ask to make it ready to deploy. For a combined request such as "generate the model and show me the graph", this explicit-authoring instruction takes precedence over the graph-only flow below: complete authoring successfully, then open the requested graph.
 
 When the user asks to "show me the app graph", "show me the application graph", "show the app graph", or similar phrases, without explicitly requesting model creation or updates:
 1. Open the graph Canvas first, without checking for or generating app.bicep: open_canvas({ canvasId: "radius", instanceId: "<radius-instance>", input: { page: "graph", repo: "<current-repo>" } }).
-2. Let the Canvas detect a missing app.bicep and queue its automatic radius-app-bicep authoring handoff. Do not inspect the workspace or poll to detect a missing model, and do not start missing-model generation independently through radius_generate_app, the radius-app-bicep skill, or a delegated agent.
-3. After opening, do not wait for the model. Continue with any other part of the user's request, or end the turn. You may inspect an already-ready graph for missing source references. For that check, call get_graph_resources at most once; if ready is false, stop the reference check without waiting or retrying. Repair missing source references on a ready graph through the radius-app-graph skill's radius-app-bicep repair workflow.
+2. Let the Canvas detect a missing app.bicep and queue its automatic authoring handoff. Do not inspect the workspace or poll to detect a missing model, and do not start missing-model generation independently through radius_generate_app, the Radius modeling skills, or a delegated agent.
+3. After opening, do not wait for the model. Continue with any other part of the user's request, or end the turn. You may inspect an already-ready graph for missing source references. For that check, call get_graph_resources at most once; if ready is false, stop the reference check without waiting or retrying. Repair missing source references on a ready graph through the radius-app-graph skill's repair workflow.
 
 For the current workspace repo and branch, the graph and planned pages render from the on-disk working tree, so no push is needed (modeling does not push). For a different repo or branch, the canvas reads .radius/app.bicep from that remote branch, so it must be committed and pushed there.
 
@@ -196,7 +196,7 @@ When the user asks to "show the diff", "compare branches", "app graph diff": ope
 
 CRITICAL: Once a Radius Canvas is open, always use its actual instanceId for every Radius Canvas operation. Use "${RADIUS_CANVAS_INSTANCE_ID}" only for the first open when no Radius instance exists.
 
-When planned graph resolution cannot resolve a resource type, distinguish two cases. (1) The type exists but no recipe or recipe pack is registered for it in the target Environment: report the unresolved type and explain that a recipe pack providing it must be registered to the environment; do NOT generate a custom type or an inline singleton recipe for this case. (2) No built-in type fits the needed backing service at all: the radius-app-bicep skill generates a custom resource type (namespace Radius.Resources) together with its own recipe pack, following the skill's custom-resource-types guidance (Azure scope for now). In both cases recipes are supplied via recipe packs, not inline per-type singleton recipes, so do NOT fabricate a singleton recipe in app.bicep or in the graph. If a needed service is not provisionable on Azure, report it to the user instead of inventing a type.
+When planned graph resolution cannot resolve a resource type, distinguish two cases. (1) The type exists but no recipe or recipe pack is registered for it in the target Environment: report the unresolved type and explain that a recipe pack providing it must be registered to the environment; do NOT generate a custom type or an inline singleton recipe for this case. (2) No built-in type fits the needed backing service at all: the radius-app-model skill defines a custom resource type (namespace Radius.Resources), and the radius-app-plan skill writes its recipe pack, following those skills' guidance. In both cases recipes are supplied via recipe packs, not inline per-type singleton recipes, so do NOT fabricate a singleton recipe in app.bicep or in the graph. If a needed service is not provisionable on Azure, report it to the user instead of inventing a type.
 
 ${RADIUS_FAILURE_REPORT_CONTEXT}`;
 
@@ -212,7 +212,7 @@ export const RADIUS_TOOL_DECLARATIONS: readonly ToolDeclaration[] = deepFreeze([
   {
     name: "radius_generate_app",
     description:
-      "Starts Radius app.bicep authoring after checking whether the repository is modelable. For supported repositories, returns one JSON object with the radius-app-bicep skill name, repository path, packaged skill path, the absolute path of the Node.js interpreter the skill's scripts must run under (nodeCommand), instruction, optional generator version, and optional ambiguity brief. When the machine has no supported Node.js installation, returns a JSON object with nodeCommand set to null, the installations that were found and refused, and an instruction to stop and ask the user to install Node.js — never to download or install a runtime. For repositories without a Dockerfile, returns a Markdown refusal instead of invoking the skill handoff.",
+      "Starts Radius app.bicep authoring after checking whether the repository is modelable. For supported repositories, returns one JSON object with the radius-app-model skill and its packaged skill path, the repository path, the absolute path of the Node.js interpreter the skills' scripts must run under (nodeCommand), instruction, and optional ambiguity brief. When the machine has no supported Node.js installation, returns a JSON object with nodeCommand set to null, the installations that were found and refused, and an instruction to stop and ask the user to install Node.js — never to download or install a runtime. For repositories without a Dockerfile, returns a Markdown refusal instead of invoking the skill handoff.",
     parameters: {
       type: "object",
       properties: {
@@ -226,7 +226,7 @@ export const RADIUS_TOOL_DECLARATIONS: readonly ToolDeclaration[] = deepFreeze([
   {
     name: "radius_report_modeling_failure",
     description:
-      "Reports a permanent radius-app-bicep authoring failure that left the application definition missing or blank. Use only when the Canvas handoff supplies the exact instance, repository, branch, and attempt token; never report transient failures or cancellations.",
+      "Reports a permanent Radius modeling failure that left the application definition missing or blank. Use only when the Canvas handoff supplies the exact instance, repository, branch, and attempt token; never report transient failures or cancellations.",
     parameters: {
       type: "object",
       properties: {
@@ -280,30 +280,12 @@ export const RADIUS_TOOL_DECLARATIONS: readonly ToolDeclaration[] = deepFreeze([
     }
   },
   {
-    name: "radius_complete_app_authoring",
-    description:
-      "Completes or cancels a managed Radius Canvas authoring handoff. Pass its request token. Completion validates the exact staged model and promotes it only if the originating worktree and attempt are still current.",
-    parameters: {
-      type: "object",
-      properties: {
-        requestToken: { type: "string" },
-        outcome: { type: "string", enum: ["complete", "cancel"] }
-      },
-      required: ["requestToken", "outcome"]
-    }
-  },
-  {
     name: "radius_publish_custom_type_extension",
     description:
       "Compiles a Radius resource-type manifest into a local Bicep extension package using the extension's managed rad binary, so a generated app.bicep can reference the Radius.Resources/* custom types it declares. Use this instead of running `rad bicep publish-extension` directly. Produces a local .tgz (no registry, no authentication). Paths are confined to the workspace .radius/ directory.",
     parameters: {
       type: "object",
       properties: {
-        requestToken: {
-          type: "string",
-          description:
-            "The managed authoring request token, when provided by the Canvas. Pass no paths with this token."
-        },
         manifestPath: {
           type: "string",
           description:
@@ -317,7 +299,7 @@ export const RADIUS_TOOL_DECLARATIONS: readonly ToolDeclaration[] = deepFreeze([
         stagingDir: {
           type: "string",
           description:
-            "Staging directory of the modeling run, relative to the workspace .radius/ directory (for example .staging-<runId>). Pass the directory promote-app-model.mjs --begin printed so the published package lands with the rest of the run instead of in .radius/."
+            "Staging directory of the modeling run, relative to the workspace .radius/ directory (for example .staging-<runId>). Pass the staging directory that the modeling skill's begin command printed so the published package lands with the rest of the run instead of in .radius/."
         }
       }
     }
@@ -329,15 +311,10 @@ export const RADIUS_TOOL_DECLARATIONS: readonly ToolDeclaration[] = deepFreeze([
     parameters: {
       type: "object",
       properties: {
-        requestToken: {
-          type: "string",
-          description:
-            "The managed authoring request token, when provided by the Canvas."
-        },
         file: {
           type: "string",
           description:
-            "For managed authoring, the staged recipe filename only (e.g. <type>-recipe.bicep); otherwise the path relative to the workspace .radius/ directory."
+            "Path to the recipe Bicep file, relative to the workspace .radius/ directory (e.g. .radius/<type>-recipe.bicep)."
         },
         target: {
           type: "string",

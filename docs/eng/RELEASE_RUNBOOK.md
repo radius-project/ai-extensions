@@ -15,7 +15,7 @@ A stable release is **identified by its version** and nothing about it moves aft
 
 Each marketplace catalog lists one entry per plugin, and each entry's `source.ref` on `main` selects what a plain `marketplace add` installs. The GitHub Copilot catalog, `.github/plugin/marketplace.json`, lists `radius` and `radius-skills`. The Claude Code and Codex catalog, `.claude-plugin/marketplace.json`, lists only `radius-skills`. Today each entry points at `<plugin>@edge`. After a plugin's first stable release, change that field to that release's `<plugin>@<version>`, and re-point it when a newer one ships. Generated edge catalogs continue to point to edge, so the switch does not retire the preview channel.
 
-Plugins release **independently**: cutting `radius` never touches another plugin's refs, and pending changesets for the others stay queued for their own release.
+Plugins release **independently**: cutting `radius` never touches another plugin's refs, and pending changesets for the others stay queued for their own release. The one ordering rule is that `radius-skills` releases before `radius`; see [Release radius-skills before radius](#release-radius-skills-before-radius).
 
 Edge needs nothing from you. The rest of this page is the stable release.
 
@@ -50,11 +50,57 @@ Releases bundle the CLI pin and reference workflow actions at their exact source
 
 1. **Start it.** GitHub → **Actions** → **Release** → **Run workflow**, from `main`. Leave **plugin** empty to release everything with a pending changeset, or type one plugin name to release only that one.
 2. **Wait for the release pull request.** Its title names the selected plugin scope and it uses the `changeset-release/main` branch. Only one scope can have an open release PR; a differently scoped dispatch fails instead of overwriting it.
-3. **Review it** like any other pull request. It should contain only the selected version bumps, changelog entries, derived manifests, and deletion of the consumed changesets. Read each changelog the way a user would. To include one more change for the same scope, land it on `main` with its changeset and re-run step 1; the same pull request updates in place. Never push a commit to `changeset-release/main` yourself - the branch is rebuilt from `main` on every version run, so a hand-written commit is both lost and outside the changelog Changesets generates.
+3. **Review it** like any other pull request. It should contain only the selected version bumps, changelog entries, derived manifests, and deletion of the consumed changesets. Read each changelog the way a user would. For a `radius` release, run the [modeling skill parity check](#check-the-modeling-skill-parity) on the release branch before you merge. To include one more change for the same scope, land it on `main` with its changeset and re-run step 1; the same pull request updates in place. Never push a commit to `changeset-release/main` yourself - the branch is rebuilt from `main` on every version run, so a hand-written commit is both lost and outside the changelog Changesets generates.
 4. **Merge it, squashing.** This is the point of no return: merging is what publishes. The release is derived from the merge's first-parent diff, so it must land as one commit; a rebase merge of a release pull request that carries more than one commit publishes nothing and fails the run.
 5. **Watch the Release run** that the merge triggers. It rebuilds and re-checks that exact commit before it touches anything public.
 
 Nothing has shipped until step 4, so steps 1 to 3 are safe to repeat.
+
+## Release radius-skills before radius
+
+The Canvas plugin `radius` ships the three modeling skills of `radius-skills`: `radius-app-model`, `radius-app-plan`, and `radius-app-deploy`. Before a `radius` publish leg creates any ref, it checks that its bundled copies match `radius-skills` byte for byte. If the same run also releases `radius-skills`, the check uses that run's `radius-skills` build. Otherwise it uses the published `radius-skills@<version>` tag, where `<version>` is the version in `plugins/radius-skills/package.json` at the release commit. A difference or a missing tag fails the `radius` release after its release pull request has merged, so release in this order:
+
+1. **Release `radius-skills`.** Run **Release** with **plugin** set to `radius-skills`, merge its release pull request, and [confirm it shipped](#confirm-it-shipped).
+2. **Release `radius`.** Run **Release** with **plugin** set to `radius`. Its release pull request now starts from a `main` that records the released `radius-skills` version. Alternatively, leave **plugin** empty to release both in one run.
+3. **Point both catalogs at the stable `radius-skills`.** After each stable `radius-skills` release, open a pull request that sets `source.ref` to `radius-skills@<version>` in both `.github/plugin/marketplace.json` and `.claude-plugin/marketplace.json`. `pnpm run version:check` fails when the two catalogs name a different `source.path` or `source.ref` for a plugin.
+
+Every pull request that changes `plugins/radius-skills/skills/`, `plugins/radius-skills/shared/`, `plugins/radius-skills/layout.mjs`, or `plugins/radius-skills/assemble.mjs` must add changesets for both plugins, so a skill change is never pending for only one of them.
+
+### Check the modeling skill parity
+
+Run the same check that the release workflow runs. From a checkout of the release branch (`changeset-release/main`), build both plugins and compare the bundle with the local `radius-skills` build:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter radius-skills run build
+pnpm --filter @radius-project/adapter-canvas run build
+node scripts/skills-parity.mjs --bundle .artifacts/radius/skills \
+  --reference .artifacts/radius-skills/skills
+```
+
+If the release does not include `radius-skills`, also compare the bundle with the published tag that the workflow uses:
+
+```bash
+version="$(node scripts/version.mjs --plugin radius-skills)"
+git fetch --no-tags origin "refs/tags/radius-skills@${version}:refs/tags/radius-skills@${version}"
+node scripts/skills-parity.mjs --bundle .artifacts/radius/skills \
+  --ref "radius-skills@${version}"
+```
+
+The script prints the skills that match, or lists each file that differs, is missing, or is on one side only, and exits with status 1. If the tag is missing or the skills differ, do not merge the `radius` release pull request. Release `radius-skills` first, or release both in one run.
+
+To compare two releases that are already published, use git alone. Set `A` to the `radius` version and `B` to the `radius-skills` version, for example `A=0.7.0 B=0.1.0`. Each tag names an orphan commit that publishes the plugin at `plugins/<plugin>/`, so equal tree IDs mean equal skill folders:
+
+```sh
+git fetch --no-tags origin "refs/tags/radius@$A:refs/tags/radius@$A" \
+  "refs/tags/radius-skills@$B:refs/tags/radius-skills@$B"
+for s in radius-app-model radius-app-plan radius-app-deploy; do
+  test "$(git rev-parse "radius@$A:plugins/radius/skills/$s")" = \
+       "$(git rev-parse "radius-skills@$B:plugins/radius-skills/skills/$s")" || echo "differs: $s"
+done
+```
+
+The loop prints nothing when the three skill folders match. A tree ID also covers file modes, which `skills-parity.mjs` ignores, so a difference here that the script does not report is a file mode difference.
 
 ## Confirm it shipped
 
@@ -93,5 +139,7 @@ Re-run **the same failed run**. Do not push a new commit to force it, and do not
 For a mutable published release, a rerun reconciles assets with `--clobber` before checking them. For any actually immutable release, the workflow reuses its native SBOM and verifies protected assets without modifying them. If that verification fails, fix the problem on `main` and cut the next version.
 
 If the run fails at **Detect a stable release** with `versions no plugin`, the merge did not carry the whole release pull request, so nothing was published and `main` now carries a version that has no release. The event cannot be replayed, so recover by reverting that merge on `main` - which restores the consumed changesets and the previous version - and then repeating [Cut the release](#cut-the-release) from step 1, squashing the merge this time.
+
+If a `radius` run fails at **Check the bundled modeling skills match radius-skills**, the bundled skills do not match the `radius-skills` reference, or the `radius-skills@<version>` tag does not exist. A rerun compares the same commit with the same reference, so it fails again. Recover as for `versions no plugin`: revert the release merge on `main`, release `radius-skills`, and then cut `radius` again.
 
 If a release turns out to be broken, fix it on `main` and cut the next version. Do not rewrite versioned branches or their release tags even while GitHub releases are operating in mutable mode.

@@ -242,8 +242,6 @@ import {
   prepareSourceRefResources,
   setSourceRefResources
 } from "./source-refs.js";
-import type { SourceRefContextInput, SourceRefEntry } from "./source-refs.js";
-import type { HostCallbackDependencies } from "./runtime/dependencies.js";
 import {
   generateVerifyWorkflow,
   syncRepoWorkflows,
@@ -568,7 +566,6 @@ interface AppBicepHandoffInput {
   // by the runtime just before it mints attempt tokens and speaks.
   isCurrent?: () => boolean;
   environmentKey?: string;
-  userRequested?: boolean;
 }
 
 export interface DeployRepairHandoffInput {
@@ -1156,7 +1153,7 @@ async function ensureWorkflowsCurrent(
 
 // no access to the SDK `session`, so when a graph/generate route finds no
 // app.bicep it delegates through this hook, which injects a user turn asking the
-// agent to run the radius-app-bicep skill. This is what makes branch/repo
+// agent to run the Radius modeling skills. This is what makes branch/repo
 // selection (not just canvas open) trigger generation automatically.
 let appBicepHandoff: AppBicepHandoff | null = null;
 export function setAppBicepHandoff(fn: AppBicepHandoff | null): void {
@@ -1331,8 +1328,7 @@ function triggerAppBicepHandoff(
   progressView: GraphProgressView = page === "graph-diff" ? "diff" : "graph",
   isCurrent?: () => boolean,
   environmentKey?: string,
-  onFailure?: (message: string) => void,
-  userRequested?: boolean
+  onFailure?: (message: string) => void
 ): void {
   const handoff = appBicepHandoff;
   if (!handoff || !repo) return;
@@ -1348,8 +1344,7 @@ function triggerAppBicepHandoff(
         progressView,
         state: entry?.state,
         isCurrent,
-        environmentKey,
-        ...(userRequested === undefined ? {} : { userRequested })
+        environmentKey
       })
     )
     .catch((error: unknown) => {
@@ -5377,23 +5372,6 @@ export interface ProductionCanvasServerRuntimeOptions {
 export function createProductionCanvasServerRuntime(
   options: ProductionCanvasServerRuntimeOptions
 ) {
-  let authoringLifecycle:
-    | Parameters<HostCallbackDependencies["setAuthoringLifecycle"]>[0]
-    | undefined;
-  function prepareGraphSelection(
-    entry: SourceRefEntry,
-    view: unknown,
-    input: SourceRefContextInput
-  ) {
-    const previous = { ...entry.state.sourceRefSelectionEpochs };
-    const context = prepareSourceRefResources(entry, view, input);
-    if (
-      previous[context.view] !==
-      entry.state.sourceRefSelectionEpochs?.[context.view]
-    )
-      authoringLifecycle?.selectionChanged(entry.state);
-    return context;
-  }
   function observeServerWorkspaceModelingRun(
     state: CanvasState,
     repo: string,
@@ -5407,8 +5385,7 @@ export function createProductionCanvasServerRuntime(
         branch: state.workspaceBranch ?? "",
         path: state.workspacePath
       },
-      modelingRunLastActivityAtMs,
-      () => authoringLifecycle?.liveStage(state, repo, branches)
+      modelingRunLastActivityAtMs
     );
   }
   const {
@@ -6025,7 +6002,7 @@ export function createProductionCanvasServerRuntime(
     commitBranchResolution: (entry, repo, resolution) =>
       commitWorkspaceBranchResolution(entry.state, repo, resolution),
     prepareSourceRef: (entry, context) =>
-      prepareGraphSelection(entry, "graph", context),
+      prepareSourceRefResources(entry, "graph", context),
     commitSourceRef: (entry, resources, context, expectedToken) =>
       setSourceRefResources(entry, "graph", resources, context, expectedToken),
     isCurrentSourceRef: (entry, expectedToken) =>
@@ -6091,7 +6068,7 @@ export function createProductionCanvasServerRuntime(
       listBranchPaths: (entry, repo, branch) =>
         listBranchPaths(entry, repo, branch),
       prepareSourceRefResources: (entry, view, sourceRefInput) =>
-        prepareGraphSelection(entry, view, sourceRefInput),
+        prepareSourceRefResources(entry, view, sourceRefInput),
       setSourceRefResources: (entry, view, resources, sourceRefInput, token) =>
         setSourceRefResources(entry, view, resources, sourceRefInput, token),
       isCurrentSourceRefToken,
@@ -6105,8 +6082,6 @@ export function createProductionCanvasServerRuntime(
       computeGraphDiff: (baseResources, headResources) =>
         computeGraphDiff(baseResources, headResources),
       observeModelingRun: observeServerWorkspaceModelingRun,
-      isAuthoringCancelled: (input) =>
-        authoringLifecycle?.isCancelled(input) ?? Promise.resolve(false),
       readBranchSourceRevision: (entry, repo, branch) =>
         readSelectedSourceRevision(entry.state, repo, branch, {
           isWorkspaceSelection,
@@ -6583,7 +6558,7 @@ export function createProductionCanvasServerRuntime(
   const deployRequestService = createDeployRequestService({
     runtime: deploymentRuntime,
     plannedGraph: createPlannedGraphRecoveryService({
-      prepareSourceRefResources: prepareGraphSelection,
+      prepareSourceRefResources,
       setSourceRefResources,
       readModelForSelection: graphSources.readForRecovery,
       radArtifactsDirForSelection: graphSources.stage,
@@ -6729,12 +6704,6 @@ export function createProductionCanvasServerRuntime(
 
   return {
     servers: canvasServer.instances,
-    prepareGraphSelection,
-    setAuthoringLifecycle: (
-      lifecycle: NonNullable<typeof authoringLifecycle>
-    ) => {
-      authoringLifecycle = lifecycle;
-    },
     deploymentRuntime,
     detachDeploymentView: deploymentViews.detach,
     setupExecution,

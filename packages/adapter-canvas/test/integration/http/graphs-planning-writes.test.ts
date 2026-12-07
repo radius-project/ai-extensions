@@ -158,7 +158,6 @@ function start(
         pipeline,
         triggerAppBicepHandoff: () => {},
         observeModelingRun: () => Promise.resolve(null),
-        isAuthoringCancelled: async () => false,
         readBranchSourceRevision: (_entry, _repo, branch) =>
           Promise.resolve(active.commits?.[branch] ?? ""),
         triggerGraphRepairHandoff: () => ({
@@ -595,7 +594,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       error:
-        "Copilot is generating .radius/app.bicep with the Radius app-bicep skill.",
+        "Copilot is generating .radius/app.bicep with the Radius modeling skills.",
       needsAppBicep: true,
       repo: "octo/app",
       branch: "main"

@@ -478,56 +478,34 @@ describe("initializePlannedGraphPage", () => {
     expect(environment.listenerCount()).toBe(0);
   });
 
-  it.each([false, true])(
-    "reconciles cached planned resources (authoring stopped: %s)",
-    async (stopped) => {
-      const { browser, status, button } = fixture({
-        resources: [{ id: "app/web" }]
-      });
-      let planCalls = 0;
-      let requestBody = "";
-      const authoringStopped =
-        "Application modeling stopped. Select Refresh to try again.";
-      browser.net.handle("/api/plan-graph", (init) => {
-        planCalls++;
-        requestBody = String(init?.body ?? "");
-        return jsonResponse({
-          refreshed: true,
-          ...(stopped ? { authoringStopped } : {})
-        });
-      });
-      const destroy = vi.fn();
-      const render = vi.fn(() => ({ update: vi.fn(), destroy }));
-      initializePlannedGraphPage(browser.context, {
-        radiusRenderGraph: render,
-        radiusSetGraphLoading: vi.fn()
-      });
-      await flushPromises();
-      // After selectors load, queue(true) fires immediately (no debounce).
-      browser.clock.tick(0);
-      await flushPromises();
+  it("reconciles cached planned resources", async () => {
+    const { browser, status } = fixture({
+      resources: [{ id: "app/web" }]
+    });
+    let planCalls = 0;
+    let requestBody = "";
+    browser.net.handle("/api/plan-graph", (init) => {
+      planCalls++;
+      requestBody = String(init?.body ?? "");
+      return jsonResponse({ refreshed: true });
+    });
+    const destroy = vi.fn();
+    const render = vi.fn(() => ({ update: vi.fn(), destroy }));
+    initializePlannedGraphPage(browser.context, {
+      radiusRenderGraph: render,
+      radiusSetGraphLoading: vi.fn()
+    });
+    await flushPromises();
+    // After selectors load, queue(true) fires immediately (no debounce).
+    browser.clock.tick(0);
+    await flushPromises();
 
-      expect(planCalls).toBe(1);
-      expect(requestBody).toContain('"refresh":true');
-      expect(requestBody).toContain('"restartWait":true');
-      expect(render).toHaveBeenCalledOnce();
-      expect(status.textContent).toBe(
-        stopped ? authoringStopped : "The planned deployment is current."
-      );
-      if (stopped) {
-        expect(button.textContent).toBe("Refresh");
-        expect(button.disabled).toBe(false);
-        button.dispatch("click");
-        await settle(browser);
-        expect(planCalls).toBe(2);
-        expect(JSON.parse(requestBody)).toMatchObject({
-          refresh: true,
-          retryModeling: true
-        });
-        expect(destroy).not.toHaveBeenCalled();
-      }
-    }
-  );
+    expect(planCalls).toBe(1);
+    expect(requestBody).toContain('"refresh":true');
+    expect(requestBody).toContain('"restartWait":true');
+    expect(render).toHaveBeenCalledOnce();
+    expect(status.textContent).toBe("The planned deployment is current.");
+  });
 
   it("keeps the cached planned graph on screen while a refresh reconciles freshness", async () => {
     const { browser, status } = fixture({
@@ -554,44 +532,6 @@ describe("initializePlannedGraphPage", () => {
     expect(destroy).not.toHaveBeenCalled();
     expect(render).toHaveBeenCalledOnce();
     expect(status.textContent).toBe("The planned deployment is current.");
-  });
-
-  it("keeps the same cached plan when a missing-model wait stops, including on explicit Refresh", async () => {
-    const { browser, status, button } = fixture({
-      resources: [{ id: "app/web" }]
-    });
-    const requests: Record<string, unknown>[] = [];
-    const stopped =
-      "Application modeling stopped. Select Refresh to try again.";
-    browser.net.handle("/api/plan-graph", (request) => {
-      requests.push(JSON.parse(String(request?.body)));
-      return jsonResponse(
-        requests.length === 2 ?
-          { modelingFailed: true, error: stopped, authoringStopped: stopped }
-        : { needsAppBicep: true }
-      );
-    });
-    const destroy = vi.fn();
-    const setLoading = vi.fn();
-    const teardown = initializePlannedGraphPage(browser.context, {
-      radiusRenderGraph: () => ({ update: vi.fn(), destroy }),
-      radiusSetGraphLoading: setLoading
-    });
-    await settle(browser);
-    browser.clock.tick(PLAN_RETRY_MS);
-    await settle(browser);
-    expect(status.textContent).toBe(stopped);
-    expect(button.textContent).toBe(PLAN_RETRY_LABEL);
-    expect(button.disabled).toBe(false);
-    browser.clock.tick(PLAN_RETRY_MS * 2);
-    await flushPromises();
-    expect(requests).toHaveLength(2);
-    button.dispatch("click");
-    await settle(browser);
-    expect(requests[2]).toMatchObject({ refresh: true, retryModeling: true });
-    expect(destroy).not.toHaveBeenCalled();
-    expect(setLoading).not.toHaveBeenCalled();
-    teardown();
   });
 
   it("shows the loading state when the user re-plans an already rendered graph", async () => {

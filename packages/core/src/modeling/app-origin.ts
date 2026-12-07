@@ -1,20 +1,23 @@
 // Generation origin record for the skill-authored application model.
 //
-// `.radius/app.bicep` is written by the radius-app-bicep skill, but the graph
-// views only ever asked "does the file exist?" before rendering it. A model that
-// was generated from an older commit, or by an older generator, still exists,
-// so the graph silently showed a picture of source that has since moved on.
+// `.radius/app.bicep` is written by the Radius modeling skills. The file still
+// exists after the source moves on: a model generated from an older commit, or
+// by a different generator, would show a picture of source that has changed if
+// a graph view rendered it only because it exists.
 //
-// The skill therefore writes a sibling `.radius/app.origin.json` on every
-// generation recording what the model was generated FROM. This module owns that
-// record's format and the freshness decision made from it. It is pure: callers
-// supply the model text, the origin text, the branch head commit, and the current
+// Each skill therefore writes a sibling `.radius/app.origin.json` when its check
+// passes, recording what the model was generated FROM. The stage skills
+// (radius-app-model, radius-app-plan, radius-app-deploy) also record their
+// `stage` and, for a plan, the `provider`; nothing here reads those fields, so
+// a record without them parses the same way. This module owns that record's
+// format and the freshness decision made from it. It is pure: callers supply
+// the model text, the origin text, the branch head commit, and the current
 // generator version, and get back a classification.
 //
 // Validity is derived from the origin record rather than re-proved by compiling on every
-// open. The skill only writes the record after its bundled Bicep checker exits
-// clean, so a record whose `appBicepHash` still matches the file on disk is a
-// statement that those exact bytes compiled without errors or warnings. When the
+// open. A skill only writes the record after its Bicep check passes, so a
+// record whose `appBicepHash` still matches the file on disk is a statement
+// that those exact bytes passed that check. When the
 // hash does not match (or there is no record at all) the model is simply
 // unverified, which this module reports so the caller can route it back through
 // the skill instead of rendering a possibly-broken model.
@@ -33,9 +36,9 @@ export interface AppOrigin {
   generatedAt: string;
   // Full commit SHA of the source the model was generated from.
   sourceCommit: string;
-  // Version of the generator (the bundled radius-app-bicep skill) that ran.
-  // May be empty when the writer could not resolve it; the generator-drift check
-  // is skipped then rather than treating "unknown" as a version that differs.
+  // Version of the generator that ran, or "" when the record has none. The
+  // stage skills do not write it. The generator-drift check is skipped for an
+  // empty value rather than treating "unknown" as a version that differs.
   skillVersion: string;
   // Radius version the app model was checked against: the tag of the Radius
   // Bicep extension in the pin the Bicep checker compiled with, such as `0.60`,

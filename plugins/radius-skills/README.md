@@ -18,6 +18,8 @@ Each skill runs Node.js scripts from its own `scripts/` folder. The scripts writ
 
 ## Install
 
+Install either `radius-skills` or the `radius` plugin, not both. The `radius` plugin, which adds the Radius Canvas to the GitHub Copilot app, already includes these three skills. With both installed, Copilot lists two copies of each skill.
+
 ### GitHub Copilot CLI
 
 ```sh

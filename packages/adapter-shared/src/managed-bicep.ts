@@ -2,17 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  MANAGED_TOOLS_DIR,
+  bicepRestoresFromGhcr
+} from "@radius-project/core/modeling";
 import { managedBicepEnv, spawnRad } from "./rad-process.mjs";
 import type { SpawnRadOptions } from "./rad-process.mjs";
 
 const IS_WIN = process.platform === "win32";
 const EXE = IS_WIN ? ".exe" : "";
-export const MANAGED_RAD_BIN = path.join(
-  os.homedir(),
-  ".radius",
-  "ai-extensions",
-  "bin"
-);
+export const MANAGED_RAD_BIN = path.join(os.homedir(), ...MANAGED_TOOLS_DIR);
 /**
  * The process-runner signature `ensureManagedBicep`'s `run` DI seam expects.
  * The resolved value is intentionally unobserved by every caller — only a
@@ -55,8 +54,7 @@ async function supportsOci(binary: string, timeout: number): Promise<boolean> {
     throw new Error(
       `Unrecognized Bicep CLI version from ${binary}: ${stdout.trim()}`
     );
-  const [major, minor, patch] = match.slice(1, 4).map(Number);
-  return major > 0 || minor > 46 || (minor === 46 && patch >= 1);
+  return bicepRestoresFromGhcr(match.slice(1, 4).join("."));
 }
 
 export function isExecutableFile(p: string): boolean {

@@ -26,9 +26,9 @@ export function cloudModelingPrompt(applicationName: string): string {
     );
   return [
     "The test has removed the old .radius folder. Do not restore it from Git.",
-    "Use the radius-app-bicep skill to generate a new Radius application model in .radius/app.bicep.",
+    "Use the radius-app-model, radius-app-plan, and radius-app-deploy skills, in that order, to generate a new Radius application model in .radius/app.bicep.",
     `Name the Radius application "${applicationName}".`,
-    "Do not commit, push, or deploy. Stop when the model files are written."
+    "Do not commit, push, or deploy. Stop after the radius-app-deploy skill publishes the model."
   ].join(" ");
 }
 
@@ -128,11 +128,24 @@ export interface ModelReadiness {
   readonly originProblem: string | undefined;
 }
 
+/** The stage that the origin record names, or `undefined`. */
+function originStage(originText: string | undefined): unknown {
+  try {
+    const origin: unknown = JSON.parse(originText ?? "");
+    return typeof origin === "object" && origin !== null ?
+        Reflect.get(origin, "stage")
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * The model is ready when every model file exists, every file was written
  * after baseline removal, no file changed since the previous poll, and the session
  * explicitly reports idle. The origin must record this generation, source
- * commit, and normalized model hash; checkout timestamps alone are not evidence.
+ * commit, and normalized model hash, and the deploy stage, which the last
+ * modeling skill writes; checkout timestamps alone are not evidence.
  */
 export function classifyModelReadiness(
   input: ModelReadinessInput
@@ -159,6 +172,8 @@ export function classifyModelReadiness(
       !input.model?.trim() || origin.appBicepHash !== hashAppBicep(input.model)
     ) ?
       "origin does not match the model"
+    : originStage(input.originText) !== "deploy" ?
+      "origin does not record the deploy stage"
     : undefined;
   return {
     ready:

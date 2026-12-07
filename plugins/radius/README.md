@@ -1,6 +1,6 @@
 # Radius Plugin
 
-Model, visualize, and deploy applications with [Radius](https://radapp.io) from the GitHub Copilot app. The plugin bundles six skills and Radius Canvas, which turn Copilot into a Radius application-modeling and deployment assistant.
+Model, visualize, and deploy applications with [Radius](https://radapp.io) from the GitHub Copilot app. The plugin bundles eight skills and Radius Canvas, which turn Copilot into a Radius application-modeling and deployment assistant.
 
 ## Installation
 
@@ -9,6 +9,8 @@ The `radius` plugin is available in the [`github/awesome-copilot`](https://githu
 Open the GitHub Copilot app, select **Customize** in the side menu, and then select **Plugins**. Search for `radius` and install the plugin. See [Adding plugins](https://docs.github.com/en/copilot/how-tos/github-copilot-app/customize-github-copilot-app#adding-plugins) for details.
 
 Restart your Copilot session after installing so the skills and the canvas extension become available. Use the plugin's three-dot menu to update or uninstall it.
+
+The `radius` plugin includes the three modeling skills of the [`radius-skills`](../radius-skills/README.md) plugin, so you do not need to install `radius-skills` too. Install only one of the two plugins. With both installed, Copilot lists two copies of each modeling skill, and Radius Canvas always uses its own copy. A `radius-skills` release does not change an installed `radius` plugin; the Canvas gets skill changes in its next release.
 
 ### Update approval
 
@@ -26,7 +28,9 @@ Radius stores answer timestamps under `~/.copilot/radius/plugin-update-responses
 
 | Skill                 | Use it when you want to…                                                                                                      |
 |-----------------------|-------------------------------------------------------------------------------------------------------------------------------|
-| `radius-app-bicep`    | Generate or update the `.radius/app.bicep` manifest from a repo's contents.                                                   |
+| `radius-app-model`    | Model a repo's contents as a platform-neutral Radius application graph in `.radius/app.bicep`.                                |
+| `radius-app-plan`     | Plan the modeled `.radius/app.bicep` for a cloud provider.                                                                    |
+| `radius-app-deploy`   | Make the planned `.radius/app.bicep` ready to deploy.                                                                         |
 | `radius-app-graph`    | Build, refresh, or diff the Radius application graph.                                                                         |
 | `radius-environment`  | Create and verify an AWS/Azure deploy environment and its OIDC trust.                                                         |
 | `radius-deploy`       | Deploy (or troubleshoot) an app via the generated GitHub Actions workflow.                                                    |

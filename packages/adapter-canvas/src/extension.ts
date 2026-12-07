@@ -30,7 +30,6 @@ import {
   resolveInstalledRadiusVersion,
   runRadBicepPublishExtension,
   runRadBicepPublish,
-  spawnRad,
   createDeploymentRepository,
   createApplicationDeleteRecovery,
   createDeploymentMutationClaims,
@@ -79,6 +78,7 @@ import { bindDeploymentMutationReservation } from "./server/services/guarded-app
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import {
   getSourceRefResources,
+  prepareSourceRefResources,
   setSourceRefResources,
   updateSourceRefs
 } from "./source-refs.js";
@@ -95,8 +95,7 @@ import {
 } from "./operation-store.js";
 import { configureCredentialProvenanceStore } from "./credential-provenance.js";
 import { createFileCredentialProvenanceStore } from "./credential-provenance-store.js";
-import { radiusAppBicepSkill } from "./skill.js";
-import { beginManagedRun } from "../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
+import { radiusStageSkills } from "./skill.js";
 import { createGeneratorVersionReader } from "./generator-version.js";
 import { renderPrDiffMarkdown } from "./pr-diff-markdown.js";
 import { withGhcrDockerConfig } from "./ghcr.js";
@@ -191,9 +190,7 @@ const {
   getOrCreateServer,
   stopServer,
   getLastWebviewActivityAt,
-  environmentServices,
-  prepareGraphSelection,
-  setAuthoringLifecycle
+  environmentServices
 } = createProductionCanvasServerRuntime({
   executionOwner,
   accountContext,
@@ -276,7 +273,7 @@ const dependencies: RadiusExtensionDependencies = {
   },
   sourceRefs: {
     getSourceRefResources,
-    prepareSourceRefResources: prepareGraphSelection,
+    prepareSourceRefResources,
     setSourceRefResources,
     updateSourceRefs
   },
@@ -288,14 +285,12 @@ const dependencies: RadiusExtensionDependencies = {
   },
   hostCallbacks: {
     setAppBicepHandoff,
-    setAuthoringLifecycle,
     setDeployRepairHandoff: deploymentRuntime.setDeployRepairHandoff,
     setDeployFailureNotice: deploymentRuntime.setDeployFailureNotice,
     setSessionPromptHandler,
     setOpenSourceHandler
   },
   process: {
-    runValidator: spawnRad,
     existsSync,
     execFile: (cmd, args, options) => execFileAsync(cmd, args, options)
   },
@@ -315,8 +310,7 @@ const dependencies: RadiusExtensionDependencies = {
     fetchRepoFile: (repo, branch, repoPath) =>
       fetchFileFromRepo(repo, repoPath, branch)
   },
-  radiusAppBicepSkill,
-  beginManagedModel: beginManagedRun,
+  radiusStageSkills,
   renderPrDiffMarkdown,
   withGhcrDockerConfig: (fn) =>
     withGhcrDockerConfig(fn, { ghCommandPresentation })

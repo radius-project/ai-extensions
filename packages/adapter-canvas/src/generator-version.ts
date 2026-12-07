@@ -1,11 +1,13 @@
-// Version of the bundled model generator (the radius-app-bicep skill).
+// Version of the bundled model generator: the installed Radius plugin.
 //
-// The skill records this in `.radius/app.origin.json` when it generates a model,
-// and the canvas compares it against the installed version before rendering a
-// graph: a model produced by a different generator is refreshed rather than
-// shown as-is. The skill ships inside this extension, so the extension's own
-// plugin manifest version IS the generator version. A release build carries the
-// released version and CI stamps an edge build (e.g. 0.1.0-edge-0b33186).
+// An origin record in `.radius/app.origin.json` can carry the version of the
+// generator that wrote it, as `skillVersion`. The canvas compares it with the
+// installed version before rendering a graph: a model produced by a different
+// generator is refreshed rather than shown as-is. The stage skills write no
+// `skillVersion`, so the check applies only to a record that carries one. The
+// skills ship inside this extension, so the extension's own plugin manifest
+// version IS the generator version. A release build carries the released
+// version and CI stamps an edge build (e.g. 0.1.0-edge-0b33186).
 //
 // Resolution is best-effort by design. An unresolvable version is reported as ""
 // and makes the freshness check ignore generator drift entirely, because

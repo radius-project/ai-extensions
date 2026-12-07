@@ -60,10 +60,11 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
 - A skill folder in `skills/` does not run on its own, because it does not have its shared files. To run a skill by hand, run `pnpm --filter radius-skills run build` and use the copy in `.artifacts/radius-skills/skills/`.
 - Do not give a file in a skill's `scripts/` folder the name of a shared file.
 - Scripts import only Node.js built-in modules (`node:fs`) and files in their own `scripts/` folder (`./common.mjs`). Installers copy one skill folder at a time and install no npm packages. Do not add symbolic links. [`assemble.mjs`](assemble.mjs) refuses a skill that breaks these rules.
+- The Radius Canvas plugin ships the same assembled skills. Do not add a modeling skill to `extensions/radius/skills/`. The Canvas build fails when a skill name is in both places.
 
 ## Work in every agent
 
-- Do not write text for one host in these skills. The skills must run the same way in Copilot CLI, Claude Code, Codex, and Radius Canvas. Put a host's extra steps in the host.
+- Do not write text for one host in these skills. The skills run the same way in Copilot CLI, Claude Code, Codex, and Radius Canvas. Put a host's extra steps in the host. Radius Canvas adds its steps in its handoff, in [`packages/adapter-canvas/src/skill.ts`](../../packages/adapter-canvas/src/skill.ts) and [`src/runtime/hooks.ts`](../../packages/adapter-canvas/src/runtime/hooks.ts).
 - Tell the agent to run scripts as `node <skill-dir>/scripts/<script>.mjs`.
 
 ## Write for the agent
@@ -75,7 +76,7 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
 
 ## Test each change
 
-- For a script change, add or change a case in the stage-skill tests in [`test/`](test): `stage-skill-model.test.ts`, `stage-skill-plan.test.ts`, `stage-skill-deploy.test.ts`, or `stage-skill-types.test.ts`. Then run `pnpm exec vitest run --project radius-skills`. The tests run the scripts as the build assembles them, with fake `rad`, `bicep`, and network.
+- For a script change, add or change a case in the stage-skill tests in [`test/`](test): `stage-skill-model.test.ts`, `stage-skill-plan.test.ts`, `stage-skill-deploy.test.ts`, or `stage-skill-types.test.ts`. Then run `pnpm exec vitest run --project radius-skills`. The tests run the scripts as the build assembles them, with fake `rad`, `bicep`, and network. Radius Canvas tests what it reads from the skills, the run folder and the origin record, in [`stage-skill-contract.test.ts`](../../packages/adapter-canvas/test/integration/runtime/stage-skill-contract.test.ts). Run it too when a change touches either one.
 - For a change to `radius-rules.mjs`, also run `pnpm exec vitest run packages/core/src/modeling packages/adapter-shared/src`.
 - For a change to `layout.mjs`, `assemble.mjs`, or `build.mjs`, run `pnpm exec vitest run --project radius-skills`, then `pnpm --filter radius-skills run build` and `pnpm --filter radius-skills run test:artifact`.
 - For a change to the text of a modeling skill, run the App modeling benchmark in [radius-project/app-assembly-eval](https://github.com/radius-project/app-assembly-eval) on the development samples that the change affects, with 3 or more trials. Compare the result with the previous run of the same samples. Before the run, write which result keeps the change.
@@ -84,5 +85,5 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
 
 ## Release each change
 
-- A change to `skills/`, `shared/`, `layout.mjs`, `assemble.mjs`, or `radius-rules.mjs` changes this plugin. Add a changeset for `radius-skills`.
+- A change to `skills/`, `shared/`, `layout.mjs`, `assemble.mjs`, or `radius-rules.mjs` changes both this plugin and the Radius Canvas plugin, which ships the same skills. Add a changeset for `radius-skills` and one for `radius`. CI fails a pull request that has only one.
 - Do not edit a version by hand. Changesets sets `package.json`, and `pnpm run version:sync` copies it into `plugin.json`.

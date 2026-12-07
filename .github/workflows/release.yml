@@ -478,6 +478,40 @@ jobs:
             --plugin "$PLUGIN_NAME" --version "$VERSION" \
             --source "$SOURCE_SHA"
 
+      # The Canvas bundle ships the radius-skills modeling skills too, so it
+      # must ship the same bytes as the radius-skills release that users of
+      # the other catalogs install. When this run also releases radius-skills,
+      # the reference is that build; otherwise it is the published
+      # radius-skills@<version> tag, whose version is read at the release
+      # commit. A missing reference fails the release.
+      - name: Download the radius-skills build for the skill parity check
+        if: >-
+          env.PLUGIN_CANVAS == 'true' &&
+          contains(fromJSON(needs.release-state.outputs.plugins), 'radius-skills')
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugin-dist-radius-skills
+          path: ${{ runner.temp }}/radius-skills-dist
+
+      - name: Check the bundled modeling skills match radius-skills
+        if: env.PLUGIN_CANVAS == 'true'
+        env:
+          RELEASES_SKILLS: ${{ contains(fromJSON(needs.release-state.outputs.plugins), 'radius-skills') }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "$RELEASES_SKILLS" = "true" ]; then
+            node scripts/skills-parity.mjs --bundle "$PLUGIN_DIST/skills" \
+              --reference "$RUNNER_TEMP/radius-skills-dist/skills"
+          else
+            skills_version="$(node scripts/version.mjs --plugin radius-skills)"
+            # Fails unless the tag exists and GitHub verified its commit.
+            target="$(node scripts/verified-git.mjs verify-tag \
+              --name "radius-skills@${skills_version}")"
+            node scripts/skills-parity.mjs --bundle "$PLUGIN_DIST/skills" \
+              --ref "$target"
+          fi
+
       - name: Package the plugin
         id: package
         run: |

@@ -413,7 +413,7 @@ describe("RU-19: onSessionStart hook", () => {
     expect(result).toBeUndefined();
     expect(session.send).not.toHaveBeenCalled();
     expect(session.rpc.canvas.open).not.toHaveBeenCalled();
-    expect(fake.deps.radiusAppBicepSkill).not.toHaveBeenCalled();
+    expect(fake.deps.radiusStageSkills).not.toHaveBeenCalled();
     expect(fake.deps.graphSources.read).not.toHaveBeenCalled();
   });
 
@@ -539,14 +539,7 @@ describe("RU-19: host-channel callback wiring (context/permission/session)", () 
     if (!attemptToken) throw new Error("expected current modeling attempt");
     // The Canvas embeds the skill bootstrap, so the agent never has to find
     // and call radius_generate_app to start modeling.
-    const skillHandoff = JSON.stringify({
-      ...JSON.parse(deps.radiusAppBicepSkill()),
-      repoPath: "/workspace",
-      managedAuthoring: {
-        requestToken: attemptToken,
-        stagingDir: "/workspace/.radius/.staging-managed-test"
-      }
-    });
+    const skillHandoff = deps.radiusStageSkills();
     // The agent half must carry the full instructions...
     expect(sent.prompt).toBe(
       appBicepHandoffPrompt(

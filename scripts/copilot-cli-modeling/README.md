@@ -13,7 +13,7 @@ The [Copilot CLI Modeling](../../.github/workflows/copilot-cli-modeling.yml) wor
 5. It waits up to 30 minutes for the CLI to exit. Then it copies the evidence to the output directory.
 6. It reads the session events. The run passes only if all of these are true:
    - The CLI exited with code 0 in 30 minutes, and the session did not fail.
-   - The agent loaded the `radius-app-model` skill from the `radius-skills` plugin. A project skill with the same name, or a skill with that name from another plugin, does not count.
+   - The agent loaded the `radius-app-model` skill from the `radius-skills` plugin. A project skill with the same name, or the copy in the `radius` Canvas plugin, does not count.
    - `.radius/app.bicep` exists and is not empty.
    - `.radius/app.origin.json` records the hash of that `app.bicep`. The skill writes this record when it publishes a model, so an `app.bicep` that the agent writes outside the skill fails.
    - The session events, `app.bicep`, and `app.origin.json` are regular files. The run does not read a symbolic link or a file under one.

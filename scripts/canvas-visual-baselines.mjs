@@ -45,12 +45,10 @@ export const MAX_BASELINE_FILES = 200;
 export const MAX_BASELINE_BYTES = 5 * 1024 * 1024;
 
 // Everything the canonical run installs, compiles, or reads at runtime. The
-// server reads the generator version and skill base from extensions/radius
-// when it runs from source, and packages extend the root tsconfig.json.
-const VISUAL_INPUT_PREFIXES = [
-  "packages/",
-  "extensions/radius/skills/radius-app-bicep/"
-];
+// server imports the modeling skill layout from the radius-skills workspace
+// package when it runs from source, and packages extend the root
+// tsconfig.json.
+const VISUAL_INPUT_PREFIXES = ["packages/", "plugins/radius-skills/"];
 const VISUAL_INPUT_FILES = new Set([
   ".dockerignore",
   ".github/workflows/canvas-functional.yml",

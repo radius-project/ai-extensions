@@ -314,7 +314,7 @@ export function initializeGraphPage(
     if (guidance) guidance.style.display = "";
   };
 
-  const showLoadedGraph = (notice: string): void => {
+  const showLoadedGraph = (): void => {
     const wrapper = context.dom.byId("graph-container-wrapper");
     if (wrapper) {
       const container = context.dom.createElement("div");
@@ -329,9 +329,9 @@ export function initializeGraphPage(
       wrapper.replaceChildren(container, hint);
     }
     showGuidance();
-    showStatus(context, notice || "Application graph ready.", "info");
+    showStatus(context, "Application graph ready.", "info");
     const status = statusElement(context);
-    if (status && !notice) status.style.display = "none";
+    if (status) status.style.display = "none";
   };
 
   const pollProgress = (
@@ -443,11 +443,10 @@ export function initializeGraphPage(
         if (isRecord(payload) && Array.isArray(payload.resources)) {
           showSaveWarning(readString(payload, "saveWarning"));
           modelState = "ready";
-          const stopped = readString(payload, "authoringStopped");
-          retryRecommended = Boolean(stopped);
+          retryRecommended = false;
           syncPrimaryButton();
           stopProgress();
-          showLoadedGraph(stopped);
+          showLoadedGraph();
           renderOrUpdate(parseGraphResources(payload.resources), {
             repoUrl: githubRepositoryUrl(page.repo),
             branch,
@@ -463,7 +462,7 @@ export function initializeGraphPage(
         if (readBoolean(payload, "needsAppBicep")) {
           showStatus(
             context,
-            "Copilot is generating .radius/app.bicep with the Radius app-bicep skill…",
+            "Copilot is generating .radius/app.bicep with the Radius modeling skills…",
             "info"
           );
           retry = entry.after(graphRetryDelayMs(loadRetryAttempt++), () => {
@@ -590,11 +589,10 @@ export function initializeGraphPage(
           if (isRecord(payload) && Array.isArray(payload.resources)) {
             showSaveWarning(readString(payload, "saveWarning"));
             modelState = "ready";
-            const stopped = readString(payload, "authoringStopped");
-            retryRecommended = Boolean(stopped);
+            retryRecommended = false;
             syncPrimaryButton();
             stopProgress();
-            showStatus(context, stopped || "Application graph ready.", "info");
+            showStatus(context, "Application graph ready.", "info");
             renderOrUpdate(parseGraphResources(payload.resources), {
               ...graphOptions,
               localSource: recordSourceProvenance(payload)
@@ -617,7 +615,7 @@ export function initializeGraphPage(
             // answer on the error path below.
             showStatus(
               context,
-              "Copilot is rebuilding the application graph from .radius/app.bicep with the Radius app-bicep skill.",
+              "Copilot is rebuilding the application graph from .radius/app.bicep with the Radius modeling skills.",
               "info"
             );
             retry = entry.after(

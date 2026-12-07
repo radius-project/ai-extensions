@@ -96,6 +96,9 @@ interface PipelineScript {
   // be read, which is what the default leaves in place.
   branchPaths?: Record<string, string[]>;
   afterListBranchPaths?: () => void;
+  // Reported through the handoff's failure callback before the route answers,
+  // as a handoff that is refused at once does.
+  handoffFailure?: string;
   compileThrows?: Record<string, Error>;
   stageLogs?: Record<string, string>;
   compileLogs?: Record<string, string>;
@@ -281,7 +284,10 @@ function start(script: Partial<PipelineScript> = {}): Harness {
       repo,
       branches,
       page,
-      progressView
+      progressView,
+      _isCurrent,
+      _environmentKey,
+      onFailure
     ) => {
       handoffs.push({
         repo,
@@ -290,6 +296,8 @@ function start(script: Partial<PipelineScript> = {}): Harness {
         progressView,
         hasEntry: !!handoffEntry
       });
+      if (harnessScript.handoffFailure !== undefined)
+        onFailure?.(harnessScript.handoffFailure);
     },
     triggerGraphRepairHandoff: () => ({
       attempt: 1,
@@ -312,7 +320,6 @@ function start(script: Partial<PipelineScript> = {}): Harness {
         Promise.resolve(harnessScript.modelingActivityAtMs ?? null)
       );
     },
-    isAuthoringCancelled: async () => false,
     readBranchSourceRevision: (_entry, _repo, branch) =>
       harnessScript.readBranchSourceRevision?.(branch) ??
       Promise.resolve(harnessScript.branchSourceCommits?.[branch] ?? ""),
@@ -580,7 +587,7 @@ describe("graph planning workflows", () => {
       expect(harness.handoffs).toEqual([]);
     });
 
-    it("hands off to the app-bicep skill when the branch has no app.bicep", async () => {
+    it("hands off to the modeling skills when the branch has no app.bicep", async () => {
       const harness = start({
         selections: { main: selectionOf({ content: null }) }
       });
@@ -588,7 +595,7 @@ describe("graph planning workflows", () => {
       expect(outcome.status).toBe(200);
       expect(outcome.payload).toEqual({
         error:
-          "Copilot is generating .radius/app.bicep with the Radius app-bicep skill.",
+          "Copilot is generating .radius/app.bicep with the Radius modeling skills.",
         needsAppBicep: true,
         repo: "octo/app",
         branch: "main"
@@ -605,8 +612,28 @@ describe("graph planning workflows", () => {
       expect(messages(harness.state)).toEqual([
         "Checking octo/app for .radius/app.bicep.",
         "No application model exists yet.",
-        "Copilot is creating .radius/app.bicep with the Radius app-bicep skill."
+        "Copilot is creating .radius/app.bicep with the Radius modeling skills."
       ]);
+    });
+
+    it("answers with a handoff failure reported before the route settles", async () => {
+      const failure = "Unable to locate usable Radius modeling skills.";
+      const harness = start({
+        selections: { main: selectionOf({ content: null }) },
+        handoffFailure: failure
+      });
+
+      const outcome = await harness.run("loadGraph", '{"repo":"octo/app"}');
+
+      expect(outcome.payload).toEqual({
+        error: failure,
+        repo: "octo/app",
+        branch: "main"
+      });
+      const record = harness.state.graphProgressRecords?.graph;
+      expect(record?.graphProgressActive).toBe(false);
+      expect(record?.graphProgressAwaitingModel).toBe(false);
+      expect(stages(harness.state).at(-1)).toBe("creating_model:failed");
     });
 
     it.each([
@@ -1286,7 +1313,7 @@ describe("graph planning workflows", () => {
       expect(messages(harness.state)).toEqual([
         "Checking octo/app for .radius/app.bicep.",
         "No application model exists yet.",
-        "Copilot is creating .radius/app.bicep with the Radius app-bicep skill.",
+        "Copilot is creating .radius/app.bicep with the Radius modeling skills.",
         UNSUPPORTED_NO_DOCKERFILE_MESSAGE
       ]);
     });
@@ -1450,57 +1477,50 @@ describe("graph planning workflows", () => {
       ]);
     });
 
-    it.each([false, true])(
-      "serves the cached graph on refresh (authoring stopped: %s)",
-      async (stopped) => {
-        const harness = start({
-          selections: { main: selectionOf() },
-          staged: { main: { dir: "/tmp/staged", remote: true } },
-          definitionHash: "hash-a"
-        });
-        harness.dependencies.isAuthoringCancelled = async () => stopped;
-        Object.assign(harness.state, {
-          graphLoaded: true,
-          graphTargetRepo: "octo/app",
-          graphBranch: "main",
-          graphFollowsWorkspaceBranch: true,
-          graphFromWorkspace: true,
-          graphDefinitionHash: "hash-a",
-          graphResources: [{ id: "cached" }] as CanvasGraphResource[]
-        });
+    it("serves the cached graph on refresh", async () => {
+      const harness = start({
+        selections: { main: selectionOf() },
+        staged: { main: { dir: "/tmp/staged", remote: true } },
+        definitionHash: "hash-a"
+      });
+      Object.assign(harness.state, {
+        graphLoaded: true,
+        graphTargetRepo: "octo/app",
+        graphBranch: "main",
+        graphFollowsWorkspaceBranch: true,
+        graphFromWorkspace: true,
+        graphDefinitionHash: "hash-a",
+        graphResources: [{ id: "cached" }] as CanvasGraphResource[]
+      });
 
-        const outcome = await harness.run(
-          "loadGraph",
-          '{"repo":"octo/app","refresh":true}'
-        );
+      const outcome = await harness.run(
+        "loadGraph",
+        '{"repo":"octo/app","refresh":true}'
+      );
 
-        expect(outcome.status).toBe(200);
-        expect(outcome.payload).toEqual({
-          reload: false,
-          resources: [{ id: "cached" }],
-          fromWorkspace: false,
-          cached: true,
-          ...(stopped ?
-            { authoringStopped: expect.stringContaining("modeling stopped") }
-          : {})
-        });
-        expect(harness.handoffs).toHaveLength(stopped ? 0 : 1);
-        // Persisted provenance follows the response, so the next page render
-        // cannot contradict what this request just reported.
-        expect(harness.state.graphFollowsWorkspaceBranch).toBe(false);
-        expect(harness.state.graphFromWorkspace).toBe(false);
-        expect(harness.state.graphModelRevision).toBe("model-a");
-        // The cache hit turns on the definition hash, but the revision it records
-        // is the model-content one, not that hash.
-        expect(harness.state.graphDefinitionHash).toBe("hash-a");
-        // The compile is skipped entirely, which is the point of the cache.
-        expect(harness.order).toEqual([
-          "select:main",
-          "stage:main",
-          "discard:/tmp/staged"
-        ]);
-      }
-    );
+      expect(outcome.status).toBe(200);
+      expect(outcome.payload).toEqual({
+        reload: false,
+        resources: [{ id: "cached" }],
+        fromWorkspace: false,
+        cached: true
+      });
+      expect(harness.handoffs).toHaveLength(1);
+      // Persisted provenance follows the response, so the next page render
+      // cannot contradict what this request just reported.
+      expect(harness.state.graphFollowsWorkspaceBranch).toBe(false);
+      expect(harness.state.graphFromWorkspace).toBe(false);
+      expect(harness.state.graphModelRevision).toBe("model-a");
+      // The cache hit turns on the definition hash, but the revision it records
+      // is the model-content one, not that hash.
+      expect(harness.state.graphDefinitionHash).toBe("hash-a");
+      // The compile is skipped entirely, which is the point of the cache.
+      expect(harness.order).toEqual([
+        "select:main",
+        "stage:main",
+        "discard:/tmp/staged"
+      ]);
+    });
 
     it("logs a discard failure without replacing a cached graph result", async () => {
       const harness = start({
@@ -1895,7 +1915,7 @@ describe("graph planning workflows", () => {
       expect(outcome.status).toBe(200);
       expect(outcome.payload).toEqual({
         error:
-          "Copilot is generating .radius/app.bicep with the Radius app-bicep skill.",
+          "Copilot is generating .radius/app.bicep with the Radius modeling skills.",
         needsAppBicep: true,
         repo: "octo/app",
         branch: "main"
@@ -1904,6 +1924,33 @@ describe("graph planning workflows", () => {
       // reopen, and both single-branch routes point at the graph.
       expect(harness.handoffs[0]?.page).toBe("graph");
     });
+
+    it.each([
+      ["keeps", true, [{ id: "cached-plan" }]],
+      ["drops", false, null]
+    ])(
+      "%s the cached planned graph while a missing model is created (refresh: %s)",
+      async (_verb, refresh, expected) => {
+        const harness = start({
+          selections: { main: selectionOf({ content: null }) }
+        });
+        Object.assign(harness.state, {
+          plannedResources: [{ id: "cached-plan" }],
+          plannedRepo: "octo/app",
+          plannedBranch: "main",
+          plannedProvider: "azure",
+          plannedEnvironment: ""
+        });
+
+        const outcome = await harness.run(
+          "planGraph",
+          JSON.stringify({ repo: "octo/app", refresh })
+        );
+
+        expect(outcome.payload).toMatchObject({ needsAppBicep: true });
+        expect(harness.state.plannedResources).toEqual(expected);
+      }
+    );
 
     it("defaults non-string branch and provider fields before model selection", async () => {
       const harness = start({
@@ -2165,42 +2212,35 @@ describe("graph planning workflows", () => {
       ]);
     });
 
-    it.each([false, true])(
-      "reconciles unchanged preloaded resources without requesting a reload (authoring stopped: %s)",
-      async (stopped) => {
-        const harness = start({
-          selections: { main: selectionOf() },
-          staged: { main: { dir: "", remote: false } },
-          compiled: { main: [{ id: "res-a" } as CanvasGraphResource] }
-        });
-        harness.dependencies.isAuthoringCancelled = async () => stopped;
-        harness.plannedOutputs.push({ id: "res-a" });
-        harness.state.plannedResources = [{ id: "res-a" }];
-        harness.state.plannedRepo = "octo/app";
-        harness.state.plannedBranch = "main";
-        harness.state.plannedFollowsWorkspaceBranch = true;
-        harness.state.plannedProvider = "azure";
-        harness.state.plannedEnvironment = "";
-        harness.state.plannedDefinitionHash = "hash-a";
+    it("reconciles unchanged preloaded resources without requesting a reload", async () => {
+      const harness = start({
+        selections: { main: selectionOf() },
+        staged: { main: { dir: "", remote: false } },
+        compiled: { main: [{ id: "res-a" } as CanvasGraphResource] }
+      });
+      harness.plannedOutputs.push({ id: "res-a" });
+      harness.state.plannedResources = [{ id: "res-a" }];
+      harness.state.plannedRepo = "octo/app";
+      harness.state.plannedBranch = "main";
+      harness.state.plannedFollowsWorkspaceBranch = true;
+      harness.state.plannedProvider = "azure";
+      harness.state.plannedEnvironment = "";
+      harness.state.plannedDefinitionHash = "hash-a";
 
-        const outcome = await harness.run(
-          "planGraph",
-          '{"repo":"octo/app","refresh":true}'
-        );
+      const outcome = await harness.run(
+        "planGraph",
+        '{"repo":"octo/app","refresh":true}'
+      );
 
-        expect(outcome.payload).toEqual({
-          reload: false,
-          refreshed: true,
-          ...(stopped ?
-            { authoringStopped: expect.stringContaining("modeling stopped") }
-          : {})
-        });
-        expect(harness.handoffs).toHaveLength(stopped ? 0 : 1);
-        expect(harness.state.plannedFollowsWorkspaceBranch).toBe(false);
-        expect(harness.order).toEqual(["select:main", "stage:main"]);
-        expect(harness.recipePackCalls).toEqual([]);
-      }
-    );
+      expect(outcome.payload).toEqual({
+        reload: false,
+        refreshed: true
+      });
+      expect(harness.handoffs).toHaveLength(1);
+      expect(harness.state.plannedFollowsWorkspaceBranch).toBe(false);
+      expect(harness.order).toEqual(["select:main", "stage:main"]);
+      expect(harness.recipePackCalls).toEqual([]);
+    });
 
     it("does not restore cached planned resources after a newer plan supersedes staging", async () => {
       let harness!: Harness;
@@ -2618,7 +2658,7 @@ describe("graph planning workflows", () => {
       // No `branch` key, unlike the single-branch routes.
       expect(outcome.payload).toEqual({
         error:
-          "Copilot is generating .radius/app.bicep with the Radius app-bicep skill.",
+          "Copilot is generating .radius/app.bicep with the Radius modeling skills.",
         needsAppBicep: true,
         repo: "octo/app"
       });

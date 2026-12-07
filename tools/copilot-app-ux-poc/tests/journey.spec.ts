@@ -149,9 +149,12 @@ test.describe("generateEnvironmentName", () => {
   });
 });
 
-test("modelingPrompt names the skill and forbids commit, push, and deploy", () => {
+test("modelingPrompt names the skills and forbids commit, push, and deploy", () => {
   const prompt = modelingPrompt();
-  expect(prompt).toContain("radius-app-bicep");
+  expect(prompt).toContain(
+    "radius-app-model, radius-app-plan, and radius-app-deploy skills, in that order"
+  );
+  expect(prompt).toContain("Stop after the radius-app-deploy skill publishes");
   expect(prompt).toContain("Do not commit or push");
   expect(prompt).toContain("Do not deploy");
 });
@@ -210,31 +213,55 @@ test.describe("classifyModelProgress", () => {
     ".radius/app.origin.json"
   ]);
 
-  test("is ready when all files exist and are staged", () => {
-    expect(
-      classifyModelProgress(
-        all,
-        ".radius/app.bicep\r\n.radius/bicepconfig.json\n.radius/app.origin.json\n.radius/.gitignore\n"
-      )
-    ).toEqual({ ready: true, missingFiles: [], unstagedFiles: [] });
+  const stagedAll =
+    ".radius/app.bicep\r\n.radius/bicepconfig.json\n.radius/app.origin.json\n.radius/.gitignore\n";
+  const deployed = JSON.stringify({ stage: "deploy" });
+
+  test("is ready when the deploy stage published and staged all files", () => {
+    expect(classifyModelProgress(all, stagedAll, deployed)).toEqual({
+      ready: true,
+      missingFiles: [],
+      unstagedFiles: [],
+      stage: "deploy"
+    });
   });
 
   test("normalizes Windows separators in git output", () => {
     expect(
       classifyModelProgress(
         all,
-        ".radius\\app.bicep\n.radius\\bicepconfig.json\n.radius\\app.origin.json"
+        ".radius\\app.bicep\n.radius\\bicepconfig.json\n.radius\\app.origin.json",
+        deployed
       ).ready
     ).toBe(true);
   });
 
   test("is not ready while files exist but are not staged", () => {
-    expect(classifyModelProgress(all, "")).toEqual({
+    expect(classifyModelProgress(all, "", deployed)).toEqual({
       ready: false,
       missingFiles: [],
-      unstagedFiles: [...all]
+      unstagedFiles: [...all],
+      stage: "deploy"
     });
   });
+
+  for (const [name, origin, stage] of [
+    ["the model stage", JSON.stringify({ stage: "model" }), "model"],
+    ["the plan stage", JSON.stringify({ stage: "plan" }), "plan"],
+    [
+      "a record without a stage",
+      JSON.stringify({ appBicepHash: "sha256:x" }),
+      undefined
+    ],
+    ["an unreadable record", "{", undefined],
+    ["no record", undefined, undefined]
+  ] as const) {
+    test(`is not ready after ${name}`, () => {
+      const progress = classifyModelProgress(all, stagedAll, origin);
+      expect(progress.ready).toBe(false);
+      expect(progress.stage).toBe(stage);
+    });
+  }
 
   test("is not ready before any file exists", () => {
     const progress = classifyModelProgress(new Set(), "");

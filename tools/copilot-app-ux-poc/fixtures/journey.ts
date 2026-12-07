@@ -147,12 +147,13 @@ export function readJourneyConfig(
   return { enabled: true, config };
 }
 
-/** The prompt that starts the radius-app-bicep skill in the new session. */
+/** The prompt that starts the Radius modeling skills in the new session. */
 export function modelingPrompt(): string {
   return (
-    "Use the radius-app-bicep skill to generate the Radius application model " +
+    "Use the radius-app-model, radius-app-plan, and radius-app-deploy skills, " +
+    "in that order, to generate the Radius application model " +
     "(.radius/app.bicep) for this repository. Do not commit or push. " +
-    "Do not deploy. Stop when the model is staged."
+    "Do not deploy. Stop after the radius-app-deploy skill publishes the model."
   );
 }
 
@@ -215,15 +216,28 @@ export interface ModelProgress {
   ready: boolean;
   missingFiles: string[];
   unstagedFiles: string[];
+  stage: string | undefined;
+}
+
+/** The stage that `.radius/app.origin.json` records, if it can be read. */
+function originStage(originText: string | undefined): string | undefined {
+  try {
+    const stage: unknown = asRecord(JSON.parse(originText ?? ""))?.stage;
+    return typeof stage === "string" ? stage : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
- * The skill is done when it published every model file and staged them with
- * `git add`. Staging is the skill's last step, so this is the ready signal.
+ * Each stage skill publishes every model file and stages them with `git add`,
+ * and records its stage in app.origin.json. The model is ready when the last
+ * stage, deploy, has published and staged them.
  */
 export function classifyModelProgress(
   existingFiles: ReadonlySet<string>,
-  stagedOutput: string
+  stagedOutput: string,
+  originText?: string
 ): ModelProgress {
   const staged = new Set(
     stagedOutput
@@ -233,10 +247,15 @@ export function classifyModelProgress(
   );
   const missingFiles = MODEL_FILES.filter((file) => !existingFiles.has(file));
   const unstagedFiles = MODEL_FILES.filter((file) => !staged.has(file));
+  const stage = originStage(originText);
   return {
-    ready: missingFiles.length === 0 && unstagedFiles.length === 0,
+    ready:
+      missingFiles.length === 0 &&
+      unstagedFiles.length === 0 &&
+      stage === "deploy",
     missingFiles,
-    unstagedFiles
+    unstagedFiles,
+    stage
   };
 }
 

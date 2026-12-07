@@ -1,10 +1,16 @@
-// Compact bootstrap for the radius-app-bicep skill packaged with the Canvas.
+// Bootstrap for the Radius modeling stage skills packaged with the Canvas:
+// radius-app-model, radius-app-plan, and radius-app-deploy. The build copies
+// them from the radius-skills plugin, with each skill's copy of the shared
+// scripts, so the Canvas runs the skills it was built and tested with. All
+// three skills come from the same skills directory. A missing or stale model
+// needs only the first stage, so the handoff names radius-app-model; the user
+// asks for the later stages when they want them.
 
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveGeneratorVersion } from "./generator-version.js";
+import { SKILLS } from "radius-skills/layout";
 import {
   defaultNodeExecutable,
   MINIMUM_NODE_MAJOR,
@@ -12,43 +18,59 @@ import {
 } from "./node-executable.js";
 import { resolvePluginRoot } from "./plugin-root.js";
 
-const REQUIRED_SKILL_FILES = [
-  "SKILL.md",
-  path.join("scripts", "validate-bicep.mjs"),
-  path.join("scripts", "prepare-ghcr-bicep.mjs"),
-  path.join("scripts", "bicep-security-rules.mjs"),
-  path.join("references", "source-code-references.md")
-];
-const SKILL_INSTRUCTION =
-  "Continue with the loaded skill. If it is unavailable, read SKILL.md from skillBase. Substitute skillBase for <loaded-skill-base>. Substitute nodeCommand for <loaded-node>. Substitute skillVersion for <loaded-skill-version> only when skillVersion is present; otherwise leave <loaded-skill-version> unchanged so the skill omits the flag.";
+// The order the skills run in. Each stage starts from the model that the stage
+// before it published.
+export const STAGE_SKILLS = [
+  "radius-app-model",
+  "radius-app-plan",
+  "radius-app-deploy"
+] as const;
+export type StageSkill = (typeof STAGE_SKILLS)[number];
+// The skill that the handoff starts.
+export const HANDOFF_SKILL: StageSkill = "radius-app-model";
+
+// Each skill's SKILL.md and the shared scripts that the radius-skills layout
+// copies into it.
+const REQUIRED_SKILL_FILES = Object.entries(SKILLS).flatMap(
+  ([skill, shared]) => [
+    path.join(skill, "SKILL.md"),
+    ...shared.map((file) => path.join(skill, "scripts", file))
+  ]
+);
+const NODE_COMMAND_QUOTING =
+  "Quote nodeCommand and each script path, because they can contain spaces; in PowerShell, start the command with the & call operator.";
+const NO_NODE_INSTALL =
+  "Never download, install, or otherwise obtain a Node.js runtime.";
+const SKILL_INSTRUCTION = `Run the ${HANDOFF_SKILL} skill to completion, then stop. Load the skill, or read SKILL.md from its skillBase. Use its skillBase as <skill-dir>, and run its scripts with nodeCommand in place of node. ${NODE_COMMAND_QUOTING} ${NO_NODE_INSTALL} Run the radius-app-plan and radius-app-deploy skills only when the user asks to plan the application for a cloud provider or to make it ready to deploy, and run their scripts with the same nodeCommand.`;
+// Repair prompts start the stage skills without a handoff. The skills run a
+// bare `node`, which the Copilot app does not put on the agent's PATH, so the
+// prompts carry the Node.js rules that the handoff would.
+export const STAGE_SKILL_NODE_NOTE = `Run the skills' scripts with nodeCommand from an earlier Radius handoff in place of node, quoted, and after & in PowerShell. Never install a Node.js runtime; if Node.js ${MINIMUM_NODE_MAJOR} or newer does not run, stop and ask the user to install it.`;
 // Returned instead of the handoff when the machine has no Node.js interpreter
 // the scripts can run. The run cannot start, and the only permitted next step
 // is to ask the user — never to download or install a runtime on their behalf.
-const MISSING_NODE_INSTRUCTION = `Do not start the modeling run: the skill's scripts need Node.js ${MINIMUM_NODE_MAJOR} or newer and the Radius extension found none on this machine. Never download, install, unpack, or otherwise obtain a Node.js runtime, and never run the scripts through another runtime. Report this to the user, ask them to install Node.js ${MINIMUM_NODE_MAJOR} or newer (or to make their existing installation visible to the Copilot app), and stop. Only a fresh user request may start another run.`;
+const MISSING_NODE_INSTRUCTION = `Do not start the modeling run: the skills' scripts need Node.js ${MINIMUM_NODE_MAJOR} or newer and the Radius extension found none on this machine. Never download, install, unpack, or otherwise obtain a Node.js runtime, and never run the scripts through another runtime. Report this to the user, ask them to install Node.js ${MINIMUM_NODE_MAJOR} or newer (or to make their existing installation visible to the Copilot app), and stop. Only a fresh user request may start another run.`;
 
-export interface RadiusAppBicepSkillDependencies {
+export interface RadiusStageSkillsDependencies {
   moduleDir: string;
   homeDir: string;
   pathExists(filePath: string): boolean;
-  generatorVersion(): string;
   // Where the skill scripts run: an existing Node.js interpreter new enough for
   // them, or none. They are never invoked as a bare `node`, because the Copilot
   // app's own runtime is not on the agent's PATH.
   nodeExecutable(): NodeResolution;
 }
 
-interface RadiusAppBicepHandoff {
-  skill: "radius-app-bicep";
+interface RadiusStageSkillsHandoff {
+  skills: { skill: StageSkill; skillBase: string }[];
   repoPath: string;
-  skillBase: string;
-  skillVersion?: string;
   nodeCommand: string;
   instruction: string;
   brief?: string;
 }
 
-interface RadiusAppBicepNodeMissing {
-  skill: "radius-app-bicep";
+interface RadiusStageSkillsNodeMissing {
+  skills: { skill: StageSkill }[];
   repoPath: string;
   nodeCommand: null;
   // What was found and refused, so the report names the user's actual
@@ -82,33 +104,33 @@ function sanitizeRepoPath(repoPath: unknown): string {
   return cleaned || FALLBACK;
 }
 
-function skillBaseCandidates(
+// Directories that hold the skills, in probe order: the installed Canvas
+// plugin, the radius-skills build in a source checkout, and the plugin path
+// that a repaired installation uses. Never a standalone radius-skills
+// installation, which can hold a different version of the skills.
+function skillsDirectoryCandidates(
   moduleDir: string,
   homeDir: string
 ): readonly string[] {
   const pluginRoot = resolvePluginRoot(moduleDir);
   return [
-    path.join(pluginRoot, "skills", "radius-app-bicep"),
-    path.resolve(
-      moduleDir,
-      "../../../extensions/radius/skills/radius-app-bicep"
-    ),
+    path.join(pluginRoot, "skills"),
+    path.resolve(moduleDir, "../../../.artifacts/radius-skills/skills"),
     path.join(
       homeDir,
       ".copilot",
       "installed-plugins",
       "radius-plugins",
       "radius",
-      "skills",
-      "radius-app-bicep"
+      "skills"
     )
   ];
 }
 
-export function createRadiusAppBicepSkill(
-  dependencies: RadiusAppBicepSkillDependencies
+export function createRadiusStageSkills(
+  dependencies: RadiusStageSkillsDependencies
 ): (repoPath?: string, brief?: string) => string {
-  const candidates = skillBaseCandidates(
+  const candidates = skillsDirectoryCandidates(
     dependencies.moduleDir,
     dependencies.homeDir
   );
@@ -118,8 +140,8 @@ export function createRadiusAppBicepSkill(
     const nodeCommand = resolution.executable;
     if (!nodeCommand) {
       const rejectedRuntimes = describeRejected(resolution);
-      const missing: RadiusAppBicepNodeMissing = {
-        skill: "radius-app-bicep",
+      const missing: RadiusStageSkillsNodeMissing = {
+        skills: [{ skill: HANDOFF_SKILL }],
         repoPath: sanitizeRepoPath(repoPath),
         nodeCommand: null,
         ...(rejectedRuntimes ? { rejectedRuntimes } : {}),
@@ -127,30 +149,32 @@ export function createRadiusAppBicepSkill(
       };
       return JSON.stringify(missing);
     }
-    const skillBase = candidates.find((candidate) =>
+    const skillsDirectory = candidates.find((candidate) =>
       REQUIRED_SKILL_FILES.every((requiredFile) =>
         dependencies.pathExists(path.join(candidate, requiredFile))
       )
     );
-    if (!skillBase) {
+    if (!skillsDirectory) {
       throw new Error(
         [
-          "Unable to locate a usable radius-app-bicep skill.",
-          "Checked candidates:",
+          `Unable to locate usable Radius modeling skills (${STAGE_SKILLS.join(", ")}).`,
+          "Checked skills directories:",
           ...candidates.map((candidate) => `- ${candidate}`),
-          "Each candidate must include:",
+          "Each directory must include:",
           ...REQUIRED_SKILL_FILES.map((requiredFile) => `- ${requiredFile}`),
-          "Repair the Radius plugin installation or run the extension from its source checkout."
+          "Repair the Radius plugin installation, or run `pnpm run build` in the source checkout."
         ].join("\n")
       );
     }
 
-    const skillVersion = dependencies.generatorVersion().trim();
-    const handoff: RadiusAppBicepHandoff = {
-      skill: "radius-app-bicep",
+    const handoff: RadiusStageSkillsHandoff = {
+      skills: [
+        {
+          skill: HANDOFF_SKILL,
+          skillBase: path.join(skillsDirectory, HANDOFF_SKILL)
+        }
+      ],
       repoPath: sanitizeRepoPath(repoPath),
-      skillBase,
-      ...(skillVersion ? { skillVersion } : {}),
       nodeCommand,
       instruction: SKILL_INSTRUCTION,
       ...(brief ? { brief } : {})
@@ -159,14 +183,13 @@ export function createRadiusAppBicepSkill(
   };
 }
 
-const defaultRadiusAppBicepSkill = createRadiusAppBicepSkill({
+const defaultRadiusStageSkills = createRadiusStageSkills({
   moduleDir: path.dirname(fileURLToPath(import.meta.url)),
   homeDir: homedir(),
   pathExists: existsSync,
-  generatorVersion: resolveGeneratorVersion,
   nodeExecutable: defaultNodeExecutable
 });
 
-export function radiusAppBicepSkill(repoPath?: string, brief?: string): string {
-  return defaultRadiusAppBicepSkill(repoPath, brief);
+export function radiusStageSkills(repoPath?: string, brief?: string): string {
+  return defaultRadiusStageSkills(repoPath, brief);
 }

@@ -35,14 +35,15 @@ export interface ArtifactRegistrationSnapshot {
   hooks: Array<{ name: string; callable: boolean }>;
   bootstrap: {
     fields: string[];
-    skill: string;
+    skills: Array<{
+      skill: string;
+      skillBaseRelativeToArtifact: string;
+      requiredFiles: string[];
+    }>;
     repoPathMatchesWorkspace: boolean;
-    skillBaseRelativeToArtifact: string;
-    skillVersionMatchesPackage: boolean;
     nodeCommandRunsScripts: boolean;
     instruction: string;
-    requiredFiles: string[];
-    containsLegacyInlinedHeading: boolean;
+    inlinesSkillHeading: boolean;
   };
 }
 

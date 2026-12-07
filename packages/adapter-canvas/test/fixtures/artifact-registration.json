@@ -111,7 +111,7 @@
   "tools": [
     {
       "name": "radius_generate_app",
-      "description": "Starts Radius app.bicep authoring after checking whether the repository is modelable. For supported repositories, returns one JSON object with the radius-app-bicep skill name, repository path, packaged skill path, the absolute path of the Node.js interpreter the skill's scripts must run under (nodeCommand), instruction, optional generator version, and optional ambiguity brief. When the machine has no supported Node.js installation, returns a JSON object with nodeCommand set to null, the installations that were found and refused, and an instruction to stop and ask the user to install Node.js — never to download or install a runtime. For repositories without a Dockerfile, returns a Markdown refusal instead of invoking the skill handoff.",
+      "description": "Starts Radius app.bicep authoring after checking whether the repository is modelable. For supported repositories, returns one JSON object with the radius-app-model skill and its packaged skill path, the repository path, the absolute path of the Node.js interpreter the skills' scripts must run under (nodeCommand), instruction, and optional ambiguity brief. When the machine has no supported Node.js installation, returns a JSON object with nodeCommand set to null, the installations that were found and refused, and an instruction to stop and ask the user to install Node.js — never to download or install a runtime. For repositories without a Dockerfile, returns a Markdown refusal instead of invoking the skill handoff.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -125,7 +125,7 @@
     },
     {
       "name": "radius_report_modeling_failure",
-      "description": "Reports a permanent radius-app-bicep authoring failure that left the application definition missing or blank. Use only when the Canvas handoff supplies the exact instance, repository, branch, and attempt token; never report transient failures or cancellations.",
+      "description": "Reports a permanent Radius modeling failure that left the application definition missing or blank. Use only when the Canvas handoff supplies the exact instance, repository, branch, and attempt token; never report transient failures or cancellations.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -189,28 +189,11 @@
       "handlerCallable": true
     },
     {
-      "name": "radius_complete_app_authoring",
-      "description": "Completes or cancels a managed Radius Canvas authoring handoff. Pass its request token. Completion validates the exact staged model and promotes it only if the originating worktree and attempt are still current.",
-      "parameters": {
-        "type": "object",
-        "properties": {
-          "requestToken": { "type": "string" },
-          "outcome": { "type": "string", "enum": ["complete", "cancel"] }
-        },
-        "required": ["requestToken", "outcome"]
-      },
-      "handlerCallable": true
-    },
-    {
       "name": "radius_publish_custom_type_extension",
       "description": "Compiles a Radius resource-type manifest into a local Bicep extension package using the extension's managed rad binary, so a generated app.bicep can reference the Radius.Resources/* custom types it declares. Use this instead of running `rad bicep publish-extension` directly. Produces a local .tgz (no registry, no authentication). Paths are confined to the workspace .radius/ directory.",
       "parameters": {
         "type": "object",
         "properties": {
-          "requestToken": {
-            "type": "string",
-            "description": "The managed authoring request token, when provided by the Canvas. Pass no paths with this token."
-          },
           "manifestPath": {
             "type": "string",
             "description": "Path to the resource-type manifest, relative to the workspace .radius/ directory. Defaults to .radius/custom-types.yaml, or to the staging directory when stagingDir is given."
@@ -221,7 +204,7 @@
           },
           "stagingDir": {
             "type": "string",
-            "description": "Staging directory of the modeling run, relative to the workspace .radius/ directory (for example .staging-<runId>). Pass the directory promote-app-model.mjs --begin printed so the published package lands with the rest of the run instead of in .radius/."
+            "description": "Staging directory of the modeling run, relative to the workspace .radius/ directory (for example .staging-<runId>). Pass the staging directory that the modeling skill's begin command printed so the published package lands with the rest of the run instead of in .radius/."
           }
         }
       },
@@ -233,13 +216,9 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "requestToken": {
-            "type": "string",
-            "description": "The managed authoring request token, when provided by the Canvas."
-          },
           "file": {
             "type": "string",
-            "description": "For managed authoring, the staged recipe filename only (e.g. <type>-recipe.bicep); otherwise the path relative to the workspace .radius/ directory."
+            "description": "Path to the recipe Bicep file, relative to the workspace .radius/ directory (e.g. .radius/<type>-recipe.bicep)."
           },
           "target": {
             "type": "string",
@@ -581,28 +560,28 @@
   ],
   "bootstrap": {
     "fields": [
-      "skill",
+      "skills",
       "repoPath",
-      "skillBase",
-      "skillVersion",
       "nodeCommand",
       "instruction"
     ],
-    "skill": "radius-app-bicep",
-    "repoPathMatchesWorkspace": true,
-    "skillBaseRelativeToArtifact": "skills/radius-app-bicep",
-    "skillVersionMatchesPackage": true,
-    "nodeCommandRunsScripts": true,
-    "instruction": "Continue with the loaded skill. If it is unavailable, read SKILL.md from skillBase. Substitute skillBase for <loaded-skill-base>. Substitute nodeCommand for <loaded-node>. Substitute skillVersion for <loaded-skill-version> only when skillVersion is present; otherwise leave <loaded-skill-version> unchanged so the skill omits the flag.",
-    "requiredFiles": [
-      "SKILL.md",
-      "scripts/promote-app-model.mjs",
-      "scripts/validate-bicep.mjs",
-      "scripts/bicep-security-rules.mjs",
-      "scripts/prepare-ghcr-bicep.mjs",
-      "scripts/write-app-origin.mjs",
-      "references/source-code-references.md"
+    "skills": [
+      {
+        "skill": "radius-app-model",
+        "skillBaseRelativeToArtifact": "skills/radius-app-model",
+        "requiredFiles": [
+          "SKILL.md",
+          "scripts/model.mjs",
+          "scripts/types.mjs",
+          "scripts/common.mjs",
+          "scripts/bicep.mjs",
+          "scripts/radius-types.mjs"
+        ]
+      }
     ],
-    "containsLegacyInlinedHeading": false
+    "repoPathMatchesWorkspace": true,
+    "nodeCommandRunsScripts": true,
+    "instruction": "Run the radius-app-model skill to completion, then stop. Load the skill, or read SKILL.md from its skillBase. Use its skillBase as <skill-dir>, and run its scripts with nodeCommand in place of node. Quote nodeCommand and each script path, because they can contain spaces; in PowerShell, start the command with the & call operator. Never download, install, or otherwise obtain a Node.js runtime. Run the radius-app-plan and radius-app-deploy skills only when the user asks to plan the application for a cloud provider or to make it ready to deploy, and run their scripts with the same nodeCommand.",
+    "inlinesSkillHeading": false
   }
 }

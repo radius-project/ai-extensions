@@ -22,13 +22,6 @@ function nearestExistingParent(p: string): string {
   return dir;
 }
 
-function assertStandaloneArtifact(file: string): void {
-  if (/(?:^|[\\/])\.staging-managed-/iu.test(file)) {
-    throw new Error(
-      "Managed staging can only be published with its request token."
-    );
-  }
-}
 // Lexical confinement of a tool-supplied path under the workspace `.radius/`:
 // rejects absolute paths, `..` traversal, null bytes (via toSafeRepoRelPath),
 // and any result that escapes `.radius/`. Returns { radiusRoot, resolved, raw }.
@@ -77,7 +70,6 @@ function confineUnderRadius(
     value,
     fallback
   );
-  assertStandaloneArtifact(resolved.slice(radiusRoot.length));
   // No `.radius/` yet: nothing to canonicalize against; the lexical check
   // already confined the path and the caller reports a missing source.
   if (!existsSync(radiusRoot)) return resolved;
@@ -90,9 +82,7 @@ function confineUnderRadius(
       `Path escapes the workspace .radius directory via a symlink: ${raw}`
     );
   }
-  const canonical = resolve(realProbe, relative(probe, resolved));
-  assertStandaloneArtifact(relative(realRoot, canonical));
-  return canonical;
+  return resolve(realProbe, relative(probe, resolved));
 }
 
 // Resolve a source path that the tool reads or compiles (a recipe .bicep or a
@@ -140,7 +130,6 @@ export function resolveStagingDirPrefix(
     null
   );
   const name = resolved.slice(radiusRoot.length + 1);
-  assertStandaloneArtifact(name);
   if (
     !name ||
     name.includes(sep) ||

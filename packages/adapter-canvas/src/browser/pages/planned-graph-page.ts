@@ -150,12 +150,6 @@ export function initializePlannedGraphPage(
       : page.provider;
     const refresh = nextRequestRefresh;
     nextRequestRefresh = false;
-    const retainGraph =
-      refresh &&
-      selectedBranch === page.branch &&
-      selectedEnvironment === page.environment &&
-      selectedProvider === page.provider &&
-      controller !== null;
     const restartExpiredWait = restartWait;
     restartWait = false;
     const retryModeling = userRetry;
@@ -277,14 +271,10 @@ export function initializePlannedGraphPage(
           context.nav.reload();
           return;
         }
-        const stopped = readString(payload, "authoringStopped");
         if (readBoolean(payload, "refreshed")) {
           plan.requestFailed = false;
-          plan.retryRecommended = Boolean(stopped);
-          if (stopped) {
-            nextRequestRefresh = retainGraph;
-            status(context, stopped, "info");
-          } else if (plan.envsStale) {
+          plan.retryRecommended = false;
+          if (plan.envsStale) {
             status(
               context,
               "Environments could not be loaded. The last planned graph is retained.",
@@ -302,12 +292,6 @@ export function initializePlannedGraphPage(
           return;
         }
         plan.requestFailed = true;
-        if (stopped && retainGraph) {
-          nextRequestRefresh = true;
-          plan.retryRecommended = true;
-          status(context, stopped, "info");
-          return;
-        }
         const unsupported = unsupportedGraphModelMessage(payload);
         if (unsupported) {
           showModelingFailure(unsupported);
@@ -317,7 +301,7 @@ export function initializePlannedGraphPage(
           nextRequestRefresh = refresh;
           status(
             context,
-            "Copilot is generating .radius/app.bicep with the Radius app-bicep skill… the planned graph will appear once it is saved.",
+            "Copilot is generating .radius/app.bicep with the Radius modeling skills… the planned graph will appear once it is saved.",
             "info"
           );
           // Nothing announces the model's arrival, so the planned graph only

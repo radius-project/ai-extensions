@@ -76,12 +76,28 @@ platform**, **adding a canvas action/tool**, and **adding a new UI adapter**.
 
 ### Agentic skills
 
-Agentic skills live in [`extensions/radius/skills/`](./extensions/radius/skills), one directory
-per skill, each with a `SKILL.md` (name + description frontmatter and guidance)
-and optional `references/`. The skills (`radius-app-bicep`, `radius-app-graph`,
-`radius-environment`, `radius-deploy`) drive the same workflows the canvas
-actions and tools expose. When you change a canvas action, tool, or workflow
-behavior, update the matching skill so the agent's guidance stays in sync.
+Agentic skills live in two places, one directory per skill, each with a
+`SKILL.md` (name + description frontmatter and guidance) and optional
+`references/`:
+
+- The Canvas-only skills (`radius-app-graph`, `radius-environment`,
+  `radius-deploy`, `radius-delete`, `radius-report-issue`) live in
+  [`extensions/radius/skills/`](./extensions/radius/skills). They drive the
+  same workflows the canvas actions and tools expose.
+- The modeling skills (`radius-app-model`, `radius-app-plan`,
+  `radius-app-deploy`) live in the
+  [`radius-skills`](./plugins/radius-skills) plugin, which ships on its own and
+  inside the Canvas plugin. Their scripts share the modules in
+  `plugins/radius-skills/shared/` and the Radius rules in
+  `packages/core/src/modeling/radius-rules.mjs`, which Radius Canvas also
+  uses. The build copies each shared module that
+  `plugins/radius-skills/layout.mjs` lists into each skill's `scripts/`
+  folder, so a skill folder in `plugins/radius-skills/skills/` does not run on
+  its own. Run `pnpm build` and use the copy in `.artifacts/radius-skills/`.
+
+When you change a canvas action, tool, or workflow behavior, update the
+matching skill so the agent's guidance stays in sync. A skill name must not
+exist in both places; the Canvas build fails if it does.
 
 ## Building
 
@@ -134,7 +150,7 @@ Run `pnpm test:visual:canonical` before opening a pull request that can affect C
 
 When a check fails, inspect `packages/adapter-canvas/test-results/visual/` for actual, expected, and diff images or open `packages/adapter-canvas/playwright-visual-report/index.html`. If the UX change is intentional, run `pnpm test:visual:canonical:update`, review every changed file under `packages/adapter-canvas/test/visual/__screenshots__/`, rerun `pnpm test:visual:canonical`, and commit the reviewed PNGs with the product change. Do not use update mode to accept an unexplained rendering difference.
 
-Pull requests run the same comparison as the **Visual comparisons** check whenever they change `packages/**`, the root package manifests, lockfile, or `tsconfig.json`, the extension manifest or `radius-app-bicep` skill the server reads, the canonical runner, or its workflow. When screenshots no longer match, the check comments on the pull request with a link to the diff images. If the change is intended, add the `pr:update-visual-baselines` label instead of running Docker locally: the **Canvas Visual Baselines** workflow regenerates the baselines, commits the changed PNGs to the pull request branch, removes the label, and **Visual comparisons** runs again on the new commit. Review every regenerated image in **Files changed** before approving. The label cannot push to a branch in a fork, so fork pull requests use the local update command.
+Pull requests run the same comparison as the **Visual comparisons** check whenever they change `packages/**`, the root package manifests, lockfile, or `tsconfig.json`, the extension manifest, the `radius-skills` plugin whose layout the server imports, the canonical runner, or its workflow. When screenshots no longer match, the check comments on the pull request with a link to the diff images. If the change is intended, add the `pr:update-visual-baselines` label instead of running Docker locally: the **Canvas Visual Baselines** workflow regenerates the baselines, commits the changed PNGs to the pull request branch, removes the label, and **Visual comparisons** runs again on the new commit. Review every regenerated image in **Files changed** before approving. The label cannot push to a branch in a fork, so fork pull requests use the local update command.
 
 The container supplies canonical Linux rasterization on every developer host; it does not prove native Canvas functionality on that host. The separate reliability workflow continues to qualify behavioral checks natively on Ubuntu, Windows, and macOS.
 
@@ -180,7 +196,7 @@ pnpm changeset
 
 Select the affected packages, the bump level (`patch` / `minor` / `major`), and
 write a user-facing summary. Commit the generated `.changeset/*.md` file with
-your PR. Do not hand-edit any version: Changesets bumps `extensions/radius/package.json` for the Canvas plugin and `plugins/radius-skills/package.json` for the modeling skills, and `plugin.json` and `marketplace.json` are derived from them by `pnpm run version:sync`, which CI verifies. See [`RELEASING.md`](./docs/eng/RELEASING.md) for the version/tag convention and
+your PR. Do not hand-edit any version: Changesets bumps `extensions/radius/package.json` for the Canvas plugin and `plugins/radius-skills/package.json` for the modeling skills, and `plugin.json` and `marketplace.json` are derived from them by `pnpm run version:sync`, which CI verifies. A change to the modeling skills ships in both plugins, so it needs a changeset for `radius-skills` and one for `radius`. See [`RELEASING.md`](./docs/eng/RELEASING.md) for the version/tag convention and
 release flow.
 
 Not every change ships something. A pull request without a changeset is never blocked - CI only leaves a reminder comment. For contributor-only changes, do not add an empty Changeset; propose the `pr:no-changeset` label as directed by [monorepo-changeset](./.github/skills/monorepo-changeset/SKILL.md). An authorized maintainer can apply the label to replace the reminder with a note that it was waived.

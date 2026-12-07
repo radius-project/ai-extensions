@@ -166,12 +166,6 @@ jobs:
           echo "RADIUS_RAD_BINARY=$install_dir/rad" >> "$GITHUB_ENV"
 
       - name: Resolve real generated Radius definitions
-        working-directory: packages/adapter-canvas
-        env:
-          RUN_LIVE_RADIUS_TYPE_DEFINITION_TESTS: "1"
-        run: pnpm exec vitest run test/integration/runtime/radius-type-definition.live.test.ts
-
-      - name: Resolve real generated Radius definitions with the stage skills
         working-directory: plugins/radius-skills
         env:
           RUN_LIVE_RADIUS_TYPE_DEFINITION_TESTS: "1"

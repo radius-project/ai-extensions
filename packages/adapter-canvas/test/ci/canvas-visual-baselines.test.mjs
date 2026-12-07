@@ -107,7 +107,10 @@ describe("affectsCanvasVisuals", () => {
     [".github/workflows/canvas-functional.yml"],
     ["tsconfig.json"],
     ["extensions/radius/package.json"],
-    ["extensions/radius/skills/radius-app-bicep/SKILL.md"]
+    ["plugins/radius-skills/layout.mjs"],
+    ["plugins/radius-skills/package.json"],
+    ["plugins/radius-skills/skills/radius-app-plan/scripts/plan.mjs"],
+    ["plugins/radius-skills/shared/common.mjs"]
   ])("runs the suite when %s changes", (path) => {
     expect(affectsCanvasVisuals(["README.md", path])).toBe(true);
   });

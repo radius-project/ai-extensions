@@ -1,9 +1,9 @@
-// Resolves the Node.js runtime the radius-app-bicep skill scripts run under.
+// Resolves the Node.js runtime the Radius modeling skill scripts run under.
 //
 // The Copilot app embeds its Node runtime inside the `copilot` executable and
 // ships no reusable `node` binary, so an agent told to run `node script.mjs`
 // from a shell whose PATH has no Node has historically downloaded one. The
-// skill therefore never names a bare `node`: it runs the interpreter this
+// handoff therefore never relies on a bare `node`: it runs the interpreter this
 // resolver found, and stops and asks the user when there is none. Resolution is
 // read-only — it locates an existing installation and never installs one.
 //

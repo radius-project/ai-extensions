@@ -63,6 +63,27 @@ describe("graph model repair", () => {
     expect(message.displayPrompt).toContain("attempt 1 of 3");
   });
 
+  it("repairs with radius-app-model, then radius-app-plan, then radius-app-deploy", () => {
+    const prompt = graphRepairHandoffMessage(
+      request,
+      beginGraphRepairAttempt({}, request)
+    ).prompt;
+    const model = prompt.indexOf("radius-app-model");
+
+    expect(model).toBeGreaterThanOrEqual(0);
+    expect(prompt.indexOf("radius-app-plan")).toBeGreaterThan(model);
+    expect(prompt.indexOf("radius-app-deploy")).toBeGreaterThan(
+      prompt.indexOf("radius-app-plan")
+    );
+    expect(prompt).not.toContain("radius-app-bicep");
+    expect(prompt).toContain(
+      "Run the skills' scripts with nodeCommand from an earlier Radius handoff in place of node"
+    );
+    expect(prompt).toContain(
+      "Never install a Node.js runtime; if Node.js 18 or newer does not run, stop and ask the user to install it."
+    );
+  });
+
   it("caps diagnostics and prevents embedded text from closing the data fence", () => {
     const fenced = fenceGraphRepairDiagnostic(
       [

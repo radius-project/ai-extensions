@@ -63,9 +63,9 @@ additional UI surfaces beyond the Copilot canvas in the future.
 
 ## Agentic skills
 
-The plugin also ships five agentic skills, in [`extensions/radius/skills/`](./extensions/radius/skills). Each one tells the agent how and when to drive a part of the Radius workflow — modeling, graphing, environments, deployment, and deletion — and pairs with the matching canvas actions and tools. See [`plugins/radius/README.md`](./plugins/radius/README.md) for what each skill does.
+The `radius` plugin also ships agentic skills. Each one tells the agent how and when to drive a part of the Radius workflow, such as modeling, graphing, environments, deployment, and deletion, and pairs with the matching canvas actions and tools. See [`plugins/radius/README.md`](./plugins/radius/README.md) for what each skill does.
 
-The [`radius-skills`](./plugins/radius-skills/README.md) plugin ships three modeling skills, `radius-app-model`, `radius-app-plan`, and `radius-app-deploy`, for GitHub Copilot CLI, Claude Code, and Codex. That plugin has no Canvas.
+The three modeling skills (`radius-app-model`, `radius-app-plan`, and `radius-app-deploy`) also ship on their own as the [`radius-skills`](./plugins/radius-skills/README.md) plugin, for GitHub Copilot CLI, Claude Code, and Codex. That plugin has no Canvas. Install either `radius` or `radius-skills`, not both.
 
 ## Architecture
 

@@ -1,0 +1,5 @@
+---
+"radius": minor
+---
+
+**Changed:** Radius models an application in three stages with the `radius-app-model`, `radius-app-plan`, and `radius-app-deploy` skills, which replace the `radius-app-bicep` skill. When a model is missing or out of date, Radius Canvas asks only for `radius-app-model`; ask Copilot to plan the application or make it ready to deploy to run `radius-app-plan` and `radius-app-deploy`. Repairs run the stages that own the fix. Each skill checks and publishes its own model, so Radius Canvas no longer validates a model before it updates your worktree, no longer stops a modeling request when the saved source changes, and no longer shows a stopped status with **Refresh** in the Modeled and Planned views after a cancelled run. A plugin update no longer marks a model that these skills wrote as out of date. The same three skills also ship as the `radius-skills` plugin; install only one of the two plugins. If a prompt or custom instruction names `radius-app-bicep`, name the stage skills instead.

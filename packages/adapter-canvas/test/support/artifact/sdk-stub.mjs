@@ -31,17 +31,40 @@ export async function runArtifactReadiness() {
   );
 }
 
-const REQUIRED_SKILL_FILES = [
-  "SKILL.md",
-  "scripts/promote-app-model.mjs",
-  "scripts/validate-bicep.mjs",
-  "scripts/bicep-security-rules.mjs",
-  "scripts/prepare-ghcr-bicep.mjs",
-  "scripts/write-app-origin.mjs",
-  "references/source-code-references.md"
-];
-const LEGACY_INLINED_HEADING =
-  "# radius-app-bicep skill (bundled with the Radius extension)";
+// Each skill's own scripts and its copies of the shared scripts.
+const REQUIRED_SKILL_FILES = {
+  "radius-app-model": [
+    "SKILL.md",
+    "scripts/model.mjs",
+    "scripts/types.mjs",
+    "scripts/common.mjs",
+    "scripts/bicep.mjs",
+    "scripts/radius-types.mjs"
+  ],
+  "radius-app-plan": [
+    "SKILL.md",
+    "scripts/plan.mjs",
+    "scripts/common.mjs",
+    "scripts/bicep.mjs"
+  ],
+  "radius-app-deploy": [
+    "SKILL.md",
+    "scripts/deploy.mjs",
+    "scripts/types.mjs",
+    "scripts/recipe.mjs",
+    "scripts/common.mjs",
+    "scripts/bicep.mjs",
+    "scripts/radius-types.mjs"
+  ]
+};
+
+// The handoff names each skill by path; it never copies skill guidance.
+function inlinesSkillHeading(bootstrapText, skillBase) {
+  const heading = readFileSync(join(skillBase, "SKILL.md"), "utf8")
+    .split("\n")
+    .find((line) => line.startsWith("# "));
+  return heading !== undefined && bootstrapText.includes(heading);
+}
 
 // The skill scripts are launched through the interpreter the bootstrap names,
 // so the artifact contract is that the named path really runs a script rather
@@ -81,28 +104,19 @@ export async function joinSession(declaration) {
   });
   const bootstrap = JSON.parse(String(bootstrapText));
   const artifactDir = resolve(process.env.RADIUS_ARTIFACT_ROOT);
-  const skillBase = String(bootstrap.skillBase);
-  const packageVersion = JSON.parse(
-    readFileSync(join(artifactDir, "package.json"), "utf8")
-  ).version;
   await send({
     type: "registered",
     snapshot: snapshot(
       declaration,
       bootstrap,
-      bootstrapText,
-      artifactDir,
-      skillBase,
-      packageVersion
+      String(bootstrapText),
+      artifactDir
     )
   });
   return session();
 }
 
 export async function assertArtifactPublicationRefusals() {
-  const completeAuthoring = joinedDeclaration?.tools.find(
-    (tool) => tool.name === "radius_complete_app_authoring"
-  );
   const compileExtension = joinedDeclaration?.tools.find(
     (tool) => tool.name === "radius_publish_custom_type_extension"
   );
@@ -115,16 +129,7 @@ export async function assertArtifactPublicationRefusals() {
   const publicationRefusal = await publishRecipe?.handler({
     target: "br:example.invalid/fixture/app/recipe:1"
   });
-  const staleCompletion = await completeAuthoring?.handler({
-    requestToken: "expired-artifact-fixture",
-    outcome: "complete"
-  });
-  const staleCompilation = await compileExtension?.handler({
-    requestToken: "expired-artifact-fixture"
-  });
   if (
-    staleCompletion?.kind !== "refused" ||
-    !String(staleCompilation).includes("Unknown or expired") ||
     !String(compilationRefusal).startsWith(
       "⚠️ Could not publish the custom-type extension:"
     ) ||
@@ -138,14 +143,9 @@ export async function assertArtifactPublicationRefusals() {
   }
 }
 
-function snapshot(
-  declaration,
-  bootstrap,
-  bootstrapText,
-  artifactDir,
-  skillBase,
-  packageVersion
-) {
+function snapshot(declaration, bootstrap, bootstrapText, artifactDir) {
+  const skills = Array.isArray(bootstrap.skills) ? bootstrap.skills : [];
+  const skillBases = skills.map(({ skillBase }) => String(skillBase));
   return {
     joinCount,
     canvases: declaration.canvases.map((canvas) => ({
@@ -176,21 +176,22 @@ function snapshot(
       .sort((left, right) => left.name.localeCompare(right.name)),
     bootstrap: {
       fields: Object.keys(bootstrap),
-      skill: bootstrap.skill,
+      skills: skills.map(({ skill, skillBase }) => ({
+        skill,
+        skillBaseRelativeToArtifact: relative(
+          artifactDir,
+          String(skillBase)
+        ).replaceAll("\\", "/"),
+        requiredFiles: (REQUIRED_SKILL_FILES[skill] ?? []).filter(
+          (requiredFile) => existsSync(join(String(skillBase), requiredFile))
+        )
+      })),
       repoPathMatchesWorkspace:
         bootstrap.repoPath === process.env.RADIUS_ARTIFACT_WORKSPACE,
-      skillBaseRelativeToArtifact: relative(artifactDir, skillBase).replaceAll(
-        "\\",
-        "/"
-      ),
-      skillVersionMatchesPackage: bootstrap.skillVersion === packageVersion,
       nodeCommandRunsScripts: runsScripts(bootstrap.nodeCommand),
       instruction: bootstrap.instruction,
-      requiredFiles: REQUIRED_SKILL_FILES.filter((requiredFile) =>
-        existsSync(join(skillBase, requiredFile))
-      ),
-      containsLegacyInlinedHeading: String(bootstrapText).includes(
-        LEGACY_INLINED_HEADING
+      inlinesSkillHeading: skillBases.some((skillBase) =>
+        inlinesSkillHeading(bootstrapText, skillBase)
       )
     }
   };

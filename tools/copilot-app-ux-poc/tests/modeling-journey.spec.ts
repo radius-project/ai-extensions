@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Frame, Page, Response } from "@playwright/test";
 import { test, expect } from "../fixtures/app.ts";
@@ -285,13 +285,18 @@ test.describe("modeling journey (opt-in, changes cloud state)", () => {
               ["diff", "--cached", "--name-only"],
               { cwd: session.path }
             );
-            progress = classifyModelProgress(existing, staged);
+            const origin = path.join(session.path, ".radius", "app.origin.json");
+            progress = classifyModelProgress(
+              existing,
+              staged,
+              existsSync(origin) ? readFileSync(origin, "utf8") : undefined
+            );
             return progress.ready;
           },
           true,
           {
             describe: () =>
-              `The model is not ready. Missing: ${progress.missingFiles.join(", ") || "none"}. Not staged: ${progress.unstagedFiles.join(", ") || "none"}.`,
+              `The model is not ready. Missing: ${progress.missingFiles.join(", ") || "none"}. Not staged: ${progress.unstagedFiles.join(", ") || "none"}. Stage: ${progress.stage ?? "none"}.`,
             timeout: MODEL_TIMEOUT_MS,
             intervals: [10_000]
           }

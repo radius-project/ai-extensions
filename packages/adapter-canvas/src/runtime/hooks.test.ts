@@ -31,10 +31,30 @@ import { RADIUS_FAILURE_REPORT_CONTEXT } from "./declarations.js";
 // Stands in for the skill bootstrap the Canvas embeds in each modeling
 // handoff.
 const SKILL_HANDOFF = JSON.stringify({
-  skill: "radius-app-bicep",
-  skillBase: "/plugin/skills/radius-app-bicep",
+  skills: [
+    { skill: "radius-app-model", skillBase: "/plugin/skills/radius-app-model" }
+  ],
   nodeCommand: "/usr/local/bin/node"
 });
+
+// The instruction outside the embedded handoff, so an assertion about the
+// prompt cannot pass on the handoff's own JSON.
+function promptOutsideHandoff(text: string): string {
+  return text.replace(SKILL_HANDOFF, "");
+}
+
+// A missing or stale model asks only for the first stage. The user asks for
+// planning and deployment.
+function expectOnlyModelStage(text: string): void {
+  const instruction = promptOutsideHandoff(text);
+  expect(instruction).toContain(
+    "Model the application with the radius-app-model skill and follow it through to the end"
+  );
+  expect(instruction).toContain(
+    "Do not start the radius-app-plan or radius-app-deploy skill"
+  );
+  expect(instruction).not.toContain("radius-app-bicep");
+}
 
 describe("failure report handoff guidance", () => {
   it.each([
@@ -88,7 +108,7 @@ describe("appBicepHandoffPrompt", () => {
     const msg = appBicepHandoffPrompt("acme/widgets", SKILL_HANDOFF, "graph");
     expect(msg).toContain("acme/widgets");
     expect(msg).toContain(SKILL_HANDOFF);
-    expect(msg).toContain("radius-app-bicep");
+    expectOnlyModelStage(msg);
     expect(msg).toContain(".radius/app.bicep");
     expect(msg).toContain("working tree");
     expect(msg).toContain("graph");
@@ -172,35 +192,6 @@ describe("appBicepHandoffPrompt", () => {
     expect(appBicepHandoffPrompt("acme/widgets", SKILL_HANDOFF)).toContain(
       "recipe packs"
     );
-  });
-
-  it("lets modeling proceed without a selected deployment Environment", () => {
-    const msg = appBicepHandoffPrompt("acme/widgets", SKILL_HANDOFF, "graph", [
-      "feat"
-    ]);
-    expect(msg).toContain(
-      "This Canvas handoff supplies no deployment Environment contract."
-    );
-    expect(msg).toContain(
-      "Only when no Environment is named and no contract is supplied"
-    );
-    expect(msg).toContain(
-      "In that no-target case, missing Environment-registration evidence is not a permanent modeling failure."
-    );
-  });
-
-  it("states Environment independence before the permanent-failure callback", () => {
-    const msg = appBicepHandoffPrompt(
-      "acme/widgets",
-      SKILL_HANDOFF,
-      "graph",
-      ["feat"],
-      "app-graph",
-      { attemptToken: "tok", instanceId: "app-graph", branches: ["feat"] }
-    );
-    expect(
-      msg.indexOf("In that no-target case, missing Environment-registration")
-    ).toBeLessThan(msg.indexOf("radius_report_modeling_failure"));
   });
 
   it("names the selected branch in the opening line and gives cross-branch commit/push guidance", () => {
@@ -343,9 +334,9 @@ describe("appBicepHandoffDisplayPrompt", () => {
     // Guard the assertion itself: these tokens must really be in the agent
     // half, or "not.toContain" below would pass vacuously.
     expect(full).toContain(SKILL_HANDOFF);
-    expect(full).toContain("radius-app-bicep");
+    expect(full).toContain("radius-app-model");
     expect(display).not.toContain(SKILL_HANDOFF);
-    expect(display).not.toContain("radius-app-bicep");
+    expect(display).not.toContain("radius-app-model");
     expect(display).not.toContain("recipe pack");
   });
 });
@@ -416,7 +407,7 @@ function modelStatus(
 }
 
 describe("modeling skill handoff", () => {
-  it.each([
+  const flows = [
     ["generate", () => appBicepHandoffPrompt("octo/app", SKILL_HANDOFF)],
     [
       "refresh",
@@ -428,56 +419,51 @@ describe("modeling skill handoff", () => {
       () =>
         appModelUnverifiedPrompt(modelStatus("octo/app", "feat"), SKILL_HANDOFF)
     ]
-  ])(
+  ] as const;
+
+  it.each(flows)(
     "%s carries the skill handoff instead of asking the agent to find a tool (#1243)",
     (_name, prompt) => {
       const text = prompt();
 
       expect(text).toContain(SKILL_HANDOFF);
       expect(text).toContain(
-        "Load the skill, or read SKILL.md from skillBase; no other tool is needed to start it."
+        "Load the skill, or read SKILL.md from its skillBase; no other tool is needed to start it."
       );
       expect(text).not.toContain("radius_generate_app");
     }
   );
-});
 
-describe("modeling Environment context", () => {
-  it.each([
-    ["generate", () => appBicepHandoffPrompt("octo/app", SKILL_HANDOFF)],
-    [
-      "refresh",
-      () =>
-        appModelRefreshPrompt(modelStatus("octo/app", "feat"), SKILL_HANDOFF)
-    ],
-    [
-      "re-check",
-      () =>
-        appModelUnverifiedPrompt(modelStatus("octo/app", "feat"), SKILL_HANDOFF)
-    ]
-  ])(
-    "%s preserves user-supplied target checks instead of assuming no target",
+  it.each(flows)("%s asks only for radius-app-model", (_name, prompt) => {
+    expectOnlyModelStage(prompt());
+  });
+
+  it.each(flows)(
+    "%s leaves the cloud provider to the stage skills",
     (_name, prompt) => {
-      const text = prompt();
+      const instruction = promptOutsideHandoff(prompt());
 
-      expect(text).toContain(
-        "If the user names a target Environment or supplies its contract"
-      );
-      expect(text).toContain(
-        "follow the skill's named-Environment checks for Recipe behavior and registration; do not bypass them."
-      );
-      expect(text).toContain(
-        "Only when no Environment is named and no contract is supplied"
-      );
-      expect(text).toContain(
-        "Azure Recipe evidence does not establish AWS Recipe behavior."
-      );
-      expect(text).not.toContain("No deployment Environment is selected");
-      expect(text).not.toContain(
-        "Do not require evidence that an Environment registers its Recipes"
-      );
+      expect(instruction).not.toMatch(/\bAzure\b/u);
+      expect(instruction).not.toMatch(/\bAWS\b/u);
     }
   );
+
+  it("asks for a failure report only when Stage 1 publishes no model", () => {
+    const text = appBicepHandoffPrompt(
+      "octo/app",
+      SKILL_HANDOFF,
+      "graph",
+      ["feat"],
+      "radius-panel",
+      { attemptToken: "tok", instanceId: "radius-panel", branches: ["feat"] }
+    );
+
+    expect(text).toContain(
+      "If the radius-app-model skill stops without publishing a model"
+    );
+    expect(text).toContain("call radius_report_modeling_failure");
+    expect(text).not.toContain("radius_complete_app_authoring");
+  });
 });
 
 describe("appModelRefreshPrompt", () => {
@@ -496,7 +482,7 @@ describe("appModelRefreshPrompt", () => {
     expect(text).toContain("predates the refresh");
     expect(text).toContain("Do not commit or push");
     expect(text).toContain(
-      "In that no-target case, missing Environment-registration evidence is not a permanent modeling failure."
+      "The radius-app-model skill starts from the existing model"
     );
   });
 
@@ -563,17 +549,14 @@ describe("appModelUnverifiedPrompt", () => {
     reason: "the model no longer matches its origin record"
   });
 
-  it("asks before overwriting and names what would be lost", () => {
+  it("asks before regenerating and names what can be lost", () => {
     const text = appModelUnverifiedPrompt(status, SKILL_HANDOFF);
 
     expect(text).toContain("rendered from the existing .radius/app.bicep");
     expect(text).toContain("the model no longer matches its origin record");
     expect(text).toContain("ask whether they want the model regenerated");
-    expect(text).toContain("would be lost");
+    expect(text).toContain("can be lost");
     expect(text).toContain("Do not regenerate first");
-    expect(text).toContain(
-      "This Canvas handoff supplies no deployment Environment contract."
-    );
   });
 
   it("omits the repo phrase when the repo is unknown", () => {
@@ -671,17 +654,26 @@ describe("deployRepairHandoffPrompt", () => {
     expect(out).toContain("https://github.com/octo/app/actions/runs/42");
   });
 
-  it("does not supply graph-only Environment guidance during deploy repair", () => {
-    expect(
-      deployRepairHandoffPrompt("octo/app", "feat", failure)
-    ).not.toContain(
-      "This Canvas handoff supplies no deployment Environment contract."
+  it("repairs with the stage skill that owns the failing part, then the later stages", () => {
+    const out = deployRepairHandoffPrompt("octo/app", "feat", {
+      ...failure,
+      appFile: "models/custom.bicep"
+    });
+    expect(out).toContain(
+      "Make the fix with the stage skill that owns the failing part: radius-app-model, radius-app-plan, or radius-app-deploy. Then run the stages after it again"
+    );
+    expect(out).toContain("Repair `models/custom.bicep` in place");
+    expect(out).toContain(
+      "Run the skills' scripts with nodeCommand from an earlier Radius handoff in place of node"
+    );
+    expect(out).toContain(
+      "Never install a Node.js runtime; if Node.js 18 or newer does not run, stop and ask the user to install it."
     );
   });
 
   it("points at the tools that repair the model and redeploy", () => {
     const out = deployRepairHandoffPrompt("octo/app", "main", failure);
-    expect(out).toContain("radius-app-bicep");
+    expect(out).not.toContain("radius-app-bicep");
     expect(out).not.toContain("radius_generate_app");
     expect(out).toContain("radius_deploy");
     expect(out).toContain("radius_deploy_status");

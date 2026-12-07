@@ -14,7 +14,6 @@ import {
   createFakeSession
 } from "../../test/support/runtime/fakes.js";
 import { createDeferred } from "../../test/support/browser/fakes.js";
-import { createModelAuthoringOwner } from "./model-authoring-owner.js";
 
 function findTool(
   tools: ReturnType<typeof createRadiusTools>["tools"],
@@ -38,77 +37,13 @@ function setup(options?: Parameters<typeof createFakeDependencies>[0]) {
   const missingModelHandoffs = createMissingModelHandoffClaims(() =>
     Date.now()
   );
-  const authoring = createModelAuthoringOwner({
-    staging: fake.deps.beginManagedModel,
-    resolveTarget: async () => null,
-    warnRevisionUnavailable: vi.fn(),
-    now: () => 0
-  });
   const { tools } = createRadiusTools(
     fake.deps,
     modelingActivity,
-    missingModelHandoffs,
-    authoring
+    missingModelHandoffs
   );
-  return { ...fake, tools, modelingActivity, missingModelHandoffs, authoring };
+  return { ...fake, tools, modelingActivity, missingModelHandoffs };
 }
-
-describe("managed authoring tool input boundaries", () => {
-  it.each(["stagingDir", "manifestPath", "targetPath"])(
-    "refuses caller-selected compilation through %s",
-    async (field) => {
-      const { deps, tools, authoring } = setup();
-      const publish = vi.spyOn(authoring, "publish");
-      const result = await findTool(
-        tools,
-        "radius_publish_custom_type_extension"
-      ).handler({ requestToken: "live", [field]: "caller-chosen" });
-      expect(result).toContain("the staging paths are fixed");
-      expect(publish).not.toHaveBeenCalled();
-      expect(deps.rad.runRadBicepPublishExtension).not.toHaveBeenCalled();
-    }
-  );
-
-  it.each([undefined, "nested/postgres-recipe.bicep", "app.bicep", 123])(
-    "refuses managed recipe filename %j before publication or credential setup",
-    async (file) => {
-      const { deps, tools, authoring } = setup();
-      const publish = vi.spyOn(authoring, "publish");
-      const result = await findTool(tools, "radius_publish_recipe").handler({
-        requestToken: "live",
-        file
-      });
-      expect(result).toContain("requires a staged recipe filename");
-      expect(publish).not.toHaveBeenCalled();
-      expect(deps.withGhcrDockerConfig).not.toHaveBeenCalled();
-      expect(deps.rad.runRadBicepPublish).not.toHaveBeenCalled();
-    }
-  );
-
-  it.each([
-    [undefined, "complete", "token is required"],
-    [" ", "complete", "valid Radius authoring request token"],
-    [22, "cancel", "valid Radius authoring request token"],
-    ["live", "replace", "Choose complete or cancel."]
-  ])(
-    "refuses completion token %j and outcome %j",
-    async (requestToken, outcome, error) => {
-      const { tools, authoring } = setup();
-      const finish = vi.spyOn(authoring, "finish");
-      const cancel = vi.spyOn(authoring, "cancel");
-      const result = await findTool(
-        tools,
-        "radius_complete_app_authoring"
-      ).handler({ requestToken, outcome });
-      expect(result).toMatchObject({
-        kind: "refused",
-        error: expect.stringContaining(error)
-      });
-      expect(finish).not.toHaveBeenCalled();
-      expect(cancel).not.toHaveBeenCalled();
-    }
-  );
-});
 
 function parseSkillHandoff(value: unknown): Record<string, unknown> {
   if (typeof value !== "string") {
@@ -128,10 +63,10 @@ function expectSkillHandoff(
 ): void {
   const handoff = parseSkillHandoff(value);
   expect(handoff).toMatchObject({
-    skill: "radius-app-bicep",
+    skills: [
+      { skill: "radius-app-model", skillBase: "/test/skills/radius-app-model" }
+    ],
     repoPath,
-    skillBase: "/test/skills/radius-app-bicep",
-    skillVersion: "0.1.0-test",
     instruction: `SKILL.md content for ${repoPath}`
   });
   if (brief === undefined) expect(handoff).not.toHaveProperty("brief");
@@ -150,7 +85,7 @@ describe("RU-07: radius_generate_app", () => {
     const result = await findTool(tools, "radius_generate_app").handler({
       repoPath: "/some/repo"
     });
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/some/repo",
       undefined
     );
@@ -160,7 +95,7 @@ describe("RU-07: radius_generate_app", () => {
   it("falls back to a standalone invocation when repoPath is omitted", async () => {
     const { tools, deps } = setup();
     const result = await findTool(tools, "radius_generate_app").handler({});
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(undefined, undefined);
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(undefined, undefined);
     expectSkillHandoff(result, ".");
   });
 
@@ -177,7 +112,7 @@ describe("RU-07: radius_generate_app", () => {
 
     expect(result).toContain(UNSUPPORTED_NO_DOCKERFILE_MESSAGE);
     expect(result).toContain("acme/widgets");
-    expect(deps.radiusAppBicepSkill).not.toHaveBeenCalled();
+    expect(deps.radiusStageSkills).not.toHaveBeenCalled();
   });
 
   it("hands over the skill when the repository has a Dockerfile", async () => {
@@ -192,7 +127,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/workspace");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       undefined
     );
@@ -287,7 +222,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/workspace");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       undefined
     );
@@ -304,7 +239,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/workspace");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       undefined
     );
@@ -323,7 +258,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/workspace");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       undefined
     );
@@ -342,7 +277,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/workspace");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       undefined
     );
@@ -367,7 +302,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, repoPath);
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(repoPath, undefined);
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(repoPath, undefined);
   });
 
   // The listing the check can obtain describes the workspace, so it is not
@@ -384,7 +319,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/elsewhere/other-repo");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/elsewhere/other-repo",
       undefined
     );
@@ -409,7 +344,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expect(result).toContain(UNSUPPORTED_NO_DOCKERFILE_MESSAGE);
-    expect(deps.radiusAppBicepSkill).not.toHaveBeenCalled();
+    expect(deps.radiusStageSkills).not.toHaveBeenCalled();
   });
 
   it("does not gate when the workspace path itself is unknown", async () => {
@@ -429,7 +364,7 @@ describe("RU-07: radius_generate_app", () => {
     });
 
     expectSkillHandoff(result, "/workspace");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       undefined
     );
@@ -459,7 +394,7 @@ describe("RU-07b: radius_generate_app with several Dockerfiles", () => {
   // several Dockerfiles must never withhold the skill or trigger the question.
   it("still hands over the full skill so the services are modeled as one application", async () => {
     const { result, deps } = await generateFor(MICROSERVICES);
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "/workspace",
       expect.any(String)
     );
@@ -499,7 +434,7 @@ describe("RU-07b: radius_generate_app with several Dockerfiles", () => {
   // block entirely and the question cannot be re-asked after being answered.
   it("says nothing more once the user has answered with a directory", async () => {
     const { result, deps } = await generateFor(MICROSERVICES, "services/api");
-    expect(deps.radiusAppBicepSkill).toHaveBeenCalledWith(
+    expect(deps.radiusStageSkills).toHaveBeenCalledWith(
       "services/api",
       undefined
     );
@@ -532,7 +467,7 @@ describe("RU-07b: radius_generate_app with several Dockerfiles", () => {
       "/workspace/services/api"
     );
     expect(result).toContain(UNSUPPORTED_NO_DOCKERFILE_MESSAGE);
-    expect(deps.radiusAppBicepSkill).not.toHaveBeenCalled();
+    expect(deps.radiusStageSkills).not.toHaveBeenCalled();
   });
 
   it("still briefs for a location outside the worktree", async () => {

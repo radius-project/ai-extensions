@@ -19,8 +19,8 @@ const MODEL =
 const ORIGIN = {
   generatedAt: new Date(1_000).toISOString(),
   sourceCommit: BASELINE,
-  skillVersion: "0.2.1",
-  appBicepHash: hashAppBicep(MODEL)
+  appBicepHash: hashAppBicep(MODEL),
+  stage: "deploy"
 };
 const CONTENT = {
   model: MODEL,
@@ -44,7 +44,9 @@ describe("cloudModelingPrompt", () => {
   it("asks for a fresh model with the fixed name and no publication", () => {
     const prompt = cloudModelingPrompt("cloud-e2e");
     expect(prompt).toContain("Do not restore it from Git");
-    expect(prompt).toContain("radius-app-bicep skill");
+    expect(prompt).toContain(
+      "radius-app-model, radius-app-plan, and radius-app-deploy skills, in that order"
+    );
     expect(prompt).toContain('Name the Radius application "cloud-e2e".');
     expect(prompt).toContain("Do not commit, push, or deploy.");
   });
@@ -248,7 +250,19 @@ describe("classifyModelReadiness", () => {
       "different source commit"
     ],
     ["edited model", CONTENT.originText, "changed", "does not match"],
-    ["missing model", CONTENT.originText, undefined, "does not match"]
+    ["missing model", CONTENT.originText, undefined, "does not match"],
+    [
+      "an earlier stage",
+      JSON.stringify({ ...ORIGIN, stage: "plan" }),
+      MODEL,
+      "deploy stage"
+    ],
+    [
+      "a record without a stage",
+      JSON.stringify({ ...ORIGIN, stage: undefined }),
+      MODEL,
+      "deploy stage"
+    ]
   ])(
     "refuses %s despite fresh stable file timestamps",
     (_name, originText, model, problem) => {
