@@ -5,6 +5,7 @@ export default defineConfig({
   test: {
     projects: [
       "packages/*/vitest.config.ts",
+      "plugins/*/vitest.config.ts",
       "packages/adapter-canvas/vitest.toolchain.config.ts",
       "packages/graph-react/vitest.component.config.ts"
     ],
@@ -18,7 +19,8 @@ export default defineConfig({
         "extensions/radius/skills/radius-app-bicep/scripts/show-radius-type.mjs",
         "extensions/radius/skills/radius-app-bicep/scripts/bicep-security-rules.mjs",
         "extensions/radius/skills/radius-app-bicep/scripts/radius-recipe-pack.mjs",
-        "extensions/radius/skills/radius-app-bicep/scripts/radius-type-schema.mjs"
+        "extensions/radius/skills/radius-app-bicep/scripts/radius-type-schema.mjs",
+        "plugins/radius-skills/assemble.mjs"
       ],
       exclude: ["packages/*/src/**/*.test.ts"],
       thresholds: {

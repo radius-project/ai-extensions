@@ -3,6 +3,7 @@
 packages:
   - packages/*
   - extensions/*
+  - plugins/*
 
 # Turn the "engines" ranges into install-time errors; pnpm only warns otherwise.
 engineStrict: true

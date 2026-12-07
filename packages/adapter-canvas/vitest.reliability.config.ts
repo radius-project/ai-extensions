@@ -138,7 +138,8 @@ export default defineConfig({
       "test/e2e-cloud/support/copilot-app-*.test.ts",
       "test/e2e/support/**/*.test.ts",
       "test/integration/http/**/*.test.ts",
-      "test/integration/runtime/bicep-security-rules.test.ts"
+      "test/integration/runtime/bicep-security-rules.test.ts",
+      "../../plugins/radius-skills/test/stage-skill-*.test.ts"
     ],
     environment: "node",
     testTimeout: 15_000,

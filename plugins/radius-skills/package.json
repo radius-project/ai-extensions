@@ -1,0 +1,18 @@
+{
+  "name": "radius-skills",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "description": "Radius application modeling skills: model an application for Radius, plan it for a cloud provider, and make it deployable.",
+  "exports": {
+    "./layout": "./layout.mjs",
+    "./assemble": "./assemble.mjs"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "test:integration:windows-process": "vitest run test/stage-skill-model.test.ts test/stage-skill-plan.test.ts test/stage-skill-deploy.test.ts test/stage-skill-types.test.ts"
+  }
+}

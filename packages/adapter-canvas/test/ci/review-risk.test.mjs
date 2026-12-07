@@ -224,6 +224,8 @@ describe("path risk policy", () => {
     ["packages/nested/AGENTS.md", "high", true],
     ["packages/copilot-instructions.md", "high", true],
     ["extensions/future/skills/anything/scripts/helper.mjs", "high", true],
+    ["plugins/radius-skills/skills/radius-app-model/SKILL.md", "high", true],
+    ["plugins/radius-skills/shared/common.mjs", "high", true],
     ["docs/eng/REVIEW_POLICY.md", "high", true],
     ["docs/design/2026-10-ai-assisted-review-plan.md", "high", true],
     ["CONTRIBUTING.md", "high", true],

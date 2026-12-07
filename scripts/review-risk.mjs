@@ -57,7 +57,8 @@ export const PATH_RULES = [
     reason: "Contributor review instructions"
   },
   {
-    pattern: /^extensions\/[^/]+\/skills\//,
+    pattern:
+      /^(?:extensions\/[^/]+\/skills|plugins\/[^/]+\/(?:skills|shared))\//,
     tier: "high",
     warning: true,
     reason: "Shipped agent instructions and helpers"

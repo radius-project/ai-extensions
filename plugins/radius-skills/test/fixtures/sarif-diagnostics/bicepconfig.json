@@ -1,0 +1,17 @@
+{
+  "experimentalFeaturesEnabled": {
+    "extensibility": true
+  },
+  "extensions": {
+    "radius": "br:biceptypes.azurecr.io/radius:0.61"
+  },
+  "analyzers": {
+    "core": {
+      "rules": {
+        "no-unused-vars": {
+          "level": "info"
+        }
+      }
+    }
+  }
+}

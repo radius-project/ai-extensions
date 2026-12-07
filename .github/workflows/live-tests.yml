@@ -170,3 +170,9 @@ jobs:
         env:
           RUN_LIVE_RADIUS_TYPE_DEFINITION_TESTS: "1"
         run: pnpm exec vitest run test/integration/runtime/radius-type-definition.live.test.ts
+
+      - name: Resolve real generated Radius definitions with the stage skills
+        working-directory: plugins/radius-skills
+        env:
+          RUN_LIVE_RADIUS_TYPE_DEFINITION_TESTS: "1"
+        run: pnpm exec vitest run test/stage-skill-types.live.test.ts

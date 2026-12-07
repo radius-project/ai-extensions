@@ -6,6 +6,7 @@ const sourceFiles = [
   "eslint.config.mjs",
   "packages/**/*.{ts,mjs}",
   "extensions/radius/skills/**/*.mjs",
+  "plugins/radius-skills/**/*.{ts,mjs}",
   "scripts/**/*.mjs",
   "vitest.config.ts"
 ];
