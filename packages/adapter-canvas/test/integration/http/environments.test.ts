@@ -1,12 +1,14 @@
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildGitHubTrustPolicy } from "@radius-project/core";
-import { createDeploymentObservationBindings } from "@radius-project/adapter-shared";
+import {
+  createDeploymentObservationBindings,
+  createRadiusEnvironmentWorkflowDeletion
+} from "@radius-project/adapter-shared";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
 import { createEnvironmentsRoutes } from "../../../src/server/routes/environments.js";
 import { createEnvironmentListingCache } from "../../../src/server/services/environment-listing-cache.js";
-import { createRadiusEnvironmentWorkflowDeletion } from "../../../src/server/services/radius-environment-workflow-deletion.js";
 import { deleteGitHubEnvironmentIdempotent } from "../../../src/server/services/github-environment.js";
 import {
   runEnvironmentDeletion,

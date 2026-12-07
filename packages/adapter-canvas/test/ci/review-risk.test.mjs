@@ -236,6 +236,13 @@ describe("path risk policy", () => {
     ["packages/core/src/platforms/oidc-subject.test.ts", "high", false],
     ["packages/core/src/workflows/deploy.test.ts", "high", false],
     ["packages/core/src/setup-workflow-publication.ts", "high", false],
+    ["packages/core/src/environment-delete-admission.ts", "high", false],
+    ["packages/core/src/delete-env-run-classifier.ts", "high", false],
+    [
+      "packages/adapter-shared/src/radius-environment-workflow-deletion.ts",
+      "high",
+      false
+    ],
     [
       "packages/adapter-shared/src/setup-workflow-content.test.ts",
       "high",

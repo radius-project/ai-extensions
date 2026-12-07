@@ -34,7 +34,8 @@
 import {
   parseAwsRoleArn,
   readRecordedAwsLock,
-  stateRegistryForEnvironment
+  stateRegistryForEnvironment,
+  type RadiusEnvDeletionOutcome
 } from "@radius-project/core";
 import {
   enterStage,
@@ -81,16 +82,6 @@ export interface DeletionCommandResult {
   code?: string | number;
   stdout?: string;
   stderr?: string;
-}
-
-// Outcome of deleting the Radius environment through the dispatched workflow.
-// `notFound` means there was no environment to delete (idempotent success);
-// `failed` records a best-effort warning without aborting the operation;
-// `apps_present` means the environment still has deployed applications, which is
-// a hard stop — the whole deletion is aborted so nothing else is torn down.
-export interface RadiusEnvDeletionOutcome {
-  outcome: "deleted" | "not_found" | "failed" | "apps_present";
-  detail?: string;
 }
 
 // The narrow I/O ports the runner needs. Everything else is a pure import.

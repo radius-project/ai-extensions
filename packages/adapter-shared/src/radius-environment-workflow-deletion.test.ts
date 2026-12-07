@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   DELETE_ENV_DISPATCHER_FILE,
-  DELETE_ENV_GUARD_STEP_NAME
+  DELETE_ENV_GUARD_STEP_NAME,
+  type GhCommandResult
 } from "@radius-project/core";
-import type { GhCommandResult } from "./gh-command-result.js";
 import {
   createRadiusEnvironmentWorkflowDeletion,
   type RadiusEnvironmentWorkflowDeletionDependencies
