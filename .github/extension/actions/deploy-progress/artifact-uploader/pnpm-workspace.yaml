@@ -6,4 +6,4 @@ packages: []
 overrides:
   # archiver-utils 5 (from @actions/artifact through archiver 7) asks for
   # glob ^10, which has no patched release.
-  glob@>=9 <13.0.7: ^14.0.6
+  glob@>=9 <13.0.7: ^14.0.8
