@@ -7,6 +7,7 @@ import {
 import type { DeploymentRow } from "./deployment-resolver.js";
 import type { CanvasState } from "../../shared.js";
 import { cleanupMarker } from "@radius-project/adapter-shared";
+import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
 
 const PAYLOAD = {
   repo: "octo/todolist",
@@ -36,6 +37,9 @@ function dependencies(
   overrides: Partial<DeploymentAbandonmentDependencies> = {}
 ): DeploymentAbandonmentDependencies {
   return {
+    reserveMutation:
+      overrides.reserveMutation ??
+      createTestMutationClaims().reserveDeploymentMutation,
     isValidRepoSlug: (value) => value === PAYLOAD.repo,
     readInstanceState: () => ({}),
     activeDeploymentMutation: () => undefined,
@@ -62,6 +66,36 @@ function abandon(
 }
 
 describe("createDeploymentAbandonmentService", () => {
+  it("does not read or change tracking when a shared delete claim owns the target", async () => {
+    const resolveEnvDeployment = vi.fn(async () => row("delete-failed"));
+    const ghOrThrow = vi.fn(async () => "");
+    const releaseDeploymentMutation = vi.fn();
+    await expect(
+      abandon({
+        reserveMutation: async () => null,
+        resolveEnvDeployment,
+        releaseDeploymentMutation,
+        ghOrThrow
+      })
+    ).resolves.toMatchObject({ status: 409 });
+    expect(resolveEnvDeployment).not.toHaveBeenCalled();
+    expect(ghOrThrow).not.toHaveBeenCalled();
+    expect(releaseDeploymentMutation).toHaveBeenCalledOnce();
+  });
+
+  it("releases the shared lease if tracking evidence cannot be read", async () => {
+    const release = vi.fn();
+    await expect(
+      abandon({
+        reserveMutation: async () => release,
+        resolveEnvDeployment: async () => {
+          throw new Error("Offline");
+        }
+      })
+    ).resolves.toMatchObject({ status: 503 });
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   describe.each(["pending", "deleting"])(
     "active %s without recovery",
     (status) => {

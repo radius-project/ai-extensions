@@ -73,6 +73,34 @@ describe("FakeKubernetes", () => {
     );
   });
 
+  it("keeps a deleted namespace until a Pod already terminating in it is gone", () => {
+    const kube = new FakeKubernetes();
+    kube.addCluster("c");
+    kube.dependentLagReads = 10;
+    kube.addWorkload("c", {
+      kind: "ReplicaSet",
+      name: "web-1",
+      namespace: "ns",
+      labels: LABELS,
+      creationTimestamp: ""
+    });
+    kube.addWorkload("c", {
+      kind: "Pod",
+      name: "web-1-a",
+      namespace: "ns",
+      labels: LABELS,
+      creationTimestamp: "",
+      owner: { kind: "ReplicaSet", name: "web-1" }
+    });
+    kube.delete("c", "ReplicaSet", "web-1", "ns");
+    kube.deleteNamespace("c", "ns");
+
+    for (let read = 0; read < 2 * kube.terminatingReads; read += 1)
+      expect(kube.namespaceExists("c", "ns")).toBe(true);
+    kube.settle();
+    expect(kube.namespaceExists("c", "ns")).toBe(false);
+  });
+
   it("deletes one workload by kind in any case, and a namespace with its workloads, each after it terminates", () => {
     const kube = new FakeKubernetes();
     kube.addCluster("c");

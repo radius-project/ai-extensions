@@ -4,6 +4,7 @@ import {
   type DeploymentRuntimePorts
 } from "@radius-project/adapter-shared";
 import { deploymentStatusBlocksMutation } from "@radius-project/core";
+import { createTestMutationClaims } from "../server/mutation-claims.js";
 
 export function createFakeDeploymentRuntime(
   overrides: Partial<DeploymentRuntimePorts> = {}
@@ -16,6 +17,9 @@ export function createFakeDeploymentRuntime(
       throw error;
     },
     awsEnabled: false,
+    reserveMutation:
+      overrides.reserveMutation ??
+      createTestMutationClaims().reserveDeploymentMutation,
     normalizeAppFile: normalizeDeploymentAppFile,
     resolveDefaultBranch: async () => {
       throw new Error("Deployment branch lookup was not scripted.");

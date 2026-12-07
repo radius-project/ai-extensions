@@ -7,6 +7,7 @@ import {
   deploymentStatusBlocksMutation,
   redactCredentials
 } from "@radius-project/core";
+import { createTestMutationClaims } from "./mutation-claims.js";
 
 function unexpected(): never {
   throw new Error("Unexpected deployment execution boundary");
@@ -18,6 +19,9 @@ export function createTestDeploymentRuntime(
   let sequence = 0;
   return createDeploymentRuntime({
     awsEnabled: false,
+    reserveMutation:
+      ports.reserveMutation ??
+      createTestMutationClaims().reserveDeploymentMutation,
     now: () => 1,
     id: () => `deployment-${++sequence}`,
     reportError: unexpected,

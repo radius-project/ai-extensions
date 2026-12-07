@@ -1,9 +1,9 @@
 const LOOKUP_BUDGET_MS = 4000;
 const RETRY_DELAYS_MS = [250, 750];
 
-export async function reconcileApplicationDelete(
-  findRun: () => Promise<number | string | null>
-): Promise<number | string | null> {
+export async function reconcileApplicationDelete<T>(
+  findRun: () => Promise<T | null>
+): Promise<T | null> {
   const deadlineAt = performance.now() + LOOKUP_BUDGET_MS;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -26,7 +26,7 @@ export async function reconcileApplicationDelete(
       if (expired || performance.now() >= deadlineAt) return null;
       const run = await Promise.race([budget, findRun()]);
       if (expired || performance.now() >= deadlineAt) return null;
-      if (run) return run;
+      if (run !== null) return run;
     }
     return null;
   } finally {

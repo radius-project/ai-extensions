@@ -45,6 +45,19 @@ import {
   ENVIRONMENT_NAME_PREFIX,
   RESOURCE_GROUP_PREFIX
 } from "../e2e-cloud/support/fixture-repository.js";
+import { RADIUS_CLEANUP_KINDS } from "../e2e-cloud/support/radius-workload-kinds.js";
+import { FakeKubernetes } from "../support/aws/fake-kubernetes.js";
+import {
+  CLUSTER,
+  FIXTURE_APP,
+  FIXTURE_NAMESPACE,
+  addDefaultServiceAccount,
+  addStaleWorkloads,
+  runScript,
+  shellPrelude,
+  startRadiusBackgroundDelete
+} from "../support/azure-cleanup-cluster.js";
+import { FakeKubectl, startFakeKubectl } from "../support/fake-kubectl.js";
 
 const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -104,6 +117,25 @@ async function parseWorkflow(file: string): Promise<Workflow> {
 
 function steps(job: WorkflowJob | undefined): readonly WorkflowStep[] {
   return job?.steps ?? [];
+}
+
+// The conditions an expression requires on its own, split at its top-level
+// `&&`. The workflow's expressions quote no parentheses or `&&`.
+function topLevelConjuncts(expression: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < expression.length; index += 1) {
+    const character = expression[index];
+    if (character === "(") depth += 1;
+    else if (character === ")") depth -= 1;
+    else if (depth === 0 && expression.startsWith("&&", index)) {
+      parts.push(expression.slice(start, index).trim());
+      start = index + 2;
+    }
+  }
+  parts.push(expression.slice(start).trim());
+  return parts;
 }
 
 const WORKFLOWS = [RUN_WORKFLOW, CLEANUP_WORKFLOW] as const;
@@ -1334,59 +1366,87 @@ describe("cloud-e2e-cleanup.yml", () => {
   });
 
   // The gate deletes nothing, so it must report state that the delete steps
-  // safely skip: an application that setup did not tag.
+  // safely skip: an application that setup did not tag, and a Pod whose
+  // Deployment is already gone.
   it.each([
-    { case: "untagged application", leaked: true, status: 1 },
-    { case: "clean cluster", leaked: false, status: 0 }
-  ])("runs the Azure gate: $case", async ({ leaked, status }) => {
-    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
-    const gate = steps(workflow.jobs?.["purge-azure"]).find(
-      (step) => step.id === "azure-verification"
-    );
-    const directory = await mkdtemp(path.join(tmpdir(), "azure-gate-"));
-    const application = JSON.stringify(
-      leaked ?
-        [
-          {
-            id: "untagged-object",
-            appId: "untagged-app",
-            displayName: "radius-deploy-owner-fixture-repo",
-            tags: []
-          }
-        ]
-      : []
-    );
-    const stubs = [
-      'timeout() { shift; "$@"; }',
-      `az() { echo '${application}'; }`,
-      'kubectl() { case "$1 $2" in "get namespace") ;; *) echo \'{"items":[]}\' ;; esac; }'
-    ].join("\n");
-    try {
-      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
-        cwd: REPOSITORY_ROOT,
-        encoding: "utf8",
-        env: {
+    {
+      case: "untagged application",
+      application: true,
+      terminatingPod: false,
+      findings: ["Entra application untagged-object (appId untagged-app)"]
+    },
+    {
+      case: "terminating Pod of a deleted Deployment",
+      application: false,
+      terminatingPod: true,
+      findings: [
+        "cluster ReplicaSet default/web-7d9",
+        "cluster Pod default/web-7d9-a"
+      ]
+    },
+    {
+      case: "clean fixture",
+      application: false,
+      terminatingPod: false,
+      findings: []
+    }
+  ])(
+    "runs the Azure gate: $case",
+    async ({ application, terminatingPod, findings }) => {
+      const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+      const job = workflow.jobs?.["purge-azure"];
+      const gate = steps(job).find((step) => step.id === "azure-verification");
+      const kube = new FakeKubernetes();
+      kube.addCluster(CLUSTER);
+      addDefaultServiceAccount(kube, "default");
+      if (terminatingPod) {
+        addStaleWorkloads(kube, { deployment: true });
+        startRadiusBackgroundDelete(kube);
+      }
+      const command = await startFakeKubectl(new FakeKubectl(kube, CLUSTER));
+      const directory = await mkdtemp(path.join(tmpdir(), "azure-gate-"));
+      const applications = JSON.stringify(
+        application ?
+          [
+            {
+              id: "untagged-object",
+              appId: "untagged-app",
+              displayName: "radius-deploy-owner-fixture-repo",
+              tags: []
+            }
+          ]
+        : []
+      );
+      const stubs = [
+        shellPrelude(6),
+        command.shellFunction,
+        'timeout() { shift; "$@"; }',
+        `az() { echo '${applications}'; }`
+      ].join("\n");
+      try {
+        const result = await runScript(`${stubs}\n${gate?.run}`, {
           PATH: process.env.PATH,
           RUNNER_TEMP: directory,
           GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
           APPLICATION_NAME: "radius-deploy-owner-fixture-repo",
           ENVIRONMENT_PREFIX: "radtest-",
-          FIXTURE_APPLICATION: "fixture",
-          RADIUS_ENVIRONMENT_NAMESPACE: "default"
-        },
-        input: `${stubs}\n${gate?.run}`
-      });
-      expect(result.stderr).not.toMatch(/error|unbound/i);
-      expect(result.status).toBe(status);
-      if (leaked)
-        expect(result.stdout).toContain(
-          "Entra application untagged-object (appId untagged-app)"
-        );
-      else expect(result.stdout).not.toContain("Leaked Azure state remains");
-    } finally {
-      await rm(directory, { recursive: true, force: true });
+          FIXTURE_APPLICATION: FIXTURE_APP,
+          RADIUS_ENVIRONMENT_NAMESPACE: FIXTURE_NAMESPACE,
+          RADIUS_CLEANUP_KINDS: job?.env?.RADIUS_CLEANUP_KINDS
+        });
+        expect(result.stderr).not.toMatch(/error|unbound/i);
+        expect(result.status).toBe(findings.length > 0 ? 1 : 0);
+        for (const finding of findings)
+          expect(result.stdout).toContain(`  - ${finding}`);
+        if (findings.length === 0)
+          expect(result.stdout).not.toContain("Leaked Azure state remains");
+        expect(result.stdout).not.toContain("ServiceAccount");
+      } finally {
+        await command.close();
+        await rm(directory, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   // Each cloud's job leaves the other cloud's environments alone, so this is
   // the one check that sees both. A package with no readable timestamp is
@@ -1693,7 +1753,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(script).toContain(
       '[[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]'
     );
-    expect(script).toContain('cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago"');
+    expect(script).toContain('cutoff="$CLEANUP_CUTOFF"');
     expect(script).toContain(
       "orphaned GHCR package $package_name is still readable after deletion"
     );
@@ -1746,7 +1806,7 @@ describe("cloud-e2e-cleanup.yml", () => {
           GH_PACKAGES_TOKEN: "packages-token",
           FIXTURE_OWNER: "owner",
           FIXTURE_REPOSITORY: "owner/fixture-repo",
-          MAX_AGE_HOURS: "6",
+          CLEANUP_CUTOFF: "2026-09-17T06:00:00Z",
           ENVIRONMENT_PREFIX: ENVIRONMENT_NAME_PREFIX
         },
         input: `${stubs}\n${sweep?.run}`
@@ -1800,7 +1860,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     // A workload is stranded here precisely when that delete fails.
     expect(clusterCleanup?.if).not.toContain("steps.radius-app-cleanup");
-    expect(script).toContain('cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago"');
+    expect(script).toContain('cutoff="$CLEANUP_CUTOFF"');
     expect(clusterCleanup?.env?.FIXTURE_APPLICATION).toBe(
       "${{ needs.scope.outputs.fixture-application }}"
     );
@@ -1820,6 +1880,38 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(script).toMatch(
       /kubectl delete namespace "\$RADIUS_ENVIRONMENT_NAMESPACE" \\\s+--ignore-not-found=true \\\s+--wait=true \\\s+--timeout=5m/
     );
+  });
+
+  it("lists and deletes every kind the label rule reclaims, owners first", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    expect(workflow.jobs?.["purge-azure"]?.env?.RADIUS_CLEANUP_KINDS).toBe(
+      RADIUS_CLEANUP_KINDS.join(",")
+    );
+  });
+
+  // Each needs the sweep to pass on its own, not only as the fallback for a
+  // failed Radius delete: that delete runs in the background, so a successful
+  // one can still leave Pods running.
+  it("keeps identity and GitHub recovery state until the cluster sweep passes", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const purge = steps(workflow.jobs?.["purge-azure"]);
+    const sweep = purge.findIndex(
+      (step) => step.id === "cluster-workload-cleanup"
+    );
+    for (const id of [
+      "stale-ghcr-state-cleanup",
+      // It selects a package whose environment still exists, too.
+      "ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup"
+    ]) {
+      const index = purge.findIndex((step) => step.id === id);
+      expect(index, id).toBeGreaterThan(sweep);
+      expect(topLevelConjuncts(purge[index]?.if ?? ""), id).toContain(
+        "steps.cluster-workload-cleanup.outcome == 'success'"
+      );
+    }
   });
 
   it("empties the shared resource group of everything but the cluster", async () => {
@@ -2239,7 +2331,56 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     expect(ageGatedDestructiveSteps).toHaveLength(3);
     for (const step of ageGatedDestructiveSteps)
-      expect(step.run).toContain("MAX_AGE_HOURS hours ago");
+      expect(step.run).toMatch(
+        /MAX_AGE_HOURS hours ago|cutoff="\$CLEANUP_CUTOFF"/
+      );
+  });
+
+  // The cluster sweep keeps the workloads of environments younger than its
+  // cutoff. A later step with its own, later cutoff would count one of those
+  // environments as expired and remove its state while its Pods still run.
+  it("gives every purge-azure step the one cutoff the job picks first", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const purge = steps(workflow.jobs?.["purge-azure"]);
+    const [pick, ...rest] = purge;
+    const directory = await mkdtemp(path.join(tmpdir(), "cleanup-cutoff-"));
+    const environment = path.join(directory, "github-env");
+    try {
+      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+        cwd: REPOSITORY_ROOT,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_ENV: environment,
+          MAX_AGE_HOURS: "6"
+        },
+        input: [
+          'date() { [[ "$*" == "-u -d 6 hours ago +%Y-%m-%dT%H:%M:%SZ" ]] || return 99; echo 2026-09-17T06:00:00Z; }',
+          pick?.run
+        ].join("\n")
+      });
+      expect(result.status).toBe(0);
+      expect(await readFile(environment, "utf8")).toBe(
+        "CLEANUP_CUTOFF=2026-09-17T06:00:00Z\n"
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+
+    const cutoffSteps = rest.filter((step) => step.run?.includes("cutoff="));
+    expect(cutoffSteps.map((step) => step.id)).toEqual([
+      "radius-app-cleanup",
+      "cluster-workload-cleanup",
+      "stale-ghcr-state-cleanup",
+      "ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup"
+    ]);
+    for (const step of cutoffSteps)
+      expect(step.run, step.id).toContain('cutoff="$CLEANUP_CUTOFF"');
+    for (const step of rest)
+      expect(step.run ?? "", step.name).not.toContain("MAX_AGE_HOURS");
   });
 
   it("deletes age-eligible service principals before applications", async () => {

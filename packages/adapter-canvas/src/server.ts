@@ -5352,6 +5352,12 @@ export interface ProductionCanvasServerRuntimeOptions {
   accountContext: EnvironmentAccountContext;
   environmentOperationRunner?: EnvironmentOperationRunner;
   environmentDeletionPorts?: EnvironmentDeletionCoordinatorPorts;
+  applicationDeleteRecovery: Parameters<
+    typeof createApplicationDeleteBinding
+  >[0]["recovery"];
+  reserveDeploymentMutation: Parameters<
+    typeof createDeploymentAbandonmentService
+  >[0]["reserveMutation"];
   cliExec?: typeof cliExec;
   buildGraphViaRad?: typeof buildGraphViaRad;
   // The developer-only AWS switch, read once by the composition root. Off, AWS
@@ -5423,6 +5429,14 @@ export function createProductionCanvasServerRuntime(
     throw new Error("Missing canvas server dependency: accountContext");
   if (!deploymentRuntime)
     throw new Error("Missing canvas server dependency: deploymentRuntime");
+  if (!options.applicationDeleteRecovery)
+    throw new Error(
+      "Missing canvas server dependency: applicationDeleteRecovery"
+    );
+  if (typeof options.reserveDeploymentMutation !== "function")
+    throw new Error(
+      "Missing canvas server dependency: reserveDeploymentMutation"
+    );
   const deploymentViews = createDeploymentViews(deploymentRuntime);
   const templates = workflowTemplates(awsEnabled);
   const awsEnvironmentAccess =
@@ -5809,7 +5823,8 @@ export function createProductionCanvasServerRuntime(
       awsEnabled,
       now: Date.now,
       id: randomUUID,
-      sleep: sleepMs
+      sleep: sleepMs,
+      recovery: options.applicationDeleteRecovery
     }),
     isValidRepoSlug,
     readInstanceEntry: (instanceId) => {
@@ -5852,6 +5867,7 @@ export function createProductionCanvasServerRuntime(
     readProcessEnv: () => process.env,
     awsTrustRepair: createAwsTrustRepairService({
       awsEnabled,
+      reserveMutation: options.reserveDeploymentMutation,
       readInstanceState: (instanceId) =>
         canvasServer.instances.get(instanceId)?.state,
       cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
@@ -6593,6 +6609,7 @@ export function createProductionCanvasServerRuntime(
   });
 
   const abandonment = createDeploymentAbandonmentService({
+    reserveMutation: options.reserveDeploymentMutation,
     ghCommandPresentation: GH_COMMAND_PRESENTATION,
     isValidRepoSlug,
     readInstanceState: (instanceId) =>

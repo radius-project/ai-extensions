@@ -2,7 +2,8 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
 import {
   matchesApplicationDeleteWorkflow,
-  resolveApplicationDeleteRevision
+  resolveApplicationDeleteRevision,
+  resolveDeleteTemplateCommit
 } from "./application-delete-revision.js";
 
 const repo = "octo/todo";
@@ -14,6 +15,39 @@ const annotation = "b".repeat(40);
 const action = "c".repeat(40);
 const dispatcher = ".github/workflows/delete-application.yml";
 const provider = ".github/workflows/delete-azure.yml";
+
+describe("resolveDeleteTemplateCommit", () => {
+  it("uses a pinned template commit without a network lookup", async () => {
+    const read = vi.fn(async () => {
+      throw new Error("Unexpected lookup");
+    });
+    await expect(resolveDeleteTemplateCommit(read, commit)).resolves.toBe(
+      commit
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it.each([null, [], {}, { sha: 42 }, { sha: "main" }])(
+    "does not accept an invalid resolved SHA: %j",
+    async (response) => {
+      await expect(
+        resolveDeleteTemplateCommit(async () => response, "release/current")
+      ).rejects.toThrow(
+        /invalid application deletion evidence|could not resolve/i
+      );
+    }
+  );
+
+  it("resolves an encoded template ref to an exact commit", async () => {
+    const read = vi.fn(async () => ({ sha: commit }));
+    await expect(
+      resolveDeleteTemplateCommit(read, "release/current")
+    ).resolves.toBe(commit);
+    expect(read).toHaveBeenCalledExactlyOnceWith(
+      "/repos/radius-project/ai-extensions/commits/release%2Fcurrent"
+    );
+  });
+});
 const workflows = {
   "delete-application.yml":
     "jobs:\n  azure:\n    uses: ./.github/workflows/delete-azure.yml",
@@ -114,6 +148,7 @@ describe("verified delete workflow revision", () => {
     ).resolves.toEqual({
       kind: "verified",
       ref,
+      commit,
       workflowId: 8
     });
     expect(ports.file).toHaveBeenCalledWith(repo, provider, commit);

@@ -2853,6 +2853,14 @@ test.describe("Radius Canvas in Chromium", () => {
           ...entry,
           args: entry.args?.map((arg) => arg.replace("dep-1", deploymentId))
         })),
+        read("/user", { id: 17, login: "acting-user" }),
+        {
+          ...read(`${repositoryEndpoint}/actions/runs/103`, {
+            message: "Not Found"
+          }),
+          exitCode: 1,
+          stderr: "gh: Not Found (HTTP 404)"
+        },
         read(
           `${sourceEndpoint}/commits/${encodeURIComponent(DELETE_RADIUS_REF)}`,
           { sha: sourceCommit }
@@ -2917,7 +2925,10 @@ test.describe("Radius Canvas in Chromium", () => {
       await page.locator("#del-confirm-btn").click();
       const deleted = await accepted;
       expect(deleted.status(), await deleted.text()).toBe(200);
-      expect(await deleted.json()).toMatchObject({ success: true });
+      expect(await deleted.json()).toMatchObject({
+        success: true,
+        runUrl: `https://github.com/${REPOSITORY}/actions/runs/103`
+      });
       const dispatch = (await canvas.cliCalls()).find(({ args }) =>
         args.includes(dispatchEndpoint)
       );
@@ -10707,6 +10718,127 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(row).toContainText("Delete failed");
 
     await expectNoMoreDeleteChecks(page, listings);
+  });
+
+  test("recovers a blocked application delete without dispatching from Deployments @safety", async ({
+    page,
+    canvas
+  }) => {
+    const requests: unknown[] = [];
+    const deletes: string[] = [];
+    await page.route("**/api/delete-deployment", async (route) => {
+      deletes.push(route.request().url());
+      await route.abort();
+    });
+    await page.route("**/api/recover-application-delete", async (route) => {
+      const body = route.request().postDataJSON();
+      requests.push(body);
+      expect(route.request().headers()["x-radius-mutation-nonce"]).toBeTruthy();
+      if (body.recoveryRunId) {
+        await route.fulfill({
+          status: 409,
+          json: { error: "The original run is not terminal." }
+        });
+      } else {
+        await route.fulfill({
+          json:
+            body.action === "inspect" ?
+              { correlationId: "dep-original", eligibleAt: 0 }
+            : { abandoned: true }
+        });
+      }
+    });
+    await gotoCanvas(page, canvas, "deploying");
+    const panel = page.locator("#delete-recovery");
+    await panel.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(panel.getByLabel("Application name")).toBeFocused();
+    await page.keyboard.type("radius-app");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("fixture-environment");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("fixture-user");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("42");
+    await page.keyboard.press("Tab");
+    await expect(
+      panel.getByRole("button", { name: "Verify original run" })
+    ).toBeFocused();
+    await page.keyboard.press("Enter");
+    const status = panel.getByRole("status");
+    await expect(status).toHaveText("The original run is not terminal.");
+    await expect(status).toBeFocused();
+    const heading = await panel.locator("summary").boundingBox();
+    const instructions = await panel
+      .getByText("Use this only when", {
+        exact: false
+      })
+      .boundingBox();
+    const verifyButton = await panel
+      .getByRole("button", { name: "Verify original run" })
+      .boundingBox();
+    const inspectButton = await panel
+      .getByRole("button", { name: "Inspect unconfirmed delete" })
+      .boundingBox();
+    const message = await status.boundingBox();
+    if (
+      !heading ||
+      !instructions ||
+      !verifyButton ||
+      !inspectButton ||
+      !message
+    ) {
+      throw new Error("Missing recovery panel layout");
+    }
+    const instructionGap = instructions.y - heading.y - heading.height;
+    const controlsBottom = Math.max(
+      verifyButton.y + verifyButton.height,
+      inspectButton.y + inspectButton.height
+    );
+    expect(instructionGap).toBeCloseTo(8);
+    expect(message.y - controlsBottom).toBeCloseTo(instructionGap);
+    await panel
+      .getByRole("button", { name: "Inspect unconfirmed delete" })
+      .press("Enter");
+    await expect(status).toContainText("dep-original");
+    await expect(status).toBeFocused();
+    const abandon = panel.getByRole("button", {
+      name: "Abandon unconfirmed delete"
+    });
+    await expect(abandon).toBeDisabled();
+    const correlation = panel.getByLabel("Retype the displayed correlation");
+    await expect(correlation).toHaveValue("");
+    await correlation.focus();
+    await page.keyboard.type("dep-original");
+    await page.keyboard.press("Tab");
+    await expect(panel.getByRole("checkbox")).toBeFocused();
+    await expect(abandon).toBeDisabled();
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Tab");
+    await expect(abandon).toBeFocused();
+    expect(
+      (
+        await new AxeBuilder({ page })
+          .include("#delete-recovery")
+          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+          .analyze()
+      ).violations
+    ).toEqual([]);
+    expect(requests).toHaveLength(2);
+    await page.keyboard.press("Enter");
+    await expect(status).toContainText("No workflow was sent");
+    await expect(status).toBeFocused();
+    expect(requests).toEqual([
+      expect.objectContaining({ recoveryRunId: 42 }),
+      expect.objectContaining({ action: "inspect" }),
+      expect.objectContaining({
+        action: "abandon-unconfirmed",
+        correlationId: "dep-original",
+        acceptLateDeleteRisk: true
+      })
+    ]);
+    expect(deletes).toEqual([]);
   });
 
   for (const outcome of ["deleted", "failed"] as const) {
