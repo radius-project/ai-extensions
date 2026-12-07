@@ -171,7 +171,7 @@ export function startRadiusBackgroundDelete(
       .objects(CLUSTER)
       .some((item) => item.kind === "Deployment" && item.name === "web")
   )
-    kube.list(CLUSTER, ["deployments"]);
+    kube.list(CLUSTER, ["deployments"], "radapp.io/environment");
 }
 
 // A newer environment's app, in the same shared namespace.
