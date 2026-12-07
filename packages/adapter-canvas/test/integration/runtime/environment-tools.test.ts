@@ -20,12 +20,13 @@ import { createEnvironmentExecutionOwner } from "../../../src/runtime/environmen
 import { createEnvironmentAccountContext } from "../../../src/runtime/environment-account-context.js";
 import { createDeploymentAccountResolver } from "../../../src/runtime/deployment-account.js";
 import { githubAccountChoice } from "../../../src/runtime/github-account-choice.js";
-import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
+import { createProductionEnvironmentBinding } from "../../../src/runtime/production-environment-binding.js";
 import {
   createFakeDependencies,
   createFakeSession
 } from "../../support/runtime/fakes.js";
 import { successfulSelectedGhExecutor } from "../../support/server/selected-gh.js";
+import { captureSetupCheckpoint } from "../../support/server/setup-parity.js";
 import {
   mergeHandoff,
   stoppedSetup
@@ -42,6 +43,7 @@ import {
   toPersistedOperation,
   requireInput,
   requestStop,
+  shouldStop,
   stopAtBoundary,
   setContext,
   setCloudContext,
@@ -176,7 +178,7 @@ async function composition(
       }
   );
   const runner = vi.fn(async () => {});
-  const runtime = createTestCanvasServerRuntime({
+  const runtime = createProductionEnvironmentBinding({
     awsEnabled: options.awsEnabled ?? false,
     executionOwner: owner,
     accountContext,
@@ -231,12 +233,11 @@ async function composition(
   const reportError = vi.fn();
   const deps = {
     ...fake.deps,
-    ...runtime,
     executionOwner: owner,
     environment: createEnvironmentTools({
-      ...runtime.environmentServices,
+      ...runtime,
       control: (input, publish) =>
-        runtime.environmentServices.control(
+        runtime.control(
           {
             ...input,
             isCurrent: () => {
@@ -250,7 +251,7 @@ async function composition(
       resume: async (...args) => {
         await options.beforeResume?.();
         const [input, read, publish] = args;
-        return runtime.operationResume(
+        return runtime.resume(
           input,
           async () => {
             const value = await read();
@@ -324,6 +325,234 @@ async function composition(
 }
 
 describe("registered environment tools with production runtime services", () => {
+  it.each(["tool", "http"] as const)(
+    "settles a queued %s resume when Stop arrives from the other surface",
+    async (surface) => {
+      const h = await composition();
+      const { createTestCanvasServerRuntime } =
+        await import("../../support/server/production-runtime.js");
+      const canvas = createTestCanvasServerRuntime({
+        executionOwner: h.owner,
+        accountContext: h.accountContext,
+        environment: h.runtime
+      });
+      const entered = deferred();
+      const release = deferred();
+      let resume: Promise<EnvironmentToolResult | Response> | undefined;
+      let stop: Promise<EnvironmentToolResult | Response> | undefined;
+      try {
+        const panel = await canvas.getOrCreateServer(
+          "resume-panel",
+          "environment"
+        );
+        const op = createOperation({ ...target, provider: "azure" });
+        op.context.githubLogin = h.executor.login;
+        op.request = { azure: {} };
+        const code = "service-management-reference-required";
+        requireInput(op, { code, checkpoint: "reference" });
+        operations.put(op);
+        const snapshots: ReturnType<typeof captureSetupCheckpoint>[] = [];
+        h.persist.mockImplementation(async () => {
+          snapshots.push(captureSetupCheckpoint(op));
+          if (snapshots.length === 1) {
+            entered.resolve();
+            await release.promise;
+          }
+        });
+        const identity = { ...target, operationId: op.operationId };
+        const status = await h.invoke("radius_environment_status", identity);
+        if (!("interaction" in status) || !status.interaction)
+          throw new Error("Expected an input interaction");
+        const post = (suffix: string, body?: object) =>
+          fetch(`${panel.baseUrl}/api/operations/${op.operationId}/${suffix}`, {
+            method: "POST",
+            headers: {
+              origin: panel.baseUrl,
+              "sec-fetch-site": "same-origin",
+              "x-radius-mutation-nonce": String(
+                panel.state.browserMutationNonce
+              ),
+              "content-type": "application/json"
+            },
+            ...(body ? { body: JSON.stringify(body) } : {})
+          });
+        const answer = {
+          ...target,
+          provider: "azure",
+          checkpoint: "reference",
+          serviceManagementReference: "approved"
+        };
+        resume =
+          surface === "http" ?
+            post(`resume/${code}`, answer)
+          : h.invoke("radius_environment_control", {
+              ...identity,
+              action: "resume",
+              provider: "azure",
+              checkpoint: answer.checkpoint,
+              interactionId: status.interaction.interactionId,
+              answer: {
+                code,
+                serviceManagementReference: answer.serviceManagementReference
+              }
+            });
+        await Promise.race([
+          entered.promise,
+          resume.then((result) => {
+            const detail =
+              result instanceof Response ?
+                `HTTP ${result.status}`
+              : JSON.stringify(result);
+            throw new Error(
+              `Resume returned before reaching persistence: ${detail}`
+            );
+          })
+        ]);
+        stop =
+          surface === "http" ?
+            h.invoke("radius_environment_control", {
+              ...identity,
+              action: "stop"
+            })
+          : post("stop");
+        await vi.waitFor(() => expect(shouldStop(op)).toBe(true));
+        release.resolve();
+        for (const result of await Promise.all([resume, stop])) {
+          if (result instanceof Response) {
+            expect(result.status).toBe(200);
+            expect(await result.json()).toMatchObject({
+              code: "operation-stopped"
+            });
+          } else {
+            expect(result).toMatchObject({
+              kind: "accepted",
+              code: "operation-stopped"
+            });
+          }
+        }
+        expect(snapshots.map(({ state }) => state)).toEqual([
+          "running",
+          "cancelled"
+        ]);
+        const checkpoint = {
+          ...identity,
+          context: { githubLogin: h.executor.login },
+          inputRequired: null
+        };
+        expect(snapshots[0]).toMatchObject({
+          ...checkpoint,
+          provenance: { cleanup: { state: "not_started", results: [] } },
+          control: { stop: { requestedAt: null } }
+        });
+        expect(snapshots[1]).toMatchObject({
+          ...checkpoint,
+          provenance: { cleanup: { state: "not_needed", results: [] } },
+          control: { stop: { requestedAt: expect.any(String) } }
+        });
+        expect(snapshots[1]?.providerRecovery).toEqual(
+          snapshots[0]?.providerRecovery
+        );
+        expect(op.inputRequired).toBeNull();
+        expect(h.runner).not.toHaveBeenCalled();
+        expect(h.run).not.toHaveBeenCalled();
+      } finally {
+        release.resolve();
+        await Promise.allSettled([resume, stop]);
+        await canvas.stopServer("resume-panel", true);
+        await h.extension.shutdown();
+      }
+    }
+  );
+
+  it("does not borrow a stale panel run for a tool-started operation", async () => {
+    const h = await composition();
+    const { createTestCanvasServerRuntime } =
+      await import("../../support/server/production-runtime.js");
+    const canvas = createTestCanvasServerRuntime({
+      executionOwner: h.owner,
+      accountContext: h.accountContext,
+      environment: h.runtime
+    });
+    const running = deferred();
+    const release = deferred();
+    h.runner.mockImplementation(async () => {
+      running.resolve();
+      await release.promise;
+    });
+    try {
+      const panel = await canvas.getOrCreateServer(
+        "stale-run-panel",
+        "environment"
+      );
+      panel.state.verifyRunId = "42";
+      const start = await h.invoke("radius_setup_environment", {
+        ...target,
+        provider: "azure",
+        tenantId: "11111111-1111-4111-8111-111111111111",
+        subscriptionId: "22222222-2222-4222-8222-222222222222",
+        resourceGroup: "fixture-group",
+        cluster: "fixture-cluster"
+      });
+      expect(start.kind).toBe("accepted");
+      await running.promise;
+      const op = operations.latest(target.repo);
+      expect(op).toMatchObject({ context: { githubLogin: h.executor.login } });
+      op.currentStage = STAGE_VERIFY;
+      op.verification = {
+        runId: null,
+        workflow: "radius-verify-credentials.yml",
+        ref: "feature/current",
+        environment: target.environment,
+        dispatchedAt: Date.now()
+      };
+      const unregister = h.accountContext.registerExecutor(
+        op.operationId,
+        h.executor
+      );
+      try {
+        const identity = { ...target, operationId: String(op.operationId) };
+        const before = structuredClone(toPersistedOperation(op));
+        const calls = h.run.mock.calls.length;
+        expect(
+          await h.invoke("radius_environment_status", identity)
+        ).toMatchObject({
+          kind: "status",
+          verification: { state: "pending" }
+        });
+        expect(h.run).toHaveBeenCalledTimes(calls);
+        const response = await fetch(
+          `${panel.baseUrl}/api/verify-status?${new URLSearchParams(identity)}`
+        );
+        expect(response.status).toBe(200);
+        expect(response.headers.get("cache-control")).toBe("no-store");
+        expect(await response.json()).toEqual({
+          state: "pending",
+          runId: null
+        });
+        expect(
+          h.run.mock.calls
+            .slice(calls)
+            .some(([args]) =>
+              args.includes("repos/fixture/app/actions/runs/42")
+            )
+        ).toBe(true);
+        expect(toPersistedOperation(op)).toEqual(before);
+        expect(h.owner.hasActiveEnvironmentTasks("stale-run-panel")).toBe(
+          false
+        );
+        await canvas.stopServer("stale-run-panel", true);
+        expect(h.owner.hasActiveEnvironmentTasks(undefined)).toBe(true);
+      } finally {
+        unregister();
+      }
+    } finally {
+      release.resolve();
+      await h.settled();
+      await canvas.stopServer("stale-run-panel", true);
+      await h.extension.shutdown();
+    }
+  });
+
   it.each(["released", "timed-out"] as const)(
     "keeps a %s queued readiness lease tracked beyond the cleanup deadline without starting a switch",
     async (end) => {
@@ -818,7 +1047,7 @@ describe("registered environment tools with production runtime services", () => 
       expect(h.reportError).not.toHaveBeenCalled();
       expect(network).not.toHaveBeenCalled();
       expect(h.runner).not.toHaveBeenCalled();
-      expect(h.runtime.servers.size).toBe(0);
+      expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
     } finally {
       gate.resolve();
       await (closing ?? h.extension.shutdown());
@@ -1643,7 +1872,7 @@ describe("registered environment tools with production runtime services", () => 
             : "operation-resume-mismatch"
         });
         expect(h.runner).not.toHaveBeenCalled();
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
         if (change === "replacement")
           expect(operations.get(op.operationId)).toEqual(replacement);
         if (change === "target") expect(op.environment).toBe("other");
@@ -2311,7 +2540,7 @@ describe("registered environment tools with production runtime services", () => 
           await h.invoke("radius_environment_control", answer)
         ).toMatchObject({ kind: "refused" });
         expect(h.reportError).not.toHaveBeenCalled();
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
         const callsBeforeShutdown = {
           gh: h.run.mock.calls.length,
           az: runAz.mock.calls.length
@@ -2386,7 +2615,7 @@ describe("registered environment tools with production runtime services", () => 
         expect(h.run).toHaveBeenCalledOnce();
         expect(h.runner).not.toHaveBeenCalled();
         expect(op.verification).toMatchObject({ runId: null });
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
       } finally {
         await h.extension.shutdown();
       }
@@ -2419,7 +2648,7 @@ describe("registered environment tools with production runtime services", () => 
         if (pullRequestUrl)
           expect(JSON.stringify(result)).not.toContain(pullRequestUrl);
         expect(h.run).not.toHaveBeenCalled();
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
       } finally {
         await h.extension.shutdown();
       }
@@ -2532,7 +2761,7 @@ describe("registered environment tools with production runtime services", () => 
           action: "verify"
         })
       ).toMatchObject({ kind: "unavailable", code: "operation-shutting-down" });
-      expect(h.runtime.servers.size).toBe(0);
+      expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
       expect(h.runner).not.toHaveBeenCalled();
       expect(external).not.toHaveBeenCalled();
       expect(network).not.toHaveBeenCalled();
@@ -2707,20 +2936,13 @@ describe("registered environment tools with production runtime services", () => 
         };
         const result =
           method === "verification" ?
-            await h.runtime.environmentServices.verification(
-              identity,
-              h.executor
-            )
-          : await h.runtime.environmentServices.bypass(
-              identity,
-              h.executor,
-              () => true
-            );
+            await h.runtime.verification(identity, h.executor)
+          : await h.runtime.bypass(identity, h.executor, () => true);
         expect(result).toMatchObject({ status: 503 });
         expect(h.run.mock.calls.some(([args]) => args[0] === "variable")).toBe(
           false
         );
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
       } finally {
         await h.extension.shutdown();
       }
@@ -2778,7 +3000,7 @@ describe("registered environment tools with production runtime services", () => 
           h.run.mock.calls.filter(([args]) => args[0] === "variable")
         ).toHaveLength(confirmed ? 1 : 0);
         expect(h.runner).not.toHaveBeenCalled();
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
         expect(fetch).not.toHaveBeenCalled();
       } finally {
         await h.extension.shutdown();
@@ -2841,7 +3063,7 @@ describe("registered environment tools with production runtime services", () => 
           }
         });
         expect(h.persist).toHaveBeenCalled();
-        expect(h.runtime.servers.size).toBe(0);
+        expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
         expect(h.getOrCreateServer).not.toHaveBeenCalled();
         expect(fetch).not.toHaveBeenCalled();
         expect(h.run).not.toHaveBeenCalled();
@@ -2933,7 +3155,7 @@ describe("registered environment tools with production runtime services", () => 
       expect(h.readExecutor).toHaveBeenCalledWith("saved-account");
       expect(h.ready).not.toHaveBeenCalled();
       expect(h.runner).not.toHaveBeenCalled();
-      expect(h.runtime.servers.size).toBe(0);
+      expect(h.deps.getOrCreateServer).not.toHaveBeenCalled();
     } finally {
       await h.extension.shutdown();
     }

@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { createWorkflowFileCommitter } from "@radius-project/core";
 import { createSetupEnvironmentPorts } from "./setup-environment-adapter.js";
-import { persistBestEffort } from "../services/setup-checkpoint.js";
+import { persistBestEffort } from "./setup-checkpoint.js";
 import type {
   ConfigureEnvironmentDependencies,
-  CreateEnvironmentInstanceEntry
-} from "../services/configure-environment.js";
+  VerificationProjection
+} from "./configure-environment.js";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import { createOperation, requestStop } from "../../operations.js";
 
@@ -28,7 +28,6 @@ function harness(
 ) {
   const dependencies: ConfigureEnvironmentDependencies = {
     getSelectedGitHubExecutor: unexpected,
-    readInstanceEntry: unexpected,
     isValidRepoSlug: unexpected,
     getOperation: unexpected,
     isStale: unexpected,
@@ -378,8 +377,11 @@ describe("Canvas setup configuration adapter", () => {
   });
 
   it("projects verification into the currently attached panel and tolerates a closed panel", () => {
-    let entry: CreateEnvironmentInstanceEntry | undefined;
-    const h = harness({ readInstanceEntry: () => entry });
+    let entry: { state: Record<string, unknown> } | undefined;
+    const h = harness({
+      projectVerification: (_id, projection) =>
+        applyProjection(entry, projection)
+    });
     const verification = {
       dispatchedAt: 123,
       verifyRunId: "42",
@@ -396,22 +398,25 @@ describe("Canvas setup configuration adapter", () => {
   });
 
   it("does not resolve a presentation when setup has no panel", () => {
-    const readInstanceEntry = vi.fn(unexpected);
-    const h = harness({ readInstanceEntry }, { instanceId: undefined });
+    const projectVerification = vi.fn(unexpected);
+    const h = harness({ projectVerification }, { instanceId: undefined });
     h.ports.projectVerification({
       dispatchedAt: 123,
       verifyRunId: "42",
       verifyRunUrl: "https://github.test/run/42"
     });
-    expect(readInstanceEntry).not.toHaveBeenCalled();
+    expect(projectVerification).not.toHaveBeenCalled();
   });
 
   it("does not publish verification into a replaced presentation", () => {
     let current = true;
-    let entry: CreateEnvironmentInstanceEntry = { state: {} };
-    const readInstanceEntry = vi.fn(() => entry);
+    let entry: { state: Record<string, unknown> } = { state: {} };
+    const projectVerification = vi.fn(
+      (_id: string, projection: VerificationProjection) =>
+        applyProjection(entry, projection)
+    );
     const h = harness(
-      { readInstanceEntry },
+      { projectVerification },
       { isCurrentPresentation: () => current }
     );
     const verification = {
@@ -425,6 +430,18 @@ describe("Canvas setup configuration adapter", () => {
     entry = { state: {} };
     h.ports.projectVerification(verification);
     expect(entry.state).toEqual({});
-    expect(readInstanceEntry).toHaveBeenCalledOnce();
+    expect(projectVerification).toHaveBeenCalledOnce();
   });
 });
+
+function applyProjection(
+  entry: { state: object } | undefined,
+  projection: VerificationProjection
+): void {
+  if (entry)
+    Object.assign(entry.state, {
+      deployDispatchedAt: projection.dispatchedAt,
+      verifyRunId: projection.verifyRunId,
+      verifyRunUrl: projection.verifyRunUrl
+    });
+}

@@ -1,3 +1,5 @@
+import { createTestCanvasServerRuntime } from "../test/support/server/production-runtime.js";
+import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 import { ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -65,7 +67,7 @@ function runtime(
     >
   > = {}
 ) {
-  return createProductionCanvasServerRuntime({
+  return createTestCanvasServerRuntime({
     ...createTestMutationClaims(),
     deploymentRuntime: createTestDeploymentRuntime(),
     awsEnabled: false,
@@ -118,8 +120,12 @@ describe("production canvas server runtime", () => {
         executionOwner: createEnvironmentExecutionOwner(),
         accountContext: accountContext()
       };
-      Reflect.deleteProperty(options, missing);
-      expect(() => createProductionCanvasServerRuntime(options)).toThrow(
+      const complete = {
+        ...options,
+        environment: createProductionEnvironmentBinding(options)
+      };
+      Reflect.deleteProperty(complete, missing);
+      expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
         `Missing canvas server dependency: ${missing}`
       );
     }
@@ -472,7 +478,7 @@ describe("production canvas server runtime", () => {
     const runner = vi.fn(async () => {
       throw new Error("Environment runner must not start for invalid input");
     });
-    const server = createProductionCanvasServerRuntime({
+    const server = createTestCanvasServerRuntime({
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
       awsEnabled: false,
@@ -581,7 +587,7 @@ describe("production canvas server runtime", () => {
     const runner = vi.fn(async () => {
       throw new Error("Unexpected operation scheduling");
     });
-    const server = createProductionCanvasServerRuntime({
+    const server = createTestCanvasServerRuntime({
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
       awsEnabled: false,
@@ -692,7 +698,7 @@ describe("production canvas server runtime", () => {
     const runner = vi.fn(async () => {
       throw new Error("Stop must not start environment work");
     });
-    const server = createProductionCanvasServerRuntime({
+    const server = createTestCanvasServerRuntime({
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
       awsEnabled: false,

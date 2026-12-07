@@ -46,7 +46,7 @@ import { createAwsTrustRepairService } from "../../../src/server/services/aws-tr
 import { honorStopBoundary } from "../../../src/server/services/operation-stop-boundary.js";
 import { createEnvironmentTargetReader } from "../../../src/server/services/environment-target.js";
 import type { EnvironmentOperationRecord } from "../../../src/server/services/environment-operation.js";
-import { createWorkflowScopeGhRunner } from "../../../src/server/routes/create-environment-gh-runner.js";
+import { createWorkflowScopeGhRunner } from "../../../src/server/services/create-environment-gh-runner.js";
 import { successfulSelectedGhExecutor } from "../server/selected-gh.js";
 import { FakeAws } from "./fake-aws.js";
 import { FakeGitHub } from "./fake-github.js";

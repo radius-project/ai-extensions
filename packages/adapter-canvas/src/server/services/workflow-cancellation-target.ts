@@ -3,7 +3,7 @@ import {
   getOperationControl,
   type WorkflowCancellationTarget
 } from "../../operations.js";
-import type { OperationRecord } from "../routes/operations-status.js";
+import type { OperationRecord } from "./setup-operation-contracts.js";
 import { requireVerificationWorkflowIdentity } from "./verification-workflow-cancellation.js";
 
 export type { WorkflowCancellationTarget } from "../../operations.js";

@@ -47,7 +47,7 @@ import {
   type StopRequestOutcome
 } from "../../operations.js";
 import { errorMessage } from "../../runtime/util.js";
-import type { OperationRecord } from "../routes/operations-status.js";
+import type { OperationRecord } from "./setup-operation-contracts.js";
 import type { EnvironmentExecutionOwner } from "../../runtime/environment-execution-owner.js";
 import { cancelOperationWorkflow } from "./operation-workflow-cancellation.js";
 import { releaseRecordedAwsLock } from "./aws-recorded-lock.js";

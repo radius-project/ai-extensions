@@ -28,7 +28,7 @@ import { getSetupArtifactLedger } from "../../operations.js";
 import {
   loadEnvironmentClaims,
   type NamespaceClaimsPorts
-} from "../routes/create-environment-namespace-claims.js";
+} from "./create-environment-namespace-claims.js";
 import {
   removeAwsEnvironmentFromRole,
   repairAwsEnvironmentTrust,
