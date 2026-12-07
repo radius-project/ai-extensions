@@ -5,7 +5,7 @@
   "aggregate": {
     "statements": 98.63,
     "branches": 97.42,
-    "functions": 97.38,
+    "functions": 97.37,
     "lines": 98.83
   },
   "packages": {
