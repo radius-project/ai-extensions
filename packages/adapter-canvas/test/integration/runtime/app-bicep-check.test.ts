@@ -43,9 +43,19 @@ const temporaryDirectories = new Set<string>();
 // Check the path explicitly so that failure names the broken test setup.
 assert.ok(fs.existsSync(checker), `checker script not found: ${checker}`);
 
+// Windows can keep files in a temp folder locked briefly after the child
+// process that used them exits, so retry the removal like the other
+// Windows-sensitive tests do.
+const WINDOWS_LOCKED_REMOVAL = {
+  recursive: true,
+  force: true,
+  maxRetries: 10,
+  retryDelay: 100
+};
+
 afterEach(() => {
   for (const directory of temporaryDirectories) {
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, WINDOWS_LOCKED_REMOVAL);
   }
   temporaryDirectories.clear();
 }, 30_000);
@@ -86,7 +96,7 @@ const nodeExecutableHomeFs: ExecutableHomeFs = {
     fs.chmodSync(file, mode);
   },
   remove: (directory) => {
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, WINDOWS_LOCKED_REMOVAL);
   }
 };
 
