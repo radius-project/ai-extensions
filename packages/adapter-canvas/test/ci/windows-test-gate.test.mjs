@@ -22,7 +22,8 @@ describe("Windows pull-request test gate", () => {
       "pnpm --filter @radius-project/adapter-canvas exec vitest run test/ci/cloud-e2e-workflows.test.ts test/ci/cloud-e2e-azure-cluster-sweep.test.ts test/support/fake-kubectl.test.ts test/e2e-cloud/support/copilot-app-host.test.ts",
       "pnpm --filter @radius-project/adapter-canvas exec vitest run src/credential-provenance-store.test.ts src/operation-store.test.ts src/node-executable.test.ts src/publish-targets.test.ts src/promote-app-model.test.ts src/server/temporary-kubeconfig.test.ts test/integration/runtime/radius-type-definition.test.ts test/e2e/support/canvas-harness.test.ts",
       "pnpm run build",
-      "pnpm run test:integration:artifact"
+      "pnpm run test:integration:artifact",
+      "pnpm --filter radius-skills run test:artifact"
     ]);
   });
 });

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,6 +12,35 @@ const INTERNAL_PREFIX =
   "radius-project/ai-extensions/.github/extension/actions/";
 const EXTENSION_ACTION_PATH = "/.github/extension/actions/";
 const FULL_SHA_REFERENCE = /^[^@\s]+@[0-9a-f]{40}$/;
+const BASH =
+  process.platform === "win32" ?
+    join(process.env.ProgramFiles, "Git", "bin", "bash.exe")
+  : "bash";
+
+/** The --path arguments that a workflow's commit script passes. */
+function publishedPaths(commitScript, canvas) {
+  const lines = commitScript.split("\n").map((line) => line.trim());
+  const start = lines.findIndex((line) => line.startsWith("paths=("));
+  const end = lines.indexOf("fi", start);
+  const result = spawnSync(BASH, ["--noprofile", "--norc", "-s"], {
+    input: [
+      "set -euo pipefail",
+      ...lines.slice(start, end + 1),
+      'printf "%s\\n" "${paths[@]}"'
+    ].join("\n"),
+    env: {
+      ...process.env,
+      PLUGIN_CANVAS: canvas,
+      PLUGIN_DIST: ".artifacts/radius",
+      PLUGIN_DIR: "plugins/radius",
+      MANIFEST: ".github/plugin/marketplace.json"
+    },
+    encoding: "utf8",
+    timeout: 5_000
+  });
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout.trim().split("\n");
+}
 
 function filesUnder(directory) {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
@@ -285,15 +315,28 @@ describe(".github/extension release assets", () => {
         script.includes("validate-plugin-dist.mjs")
       );
 
-      expect(commitScript).toContain('--path ".github/extension"');
       expect(validationScript).toContain(`--source "${source}"`);
 
       // The complete install unit belongs only under plugins/<name>. Publishing
       // the same tree under extensions/<name> creates nested extensions, skills,
-      // and workflows directories that are not release-root components.
+      // and workflows directories that are not release-root components. Only a
+      // Canvas plugin publishes the workflow assets.
       expect(commitScript).not.toContain("PLUGIN_PUBLISH_DIR");
-      expect(commitScript).toContain('--path "$PLUGIN_DIST=$PLUGIN_DIR"');
-      expect(commitScript).toContain('--path "$MANIFEST"');
+      expect(commitScript).toContain('"${paths[@]}"');
+      expect(publishedPaths(commitScript, "true")).toEqual([
+        "--path",
+        ".artifacts/radius=plugins/radius",
+        "--path",
+        ".github/plugin/marketplace.json",
+        "--path",
+        ".github/extension"
+      ]);
+      expect(publishedPaths(commitScript, "false")).toEqual([
+        "--path",
+        ".artifacts/radius=plugins/radius",
+        "--path",
+        ".github/plugin/marketplace.json"
+      ]);
       if (channel === "stable") {
         expect(commitScript).toContain('--arg path "$PLUGIN_DIR"');
         expect(commitScript).toContain(".source.path = $path");

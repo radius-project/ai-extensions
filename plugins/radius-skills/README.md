@@ -1,0 +1,36 @@
+# Radius skills
+
+The `radius-skills` plugin gives an AI coding agent three skills for [Radius](https://radapp.io) application modeling. Run them in this order:
+
+| Skill               | What it does                                                                                                                            |
+|---------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| `radius-app-model`  | Models an application's source code as a platform-neutral Radius application graph in `.radius/app.bicep`.                              |
+| `radius-app-plan`   | Plans the model for a cloud provider: it checks the provider's Recipe pack and the values that the provider limits.                     |
+| `radius-app-deploy` | Makes the planned model ready to deploy: it wires settings, credentials as `@secure()` parameters and Radius secrets, and image builds. |
+
+Each skill runs Node.js scripts from its own `scripts/` folder. The scripts write a run in `.radius/`, check it, and publish it only when the check passes.
+
+## Requirements
+
+- Node.js 18 or later, as `node` on `PATH`.
+- The Radius CLI (`rad`) 0.60 or later. The scripts use `$RADIUS_RAD_BINARY` when it is set, then the copy that the Radius Copilot extension manages, then `rad` on `PATH`.
+- The Bicep CLI. The scripts use `$BICEP` when it is set, then the managed copy, then `~/.rad/bin/bicep`, then `bicep` on `PATH`, and run `rad bicep download` when none exists. A Radius release after 0.62.0 loads its Bicep extension from GHCR, which needs Bicep 0.46.1 or later.
+
+## Install
+
+### GitHub Copilot CLI
+
+```sh
+copilot plugin marketplace add radius-project/ai-extensions
+copilot plugin install radius-skills@radius-plugins
+```
+
+Skip the first command if you already added the marketplace for the `radius` plugin. In a session, `/plugin install radius-skills@radius-plugins` loads the skills right away. To use a skill, type `/radius-app-model`, or describe the task. If another installed plugin has a skill with the same name, type the plugin's name first: `/radius-skills:radius-app-model`.
+
+To update, run `copilot plugin marketplace update radius-plugins`, then `copilot plugin update radius-skills@radius-plugins`. To remove the plugin, run `copilot plugin uninstall radius-skills@radius-plugins`.
+
+In the GitHub Copilot app, open **Customize**, add the `radius-project/ai-extensions` marketplace if it is missing, search for `radius-skills`, and select **Install**.
+
+## License
+
+Apache-2.0. The plugin ships its license in the `LICENSE` file.

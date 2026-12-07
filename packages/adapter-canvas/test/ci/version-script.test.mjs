@@ -49,11 +49,15 @@ function writeJson(file, value) {
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-/** Adds a plugin directory the registry will discover. */
-function writePlugin(root, name, version = RELEASED) {
+/**
+ * Adds a plugin directory the registry will discover. A colocated plugin keeps
+ * its package.json in plugins/<name>/ instead of extensions/<name>/.
+ */
+function writePlugin(root, name, version = RELEASED, colocated = false) {
+  const packageDir = join(root, colocated ? "plugins" : "extensions", name);
   mkdirSync(join(root, "plugins", name), { recursive: true });
-  mkdirSync(join(root, "extensions", name), { recursive: true });
-  writeJson(join(root, "extensions", name, "package.json"), {
+  mkdirSync(packageDir, { recursive: true });
+  writeJson(join(packageDir, "package.json"), {
     name,
     version,
     private: true,
@@ -88,7 +92,7 @@ function writeRepository(
   }
 
   for (const entry of pluginDirs ?? plugins) {
-    writePlugin(root, entry.name, entry.version);
+    writePlugin(root, entry.name, entry.version, entry.colocated);
   }
   writeJson(join(root, MANIFEST), {
     name: "radius-plugins",
@@ -325,6 +329,60 @@ describe("scripts/version.mjs across several plugins", () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('no plugin named "radius-gcp"');
+  });
+});
+
+describe("scripts/version.mjs with a colocated plugin", () => {
+  const colocated = () =>
+    writeRepository(
+      [
+        catalogEntry(objectSource("radius@edge")),
+        catalogEntry(
+          objectSource("radius-skills@edge", "radius-skills"),
+          "radius-skills",
+          "0.0.0"
+        )
+      ],
+      {
+        pluginDirs: [
+          { name: "radius" },
+          { name: "radius-skills", version: "0.2.0", colocated: true }
+        ]
+      }
+    );
+
+  it("syncs plugin.json from the package.json beside it", () => {
+    const root = colocated();
+    writeJson(join(root, "plugins", "radius-skills", "plugin.json"), {
+      name: "radius-skills",
+      version: "0.0.1"
+    });
+
+    expect(runVersion(root, "--check").status).not.toBe(0);
+    expect(runVersion(root, "--sync").status).toBe(0);
+
+    expect(readJson(root, "plugins/radius-skills/plugin.json").version).toBe(
+      "0.2.0"
+    );
+    expect(runVersion(root, "--plugin", "radius-skills").stdout).toBe("0.2.0");
+  });
+
+  it("reads release notes from the changelog beside the package.json", () => {
+    const root = colocated();
+    writeFileSync(
+      join(root, "plugins", "radius-skills", "CHANGELOG.md"),
+      "## 0.2.0\n\nSkill notes.\n"
+    );
+
+    const result = runVersion(
+      root,
+      "--release-notes",
+      "--plugin",
+      "radius-skills"
+    );
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("Skill notes.");
   });
 });
 

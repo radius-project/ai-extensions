@@ -32,6 +32,22 @@ const MARKETPLACE_BLOB = "2".repeat(40);
 const EXTENSION_BLOB = "3".repeat(40);
 const MANIFEST_BLOB = "4".repeat(40);
 const README_BLOB = "5".repeat(40);
+const CLAUDE_MANIFEST_BLOB = "6".repeat(40);
+const PLUGIN_SCHEMA =
+  "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
+// plugins/radius/plugin.json in the artifact, and the Claude Code manifest
+// that the build writes from it without $schema.
+const PUBLISHED_MANIFEST = {
+  $schema: PLUGIN_SCHEMA,
+  name: "radius",
+  version: "1.2.0",
+  keywords: ["radius"]
+};
+const CLAUDE_MANIFEST = {
+  name: "radius",
+  version: "1.2.0",
+  keywords: ["radius"]
+};
 const PARENT_TREE = "9".repeat(40);
 // File modes and symlinks are not reproducible on Windows.
 const WINDOWS = process.platform === "win32";
@@ -172,6 +188,8 @@ async function completionApi({
   extraTreePaths = [],
   rootExtensionBlob = EXTENSION_BLOB,
   bundledExtensionBlob = rootExtensionBlob,
+  // The JSON of plugins/radius/.claude-plugin/plugin.json, if published.
+  claudeManifest,
   releaseDraft = false,
   releaseAssets = ["radius-plugin.tar.gz", "radius-plugin.spdx.json"]
 } = {}) {
@@ -186,12 +204,15 @@ async function completionApi({
     ["package.json", PACKAGE_BLOB],
     ["com.github.copilot/extensions/radius/extension.mjs", EXTENSION_BLOB],
     ["assets/preview.png", "4".repeat(40)],
-    ["skills/radius-app-bicep/SKILL.md", "5".repeat(40)],
+    ["skills/radius-app-model/SKILL.md", "5".repeat(40)],
     ["plugin.json", MANIFEST_BLOB],
     ["README.md", README_BLOB],
     ...(includeBundledExtension ?
       [["workflows/actions/example/action.yml", bundledExtensionBlob]]
-    : [])
+    : []),
+    ...(claudeManifest === undefined ?
+      []
+    : [[".claude-plugin/plugin.json", CLAUDE_MANIFEST_BLOB]])
   ];
   const treeFiles = (root, files) =>
     files.map(([relativePath, sha]) => ({
@@ -294,6 +315,12 @@ async function completionApi({
           })
         );
       }
+      if (route === `GET /git/blobs/${MANIFEST_BLOB}`) {
+        return send(200, jsonBlob(PUBLISHED_MANIFEST));
+      }
+      if (route === `GET /git/blobs/${CLAUDE_MANIFEST_BLOB}`) {
+        return send(200, jsonBlob(claudeManifest));
+      }
       if (route === `GET /git/blobs/${MARKETPLACE_BLOB}`) {
         return send(
           200,
@@ -323,7 +350,8 @@ async function completionApi({
   return { url: `http://127.0.0.1:${server.address().port}`, calls };
 }
 
-function repository() {
+/** A Canvas plugin unless `canvas` is false, as its plugin.json keywords say. */
+function repository({ canvas = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), "radius-verified-git-"));
   roots.push(root);
   mkdirSync(join(root, "scripts"));
@@ -342,7 +370,11 @@ function repository() {
   );
   writeFileSync(
     join(root, "plugins", "radius", "plugin.json"),
-    '{"name":"radius","version":"1.2.0"}\n'
+    `${JSON.stringify({
+      name: "radius",
+      version: "1.2.0",
+      keywords: canvas ? ["radius", "canvas"] : ["radius"]
+    })}\n`
   );
   writeFileSync(join(root, "plugins", "radius", "README.md"), "Radius\n");
   return root;
@@ -530,6 +562,30 @@ describe("scripts/verified-git.mjs", () => {
       "plugins/radius/com.github.copilot/extensions/radius/extension.mjs",
       "plugins/radius/skills/SKILL.md"
     ]);
+  });
+
+  it("publishes a dot-directory such as .claude-plugin under the plugin root", async () => {
+    const root = repository({ canvas: false });
+    const { url, calls } = await api();
+    mkdirSync(join(root, "dist", ".claude-plugin"));
+    writeFileSync(
+      join(root, "dist", ".claude-plugin", "plugin.json"),
+      '{"name":"radius"}\n'
+    );
+
+    const result = await run(
+      root,
+      url,
+      commitArgs(["dist=plugins/radius", "catalog.json"])
+    );
+
+    expect(result.stderr).toBe("");
+    expect(result.status).toBe(0);
+    expect(
+      calls
+        .find((call) => call.route === "POST /git/trees")
+        .body.tree.map((entry) => entry.path)
+    ).toContain("plugins/radius/.claude-plugin/plugin.json");
   });
 
   it("renames a single file as readily as a tree", async () => {
@@ -1321,6 +1377,90 @@ describe("scripts/verified-git.mjs", () => {
         version: "1.2.0",
         source: SOURCE
       });
+    });
+
+    it("accepts a non-Canvas artifact with a Claude Code manifest and no extension assets", async () => {
+      const root = repository({ canvas: false });
+      const { url } = await completionApi({
+        includeRootExtension: false,
+        includeBundledExtension: false,
+        claudeManifest: CLAUDE_MANIFEST
+      });
+
+      const result = await run(root, url, args);
+
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        commit: COMMIT,
+        version: "1.2.0",
+        source: SOURCE
+      });
+    });
+
+    it.each([
+      [
+        "a missing Claude Code manifest",
+        {},
+        "must publish exactly plugins/radius/.claude-plugin/plugin.json in plugins/radius/.claude-plugin"
+      ],
+      [
+        "another file beside the Claude Code manifest",
+        {
+          claudeManifest: CLAUDE_MANIFEST,
+          extraTreePaths: ["plugins/radius/.claude-plugin/marketplace.json"]
+        },
+        "must publish exactly plugins/radius/.claude-plugin/plugin.json in plugins/radius/.claude-plugin"
+      ],
+      [
+        "a Claude Code manifest that keeps $schema",
+        { claudeManifest: PUBLISHED_MANIFEST },
+        "plugins/radius/.claude-plugin/plugin.json does not equal plugins/radius/plugin.json without $schema"
+      ],
+      [
+        "a Claude Code manifest with another version",
+        { claudeManifest: { ...CLAUDE_MANIFEST, version: "1.1.0" } },
+        "plugins/radius/.claude-plugin/plugin.json does not equal plugins/radius/plugin.json without $schema"
+      ]
+    ])(
+      "rejects a non-Canvas artifact with %s",
+      async (_label, options, message) => {
+        const root = repository({ canvas: false });
+        const { url } = await completionApi({
+          includeRootExtension: false,
+          includeBundledExtension: false,
+          ...options
+        });
+
+        const result = await run(root, url, args);
+
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(message);
+      }
+    );
+
+    it("rejects a Canvas artifact that publishes a Claude Code manifest", async () => {
+      const root = repository();
+      const { url } = await completionApi({ claudeManifest: CLAUDE_MANIFEST });
+
+      const result = await run(root, url, args);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        "publishes plugins/radius/.claude-plugin, which a Canvas plugin must not publish"
+      );
+    });
+
+    it("rejects a non-Canvas artifact that publishes .github/extension", async () => {
+      const root = repository({ canvas: false });
+      const { url } = await completionApi({ includeBundledExtension: false });
+
+      const result = await run(root, url, args);
+
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        "contains .github/extension, which only a Canvas plugin publishes"
+      );
     });
 
     it("accepts a complete artifact published only under the plugin root", async () => {

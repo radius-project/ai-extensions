@@ -31,12 +31,19 @@ function writeJson(path, value) {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-function writePlugin(root, name, version, changelogVersions = [version]) {
+/** A colocated plugin keeps package.json and CHANGELOG.md in plugins/<name>/. */
+function writePlugin(
+  root,
+  name,
+  version,
+  changelogVersions = [version],
+  { colocated = false } = {}
+) {
   const dir = join(root, "plugins", name);
-  const extension = join(root, "extensions", name);
+  const packageDir = join(root, colocated ? "plugins" : "extensions", name);
   mkdirSync(dir, { recursive: true });
-  mkdirSync(extension, { recursive: true });
-  writeJson(join(extension, "package.json"), {
+  mkdirSync(packageDir, { recursive: true });
+  writeJson(join(packageDir, "package.json"), {
     name,
     version,
     private: true,
@@ -45,7 +52,7 @@ function writePlugin(root, name, version, changelogVersions = [version]) {
   writeJson(join(dir, "plugin.json"), { name, version });
   writeFileSync(join(dir, "README.md"), `${name}\n`);
   writeFileSync(
-    join(extension, "CHANGELOG.md"),
+    join(packageDir, "CHANGELOG.md"),
     changelogVersions
       .map((entry) => `## ${entry}\n\nNotes for ${entry}.\n`)
       .join("\n")
@@ -143,6 +150,23 @@ describe("scripts/release-plan.mjs", () => {
     const source = commit(root);
 
     expect(JSON.parse(run(root, source).stdout)).toEqual(["radius-gcp"]);
+  });
+
+  it("reads a colocated plugin's version and changelog from its plugin directory", () => {
+    const root = repository();
+    writePlugin(root, "radius-skills", "0.1.0", ["0.1.0"], {
+      colocated: true
+    });
+    commit(root, "add radius-skills");
+    writePlugin(root, "radius-skills", "0.2.0", ["0.2.0", "0.1.0"], {
+      colocated: true
+    });
+    const source = commit(root);
+
+    expect(run(root, source)).toMatchObject({
+      status: 0,
+      stdout: '["radius-skills"]'
+    });
   });
 
   it("requires the source to be the checked-out commit", () => {

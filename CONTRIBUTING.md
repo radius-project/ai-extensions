@@ -87,7 +87,7 @@ behavior, update the matching skill so the agent's guidance stays in sync.
 
 ```bash
 pnpm install
-pnpm build           # assembles the installable plugin -> .artifacts/radius/
+pnpm build           # assembles both plugins -> .artifacts/radius-skills/ and .artifacts/radius/
 ```
 
 Other useful scripts:
@@ -180,7 +180,7 @@ pnpm changeset
 
 Select the affected packages, the bump level (`patch` / `minor` / `major`), and
 write a user-facing summary. Commit the generated `.changeset/*.md` file with
-your PR. Do not hand-edit any version: Changesets bumps `extensions/radius/package.json`, and `plugin.json` and `marketplace.json` are derived from it by `pnpm run version:sync`, which CI verifies. See [`RELEASING.md`](./docs/eng/RELEASING.md) for the version/tag convention and
+your PR. Do not hand-edit any version: Changesets bumps `extensions/radius/package.json` for the Canvas plugin and `plugins/radius-skills/package.json` for the modeling skills, and `plugin.json` and `marketplace.json` are derived from them by `pnpm run version:sync`, which CI verifies. See [`RELEASING.md`](./docs/eng/RELEASING.md) for the version/tag convention and
 release flow.
 
 Not every change ships something. A pull request without a changeset is never blocked - CI only leaves a reminder comment. For contributor-only changes, do not add an empty Changeset; propose the `pr:no-changeset` label as directed by [monorepo-changeset](./.github/skills/monorepo-changeset/SKILL.md). An authorized maintainer can apply the label to replace the reminder with a note that it was waived.

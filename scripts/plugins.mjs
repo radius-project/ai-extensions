@@ -6,12 +6,23 @@
 // has a README and a `test:artifact` script. Adding such a directory is enough
 // for the release workflows to pick it up.
 //
-// Source is split the way github/awesome-copilot splits it: `plugins/<name>/`
-// carries the Agent Plugins manifest, readme, and gallery assets, while
-// `extensions/<name>/` carries the canvas extension package and skills. The
-// build assembles both into `.artifacts/<name>/`, which is git-ignored and is
-// published verbatim at `plugins/<name>/` on a release branch — so the build
-// never writes into a tracked source tree.
+// A plugin uses one of two source layouts:
+//
+//   colocated  `plugins/<name>/` holds everything: package.json, plugin.json,
+//              README, and the skills. Changesets writes CHANGELOG.md beside
+//              that package.json. radius-skills uses this layout.
+//   split      `plugins/<name>/` holds the Agent Plugins manifest, README, and
+//              gallery assets, and `extensions/<name>/` holds package.json,
+//              CHANGELOG.md, and the skills. This follows the
+//              github/awesome-copilot split. The Canvas plugin, radius, uses
+//              this layout.
+//
+// A plugin whose package.json is in both places is an error. A plugin whose
+// manifest has the `canvas` keyword is a Canvas plugin, and only a Canvas
+// plugin ships the `.github/extension` workflow assets. The build assembles
+// each plugin into `.artifacts/<name>/`, which is git-ignored and is published
+// verbatim at `plugins/<name>/` on a release branch, so the build never writes
+// into a tracked source tree.
 //
 // Naming convention, applied uniformly so a second plugin can never collide
 // with the first:
@@ -31,7 +42,9 @@
 //   node scripts/plugins.mjs --json             the same names as a JSON array,
 //                                               for a GitHub Actions matrix
 //   node scripts/plugins.mjs --env <plugin> [--version <v>] [--channel <c>]
-//                                               KEY=value lines for $GITHUB_ENV
+//                                               KEY=value lines for $GITHUB_ENV,
+//                                               including PLUGIN_CANVAS=true or
+//                                               PLUGIN_CANVAS=false
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -44,6 +57,7 @@ export const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGINS_DIR = "plugins";
 const EXTENSIONS_DIR = "extensions";
 const ARTIFACTS_DIR = ".artifacts";
+const CANVAS_KEYWORD = "canvas";
 // A stable release is identified by its version, so edge is the only channel
 // with a rolling branch and tag.
 const CHANNELS = ["edge"];
@@ -56,18 +70,48 @@ function fail(message) {
   process.exit(1);
 }
 
+/**
+ * The .claude-plugin/plugin.json of a plugin whose root plugin.json is
+ * `manifest`. Copilot CLI and Codex read the root manifest; Claude Code reads
+ * only this one, which is the same JSON without the Agent Plugins $schema.
+ */
+export function claudeManifestFor(manifest) {
+  const claudeManifest = { ...manifest };
+  delete claudeManifest.$schema;
+  return claudeManifest;
+}
+
+/** Whether a parsed plugin.json has the `canvas` keyword. */
+export function isCanvasManifest(manifest) {
+  return (
+    Array.isArray(manifest.keywords) &&
+    manifest.keywords.some(
+      (keyword) => String(keyword).trim().toLowerCase() === CANVAS_KEYWORD
+    )
+  );
+}
+
 function describe(name) {
   const dir = `${PLUGINS_DIR}/${name}`;
+  const splitDir = `${EXTENSIONS_DIR}/${name}`;
+  const colocated = existsSync(join(repoRoot, dir, "package.json"));
+  if (colocated && existsSync(join(repoRoot, splitDir, "package.json"))) {
+    fail(
+      `${dir}/package.json and ${splitDir}/package.json both exist; keep the package in one of them`
+    );
+  }
+  // The directory that holds package.json, CHANGELOG.md, and the skills.
+  const packageDir = colocated ? dir : splitDir;
   return {
     name,
     dir,
-    extensionDir: `${EXTENSIONS_DIR}/${name}`,
+    extensionDir: packageDir,
     // Where the build assembles the plugin before publishing it at `dir`.
     distDir: `${ARTIFACTS_DIR}/${name}`,
-    packageFile: `${EXTENSIONS_DIR}/${name}/package.json`,
+    packageFile: `${packageDir}/package.json`,
     manifestFile: `${dir}/plugin.json`,
     // Changesets writes the changelog beside the package it versions.
-    changelogFile: `${EXTENSIONS_DIR}/${name}/CHANGELOG.md`,
+    changelogFile: `${packageDir}/CHANGELOG.md`,
     readmeFile: `${dir}/README.md`
   };
 }
@@ -86,9 +130,14 @@ export function listPlugins() {
     const hasPackage = existsSync(join(repoRoot, plugin.packageFile));
     const hasManifest = existsSync(join(repoRoot, plugin.manifestFile));
     if (!hasPackage && !hasManifest) continue;
-    if (!hasPackage || !hasManifest) {
+    if (!hasManifest) {
       fail(
         `a plugin needs both ${plugin.manifestFile} and ${plugin.packageFile}`
+      );
+    }
+    if (!hasPackage) {
+      fail(
+        `${plugin.manifestFile} needs a package.json in ${plugin.dir}/ or ${EXTENSIONS_DIR}/${plugin.name}/`
       );
     }
     if (!existsSync(join(repoRoot, plugin.readmeFile))) {
@@ -103,18 +152,18 @@ export function listPlugins() {
     }
 
     let packageJson;
-    let manifested;
+    let manifest;
     try {
       packageJson = JSON.parse(
         readFileSync(join(repoRoot, plugin.packageFile), "utf8")
       );
-      manifested = JSON.parse(
+      manifest = JSON.parse(
         readFileSync(join(repoRoot, plugin.manifestFile), "utf8")
-      ).name;
+      );
     } catch (error) {
       fail(`${plugin.dir} has invalid JSON: ${error.message}`);
     }
-    if (packageJson.name !== plugin.name || manifested !== plugin.name) {
+    if (packageJson.name !== plugin.name || manifest.name !== plugin.name) {
       fail(
         `${plugin.dir} must be named "${plugin.name}" in package.json and plugin.json`
       );
@@ -125,7 +174,7 @@ export function listPlugins() {
     ) {
       fail(`${plugin.packageFile} must define scripts.test:artifact`);
     }
-    plugins.push(plugin);
+    plugins.push({ ...plugin, canvas: isCanvasManifest(manifest) });
   }
 
   if (plugins.length === 0) fail(`no plugins found under ${PLUGINS_DIR}/`);
@@ -188,7 +237,9 @@ export function pluginRefs(plugin, { version, channel } = {}) {
     PLUGIN_ARTIFACT: `plugin-dist-${plugin.name}`,
     PLUGIN_SBOM_ARTIFACT: `plugin-sbom-${plugin.name}`,
     PLUGIN_TARBALL: `${plugin.name}-plugin.tar.gz`,
-    PLUGIN_SBOM: `${plugin.name}-plugin.spdx.json`
+    PLUGIN_SBOM: `${plugin.name}-plugin.spdx.json`,
+    // Only a Canvas plugin publishes the .github/extension workflow assets.
+    PLUGIN_CANVAS: String(plugin.canvas)
   };
   if (channel !== undefined && channel !== "") {
     if (!CHANNELS.includes(channel)) {

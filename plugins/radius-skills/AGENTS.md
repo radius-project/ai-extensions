@@ -56,8 +56,8 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
 
 - [`shared/`](shared) has the only copy of each script that more than one skill uses. Change a shared script there, never in a built skill.
 - The Radius rules that Radius Canvas also applies live in one file, [`radius-rules.mjs`](../../packages/core/src/modeling/radius-rules.mjs) in `@radius-project/core`: the Radius Bicep extension for a release, the order of Radius versions, the model normalization that the origin hash covers, the Bicep CLI that restores from GHCR, and the folder of the managed binaries. Change a rule there, and both the Canvas and the skills use it. Keep the file free of imports, because it runs in the browser, in Node.js 18, and as a skill script. Put a skill-only rule in `shared/` instead.
-- [`layout.mjs`](layout.mjs) lists the shared files that each skill gets. [`assemble.mjs`](assemble.mjs) copies them into the skill's `scripts/` folder, so each assembled skill runs on its own. When a skill starts to use a shared file, add the file to that skill's list. Also list a file that `SKILL.md` runs as a command, such as `types.mjs`, because no import names it.
-- A skill folder in `skills/` does not run on its own, because it does not have its shared files. The stage-skill tests run the skills as `assemble.mjs` assembles them.
+- [`layout.mjs`](layout.mjs) lists the shared files that each skill gets. The build copies them into the skill's `scripts/` folder, so each installed skill runs on its own. When a skill starts to use a shared file, add the file to that skill's list. Also list a file that `SKILL.md` runs as a command, such as `types.mjs`, because no import names it.
+- A skill folder in `skills/` does not run on its own, because it does not have its shared files. To run a skill by hand, run `pnpm --filter radius-skills run build` and use the copy in `.artifacts/radius-skills/skills/`.
 - Do not give a file in a skill's `scripts/` folder the name of a shared file.
 - Scripts import only Node.js built-in modules (`node:fs`) and files in their own `scripts/` folder (`./common.mjs`). Installers copy one skill folder at a time and install no npm packages. Do not add symbolic links. [`assemble.mjs`](assemble.mjs) refuses a skill that breaks these rules.
 
@@ -75,9 +75,14 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
 
 ## Test each change
 
-- For a script change, add or change a case in the stage-skill tests in [`test/`](test): `stage-skill-model.test.ts`, `stage-skill-plan.test.ts`, `stage-skill-deploy.test.ts`, or `stage-skill-types.test.ts`. Then run `pnpm exec vitest run --project radius-skills`. The tests run the scripts as `assemble.mjs` assembles them, with fake `rad`, `bicep`, and network.
+- For a script change, add or change a case in the stage-skill tests in [`test/`](test): `stage-skill-model.test.ts`, `stage-skill-plan.test.ts`, `stage-skill-deploy.test.ts`, or `stage-skill-types.test.ts`. Then run `pnpm exec vitest run --project radius-skills`. The tests run the scripts as the build assembles them, with fake `rad`, `bicep`, and network.
 - For a change to `radius-rules.mjs`, also run `pnpm exec vitest run packages/core/src/modeling packages/adapter-shared/src`.
-- For a change to `layout.mjs` or `assemble.mjs`, run `pnpm exec vitest run --project radius-skills`.
+- For a change to `layout.mjs`, `assemble.mjs`, or `build.mjs`, run `pnpm exec vitest run --project radius-skills`, then `pnpm --filter radius-skills run build` and `pnpm --filter radius-skills run test:artifact`.
 - For a change to the text of a modeling skill, run the App modeling benchmark in [radius-project/app-assembly-eval](https://github.com/radius-project/app-assembly-eval) on the development samples that the change affects, with 3 or more trials. Compare the result with the previous run of the same samples. Before the run, write which result keeps the change.
 - Do not use the held-out samples in `benchmark/split.json` to choose or tune a change. Do not read their grader reasons.
 - In the pull request, give the word count before and after the change, and the benchmark run links.
+
+## Release each change
+
+- A change to `skills/`, `shared/`, `layout.mjs`, `assemble.mjs`, or `radius-rules.mjs` changes this plugin. Add a changeset for `radius-skills`.
+- Do not edit a version by hand. Changesets sets `package.json`, and `pnpm run version:sync` copies it into `plugin.json`.

@@ -12,7 +12,9 @@
     "./assemble": "./assemble.mjs"
   },
   "scripts": {
+    "build": "node build.mjs",
     "typecheck": "tsc -p tsconfig.json",
-    "test:integration:windows-process": "vitest run test/stage-skill-model.test.ts test/stage-skill-plan.test.ts test/stage-skill-deploy.test.ts test/stage-skill-types.test.ts"
+    "test:integration:windows-process": "vitest run test/stage-skill-model.test.ts test/stage-skill-plan.test.ts test/stage-skill-deploy.test.ts test/stage-skill-types.test.ts",
+    "test:artifact": "vitest run --config test/vitest.artifact.config.ts"
   }
 }

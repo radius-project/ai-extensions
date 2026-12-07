@@ -1,11 +1,13 @@
 // Keeps every version string in the repo derived from one source of truth per
 // plugin.
 //
-// `plugins/<name>/package.json` is that source: Changesets owns it (see
+// The plugin's package.json is that source: `plugins/<name>/package.json` for
+// a colocated plugin, or `extensions/<name>/package.json` for the split layout
+// of the Canvas plugin (see scripts/plugins.mjs). Changesets owns it (see
 // docs/eng/RELEASING.md) and nothing else may be hand-edited. This file is
 // derived:
 //
-//   plugins/<name>/plugin.json      version                 (manifest Copilot reads)
+//   plugins/<name>/plugin.json      version                 (manifest clients read)
 //
 // The catalog entry in .github/plugin/marketplace.json is deliberately NOT
 // derived: a release leaves it alone, and each publish stamps the version into

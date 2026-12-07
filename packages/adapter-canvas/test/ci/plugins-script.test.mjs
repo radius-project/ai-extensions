@@ -25,8 +25,11 @@ function writeJson(file, value) {
 /**
  * @param plugins directory name -> the `name` its package.json declares, or
  *   `null` to leave the directory without a manifest.
+ * @param options.colocated directory names whose package.json sits in
+ *   plugins/<name>/ instead of extensions/<name>/.
+ * @param options.keywords directory name -> plugin.json keywords.
  */
-function writeRepository(plugins) {
+function writeRepository(plugins, { colocated = [], keywords = {} } = {}) {
   const root = mkdtempSync(join(tmpdir(), "radius-plugins-"));
   temporaryRepositories.push(root);
 
@@ -41,13 +44,21 @@ function writeRepository(plugins) {
   for (const [dir, packaged] of Object.entries(plugins)) {
     mkdirSync(join(root, "plugins", dir), { recursive: true });
     if (packaged === null) continue;
-    mkdirSync(join(root, "extensions", dir), { recursive: true });
-    writeJson(join(root, "extensions", dir, "package.json"), {
+    const packageDir = join(
+      root,
+      colocated.includes(dir) ? "plugins" : "extensions",
+      dir
+    );
+    mkdirSync(packageDir, { recursive: true });
+    writeJson(join(packageDir, "package.json"), {
       name: packaged,
       version: "1.0.0",
       scripts: { "test:artifact": "echo tested" }
     });
-    writeJson(join(root, "plugins", dir, "plugin.json"), { name: packaged });
+    writeJson(join(root, "plugins", dir, "plugin.json"), {
+      name: packaged,
+      ...(keywords[dir] === undefined ? {} : { keywords: keywords[dir] })
+    });
     writeFileSync(join(root, "plugins", dir, "README.md"), `${packaged}\n`);
   }
 
@@ -146,6 +157,7 @@ describe("scripts/plugins.mjs", () => {
       PLUGIN_SBOM_ARTIFACT: "plugin-sbom-radius-aws",
       PLUGIN_TARBALL: "radius-aws-plugin.tar.gz",
       PLUGIN_SBOM: "radius-aws-plugin.spdx.json",
+      PLUGIN_CANVAS: "false",
       PLUGIN_CHANNEL_BRANCH: "releases/radius-aws/edge",
       PLUGIN_CHANNEL_TAG: "radius-aws@edge",
       PLUGIN_SOURCE_TAG: "radius-aws@2.1.0",
@@ -178,12 +190,62 @@ describe("scripts/plugins.mjs", () => {
       "PLUGIN_ARTIFACT",
       "PLUGIN_SBOM_ARTIFACT",
       "PLUGIN_TARBALL",
-      "PLUGIN_SBOM"
+      "PLUGIN_SBOM",
+      "PLUGIN_CANVAS"
     ]);
     expect(env(root, "--env", "radius", "--channel", "edge")).toMatchObject({
       PLUGIN_CHANNEL_BRANCH: "releases/radius/edge",
       PLUGIN_CHANNEL_TAG: "radius@edge"
     });
+  });
+
+  it("finds a colocated plugin beside one in the split layout", () => {
+    const root = writeRepository(
+      { radius: "radius", "radius-skills": "radius-skills" },
+      { colocated: ["radius-skills"] }
+    );
+
+    expect(run(root, "--json").stdout).toBe('["radius","radius-skills"]');
+    expect(env(root, "--env", "radius").PLUGIN_EXTENSION_DIR).toBe(
+      "extensions/radius"
+    );
+    expect(env(root, "--env", "radius-skills").PLUGIN_EXTENSION_DIR).toBe(
+      "plugins/radius-skills"
+    );
+  });
+
+  it("rejects a plugin with a package.json in both layouts", () => {
+    const root = writeRepository(
+      { "radius-skills": "radius-skills" },
+      { colocated: ["radius-skills"] }
+    );
+    mkdirSync(join(root, "extensions", "radius-skills"), { recursive: true });
+    writeJson(join(root, "extensions", "radius-skills", "package.json"), {
+      name: "radius-skills",
+      version: "1.0.0",
+      scripts: { "test:artifact": "echo tested" }
+    });
+
+    const result = run(root);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "plugins/radius-skills/package.json and extensions/radius-skills/package.json both exist"
+    );
+  });
+
+  it.each([
+    ["a canvas keyword", ["radius", "canvas"], "true"],
+    ["a padded, capitalized canvas keyword", [" Canvas "], "true"],
+    ["other keywords", ["radius", "canvas-free"], "false"],
+    ["no keywords", undefined, "false"]
+  ])("reports PLUGIN_CANVAS for a manifest with %s", (_label, words, flag) => {
+    const root = writeRepository(
+      { radius: "radius" },
+      words === undefined ? {} : { keywords: { radius: words } }
+    );
+
+    expect(env(root, "--env", "radius").PLUGIN_CANVAS).toBe(flag);
   });
 
   it("treats an unset selector as the only plugin", () => {
@@ -271,6 +333,19 @@ describe("scripts/plugins.mjs", () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain(
       "needs both plugins/radius/plugin.json and extensions/radius/package.json"
+    );
+  });
+
+  it("rejects a manifest with no package.json in either layout", () => {
+    const root = writeRepository({ radius: null });
+    writeJson(join(root, "plugins", "radius", "plugin.json"), {
+      name: "radius"
+    });
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "plugins/radius/plugin.json needs a package.json in plugins/radius/ or extensions/radius/"
     );
   });
 

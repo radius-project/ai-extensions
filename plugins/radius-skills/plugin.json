@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "radius-skills",
+  "version": "0.0.0",
+  "description": "Model an application for Radius, plan it for a cloud provider, and make it deployable.",
+  "author": {
+    "name": "Radius",
+    "url": "https://github.com/radius-project"
+  },
+  "license": "Apache-2.0",
+  "repository": "https://github.com/radius-project/ai-extensions",
+  "homepage": "https://radapp.io",
+  "keywords": ["radius", "radapp", "app-modeling", "bicep"]
+}

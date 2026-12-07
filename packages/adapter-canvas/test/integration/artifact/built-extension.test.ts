@@ -154,6 +154,11 @@ function prepareBuildWorkspace(
   cpSync(join(sourceAdapter, "src"), join(workspaceAdapter, "src"), {
     recursive: true
   });
+  mkdirSync(join(workspaceRoot, "scripts"));
+  copyFileSync(
+    join(REPO_ROOT, "scripts", "plugin-stamp.mjs"),
+    join(workspaceRoot, "scripts", "plugin-stamp.mjs")
+  );
   symlinkSync(
     join(REPO_ROOT, "node_modules"),
     join(workspaceRoot, "node_modules"),
@@ -220,6 +225,7 @@ function assertCurrentArtifact(): void {
     join(REPO_ROOT, "pnpm-lock.yaml"),
     join(REPO_ROOT, "pnpm-workspace.yaml"),
     join(REPO_ROOT, "packages", "adapter-canvas", "build.mjs"),
+    join(REPO_ROOT, "scripts", "plugin-stamp.mjs"),
     join(REPO_ROOT, "packages", "adapter-canvas", "package.json"),
     join(REPO_ROOT, "packages", "adapter-shared", "package.json"),
     join(REPO_ROOT, "packages", "core", "package.json"),

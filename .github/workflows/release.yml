@@ -556,10 +556,11 @@ jobs:
           gh auth setup-git
 
           # The install branch is an ORPHAN carrying the built plugin, a
-          # canonical-path copy of the workflow assets, and a catalog that points
-          # at that same branch, so `marketplace add OWNER/REPO#<branch>`
-          # installs exactly what is published there. Naming the plugin path
-          # explicitly is what keeps anything else out of the published tree, and
+          # catalog that points at that same branch, and for a Canvas plugin a
+          # canonical-path copy of the workflow assets, so `marketplace add
+          # OWNER/REPO#<branch>` installs exactly what is published there.
+          # Naming the plugin path explicitly is what keeps anything else out
+          # of the published tree, and
           # the API refuses to return unless GitHub signed the commit and wrote
           # it without parents. Moves no ref: a retry may reuse an existing
           # branch only when its bytes match this exact tree.
@@ -571,10 +572,13 @@ jobs:
             --arg path "$PLUGIN_DIR" --arg version "$VERSION" \
             '.plugins |= map(if .name == $name then (.source.ref = $ref | .source.path = $path | .version = $version) else . end)' \
             "$catalog" >"$MANIFEST"
+          paths=(--path "$PLUGIN_DIST=$PLUGIN_DIR" --path "$MANIFEST")
+          if [ "$PLUGIN_CANVAS" = "true" ]; then
+            paths+=(--path ".github/extension")
+          fi
           built="$(node scripts/verified-git.mjs commit \
             --message "chore(release): ${PLUGIN_SOURCE_TAG} for ${SOURCE_SHA}" \
-            --path "$PLUGIN_DIST=$PLUGIN_DIR" \
-            --path "$MANIFEST" --path ".github/extension")"
+            "${paths[@]}")"
           expected_pinned_commit="$(jq -r .commit <<<"$built")"
           expected_pinned_tree="$(jq -r .tree <<<"$built")"
 

@@ -41,6 +41,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 
+import {
+  resolveSourceRef,
+  stampSourceRef,
+  stampVersion
+} from "../../scripts/plugin-stamp.mjs";
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../..");
 const yamlBrowserEntry = resolve(
@@ -115,34 +121,7 @@ const pluginAssetLoaders = {
 // build is distinguishable from a release. A local build leaves the version in
 // the source manifests alone.
 const stampedVersion = process.env.PLUGIN_VERSION?.trim();
-const SOURCE_SHA = /^[0-9a-f]{40}$/;
-// A build with no resolvable source commit cannot pin anything, so it stays
-// unstamped and every release validator rejects it.
-const DEVELOPMENT_REF = "main";
-const sourceRef = resolveSourceRef();
-
-function resolveSourceRef() {
-  const explicit = process.env.RADIUS_SOURCE_REF?.trim();
-  if (explicit) {
-    if (!SOURCE_SHA.test(explicit)) {
-      throw new Error(
-        `RADIUS_SOURCE_REF must be the full source commit SHA, got ${JSON.stringify(explicit)}.`
-      );
-    }
-    return explicit;
-  }
-  try {
-    const head = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"]
-    }).trim();
-    if (SOURCE_SHA.test(head)) return head;
-  } catch {
-    // Building outside a checkout, e.g. from a source archive or a fixture.
-  }
-  return DEVELOPMENT_REF;
-}
+const sourceRef = resolveSourceRef(repoRoot);
 
 function writeThirdPartyNotices(inputs) {
   const packages = new Map();
@@ -249,7 +228,7 @@ async function assembleDist(bundleInputs) {
   stripRepositoryScripts(distPackage);
   resolveCatalogSpecifiers(distPackage);
   stampVersion(distPackage, stampedVersion);
-  stampSourceRef(distPackage);
+  stampSourceRef(distPackage, sourceRef);
   // The manifest the host reads must advertise the version the package ships,
   // including when a rebuild runs without PLUGIN_VERSION.
   const distManifest = join(distDir, "plugin.json");
@@ -307,27 +286,6 @@ function copyExtensionAssets() {
     recursive: true,
     filter: (from) => basename(from) !== "node_modules"
   });
-}
-
-function stampVersion(manifestPath, version) {
-  if (!version) return;
-  const raw = readFileSync(manifestPath, "utf8");
-  // Non-global: only the top-level "version" key, never a dependency range.
-  const versionKey = /("version":\s*")[^"]*(")/;
-  if (!versionKey.test(raw)) {
-    throw new Error(`${manifestPath} has no "version" field to stamp.`);
-  }
-  // A no-op replace is fine: `changeset version` may already have written this
-  // exact version into the source manifest.
-  const next = raw.replace(versionKey, `$1${version}$2`);
-  if (next !== raw) writeFileSync(manifestPath, next);
-}
-
-function stampSourceRef(manifestPath) {
-  if (sourceRef === DEVELOPMENT_REF) return;
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  manifest.radiusSourceRef = sourceRef;
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
 }
 
 // The shipped manifest is read outside this workspace, where pnpm's "catalog:"

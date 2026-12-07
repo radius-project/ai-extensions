@@ -35,6 +35,30 @@
         "deploy",
         "canvas"
       ]
+    },
+    {
+      "name": "radius-skills",
+      "source": {
+        "source": "github",
+        "repo": "radius-project/ai-extensions",
+        "path": "plugins/radius-skills",
+        "ref": "radius-skills@edge"
+      },
+      "description": "Model an application for Radius, plan it for a cloud provider, and make it deployable.",
+      "author": {
+        "name": "Radius",
+        "url": "https://github.com/radius-project"
+      },
+      "version": "0.0.0",
+      "repository": "https://github.com/radius-project/ai-extensions",
+      "homepage": "https://radapp.io",
+      "license": "Apache-2.0",
+      "keywords": [
+        "radius",
+        "radapp",
+        "app-modeling",
+        "bicep"
+      ]
     }
   ]
 }

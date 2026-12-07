@@ -13,7 +13,7 @@ Edge is the rolling preview: it exists so a change can be tried the moment it la
 
 A stable release is **identified by its version** and nothing about it moves afterwards: it is frozen at `releases/<plugin>/v<version>` with its `<plugin>@<version>` tag on the same orphan commit, and the GitHub release is cut from that tag. There is no `latest` branch or tag to track.
 
-The marketplace lists one entry per plugin, and each entry's `source.ref` on `main` selects what a plain `marketplace add` installs. Today the only plugin is `radius`, pointing at `radius@edge`; after its first stable release, change that one field to that release's `radius@<version>`, and re-point it when a newer one ships. Generated edge catalogs continue to point to edge, so the switch does not retire the preview channel.
+Each marketplace catalog lists one entry per plugin, and each entry's `source.ref` on `main` selects what a plain `marketplace add` installs. The GitHub Copilot catalog, `.github/plugin/marketplace.json`, lists `radius` and `radius-skills`. Today each entry points at `<plugin>@edge`. After a plugin's first stable release, change that field to that release's `<plugin>@<version>`, and re-point it when a newer one ships. Generated edge catalogs continue to point to edge, so the switch does not retire the preview channel.
 
 Plugins release **independently**: cutting `radius` never touches another plugin's refs, and pending changesets for the others stay queued for their own release.
 

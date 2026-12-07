@@ -29,6 +29,14 @@
 //         Fails unless the tag resolves to the expected GitHub-Verified commit.
 //   node scripts/verified-git.mjs verify-artifact --branch <branch>
 //         --plugin <name> --version <version> --source <sha>
+//         Fails unless the branch is a signed orphan commit that publishes the
+//         plugin at plugins/<name>/ with a catalog pointing at it. A Canvas
+//         plugin, one whose plugin.json has the `canvas` keyword, must also
+//         publish .github/extension and an exact copy of it in its workflows/
+//         directory, and must not publish .claude-plugin/. Any other plugin
+//         must not publish .github/extension, and must publish
+//         .claude-plugin/plugin.json, alone in that directory, with the same
+//         JSON as its plugin.json without $schema.
 //   node scripts/verified-git.mjs verify-completion --plugin <name>
 //         --version <version> [--source <sha>]
 //         Fails unless the versioned orphan branch, the one release tag on its
@@ -40,7 +48,13 @@
 
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pluginRefs, repoRoot, requirePlugin } from "./plugins.mjs";
+import { isDeepStrictEqual } from "node:util";
+import {
+  claudeManifestFor,
+  pluginRefs,
+  repoRoot,
+  requirePlugin
+} from "./plugins.mjs";
 
 const SHA = /^[0-9a-f]{40}$/;
 // Refs are joined into REST URLs, so `#`, `%`, and dot segments are refused:
@@ -51,6 +65,9 @@ const PUBLISHED_PATH =
   /^(?!\/)(?!.*\/\/)(?!.*(?:^|\/)\.{1,2}(?:\/|$))[^\s\\:*?"<>|]+(?<!\/)$/;
 const MARKETPLACE = ".github/plugin/marketplace.json";
 const EXTENSION_ROOT = ".github/extension";
+// Claude Code reads a plugin's manifest from here; Copilot and Codex read the
+// root plugin.json.
+const CLAUDE_MANIFEST_DIR = ".claude-plugin";
 const REGULAR_MODES = new Set(["100644", "100755"]);
 
 // Unwind instead of exiting in place: calling process.exit() while a socket is
@@ -392,6 +409,11 @@ async function verifyArtifactState({ plugin, version, source, branch }) {
 
   const files = tree.tree.filter((entry) => entry.type !== "tree");
   for (const entry of files) {
+    if (!plugin.canvas && entry.path.startsWith(`${EXTENSION_ROOT}/`)) {
+      fail(
+        `${branch} contains ${EXTENSION_ROOT}, which only a Canvas plugin publishes: ${entry.path}`
+      );
+    }
     const allowed =
       entry.path === MARKETPLACE ||
       entry.path.startsWith(`${plugin.dir}/`) ||
@@ -414,27 +436,66 @@ async function verifyArtifactState({ plugin, version, source, branch }) {
   }
   const artifactRoot = plugin.dir;
 
-  const rootAssets = new Map(
-    files
-      .filter((entry) => entry.path.startsWith(`${EXTENSION_ROOT}/`))
-      .map((entry) => [entry.path.slice(EXTENSION_ROOT.length + 1), entry.sha])
-  );
-  const bundledRoot = `${artifactRoot}/workflows`;
-  const bundledAssets = new Map(
-    files
-      .filter((entry) => entry.path.startsWith(`${bundledRoot}/`))
-      .map((entry) => [entry.path.slice(bundledRoot.length + 1), entry.sha])
-  );
-  if (rootAssets.size === 0) {
-    fail(`${branch} does not contain ${EXTENSION_ROOT}`);
-  }
-  if (
-    rootAssets.size !== bundledAssets.size ||
-    [...rootAssets].some(([path, sha]) => bundledAssets.get(path) !== sha)
-  ) {
-    fail(
-      `${branch} does not bundle an exact copy of ${EXTENSION_ROOT} in ${bundledRoot}`
+  const claudeManifest = `${CLAUDE_MANIFEST_DIR}/plugin.json`;
+  if (plugin.canvas) {
+    if (
+      [...pluginFiles.keys()].some((path) =>
+        path.startsWith(`${CLAUDE_MANIFEST_DIR}/`)
+      )
+    ) {
+      fail(
+        `${branch} publishes ${artifactRoot}/${CLAUDE_MANIFEST_DIR}, which a Canvas plugin must not publish`
+      );
+    }
+    const rootAssets = new Map(
+      files
+        .filter((entry) => entry.path.startsWith(`${EXTENSION_ROOT}/`))
+        .map((entry) => [
+          entry.path.slice(EXTENSION_ROOT.length + 1),
+          entry.sha
+        ])
     );
+    const bundledRoot = `${artifactRoot}/workflows`;
+    const bundledAssets = new Map(
+      files
+        .filter((entry) => entry.path.startsWith(`${bundledRoot}/`))
+        .map((entry) => [entry.path.slice(bundledRoot.length + 1), entry.sha])
+    );
+    if (rootAssets.size === 0) {
+      fail(`${branch} does not contain ${EXTENSION_ROOT}`);
+    }
+    if (
+      rootAssets.size !== bundledAssets.size ||
+      [...rootAssets].some(([path, sha]) => bundledAssets.get(path) !== sha)
+    ) {
+      fail(
+        `${branch} does not bundle an exact copy of ${EXTENSION_ROOT} in ${bundledRoot}`
+      );
+    }
+  } else {
+    const claudeFiles = [...pluginFiles.keys()].filter((path) =>
+      path.startsWith(`${CLAUDE_MANIFEST_DIR}/`)
+    );
+    if (claudeFiles.length !== 1 || claudeFiles[0] !== claudeManifest) {
+      fail(
+        `${branch} must publish exactly ${artifactRoot}/${claudeManifest} in ${artifactRoot}/${CLAUDE_MANIFEST_DIR}`
+      );
+    }
+    const expected = claudeManifestFor(
+      await readJsonBlob(
+        pluginFiles.get("plugin.json"),
+        `${artifactRoot}/plugin.json`
+      )
+    );
+    const actual = await readJsonBlob(
+      pluginFiles.get(claudeManifest),
+      `${artifactRoot}/${claudeManifest}`
+    );
+    if (!isDeepStrictEqual(actual, expected)) {
+      fail(
+        `${artifactRoot}/${claudeManifest} does not equal ${artifactRoot}/plugin.json without $schema`
+      );
+    }
   }
 
   const packagePath = `${artifactRoot}/package.json`;

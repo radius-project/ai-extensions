@@ -21,6 +21,13 @@ const SCRIPTS = [
   name,
   fileURLToPath(new URL(`../../../../scripts/${name}`, import.meta.url))
 ]);
+// validate-plugin-dist.mjs imports the skill folder check from radius-skills.
+const SKILL_CHECK_MODULES = ["assemble.mjs", "layout.mjs"].map((name) => [
+  name,
+  fileURLToPath(
+    new URL(`../../../../plugins/radius-skills/${name}`, import.meta.url)
+  )
+]);
 const temporaryRepositories = [];
 const SOURCE = "a".repeat(40);
 const OTHER_SOURCE = "b".repeat(40);
@@ -74,6 +81,10 @@ function repository({
   for (const [name, source] of SCRIPTS) {
     copyFileSync(source, join(root, "scripts", name));
   }
+  mkdirSync(join(root, "plugins", "radius-skills"), { recursive: true });
+  for (const [name, source] of SKILL_CHECK_MODULES) {
+    copyFileSync(source, join(root, "plugins", "radius-skills", name));
+  }
   writeFileSync(join(root, "schema-fetch.mjs"), SCHEMA_FETCH_PRELOAD);
   configureSchemaFetch(root);
 
@@ -82,9 +93,12 @@ function repository({
     version: "1.2.0",
     scripts: { "test:artifact": "echo tested" }
   });
+  // The source manifest decides whether the plugin is a Canvas plugin, so it
+  // carries the same keywords as the built one.
   writeJson(join(plugin, "plugin.json"), {
     name: pluginName,
-    version: "1.2.0"
+    version: "1.2.0",
+    ...(manifest.keywords === undefined ? {} : { keywords: manifest.keywords })
   });
   writeFileSync(join(plugin, "README.md"), "Radius source\n");
   writeJson(join(dist, "package.json"), {
@@ -100,14 +114,23 @@ function repository({
     version: "1.2.0",
     ...manifest
   });
+  // Claude Code reads a plugin's manifest from .claude-plugin/plugin.json,
+  // which the build writes from plugin.json without $schema.
+  mkdirSync(join(dist, ".claude-plugin"));
+  writeJson(join(dist, ".claude-plugin", "plugin.json"), {
+    name: pluginName,
+    version: "1.2.0",
+    ...manifest
+  });
   writeFileSync(join(dist, "README.md"), readme);
   writeFileSync(join(dist, "LICENSE"), "Apache License\n");
   writeFileSync(join(dist, "extension.mjs"), "export {};\n");
-  mkdirSync(join(dist, "workflows"));
   return { root, dist };
 }
 
 function canvasDist(dist) {
+  rmSync(join(dist, ".claude-plugin"), { recursive: true });
+  mkdirSync(join(dist, "workflows"));
   mkdirSync(join(dist, "assets"), { recursive: true });
   writeFileSync(join(dist, "assets", "preview.png"), "png\n");
   mkdirSync(join(dist, "com.github.copilot", "extensions", "radius"), {
@@ -247,6 +270,59 @@ describe("scripts/validate-plugin-dist.mjs", () => {
     expect(result.stderr).toContain(message);
   });
 
+  it("requires a Claude Code manifest in a plugin without the canvas keyword", () => {
+    const { root, dist } = repository();
+    rmSync(join(dist, ".claude-plugin"), { recursive: true });
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      ".claude-plugin/plugin.json does not exist"
+    );
+  });
+
+  it("accepts a Claude Code manifest with other formatting and key order", () => {
+    const { root, dist } = repository({ manifest: { license: "Apache-2.0" } });
+    writeFileSync(
+      join(dist, ".claude-plugin", "plugin.json"),
+      '{"license":"Apache-2.0","version":"1.2.0","name":"radius"}'
+    );
+
+    expect(run(root)).toMatchObject({ status: 0, stdout: "radius@1.2.0" });
+  });
+
+  it.each([
+    [
+      "keeps $schema",
+      { $schema: MANIFEST_SCHEMA, name: "radius", version: "1.2.0" }
+    ],
+    ["has another version", { name: "radius", version: "1.1.0" }],
+    [
+      "adds a field",
+      { name: "radius", version: "1.2.0", description: "Radius" }
+    ]
+  ])("rejects a Claude Code manifest that %s", (_label, claudeManifest) => {
+    const { root, dist } = repository();
+    writeJson(join(dist, ".claude-plugin", "plugin.json"), claudeManifest);
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      ".claude-plugin/plugin.json must equal plugin.json without $schema"
+    );
+  });
+
+  it("rejects another file beside the Claude Code manifest", () => {
+    const { root, dist } = repository();
+    writeFileSync(join(dist, ".claude-plugin", "marketplace.json"), "{}\n");
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      ".claude-plugin must contain only plugin.json, not marketplace.json"
+    );
+  });
+
   it("requires the first-party license", () => {
     const { root, dist } = repository();
     rmSync(join(dist, "LICENSE"));
@@ -288,14 +364,77 @@ describe("scripts/validate-plugin-dist.mjs", () => {
     expect(result.stderr).toContain("--source must be a full lowercase");
   });
 
-  it("requires the extension workflow assets", () => {
+  it.each([
+    ["workflows", "workflows"],
+    ["com.github.copilot", "com.github.copilot/extensions/radius"]
+  ])("rejects %s in a plugin without the canvas keyword", (component, path) => {
     const { root, dist } = repository();
-    rmSync(join(dist, "workflows"), { recursive: true });
+    mkdirSync(join(dist, ...path.split("/")), { recursive: true });
 
     const result = run(root);
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("workflows does not exist");
+    expect(result.stderr).toContain(
+      `${component} belongs only in a plugin keyworded "canvas"`
+    );
   });
+
+  it.each([
+    [
+      "a package import",
+      'import { parse } from "yaml";\n',
+      'skills/demo: scripts/run.mjs imports "yaml", which is not a node: built-in or a relative file'
+    ],
+    [
+      "a relative import outside the skill folder",
+      'import "../../../shared/common.mjs";\n',
+      'skills/demo: scripts/run.mjs imports "../../../shared/common.mjs", which is not a file in the skill folder'
+    ]
+  ])("rejects a skill folder with %s", (_label, source, message) => {
+    const { root, dist } = repository();
+    mkdirSync(join(dist, "skills", "demo", "scripts"), { recursive: true });
+    writeFileSync(join(dist, "skills", "demo", "SKILL.md"), "# Demo\n");
+    writeFileSync(join(dist, "skills", "demo", "scripts", "run.mjs"), source);
+
+    const result = run(root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("a skill folder cannot run on its own");
+    expect(result.stderr).toContain(message);
+  });
+
+  it("accepts a skill folder whose scripts import only built-ins and its own files", () => {
+    const { root, dist } = repository();
+    const scripts = join(dist, "skills", "demo", "scripts");
+    mkdirSync(scripts, { recursive: true });
+    writeFileSync(join(dist, "skills", "demo", "SKILL.md"), "# Demo\n");
+    writeFileSync(
+      join(scripts, "run.mjs"),
+      'import { readFileSync } from "node:fs";\nimport "./common.mjs";\n'
+    );
+    writeFileSync(join(scripts, "common.mjs"), "export {};\n");
+
+    expect(run(root)).toMatchObject({ status: 0, stdout: "radius@1.2.0" });
+  });
+
+  it.each([
+    ["the dist manifest", { keywords: ["radius"] }, ["radius", "canvas"]],
+    ["the source manifest", { keywords: ["radius", "canvas"] }, ["radius"]]
+  ])(
+    "rejects a canvas keyword missing from %s",
+    (_label, manifest, sourceKeywords) => {
+      const { root } = repository({ manifest });
+      writeJson(join(root, "plugins", "radius", "plugin.json"), {
+        name: "radius",
+        version: "1.2.0",
+        keywords: sourceKeywords
+      });
+
+      const result = run(root);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        'the "canvas" keyword, but plugins/radius/plugin.json'
+      );
+    }
+  );
 
   it.each([
     [
@@ -520,6 +659,30 @@ describe("scripts/validate-plugin-dist.mjs", () => {
 
       expect(result.status).toBe(1);
       expect(result.stderr).toContain(message);
+    });
+
+    it("rejects a Claude Code manifest directory", () => {
+      const { root, dist } = canvasRepository();
+      mkdirSync(join(dist, ".claude-plugin"));
+      writeJson(join(dist, ".claude-plugin", "plugin.json"), {
+        name: "radius",
+        version: "1.2.0"
+      });
+
+      const result = run(root);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain(
+        '.claude-plugin belongs only in a plugin without the "canvas" keyword'
+      );
+    });
+
+    it("requires the extension workflow assets", () => {
+      const { root, dist } = canvasRepository();
+      rmSync(join(dist, "workflows"), { recursive: true });
+
+      const result = run(root);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("workflows does not exist");
     });
 
     it("requires package.json to load the canonical canvas entry point", () => {

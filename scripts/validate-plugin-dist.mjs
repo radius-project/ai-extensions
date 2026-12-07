@@ -1,13 +1,31 @@
 // Validates the generic artifact contract every plugin must satisfy before its
 // dist can be attested, tagged, or pushed.
 //
+// A Canvas plugin, one whose manifest has the `canvas` keyword, must also ship
+// its logo, its canvas entry point, and the `workflows/` copy of
+// .github/extension, and must not ship `.claude-plugin/`. Any other plugin
+// must ship neither `workflows/` nor `com.github.copilot/`, and must ship
+// `.claude-plugin/plugin.json`, and nothing else in `.claude-plugin/`, because
+// Claude Code reads its manifest from there. It must hold the same JSON as
+// `plugin.json` without `$schema`. Every skill folder under
+// `skills/` must run on its own, by the same rules that the radius-skills
+// build applies.
+//
 // Usage:
 //   node scripts/validate-plugin-dist.mjs --plugin <name>
 //     [--version <semver>] [--source <full-sha>]
 
 import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
-import { repoRoot, requirePlugin } from "./plugins.mjs";
+import { isDeepStrictEqual } from "node:util";
+// Uses only Node built-ins, so it also runs in publish jobs with no install.
+import { checkSkillFolder } from "../plugins/radius-skills/assemble.mjs";
+import {
+  claudeManifestFor,
+  isCanvasManifest,
+  repoRoot,
+  requirePlugin
+} from "./plugins.mjs";
 
 const SEMVER =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
@@ -38,6 +56,7 @@ const COPILOT_CLIENT_NAMESPACE = "com.github.copilot";
 // The Agent Skills spec limit that Awesome Copilot's listing gate enforces,
 // counted the way its linter does: the number of "\n"-separated segments.
 const MAX_SKILL_FILE_LINES = 500;
+const CLAUDE_MANIFEST = ".claude-plugin/plugin.json";
 
 class Failure extends Error {}
 
@@ -218,15 +237,6 @@ function isReverseDomainNamespace(namespace) {
   return labels.length >= 2 && labels.every((label) => DNS_LABEL.test(label));
 }
 
-function isCanvasPlugin(manifest) {
-  return (
-    Array.isArray(manifest.keywords) &&
-    manifest.keywords.some(
-      (keyword) => String(keyword).trim().toLowerCase() === CANVAS_KEYWORD
-    )
-  );
-}
-
 function requireCanvasContract(dist, manifest, packageJson, pluginName) {
   const logo = manifest.extensions?.[COPILOT_CLIENT_NAMESPACE]?.logo;
   if (logo !== CANVAS_LOGO) {
@@ -289,6 +299,46 @@ function requireSkillFileLengths(dist) {
   }
 }
 
+function rejectComponent(root, component, owner) {
+  if (lstatSync(resolve(root, component), { throwIfNoEntry: false })) {
+    fail(`${component} belongs only in ${owner}`);
+  }
+}
+
+function requireClaudeManifest(root, manifest) {
+  requirePath(root, CLAUDE_MANIFEST, CLAUDE_MANIFEST, "file");
+  const others = readdirSync(resolve(root, ".claude-plugin")).filter(
+    (name) => name !== "plugin.json"
+  );
+  if (others.length > 0) {
+    fail(
+      `.claude-plugin must contain only plugin.json, not ${others.join(", ")}`
+    );
+  }
+  if (
+    !isDeepStrictEqual(
+      readJson(resolve(root, CLAUDE_MANIFEST), CLAUDE_MANIFEST),
+      claudeManifestFor(manifest)
+    )
+  ) {
+    fail(`${CLAUDE_MANIFEST} must equal plugin.json without $schema`);
+  }
+}
+
+function requireSelfContainedSkills(root) {
+  const skills = resolve(root, "skills");
+  const problems = readdirSync(skills, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .flatMap((entry) =>
+      checkSkillFolder(resolve(skills, entry.name)).map(
+        (problem) => `skills/${entry.name}: ${problem}`
+      )
+    );
+  if (problems.length > 0) {
+    fail(`a skill folder cannot run on its own:\n- ${problems.join("\n- ")}`);
+  }
+}
+
 function rejectSymlinks(directory, root = directory) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = resolve(directory, entry.name);
@@ -326,9 +376,16 @@ async function main() {
       `Agent Plugins schema uses an unsupported keyword: ${unsupportedSchemaKeyword}`
     );
   }
-  const canvas = isJsonObject(manifest) && isCanvasPlugin(manifest);
+  const canvas = isJsonObject(manifest) && isCanvasManifest(manifest);
   const manifestError = validateSchema(manifest, manifestSchema, "plugin.json");
   if (manifestError !== undefined) fail(manifestError);
+  // The publish workflows read the Canvas decision from the source manifest,
+  // so the built manifest must agree with it.
+  if (canvas !== plugin.canvas) {
+    fail(
+      `dist plugin.json ${canvas ? "has" : "lacks"} the "${CANVAS_KEYWORD}" keyword, but ${plugin.manifestFile} ${plugin.canvas ? "has" : "lacks"} it`
+    );
+  }
   if (canvas) requireCanvasContract(dist, manifest, packageJson, plugin.name);
 
   if (packageJson.name !== plugin.name || manifest.name !== plugin.name) {
@@ -375,7 +432,23 @@ async function main() {
   if (statSync(resolve(dist, "LICENSE")).size === 0) {
     fail("LICENSE must not be empty");
   }
-  requirePath(dist, "workflows", "workflows", "directory");
+  if (canvas) {
+    requirePath(dist, "workflows", "workflows", "directory");
+    rejectComponent(
+      dist,
+      ".claude-plugin",
+      `a plugin without the "${CANVAS_KEYWORD}" keyword`
+    );
+  } else {
+    for (const component of ["workflows", COPILOT_CLIENT_NAMESPACE]) {
+      rejectComponent(
+        dist,
+        component,
+        `a plugin keyworded "${CANVAS_KEYWORD}"`
+      );
+    }
+    requireClaudeManifest(dist, manifest);
+  }
   // Fixed component location: clients discover skills from here, not from a
   // manifest path.
   requirePath(dist, "skills", "skills", "directory");
@@ -386,6 +459,7 @@ async function main() {
   rejectSymlinks(dist);
   // After the symlink check, so a skill file cannot be read from outside the dist.
   requireSkillFileLengths(dist);
+  requireSelfContainedSkills(dist);
   console.log(`${plugin.name}@${packageJson.version}`);
 }
 

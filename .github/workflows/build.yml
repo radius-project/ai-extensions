@@ -144,6 +144,66 @@ jobs:
       - name: Run Windows artifact integration tests
         run: pnpm run test:integration:artifact
 
+      # The root build above also builds .artifacts/radius-skills.
+      - name: Run radius-skills artifact tests on Windows
+        run: pnpm --filter radius-skills run test:artifact
+
+  # Claude Code reads radius-skills' .claude-plugin/plugin.json. This job runs
+  # a third-party CLI, so it holds no secrets and uploads nothing. It builds the plugin it checks
+  # instead of sharing a workspace with the job that builds the release
+  # artifact.
+  claude-plugin-validation:
+    name: Claude Code plugin validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      # The radius-skills build uses only Node built-ins, so it needs no
+      # workspace install.
+      - name: Build the radius-skills plugin
+        run: node plugins/radius-skills/build.mjs
+
+      # The native Linux build of Claude Code, pinned to one version and to the
+      # sha512 integrity that npm publishes for it. A plain download runs no
+      # package lifecycle scripts and resolves no other packages.
+      - name: Install Claude Code
+        env:
+          CLAUDE_CODE_VERSION: 2.1.332
+          CLAUDE_CODE_INTEGRITY: sha512-f4JWhzwYutJIHScC7/dYOPX6s28tt7ZADhsOi8zwOHq5fFPEuUeChh2NMfinSg0GrUckYxaeebC4h0DqiKzLcw==
+        run: |
+          set -euo pipefail
+          tarball="$RUNNER_TEMP/claude-code.tgz"
+          curl -fsSL -o "$tarball" \
+            "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-${CLAUDE_CODE_VERSION}.tgz"
+          integrity="sha512-$(openssl dgst -sha512 -binary "$tarball" | openssl base64 -A)"
+          if [ "$integrity" != "$CLAUDE_CODE_INTEGRITY" ]; then
+            echo "::error::The Claude Code download has integrity $integrity, not $CLAUDE_CODE_INTEGRITY."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/claude-code"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/claude-code"
+
+      # In a plugin directory, Claude Code validates .claude-plugin/plugin.json,
+      # which the build writes from the root plugin.json without $schema, and
+      # the SKILL.md files of the skills it finds.
+      - name: Validate the radius-skills plugin
+        run: |
+          set -euo pipefail
+          claude="$RUNNER_TEMP/claude-code/package/claude"
+          "$claude" plugin validate --strict .artifacts/radius-skills
+
   canvas-chromium:
     name: Canvas Chromium (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
@@ -290,6 +350,7 @@ jobs:
       - plugin-matrix
       - static-checks
       - windows-process-integration
+      - claude-plugin-validation
       - canvas-chromium
       - node-tests
       - build-gate
@@ -436,11 +497,14 @@ jobs:
           pnpm sbom --sbom-format spdx --sbom-type application
           --filter "$PLUGIN_NAME" --out "$RUNNER_TEMP/$PLUGIN_SBOM"
 
+      # Hidden files are included because the radius-skills dist ships
+      # .claude-plugin/plugin.json, which the publish and release jobs require.
       - name: Upload plugin dist artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ env.PLUGIN_ARTIFACT }}
           path: ${{ env.PLUGIN_DIST }}
+          include-hidden-files: true
           if-no-files-found: error
 
       # Kept out of the dist artifact: that tree is published verbatim as the

@@ -4,8 +4,8 @@ name: Publish
 
 # Publishes every plugin in this monorepo to its own generated
 # `releases/<plugin>/edge` branch so installs get the whole plugin — skills,
-# plugin.json, and the compiled canvas bundle — without committing the
-# git-ignored build output to main.
+# plugin.json, and for a Canvas plugin the compiled canvas bundle — without
+# committing the git-ignored build output to main.
 #
 # The plugin list comes from `scripts/plugins.mjs`, which discovers every
 # directory under `plugins/`, so adding a plugin needs no change here. Each one
@@ -14,10 +14,10 @@ name: Publish
 # The build itself is not repeated: this reuses build.yml (same checks, same
 # artifact) and downloads its `plugin-dist-<plugin>` output. On every push to
 # main it force-recreates the channel branch as an ORPHAN holding that plugin's
-# dist, the complete `.github/extension/` asset tree, and the marketplace
-# catalog — one root commit, no monorepo source or history — then moves the
-# branch and `<plugin>@edge` tag onto it. A stale
-# manual rerun is skipped when a newer main commit is already published.
+# dist, the marketplace catalog, and for a Canvas plugin (PLUGIN_CANVAS=true)
+# the complete `.github/extension/` asset tree — one root commit, no monorepo
+# source or history — then moves the branch and `<plugin>@edge` tag onto it. A
+# stale manual rerun is skipped when a newer main commit is already published.
 #
 # Before the first push the bundle gets signed build provenance and an SBOM
 # attestation. build.yml produced both the dist and its native `pnpm sbom`
@@ -272,13 +272,17 @@ jobs:
             --set "$VERSION" --plugin "$PLUGIN_NAME" --channel edge
 
           # The channel branch is an ORPHAN carrying the built plugin, its
-          # catalog and a canonical-path copy of the workflow assets: no source,
-          # no history, one root commit per publish. Generated external `uses:`
-          # refs pin the source commit recorded in the commit message.
+          # catalog and, for a Canvas plugin, a canonical-path copy of the
+          # workflow assets: no source, no history, one root commit per
+          # publish. Generated external `uses:` refs pin the source commit
+          # recorded in the commit message.
+          paths=(--path "$PLUGIN_DIST=$PLUGIN_DIR" --path "$MANIFEST")
+          if [ "$PLUGIN_CANVAS" = "true" ]; then
+            paths+=(--path ".github/extension")
+          fi
           commit="$(node scripts/verified-git.mjs commit \
             --message "chore(release): publish ${PLUGIN_NAME}@${VERSION} for ${GITHUB_SHA}" \
-            --path "$PLUGIN_DIST=$PLUGIN_DIR" \
-            --path "$MANIFEST" --path ".github/extension" | jq -r .commit)"
+            "${paths[@]}" | jq -r .commit)"
 
           # Both names resolve to that one verified commit. They can no longer
           # move in a single atomic push, so the branch every install reads
