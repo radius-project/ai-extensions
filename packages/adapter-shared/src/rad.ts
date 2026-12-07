@@ -38,6 +38,7 @@ import {
   filterGraphVisualizationResources,
   projectSafeApplicationGraph
 } from "@radius-project/core";
+import { RADIUS_BICEP_EXPERIMENTAL_FEATURES } from "@radius-project/core/modeling";
 import {
   isRadProcessExitUnconfirmed,
   killChildTree,
@@ -240,12 +241,9 @@ export function managedBicepEnv(
   return processManagedBicepEnv(env, bicepPath);
 }
 
-// The Bicep settings a Radius compile needs regardless of which extension tag is
-// selected. `extensibility` gates the keyword; `ociEnabled` enables OCI pulls.
-export const RADIUS_BICEP_EXPERIMENTAL_FEATURES: Readonly<{
-  extensibility: boolean;
-  ociEnabled: boolean;
-}> = Object.freeze({ extensibility: true, ociEnabled: true });
+// The Bicep settings a Radius compile needs; the Radius modeling skills write
+// the same ones.
+export { RADIUS_BICEP_EXPERIMENTAL_FEATURES };
 export const MODELED_APP_GRAPH_FLAGS: readonly string[] = Object.freeze([
   "--include-icons"
 ]);

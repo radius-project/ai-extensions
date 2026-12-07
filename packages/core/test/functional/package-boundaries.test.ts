@@ -11,7 +11,7 @@
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { readdir, readFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, posix, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SRC_DIR = join(
@@ -207,11 +207,21 @@ describe("core package boundary", () => {
     expect(offenders).toEqual([]);
   });
 
+  // modeling/radius-rules.mjs is the one plain-JavaScript module in core. The
+  // Radius modeling skills run a copy of it on Node.js 18 from a folder with no
+  // package.json, which needs the .mjs extension. Its types are in
+  // radius-rules.d.mts.
+  const SHARED_SKILL_MODULE = "modeling/radius-rules.mjs";
+
   it("resolves every relative import with an explicit .js specifier", () => {
     const offenders = sourceFiles.flatMap((file) =>
       file.specifiers
         .filter(
-          (specifier) => specifier.startsWith(".") && !specifier.endsWith(".js")
+          (specifier) =>
+            specifier.startsWith(".") &&
+            !specifier.endsWith(".js") &&
+            posix.join(posix.dirname(file.path), specifier) !==
+              SHARED_SKILL_MODULE
         )
         .map((specifier) => `${file.path} -> ${specifier}`)
     );

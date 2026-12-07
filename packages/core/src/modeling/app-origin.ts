@@ -19,7 +19,7 @@
 // unverified, which this module reports so the caller can route it back through
 // the skill instead of rendering a possibly-broken model.
 
-import { compareRadiusVersions } from "./radius-version.js";
+import { compareRadiusVersions } from "./radius-rules.mjs";
 
 // Repo-relative location of the origin record, next to the model it describes.
 export const APP_ORIGIN_REPO_PATH = ".radius/app.origin.json";
@@ -136,19 +136,7 @@ function optionalString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-// Line endings and trailing whitespace are checkout artifacts (a CRLF clone of
-// an LF-committed model is not a hand edit), so they are normalized away before
-// hashing. Everything else is significant.
-//
-// The hash itself is NOT computed here. This package is compiled into the
-// browser bundle through its barrel, so it cannot import `node:crypto`; the
-// caller injects a hasher built on whatever primitive its runtime provides.
-export function normalizeAppBicep(content: string): string {
-  return content
-    .replace(/\r\n/gu, "\n")
-    .replace(/[ \t]+$/gmu, "")
-    .trimEnd();
-}
+export { normalizeAppBicep } from "./radius-rules.mjs";
 
 // Parses an origin record, returning null for anything this module cannot trust:
 // malformed JSON, a non-object, or a missing/blank `generatedAt`,

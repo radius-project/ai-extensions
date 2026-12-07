@@ -26,7 +26,7 @@ import {
   radiusExtensionRefForRelease,
   radiusVersionFromExtensionRef
 } from "../../../../../packages/adapter-shared/src/rad-release.ts";
-import { compareRadiusVersions } from "../../../../../packages/core/src/modeling/radius-version.ts";
+import { compareRadiusVersions } from "../../../../../packages/core/src/modeling/radius-rules.mjs";
 import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";

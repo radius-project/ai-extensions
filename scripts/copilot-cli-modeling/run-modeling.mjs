@@ -13,6 +13,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { parseArgs } from "node:util";
 
+import { hashAppBicepWith } from "../../packages/core/src/modeling/radius-rules.mjs";
 import { isMainModule } from "../module-entry.mjs";
 import {
   PLUGIN_NAME,
@@ -161,17 +162,11 @@ export function cliVersionOf(output) {
 }
 
 /**
- * The `appBicepHash` that the skill's `write-app-origin.mjs` records: the
- * SHA-256 of the model with CRLF, trailing blanks, and the final newlines
- * removed.
+ * The `appBicepHash` that the skills record: the SHA-256 of the model after
+ * the normalization that the skills and Radius Canvas share.
  */
 function appBicepHash(appBicep) {
-  const normalized = appBicep
-    .replace(/\r\n/gu, "\n")
-    .replace(/[ \t]+$/gmu, "")
-    .trimEnd();
-
-  return `sha256:${createHash("sha256").update(normalized, "utf8").digest("hex")}`;
+  return hashAppBicepWith(createHash, appBicep);
 }
 
 /**

@@ -21,6 +21,19 @@ export type {
   AppModelFreshnessStatus,
   AppOrigin
 } from "./app-origin.js";
+export {
+  MANAGED_TOOLS_DIR,
+  RADIUS_BICEP_EXPERIMENTAL_FEATURES,
+  RADIUS_EXTENSION_REGISTRY,
+  RADIUS_GHCR_EXTENSION_REGISTRY,
+  bicepRestoresFromGhcr,
+  compareRadiusVersions,
+  hashAppBicepWith,
+  isRadiusEdgeRelease,
+  isRadiusPullRequestRelease,
+  radiusExtensionRefForRelease,
+  radiusVersionFromExtensionRef
+} from "./radius-rules.mjs";
 
 export {
   CONCURRENT_EDIT_MESSAGE,
