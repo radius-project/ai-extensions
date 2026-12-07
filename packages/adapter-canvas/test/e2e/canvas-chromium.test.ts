@@ -2398,29 +2398,30 @@ test.describe("Radius Canvas in Chromium", () => {
         )
       };
       for (const [file, content] of Object.entries(workflows)) {
+        const bytes = Buffer.from(content);
+        const sha = createHash("sha1")
+          .update(`blob ${bytes.length}\0`)
+          .update(bytes)
+          .digest("hex");
+        const endpoint = `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
         for (const branch of ["main", WORKTREE_BRANCH]) {
           scenario.commands.unshift(
             command(
-              [
-                "api",
-                `/repos/${REPOSITORY}/contents/.github/workflows/${file}?ref=${branch}`
-              ],
+              ["api", `${endpoint}?ref=${branch}`],
               JSON.stringify({
-                content: Buffer.from(content).toString("base64"),
+                sha,
+                content: bytes.toString("base64"),
                 encoding: "base64",
-                size: Buffer.byteLength(content)
+                size: bytes.length
               })
-            ),
-            command(
-              [
-                "api",
-                `/repos/${REPOSITORY}/contents/.github/workflows/${file}?ref=${encodeURIComponent(branch)}`,
-                "--jq",
-                ".sha"
-              ],
-              "fixture-workflow-sha\n"
             )
           );
+          // The publication guard encodes the ref; the sync writer uses it raw.
+          for (const ref of new Set([branch, encodeURIComponent(branch)])) {
+            scenario.commands.unshift(
+              command(["api", `${endpoint}?ref=${ref}`, "--jq", ".sha"], sha)
+            );
+          }
         }
       }
       await canvas.setScenario(scenario);
