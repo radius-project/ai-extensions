@@ -22,7 +22,7 @@ const prepared: AzureEnvironmentDeleteDispatch = {
   target,
   workflow,
   sentAt,
-  correlationId: "env-delete-example",
+  correlationId: "env-delete-01234567-89ab-4cde-8f01-23456789abcd",
   state: "prepared"
 };
 const run = {
@@ -33,13 +33,21 @@ const run = {
   run_attempt: 1,
   head_sha: workflow.revision,
   head_branch: workflow.ref,
-  display_title: "Radius - Delete Environment Dev env-delete-example",
+  display_title: `Radius - Delete Environment Dev ${prepared.correlationId}`,
   repository: { id: target.repoId },
   actor: { login: target.login },
   created_at: "2026-01-01T12:00:00Z",
   status: "completed",
   conclusion: "success"
 };
+
+function runFor(evidence: AzureEnvironmentDeleteDispatch | null) {
+  if (!evidence) throw new Error("Expected a dispatch record before observing");
+  return {
+    ...run,
+    display_title: `Radius - Delete Environment Dev ${evidence.correlationId}`
+  };
+}
 const guardBlockedJobs = [
   {
     name: "Azure / Delete with Radius",
@@ -58,8 +66,9 @@ function setup() {
   let saved: AzureEnvironmentDeleteDispatch | null = null;
   const ports = {
     readGitHub: vi.fn(async (path: string): Promise<unknown> => {
-      if (path.endsWith("/runs/55")) return run;
-      if (path.includes("/44/runs?")) return { workflow_runs: [run] };
+      if (path.endsWith("/runs/55")) return runFor(saved ?? prepared);
+      if (path.includes("/44/runs?"))
+        return { workflow_runs: [runFor(saved ?? prepared)] };
       throw new Error(`Unexpected read: ${path}`);
     }),
     send: vi.fn<AzureEnvironmentDeleteDispatchPorts["send"]>(async () => ({
@@ -89,7 +98,6 @@ function setup() {
       saved = structuredClone(record);
     }),
     now: () => now,
-    id: () => "example",
     sleep: async (ms: number) => {
       now += ms;
     },
@@ -102,13 +110,16 @@ describe("Azure environment delete dispatch", () => {
   it("saves bound intent before sending, uses the Azure provider pin, then saves the receipt before reading", async () => {
     const { ports, saved } = setup();
     ports.send.mockImplementationOnce(async (_args, options) => {
-      expect(saved()).toEqual(prepared);
+      expect(saved()).toMatchObject({
+        ...prepared,
+        correlationId: expect.stringMatching(/^env-delete-[0-9a-f-]{36}$/u)
+      });
       expect(JSON.parse(options.stdin)).toEqual({
         ref: "main",
         return_run_details: true,
         inputs: {
           environment: "Dev",
-          correlation_id: "env-delete-example",
+          correlation_id: saved()?.correlationId,
           expected_provider: "azure"
         }
       });
@@ -119,8 +130,8 @@ describe("Azure environment delete dispatch", () => {
       };
     });
     ports.readGitHub.mockImplementationOnce(async () => {
-      expect(saved()).toEqual({ ...prepared, state: "received", runId: 55 });
-      return run;
+      expect(saved()).toMatchObject({ state: "received", runId: 55 });
+      return runFor(saved());
     });
 
     expect(
@@ -155,12 +166,12 @@ describe("Azure environment delete dispatch", () => {
     expect(
       await runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
     ).toMatchObject({ outcome: "failed" });
-    expect(saved()).toEqual(prepared);
+    expect(saved()).toMatchObject({ state: "prepared" });
 
     expect(
       await runAzureEnvironmentDeleteDispatch(target, saved(), ports, 0)
     ).toEqual({ outcome: "deleted" });
-    expect(saved()).toEqual({ ...prepared, state: "received", runId: 55 });
+    expect(saved()).toMatchObject({ state: "received", runId: 55 });
     expect(ports.send).toHaveBeenCalledOnce();
   });
 
@@ -177,7 +188,7 @@ describe("Azure environment delete dispatch", () => {
     await expect(
       runAzureEnvironmentDeleteDispatch(target, null, ports)
     ).rejects.toThrow("Disk unavailable");
-    expect(saved()).toEqual(prepared);
+    expect(saved()).toMatchObject({ state: "prepared" });
     expect(
       await runAzureEnvironmentDeleteDispatch(target, saved(), ports, 0)
     ).toEqual({ outcome: "deleted" });
@@ -192,22 +203,15 @@ describe("Azure environment delete dispatch", () => {
       stdout: "HTTP/2 403\r\n\r\n"
     });
     expect(
-      await runAzureEnvironmentDeleteDispatch(
-        target,
-        null,
-        { ...ports, id: () => "denied" },
-        0
-      )
+      await runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
     ).toMatchObject({ outcome: "failed" });
-    expect(saved()).toEqual({
-      ...prepared,
-      state: "rejected",
-      correlationId: "env-delete-denied"
-    });
+    expect(saved()).toMatchObject({ state: "rejected" });
+    const rejected = saved();
     expect(ports.readGitHub).not.toHaveBeenCalled();
     expect(
       await runAzureEnvironmentDeleteDispatch(target, saved(), ports, 0)
     ).toEqual({ outcome: "deleted" });
+    expect(saved()?.correlationId).not.toBe(rejected?.correlationId);
     expect(ports.send).toHaveBeenCalledTimes(2);
   });
 
@@ -224,7 +228,7 @@ describe("Azure environment delete dispatch", () => {
     { display_title: "other" },
     { repository: { id: 999 } },
     { actor: { login: "someone-else" } },
-    { created_at: "2026-01-01T11:59:54Z" }
+    { created_at: "invalid timestamp" }
   ])("does not converge or resend a saved receipt with %j", async (change) => {
     const { ports } = setup();
     ports.readGitHub.mockResolvedValue({ ...run, ...change });
@@ -238,6 +242,56 @@ describe("Azure environment delete dispatch", () => {
     ).toMatchObject({ outcome: "failed" });
     expect(ports.send).not.toHaveBeenCalled();
     expect(ports.save).not.toHaveBeenCalled();
+  });
+
+  it.each(["receipt", "lost reply"] as const)(
+    "confirms the exact run despite clock skew after a %s",
+    async (mode) => {
+      const { ports, saved } = setup();
+      const skewedRun = () => ({
+        ...runFor(saved()),
+        created_at: "2026-01-01T11:55:00Z"
+      });
+      if (mode === "lost reply") {
+        ports.send.mockRejectedValueOnce(new Error("Lost response"));
+        ports.readGitHub.mockImplementationOnce(async () => ({
+          workflow_runs: [
+            { ...skewedRun(), id: 56, display_title: "Other run" },
+            skewedRun()
+          ]
+        }));
+      }
+      ports.readGitHub.mockImplementationOnce(async () => skewedRun());
+      expect(
+        await runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
+      ).toEqual({ outcome: "deleted" });
+      expect(saved()).toMatchObject({ state: "received", runId: 55 });
+      expect(ports.send).toHaveBeenCalledOnce();
+    }
+  );
+
+  it("stops on a malformed reconciliation response without resending", async () => {
+    const { ports } = setup();
+    ports.readGitHub.mockResolvedValueOnce({ workflow_runs: null });
+    await expect(
+      runAzureEnvironmentDeleteDispatch(target, prepared, ports, 0)
+    ).rejects.toThrow("invalid environment delete run evidence");
+    expect(ports.send).not.toHaveBeenCalled();
+    expect(ports.save).not.toHaveBeenCalled();
+  });
+
+  it("refuses to send if the correlated run title exceeds GitHub's limit", async () => {
+    const { ports } = setup();
+    await expect(
+      runAzureEnvironmentDeleteDispatch(
+        { ...target, environment: "e".repeat(256) },
+        null,
+        ports,
+        0
+      )
+    ).rejects.toThrow("Could not bind");
+    expect(ports.save).not.toHaveBeenCalled();
+    expect(ports.send).not.toHaveBeenCalled();
   });
 
   it("refuses ambiguity even if both candidate runs match the dispatch", async () => {
@@ -273,22 +327,39 @@ describe("Azure environment delete dispatch", () => {
     ports.readGitHub.mockResolvedValueOnce({ ...run, conclusion: "failure" });
     ports.readProviderJobs.mockResolvedValueOnce(guardBlockedJobs);
     ports.send.mockImplementationOnce(async (_args, options) => {
+      expect(saved()).toMatchObject({ state: "prepared" });
       expect(JSON.parse(options.stdin).inputs.correlation_id).toBe(
-        "env-delete-fresh"
+        saved()?.correlationId
       );
-      expect(saved()).toMatchObject({
-        state: "prepared",
-        correlationId: "env-delete-fresh"
-      });
+      expect(saved()?.correlationId).not.toBe(blocked.correlationId);
       return { code: 1, stdout: "HTTP/2 403\r\n\r\n", stderr: "" };
     });
-    await runAzureEnvironmentDeleteDispatch(
-      target,
-      blocked,
-      { ...ports, id: () => "fresh" },
-      0
-    );
+    await runAzureEnvironmentDeleteDispatch(target, blocked, ports, 0);
     expect(ports.send).toHaveBeenCalledOnce();
+  });
+
+  it("does not adopt an earlier attempt after the retry reply is lost", async () => {
+    const { ports, saved } = setup();
+    ports.send.mockRejectedValueOnce(new Error("Lost response"));
+    ports.readGitHub.mockImplementation(async (path) => {
+      if (path.includes("/44/runs?")) return { workflow_runs: [run] };
+      if (path.endsWith("/runs/55")) return run;
+      throw new Error(`Unexpected read: ${path}`);
+    });
+
+    expect(
+      await runAzureEnvironmentDeleteDispatch(
+        target,
+        { ...prepared, state: "rejected" },
+        ports,
+        1
+      )
+    ).toMatchObject({ outcome: "failed" });
+    expect(ports.send).toHaveBeenCalledOnce();
+    expect(ports.save).toHaveBeenCalledOnce();
+    expect(saved()).toMatchObject({ state: "prepared" });
+    expect(saved()?.correlationId).not.toBe(prepared.correlationId);
+    expect(ports.readProviderJobs).not.toHaveBeenCalled();
   });
 
   it.each([{ run_attempt: 2 }, { status: "queued", conclusion: null }])(
@@ -357,7 +428,7 @@ describe("Azure environment delete dispatch", () => {
       runAzureEnvironmentDeleteDispatch(target, null, ports, 0)
     ).rejects.toThrow("Lost owner");
     expect(spawn).not.toHaveBeenCalled();
-    expect(saved()).toEqual(prepared);
+    expect(saved()).toMatchObject({ state: "prepared" });
   });
 
   it("does not authorize cloud completion if ownership changes during final revalidation", async () => {
@@ -454,6 +525,7 @@ describe("Azure environment delete dispatch", () => {
     null,
     {},
     { ...prepared, target: { ...target, repoId: 0 } },
+    { ...prepared, correlationId: "env-delete-predictable" },
     { ...prepared, state: "received" },
     { ...prepared, runId: 55 }
   ])("rejects incomplete persisted evidence %j", (value) => {

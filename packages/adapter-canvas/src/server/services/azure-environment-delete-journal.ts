@@ -95,7 +95,7 @@ export async function runBoundAzureEnvironmentDeletion(
     };
     ownership: Pick<
       AzureEnvironmentDeleteDispatchPorts,
-      "assertOwner" | "now" | "id" | "sleep"
+      "assertOwner" | "now" | "sleep"
     >;
   }
 ): Promise<void> {
@@ -153,7 +153,6 @@ export async function runBoundAzureEnvironmentDeletion(
         ...binding,
         assertOwner: () => ownership.assertOwner(),
         now: () => ownership.now(),
-        id: () => ownership.id(),
         sleep: (ms) => ownership.sleep(ms),
         persist: () => runner.persist(),
         heartbeat

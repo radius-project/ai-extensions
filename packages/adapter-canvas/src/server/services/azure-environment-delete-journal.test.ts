@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { readAzureEnvironmentDeleteDispatch } from "@radius-project/adapter-shared";
 import { DELETE_ENV_GUARD_STEP_NAME } from "@radius-project/core";
 import {
   applyDeletionRetry,
@@ -65,7 +66,6 @@ function fixture() {
     assertOwner: vi.fn(() => {}),
     readProviderJobs: vi.fn(async () => []),
     now: () => 1000,
-    id: () => "example",
     sleep: vi.fn(async () => {
       throw new Error("Unexpected sleep");
     }),
@@ -195,119 +195,221 @@ describe("Canvas Azure environment delete journal", () => {
         target,
         workflow,
         sentAt: 1000,
-        correlationId: "env-delete-example"
+        correlationId: "env-delete-01234567-89ab-4cde-8f01-23456789abcd"
       };
     return op;
   }
 
   describe("selected Canvas Azure teardown", () => {
-    it("resumes a known cloud run and checks the bound target before each remaining stage", async () => {
-      const op = packageRetry();
-      for (const stage of op.stages) stage.state = "pending";
-      const ports = boundFixture();
-      const trace: string[] = [];
-      ports.github.readGitHub.mockImplementation(async (path) => {
-        if (path === "/repos/octo/project") {
-          return { id: target.repoId, full_name: target.repo };
-        }
-        if (path.endsWith("/environments/dev")) {
-          return { id: target.environmentId, name: target.environment };
-        }
-        if (path.endsWith("/variables?per_page=100")) {
-          return {
-            total_count: 2,
-            variables: [
-              { name: "AZURE_CLIENT_ID", value: target.clientId },
-              { name: "AZURE_TENANT_ID", value: target.tenantId }
-            ]
-          };
-        }
-        if (path.endsWith("/actions/runs/55")) {
-          return {
-            id: 55,
-            repository: { id: target.repoId },
-            actor: { login: target.login },
-            path: ".github/workflows/delete-environment.yml",
-            workflow_id: workflow.id,
-            event: "workflow_dispatch",
-            head_sha: workflow.revision,
-            head_branch: workflow.ref,
-            display_title: "Radius - Delete Environment dev env-delete-example",
-            created_at: new Date(1000).toISOString(),
-            run_attempt: 1,
-            status: "completed",
-            conclusion: "success"
-          };
-        }
-        throw new Error(`Unexpected read: ${path}`);
-      });
-      await runBoundAzureEnvironmentDeletion(op, {
-        ...ports,
-        github: {
-          ...ports.github,
-          readAzureTenant: async () => target.tenantId,
-          hasActiveDeployment: async () => false,
-          readProviderJobs: async () => {
-            trace.push("cloud");
-            return [
+    it.each(["fresh", "resumed"] as const)(
+      "checks the bound target and teardown order for a %s cloud run",
+      async (mode) => {
+        const op = mode === "fresh" ? operation() : packageRetry();
+        for (const stage of op.stages) stage.state = "pending";
+        const ports = boundFixture();
+        const trace: string[] = [];
+        let queued = mode === "fresh";
+        let now = 1000;
+        const templates: Record<string, string> = {
+          "delete-environment.yml": "dispatcher",
+          "delete-environment-azure.yml": "provider"
+        };
+        const credential = {
+          id: "credential-id",
+          name: "github-octo-project-dev-mutable",
+          subject: "",
+          issuer: "https://token.actions.githubusercontent.com",
+          audiences: ["api://AzureADTokenExchange"]
+        };
+        ports.github.readGitHub.mockImplementation(async (path) => {
+          if (path === "/repos/octo/project") {
+            return { id: target.repoId, full_name: target.repo };
+          }
+          if (path.endsWith("/environments/dev")) {
+            return { id: target.environmentId, name: target.environment };
+          }
+          if (path.endsWith("/variables?per_page=100")) {
+            return {
+              total_count: 2,
+              variables: [
+                { name: "AZURE_CLIENT_ID", value: target.clientId },
+                { name: "AZURE_TENANT_ID", value: target.tenantId }
+              ]
+            };
+          }
+          if (path.endsWith("/actions/runs/55")) {
+            const receipt = readAzureEnvironmentDeleteDispatch(
+              op.request?.azureDeleteDispatch
+            );
+            if (receipt?.state !== "received")
+              throw new Error("Expected saved dispatch receipt");
+            const status = queued ? "queued" : "completed";
+            queued = false;
+            return {
+              id: 55,
+              repository: { id: target.repoId },
+              actor: { login: target.login },
+              path: ".github/workflows/delete-environment.yml",
+              workflow_id: workflow.id,
+              event: "workflow_dispatch",
+              head_sha: workflow.revision,
+              head_branch: workflow.ref,
+              display_title: `Radius - Delete Environment dev ${receipt.correlationId}`,
+              created_at: new Date(1000).toISOString(),
+              run_attempt: 1,
+              status,
+              conclusion: status === "completed" ? "success" : null
+            };
+          }
+          if (path.endsWith("/actions/workflows/delete-environment.yml")) {
+            return {
+              id: workflow.id,
+              path: ".github/workflows/delete-environment.yml",
+              state: "active"
+            };
+          }
+          throw new Error(`Unexpected read: ${path}`);
+        });
+        await runBoundAzureEnvironmentDeletion(op, {
+          ...ports,
+          ownership: {
+            ...ports.ownership,
+            now: () => now,
+            sleep: async (ms) => {
+              now += ms;
+            }
+          },
+          github: {
+            ...ports.github,
+            syncWorkflows: async () => {
+              trace.push("sync");
+            },
+            defaultBranch: async () => workflow.ref,
+            branchHead: async () => workflow.revision,
+            workflowTemplates: async () => templates,
+            readWorkflow: async (_repo, path) =>
+              templates[path.slice(path.lastIndexOf("/") + 1)] ?? null,
+            send: async (_args, { beforeExecute }) => {
+              beforeExecute();
+              expect(op.request?.azureDeleteDispatch).toMatchObject({
+                state: "prepared"
+              });
+              trace.push("send");
+              return {
+                code: 0,
+                stderr: "",
+                stdout: 'HTTP/2 200\r\n\r\n{"workflow_run_id":55}'
+              };
+            },
+            readAzureTenant: async () => target.tenantId,
+            hasActiveDeployment: async () => false,
+            readProviderJobs: async () => {
+              trace.push("cloud");
+              return [
+                {
+                  name: "Azure / Delete with Radius",
+                  run_attempt: 1,
+                  steps: [
+                    "Recheck approved Azure provider",
+                    DELETE_ENV_GUARD_STEP_NAME,
+                    "Delete Radius resource",
+                    "Teardown"
+                  ].map((name) => ({
+                    name,
+                    conclusion: "success"
+                  }))
+                }
+              ];
+            },
+            runGh: async (args) => {
+              if (args.includes("DELETE")) trace.push("github");
+              return { code: 0, stdout: "" };
+            }
+          },
+          runner: {
+            ...ports.runner,
+            readCredentialProvenance: () => [
               {
-                name: "Azure / Delete with Radius",
-                run_attempt: 1,
-                steps: [
-                  "Recheck approved Azure provider",
-                  DELETE_ENV_GUARD_STEP_NAME,
-                  "Delete Radius resource",
-                  "Teardown"
-                ].map((name) => ({
-                  name,
-                  conclusion: "success"
-                }))
+                ...credential,
+                schemaVersion: 2,
+                repo: target.repo,
+                repoId: target.repoId,
+                environment: target.environment,
+                tenantId: target.tenantId,
+                clientId: target.clientId,
+                applicationObjectId: "app-object",
+                credentialId: credential.id,
+                subjectConfig: { useDefault: true },
+                origin: "created",
+                operationId: "setup-op",
+                recordedAt: new Date(0).toISOString()
               }
-            ];
+            ],
+            removeCredentialProvenance: async (clientId, credentialId) => {
+              expect([clientId, credentialId]).toEqual([
+                target.clientId,
+                credential.id
+              ]);
+              trace.push("retire credential");
+            },
+            clearEnvironmentCredentialProvenance: async () => {
+              trace.push("retire provenance");
+            },
+            readAzureIdentity: async () => ({
+              tenantId: target.tenantId,
+              applicationObjectId: "app-object"
+            }),
+            runAz: async (args) => {
+              switch (args[3]) {
+                case "list":
+                  trace.push("list credentials");
+                  return { code: 0, stdout: JSON.stringify([credential]) };
+                case "show":
+                  trace.push("recheck credential");
+                  return { code: 0, stdout: JSON.stringify(credential) };
+                case "delete":
+                  expect(args).toContain(credential.id);
+                  trace.push("delete credential");
+                  return { code: 0, stdout: "" };
+                default:
+                  throw new Error(
+                    `Unexpected Azure command: ${args.join(" ")}`
+                  );
+              }
+            }
           },
-          runGh: async (args) => {
-            if (args.includes("DELETE")) trace.push("github");
-            return { code: 0, stdout: "" };
+          package: {
+            ...ports.package,
+            deletePackage: async () => {
+              trace.push("package");
+              return ports.package.deletePackage();
+            }
           }
-        },
-        runner: {
-          ...ports.runner,
-          clearEnvironmentCredentialProvenance: async () => {
-            trace.push("retire provenance");
-          },
-          readAzureIdentity: async () => ({
-            tenantId: target.tenantId,
-            applicationObjectId: "app-object"
-          }),
-          runAz: async () => {
-            trace.push("credentials");
-            return { code: 0, stdout: "[]" };
-          }
-        },
-        package: {
-          ...ports.package,
-          deletePackage: async () => {
-            trace.push("package");
-            return ports.package.deletePackage();
-          }
-        }
-      });
-      expect(trace).toEqual([
-        "cloud",
-        "credentials",
-        "github",
-        "retire provenance",
-        "package"
-      ]);
-      expect(ports.github.send).not.toHaveBeenCalled();
-      expect(op.stages.map((stage) => stage.state)).toEqual([
-        "succeeded",
-        "succeeded",
-        "succeeded",
-        "succeeded",
-        "succeeded"
-      ]);
-    });
+        });
+        expect(trace).toEqual([
+          ...(mode === "fresh" ? ["sync", "send"] : []),
+          "cloud",
+          "list credentials",
+          "recheck credential",
+          "delete credential",
+          "retire credential",
+          "github",
+          "retire provenance",
+          "package"
+        ]);
+        expect(op.request?.azureDeleteDispatch).toMatchObject({
+          state: "received",
+          runId: 55
+        });
+        expect(op.stages.map((stage) => stage.state)).toEqual([
+          "succeeded",
+          "succeeded",
+          "succeeded",
+          "succeeded",
+          "succeeded"
+        ]);
+      }
+    );
 
     it("refuses a package credential owned by another account, reloads it on retry, and does not replay cleanup", async () => {
       const op = packageRetry();
@@ -405,6 +507,27 @@ describe("Canvas Azure environment delete journal", () => {
       await runBoundAzureEnvironmentDeletion(op, ports);
       expect(op.state).toBe("failed_partial");
       expect(ports.github.runGh).toHaveBeenCalledOnce();
+      expect(ports.package.deletePackage).not.toHaveBeenCalled();
+    });
+
+    it("keeps the environment and package when the selected account cannot read the environment", async () => {
+      const op = packageRetry();
+      const stage = op.stages.find(
+        (item) => item.id === STAGE_DELETE_GITHUB_ENV
+      );
+      if (!stage) throw new Error("Expected GitHub environment cleanup");
+      stage.state = "failed";
+      applyDeletionRetry(op);
+      const ports = boundFixture();
+      ports.github.runGh.mockResolvedValueOnce({
+        code: 1,
+        stderr: "gh: Forbidden (HTTP 403)"
+      });
+      await runBoundAzureEnvironmentDeletion(op, ports);
+      expect(op.state).toBe("failed_partial");
+      expect(ports.github.runGh.mock.calls).toEqual([
+        [["api", "/repos/octo/project/environments/dev"]]
+      ]);
       expect(ports.package.deletePackage).not.toHaveBeenCalled();
     });
 

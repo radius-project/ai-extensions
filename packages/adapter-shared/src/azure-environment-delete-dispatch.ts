@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   DELETE_ENV_DISPATCHER_FILE,
   DELETE_ENV_GUARD_STEP_NAME,
@@ -48,7 +49,6 @@ export interface AzureEnvironmentDeleteDispatchPorts {
   readProviderJobs(runId: number): Promise<readonly ProviderJob[]>;
   save(dispatch: AzureEnvironmentDeleteDispatch): Promise<void>;
   now(): number;
-  id(): string;
   sleep(ms: number): Promise<void>;
   heartbeat?(): void | Promise<void>;
 }
@@ -167,7 +167,9 @@ export function readAzureEnvironmentDeleteDispatch(
     typeof revision !== "string" ||
     !/^[a-f0-9]{40}$/u.test(revision) ||
     typeof correlationId !== "string" ||
-    !/^env-delete-[a-z0-9-]+$/u.test(correlationId) ||
+    !/^env-delete-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u.test(
+      correlationId
+    ) ||
     !positiveId(sentAt) ||
     (state !== "prepared" &&
       state !== "rejected" &&
@@ -212,7 +214,7 @@ function matchesRun(
     String(object(run.actor).login ?? "").toLowerCase() ===
       target.login.toLowerCase() &&
     typeof run.created_at === "string" &&
-    Date.parse(run.created_at) >= evidence.sentAt - 5000
+    Number.isFinite(Date.parse(run.created_at))
   );
 }
 
@@ -260,7 +262,7 @@ export async function runAzureEnvironmentDeleteDispatch(
     const workflow = await ports.prepareWorkflow();
     await ports.revalidate(target);
     await ports.assertWorkflowCurrent(workflow);
-    const correlationId = `env-delete-${ports.id()}`;
+    const correlationId = `env-delete-${randomUUID()}`;
     evidence = readAzureEnvironmentDeleteDispatch({
       state: "prepared",
       target,
@@ -353,6 +355,8 @@ export async function runAzureEnvironmentDeleteDispatch(
           "GitHub returned invalid environment delete run evidence."
         );
       }
+      // Match the fresh dispatch nonce and the bound workflow identity.
+      // GitHub's clock and the local journal clock are not comparable.
       const candidates = response.workflow_runs
         .map(object)
         .filter((run) => matchesRun(run, target, proof));

@@ -99,6 +99,29 @@ describe("selected Azure environment delete binding", () => {
     expect(ports.readGitHub).not.toHaveBeenCalled();
   });
 
+  it("rejects repository access when the selected executor belongs to a different account", async () => {
+    const { ports } = fixture();
+    const bound = bindAzureEnvironmentDelete(target, {
+      ...ports,
+      login: "other"
+    });
+    await expect(bound.assertRepository()).rejects.toThrow("GitHub account");
+    expect(ports.verifyGitHubIdentity).not.toHaveBeenCalled();
+    expect(ports.readGitHub).not.toHaveBeenCalled();
+  });
+
+  it("does not trust a workflow chain missing the Azure provider template", async () => {
+    const { bound, ports } = fixture();
+    ports.workflowTemplates.mockResolvedValueOnce({
+      "delete-environment.yml": "dispatcher"
+    });
+    await expect(bound.prepareWorkflow()).rejects.toThrow(
+      "chain is incomplete"
+    );
+    expect(ports.readWorkflow).not.toHaveBeenCalled();
+    expect(ports.send).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["", { id: 11, full_name: "octo/project" }, "changed"],
     ["/environments/dev", { id: 21, name: "dev" }, "changed"],
