@@ -2066,10 +2066,16 @@ test.describe("Radius Canvas in Chromium", () => {
     "planned",
     "managed"
   ] as const) {
-    test(`production ${launch} deploy masks credentials and accepted deletion cannot resurrect it @safety`, async ({
-      page,
-      canvas
-    }, testInfo) => {
+    // Background workflow sync can outlive the panel. Separate workers keep it
+    // from inheriting the next case's process-wide fake CLI and command log.
+    const isolatedDeploy = test.extend<
+      Record<never, never>,
+      { deploymentFixture: typeof launch }
+    >({
+      deploymentFixture: [launch, { scope: "worker", option: true }]
+    });
+    const title = `production ${launch} deploy masks credentials and accepted deletion cannot resurrect it @safety`;
+    isolatedDeploy(title, async ({ page, canvas }, testInfo) => {
       const environment = "fixture-environment";
       const isTool =
         launch === "tool" ||
