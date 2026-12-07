@@ -3541,113 +3541,153 @@ describe("production coordinator scheduling scopes", () => {
     }
   );
 
-  it("invalidates the environment listing after a setup checkpoint failure rolls back its creation", async () => {
-    const owner = createEnvironmentExecutionOwner();
-    const scope = owner.attachRuntime();
-    const op = operation("op_checkpoint_cleanup");
-    op.context.githubLogin = "saved-account";
-    op.request = { azure: {}, environment: {} };
-    const effects: string[] = [];
-    const envPath = "/repos/fixture/app/environments/dev";
-    const run = vi.fn(async (args: string[]) => {
-      if (args.join(" ") === "api user")
-        return { code: 0, stdout: '{"login":"saved-account"}', stderr: "" };
-      if (
-        args.join(" ") === "api repos/fixture/app" ||
-        args.join(" ") === "api /repos/fixture/app"
-      )
-        return {
-          code: 0,
-          stdout: '{"permissions":{"admin":true}}',
-          stderr: ""
-        };
-      if (!args.includes(envPath))
-        throw new Error(`Unexpected command: ${args.join(" ")}`);
-      if (args.includes("PUT")) {
-        effects.push("create");
-        return {
-          code: 0,
-          stdout: JSON.stringify({
-            name: "dev",
-            id: 17,
-            created_at: new Date().toISOString()
-          }),
-          stderr: ""
-        };
-      }
-      if (args.includes("DELETE")) {
-        effects.push("delete");
-        return { code: 0, stdout: "", stderr: "" };
-      }
-      return effects.includes("create") && !effects.includes("delete") ?
-          { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" }
-        : { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
-    });
-    const executor = successfulSelectedGhExecutor({
-      login: "saved-account",
-      requiresKeyringSwitch: false,
-      run
-    });
-    const accountContext = createEnvironmentAccountContext(
-      "runtime",
-      createGitHubAccountCoordinator({
-        createExecutor: async () => executor,
-        getActiveKeyringLogin: async () => executor.login,
-        switchKeyringAccount: unavailable,
-        resetIdentityCache: () => {}
-      })
-    );
-    vi.spyOn(operations, "persist").mockImplementation(async () => {
-      if (
-        op.setupArtifacts.githubEnvironment.state === "created" &&
-        !effects.includes("checkpoint failed")
-      ) {
-        effects.push("checkpoint failed");
-        throw new Error(
-          "Operation store could not save environment resolution"
-        );
-      }
-    });
-    const execution = createEnvironmentOperationExecution({
-      awsEnabled: false,
-      awsEnvironmentAccess: {
-        setup: unavailable,
-        release: unavailable,
-        rollback: unavailable
+  it.each([
+    { deleteResult: { code: 0, stdout: "", stderr: "" }, warning: null },
+    {
+      deleteResult: { code: 1, stdout: "", stderr: "HTTP 403" },
+      warning: "HTTP 403"
+    },
+    {
+      deleteResult: {
+        code: 1,
+        stdout: "The environment is protected",
+        stderr: ""
       },
-      executionOwner: owner,
-      scope,
-      accountContext,
-      setupServices: {
-        authorizeAzure: unavailable,
-        configureEnvironment: unavailable
-      },
-      verificationStatus: unavailable,
-      admitRecoveryRollback: unavailable,
-      invalidateEnvironmentListing: (repo) => effects.push(`invalidate ${repo}`)
-    });
-    try {
-      expect(execution.scheduleEnvironmentOperation(op)).toBe(true);
-      await new Promise<void>((resolve) => {
-        const stop = scope.onTasksSettled(() => {
-          stop();
-          resolve();
-        });
-      });
-      expect(op.failure?.code, JSON.stringify(op.failure)).toBe(
-        "operation-persistence-failed"
-      );
-      expect(effects).toEqual([
-        "create",
-        "checkpoint failed",
-        "delete",
-        "invalidate fixture/app"
-      ]);
-      expect(op.setupArtifacts.githubEnvironment.state).toBe("deleted");
-    } finally {
-      owner.shutdown();
+      warning: "The environment is protected"
+    },
+    {
+      deleteResult: { code: 1, stdout: "", stderr: "" },
+      warning: "GitHub API request failed."
     }
-  });
+  ])(
+    "invalidates the listing only after checkpoint rollback confirms deletion (warning=$warning)",
+    async ({ deleteResult, warning }) => {
+      const owner = createEnvironmentExecutionOwner();
+      const scope = owner.attachRuntime();
+      const op = operation("op_checkpoint_cleanup");
+      op.context.githubLogin = "saved-account";
+      op.request = { azure: {}, environment: {} };
+      const effects: string[] = [];
+      const envPath = "/repos/fixture/app/environments/dev";
+      const run = vi.fn(async (args: string[]) => {
+        if (args.join(" ") === "api user")
+          return { code: 0, stdout: '{"login":"saved-account"}', stderr: "" };
+        if (
+          args.join(" ") === "api repos/fixture/app" ||
+          args.join(" ") === "api /repos/fixture/app"
+        )
+          return {
+            code: 0,
+            stdout: '{"permissions":{"admin":true}}',
+            stderr: ""
+          };
+        if (!args.includes(envPath))
+          throw new Error(`Unexpected command: ${args.join(" ")}`);
+        if (args.includes("PUT")) {
+          effects.push("create");
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              name: "dev",
+              id: 17,
+              created_at: new Date().toISOString()
+            }),
+            stderr: ""
+          };
+        }
+        if (args.includes("DELETE")) {
+          effects.push("delete");
+          return deleteResult;
+        }
+        return (
+            effects.includes("create") &&
+              (!effects.includes("delete") || deleteResult.code !== 0)
+          ) ?
+            { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" }
+          : { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+      });
+      const executor = successfulSelectedGhExecutor({
+        login: "saved-account",
+        requiresKeyringSwitch: false,
+        run
+      });
+      const accountContext = createEnvironmentAccountContext(
+        "runtime",
+        createGitHubAccountCoordinator({
+          createExecutor: async () => executor,
+          getActiveKeyringLogin: async () => executor.login,
+          switchKeyringAccount: unavailable,
+          resetIdentityCache: () => {}
+        })
+      );
+      vi.spyOn(operations, "persist").mockImplementation(async () => {
+        if (
+          op.setupArtifacts.githubEnvironment.state === "created" &&
+          !effects.includes("checkpoint failed")
+        ) {
+          effects.push("checkpoint failed");
+          throw new Error(
+            "Operation store could not save environment resolution"
+          );
+        }
+      });
+      const execution = createEnvironmentOperationExecution({
+        awsEnabled: false,
+        awsEnvironmentAccess: {
+          setup: unavailable,
+          release: unavailable,
+          rollback: unavailable
+        },
+        executionOwner: owner,
+        scope,
+        accountContext,
+        setupServices: {
+          authorizeAzure: unavailable,
+          configureEnvironment: unavailable
+        },
+        verificationStatus: unavailable,
+        admitRecoveryRollback: unavailable,
+        invalidateEnvironmentListing: (repo) =>
+          effects.push(`invalidate ${repo}`)
+      });
+      try {
+        expect(execution.scheduleEnvironmentOperation(op)).toBe(true);
+        await new Promise<void>((resolve) => {
+          const stop = scope.onTasksSettled(() => {
+            stop();
+            resolve();
+          });
+        });
+        expect(op.failure?.code, JSON.stringify(op.failure)).toBe(
+          "operation-persistence-failed"
+        );
+        expect(effects).toEqual([
+          "create",
+          "checkpoint failed",
+          "delete",
+          ...(warning ? [] : ["invalidate fixture/app"])
+        ]);
+        expect(op.setupArtifacts.githubEnvironment.state).toBe(
+          warning ? "created" : "deleted"
+        );
+        if (warning) {
+          expect(op.state).toBe("failed_partial");
+          expect(op.setupArtifacts.cleanup).toMatchObject({
+            state: "succeeded_with_warnings",
+            results: [
+              expect.objectContaining({
+                artifactType: "github_environment",
+                outcome: "warning",
+                detail: expect.stringContaining(warning)
+              })
+            ]
+          });
+        }
+      } finally {
+        owner.shutdown();
+      }
+    }
+  );
 
   it("cannot execute environment deletion through panel-free setup construction", async () => {
     const owner = createEnvironmentExecutionOwner();

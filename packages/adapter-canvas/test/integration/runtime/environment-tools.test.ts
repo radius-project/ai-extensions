@@ -325,6 +325,55 @@ async function composition(
 }
 
 describe("registered environment tools with production runtime services", () => {
+  it.each(["unbound", "detached"] as const)(
+    "does not fall back to headless execution for a %s panel resume",
+    async (panelState) => {
+      const h = await composition();
+      const code = "service-management-reference-required";
+      const op = createOperation({ ...target, provider: "azure" });
+      op.context.githubLogin = h.executor.login;
+      op.request = { azure: {} };
+      requireInput(op, { code, checkpoint: "reference" });
+      operations.put(op);
+      const resolvePanel = vi.fn(() => null);
+      try {
+        if (panelState === "detached") {
+          h.runtime.bindPanelScheduling(resolvePanel);
+          expect(() => h.runtime.bindPanelScheduling(() => null)).toThrow(
+            "Environment panel scheduling is already bound."
+          );
+        }
+        const result = await h.runtime.resume(
+          { operationId: op.operationId, instanceId: "original-panel", code },
+          async () => ({
+            ...target,
+            provider: "azure",
+            checkpoint: "reference",
+            serviceManagementReference: "approved"
+          })
+        );
+        expect(result.status).toBe(202);
+        expect(h.runtime.getOperation(op.operationId)).toMatchObject({
+          state: "failed",
+          failure: {
+            code: "operation-scheduling-failed",
+            evidence: expect.stringContaining("original-panel")
+          }
+        });
+        if (panelState === "detached")
+          expect(resolvePanel).toHaveBeenCalledExactlyOnceWith(
+            "original-panel",
+            op.operationId
+          );
+        expect(h.persist).toHaveBeenCalledTimes(2);
+        expect(h.runner).not.toHaveBeenCalled();
+        expect(h.owner.hasActiveEnvironmentTasks(undefined)).toBe(false);
+      } finally {
+        await h.extension.shutdown();
+      }
+    }
+  );
+
   it.each(["tool", "http"] as const)(
     "settles a queued %s resume when Stop arrives from the other surface",
     async (surface) => {
