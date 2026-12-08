@@ -920,10 +920,13 @@ export function buildAwsEnvironmentPermissionPolicy(
         Resource: "*",
         Condition: {
           StringEquals: {
+            // The first deploy of these services' recipes in an account
+            // creates the service's linked role. DocumentDB uses RDS's.
             "iam:AWSServiceName": [
               "rds.amazonaws.com",
               "elasticache.amazonaws.com",
-              "opensearchservice.amazonaws.com"
+              "opensearchservice.amazonaws.com",
+              "mq.amazonaws.com"
             ]
           }
         }

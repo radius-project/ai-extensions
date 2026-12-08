@@ -7,42 +7,57 @@ export const CLOUD_INSTALLATION_TOKEN_LIFETIME_MS = 60 * MINUTE_MS;
 export const CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS = 59 * MINUTE_MS;
 export const CLOUD_HOOK_TEARDOWN_HEADROOM_MS = 25 * MINUTE_MS;
 
-export const CREATE_OPERATION_TIMEOUT_MS = 20 * MINUTE_MS;
+// Each stage's limit is about three times its longest time in passing runs
+// (Nov 2026): create 3.1 minutes, deploy 13.1, the live-delete refusal under a
+// minute, the deployment delete 8.8, the environment delete 5.7, each refused
+// create under a minute, and the re-create 2.3. The whole suite then fits the
+// Azure share of the job, which also runs the AWS suite.
+export const CREATE_OPERATION_TIMEOUT_MS = 7 * MINUTE_MS;
 export const CREATE_TEST_TIMEOUT_MS =
-  CREATE_OPERATION_TIMEOUT_MS + 10 * MINUTE_MS;
+  CREATE_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
 
-export const DELETE_OPERATION_TIMEOUT_MS = 31 * MINUTE_MS;
-export const DELETE_POSTCONDITION_TIMEOUT_MS = 10 * MINUTE_MS;
+export const DELETE_OPERATION_TIMEOUT_MS = 12 * MINUTE_MS;
+export const DELETE_POSTCONDITION_TIMEOUT_MS = 2 * MINUTE_MS;
 // The environment row may take one window to appear before deletion and one
 // window to disappear afterward; neither is concurrent with the operation poll.
 export const DELETE_TEST_TIMEOUT_MS =
   DELETE_OPERATION_TIMEOUT_MS +
   2 * DELETE_POSTCONDITION_TIMEOUT_MS +
-  4 * MINUTE_MS;
+  2 * MINUTE_MS;
 
-export const DEPLOYMENT_OPERATION_TIMEOUT_MS = 45 * MINUTE_MS;
+export const DEPLOYMENT_OPERATION_TIMEOUT_MS = 35 * MINUTE_MS;
 export const DEPLOYMENT_TEST_TIMEOUT_MS =
   DEPLOYMENT_OPERATION_TIMEOUT_MS + 5 * MINUTE_MS;
-export const DELETE_REFUSAL_TEST_TIMEOUT_MS = 10 * MINUTE_MS;
+export const DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS = 24 * MINUTE_MS;
+export const DEPLOYMENT_DELETE_TEST_TIMEOUT_MS =
+  DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
+export const DELETE_REFUSAL_TEST_TIMEOUT_MS = 3 * MINUTE_MS;
 
 // A create that the product must refuse before it changes anything: signed out
 // of Azure, a foreign application, or an orphaned Radius application. Each
 // stage runs one short operation, so one ceiling covers all three.
-export const PRE_MUTATION_REFUSAL_OPERATION_TIMEOUT_MS = 5 * MINUTE_MS;
+export const PRE_MUTATION_REFUSAL_OPERATION_TIMEOUT_MS = 2 * MINUTE_MS;
 export const PRE_MUTATION_REFUSAL_TEST_TIMEOUT_MS =
-  PRE_MUTATION_REFUSAL_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
+  PRE_MUTATION_REFUSAL_OPERATION_TIMEOUT_MS + MINUTE_MS;
 export const PRE_MUTATION_REFUSAL_TEST_COUNT = 3;
 // Re-creating the deleted environment runs the full create again.
 export const REUSE_TEST_TIMEOUT_MS = CREATE_TEST_TIMEOUT_MS;
 
-export const SERIAL_TEST_TIMEOUT_BUDGET_MS =
-  CREATE_TEST_TIMEOUT_MS +
-  DEPLOYMENT_TEST_TIMEOUT_MS +
-  DELETE_REFUSAL_TEST_TIMEOUT_MS +
-  DEPLOYMENT_TEST_TIMEOUT_MS +
-  DELETE_TEST_TIMEOUT_MS +
-  PRE_MUTATION_REFUSAL_TEST_COUNT * PRE_MUTATION_REFUSAL_TEST_TIMEOUT_MS +
-  REUSE_TEST_TIMEOUT_MS;
+/** The harness host's serial stages, in the order they run. */
+export const SERIAL_STAGE_TIMEOUTS_MS = {
+  create: CREATE_TEST_TIMEOUT_MS,
+  deploy: DEPLOYMENT_TEST_TIMEOUT_MS,
+  refuseLiveDelete: DELETE_REFUSAL_TEST_TIMEOUT_MS,
+  deleteDeployment: DEPLOYMENT_DELETE_TEST_TIMEOUT_MS,
+  deleteEnvironment: DELETE_TEST_TIMEOUT_MS,
+  refusedCreates:
+    PRE_MUTATION_REFUSAL_TEST_COUNT * PRE_MUTATION_REFUSAL_TEST_TIMEOUT_MS,
+  reuse: REUSE_TEST_TIMEOUT_MS
+} as const;
+
+export const SERIAL_TEST_TIMEOUT_BUDGET_MS = Object.values(
+  SERIAL_STAGE_TIMEOUTS_MS
+).reduce((total, limit) => total + limit, 0);
 export const CLOUD_SUITE_TIMEOUT_MS =
   SERIAL_TEST_TIMEOUT_BUDGET_MS + CLOUD_HOOK_TEARDOWN_HEADROOM_MS;
 

@@ -31,7 +31,7 @@ Edge needs nothing from you. The rest of this page is the stable release.
 
   ```bash
   gh run view <run-id> --json jobs \
-    --jq '.jobs[].steps[] | select(.name == "Run the cloud create-environment journey") | .conclusion'
+    --jq '.jobs[].steps[] | select(.name == "Run Azure Cloud E2E") | .conclusion'
   ```
 
   Triage a failure with the [Cloud E2E runbook](./CLOUD_E2E_RUNBOOK.md) before you release.
