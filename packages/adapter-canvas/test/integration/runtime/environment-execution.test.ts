@@ -2138,7 +2138,7 @@ describe("real server and fake SDK runtime ownership", () => {
           ...runtime,
           executionOwner: owner,
           environment: createEnvironmentTools({
-            ...runtime.environmentServices,
+            ...runtime.environmentBinding,
             owner,
             session: fake.deps.session,
             account: createDeploymentAccountResolver({

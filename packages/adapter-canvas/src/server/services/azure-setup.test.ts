@@ -12,7 +12,7 @@ import { persistMutationCheckpoint } from "./setup-checkpoint.js";
 import { ProviderMutationRecoveryError } from "./provider-mutation-recovery.js";
 import { createAzureSetupService } from "./azure-setup.js";
 import { setupStageResult } from "./setup-outcome.js";
-import type { AzureAutoSetupDependencies } from "../routes/azure-auto-setup-types.js";
+import type { AzureAutoSetupDependencies } from "./azure-auto-setup-types.js";
 import { buildEnvironmentSuffix } from "@radius-project/core";
 import { resolveOidcSubject } from "../../azure-oidc.js";
 import {

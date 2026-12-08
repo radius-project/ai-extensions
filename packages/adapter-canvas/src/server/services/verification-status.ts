@@ -3,7 +3,8 @@ import {
   type SetupVerificationObservation
 } from "@radius-project/core";
 import { isWorkflowReadLimitError } from "@radius-project/adapter-shared";
-import type { EnvironmentsDependencies } from "../routes/environments-types.js";
+import type { VerificationStatusDependencies } from "./verification-status-contracts.js";
+export type { VerificationStatusDependencies } from "./verification-status-contracts.js";
 import type { WorkflowObservationScope } from "./workflow-observation-scope.js";
 export interface VerificationStatusInput {
   repo: string;
@@ -44,30 +45,6 @@ export function createVerificationStatusService(
     }
   };
 }
-
-export type VerificationStatusDependencies = Pick<
-  EnvironmentsDependencies,
-  | "getOperation"
-  | "getSelectedGitHubExecutor"
-  | "isSelectedGitHubAuthorizationError"
-  | "hasCompleteVerificationIdentity"
-  | "getRunDetail"
-  | "fetchRunLog"
-  | "extractErrorLines"
-  | "extractGitHubActionsStepLog"
-  | "explainOidcEnterpriseClaim"
-  | "explainNoSubscriptions"
-  | "addLegacyStep"
-  | "isTerminalState"
-  | "finish"
-  | "finishSucceeded"
-  | "persistBestEffort"
-  | "persistOperations"
-  | "reportOperationDiagnostic"
-  | "errorMessage"
-  | "redactDiagnostic"
-  | "stageVerify"
->;
 
 function readRunId(value: unknown): string | number | null {
   return typeof value === "string" || typeof value === "number" ? value : null;

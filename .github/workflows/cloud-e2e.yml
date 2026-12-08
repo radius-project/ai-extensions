@@ -68,7 +68,7 @@ permissions: {}
 #      into a leaked-state failure on every subsequent run.
 #   2. The Entra application the product creates is scoped to the repository
 #      alone - `radius-deploy-${fullName.replace("/", "-")}` in
-#      src/server/routes/azure-auto-setup-application.ts - with no per-run
+#      src/server/services/azure-auto-setup-application.ts - with no per-run
 #      uniqueness. Two concurrent runs would contend for one Entra object, and
 #      the clean-slate probe of the second would see the first's application.
 #

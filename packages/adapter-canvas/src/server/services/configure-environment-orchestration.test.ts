@@ -8,7 +8,7 @@ import {
 import type { SetupOutcome } from "./setup-outcome.js";
 import { configureCredentialProvenanceStore } from "../../credential-provenance.js";
 import { createAzureSetupService } from "./azure-setup.js";
-import type { AzureAutoSetupOperation } from "../routes/azure-auto-setup-types.js";
+import type { AzureAutoSetupOperation } from "./azure-auto-setup-types.js";
 import {
   createParityAzureFixture,
   parityAzureRequest,
@@ -21,19 +21,18 @@ import {
   type ConfigureEnvironmentDependencies
 } from "./configure-environment.js";
 import type { SetupInput } from "./setup-outcome.js";
-import type { CreateEnvironmentRequestData } from "../routes/create-environment-refusals.js";
+import type { CreateEnvironmentRequestData } from "./create-environment-refusals.js";
 import { isValidRepoSlug } from "../../azure-oidc.js";
-import { createSelectedNamespaceClaimsPorts } from "../routes/create-environment-namespace-claims.js";
+import { createSelectedNamespaceClaimsPorts } from "./create-environment-namespace-claims.js";
 import {
   buildVerifyWorkflowDispatchArgs,
   planCredentialVerification
 } from "../../verification-plan.js";
+import { persistBestEffort, persistMutationCheckpoint } from "../../server.js";
 import {
   finalizeSetupFailure,
-  guardStopBoundary,
-  persistBestEffort,
-  persistMutationCheckpoint
-} from "../../server.js";
+  guardStopBoundary
+} from "../../runtime/environment-setup-effects.js";
 import {
   createSetupArtifactLedger,
   addLegacyStep,
@@ -52,12 +51,12 @@ import type { SetupArtifactLedger } from "../../operations.js";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import type { CanvasState } from "../../shared.js";
 import type { GhCommandPresentation } from "../../gh-command-display.js";
-import type { CreateEnvironmentInstanceEntry } from "./configure-environment.js";
+import type { VerificationProjection } from "./configure-environment.js";
 import type {
   CreateEnvironmentCommandResult,
   CreateEnvironmentOperation,
   GhcrPreflightResult
-} from "../routes/create-environment-types.js";
+} from "./create-environment-types.js";
 import type { WorkflowFileReadResult } from "../../verification-plan.js";
 
 let activeHarness: Harness | undefined;
@@ -551,12 +550,13 @@ function start(script: Script = {}): Harness {
     throw new Error(`unscripted gh call: ${key}`);
   };
 
-  const entry: CreateEnvironmentInstanceEntry = { state };
+  const entry = { state };
 
   const dependencies: ConfigureEnvironmentDependencies = {
     ghCommandPresentation: script.ghCommandPresentation,
     // --- request scope: read per request, exactly as server.ts does ---
-    readInstanceEntry: () => (script.direct ? undefined : entry),
+    projectVerification: (_id, projection) =>
+      applyProjection(script.direct ? undefined : entry, projection),
     getSelectedGitHubExecutor: () => ({
       ...successfulSelectedGhExecutor({ run: async (args) => runGhArgs(args) }),
       verifyIdentity: async () => {
@@ -1572,9 +1572,9 @@ describe("matched headless and panel-bound setup service parity", () => {
         ["other", other]
       ]);
       const reads: string[] = [];
-      harness.dependencies.readInstanceEntry = (id) => {
+      harness.dependencies.projectVerification = (id, projection) => {
         reads.push(id);
-        return entries.get(id);
+        applyProjection(entries.get(id), projection);
       };
       harness.setJournalHook((entry) => {
         if (entry === "dispatchVerifyWorkflow") {
@@ -5232,3 +5232,15 @@ describe("environment configuration service: the cancellation gates", () => {
     ).toHaveLength(1);
   });
 });
+
+function applyProjection(
+  entry: { state: object } | undefined,
+  projection: VerificationProjection
+): void {
+  if (entry)
+    Object.assign(entry.state, {
+      deployDispatchedAt: projection.dispatchedAt,
+      verifyRunId: projection.verifyRunId,
+      verifyRunUrl: projection.verifyRunUrl
+    });
+}
