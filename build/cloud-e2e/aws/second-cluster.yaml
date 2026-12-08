@@ -15,3 +15,12 @@ vpc:
   cidr: 10.61.0.0/16
   nat: { gateway: Disable }
   clusterEndpoints: { publicAccess: true, privateAccess: false }
+# Only the add-ons listed. eksctl's defaults add metrics-server, whose API has
+# no endpoints while the cluster has no nodes, and Kubernetes then can't
+# finish deleting a namespace.
+addonsConfig:
+  disableDefaultAddons: true
+addons:
+  - name: vpc-cni
+  - name: kube-proxy
+  - name: coredns
