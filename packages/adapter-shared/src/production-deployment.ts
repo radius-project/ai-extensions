@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DEPLOY_DISPATCHER_FILE,
   DELETE_APP_DISPATCHER_FILE,
@@ -21,6 +22,12 @@ import {
   generatePortalUrl,
   GITHUB_API_VERSION
 } from "@radius-project/core/platforms";
+import {
+  APP_ORIGIN_REPO_PATH,
+  appModelDeployRefusal,
+  hashAppBicepWith,
+  parseAppOrigin
+} from "@radius-project/core/modeling";
 import {
   createDeploymentRuntime,
   type DeploymentRuntimePorts
@@ -71,6 +78,9 @@ export interface ProductionDeploymentPorts {
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
+
+// The model the stage skills write. Only a deploy of it is checked.
+const STAGE_MODEL_PATH = ".radius/app.bicep";
 
 /** Production composition shared by Canvas and frontends with no Canvas server. */
 export function createProductionDeploymentRuntime(
@@ -165,6 +175,38 @@ export function createProductionDeploymentRuntime(
     },
     resolveDeployment: lookup.resolveEnvDeployment,
     statusBlocksMutation: deploymentStatusBlocksMutation,
+    // The deploy workflow runs the branch as it is on GitHub, so the check
+    // reads the origin record and the model from there, never the workspace.
+    checkTarget: async ({ repo, branch, environment, provider, appFile }) => {
+      if (appFile !== STAGE_MODEL_PATH) return undefined;
+      // The file on the branch, null when the branch has none, or a refusal
+      // when GitHub cannot be read.
+      const read = async (path: string) => {
+        const file = await repository.readFileResult(repo, path, branch);
+        if (file.status === 404) return null;
+        if (file.error !== null)
+          return {
+            status: 503 as const,
+            error: `Could not read \`${path}\` from branch \`${branch}\` on GitHub to check that the application model is ready to deploy (${file.error}). Try again. Nothing was deployed.`
+          };
+        return file.content;
+      };
+      const record = await read(APP_ORIGIN_REPO_PATH);
+      if (typeof record === "object" && record !== null) return record;
+      const origin = parseAppOrigin(record);
+      if (!origin?.stage) return undefined;
+      const model = await read(STAGE_MODEL_PATH);
+      // A branch without the model fails the deploy's own model check.
+      if (typeof model !== "string") return model ?? undefined;
+      const error = appModelDeployRefusal({
+        origin,
+        appBicepHash: hashAppBicepWith(createHash, model),
+        branch,
+        environment,
+        provider
+      });
+      return error ? { status: 409, error } : undefined;
+    },
     delivery: {
       ...ports.delivery,
       redactDiagnostic: ports.redactDiagnostic,

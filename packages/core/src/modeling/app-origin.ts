@@ -8,9 +8,10 @@
 // Each skill therefore writes a sibling `.radius/app.origin.json` when its check
 // passes, recording what the model was generated FROM. The stage skills
 // (radius-app-model, radius-app-plan, radius-app-deploy) also record their
-// `stage` and, for a plan, the `provider`; nothing here reads those fields, so
-// a record without them parses the same way. This module owns that record's
-// format and the freshness decision made from it. It is pure: callers supply
+// `stage` and, from a plan on, the `provider`. Only the deploy check
+// (appModelDeployRefusal) reads them, so a record without them parses the same
+// way. This module owns that record's format, the freshness decision made from
+// it, and the deploy check. It is pure: callers supply
 // the model text, the origin text, the branch head commit, and the current
 // generator version, and get back a classification.
 //
@@ -30,6 +31,11 @@ export const APP_ORIGIN_REPO_PATH = ".radius/app.origin.json";
 // Older layouts keep the model at the repository root, and the record is written
 // beside whichever model the generator wrote, so readers must check both.
 export const APP_ORIGIN_ROOT_PATH = "app.origin.json";
+
+// The stage skill whose check wrote the record.
+export type AppModelStage = "model" | "plan" | "deploy";
+
+const APP_MODEL_STAGES: readonly AppModelStage[] = ["model", "plan", "deploy"];
 
 export interface AppOrigin {
   // ISO-8601 timestamp of the generation that produced the model.
@@ -52,6 +58,12 @@ export interface AppOrigin {
   // records only after its Bicep checker passes) whether the bytes now on disk
   // are the ones that were proven to compile.
   appBicepHash: string;
+  // Written only by the stage skills. Absent in a record from the older
+  // radius-app-bicep skill.
+  stage?: AppModelStage;
+  // Provider the model was planned for, such as `azure`. Written by
+  // radius-app-plan and kept by radius-app-deploy.
+  provider?: string;
 }
 
 export type AppModelFreshnessStatus =
@@ -149,6 +161,8 @@ export { normalizeAppBicep } from "./radius-rules.mjs";
 // version is a missing fact, and the writer recording it as such is better than
 // refusing to record it at all, which would report every generated model as
 // unverified. A record written before `radiusVersion` existed reads as blank.
+// `stage` is kept only when it names a stage, and `provider` only when it is
+// a nonblank string; any other value reads as absent.
 export function parseAppOrigin(text: unknown): AppOrigin | null {
   if (typeof text !== "string" || !text.trim()) return null;
   let parsed: unknown;
@@ -161,17 +175,73 @@ export function parseAppOrigin(text: unknown): AppOrigin | null {
     return null;
   }
   const fields = parsed as Record<string, unknown>;
+  const stage = APP_MODEL_STAGES.find(
+    (candidate) => candidate === optionalString(fields.stage)
+  );
+  const provider = optionalString(fields.provider);
   const origin: AppOrigin = {
     generatedAt: optionalString(fields.generatedAt),
     sourceCommit: optionalString(fields.sourceCommit),
     skillVersion: optionalString(fields.skillVersion),
     radiusVersion: optionalString(fields.radiusVersion),
-    appBicepHash: optionalString(fields.appBicepHash)
+    appBicepHash: optionalString(fields.appBicepHash),
+    ...(stage ? { stage } : {}),
+    ...(provider ? { provider } : {})
   };
   if (!origin.generatedAt || !origin.sourceCommit || !origin.appBicepHash) {
     return null;
   }
   return origin;
+}
+
+export interface AppModelDeployInput {
+  // The parsed `.radius/app.origin.json` on the deployed branch, or null.
+  origin: AppOrigin | null;
+  // Fingerprint of `.radius/app.bicep` on the same branch.
+  appBicepHash: string;
+  branch: string;
+  environment: string;
+  // The provider of the environment the model deploys to.
+  provider: string;
+}
+
+const STAGE_SKILL: Record<AppModelStage, string> = {
+  model: "radius-app-model",
+  plan: "radius-app-plan",
+  deploy: "radius-app-deploy"
+};
+
+// Why `.radius/app.bicep` on a branch must not deploy, or undefined when it
+// may. A model that the stage skills wrote is ready only after
+// radius-app-deploy checked those exact bytes for the deploy's provider. A
+// record without a stage comes from before the stage skills, so that model
+// deploys as it always has.
+export function appModelDeployRefusal({
+  origin,
+  appBicepHash,
+  branch,
+  environment,
+  provider
+}: AppModelDeployInput): string | undefined {
+  if (!origin?.stage) return undefined;
+  const notReady = `The application model on branch \`${branch}\` is not ready to deploy:`;
+  const record = "`.radius/app.origin.json`";
+  const replan = `Run radius-app-plan for ${provider} and then radius-app-deploy.`;
+  const finish =
+    "Commit and push `.radius/app.bicep` and `.radius/app.origin.json`, then deploy again. Nothing was deployed.";
+  if (origin.appBicepHash !== appBicepHash)
+    return `${notReady} \`.radius/app.bicep\` changed after ${STAGE_SKILL[origin.stage]} checked it. ${replan} ${finish}`;
+  if (origin.stage === "model")
+    return `${notReady} ${record} says that radius-app-model was the last stage to check it. ${replan} ${finish}`;
+  if (origin.provider !== provider)
+    return `${notReady} ${
+      origin.provider ?
+        `${record} says that it was planned for ${origin.provider}`
+      : `${record} does not record the provider it was planned for`
+    }, but environment \`${environment}\` uses ${provider}. ${replan} ${finish}`;
+  if (origin.stage === "plan")
+    return `${notReady} ${record} says that radius-app-plan was the last stage to check it. Run radius-app-deploy. ${finish}`;
+  return undefined;
 }
 
 // Canonical serialization: fixed key order, two-space indent, trailing newline.

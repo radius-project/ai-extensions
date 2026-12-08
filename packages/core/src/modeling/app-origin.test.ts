@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   APP_ORIGIN_REPO_PATH,
+  appModelDeployRefusal,
   evaluateAppModelFreshness,
   freshnessIdentity,
   normalizeAppBicep,
@@ -130,6 +131,93 @@ describe("parseAppOrigin", () => {
       ).toMatchObject({ radiusVersion: "" });
     }
   );
+});
+
+describe("parseAppOrigin stage fields", () => {
+  it.each(["model", "plan", "deploy"] as const)(
+    "keeps the %s stage and the provider",
+    (stage) => {
+      expect(
+        parseAppOrigin(
+          JSON.stringify({ ...origin(), stage, provider: " azure " })
+        )
+      ).toEqual(origin({ stage, provider: "azure" }));
+    }
+  );
+
+  it.each([
+    [
+      "an unknown stage",
+      { stage: "complete", provider: "azure" },
+      origin({ provider: "azure" })
+    ],
+    ["a stage that is not a string", { stage: 3 }, origin()],
+    ["a blank provider", { provider: " " }, origin()],
+    ["a provider that is not a string", { provider: 7 }, origin()]
+  ])("reads %s as absent", (_label, fields, expected) => {
+    expect(parseAppOrigin(JSON.stringify({ ...origin(), ...fields }))).toEqual(
+      expected
+    );
+  });
+});
+
+describe("appModelDeployRefusal", () => {
+  const HASH = hashAppBicep(MODEL);
+  const NEXT =
+    "Commit and push `.radius/app.bicep` and `.radius/app.origin.json`, then deploy again. Nothing was deployed.";
+  const NOT_READY =
+    "The application model on branch `main` is not ready to deploy:";
+
+  it.each([
+    ["no record", null, HASH, undefined],
+    ["a record without a stage", origin(), "sha256:edited", undefined],
+    [
+      "a model edited after the last stage",
+      origin({ stage: "deploy", provider: "azure" }),
+      "sha256:edited",
+      `${NOT_READY} \`.radius/app.bicep\` changed after radius-app-deploy checked it. Run radius-app-plan for azure and then radius-app-deploy. ${NEXT}`
+    ],
+    [
+      "the model stage",
+      origin({ stage: "model" }),
+      HASH,
+      `${NOT_READY} \`.radius/app.origin.json\` says that radius-app-model was the last stage to check it. Run radius-app-plan for azure and then radius-app-deploy. ${NEXT}`
+    ],
+    [
+      "a model planned for another provider",
+      origin({ stage: "deploy", provider: "aws" }),
+      HASH,
+      `${NOT_READY} \`.radius/app.origin.json\` says that it was planned for aws, but environment \`dev\` uses azure. Run radius-app-plan for azure and then radius-app-deploy. ${NEXT}`
+    ],
+    [
+      "a model with no recorded provider",
+      origin({ stage: "plan" }),
+      HASH,
+      `${NOT_READY} \`.radius/app.origin.json\` does not record the provider it was planned for, but environment \`dev\` uses azure. Run radius-app-plan for azure and then radius-app-deploy. ${NEXT}`
+    ],
+    [
+      "the plan stage",
+      origin({ stage: "plan", provider: "azure" }),
+      HASH,
+      `${NOT_READY} \`.radius/app.origin.json\` says that radius-app-plan was the last stage to check it. Run radius-app-deploy. ${NEXT}`
+    ],
+    [
+      "the deploy stage for the provider",
+      origin({ stage: "deploy", provider: "azure" }),
+      HASH,
+      undefined
+    ]
+  ])("answers %s", (_label, record, appBicepHash, expected) => {
+    expect(
+      appModelDeployRefusal({
+        origin: record,
+        appBicepHash,
+        branch: "main",
+        environment: "dev",
+        provider: "azure"
+      })
+    ).toBe(expected);
+  });
 });
 
 describe("serializeAppOrigin", () => {

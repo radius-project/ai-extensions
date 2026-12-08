@@ -10,6 +10,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { createHash } from "node:crypto";
 import {
   DEPLOY_STATUS_FILES,
   DEPLOY_RAD_COMMANDS_STEP,
@@ -19,6 +20,7 @@ import {
   stripAwsDispatcherJob,
   stripWorkflowRunTrigger
 } from "@radius-project/core";
+import { hashAppBicepWith } from "@radius-project/core/modeling";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
 import {
   createDeploymentDeferred,
@@ -47,6 +49,8 @@ function fixture(
     models?: Readonly<Record<string, string>>;
     conclusions?: Readonly<Record<string, "success" | "failure">>;
     live?: boolean;
+    // `.radius/app.origin.json` on every branch; absent unless set.
+    origin?: string;
   } = {}
 ) {
   const calls: string[][] = [];
@@ -227,6 +231,22 @@ function fixture(
         "HTTP 404"
       );
       return {};
+    } else if (
+      endpoint.startsWith("/repos/owner/app/contents/.radius/app.origin.json?")
+    ) {
+      if (options.origin === undefined) {
+        callback(
+          Object.assign(new Error("HTTP 404"), { code: 1 }),
+          "",
+          "HTTP 404"
+        );
+        return {};
+      }
+      stdout = JSON.stringify({
+        content: Buffer.from(options.origin).toString("base64"),
+        encoding: "base64",
+        size: Buffer.byteLength(options.origin)
+      });
     } else if (
       options.dispatch &&
       endpoint.includes("/contents/") &&
@@ -923,6 +943,96 @@ describe("shared production deployment composition", () => {
     ).toBe(false);
     expect(h.sendRepair).not.toHaveBeenCalled();
     expect(h.sendNotice).not.toHaveBeenCalled();
+  });
+
+  describe("deploy readiness of a stage-skill model", () => {
+    const MODEL =
+      "resource app 'Radius.Core/applications@2025-08-01-preview' = {\n  name: 'modeled-app'\n}";
+    const record = (stage: string) =>
+      JSON.stringify({
+        generatedAt: "2026-12-01T00:00:00Z",
+        sourceCommit: "a".repeat(40),
+        appBicepHash: hashAppBicepWith(createHash, MODEL),
+        stage,
+        provider: "azure"
+      });
+    const target = {
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev",
+      appFile: ".radius/app.bicep"
+    };
+
+    it("refuses a model on the branch that radius-app-deploy has not checked, before dispatching", async () => {
+      const h = fixture({ dispatch: "success", origin: record("plan") });
+      expect(await h.runtime.start(target)).toEqual({
+        ok: false,
+        status: 409,
+        error:
+          "The application model on branch `topic` is not ready to deploy: `.radius/app.origin.json` says that radius-app-plan was the last stage to check it. Run radius-app-deploy. Commit and push `.radius/app.bicep` and `.radius/app.origin.json`, then deploy again. Nothing was deployed."
+      });
+      expect(h.calls).toContainEqual([
+        "api",
+        "/repos/owner/app/contents/.radius/app.origin.json?ref=topic"
+      ]);
+      expect(h.calls).toContainEqual([
+        "api",
+        "/repos/owner/app/contents/.radius/app.bicep?ref=topic"
+      ]);
+      expect(h.calls.some((args) => args[0] === "workflow")).toBe(false);
+      expect(h.runtime.owner.hasActiveWork()).toBe(false);
+    });
+
+    it.each([
+      ["the deploy stage", { ".radius/app.bicep": MODEL }],
+      ["a branch without the model", {}]
+    ])("admits %s", async (_label, models) => {
+      const h = fixture({
+        dispatch: "success",
+        origin: record("deploy"),
+        models
+      });
+      const result = await h.runtime.start(target);
+      expect(result.ok).toBe(true);
+      await vi.waitFor(() =>
+        expect(h.runtime.owner.hasActiveWork()).toBe(false)
+      );
+    });
+
+    it.each([".radius/app.origin.json", ".radius/app.bicep"])(
+      "refuses with 503 when GitHub cannot read %s",
+      async (path) => {
+        const h = fixture({ dispatch: "success", origin: record("model") });
+        const execute: ProductionDeploymentPorts["execute"] = (
+          command,
+          args,
+          options,
+          callback
+        ) => {
+          if (args[1] === `/repos/owner/app/contents/${path}?ref=topic`) {
+            callback(
+              Object.assign(new Error("private outage"), { code: 1 }),
+              "",
+              "gh: Server Error (HTTP 502) private"
+            );
+            return {};
+          }
+          h.ports.execute(command, args, options, callback);
+          return {};
+        };
+        const runtime = createProductionDeploymentRuntime({
+          ...h.ports,
+          execute
+        });
+        runtimes.push(runtime);
+        expect(await runtime.start(target)).toEqual({
+          ok: false,
+          status: 503,
+          error: `Could not read \`${path}\` from branch \`topic\` on GitHub to check that the application model is ready to deploy (gh: Server Error (HTTP 502) [redacted]). Try again. Nothing was deployed.`
+        });
+        expect(runtime.owner.hasActiveWork()).toBe(false);
+      }
+    );
   });
 
   it("constructs without commands or a Canvas dependency and validates host ports", async () => {

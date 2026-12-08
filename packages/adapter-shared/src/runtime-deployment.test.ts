@@ -364,6 +364,72 @@ describe("panel-independent deployment runtime", () => {
     }
   );
 
+  it.each([
+    [
+      "refusal",
+      async () => ({ status: 409 as const, error: "Model not ready." }),
+      409,
+      "Model not ready."
+    ],
+    [
+      "failure",
+      async () => {
+        throw new Error("fixture-private");
+      },
+      503,
+      "Could not check the deployment target: [redacted]. Nothing was deployed."
+    ]
+  ])(
+    "returns a target check %s for the selected model without starting work",
+    async (_label, check, status, error) => {
+      const release = vi.fn();
+      const checkTarget = vi.fn(check);
+      const h = fixture({
+        reserveMutation: async () => release,
+        checkTarget,
+        delivery: {
+          sendRepair: vi.fn(),
+          sendNotice: vi.fn(),
+          redactDiagnostic: (text) =>
+            text.replaceAll("fixture-private", "[redacted]"),
+          reportDiagnostic: vi.fn()
+        }
+      });
+      const result = await h.runtime.start(
+        { ...target, appFile: undefined },
+        {
+          modelSelection: {
+            resolve: async () => ".radius/app.bicep",
+            isCurrent: () => true
+          }
+        }
+      );
+      expect(result).toEqual({ ok: false, status, error });
+      expect(checkTarget).toHaveBeenCalledExactlyOnceWith(target);
+      expect(h.createExecution).not.toHaveBeenCalled();
+      expect(release).toHaveBeenCalledOnce();
+      expect(h.runtime.owner.hasActiveWork()).toBe(false);
+    }
+  );
+
+  it("refuses a target whose admission ended while it was checked", async () => {
+    const running: { runtime?: DeploymentRuntime } = {};
+    const h = fixture({
+      checkTarget: async () => {
+        void running.runtime?.owner.shutdown(0);
+        return undefined;
+      }
+    });
+    running.runtime = h.runtime;
+    expect(await h.runtime.start(target)).toEqual({
+      ok: false,
+      status: 409,
+      error:
+        "The deployment context changed while checking its target. Nothing was deployed."
+    });
+    expect(h.createExecution).not.toHaveBeenCalled();
+  });
+
   it("never replaces an explicit file using host model selection", async () => {
     const h = fixture();
     const resolve = vi.fn(async () => "other.bicep");

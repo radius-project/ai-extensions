@@ -9,6 +9,7 @@ export type { ConcreteResource, RecipePackEntry } from "./recipe-pack.js";
 export {
   APP_ORIGIN_REPO_PATH,
   APP_ORIGIN_ROOT_PATH,
+  appModelDeployRefusal,
   evaluateAppModelFreshness,
   freshnessIdentity,
   normalizeAppBicep,
@@ -16,9 +17,11 @@ export {
   serializeAppOrigin
 } from "./app-origin.js";
 export type {
+  AppModelDeployInput,
   AppModelFreshness,
   AppModelFreshnessInput,
   AppModelFreshnessStatus,
+  AppModelStage,
   AppOrigin
 } from "./app-origin.js";
 export {

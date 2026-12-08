@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createWorkflowObservationScope,
   normalizeDeploymentAppFile,
-  type DeploymentRuntime
+  type DeploymentRuntime,
+  type DeploymentRuntimePorts
 } from "@radius-project/adapter-shared";
 import { createFakeDeploymentRuntime } from "../../test/support/runtime/deployment.js";
 import {
@@ -20,8 +21,9 @@ const target = {
 };
 const runtimes: DeploymentRuntime[] = [];
 
-function fixture() {
+function fixture(checkTarget?: DeploymentRuntimePorts["checkTarget"]) {
   const runtime = createFakeDeploymentRuntime({
+    ...(checkTarget ? { checkTarget } : {}),
     normalizeAppFile: normalizeDeploymentAppFile,
     resolveDeployment: async () => null,
     createExecution: () => ({
@@ -96,6 +98,16 @@ describe("direct deployment tools", () => {
       expect(current.invocation.state.deployingResources).toEqual([]);
     }
   );
+
+  it("returns the exact readiness refusal from radius_deploy without admitting an invocation", async () => {
+    const error =
+      "The application model on branch `topic` is not ready to deploy: `.radius/app.origin.json` says that radius-app-plan was the last stage to check it. Run radius-app-deploy. Commit and push `.radius/app.bicep` and `.radius/app.origin.json`, then deploy again. Nothing was deployed.";
+    const { tools, runtime } = fixture(async () => ({ status: 409, error }));
+    expect(await tools.start({ environment: "dev" })).toBe(
+      `Could not start the deploy: ${error}`
+    );
+    expect(runtime.owner.lookup().kind).toBe("missing");
+  });
 
   it("refuses unavailable auto selection before admitting an invocation", async () => {
     const { tools, runtime, readModel } = fixture();

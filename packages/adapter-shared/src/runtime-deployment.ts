@@ -62,6 +62,17 @@ export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
     DeploymentRepairDependencies,
     "sendRepair" | "sendNotice" | "redactDiagnostic" | "reportDiagnostic"
   >;
+  // Last check before a deployment starts, on the validated target and the
+  // model it selected. Answers a refusal, such as a model that is not ready to
+  // deploy, or undefined to deploy.
+  checkTarget?(
+    target: Readonly<DeploymentTarget>
+  ): Promise<DeploymentTargetRefusal | undefined>;
+}
+
+export interface DeploymentTargetRefusal {
+  status: 409 | 503;
+  error: string;
 }
 
 export type DeploymentStartResult =
@@ -346,6 +357,27 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
             )
           };
         }
+      }
+      if (ports.checkTarget) {
+        let refusal: DeploymentTargetRefusal | undefined;
+        try {
+          refusal = await ports.checkTarget(Object.freeze({ ...target }));
+        } catch (error) {
+          refusal = {
+            status: 503,
+            error: ports.delivery.redactDiagnostic(
+              `Could not check the deployment target: ${error instanceof Error ? error.message : String(error)}. Nothing was deployed.`
+            )
+          };
+        }
+        if (refusal) return { ok: false, ...refusal };
+        if (!admissionCurrent())
+          return {
+            ok: false,
+            status: 409,
+            error:
+              "The deployment context changed while checking its target. Nothing was deployed."
+          };
       }
       const { appFile: _selectedAppFile, ...repeatTarget } = target;
       const repeatAppFile =

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createWorkflowObservationScope,
-  type DeploymentRuntime
+  type DeploymentRuntime,
+  type DeploymentRuntimePorts
 } from "@radius-project/adapter-shared";
+import { appModelDeployRefusal } from "@radius-project/core/modeling";
 import { createTestDeploymentRuntime } from "../../../test/support/server/deployment-runtime.js";
 import { createDeferred } from "../../../test/support/browser/fakes.js";
 import { createDeployRequestService } from "./deploy-request.js";
@@ -18,10 +20,14 @@ afterEach(async () => {
   );
 });
 
-function harness(state: CanvasState = {}) {
+function harness(
+  state: CanvasState = {},
+  checkTarget?: DeploymentRuntimePorts["checkTarget"]
+) {
   const finished = createDeferred<void>();
   const checked = vi.fn(async () => null);
   const runtime = createTestDeploymentRuntime({
+    ...(checkTarget ? { checkTarget } : {}),
     resolveDeployment: checked,
     resolveDefaultBranch: async () => "default-feature",
     createExecution: () => ({
@@ -111,6 +117,37 @@ describe("deployment HTTP request adapter", () => {
       h.finished.resolve();
     }
   );
+
+  it("returns the exact readiness refusal for the selected model without minting an invocation", async () => {
+    const error = appModelDeployRefusal({
+      origin: {
+        generatedAt: "2026-12-01T00:00:00Z",
+        sourceCommit: "a".repeat(40),
+        skillVersion: "",
+        radiusVersion: "",
+        appBicepHash: "sha256:model",
+        stage: "model"
+      },
+      appBicepHash: "sha256:model",
+      branch: "feature",
+      environment: "production",
+      provider: "azure"
+    });
+    if (!error) throw new Error("Expected a refusal");
+    const checkTarget = vi.fn(async () => ({ status: 409 as const, error }));
+    const h = harness({}, checkTarget);
+    expect(
+      await h.service.deploy({ instanceId: "panel", body: body() })
+    ).toEqual({ status: 409, body: { error } });
+    expect(checkTarget).toHaveBeenCalledWith(
+      expect.objectContaining({
+        branch: "feature",
+        appFile: ".radius/app.bicep"
+      })
+    );
+    expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+    expect(h.attach).not.toHaveBeenCalled();
+  });
 
   it("fails closed on unavailable model selection before minting an invocation", async () => {
     const h = harness();

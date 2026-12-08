@@ -24,6 +24,7 @@ import {
 import type { EntryScope } from "./lifecycle.js";
 import type {
   BrowserContext,
+  DomElement,
   DomInputElement,
   DomSelectElement,
   OptionSpec
@@ -1111,6 +1112,9 @@ export function createPlanScheduler(
 
 interface DeployDispatch {
   button: DomInputElement;
+  // Where a refused deploy's reason is also shown, because a tooltip alone is
+  // easy to miss.
+  hint?: DomElement | null;
   repo: string;
   branch: string;
   environment: string;
@@ -1157,7 +1161,7 @@ function dispatchDeploy(
       if (!isCurrent()) return;
       if (!result.ok) {
         restoreDeployButton(
-          button,
+          request,
           readString(isRecord(result.payload) ? result.payload : {}, "error") ||
             "Could not start the deployment."
         );
@@ -1169,14 +1173,18 @@ function dispatchDeploy(
     })
     .catch(() => {
       if (!isCurrent()) return;
-      restoreDeployButton(button, "Could not start the deployment.");
+      restoreDeployButton(request, "Could not start the deployment.");
     });
 }
 
-function restoreDeployButton(button: DomInputElement, reason: string): void {
+function restoreDeployButton(
+  { button, hint }: DeployDispatch,
+  reason: string
+): void {
   button.textContent = "Deploy Application";
   button.disabled = false;
   button.setAttribute("title", reason);
+  if (hint) hint.textContent = ` ${reason}`;
 }
 
 // Deploy the Planned pane's current selection. The dispatch itself refuses an
@@ -1199,6 +1207,7 @@ export function deployPlannedApp(
     context,
     {
       button,
+      hint: dom.byId("planned-subtitle-hint"),
       repo,
       branch,
       environment,

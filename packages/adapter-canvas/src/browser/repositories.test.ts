@@ -1839,17 +1839,22 @@ describe("planned deployment dispatch", () => {
     expect(browser.net.calls).toHaveLength(0);
   });
 
-  it("restores the button and shows the server's reason when the deploy is refused", async () => {
+  it("restores the button and shows the server's reason in its title and the hint when the deploy is refused", async () => {
     const { browser, button } = deployPage();
+    const hint = createFakeElement("planned-subtitle-hint");
+    browser.document.add(hint);
+    const reason =
+      "The application model on branch `feature` is not ready to deploy: `.radius/app.origin.json` says that radius-app-plan was the last stage to check it. Run radius-app-deploy. Commit and push `.radius/app.bicep` and `.radius/app.origin.json`, then deploy again. Nothing was deployed.";
     browser.net.handle(DEPLOY_PATH, () =>
-      jsonResponse({ error: "environment is busy" }, false, 409)
+      jsonResponse({ error: reason }, false, 409)
     );
 
     await deployPlannedApp(browser.context, button, "octo/app", {}, "azure");
 
     expect(button.disabled).toBe(false);
     expect(button.textContent).toBe("Deploy Application");
-    expect(button.getAttribute("title")).toBe("environment is busy");
+    expect(button.getAttribute("title")).toBe(reason);
+    expect(hint.textContent).toBe(` ${reason}`);
     expect(browser.nav.assigned).toHaveLength(0);
   });
 
