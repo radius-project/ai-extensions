@@ -9,7 +9,7 @@ import {
   type OperationCommandRecord
 } from "../../operations.js";
 import { errorMessage } from "../../runtime/util.js";
-import type { OperationRecord } from "../routes/operations-status.js";
+import type { OperationRecord } from "./setup-operation-contracts.js";
 import type {
   OperationControlInput,
   OperationControlResult,

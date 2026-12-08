@@ -20,7 +20,7 @@ import {
   classifyProvider,
   parseGitHubEnvironmentVariables
 } from "../../provider-classification.js";
-import { mapWithLimit } from "../services/map-with-limit.js";
+import { mapWithLimit } from "./map-with-limit.js";
 
 export interface NamespaceClaimant {
   readonly environment: string;

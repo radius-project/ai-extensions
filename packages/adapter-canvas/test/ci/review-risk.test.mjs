@@ -257,6 +257,23 @@ describe("path risk policy", () => {
     ],
     ["packages/adapter-canvas/src/gh.windows.test.ts", "high", false],
     ["packages/adapter-canvas/src/operations.ts", "high", false],
+    ["packages/adapter-canvas/src/credentials.ts", "high", false],
+    [
+      "packages/adapter-canvas/src/runtime/production-environment-binding.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-canvas/src/runtime/environment-operation-execution.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-canvas/src/runtime/environment-setup-effects.test.ts",
+      "high",
+      false
+    ],
+    ["packages/adapter-canvas/src/runtime/environment-tools.ts", "high", false],
     [
       "packages/adapter-canvas/src/runtime/environment-account-context.ts",
       "high",
@@ -268,17 +285,17 @@ describe("path risk policy", () => {
       false
     ],
     [
-      "packages/adapter-canvas/src/server/routes/create-environment-gh-runner.ts",
+      "packages/adapter-canvas/src/server/services/create-environment-gh-runner.ts",
       "high",
       false
     ],
     [
-      "packages/adapter-canvas/src/server/routes/create-environment-workflow-committer.ts",
+      "packages/adapter-canvas/src/server/services/create-environment-workflow-committer.ts",
       "high",
       false
     ],
     [
-      "packages/adapter-canvas/src/server/routes/create-environment-workflow-committer.test.ts",
+      "packages/adapter-canvas/src/server/services/create-environment-workflow-committer.test.ts",
       "high",
       false
     ],

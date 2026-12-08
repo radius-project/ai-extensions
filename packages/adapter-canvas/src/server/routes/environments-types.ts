@@ -1,6 +1,10 @@
 import type { CanvasState } from "../../shared.js";
 import type { SelectedGhExecutor } from "../../gh.js";
-import type { WorkflowReadRequest } from "@radius-project/adapter-shared";
+import type { VerificationStatusDependencies } from "../services/verification-status-contracts.js";
+export type {
+  EnvironmentRunStep,
+  EnvironmentRunDetail
+} from "../services/verification-status-contracts.js";
 import type { WorkflowObservationScope } from "../services/workflow-observation-scope.js";
 
 // Type surface for the `environments` route module (see `environments.ts`).
@@ -54,24 +58,6 @@ export interface EnvironmentActiveDeployment {
   runUrl: string;
 }
 
-// A single completed-run step as `verify-status` reads it, shaped exactly like
-// `getRunDetail`'s `WorkflowStep`: `conclusion` is nullable because the GitHub
-// API returns null for a step that has not concluded.
-export interface EnvironmentRunStep {
-  name?: string;
-  status?: string;
-  conclusion?: string | null;
-}
-
-// The run detail `verify-status` consumes, shaped exactly like `getRunDetail`'s
-// return: `status`/`conclusion` are the raw run strings and `steps` may be
-// absent when the jobs sub-resource degraded.
-export interface EnvironmentRunDetail {
-  status?: string;
-  conclusion?: string | null;
-  steps?: EnvironmentRunStep[];
-}
-
 // The narrow bicep param shape `app-params` echoes back. `appParams` returns
 // richer objects, but the route serializes whatever it returns verbatim, so the
 // seam is declared as an opaque array to avoid re-describing (and thereby
@@ -87,7 +73,7 @@ export interface EnvironmentsCliExec {
   ): void;
 }
 
-export interface EnvironmentsDependencies {
+export interface EnvironmentsDependencies extends VerificationStatusDependencies {
   // The developer-only AWS switch. Off, AWS environments are not deleted.
   awsEnabled: boolean;
   // --- shared ---
@@ -190,13 +176,6 @@ export interface EnvironmentsDependencies {
   ): void;
   now(): number;
 
-  // --- verify-status ---
-  getOperation(operationId: string): unknown;
-  getSelectedGitHubExecutor(
-    operationId: string
-  ): SelectedGhExecutor | null | undefined;
-  isSelectedGitHubAuthorizationError(error: unknown): boolean;
-  hasCompleteVerificationIdentity(operation: unknown): boolean;
   findWorkflowRun(
     repo: string,
     workflowFile: string,
@@ -209,39 +188,5 @@ export interface EnvironmentsDependencies {
     operation: unknown,
     runId: number | string
   ): void;
-  getRunDetail(
-    repo: string,
-    runId: number | string,
-    executor?: SelectedGhExecutor,
-    request?: WorkflowReadRequest
-  ): Promise<EnvironmentRunDetail | null>;
-  fetchRunLog(
-    repo: string,
-    runId: number | string,
-    executor?: SelectedGhExecutor,
-    request?: WorkflowReadRequest
-  ): Promise<string | null>;
-  extractErrorLines(logText?: string | null, max?: number): string[];
-  extractGitHubActionsStepLog(
-    logText: string | null | undefined,
-    stepName: string
-  ): string;
-  explainOidcEnterpriseClaim(logText?: string | null): string;
-  explainNoSubscriptions(logText?: string | null): string;
-  addLegacyStep(operation: unknown, text: string): unknown;
-  isTerminalState(state: unknown): boolean;
-  finish(operation: unknown, state: unknown, options?: unknown): unknown;
-  finishSucceeded(operation: unknown, terminal?: unknown): unknown;
-  persistBestEffort(input: {
-    operation: unknown;
-    persist: () => Promise<void>;
-    report?: (diagnostic: { code: string; message: string }) => void;
-  }): Promise<boolean>;
-  persistOperations(): Promise<void>;
-  reportOperationDiagnostic(diagnostic: {
-    code: string;
-    message: string;
-  }): void;
   verifyWorkflowFile: string;
-  stageVerify: string;
 }

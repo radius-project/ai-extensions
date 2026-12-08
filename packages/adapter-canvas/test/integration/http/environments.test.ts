@@ -15,7 +15,7 @@ import {
 import { createAwsEnvironmentAccess } from "../../../src/server/services/aws-environment-access.js";
 import { awsEnvironmentPolicyName } from "../../../src/aws-deploy-role-name.js";
 import { createEnvironmentTargetReader } from "../../../src/server/services/environment-target.js";
-import { cleanupGitHubEnvironmentArtifact } from "../../../src/server.js";
+import { cleanupGitHubEnvironmentArtifact } from "../../../src/runtime/environment-setup-effects.js";
 import { resolveEnvironmentDeployment } from "../../../src/server/services/deployment-resolver.js";
 import { redactGhCredentials } from "../../../src/gh.js";
 import type { GitHubJsonPayload } from "../../../src/azure-oidc.js";

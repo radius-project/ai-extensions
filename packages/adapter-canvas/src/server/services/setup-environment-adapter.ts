@@ -5,27 +5,27 @@ import {
 } from "@radius-project/core";
 import { encodeWorkflowContent } from "@radius-project/adapter-shared";
 import type { SelectedGhExecutor } from "../../gh.js";
-import type { ConfigureEnvironmentDependencies } from "../services/configure-environment.js";
+import type { ConfigureEnvironmentDependencies } from "./configure-environment.js";
 import type {
   CreateEnvironmentOperation,
   GhcrPreflightResult
 } from "./create-environment-types.js";
-import type { SetupFailureInput } from "../services/setup-outcome.js";
+import type { SetupFailureInput } from "./setup-outcome.js";
 import {
   shouldStop,
   terminalizeProviderManualRequired
 } from "../../operations.js";
-import { createSetupWorkflowRecoveryPort } from "../services/setup-workflow-recovery.js";
+import { createSetupWorkflowRecoveryPort } from "./setup-workflow-recovery.js";
 import {
   readEnsuredGitHubEnvironment,
   ensureGitHubEnvironment
-} from "../services/github-environment.js";
+} from "./github-environment.js";
 import { createWorkflowScopeGhRunner } from "./create-environment-gh-runner.js";
 import { bindWorkflowFileCommitterPorts } from "./create-environment-workflow-committer.js";
 import { describeMergeRequiredTerminal } from "../../verification-plan.js";
 import { LEGACY_DEPLOY_WORKFLOW_FILE } from "../../infra.js";
-import { discoverAutomaticVerificationRun } from "../services/automatic-verification-run.js";
-import { runVerificationDispatch } from "../services/verification-dispatch.js";
+import { discoverAutomaticVerificationRun } from "./automatic-verification-run.js";
+import { runVerificationDispatch } from "./verification-dispatch.js";
 import {
   describeSetupEnvironmentFailure,
   presentSetupVerificationSkip,
@@ -259,17 +259,10 @@ export function createSetupEnvironmentPorts(input: {
     buildVerifyWorkflowDispatchArgs: (request) =>
       d.buildVerifyWorkflowDispatchArgs(request),
     enterVerifyStage: () => d.enterStage(operation, d.stageVerify),
-    projectVerification: ({ dispatchedAt, verifyRunId, verifyRunUrl }) => {
+    projectVerification: (projection) => {
       if (input.isCurrentPresentation && !input.isCurrentPresentation()) return;
-      const entry =
-        input.instanceId === undefined ?
-          undefined
-        : d.readInstanceEntry(input.instanceId);
-      if (entry) {
-        entry.state.deployDispatchedAt = dispatchedAt;
-        entry.state.verifyRunId = verifyRunId;
-        entry.state.verifyRunUrl = verifyRunUrl;
-      }
+      if (input.instanceId !== undefined)
+        d.projectVerification?.(input.instanceId, projection);
     },
     recordCleanupNotNeeded: () =>
       d.recordCleanupState(operation, { state: "not_needed" }),
