@@ -10,8 +10,10 @@ Extend the existing [shared graph fixture](https://github.com/radius-project/ai-
 // In graph-source-bindings.test.ts, using its existing fixtures and imports.
 const root = await fixture();
 const definitionPath = ".radius/app.bicep";
-await fs.mkdir(path.dirname(path.join(root, definitionPath)), { recursive: true });
-await fs.writeFile(path.join(root, definitionPath), "controlled model");
+const modelPath = path.join(root, definitionPath);
+await fs.mkdir(path.dirname(modelPath), { recursive: true });
+await fs.writeFile(modelPath, "controlled model");
+await fs.writeFile(path.join(path.dirname(modelPath), "bicepconfig.json"), "{}");
 const { sources } = harness(root); // real createGraphSourceBindings
 const graph = createGraphOrchestrator({
   stage: sources.stage,
@@ -27,6 +29,7 @@ const prepared = await graph.prepare(
   await sources.read({ ...local(root), definitionPath })
 );
 try {
+  expect(await fs.readdir(path.join(root, "staging"))).toHaveLength(1);
   expect(await graph.compilePrepared(prepared)).toEqual(["controlled graph"]);
 } finally {
   await graph.disposePrepared(prepared);
