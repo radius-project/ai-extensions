@@ -217,9 +217,12 @@ save() {
     fi
     others="$(grep -vxF "${id}" <<<"${ids}" | grep . | paste -sd ',' - || true)"
     if [[ -n "${others}" ]]; then
-        local saved="this environment's saved key is ${id}"
-        [[ -f "${key_dir}/unsaved" ]] && saved="this environment has no saved key, so this run has new key ${id}"
-        error "The restored Radius state has fingerprints of write-only AWS values, such as passwords, made with key ${others}, but ${saved}. A deploy would send those values to AWS again, and some services, such as Amazon MQ for RabbitMQ, reject that. Nothing was deployed. If ${ref} was deleted or replaced, restore it. Otherwise delete the environment's AWS applications to start over with a new key."
+        local problem="The restored Radius state has fingerprints of write-only AWS values, such as passwords, made with key ${others}"
+        local risk="A deploy would send those values to AWS again, and some services, such as Amazon MQ for RabbitMQ, reject that. Nothing was deployed."
+        if [[ -f "${key_dir}/unsaved" ]]; then
+            error "${problem}, but this environment has no saved key at ${ref}. ${risk} An environment deployed before Radius saved this key can't get it back. To fix it, delete the environment's AWS applications, then deploy again. If you deleted the saved key, push the original back to ${ref} instead."
+        fi
+        error "${problem}, but this environment's saved key is ${id}. ${risk} If ${ref} was replaced, push the original back. Otherwise delete the environment's AWS applications, then deploy again."
     fi
 
     if [[ ! -f "${key_dir}/unsaved" ]]; then

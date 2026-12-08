@@ -298,6 +298,7 @@ test_lost_key_with_fingerprints_fails_without_saving() {
     run_script save && fail "a new key was accepted for fingerprints made with another key"
     assert_output "made with key 0123456789ab, but this environment has no saved key"
     assert_output "Nothing was deployed"
+    assert_output "An environment deployed before Radius saved this key can't get it back. To fix it, delete the environment's AWS applications, then deploy again."
     assert_not_saved
     [[ "$(push_count)" -eq 0 ]] || fail "the new key was pushed"
 }
@@ -312,6 +313,7 @@ test_saved_key_that_did_not_make_the_fingerprints_fails() {
     restored_key_ids "${id}" 0123456789ab fedcba987654
     run_script save && fail "fingerprints made with another key were accepted"
     assert_output "made with key 0123456789ab,fedcba987654, but this environment's saved key is ${id}"
+    assert_output "Otherwise delete the environment's AWS applications, then deploy again."
 }
 
 # An environment whose state predates the saved key, with no AWS write-only
