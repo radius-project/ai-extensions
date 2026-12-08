@@ -580,7 +580,7 @@ Idempotent re-run is _recovery_, not _control_, and it is not a substitute for o
 
 #### Stopping is not rolling back
 
-Stopping and undoing are two decisions, and collapsing them into one control is what made **Stop setup** confusing: it ends the attempt, and the terminal screen then emphasised **Retry setup** while the customer was looking for a way to remove what had just been created.
+Stopping and undoing are two decisions, and collapsing them into one control is what made **Stop setup** confusing: it ends the attempt, and the terminal screen then emphasized **Retry setup** while the customer was looking for a way to remove what had just been created.
 
 They are now separate steps with separate words:
 
@@ -681,7 +681,7 @@ The first forward action after a deliberate stop. It continues from the first st
 
 #### `POST /api/operations/{operationId}/rollback` — remove what this attempt created
 
-Removes every present, proven-owned artifact after the customer confirms in the browser. Answers `202` once the command is saved and the repository lock is held, `404` for an unknown operation, and `409` when the operation is still running (`operation-active`), already passed credential verification (`rollback-environment-verified`), cannot prove what it committed (`rollback-provenance-incomplete`), has no proven-owned resources (`rollback-nothing-owned`), already ran a cleanup attempt (`rollback-already-attempted`), or another operation owns the repository (`operation-in-progress`). A duplicate request returns the accepted command instead of deleting twice. A persistence failure restores the terminal stopped state and reports that no cleanup began; a scheduling failure restores the same decision with `503 operation-command-unscheduled` rather than leaving the record running. The command identity is derived from the operation id, the command kind, the cleanup attempt, and a digest of the exact artifact set, so a reload or an extension restart rebuilds the same command. Confirmation is not authorisation: the deletion set is re-derived from the saved ledger server-side. This route is implemented.
+Removes every present, proven-owned artifact after the customer confirms in the browser. Answers `202` once the command is saved and the repository lock is held, `404` for an unknown operation, and `409` when the operation is still running (`operation-active`), already passed credential verification (`rollback-environment-verified`), cannot prove what it committed (`rollback-provenance-incomplete`), has no proven-owned resources (`rollback-nothing-owned`), already ran a cleanup attempt (`rollback-already-attempted`), or another operation owns the repository (`operation-in-progress`). A duplicate request returns the accepted command instead of deleting twice. A persistence failure restores the terminal stopped state and reports that no cleanup began; a scheduling failure restores the same decision with `503 operation-command-unscheduled` rather than leaving the record running. The command identity is derived from the operation id, the command kind, the cleanup attempt, and a digest of the exact artifact set, so a reload or an extension restart rebuilds the same command. Confirmation is not authorization: the deletion set is re-derived from the saved ledger server-side. This route is implemented.
 
 #### `POST /api/operations/{operationId}/retry/{setup|verification|cleanup}` — retry
 

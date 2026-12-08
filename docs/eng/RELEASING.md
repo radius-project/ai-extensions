@@ -58,7 +58,7 @@ The catalog on `main` is the manifest end users add, and a release never rewrite
 
 ## Day-to-day: add a changeset
 
-Include one in any PR that changes behaviour:
+Include one in any PR that changes behavior:
 
 ```bash
 pnpm changeset

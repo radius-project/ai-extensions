@@ -80,7 +80,7 @@ primary path, and CI is the one that needs the service-principal accommodation i
 The consequence to plan for is that a local run and CI are not identical environments, so
 an identity-sensitive failure can reproduce in one and not the other. The fork is selected
 through the three `RADIUS_CLOUD_E2E_FIXTURE_*` variables described under
-[Two product behaviours the fixture must respect](#two-product-behaviours-the-fixture-must-respect);
+[Two product behaviors the fixture must respect](#two-product-behaviors-the-fixture-must-respect);
 they are refused when `CI` is set, so they cannot affect the nightly run.
 
 **Sample output:**
@@ -271,7 +271,7 @@ Compiling the baseline needs `rad`, and **the runner does not install it**. The 
 | `Dockerfile`               | Builds the fixture's sleeper container from a public base image so the repository remains modelable without an external source tree.                                                                                                                                                                                                                                                                                                                                                               |
 | `README.md`                | States that the repository is machine-owned, that `ai-extensions` pins its default-branch SHA, and that any commit or open pull request breaks the suite until that pin is bumped.                                                                                                                                                                                                                                                                                                                 |
 
-Nothing else. In particular the baseline carries no `.github/workflows/` — publishing those is the behaviour under test, and a pre-existing copy would let a run pass without the product having done anything — and no `.github/dependabot.yml`.
+Nothing else. In particular the baseline carries no `.github/workflows/` — publishing those is the behavior under test, and a pre-existing copy would let a run pass without the product having done anything — and no `.github/dependabot.yml`.
 
 The fixture repository also needs **no** pre-provisioned GHCR state package, which is worth stating because it is an easy and unsatisfiable thing to add to a prerequisites list. [`stateRegistryForEnvironment`](../../packages/core/src/workflows/state.ts) derives the state repository per environment as `{repo}-radius-state-{env-slug}-{hash}`, hashing the owner, repository, and environment name together — so for a per-run environment the package name does not exist until the run creates it. GHCR brings a repository into being on first push, and the verify step this extension substitutes probes push _permission_ by starting a blob upload and requiring HTTP 202 ([`configureVerifyGhcrProbe`](../../packages/adapter-canvas/src/infra.ts)), which is non-destructive and succeeds for a repository that does not yet exist.
 
@@ -311,7 +311,7 @@ The dedicated App is installed on this repository alone. Its installation carrie
 
 `deployments: write` is required because GitHub deployment records outlive the environments that name them. Fixture teardown and scheduled recovery must mark each stale record inactive before deleting it; GitHub rejects deletion of an active record. The App remains installed only on the fixture repository, and cleanup matches records by the exact generated environment prefix before writing or deleting them.
 
-#### Two product behaviours the fixture must respect
+#### Two product behaviors the fixture must respect
 
 **The application name is repository-scoped, so runs must serialize.** [`resolveAzureAutoSetupApplication()`](../../packages/adapter-canvas/src/server/routes/azure-auto-setup-application.ts) derives the Entra application name as `radius-deploy-<owner>-<repo>`, with no environment and no unique id. Two runs against one fixture repository therefore contend for a single application. The fixture must not work around this by making the name unique per run — the product owns that derivation, and overriding it in test would exercise something no user ever runs. Runs serialize through a `concurrency` group, and a `refs/heads/radius/cloud-e2e-lease` marker makes ownership visible in the fixture itself so a manually started or externally orchestrated run cannot overlap silently. Cleanup must never delete an application while another run owns that lease.
 
