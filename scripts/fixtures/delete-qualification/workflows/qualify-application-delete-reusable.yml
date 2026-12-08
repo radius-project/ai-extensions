@@ -1,0 +1,22 @@
+name: Radius - Qualify Reusable Application Delete
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  delete:
+    if: ${{ inputs.environment == 'radius-delete-qualification' }}
+    runs-on: ubuntu-latest
+    environment: radius-delete-qualification
+    steps:
+      - name: Record protected no-op
+        env:
+          QUALIFICATION_REF: ${{ github.ref }}
+          QUALIFICATION_SHA: ${{ github.sha }}
+        run: printf 'Protected no-op reached at %s (%s)\n' "$QUALIFICATION_REF" "$QUALIFICATION_SHA"
