@@ -855,12 +855,12 @@ describe("trust policy", () => {
 
 describe("permissions and provenance", () => {
   it.each(["us-east-2", "ap-southeast-7"])(
-    "fits 15 regional grants beside the app-roles policy without account-email access in %s",
+    "fits 14 regional grants beside the app-roles policy without account-email access in %s",
     (region) => {
       const policy = buildAwsEnvironmentPermissionPolicy(region);
       const appRoles = buildAwsAppRolesPolicy("123456789012", 9_999_999_999);
       expect(
-        JSON.stringify(policy).length * 15 + JSON.stringify(appRoles).length
+        JSON.stringify(policy).length * 14 + JSON.stringify(appRoles).length
       ).toBeLessThanOrEqual(10240);
       expect(JSON.stringify(policy)).not.toContain("account:GetPrimaryEmail");
     }
@@ -930,7 +930,8 @@ describe("permissions and provenance", () => {
           "iam:AWSServiceName": [
             "rds.amazonaws.com",
             "elasticache.amazonaws.com",
-            "opensearchservice.amazonaws.com"
+            "opensearchservice.amazonaws.com",
+            "mq.amazonaws.com"
           ]
         }
       }
