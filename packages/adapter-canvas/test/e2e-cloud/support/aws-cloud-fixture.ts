@@ -23,6 +23,9 @@ import {
   rdsScopes,
   readAws,
   readRdsFootprint,
+  readRecipeSecrets,
+  recipeSecretLabel,
+  recipeSecretSelector,
   succeeded,
   type AwsCleanupCluster,
   type AwsCleanupKubernetes
@@ -64,8 +67,12 @@ import {
   collectGitHubLeakedState,
   fixtureLeaseOwner,
   moveDefaultBranchToBaseline,
+  reclaimGitHubEnvironment,
+  reclaimGitHubRunState,
+  reclaimStatePackage,
   unwindAll,
   type GitHubFixtureRepository,
+  type ReclaimLedger,
   type UnwindStep
 } from "./github-fixture.js";
 
@@ -81,6 +88,7 @@ import {
 export const AWS_DEPLOY_ROLE_BOUNDARY_NAME =
   "ai-extensions-cloud-e2e-deploy-boundary";
 export const POD_IDENTITY_AGENT_ADDON = "eks-pod-identity-agent";
+const METRICS_SERVER_ADDON = "metrics-server";
 export const ISOLATED_TAINT = {
   key: "radius-e2e/isolated",
   value: "true",
@@ -111,7 +119,7 @@ export interface AwsPreflightPorts extends Pick<
 > {
   readonly kubernetes: Pick<
     AwsCleanupKubernetes,
-    "listWorkloads" | "namespaceExists"
+    "listWorkloads" | "namespaceExists" | "listSecrets"
   >;
 }
 
@@ -185,6 +193,26 @@ async function clusterFindings(
         `The ${POD_IDENTITY_AGENT_ADDON} add-on on cluster ${name} is ${status || "in an unknown state"}, not ACTIVE or UPDATING. Fix it in the EKS console, then retry.`
       );
   }
+  // With no nodes, metrics-server's API has no endpoints, and Kubernetes then
+  // can't finish deleting any namespace, so a run's namespace never goes.
+  const metrics = await ports.runAws([
+    "eks",
+    "describe-addon",
+    "--cluster-name",
+    cluster.name,
+    "--addon-name",
+    METRICS_SERVER_ADDON,
+    "--region",
+    cluster.region,
+    "--output",
+    "json"
+  ]);
+  if (succeeded(metrics))
+    findings.push(
+      `Cluster ${name} has the ${METRICS_SERVER_ADDON} add-on. While the cluster has no nodes, its API has no endpoints and Kubernetes can't finish deleting a namespace, so the run's namespace is never removed. Delete it: aws eks delete-addon --cluster-name ${cluster.name} --addon-name ${METRICS_SERVER_ADDON} --region ${cluster.region}`
+    );
+  else if (!awsError(metrics, "ResourceNotFoundException"))
+    throw new Error(`aws eks describe-addon: ${awsDetail(metrics)}`);
   return findings;
 }
 
@@ -392,6 +420,17 @@ async function leftoverFindings(
       findings.push(
         `${item.kind} ${item.namespace}/${item.name} ${where} is left from an earlier run. ${CLEANUP}`
       );
+    // A Secret left with the names this run's recipe writes would pass the
+    // deploy's check for them without the deploy.
+    for (const secret of readRecipeSecrets(
+      await ports.kubernetes.listSecrets(
+        cluster,
+        recipeSecretSelector(config.application)
+      )
+    ))
+      findings.push(
+        `Secret ${recipeSecretLabel(secret)} ${where} is left from an earlier run. ${CLEANUP}`
+      );
     if (await ports.kubernetes.namespaceExists(cluster, config.namespace))
       findings.push(
         `Namespace ${config.namespace} ${where} is left from an earlier run. ${CLEANUP}`
@@ -510,6 +549,15 @@ export interface AwsCloudFixture {
   prepareCleanSlate(): Promise<void>;
   /** Updates and scales up the node groups. Only after prepareCleanSlate(). */
   startNodeGroups(): Promise<void>;
+  /**
+   * The GitHub part of teardown, for a run whose leftover check passed: each
+   * environment's deployment records, GitHub environment, and state package,
+   * workflow fallback branches, then the default branch back at the AWS
+   * baseline. The branch is reset only when every step before it succeeded,
+   * because its workflows are what a retry needs. Answers with what it
+   * removed, and throws naming what it couldn't.
+   */
+  reclaimGitHubState(): Promise<readonly string[]>;
   /**
    * Stops a node group start still running, waits for it, and scales the
    * node groups to zero if this run started them. Keeps the lease and the
@@ -655,6 +703,32 @@ export async function createAwsCloudFixture(
           "The node groups start only after prepareCleanSlate() passes."
         );
       await nodeGroups.start();
+    },
+
+    async reclaimGitHubState() {
+      const ledger: ReclaimLedger = { reclaimed: [], failures: [] };
+      const [main, second] = environmentNames;
+      await reclaimGitHubEnvironment(
+        ledger,
+        githubFixture,
+        second,
+        `GitHub environment ${second}`
+      );
+      await reclaimStatePackage(
+        ledger,
+        githubFixture,
+        stateRegistryForEnvironment(repository, second)
+      );
+      await reclaimGitHubRunState(ledger, githubFixture, {
+        environmentName: main,
+        statePackage: stateRegistryForEnvironment(repository, main)
+      });
+      if (ledger.failures.length > 0)
+        throw new Error(
+          "Reclaiming the AWS run's GitHub state failed, so the default branch keeps its workflows for the cleanup workflow:\n" +
+            ledger.failures.map((failure) => `  - ${failure}`).join("\n")
+        );
+      return ledger.reclaimed;
     },
 
     stopNodeGroups() {

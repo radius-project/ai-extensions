@@ -8,6 +8,7 @@ import {
   appRoleName,
   containerTags,
   createCleanupScenario,
+  APP_NAMESPACE,
   APPLICATION,
   MAIN,
   MAIN_VPC,
@@ -15,6 +16,7 @@ import {
   POD_IDENTITY_TRUST,
   SECOND,
   nextDay,
+  recipeSecrets,
   recipeTags,
   REPO,
   retryInputs,
@@ -51,6 +53,12 @@ const LOOK_ALIKE_ROLES = [
   "radius-app-web-radius0000000"
 ];
 
+const LOOK_ALIKE_SECRETS = [
+  ["registry-credentials", {}],
+  ["cloud-e2e-notes", { app: APPLICATION }],
+  ["other-db", { app: "other", resource: "other-db" }]
+] as const;
+
 async function world(): Promise<CleanupScenario> {
   const s = createCleanupScenario();
   await addAwsEnvironment(s, OLD, { deployed: true });
@@ -77,6 +85,16 @@ async function world(): Promise<CleanupScenario> {
     repository: REPO,
     updated_at: "2026-11-01T00:00:00Z"
   });
+  // Secrets beside the recipe's that it didn't write: one with no labels,
+  // one without the recipe's resource label, and another app's.
+  for (const [name, labels] of LOOK_ALIKE_SECRETS)
+    s.kube.addWorkload(`${MAIN.region}/${MAIN.name}`, {
+      kind: "Secret",
+      name,
+      namespace: APP_NAMESPACE,
+      labels,
+      creationTimestamp: "2026-11-01T00:00:00Z"
+    });
   // A probe Job left on the second cluster.
   s.kube.addWorkload(`${SECOND.region}/${SECOND.name}`, {
     kind: "Job",
@@ -193,10 +211,19 @@ async function discover(
   );
 }
 
-// What the sweep must never touch: Radius's own database, and the app roles
-// and associations that only look like the suite's.
+// What the sweep must never touch: Radius's own database, the app roles
+// and associations that only look like the suite's, and the Secrets the
+// recipe didn't write.
 function lookAlikes(s: CleanupScenario): string[] {
   return [
+    ...s.kube
+      .objects(`${MAIN.region}/${MAIN.name}`)
+      .filter(
+        (item) =>
+          item.kind === "Secret" &&
+          LOOK_ALIKE_SECRETS.some(([name]) => name === item.name)
+      )
+      .map((item) => `Secret ${item.name}`),
     ...(s.aws.rds.instances.has(`${MAIN.region}:mysql-radius`) ?
       ["mysql-radius"]
     : []),
@@ -211,6 +238,7 @@ function lookAlikes(s: CleanupScenario): string[] {
   ];
 }
 const LOOK_ALIKES = [
+  ...LOOK_ALIKE_SECRETS.map(([name]) => `Secret ${name}`),
   "mysql-radius",
   ...LOOK_ALIKE_ROLES,
   `${MAIN.name} radius-app-api`,
@@ -296,6 +324,8 @@ describe("AWS cleanup sweep, stopped at each outside call", () => {
         `kubectl delete Pod web-aaaa11112222-a ${MAIN.name}`,
         `kubectl delete ReplicaSet web-aaaa11112222 ${MAIN.name}`,
         `kubectl delete ServiceAccount radius-app-web ${MAIN.name}`,
+        `kubectl delete Secret cloud-e2e-late-write ${MAIN.name}`,
+        `kubectl delete Secret cloud-e2e-mysql-client ${MAIN.name}`,
         `kubectl delete namespace ${MAIN.name}`,
         `kubectl delete namespace ${SECOND.name}`,
         "rds delete-db-instance",
@@ -389,6 +419,7 @@ describe("AWS cleanup sweep, stopped at each outside call", () => {
       expect(retryInputs(s, name)).toEqual([]);
       expect(appResources(s, name)).toEqual([]);
     }
+    expect(recipeSecrets(s)).toEqual([]);
   });
 });
 
@@ -469,6 +500,7 @@ describe("AWS cleanup sweep whose app deletes always fail, stopped at each outsi
       expect(retryInputs(s, name)).toEqual([]);
       expect(appResources(s, name)).toEqual([]);
     }
+    expect(recipeSecrets(s)).toEqual([]);
   });
 });
 

@@ -18,6 +18,8 @@ A red run here is one of three completely different things, and they need three 
 
 Open the run, open the failing step, and answer one question: **did the product's own command fail, or did something around it?**
 
+The job runs the Azure journey, then the AWS journey, even when Azure failed. Their steps are `Run Azure Cloud E2E` and `Run AWS Cloud E2E`, and the scheduled failure issue names each cloud's result. For an AWS failure, see also [AWS journey failures](#aws-journey-failures).
+
 1. Read the top of the failure. `assertCleanSlate()` naming a leftover artifact is **leaked state** - stop, jump to [Leaked state](#leaked-state).
 2. If the failure is an `az` or Graph error before the journey reaches the product, it is **infrastructure** - jump to [Infrastructure failure](#infrastructure-failure).
 3. If the journey drove the product and an assertion about what the product produced failed, it is a **product regression** - jump to [Product regression](#product-regression).
@@ -48,6 +50,9 @@ Federated credential creation uses the same six-attempt Azure budget. After a de
 |------------------------------------|-----------------------------------------------------------------|
 | `test-results/cloud/`              | The Playwright trace. The single most useful file here          |
 | `playwright-report-cloud/`         | The HTML report, if you would rather start there                |
+| `test-results/cloud-aws/`          | The AWS journey's trace and attachments                         |
+| `playwright-report-cloud-aws/`     | The AWS journey's HTML report                                   |
+| `aws-*.json`                       | What the AWS journey left: nodes, RDS, app roles, associations  |
 | `az-account.json`                  | Which tenant and subscription the run actually authenticated to |
 | `az-leftover-resource-groups.json` | Groups the run left behind                                      |
 | `az-leftover-applications.json`    | Entra applications the run left behind                          |
@@ -90,13 +95,13 @@ The last of these is the failure mode with the most expensive false negative. Mi
 
 The product is not implicated. Establish that, then decide whether to re-run or wait.
 
-| Symptom                                          | Cause                                                                         | What to do                                                                                                                                                                                                                                          |
-|--------------------------------------------------|-------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| The configured AKS cluster cannot be read        | The cluster was removed, renamed, stopped, or the runner lost access          | Verify `AIEXT_CLOUD_E2E_RESOURCE_GROUP` and `AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME`, then run `az aks show` with the workflow identity                                                                                                                   |
-| The configured AKS location does not match       | `AIEXT_CLOUD_E2E_AZURE_LOCATION` disagrees with the live cluster              | Set the variable to the cluster's canonical Azure location, such as `centralus`, not its display name                                                                                                                                               |
-| A Graph read finds nothing that was just written | Entra propagation delay                                                       | Nothing. The product retries and the fixture polls. If it fails anyway, the bound is too tight - widen it, do not add a sleep                                                                                                                       |
-| `azure/login` fails                              | The federated credential does not match, or the identity was changed upstream | Compare `az-account.json` against the identity `radius-project/wellknown` publishes. The credential is federated on the default branch only                                                                                                         |
-| The job is cancelled at 340 minutes              | The run genuinely hung                                                        | This should not happen: Playwright caps each test at 55 minutes and the whole suite at 274 (329 with the Copilot app host), writing the trace first. If GitHub cancelled first, the ordering is broken - see the timeout comment in `cloud-e2e.yml` |
+| Symptom                                          | Cause                                                                         | What to do                                                                                                                                                                                                                                      |
+|--------------------------------------------------|-------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| The configured AKS cluster cannot be read        | The cluster was removed, renamed, stopped, or the runner lost access          | Verify `AIEXT_CLOUD_E2E_RESOURCE_GROUP` and `AIEXT_CLOUD_E2E_AKS_CLUSTER_NAME`, then run `az aks show` with the workflow identity                                                                                                               |
+| The configured AKS location does not match       | `AIEXT_CLOUD_E2E_AZURE_LOCATION` disagrees with the live cluster              | Set the variable to the cluster's canonical Azure location, such as `centralus`, not its display name                                                                                                                                           |
+| A Graph read finds nothing that was just written | Entra propagation delay                                                       | Nothing. The product retries and the fixture polls. If it fails anyway, the bound is too tight - widen it, do not add a sleep                                                                                                                   |
+| `azure/login` fails                              | The federated credential does not match, or the identity was changed upstream | Compare `az-account.json` against the identity `radius-project/wellknown` publishes. The credential is federated on the default branch only                                                                                                     |
+| The job is cancelled at 360 minutes              | The run genuinely hung                                                        | This should not happen: Playwright caps each stage and each cloud's suite (Azure at most 150 minutes, AWS at most 180), writing the trace first. If GitHub cancelled first, the ordering is broken - see the timeout comment in `cloud-e2e.yml` |
 
 **Re-run rather than investigate** when the error is clearly Azure's and the same run passed yesterday. **Do not re-run repeatedly** to make a red run green: the shared cluster may retain evidence from the failed deployment, and a run that only passes sometimes is telling you something.
 
@@ -170,7 +175,7 @@ Two boundaries worth knowing before you go looking for a gap:
 `purge-aws` runs the sweep in [`aws-cloud-cleanup.ts`](../../packages/adapter-canvas/test/e2e-cloud/support/aws-cloud-cleanup.ts). Until `AIEXT_CLOUD_E2E_AWS_ROLE_ARN` is set, the job succeeds with a notice and does nothing. For each AWS environment older than the age threshold, in order, it:
 
 1. Dispatches `delete-application.yml` with a unique `correlation_id`, finds the run titled with it, and waits for it to succeed.
-2. Deletes the MySQL recipe's leftovers: `mysql-*` DB instances (with `--skip-final-snapshot`), then their DB subnet and parameter groups, then the final `rds-snapshot-*` snapshots that carry an AWS test environment's tag. It also deletes the containers Recipe's Pod Identity associations and then its app roles, each only when its role is in the environment's folder under `/radius/apps/<fixture repository ID>/` and its `radapp.io/environment` tag names the same environment, and labelled workloads and the `default-cloud-e2e` namespace on both clusters. Labelled workloads are the kinds Radius renders, the probe Jobs, the containers Recipe's ServiceAccount, and the ReplicaSets and Pods made from them, which carry the same labels. A delete in the background, as Radius's own, removes a Deployment before its Pods, so the sweep reads and deletes the Pods too. It deletes each workload in the foreground, so the workload stays listed until its Pods are gone.
+2. Deletes the MySQL recipe's leftovers: `mysql-*` DB instances (with `--skip-final-snapshot`), then their DB subnet and parameter groups, then the final `rds-snapshot-*` snapshots that carry an AWS test environment's tag. It also deletes the containers Recipe's Pod Identity associations and then its app roles, each only when its role is in the environment's folder under `/radius/apps/<fixture repository ID>/` and its `radapp.io/environment` tag names the same environment, and labelled workloads and the `default-cloud-e2e` namespace on both clusters. Labelled workloads are the kinds Radius renders, the probe Jobs, the containers Recipe's ServiceAccount, and the ReplicaSets and Pods made from them, which carry the same labels. A delete in the background, as Radius's own, removes a Deployment before its Pods, so the sweep reads and deletes the Pods too. It deletes each workload in the foreground, so the workload stays listed until its Pods are gone. It also deletes the secrets recipe's `Secret`s, those labelled `app=cloud-e2e` with a `resource` label in any namespace, but only when no other `radtest-aws-` environment is left. Like the `default-cloud-e2e` namespace, they carry no environment label, and every run's have the same names, so the sweep can't tell which environment wrote them. It never deletes a `Secret` without both labels.
 3. Checks that nothing of that environment is left.
 4. Deletes its deployment records and GHCR state package, then, under the deploy role's lock, removes its trust subjects, inline policy, app boundary, and access entry with the product's own removal code, and deletes its GitHub environment.
 
@@ -178,7 +183,7 @@ If step 2 or 3 fails, the environment keeps everything step 4 removes, so the ne
 
 It deletes an RDS resource only when it is in one of the two test regions, named the way the recipe names it, tagged with a `radtest-aws-` environment, not tagged `RadiusCreationTimestamp`, and, for instances, subnet groups, and snapshots, in one of the clusters' VPCs. It never deletes a group that another instance uses, the deploy or test role, the identity provider, a cluster, a node group, or a VPC. A read that fails stops that sweep before it deletes anything. RDS deletes finish in the background, so after each delete the sweep waits for the resource to be gone, and a run that finds a snapshot still `deleting` waits for it instead of deleting it again. The sweep can run longer than the hour its GitHub App token lives, so it mints a new token with the same permissions every 45 minutes.
 
-The job's last step checks, whatever their age, the recipe's RDS resources, the app roles and every managed policy under the fixture repository's app path (`/radius/apps/<fixture repository ID>/`) and the Pod Identity associations whose role is under it, workloads and the namespace on both clusters, the node groups' size, the deploy role's lock, and the deploy role's trust subjects, inline policies, and access entries. Step 4 keeps an app boundary it can't read or that an app role still uses, but deletes the GitHub environment anyway, so this check is what keeps the fixture from being reset while that boundary remains.
+The job's last step checks, whatever their age, the recipe's RDS resources, the app roles and every managed policy under the fixture repository's app path (`/radius/apps/<fixture repository ID>/`) and the Pod Identity associations whose role is under it, workloads, the recipe's `Secret`s, and the namespace on both clusters, the node groups' size, the deploy role's lock, and the deploy role's trust subjects, inline policies, and access entries. Step 4 keeps an app boundary it can't read or that an app role still uses, but deletes the GitHub environment anyway, so this check is what keeps the fixture from being reset while that boundary remains.
 
 | Error in the job log                                                                                                  | What to do                                                                                                                                                                                                                                                                                                                      |
 |-----------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -206,9 +211,29 @@ aws iam get-role --role-name <role> --query Role.AssumeRolePolicyDocument
 aws iam get-policy --policy-arn arn:aws:iam::<account>:policy/radius-lock-<role>
 ```
 
+### AWS journey failures
+
+The AWS journey's stages run in order, and a failed stage skips the rest. It leaves its state for `purge-aws`, which removes it. Each stage's failure names what is wrong; the attachments in `test-results/cloud-aws/` hold the evidence.
+
+| Failing stage         | Likely cause                                                                                                             | First thing to do                                                                                                                           |
+|-----------------------|--------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------|
+| Preflight             | The account or clusters changed, or an earlier run left state                                                            | Each finding says what to fix. For leftovers, run the cleanup workflow                                                                      |
+| Create an environment | The product's AWS setup changed, or the test role lacks a permission setup now needs                                     | Read the operation's error. For `AccessDenied`, find the call in CloudTrail and compare it with `build/cloud-e2e/aws/test-role-policy.json` |
+| Policy simulator      | The region scope setup writes on the deploy role changed                                                                 | Read `policy-simulator.json`                                                                                                                |
+| Deploy                | The deploy workflow failed, or the client never reached the database                                                     | Read the fixture's `gh-fixture-run-*.log` and `rds-instances.json`                                                                          |
+| Connection check      | The default nodes can't reach a database, or the isolated node can                                                       | Read `connection-check.json`. An isolated node that connects means its launch template lost its own security group                          |
+| Delete the app        | RDS left an instance or its groups, or other than one final snapshot per instance, or a workload or `Secret` stayed      | Read `aws-rds-*.json`                                                                                                                       |
+| Delete an environment | The product's removal left a trust subject, inline policy, app boundary, or access entry                                 | The failure lists each difference from what the live environments need                                                                      |
+| Leftovers             | A stage left state behind                                                                                                | The failure lists it. Run the cleanup workflow with `max_age_hours=0`                                                                       |
+| EKS token refresh     | The API server created the late `Secret` 17 minutes or less after the deploy's first token, or its time couldn't be read | Read `token-refresh.txt`. The fixture app needs a later Kubernetes write                                                                    |
+
+The leftover check accepts the app's `default-cloud-e2e` namespace only while it holds nothing: the deploy workflow creates it and no product delete removes it, so the fixture owns it. Only a run whose leftover check passed deletes that namespace, removes its deployment records and state packages, and resets the fixture's `main` to the AWS baseline. Any other run leaves them, and its generated workflows, for the cleanup workflow.
+
 ## When a run is cancelled
 
 Do not cancel a Cloud E2E run. Cancelling mid-flight can strand a deployment, an Entra application, and GitHub state, converting one slow run into a failure on the next one. The workflow is configured never to cancel itself for this reason. If a CI run must be stopped, dispatch the cleanup workflow after cancellation completes. If cleanup reports that Radius deletion failed, do not remove its retained identity or GitHub state manually; those are the recovery inputs needed to retry deletion. Cleanup always preserves the shared resource group and AKS cluster.
+
+The AWS suite's teardown follows the same rule for the workflows it started: it never cancels one. A deploy or delete cancelled part way leaves its resource "Updating" in the saved Radius state, and every later change to it fails with a 409 `Conflict`. Teardown waits up to 15 minutes for a run still in flight. If it's still running then, teardown fails naming the run and keeps the run's state and lease. Let that run end, then dispatch the cleanup workflow, or leave it to the daily cleanup run.
 
 ## Select a Radius version
 
@@ -259,22 +284,36 @@ A local run uses your own Azure subscription and your own copy of the fixture re
    export RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY=<you>/ai-extensions-fixture
    export RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA=<FIXTURE_BASELINE_SHA>
    export RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA=<FIXTURE_AWS_BASELINE_SHA>
-   export RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA=<FIXTURE_AWS_FAILED_DEPLOY_SHA>
    pnpm test:cloud
    ```
 
-   Copy the three SHAs from [`fixture-repository.ts`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts), or use your own commits if your copy has different ones.
+   Copy the two SHAs from [`fixture-repository.ts`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts), or use your own commits if your copy has different ones.
+
+4. To run the AWS journey instead, set up your own account as in [AWS one-time setup](#aws-one-time-setup), and sign in to the test role through an AWS CLI profile, so the run proves the role's policy is enough. Then select AWS with `RADIUS_CLOUD_E2E_CLOUD` and name the role and clusters with the same variables CI reads, keeping the three fixture variables from step 3:
+
+   ```bash
+   export AWS_PROFILE=<a profile that assumes the test role>
+   export RADIUS_CLOUD_E2E_CLOUD=aws
+   export AIEXT_CLOUD_E2E_AWS_ROLE_ARN=arn:aws:iam::<account>:role/ai-extensions-cloud-e2e
+   export AIEXT_CLOUD_E2E_AWS_REGION=us-east-2 AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME=<main cluster>
+   export AIEXT_CLOUD_E2E_AWS_SECOND_REGION=us-west-1 AIEXT_CLOUD_E2E_AWS_SECOND_EKS_CLUSTER_NAME=<second cluster>
+   pnpm test:cloud
+   ```
+
+   The run takes over an hour, so keep the Mac plugged in with the lid open, and start it under `caffeinate -dims`. A Mac that sleeps stops the canvas's polling while the cloud carries on, and the stage it was in fails without saying why. The run logs a warning at the start when it is on battery power or not under `caffeinate`.
+
+   The AWS run writes its traces to `test-results/cloud-aws/` and `playwright-report-cloud-aws/`. A run that fails leaves its state for the cleanup sweep; run it locally with the same variables, as `node packages/adapter-canvas/test/e2e-cloud/support/aws-cloud-cleanup-bundle.ts <file>` then `node <file> sweep`, with the `AWS_*` and `FIXTURE_*` variables the `purge-aws` job sets.
 
 The run stops before it changes anything when:
 
-- Only some of the four `RADIUS_CLOUD_E2E_FIXTURE_*` variables are set. Set all four or none.
+- Only some of the three `RADIUS_CLOUD_E2E_FIXTURE_*` variables are set. Set all three or none.
 - Any of them is set while `CI` is set. They are for local runs only.
 
 The run signs in with your `gh` session only when `CI` isn't set and your copy's owner isn't `radius-project`. Otherwise it needs the fixture's GitHub App, which only CI has. No personal access token is used anywhere.
 
 ## Run the journey in the GitHub Copilot app
 
-By default, the suite drives this checkout's canvas in headless Chromium on Linux. This is the production path. Scheduled runs use it unless the optional host variable selects the app. The workflow gives both hosts 340 minutes; the harness keeps its existing Playwright test and suite limits.
+By default, the suite drives this checkout's canvas in headless Chromium on Linux. This is the production path. Scheduled runs use it unless the optional host variable selects the app. The workflow gives both hosts 360 minutes. The AWS journey runs only on the harness for now; on the app host its steps skip and say why.
 
 You can also drive the same journey through the GitHub Copilot desktop app on a disposable GitHub-hosted Windows runner. This host is opt-in. It adds one test that runs first. The test opens a preparation session and waits for an explicit Idle status. It verifies that the session belongs to the disposable profile, points to the fixture repository and baseline, and has no edits. It then removes the old `.radius` directory before sending the modeling prompt. The Radius agent generates a new model from source. The test requires stable files, an explicit Idle status, and a fresh origin record with the correct source commit and model hash. The suite publishes that model, then runs the lifecycle and edge-case tests in the app's Radius canvas. The signed-out probe skips on this host, because the product's Azure CLI runs in the app and not in the test process.
 
@@ -314,7 +353,7 @@ The workflow reads these repository Actions variables:
 | `AIEXT_CLOUD_E2E_FOREIGN_APP_NAME`   | Not set                                | Optional. Names the seeded foreign app            |
 | `AIEXT_CLOUD_E2E_ORPHAN_APP_NAME`    | Not set                                | Optional. Names the seeded orphan app             |
 
-The fixture repository is pinned by [`FIXTURE_BASELINE_SHA`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts). The AWS baseline and failed-deploy commits are pinned next to it, and the fixture's `baselines/aws` branch keeps them reachable. A run starts only when the fixture branch is at either baseline, and moves it to its own baseline after the rest of the clean-slate check passes. Cleanup resets the branch to the Azure baseline. CI requires both cluster variables, verifies the cluster through `az aks show`, and fails before the product journey if either value is absent, malformed, inaccessible, in a different location, not fully provisioned, or stopped. Local runs may omit both variables to provision disposable infrastructure in the developer's own subscription.
+The fixture repository is pinned by [`FIXTURE_BASELINE_SHA`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts). The AWS baseline is pinned next to it, and the fixture's `baselines/aws` branch keeps it reachable, along with the commits for the failed-deploy stage that is on hold until #1301. A run starts only when the fixture branch is at either baseline, and moves it to its own baseline after the rest of the clean-slate check passes. If the fixture repository doesn't have the pinned commit, the run stops right after cloning, before it changes anything, and names the branch to push it to: `main` for the Azure baseline, `baselines/aws` for the AWS one. Cleanup resets the branch to the Azure baseline. CI requires both cluster variables, verifies the cluster through `az aks show`, and fails before the product journey if either value is absent, malformed, inaccessible, in a different location, not fully provisioned, or stopped. Local runs may omit both variables to provision disposable infrastructure in the developer's own subscription.
 
 ### AWS configuration
 
@@ -351,7 +390,11 @@ for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; do
    ```bash
    eksctl create cluster -f "$WORK/main-cluster.yaml" --write-kubeconfig=false
    eksctl create cluster -f "$WORK/second-cluster.yaml" --without-nodegroup --write-kubeconfig=false
-   # eksctl installs vpc-cni, kube-proxy, coredns, and metrics-server itself.
+   # The configs install only the add-ons they list, so eksctl doesn't add
+   # metrics-server: with no nodes its API has no endpoints, and Kubernetes
+   # then can't finish deleting a namespace. Preflight refuses a cluster that
+   # has it. On a cluster made before this, delete it:
+   #   aws eks delete-addon --cluster-name <cluster> --region <region> --addon-name metrics-server
    aws eks create-addon --cluster-name "$SECOND_CLUSTER" --region "$SECOND_REGION" \
      --addon-name eks-pod-identity-agent --tags ai-extensions-cloud-e2e=infrastructure
    for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do

@@ -845,7 +845,7 @@ export async function setupAwsDeployIdentity(
     LIMIT_EXCEEDED.test(result.stderr) ?
       fail(
         "aws-role-limit-exceeded",
-        `IAM role ${roleName} has reached the 10,240-character inline-policy limit, which cannot be raised. Radius's policies fit about 15 environments when no other inline policies use the space. Delete an unused environment or choose another role. AWS reported: ${detail(result)}`
+        `IAM role ${roleName} has reached the 10,240-character inline-policy limit, which cannot be raised. Radius's policies fit about 14 environments when no other inline policies use the space. Delete an unused environment or choose another role. AWS reported: ${detail(result)}`
       )
     : fail(
         "aws-role-policy-failed",
