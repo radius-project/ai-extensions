@@ -104,13 +104,13 @@ export const PATH_RULES = [
   },
   {
     pattern:
-      /^packages\/core\/src\/(platforms\/|workflows\/|setup-[^/]+|credential-redaction\.[^/]+$)|^packages\/adapter-shared\/src\/(?:setup-[^/]+|deployment-[^/]+|(?:(?:production|runtime)-deployment|ghcr-bootstrap)\.[^/]+$)/,
+      /^packages\/core\/src\/(platforms\/|workflows\/|setup-[^/]+|(?:credential-redaction|delete-env-run-classifier|environment-delete-admission)\.[^/]+$)|^packages\/adapter-shared\/src\/(?:setup-[^/]+|deployment-[^/]+|azure-environment-delete-[^/]+|(?:(?:production|runtime)-deployment|ghcr-bootstrap|radius-environment-workflow-deletion)\.[^/]+$)/,
     tier: "high",
     reason: "Platform, identity and workflow generation/publication"
   },
   {
     pattern:
-      /^packages\/adapter-canvas\/src\/(azure-[^/]+|credential-[^/]+|github-[^/]+|gh(?:\.|-)[^/]*|ghcr[^/]*|(?:credentials|shared|deploy)\.[^/]+$|operations(?:\.|-)[^/]*|publish-targets[^/]*|infra[^/]*|verification-plan[^/]*|runtime\/(?:environment-(?:account-context|operation-execution|setup-effects|tools)|production-environment-binding|production-github-account-context|production-deployment|deployment-(?:tools|account))[^/]*|server\/(?:routes\/(?:azure-[^/]+|setup-[^/]+|(?:identity-auth|aws-discovery|deployments)\.[^/]+$|graphs-planning-writes[^/]*|graph-workflows[^/]*)|services\/(?:aws-[^/]+|azure-[^/]+|create-environment-[^/]+|github-[^/]+|setup-[^/]+|workflow-[^/]+|branch-[^/]+|recovered-branch-delete[^/]*|pull-request-url[^/]*|gh-command-result[^/]*|configure-environment[^/]*|environment-deletion[^/]*|radius-environment-workflow-deletion[^/]*|deploy(?:ment)?-[^/]*)))/,
+      /^packages\/adapter-canvas\/src\/(azure-[^/]+|credential-[^/]+|github-[^/]+|gh(?:\.|-)[^/]*|ghcr[^/]*|(?:credentials|shared|deploy)\.[^/]+$|operations(?:\.|-)[^/]*|publish-targets[^/]*|infra[^/]*|verification-plan[^/]*|runtime\/(?:environment-(?:account-context|operation-execution|setup-effects|tools)|production-environment-binding|production-github-account-context|production-deployment|deployment-(?:tools|account))[^/]*|server\/(?:routes\/(?:azure-[^/]+|setup-[^/]+|create-environment-[^/]+|(?:identity-auth|aws-discovery|deployments)\.[^/]+$|graphs-planning-writes[^/]*|graph-workflows[^/]*)|services\/(?:aws-[^/]+|azure-[^/]+|create-environment-[^/]+|github-[^/]+|setup-[^/]+|workflow-[^/]+|branch-[^/]+|recovered-branch-delete[^/]*|pull-request-url[^/]*|gh-command-result[^/]*|configure-environment[^/]*|environment-deletion[^/]*|radius-environment-workflow-deletion[^/]*|deploy(?:ment)?-[^/]*)))/,
     tier: "high",
     reason: "Credential, cloud and workflow publication boundary"
   },

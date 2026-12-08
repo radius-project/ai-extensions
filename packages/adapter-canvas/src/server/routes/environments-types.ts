@@ -117,14 +117,7 @@ export interface EnvironmentsDependencies extends VerificationStatusDependencies
   discoverEnvironmentTarget(
     repo: string,
     environment: string
-  ): Promise<{
-    provider: string;
-    clientId: string;
-    tenantId: string;
-    repoId: number;
-    // AWS only: the shared deploy role the environment's trust lives on.
-    roleArn?: string;
-  }>;
+  ): Promise<import("@radius-project/core").EnvironmentDeleteTarget>;
   // Async delete-operation lifecycle (issue #303). Shares the create flow's
   // OperationRecord registry, persistence, and server-owned task scheduler.
   activeDeleteOperation(

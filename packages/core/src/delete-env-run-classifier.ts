@@ -1,4 +1,9 @@
-import { DELETE_ENV_GUARD_STEP_NAME } from "@radius-project/core";
+import { DELETE_ENV_GUARD_STEP_NAME } from "./workflows/delete.js";
+
+export interface RadiusEnvDeletionOutcome {
+  outcome: "deleted" | "not_found" | "failed" | "apps_present";
+  detail?: string;
+}
 
 // One step of a completed delete-environment workflow run, narrowed to the two
 // fields the classifier needs.

@@ -19,6 +19,7 @@ import {
   createDeploymentIdentityReader,
   createDeploymentObservationBindings,
   createGraphSourceBindings,
+  createRadiusEnvironmentWorkflowDeletion,
   readWorkspaceFile,
   type DeploymentRuntime
 } from "@radius-project/adapter-shared";
@@ -230,8 +231,6 @@ import { createDeployRequestService } from "./server/services/deploy-request.js"
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
-import { createRadiusEnvironmentWorkflowDeletion } from "./server/services/radius-environment-workflow-deletion.js";
-
 import {
   deleteGitHubEnvironmentIdempotent as deleteGitHubEnvironmentPrimitive,
   selectedEnvironmentReader
