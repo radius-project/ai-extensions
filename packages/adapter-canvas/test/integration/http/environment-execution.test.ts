@@ -2558,6 +2558,7 @@ describe("production environment owner HTTP binding", () => {
   it("refuses construction without the shared owner", () => {
     const options = {
       ...createTestMutationClaims(),
+      invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
@@ -2576,6 +2577,7 @@ describe("production environment owner HTTP binding", () => {
   it("refuses construction without the shared account context", () => {
     const options = {
       ...createTestMutationClaims(),
+      invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
@@ -2594,6 +2596,7 @@ describe("production environment owner HTTP binding", () => {
   it("refuses construction without the AWS switch", () => {
     const options = {
       ...createTestMutationClaims(),
+      invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),

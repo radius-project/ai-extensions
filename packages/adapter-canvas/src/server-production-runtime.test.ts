@@ -110,26 +110,28 @@ afterEach(async () => {
 });
 
 describe("production canvas server runtime", () => {
-  it.each(["applicationDeleteRecovery", "reserveDeploymentMutation"] as const)(
-    "refuses to construct production HTTP without %s",
-    (missing) => {
-      const options = {
-        ...createTestMutationClaims(),
-        deploymentRuntime: createTestDeploymentRuntime(),
-        awsEnabled: false,
-        executionOwner: createEnvironmentExecutionOwner(),
-        accountContext: accountContext()
-      };
-      const complete = {
-        ...options,
-        environment: createProductionEnvironmentBinding(options)
-      };
-      Reflect.deleteProperty(complete, missing);
-      expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
-        `Missing canvas server dependency: ${missing}`
-      );
-    }
-  );
+  it.each([
+    "applicationDeleteRecovery",
+    "reserveDeploymentMutation",
+    "environment"
+  ] as const)("refuses to construct production HTTP without %s", (missing) => {
+    const options = {
+      ...createTestMutationClaims(),
+      deploymentRuntime: createTestDeploymentRuntime(),
+      awsEnabled: false,
+      invalidateEnvironmentListing: () => {},
+      executionOwner: createEnvironmentExecutionOwner(),
+      accountContext: accountContext()
+    };
+    const complete = {
+      ...options,
+      environment: createProductionEnvironmentBinding(options)
+    };
+    Reflect.deleteProperty(complete, missing);
+    expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
+      `Missing canvas server dependency: ${missing}`
+    );
+  });
 
   it("reuses a loopback instance, updates its page, isolates instances, and cleans up idempotently", async () => {
     let now = 100;

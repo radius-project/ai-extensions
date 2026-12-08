@@ -169,7 +169,7 @@ export interface ProductionEnvironmentBindingOptions {
   awsEnabled: boolean;
   cliExec?: typeof cliExec;
   environmentOperationRunner?: EnvironmentOperationRunner;
-  invalidateEnvironmentListing?(repo: string): void;
+  invalidateEnvironmentListing(repo: string): void;
 }
 
 export function createProductionEnvironmentBinding(
@@ -179,6 +179,7 @@ export function createProductionEnvironmentBinding(
     executionOwner,
     accountContext,
     awsEnabled,
+    invalidateEnvironmentListing,
     cliExec: cliExecPort = cliExec
   } = options;
   if (!executionOwner)
@@ -187,6 +188,10 @@ export function createProductionEnvironmentBinding(
     throw new Error("Missing environment binding dependency: accountContext");
   if (typeof awsEnabled !== "boolean")
     throw new Error("Missing environment binding dependency: awsEnabled");
+  if (typeof invalidateEnvironmentListing !== "function")
+    throw new Error(
+      "Missing environment binding dependency: invalidateEnvironmentListing"
+    );
   let resolvePanelRunner:
     | ((
         instanceId: string,
@@ -198,8 +203,6 @@ export function createProductionEnvironmentBinding(
     | undefined;
   const githubAccountCoordinator = accountContext.coordinator;
   const templates = workflowTemplates(awsEnabled);
-  const invalidateEnvironmentListing = (repo: string) =>
-    options.invalidateEnvironmentListing?.(repo);
   const awsEnvironmentAccess =
     createAwsEnvironmentAccess<EnvironmentOperationRecord>({
       runAws: runAwsCli,

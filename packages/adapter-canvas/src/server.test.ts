@@ -1838,6 +1838,7 @@ describe("environment deletion session reporting coordinator", () => {
             },
             verificationStatus: unexpectedSetup,
             admitRecoveryRollback: unexpectedSetup,
+            invalidateEnvironmentListing: () => {},
             runDeletion
           }),
         operationControl: unexpectedSetup,

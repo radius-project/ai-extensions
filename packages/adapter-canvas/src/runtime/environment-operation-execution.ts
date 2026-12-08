@@ -119,7 +119,7 @@ const GH_COMMAND_PRESENTATION = resolveGhCommandPresentation();
 export interface EnvironmentOperationExecutionDependencies {
   // The AWS developer switch. Cleanup runs no AWS command while it is off.
   awsEnabled: boolean;
-  invalidateEnvironmentListing?: (repo: string) => void;
+  invalidateEnvironmentListing: (repo: string) => void;
   awsEnvironmentAccess: Pick<
     AwsEnvironmentAccess<EnvironmentOperationRecord>,
     "setup" | "release" | "rollback"
@@ -168,6 +168,7 @@ export function createEnvironmentOperationExecution(
     awsEnvironmentAccess,
     executionOwner,
     accountContext,
+    invalidateEnvironmentListing,
     setupServices,
     scope: attachment
   } = dependencies;
@@ -176,6 +177,10 @@ export function createEnvironmentOperationExecution(
     throw new Error("Missing request coordinator dependency: accountContext");
   if (typeof dependencies.awsEnabled !== "boolean")
     throw new Error("Missing request coordinator dependency: awsEnabled");
+  if (typeof invalidateEnvironmentListing !== "function")
+    throw new Error(
+      "Missing request coordinator dependency: invalidateEnvironmentListing"
+    );
   if (
     typeof awsEnvironmentAccess?.setup !== "function" ||
     typeof awsEnvironmentAccess.release !== "function" ||
@@ -456,8 +461,7 @@ export function createEnvironmentOperationExecution(
                 fail: async (status, error, code) => {
                   await finalizeSetupFailure(operation, {
                     isStopped: setupIsStopped(operation),
-                    invalidateEnvironmentListing:
-                      dependencies.invalidateEnvironmentListing,
+                    invalidateEnvironmentListing,
                     status,
                     error,
                     code,
@@ -486,8 +490,7 @@ export function createEnvironmentOperationExecution(
               await finalizeSetupFailure(operation, {
                 isStopped: setupIsStopped(operation),
                 ...input,
-                invalidateEnvironmentListing:
-                  dependencies.invalidateEnvironmentListing,
+                invalidateEnvironmentListing,
                 stage: operation.currentStage,
                 classification:
                   input.code === "repo-admin-required" ?
@@ -987,9 +990,7 @@ export function createEnvironmentOperationExecution(
         runDeleteEnvironment: cleanupGitHub.deleteEnvironment,
         readEnvironment: cleanupGitHub.readEnvironment,
         persistJournal: () => operations.persist(),
-        invalidateEnvironmentListing: (repo) => {
-          dependencies.invalidateEnvironmentListing?.(repo);
-        },
+        invalidateEnvironmentListing,
         steps
       });
       warnings.push(...environmentCleanup.warnings);
@@ -1079,7 +1080,7 @@ export function createEnvironmentOperationExecution(
     // environment it just removed.
     const cleanupRepo = String(op.repo || "");
     if (cleanupRepo !== "" && cleanupRemovedGitHubEnvironment(results)) {
-      dependencies.invalidateEnvironmentListing?.(cleanupRepo);
+      invalidateEnvironmentListing(cleanupRepo);
     }
     recordCleanupState(op, {
       attempts: azureCleanup.attempt,
@@ -1326,9 +1327,7 @@ export function createEnvironmentOperationExecution(
         runDeleteEnvironment: cleanupGitHub.deleteEnvironment,
         readEnvironment: cleanupGitHub.readEnvironment,
         persistJournal: () => operations.persist(),
-        invalidateEnvironmentListing: (repo) => {
-          dependencies.invalidateEnvironmentListing?.(repo);
-        },
+        invalidateEnvironmentListing,
         steps,
         isStopped
       });

@@ -88,6 +88,8 @@ export default defineConfig({
       "src/runtime/environment-account-context.test.ts",
       "src/server/services/github-account-{coordinator,readiness}.test.ts",
       "src/server-environment-execution.test.ts",
+      "src/runtime/environment-operation-execution.test.ts",
+      "src/runtime/production-environment-binding.test.ts",
       "test/integration/runtime/environment-execution.test.ts",
       "src/server/services/discovery.test.ts",
       "src/server/services/discovery-diagnostics.test.ts",

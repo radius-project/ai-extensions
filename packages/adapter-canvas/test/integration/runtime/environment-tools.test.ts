@@ -182,6 +182,7 @@ async function composition(
     awsEnabled: options.awsEnabled ?? false,
     executionOwner: owner,
     accountContext,
+    invalidateEnvironmentListing: () => {},
     ...(options.realSetup ? {} : { environmentOperationRunner: runner })
   });
   const ready = vi.fn(async ({ login }: { login: string }) => ({
