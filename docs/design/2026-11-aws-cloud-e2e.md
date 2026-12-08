@@ -109,7 +109,7 @@ A boundary caps only the role it's on, not the roles that role creates. The app 
 
 This is an accepted risk for the shared test account, because the account already allows broader access to other CI. [#1276](https://github.com/radius-project/ai-extensions/issues/1276) is the fast follow that removes it: the deploy identity stops creating IAM roles. An organization-level guard on `role/radius/apps/*`, such as a service control policy that denies those roles IAM, `sts:AssumeRole`, organizations, account, and `s3:PutAccountPublicAccessBlock`, would harden it further, but isn't a prerequisite.
 
-The deploy role can't create service-linked roles. RDS's already exists; a new service's recipe may need an administrator to create one. If the deploy role is missing, setup stops and changes nothing, because the test role can't create roles.
+The product's deploy policy allows creating service-linked roles only for RDS (which DocumentDB also uses), ElastiCache, OpenSearch, and Amazon MQ, but this deploy role's boundary denies all of them. Each service's role must already exist in the test account: RDS's does, and a new service's recipe needs an administrator to create its role once. If the deploy role is missing, setup stops and changes nothing, because the test role can't create roles.
 
 ### The clusters
 
