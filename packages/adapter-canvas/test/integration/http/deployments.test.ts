@@ -3,10 +3,14 @@ import {
   redactCredentials
 } from "@radius-project/core";
 import { redactGhCredentials } from "../../../src/gh.js";
+import { createTestMutationClaims } from "../../support/server/mutation-claims.js";
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { parseDocument } from "yaml";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
@@ -69,6 +73,8 @@ import {
   createWorkflowArtifactReader,
   createDeploymentRepository,
   createDeploymentWorkflows,
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims,
   type WorkflowExecution
 } from "@radius-project/adapter-shared";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
@@ -78,9 +84,19 @@ import {
   settleDeployStatuses
 } from "../../../src/deploy-artifacts.js";
 import { createUnconfirmedMonitor } from "../../support/server/unconfirmed-monitor.js";
+import { validateBrowserMutationRequest } from "../../../src/server/browser-mutation.js";
 import { createDeferred } from "../../support/browser/fakes.js";
 import { createWorkflowObservationScope } from "../../../src/server/services/workflow-observation-scope.js";
 import { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
+import {
+  approved as deleteFixtureApproval,
+  fixture as withDeleteFixture,
+  login as deleteFixtureLogin,
+  ok as deleteFixtureResponse,
+  proof as deleteFixtureProof,
+  row as deleteFixtureRow,
+  target as deleteFixtureTarget
+} from "../../support/server/application-delete-fixture.js";
 import { createProductionDeploymentRuntime } from "../../../src/runtime/production-deployment.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
@@ -185,7 +201,10 @@ function start(
       | "logError"
     >
   > = {},
-  { awsEnabled = true }: { awsEnabled?: boolean } = {}
+  {
+    awsEnabled = true,
+    recoveryNonce
+  }: { awsEnabled?: boolean; recoveryNonce?: string } = {}
 ): Harness {
   const state: CanvasState = {};
   const runtime = createTestDeploymentRuntime();
@@ -240,7 +259,9 @@ function start(
     roleName: "radius-deploy-octo-todolist",
     added: []
   };
+  const mutations = createTestMutationClaims();
   const awsTrustRepair = createAwsTrustRepairService({
+    reserveMutation: mutations.reserveDeploymentMutation,
     awsEnabled,
     readInstanceState: () => readInstanceState(),
     cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
@@ -254,6 +275,7 @@ function start(
     errorMessage: (error) => String(error)
   });
   const abandonment = createDeploymentAbandonmentService({
+    reserveMutation: mutations.reserveDeploymentMutation,
     isValidRepoSlug,
     readInstanceState: () => readInstanceState(),
     activeDeploymentMutation,
@@ -401,7 +423,17 @@ function start(
         instances,
         routes,
         markActivity,
-        validateBrowserMutation: () => true,
+        validateBrowserMutation: (context) =>
+          (
+            recoveryNonce &&
+            context.pathname === "/api/recover-application-delete"
+          ) ?
+            validateBrowserMutationRequest({
+              request: context.request,
+              baseUrl: instances.get(instanceId)?.baseUrl ?? "",
+              nonce: recoveryNonce
+            })
+          : true,
         handleUnmatchedRequest: (_request, response) => {
           response.writeHead(404);
           response.end("unmatched");
@@ -537,13 +569,16 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     const unexpected = () => {
       throw new Error("Unexpected external deletion work");
     };
+    const mutations = createTestMutationClaims();
     const deployment = createProductionDeploymentRuntime({
-      awsEnabled: false
+      awsEnabled: false,
+      reserveMutation: mutations.reserveDeploymentMutation
     });
     const sdk = await createRuntimeSdkHarness({}, (deps) => {
       deps.deployment = deployment;
     });
     const bindDelete = createApplicationDeleteBinding({
+      recovery: mutations.applicationDeleteRecovery,
       readDeleteLogin: async () => "fixture",
       isShuttingDown: () => deployment.owner.isShuttingDown(),
       createExecutor: unexpected,
@@ -576,6 +611,558 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     }
     expect(harness.dispatches).toEqual([]);
   });
+
+  it.each(["accepted", "unconfirmed"] as const)(
+    "forwards fresh force proof through the real loopback binding when dispatch is %s",
+    async (outcome) => {
+      await withDeleteFixture(async ({ ports, run }) => {
+        ports.resolveDeploymentWith = () => async () => ({
+          ...deleteFixtureRow,
+          status: "delete-failed"
+        });
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        const sent = vi.fn();
+        run.mockImplementation(async (args, options) => {
+          if (args.includes("POST")) {
+            expect(args).toContain(
+              `/repos/${deleteFixtureTarget.repo}/actions/workflows/21/dispatches`
+            );
+            sent(JSON.parse(options?.stdin ?? ""));
+            if (outcome === "unconfirmed") throw new Error("Lost response");
+            return {
+              code: 0,
+              stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+              stderr: ""
+            };
+          }
+          if (args[1]?.includes("/runs?"))
+            return deleteFixtureResponse({ total_count: 0, workflow_runs: [] });
+          return read(args, options);
+        });
+        start({
+          bindDelete: createApplicationDeleteBinding(ports),
+          readDeleteLogin: ports.readDeleteLogin
+        });
+        const entry = await container!.getOrCreate("panel-a");
+        const body = deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: deleteFixtureLogin,
+          force: true
+        });
+        const response = await post(
+          entry.baseUrl,
+          "/api/delete-deployment",
+          body
+        );
+        if (outcome === "accepted") {
+          expect(response.status).toBe(200);
+          expect(await response.json()).toEqual({
+            success: true,
+            forced: true,
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+          });
+        } else {
+          expect(response.status).toBe(504);
+          expect(await response.json()).toMatchObject({
+            dispatch: "unconfirmed",
+            error: expect.stringContaining("did not resend")
+          });
+          const repeated = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            body
+          );
+          expect(repeated.status).toBe(409);
+          expect(await repeated.json()).toMatchObject({
+            error: expect.stringContaining("The target remains blocked")
+          });
+        }
+        expect(sent).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            inputs: expect.objectContaining({
+              force: true,
+              approved_force_proof: `${deleteFixtureProof.artifactId}:${deleteFixtureProof.digest}`
+            })
+          })
+        );
+      });
+    }
+  );
+
+  it.each([
+    { login: deleteFixtureLogin, received: false },
+    { login: deleteFixtureLogin, received: true },
+    { login: "radius-app[bot]", received: false }
+  ])(
+    "holds and reconciles the durable claim across panels as $login (receipt: $received)",
+    async ({ login, received }) => {
+      const directory = await mkdtemp(join(tmpdir(), "radius-delete-http-"));
+      onTestFinished(() => rm(directory, { recursive: true, force: true }));
+      await withDeleteFixture(async ({ ports, run, executor }) => {
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        const sent = vi.fn();
+        const installation = login !== deleteFixtureLogin;
+        const actorId = installation ? 73 : 17;
+        const originalRun = {
+          id: 8,
+          run_attempt: 1,
+          workflow_id: 21,
+          display_title: "Radius - Delete dev [radius:v1 app=todo] dep-fixture",
+          repository: { id: 5 },
+          event: "workflow_dispatch",
+          path: ".github/workflows/delete-application.yml",
+          head_sha: "b".repeat(40),
+          actor: { id: actorId },
+          created_at: new Date(ports.now()).toISOString()
+        };
+        let published = received;
+        let terminal = false;
+        let observationUnavailable = true;
+        let providerAvailable = true;
+        let saveReceiptOnRunRead = false;
+        const claims = createDeploymentMutationClaims(directory);
+        const observationFailure = new Error("Run history unavailable");
+        const log = vi.spyOn(console, "error").mockImplementation(() => {});
+        onTestFinished(() => {
+          log.mockRestore();
+        });
+        run.mockImplementation(async (args, options) => {
+          if (installation && args[1] === "/user")
+            return {
+              code: 1,
+              stdout: "",
+              stderr: "gh: Resource not accessible by integration (HTTP 403)"
+            };
+          if (installation && args[1] === "/users/radius-app%5Bbot%5D")
+            return deleteFixtureResponse({ id: actorId, login, type: "Bot" });
+          if (
+            !providerAvailable &&
+            args[1]?.endsWith(
+              `/contents/.github/workflows/delete-azure.yml?ref=${originalRun.head_sha}`
+            )
+          )
+            return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+          if (args.includes("POST")) {
+            sent();
+            if (received)
+              return {
+                code: 0,
+                stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+                stderr: ""
+              };
+            throw new Error("Lost response");
+          }
+          if (args[1]?.includes("/runs?")) {
+            if (observationUnavailable) {
+              observationUnavailable = false;
+              throw observationFailure;
+            }
+            return deleteFixtureResponse({
+              total_count: published ? 1 : 0,
+              workflow_runs: published ? [originalRun] : []
+            });
+          }
+          if (args[1]?.endsWith("/actions/runs/8")) {
+            if (observationUnavailable) {
+              observationUnavailable = false;
+              throw observationFailure;
+            }
+            if (saveReceiptOnRunRead) {
+              const pending = claims.pendingDelete({
+                ...deleteFixtureTarget,
+                host: "github.com",
+                repositoryId: 5
+              });
+              if (!pending) throw new Error("Missing pending delete");
+              claims.recordReceipt(pending.claim, 8);
+            }
+            return deleteFixtureResponse({
+              ...originalRun,
+              status: terminal ? "completed" : "in_progress",
+              conclusion: terminal ? "failure" : null
+            });
+          }
+          if (args[1]?.endsWith("/actions/runs/9"))
+            return deleteFixtureResponse({
+              ...originalRun,
+              id: 9,
+              display_title: "A different delete",
+              status: "completed",
+              conclusion: "success"
+            });
+          return read(args, options);
+        });
+        const recoveryNonce = "fixture-recovery-nonce";
+        const readDeleteLogin = async () => login;
+        start(
+          {
+            bindDelete: createApplicationDeleteBinding({
+              ...ports,
+              readDeleteLogin,
+              createExecutor: async () => ({ ...executor, login }),
+              recovery: createApplicationDeleteRecovery(claims)
+            }),
+            readDeleteLogin
+          },
+          { recoveryNonce }
+        );
+        const request = deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: login
+        });
+        const first = await container!.getOrCreate("panel-a");
+        const second = await container!.getOrCreate("panel-b");
+        const send = (baseUrl: string) =>
+          post(baseUrl, "/api/delete-deployment", request);
+        const initial = await send(first.baseUrl);
+        if (received) {
+          expect(initial.status).toBe(200);
+          expect(await initial.json()).toMatchObject({
+            runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+          });
+        } else {
+          expect(initial.status).toBe(504);
+          expect(await initial.json()).toMatchObject({
+            dispatch: "unconfirmed"
+          });
+        }
+        expect(log).toHaveBeenCalledWith(
+          expect.stringContaining(observationFailure.message)
+        );
+        expect(
+          claims.pendingDelete({
+            ...deleteFixtureTarget,
+            host: "github.com",
+            repositoryId: 5
+          })?.intent
+        ).toMatchObject({ account: login, accountId: actorId });
+        const blocked = await send(second.baseUrl);
+        expect(blocked.status).toBe(409);
+        expect(await blocked.json()).toMatchObject({
+          error: expect.stringContaining("dep-fixture")
+        });
+        published = true;
+        terminal = true;
+        providerAvailable = false;
+        const missingWorkflow = await send(second.baseUrl);
+        expect(missingWorkflow.status).toBe(409);
+        expect(await missingWorkflow.json()).toMatchObject({
+          error: expect.stringContaining("remains blocked")
+        });
+        providerAvailable = true;
+        if (received) {
+          const observed = await send(second.baseUrl);
+          expect(observed.status).toBe(409);
+          expect(await observed.json()).toMatchObject({
+            error: expect.stringContaining("confirm again")
+          });
+        } else {
+          published = false;
+          const recover = (recoveryRunId: unknown, authorize = true) =>
+            fetch(`${second.baseUrl}/api/recover-application-delete`, {
+              method: "POST",
+              headers:
+                authorize ?
+                  {
+                    Origin: second.baseUrl,
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Radius-Mutation-Nonce": recoveryNonce
+                  }
+                : {},
+              body: JSON.stringify({
+                ...deleteFixtureTarget,
+                deleteLogin: login,
+                recoveryRunId
+              })
+            });
+          expect((await recover(8, false)).status).toBe(403);
+          expect((await recover("8")).status).toBe(400);
+          expect((await recover(9)).status).toBe(409);
+          expect((await send(second.baseUrl)).status).toBe(409);
+          saveReceiptOnRunRead = true;
+          const raced = await recover(8);
+          expect(raced.status).toBe(409);
+          expect(await raced.json()).toMatchObject({
+            error: expect.stringContaining("claim changed")
+          });
+          saveReceiptOnRunRead = false;
+          const recovered = await recover(8);
+          expect(recovered.status).toBe(200);
+          expect(await recovered.json()).toMatchObject({ recovered: true });
+          expect((await recover(8)).status).toBe(409);
+        }
+        expect(sent).toHaveBeenCalledOnce();
+        expect(run).toHaveBeenCalledWith(
+          [
+            "api",
+            `/repos/${deleteFixtureTarget.repo}/contents/.github/workflows/delete-azure.yml?ref=${originalRun.head_sha}`
+          ],
+          expect.anything()
+        );
+      });
+    }
+  );
+
+  it("tracks a delete published only after the first durable history scan", async () => {
+    await withDeleteFixture(async ({ ports, run }) => {
+      const read = run.getMockImplementation();
+      if (!read) throw new Error("Missing GitHub fixture");
+      const sends = vi.fn();
+      let scans = 0;
+      const originalRun = {
+        id: 8,
+        run_attempt: 1,
+        workflow_id: 21,
+        display_title: "Radius - Delete dev [radius:v1 app=todo] dep-fixture",
+        repository: { id: 5 },
+        event: "workflow_dispatch",
+        path: ".github/workflows/delete-application.yml",
+        head_sha: "a".repeat(40),
+        actor: { id: 17 },
+        status: "in_progress"
+      };
+      run.mockImplementation(async (args, options) => {
+        if (args.includes("POST")) {
+          sends();
+          return { code: 0, stdout: "HTTP/2 204\r\n\r\n", stderr: "" };
+        }
+        if (args[1]?.includes("/runs?")) {
+          scans += 1;
+          return deleteFixtureResponse({
+            total_count: scans === 1 ? 0 : 1,
+            workflow_runs: scans === 1 ? [] : [originalRun]
+          });
+        }
+        if (args[1]?.endsWith("/actions/runs/8"))
+          return deleteFixtureResponse(originalRun);
+        return read(args, options);
+      });
+      start({
+        bindDelete: createApplicationDeleteBinding(ports),
+        readDeleteLogin: ports.readDeleteLogin
+      });
+      const entry = await container!.getOrCreate("panel-a");
+      const response = await post(
+        entry.baseUrl,
+        "/api/delete-deployment",
+        deleteBody({
+          ...deleteFixtureTarget,
+          runUrl: deleteFixtureApproval.runUrl,
+          deleteLogin: deleteFixtureLogin
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+      });
+      expect(scans).toBe(2);
+      expect(sends).toHaveBeenCalledOnce();
+    });
+  });
+
+  it.each([false, true])(
+    "recovers an old receiptless claim over loopback without sending a delete (late run: %s)",
+    async (lateRun) => {
+      const directory = await mkdtemp(
+        join(tmpdir(), "radius-abandon-delete-http-")
+      );
+      onTestFinished(() => rm(directory, { recursive: true, force: true }));
+      await withDeleteFixture(async ({ ports, run }) => {
+        const read = run.getMockImplementation();
+        if (!read) throw new Error("Missing GitHub fixture");
+        let switchAfterHistory = false;
+        let selectedLogin = deleteFixtureLogin;
+        const eligibleAt = ports.now();
+        const dispatchedAt = eligibleAt - 24 * 60 * 60 * 1000;
+        const lateOriginal = {
+          id: 8,
+          run_attempt: 1,
+          workflow_id: 21,
+          display_title: "Radius - Delete dev [radius:v1 app=todo] dep-manual",
+          repository: { id: 5 },
+          event: "workflow_dispatch",
+          path: ".github/workflows/delete-application.yml",
+          head_sha: "a".repeat(40),
+          actor: { id: 17 },
+          created_at: new Date(dispatchedAt + 11 * 60 * 1000).toISOString(),
+          status: "completed",
+          conclusion: "success"
+        };
+        run.mockImplementation(async (args, options) => {
+          if (args[1]?.includes("/runs?")) {
+            if (switchAfterHistory) selectedLogin = "different-user";
+            const created = new URL(
+              args[1],
+              "https://api.github.com"
+            ).searchParams
+              .get("created")
+              ?.split("..");
+            const visible =
+              lateRun &&
+              created?.[1] &&
+              Date.parse(lateOriginal.created_at) <= Date.parse(created[1]);
+            return deleteFixtureResponse({
+              total_count: visible ? 1 : 0,
+              workflow_runs: visible ? [lateOriginal] : []
+            });
+          }
+          if (lateRun && args[1]?.endsWith("/actions/runs/8"))
+            return deleteFixtureResponse(lateOriginal);
+          return read(args, options);
+        });
+        const claims = createDeploymentMutationClaims(directory);
+        const target = {
+          ...deleteFixtureTarget,
+          host: "github.com",
+          repositoryId: 5
+        };
+        const preparation = claims.prepareDelete(target);
+        if (!preparation) throw new Error("Missing preparation lock");
+        preparation.recordSend({
+          ...deleteFixtureTarget,
+          account: deleteFixtureLogin,
+          accountId: 17,
+          workflowId: 21,
+          ref: "refs/heads/main",
+          commit: "a".repeat(40),
+          deploymentId: deleteFixtureApproval.deploymentId,
+          sourceRunId: deleteFixtureApproval.runId,
+          sourceRunAttempt: deleteFixtureApproval.runAttempt,
+          provider: deleteFixtureApproval.provider,
+          correlationId: "dep-manual",
+          dispatchedAt
+        });
+        const recoveryNonce = "fixture-recovery-nonce";
+        start(
+          {
+            bindDelete: createApplicationDeleteBinding({
+              ...ports,
+              readDeleteLogin: async () => selectedLogin,
+              recovery: createApplicationDeleteRecovery(claims)
+            }),
+            readDeleteLogin: ports.readDeleteLogin
+          },
+          { recoveryNonce }
+        );
+        const entry = await container!.getOrCreate("panel-a");
+        const recover = (payload: Record<string, unknown>) =>
+          fetch(`${entry.baseUrl}/api/recover-application-delete`, {
+            method: "POST",
+            headers: {
+              Origin: entry.baseUrl,
+              "Sec-Fetch-Site": "same-origin",
+              "X-Radius-Mutation-Nonce": recoveryNonce
+            },
+            body: JSON.stringify({
+              ...deleteFixtureTarget,
+              deleteLogin: deleteFixtureLogin,
+              ...payload
+            })
+          });
+        const inspection = await recover({ action: "inspect" });
+        expect(inspection.status).toBe(200);
+        expect(await inspection.json()).toEqual({
+          correlationId: "dep-manual",
+          eligibleAt
+        });
+        const action = {
+          action: "abandon-unconfirmed",
+          correlationId: "dep-manual"
+        };
+        expect(
+          (await recover({ ...action, acceptLateDeleteRisk: "true" })).status
+        ).toBe(400);
+        expect(
+          (
+            await recover({
+              ...action,
+              correlationId: "dep-old",
+              acceptLateDeleteRisk: true
+            })
+          ).status
+        ).toBe(400);
+        expect(claims.pendingDelete(target)).not.toBeNull();
+        if (lateRun) {
+          const request = deleteBody({
+            ...deleteFixtureTarget,
+            runUrl: deleteFixtureApproval.runUrl,
+            deleteLogin: deleteFixtureLogin
+          });
+          const blocked = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            request
+          );
+          expect(blocked.status).toBe(409);
+          expect(await blocked.json()).toMatchObject({
+            error: expect.stringContaining("remains blocked")
+          });
+          const refused = await recover({
+            ...action,
+            acceptLateDeleteRisk: true
+          });
+          expect(refused.status).toBe(400);
+          expect(await refused.json()).toMatchObject({
+            error: expect.stringContaining("lists a run with this correlation")
+          });
+          expect(claims.pendingDelete(target)).not.toBeNull();
+          const verified = await recover({ recoveryRunId: 8 });
+          expect(verified.status).toBe(200);
+          expect(await verified.json()).toMatchObject({ recovered: true });
+          expect(claims.pendingDelete(target)).toBeNull();
+          const withoutApproval = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            deleteBody({
+              ...deleteFixtureTarget,
+              deleteLogin: undefined
+            })
+          );
+          expect(withoutApproval.status).toBe(409);
+          expect(await withoutApproval.json()).toMatchObject({
+            error: expect.stringContaining("Select and confirm")
+          });
+          expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
+            false
+          );
+          return;
+        }
+        switchAfterHistory = true;
+        const changed = await recover({
+          ...action,
+          acceptLateDeleteRisk: true
+        });
+        expect(changed.status).toBe(400);
+        expect(await changed.json()).toMatchObject({
+          error: expect.stringContaining("account changed")
+        });
+        expect(claims.pendingDelete(target)).not.toBeNull();
+        selectedLogin = deleteFixtureLogin;
+        switchAfterHistory = false;
+        const response = await recover({
+          ...action,
+          acceptLateDeleteRisk: true
+        });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({
+          abandoned: true,
+          correlationId: "dep-manual",
+          abandonedAt: eligibleAt
+        });
+        expect(
+          (await recover({ ...action, acceptLateDeleteRisk: true })).status
+        ).toBe(400);
+        expect(claims.pendingDelete(target)).toBeNull();
+        expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
+          false
+        );
+      });
+    }
+  );
 
   it("keeps healthy environments visible over HTTP when peers are incomplete or unreadable", async () => {
     const cleanupSelection = {

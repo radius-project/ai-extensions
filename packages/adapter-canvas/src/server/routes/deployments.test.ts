@@ -273,6 +273,7 @@ describe("deployments routes (SU-06)", () => {
       "POST /api/deploy",
       "POST /api/deploy-reset",
       "POST /api/delete-deployment",
+      "POST /api/recover-application-delete",
       "POST /api/abandon-deployment"
     ]);
   });
@@ -1879,6 +1880,36 @@ describe("deployments routes (SU-06)", () => {
         deployListCache
       };
     }
+
+    it.each([
+      [{ recoveryRunId: 8 }, 503, true],
+      [{ action: "inspect" }, 503, true],
+      [
+        { action: "abandon-unconfirmed", correlationId: "dep-fixture" },
+        400,
+        false
+      ],
+      [{ recoveryRunId: 8, repo: "octo/../todo" }, 400, false],
+      [{ recoveryRunId: 0 }, 400, false],
+      [{ recoveryRunId: 8, deleteLogin: "" }, 400, false]
+    ] as const)(
+      "does not fall back to deletion after a rejected recovery request (%#)",
+      async (recovery, status, bound) => {
+        const h = setup();
+        const { context: ctx, recording } = context(
+          "POST",
+          "/api/recover-application-delete",
+          JSON.stringify({ ...body, ...recovery })
+        );
+        await createDeploymentsRoutes(h.deps)[
+          "POST /api/recover-application-delete"
+        ](ctx);
+        expect(recording.status).toBe(status);
+        expect(h.bindDelete).toHaveBeenCalledTimes(bound ? 1 : 0);
+        expect(h.executor.execute).not.toHaveBeenCalled();
+        expect(h.invalidate).not.toHaveBeenCalled();
+      }
+    );
 
     it("binds the confirmed account and deployment, then evicts matching views before discovering the run", async () => {
       const h = setup();

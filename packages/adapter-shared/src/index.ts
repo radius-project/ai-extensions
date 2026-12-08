@@ -124,10 +124,26 @@ export {
 } from "./environment-inspection.js";
 export {
   matchesApplicationDeleteWorkflow,
-  resolveApplicationDeleteRevision
+  resolveApplicationDeleteRevision,
+  resolveDeleteTemplateCommit,
+  renderImmutableDeleteBundle,
+  resolveImmutableDeleteBundle,
+  immutableDeleteBundleTag,
+  ImmutableDeleteBundleError,
+  verifyDeleteBundleCommit
 } from "./application-delete-revision.js";
 export {
+  deleteApplicationWorkflowFiles,
+  deleteEnvironmentWorkflowFiles,
+  renderDeleteWorkflowBundle
+} from "./delete-workflow-templates.js";
+export {
   applicationDeleteRunTitle,
+  dispatchApprovedApplicationDelete,
   dispatchWasRejected,
-  readDispatchResponse
+  readDispatchResponse,
+  type ApplicationDeleteDispatchResult
 } from "./application-delete-dispatch.js";
+export { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
+export * from "./deployment-mutation-claims.js";
+export * from "./application-delete-recovery.js";

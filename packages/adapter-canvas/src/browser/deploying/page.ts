@@ -22,6 +22,7 @@ import { readBoolean, readNumber, readRecord, readString } from "../json.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { queryValue } from "../query.js";
 import { DEPLOYING_PAGE_STATE_ID } from "../../pages/browser-state-ids.js";
+import { initializeDeleteRecovery } from "./delete-recovery.js";
 import {
   APPLICATIONS_PATH,
   BRANCHES_PATH,
@@ -457,6 +458,9 @@ export function initializeDeployingPage(
 
   const entry = beginEntry(context, ENTRY_KEY);
   if (!entry) return NOOP_TEARDOWN;
+  entry.onTeardown(
+    initializeDeleteRecovery(context, options.repo, options.mutationNonce)
+  );
 
   let providers: Record<string, string> = {};
   let environmentStatuses: Record<string, string> = {};

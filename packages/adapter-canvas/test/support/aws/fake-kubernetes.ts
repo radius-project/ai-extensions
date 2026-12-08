@@ -7,7 +7,7 @@
 //
 // Deletes finish late, as Kubernetes's graceful deletion does: a deleted
 // workload is still listed, with a deletionTimestamp, and a deleted namespace
-// still exists, while it terminates. Each read moves it one step closer to
+// still exists, while it terminates and until everything in it is gone. Each read moves it one step closer to
 // gone. How long finalizers take isn't documented, so the fake takes
 // `terminatingReads` reads, and `settle()` ends every delete, as a day does.
 // https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/
@@ -24,7 +24,10 @@
 //
 // A list names its resource types, as `kubectl get` does, and only those
 // kinds are returned, grouped in that order. A type the fake doesn't know is
-// refused, as the API server refuses one it doesn't serve.
+// refused, as the API server refuses one it doesn't serve. A list across
+// namespaces takes the label selector the real call sends, and returns only
+// the objects it matches.
+// https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors
 
 export interface FakeWorkload {
   kind: string;
@@ -46,8 +49,27 @@ const RESOURCE_KINDS: Readonly<Record<string, string>> = {
   jobs: "Job",
   serviceaccounts: "ServiceAccount",
   replicasets: "ReplicaSet",
-  pods: "Pod"
+  pods: "Pod",
+  secrets: "Secret"
 };
+
+// A `--selector` of equality and existence terms, such as `app=web,resource`.
+// The fake refuses any other form, so a test can't pass on a selector it
+// doesn't apply.
+function selectorMatcher(
+  selector: string
+): (labels: Record<string, string>) => boolean {
+  const terms = selector.split(",").map((term) => {
+    const match = /^([A-Za-z0-9./_-]+)(?:=([A-Za-z0-9._-]*))?$/.exec(term);
+    if (!match)
+      throw new Error(`The fake can't apply the selector term "${term}".`);
+    return { key: match[1]!, value: match[2] };
+  });
+  return (labels) =>
+    terms.every(({ key, value }) =>
+      value === undefined ? key in labels : labels[key] === value
+    );
+}
 
 export type FakePropagation = "background" | "foreground";
 
@@ -105,10 +127,11 @@ export class FakeKubernetes {
   }
 
   /**
-   * What `kubectl get <resources> --selector radapp.io/environment -o json`
-   * prints.
+   * What `kubectl get <resources> --all-namespaces --selector <selector> -o
+   * json` prints.
    */
-  list(key: string, resources: readonly string[]): unknown {
+  list(key: string, resources: readonly string[], selector: string): unknown {
+    const matches = selectorMatcher(selector);
     const kinds = resources.map((resource) => {
       const kind = RESOURCE_KINDS[resource];
       if (!kind)
@@ -124,8 +147,7 @@ export class FakeKubernetes {
       items: kinds
         .flatMap((kind) =>
           cluster.workloads.filter(
-            (item) =>
-              item.kind === kind && "radapp.io/environment" in item.labels
+            (item) => item.kind === kind && matches(item.labels)
           )
         )
         .map((item) => ({
@@ -140,6 +162,38 @@ export class FakeKubernetes {
             : { deletionTimestamp: "2026-11-01T00:00:00Z" })
           }
         }))
+    };
+  }
+
+  /**
+   * What `kubectl get <resources> --namespace <namespace> -o json` prints:
+   * everything of those types in the namespace, whatever its labels.
+   */
+  listNamespace(
+    key: string,
+    namespace: string,
+    resources: readonly string[]
+  ): unknown {
+    const kinds = resources.map((resource) => {
+      const kind = RESOURCE_KINDS[resource];
+      if (!kind)
+        throw new Error(
+          `error: the server doesn't have a resource type "${resource}"`
+        );
+      return kind;
+    });
+    const cluster = this.cluster(key);
+    this.advance(cluster);
+    return {
+      kind: "List",
+      items: kinds.flatMap((kind) =>
+        cluster.workloads
+          .filter((item) => item.kind === kind && item.namespace === namespace)
+          .map((item) => ({
+            kind: item.kind,
+            metadata: { name: item.name, namespace: item.namespace }
+          }))
+      )
     };
   }
 
@@ -228,6 +282,9 @@ export class FakeKubernetes {
         cluster.terminatingNamespaces.set(namespace, reads - 1);
         continue;
       }
+      // A namespace stays until everything in it is gone.
+      if (cluster.workloads.some((item) => item.namespace === namespace))
+        continue;
       cluster.terminatingNamespaces.delete(namespace);
       cluster.namespaces.delete(namespace);
     }

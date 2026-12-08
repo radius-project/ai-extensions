@@ -22,7 +22,15 @@ import {
   type ManagedServiceEndpoint,
   type ProbePool
 } from "./aws-connection-probe.js";
-import { AWS_PROBE_POLL_MS } from "./aws-timeout-budget.js";
+import {
+  AWS_PROBE_POLL_MS,
+  AWS_PROBE_RUN_TIMEOUT_MS,
+  AWS_PROBE_START_TIMEOUT_MS
+} from "./aws-timeout-budget.js";
+
+const START_MINUTES = AWS_PROBE_START_TIMEOUT_MS / 60_000;
+const DEADLINE_MINUTES =
+  (AWS_PROBE_START_TIMEOUT_MS + AWS_PROBE_RUN_TIMEOUT_MS) / 60_000;
 import { createKubectlJourneyKubernetes } from "./aws-journey-ports.js";
 import { selectLeakedClusterWorkloads } from "./cloud-cleanup.js";
 
@@ -235,7 +243,8 @@ describe("connectionProbeJob", () => {
     });
     expect(manifest.spec).toMatchObject({
       backoffLimit: 0,
-      activeDeadlineSeconds: 300,
+      activeDeadlineSeconds:
+        (AWS_PROBE_START_TIMEOUT_MS + AWS_PROBE_RUN_TIMEOUT_MS) / 1000,
       ttlSecondsAfterFinished: 600,
       template: {
         metadata: { labels: manifest.metadata.labels },
@@ -456,9 +465,11 @@ describe("runConnectionCheck", () => {
     const start = cluster.now.value;
     const { failures } = await check(cluster);
     expect(failures).toEqual([
-      `The isolated probe for ${DB_TEXT} couldn't start: pod radius-probe-isolated-0-run1-pod was still Pending after 3 minutes (Unschedulable: 0/2 nodes are available). A probe that never ran proves nothing about the network.`
+      `The isolated probe for ${DB_TEXT} couldn't start: pod radius-probe-isolated-0-run1-pod was still Pending after ${START_MINUTES} minutes (Unschedulable: 0/2 nodes are available). A probe that never ran proves nothing about the network.`
     ]);
-    expect(cluster.now.value - start).toBeGreaterThanOrEqual(3 * 60_000);
+    expect(cluster.now.value - start).toBeGreaterThanOrEqual(
+      AWS_PROBE_START_TIMEOUT_MS
+    );
   });
 
   it.each([
@@ -468,7 +479,7 @@ describe("runConnectionCheck", () => {
     const cluster = probeCluster();
     cluster.stuck = stuck;
     expect((await check(cluster)).failures[0]).toContain(
-      `was still Pending after 3 minutes ${reason}`
+      `was still Pending after ${START_MINUTES} minutes ${reason}`
     );
   });
 
@@ -484,7 +495,7 @@ describe("runConnectionCheck", () => {
     const podless = probeCluster();
     podless.podless = Infinity;
     expect((await check(podless)).failures[0]).toContain(
-      "couldn't start: the Job made no pod in 3 minutes."
+      `couldn't start: the Job made no pod in ${START_MINUTES} minutes.`
     );
     const refused = probeCluster();
     refused.failCreate = true;
@@ -623,7 +634,7 @@ describe("runConnectionCheck", () => {
     const result = await check(stuck);
     expect(result.rows[0]?.outcome).toBe("untested");
     expect(result.failures[0]).toContain(
-      "pod radius-probe-default-0-run1-pod was still Running after 5 minutes"
+      `pod radius-probe-default-0-run1-pod was still Running after ${DEADLINE_MINUTES} minutes`
     );
   });
 

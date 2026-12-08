@@ -24,6 +24,11 @@ describe("deployingPage", () => {
     expect(html).toContain('id="deploy-table-body"');
     expect(html).toContain('id="deploy-progress-modal"');
     expect(html).toContain('id="deploy-delete-modal"');
+    expect(html).toContain('id="delete-recovery"');
+    expect(html).toContain('id="delete-recovery-confirmation" hidden');
+    expect(html).toMatch(
+      /id="delete-recovery-status"[^>]+role="status"[^>]+tabindex="-1"/u
+    );
   });
 
   it("serializes page state and injects the deploying entry exactly once", () => {

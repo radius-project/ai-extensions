@@ -234,6 +234,7 @@ function baselineStubs(): FakeCommandStub[] {
     { tool: "az", match: ["aks", "create"], respond: {} },
     { tool: "az", match: ["group", "delete"], respond: {} },
     { tool: "gh", match: ["repo", "clone"], respond: {} },
+    { tool: "git", match: ["cat-file", "-e"], respond: {} },
     { tool: "git", match: ["reset", "--hard"], respond: {} },
     {
       tool: "gh",

@@ -44,6 +44,7 @@ import {
   FIXTURE_AWS_BASELINE_SHA,
   FIXTURE_BASELINE_SHA
 } from "./fixture-repository.js";
+import { WORKLOAD_SELECTOR } from "./aws-cloud-cleanup-ports.js";
 import { RADIUS_CLEANUP_KINDS } from "./radius-workload-kinds.js";
 
 const MAIN_LABEL = `${MAIN.name} (${MAIN.region})`;
@@ -92,9 +93,11 @@ function world(): World {
       log: () => {},
       kubernetes: {
         listWorkloads: async (cluster) =>
-          kube.list(key(cluster), RADIUS_CLEANUP_KINDS),
+          kube.list(key(cluster), RADIUS_CLEANUP_KINDS, WORKLOAD_SELECTOR),
         namespaceExists: async (cluster, namespace) =>
           kube.namespaceExists(key(cluster), namespace),
+        listSecrets: async (cluster, selector) =>
+          kube.list(key(cluster), ["secrets"], selector),
         listNodes: async (cluster, selector) => {
           const pool = selector.split("=")[1] ?? "";
           const count =
@@ -212,6 +215,15 @@ describe("collectAwsPreflightFindings", () => {
       },
       [
         `Cluster ${SECOND_LABEL} doesn't have the eks-pod-identity-agent add-on, which gives app containers their AWS permissions. Install it: aws eks create-addon --cluster-name ${SECOND.name} --addon-name eks-pod-identity-agent --region ${SECOND.region}`
+      ]
+    ],
+    [
+      "a cluster with metrics-server, whose API has no endpoints without nodes",
+      (w) => {
+        second(w).metricsServer = "DEGRADED";
+      },
+      [
+        `Cluster ${SECOND_LABEL} has the metrics-server add-on. While the cluster has no nodes, its API has no endpoints and Kubernetes can't finish deleting a namespace, so the run's namespace is never removed. Delete it: aws eks delete-addon --cluster-name ${SECOND.name} --addon-name metrics-server --region ${SECOND.region}`
       ]
     ],
     [
@@ -440,7 +452,7 @@ describe("collectAwsPreflightFindings", () => {
       ]
     ],
     [
-      "an earlier run's database, workload, and namespace",
+      "an earlier run's database, workload, recipe Secret, and namespace",
       (w) => {
         const name = "radtest-aws-old-main";
         w.aws.rds.addRecipeDatabase({
@@ -459,6 +471,14 @@ describe("collectAwsPreflightFindings", () => {
           },
           creationTimestamp: "2026-11-17T04:00:00Z"
         });
+        // Labelled as the secrets recipe labels it, with no environment.
+        w.kube.addWorkload(`${MAIN.region}/${MAIN.name}`, {
+          kind: "Secret",
+          name: "cloud-e2e-mysql-client",
+          namespace: "default",
+          labels: { app: "cloud-e2e", resource: "cloud-e2e-mysql-client" },
+          creationTimestamp: "2026-11-17T04:00:00Z"
+        });
         w.kube.addNamespace(`${SECOND.region}/${SECOND.name}`, NAMESPACE);
       },
       [
@@ -466,6 +486,7 @@ describe("collectAwsPreflightFindings", () => {
         `RDS DB subnet group ${databaseName("radtest-aws-old-main")} in ${MAIN.region} is left from an earlier run. ${CLEANUP}`,
         `RDS DB parameter group ${databaseName("radtest-aws-old-main")} in ${MAIN.region} is left from an earlier run. ${CLEANUP}`,
         `Job default/radius-probe-default-0-old on cluster ${MAIN_LABEL} is left from an earlier run. ${CLEANUP}`,
+        `Secret default/cloud-e2e-mysql-client on cluster ${MAIN_LABEL} is left from an earlier run. ${CLEANUP}`,
         `Namespace ${NAMESPACE} on cluster ${SECOND_LABEL} is left from an earlier run. ${CLEANUP}`
       ]
     ],
@@ -646,6 +667,11 @@ function githubStubs(head: string): FakeCommandStub[] {
     { tool: "gh", match: ["repo", "clone"], respond: {} },
     {
       tool: "git",
+      match: ["cat-file", "-e", `${FIXTURE_AWS_BASELINE_SHA}^{commit}`],
+      respond: {}
+    },
+    {
+      tool: "git",
       match: ["reset", "--hard", FIXTURE_AWS_BASELINE_SHA],
       respond: {}
     },
@@ -751,6 +777,7 @@ describe("createAwsCloudFixture", () => {
       environmentNames: ["radtest-aws-run1-main", "radtest-aws-run1-second"]
     });
     expect(fake.commands.commandLines("git")).toEqual([
+      `cat-file -e ${FIXTURE_AWS_BASELINE_SHA}^{commit}`,
       `reset --hard ${FIXTURE_AWS_BASELINE_SHA}`
     ]);
     expect(w.events.filter((line) => line.startsWith("aws"))).toEqual([]);
@@ -1052,5 +1079,84 @@ describe("createAwsCloudFixture", () => {
       fake.commands.commandLines("gh").filter((line) => line.includes("DELETE"))
     ).toHaveLength(1);
     expect(fake.removed).toEqual(["/tmp/radtest-workspace"]);
+  });
+});
+
+describe("reclaimGitHubState", () => {
+  const MAIN_ENV = "radtest-aws-run1-main";
+  const SECOND_ENV = "radtest-aws-run1-second";
+  const DIRTY = "f".repeat(40);
+
+  // GitHub after a passing run: the product deleted both environments, and
+  // each deploy left a deployment record.
+  function afterRun(recordDelete: FakeCommandStub["respond"] = {}) {
+    const records = (environment: string, id: number): FakeCommandStub[] => [
+      {
+        tool: "gh",
+        match: [
+          "api",
+          "--paginate",
+          "--slurp",
+          `repos/${REPO}/deployments?environment=${environment}&per_page=100`
+        ],
+        respond: { stdout: JSON.stringify([[{ id }]]) }
+      },
+      {
+        tool: "gh",
+        match: [
+          "api",
+          "--method",
+          "POST",
+          `repos/${REPO}/deployments/${id}/statuses`
+        ],
+        respond: {}
+      },
+      {
+        tool: "gh",
+        match: ["api", "--method", "DELETE", `repos/${REPO}/deployments/${id}`],
+        respond: recordDelete
+      }
+    ];
+    return [
+      ...records(SECOND_ENV, 2),
+      ...records(MAIN_ENV, 1),
+      ...githubStubs(DIRTY)
+    ];
+  }
+
+  it("removes both environments' records, then resets main to the AWS baseline", async () => {
+    const w = world();
+    const { fake, options } = fixtureOptions(w, afterRun());
+    const fixture = await createAwsCloudFixture(options);
+    expect(await fixture.reclaimGitHubState()).toEqual([
+      `1 GitHub deployment record(s) for ${SECOND_ENV}`,
+      `1 GitHub deployment record(s) for ${MAIN_ENV}`,
+      `main reset to ${FIXTURE_AWS_BASELINE_SHA}`
+    ]);
+    const writes = fake.commands
+      .commandLines("gh")
+      .filter((line) => / --method (DELETE|PATCH)/.test(line));
+    expect(writes).toEqual([
+      `api --method DELETE repos/${REPO}/deployments/2`,
+      `api --method DELETE repos/${REPO}/deployments/1`,
+      `api --method PATCH repos/${REPO}/git/refs/heads/main -f sha=${FIXTURE_AWS_BASELINE_SHA} -F force=true`
+    ]);
+  });
+
+  it("keeps main and its workflows when any record can't be removed", async () => {
+    const w = world();
+    const { fake, options } = fixtureOptions(
+      w,
+      afterRun({ code: 1, stderr: "gh: Server Error (HTTP 500)" })
+    );
+    const fixture = await createAwsCloudFixture(options);
+    await expect(fixture.reclaimGitHubState()).rejects.toThrow(
+      /^Reclaiming the AWS run's GitHub state failed, so the default branch keeps its workflows for the cleanup workflow:\n {2}- 1 GitHub deployment record\(s\) for radtest-aws-run1-second: /
+    );
+    expect(
+      fake.commands
+        .commandLines("gh")
+        .some((line) => line.includes("PATCH") && line.includes("heads/main"))
+    ).toBe(false);
   });
 });

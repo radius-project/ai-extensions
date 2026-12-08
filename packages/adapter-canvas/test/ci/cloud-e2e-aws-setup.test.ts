@@ -17,6 +17,7 @@ import { awsAppBoundary } from "../../src/aws-deploy-role-name.js";
 import { AWS_MAIN_NODE_GROUPS } from "../e2e-cloud/support/aws-cloud-cleanup.js";
 import { collectAwsPreflightFindings } from "../e2e-cloud/support/aws-cloud-fixture.js";
 import { checkAwsFootprint } from "../e2e-cloud/support/aws-footprint.js";
+import { WORKLOAD_SELECTOR } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import { RADIUS_CLEANUP_KINDS } from "../e2e-cloud/support/radius-workload-kinds.js";
 import {
   scaleAwsNodeGroupsToZero,
@@ -809,11 +810,20 @@ describe("build/cloud-e2e/aws", () => {
       log: () => {},
       kubernetes: {
         listWorkloads: async (target: { region: string; name: string }) =>
-          kube.list(`${target.region}/${target.name}`, RADIUS_CLEANUP_KINDS),
+          kube.list(
+            `${target.region}/${target.name}`,
+            RADIUS_CLEANUP_KINDS,
+            WORKLOAD_SELECTOR
+          ),
         namespaceExists: async (
           target: { region: string; name: string },
           namespace: string
         ) => kube.namespaceExists(`${target.region}/${target.name}`, namespace),
+        listSecrets: async (
+          target: { region: string; name: string },
+          selector: string
+        ) =>
+          kube.list(`${target.region}/${target.name}`, ["secrets"], selector),
         // Every desired node is Ready.
         listNodes: async (
           target: { region: string; name: string },
@@ -1003,6 +1013,14 @@ describe("build/cloud-e2e/aws", () => {
         privateAccess: false
       });
       expect(config.vpc.nat).toEqual({ gateway: "Disable" });
+      // Only the listed add-ons, so eksctl never adds metrics-server, which
+      // leaves namespace deletes stuck while a cluster has no nodes.
+      expect(config.addonsConfig).toEqual({ disableDefaultAddons: true });
+      const addons = config.addons.map((addon: { name: string }) => addon.name);
+      expect(addons).toEqual(
+        expect.arrayContaining(["vpc-cni", "kube-proxy", "coredns"])
+      );
+      expect(addons).not.toContain("metrics-server");
     }
     expect(main.addons.map((addon: { name: string }) => addon.name)).toContain(
       "eks-pod-identity-agent"

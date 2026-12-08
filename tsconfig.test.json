@@ -1,7 +1,8 @@
 {
   "extends": "./tsconfig.json",
   "include": [
-    "vitest.config.ts"
+    "vitest.config.ts",
+    "scripts/immutable-delete-bundle.ts"
   ],
   "exclude": [
     "node_modules",

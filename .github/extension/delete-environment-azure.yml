@@ -32,6 +32,11 @@ on:
         description: 'Name of the application or environment to delete'
         type: string
         required: true
+      expected_provider:
+        description: 'Expected provider for a guarded Azure delete (leave empty for Canvas)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   id-token: write
@@ -72,6 +77,19 @@ jobs:
       RADIUS_STATE_REGISTRY: ${{ vars.RADIUS_STATE_REGISTRY }}
       RADIUS_STATE_ARCHIVE: ${{ vars.RADIUS_STATE_ARCHIVE }}
     steps:
+      - name: Recheck approved Azure provider
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
+        run: |
+          if [ -n "$EXPECTED_PROVIDER" ]; then
+            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+              echo "The GitHub Environment does not match the approved Azure provider." >&2
+              exit 1
+            fi
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 

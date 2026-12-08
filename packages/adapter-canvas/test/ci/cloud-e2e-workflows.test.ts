@@ -19,7 +19,7 @@
 // derived - the Playwright timeout from the config module, the job timeout from
 // the parsed YAML - so the invariant holds if either number changes, which is
 // the point of asserting it at all.
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -28,16 +28,36 @@ import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import cloudConfig from "../../playwright.cloud.config.js";
 import { redactCredentials } from "../../src/credential-redaction.js";
-import { CLOUD_CANVAS_HOSTS } from "../e2e-cloud/support/cloud-canvas-host.js";
-import { COPILOT_APP_SUITE_TIMEOUT_MS } from "../e2e-cloud/support/cloud-timeout-budget.js";
+import {
+  CLOUD_CANVAS_HOSTS,
+  type CloudCanvasHost
+} from "../e2e-cloud/support/cloud-canvas-host.js";
+import {
+  selectCloudSuite,
+  type CloudE2ECloud
+} from "../e2e-cloud/support/cloud-suite.js";
 import { COPILOT_APP_DEFAULT_CDP_PORT } from "../e2e-cloud/support/copilot-app-cdp.js";
 import { resolveAwsCleanupConfig } from "../e2e-cloud/support/aws-cloud-cleanup.js";
 import { AWS_CLEANUP_APP_TOKEN_PERMISSIONS } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
+import { AWS_JOURNEY_VARIABLES } from "../e2e-cloud/support/aws-environment-journey.js";
 import {
   AWS_ENVIRONMENT_NAME_PREFIX,
   ENVIRONMENT_NAME_PREFIX,
   RESOURCE_GROUP_PREFIX
 } from "../e2e-cloud/support/fixture-repository.js";
+import { RADIUS_CLEANUP_KINDS } from "../e2e-cloud/support/radius-workload-kinds.js";
+import { FakeKubernetes } from "../support/aws/fake-kubernetes.js";
+import {
+  CLUSTER,
+  FIXTURE_APP,
+  FIXTURE_NAMESPACE,
+  addDefaultServiceAccount,
+  addStaleWorkloads,
+  runScript,
+  shellPrelude,
+  startRadiusBackgroundDelete
+} from "../support/azure-cleanup-cluster.js";
+import { FakeKubectl, startFakeKubectl } from "../support/fake-kubectl.js";
 
 const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -55,6 +75,7 @@ interface WorkflowStep {
   readonly if?: string;
   readonly shell?: string;
   readonly "continue-on-error"?: boolean;
+  readonly "timeout-minutes"?: number;
   readonly "working-directory"?: string;
   readonly env?: Record<string, string>;
   readonly with?: Record<string, unknown>;
@@ -96,6 +117,25 @@ async function parseWorkflow(file: string): Promise<Workflow> {
 
 function steps(job: WorkflowJob | undefined): readonly WorkflowStep[] {
   return job?.steps ?? [];
+}
+
+// The conditions an expression requires on its own, split at its top-level
+// `&&`. The workflow's expressions quote no parentheses or `&&`.
+function topLevelConjuncts(expression: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let index = 0; index < expression.length; index += 1) {
+    const character = expression[index];
+    if (character === "(") depth += 1;
+    else if (character === ")") depth -= 1;
+    else if (depth === 0 && expression.startsWith("&&", index)) {
+      parts.push(expression.slice(start, index).trim());
+      start = index + 2;
+    }
+  }
+  parts.push(expression.slice(start).trim());
+  return parts;
 }
 
 const WORKFLOWS = [RUN_WORKFLOW, CLEANUP_WORKFLOW] as const;
@@ -182,7 +222,17 @@ describe.each(WORKFLOWS)("%s - properties both workflows share", (file) => {
           ["purge-azure", ["azure/login"]],
           ["purge-aws", ["aws-actions/configure-aws-credentials"]]
         ]
-      : [[expect.any(String), ["azure/login"]]]
+      : [
+          [
+            "cloud-e2e",
+            // Azure signs in again for its diagnostics, after its journey.
+            [
+              "azure/login",
+              "azure/login",
+              "aws-actions/configure-aws-credentials"
+            ]
+          ]
+        ]
     );
   });
 
@@ -238,7 +288,8 @@ describe("cloud-e2e.yml", () => {
     const selectedIndex = jobSteps.findIndex((step) => step === selection);
     for (const name of [
       "Install the GitHub Copilot app",
-      "Run the cloud create-environment journey"
+      "Run Azure Cloud E2E",
+      "Run AWS Cloud E2E"
     ]) {
       expect(selectedIndex).toBeLessThan(
         jobSteps.findIndex((step) => step.name === name)
@@ -261,23 +312,66 @@ describe("cloud-e2e.yml", () => {
     expect(workflow.jobs?.["cloud-e2e"]?.if).toBe(GUARD);
   });
 
-  it("gives the job a longer budget than Playwright's test and suite timeouts", async () => {
+  it("fits both clouds' suites and the job's own steps inside the job timeout", async () => {
     // The ordering is the requirement, not the numbers: Playwright has to be
     // the thing that gives up first, because it writes the trace on the way
     // out. All values are derived, so changing any of them keeps the invariant
     // honest instead of silently invalidating a hardcoded pair.
     const workflow = await parseWorkflow(RUN_WORKFLOW);
-    const jobMinutes = workflow.jobs?.["cloud-e2e"]?.["timeout-minutes"];
-    const playwrightMinutes = (cloudConfig.timeout ?? 0) / 60_000;
-    const playwrightGlobalMinutes = (cloudConfig.globalTimeout ?? 0) / 60_000;
+    const jobMinutes = workflow.jobs?.["cloud-e2e"]?.["timeout-minutes"] ?? 0;
+    const minutes = (cloud: CloudE2ECloud, host: CloudCanvasHost) => {
+      const suite = selectCloudSuite(cloud, host);
+      expect(suite.timeout).toBeGreaterThan(0);
+      expect(suite.globalTimeout).toBeGreaterThan(suite.timeout);
+      return suite.globalTimeout / 60_000;
+    };
+    // GitHub's limit for a job.
+    expect(jobMinutes).toBe(360);
+    // The design's shares: Azure 150 and AWS 180 on the harness.
+    expect(minutes("azure", "harness")).toBeLessThanOrEqual(150);
+    expect(minutes("aws", "harness")).toBeLessThanOrEqual(180);
 
-    expect(playwrightMinutes).toBeGreaterThan(0);
-    expect(playwrightGlobalMinutes).toBeGreaterThan(playwrightMinutes);
-    expect(jobMinutes).toBeGreaterThan(playwrightMinutes);
-    expect(jobMinutes).toBeGreaterThanOrEqual(playwrightGlobalMinutes + 10);
-    // The opt-in Copilot app host runs under the same job timeout.
-    expect(jobMinutes).toBeGreaterThanOrEqual(
-      COPILOT_APP_SUITE_TIMEOUT_MS / 60_000 + 10
+    // The worst case: every step at its own limit, each suite at Playwright's
+    // global timeout plus a margin to start and write its report, and the
+    // runner's own set-up and post steps. A step without a limit could use
+    // the whole job, so every step but the two suites has one.
+    const SUITE_EXIT_MARGIN_MINUTES = 2;
+    const RUNNER_MINUTES = 5;
+    const suites: Record<string, CloudE2ECloud> = {
+      "Run Azure Cloud E2E": "azure",
+      "Run AWS Cloud E2E": "aws"
+    };
+    const jobSteps = steps(workflow.jobs?.["cloud-e2e"]);
+    for (const step of jobSteps)
+      if (!((step.name ?? "") in suites))
+        expect(step["timeout-minutes"], step.name).toBeGreaterThan(0);
+    const worstCase = (host: CloudCanvasHost) =>
+      RUNNER_MINUTES +
+      jobSteps
+        .filter((step) => {
+          const condition = String(step.if ?? "");
+          // The other host's steps, and AWS, which runs only on the harness.
+          if (host === "harness")
+            return (
+              !condition.includes("'copilot-app'") &&
+              !condition.includes("copilot-cdp")
+            );
+          return (
+            !condition.includes("'harness'") &&
+            !condition.includes("aws-login") &&
+            !condition.includes("aws-app-token")
+          );
+        })
+        .reduce((total, step) => {
+          const cloud = suites[step.name ?? ""];
+          if (!cloud) return total + (step["timeout-minutes"] ?? 0);
+          if (cloud === "aws" && host !== "harness") return total;
+          return total + minutes(cloud, host) + SUITE_EXIT_MARGIN_MINUTES;
+        }, 0);
+    expect(worstCase("harness")).toBeLessThanOrEqual(jobMinutes);
+    expect(worstCase("copilot-app")).toBeLessThanOrEqual(jobMinutes);
+    expect(cloudConfig.globalTimeout).toBe(
+      selectCloudSuite("azure", "harness").globalTimeout
     );
   });
 
@@ -606,7 +700,7 @@ ${remove}
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const jobSteps = steps(workflow.jobs?.["cloud-e2e"]);
     const collect = jobSteps.find(
-      (step) => step.name === "Collect az and gh diagnostics"
+      (step) => step.name === "Collect Azure diagnostics"
     );
     const stage = jobSteps.find(
       (step) => step.name === "Stage Playwright traces and report"
@@ -619,10 +713,19 @@ ${remove}
     expect(collect?.run).toContain('2>&1 | redact_azure >"$out/$file"');
     expect(collect?.["continue-on-error"]).toBe(true);
     expect(stage?.if).toContain("always()");
-    expect(stage?.run).toContain("packages/adapter-canvas/test-results/cloud");
+    // Both clouds' folders, so the AWS run never erases Azure's traces.
+    expect(stage?.run).toContain("for name in cloud cloud-aws; do");
     expect(stage?.run).toContain(
-      "packages/adapter-canvas/playwright-report-cloud"
+      '"packages/adapter-canvas/test-results/$name"'
     );
+    expect(stage?.run).toContain(
+      '"packages/adapter-canvas/playwright-report-$name"'
+    );
+    expect(
+      ["azure", "aws"].map(
+        (cloud) => selectCloudSuite(cloud as CloudE2ECloud, "harness").outputDir
+      )
+    ).toEqual(["test-results/cloud", "test-results/cloud-aws"]);
     expect(upload?.if).toBe("always()");
     expect(upload?.with?.path).toBe("${{ runner.temp }}/cloud-e2e-artifact");
   });
@@ -638,7 +741,7 @@ ${remove}
   it("loads the exact Azure diagnostics sanitizer in a native Node process", async () => {
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const collect = steps(workflow.jobs?.["cloud-e2e"]).find(
-      (step) => step.name === "Collect az and gh diagnostics"
+      (step) => step.name === "Collect Azure diagnostics"
     );
     const program = collect?.run?.match(
       /node --input-type=module -e '([\s\S]*?)'\s*\n\s*\}/
@@ -667,7 +770,7 @@ ${remove}
     async (scenario) => {
       const workflow = await parseWorkflow(RUN_WORKFLOW);
       const collect = steps(workflow.jobs?.["cloud-e2e"]).find(
-        (step) => step.name === "Collect az and gh diagnostics"
+        (step) => step.name === "Collect Azure diagnostics"
       );
       expect(collect?.run).toBeDefined();
       const directory = await mkdtemp(
@@ -734,7 +837,7 @@ ${remove}
         // Diagnostic failures stay visible without replacing the journey result.
         expect(collect?.["continue-on-error"]).toBe(true);
         const journey = steps(workflow.jobs?.["cloud-e2e"]).find(
-          (step) => step.name === "Run the cloud create-environment journey"
+          (step) => step.name === "Run Azure Cloud E2E"
         );
         expect(journey?.run).toBe("pnpm run test:cloud");
         expect(journey?.["continue-on-error"]).toBeUndefined();
@@ -749,11 +852,100 @@ ${remove}
     // repository, so its failure is invisible in this job's log.
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const diagnostics = steps(workflow.jobs?.["cloud-e2e"]).find(
-      (step) => step.name === "Collect az and gh diagnostics"
+      (step) => step.name === "Collect gh diagnostics"
     );
     expect(diagnostics?.if).toContain("always()");
+    expect(diagnostics?.["continue-on-error"]).toBe(true);
     expect(diagnostics?.run).toContain("--log-failed");
-    expect(diagnostics?.run).toContain("az group list");
+    expect(diagnostics?.run).not.toContain("az ");
+  });
+
+  it("signs in to Azure again and collects Azure diagnostics right after the Azure journey", async () => {
+    // An OIDC sign-in's Azure token lasts about an hour and isn't renewed, a
+    // failing Azure journey can outlast it, and the AWS journey alone can take
+    // up to three.
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    const jobSteps = steps(workflow.jobs?.["cloud-e2e"]);
+    const names = jobSteps.map((step) => step.name);
+    const journey = names.indexOf("Run Azure Cloud E2E");
+    const signIn = jobSteps[journey + 1];
+    const collect = jobSteps[journey + 2];
+    const firstSignIn = jobSteps.find(
+      (step) => step.name === "Sign in to Azure"
+    );
+    expect(signIn?.name).toBe("Sign in to Azure for diagnostics");
+    expect(signIn?.uses).toBe(firstSignIn?.uses);
+    expect(signIn?.with).toEqual(firstSignIn?.with);
+    expect(signIn?.if).toBe(
+      "always() && steps.fixture.outputs.configured == 'true'"
+    );
+    expect(signIn?.["continue-on-error"]).toBe(true);
+    expect(collect?.name).toBe("Collect Azure diagnostics");
+    expect(journey + 2).toBeLessThan(names.indexOf("Sign in to AWS"));
+    expect(collect?.if).toBe(
+      "always() && steps.fixture.outputs.configured == 'true'"
+    );
+    expect(collect?.run).toContain("az group list");
+    expect(collect?.run).not.toContain("gh ");
+  });
+
+  it("collects gh diagnostics after both journeys", async () => {
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    const names = steps(workflow.jobs?.["cloud-e2e"]).map((step) => step.name);
+    expect(names.indexOf("Collect gh diagnostics")).toBeGreaterThan(
+      names.indexOf("Run AWS Cloud E2E")
+    );
+  });
+
+  it.each([
+    ["a fixture repository with a failed run", "owner/fixture"],
+    ["no fixture repository", ""]
+  ])("runs the gh diagnostics shell with %s", async (_label, repository) => {
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    const collect = steps(workflow.jobs?.["cloud-e2e"]).find(
+      (step) => step.name === "Collect gh diagnostics"
+    );
+    expect(collect?.run).toBeDefined();
+    const directory = await mkdtemp(path.join(tmpdir(), "gh-diagnostics-"));
+    try {
+      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+        cwd: REPOSITORY_ROOT,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: directory,
+          FIXTURE_REPOSITORY: repository
+        },
+        input: `
+          gh() {
+            case "$*" in
+              "run list "*) printf '%s\\n' '[{"databaseId":7,"conclusion":"failure"},{"databaseId":8,"conclusion":"success"}]' ;;
+              "run view 7 "*) printf '%s\\n' 'failed step log' ;;
+              *) printf '%s\\n' '{}' ;;
+            esac
+          }
+          ${collect?.run}
+        `
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.stderr).toBe("");
+      expect(result.status).toBe(0);
+      const out = path.join(directory, "cloud-e2e-artifact");
+      if (repository) {
+        expect(
+          await readFile(path.join(out, "gh-fixture-run-7.log"), "utf8")
+        ).toBe("failed step log\n");
+        await expect(
+          readFile(path.join(out, "gh-fixture-run-8.log"), "utf8")
+        ).rejects.toThrow();
+      } else {
+        expect(
+          await readFile(path.join(out, "gh-fixture-repository.txt"), "utf8")
+        ).toContain("no fixture repository to inspect");
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   it("mints a fresh least-privilege installation token immediately before diagnostics", async () => {
@@ -765,7 +957,7 @@ ${remove}
         "Create a fresh read-only GitHub App token for diagnostics"
     );
     const diagnosticsIndex = jobSteps.findIndex(
-      (step) => step.name === "Collect az and gh diagnostics"
+      (step) => step.name === "Collect gh diagnostics"
     );
     const token = jobSteps[tokenIndex];
     const diagnostics = jobSteps[diagnosticsIndex];
@@ -836,6 +1028,216 @@ ${remove}
       "test/e2e-cloud/support/fixture-repository.ts"
     );
     expect(verify?.run).toContain("Refusing to run against an ambiguous scope");
+  });
+});
+
+describe("cloud-e2e.yml AWS steps", () => {
+  const job = async () =>
+    (await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"];
+  const step = async (id: string) =>
+    steps(await job()).find((item) => item.id === id);
+  const AWS_STEPS = ["aws-config", "aws-login", "aws-app-token", "aws"];
+
+  it("runs after Azure's journey, even when it failed, with no GitHub environment", async () => {
+    const all = steps(await job());
+    const index = (id: string) => all.findIndex((item) => item.id === id);
+    expect(index("azure")).toBeGreaterThan(-1);
+    expect(all[index("azure")]?.name).toBe("Run Azure Cloud E2E");
+    expect(all[index("aws")]?.name).toBe("Run AWS Cloud E2E");
+    for (const [before, after] of AWS_STEPS.map((id, i) => [
+      i === 0 ? "azure" : AWS_STEPS[i - 1],
+      id
+    ]))
+      expect(index(before)).toBeLessThan(index(after));
+    // `!cancelled()` runs a step after a failed one; a plain condition doesn't.
+    for (const id of AWS_STEPS)
+      expect((await step(id))?.if).toMatch(/^\$\{\{ !cancelled\(\) && /);
+    // A GitHub environment would change the OIDC subject, which the test
+    // role's trust policy pins to this repository's main branch.
+    expect(
+      (await job()) as WorkflowJob & { environment?: unknown }
+    ).not.toHaveProperty("environment");
+  });
+
+  it("skips the AWS journey until its variables are set, and on the Copilot app host", async () => {
+    const check = await step("aws-config");
+    expect(check?.env?.AWS_TEST_ROLE_ARN).toBe(
+      "${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}"
+    );
+    const directory = await mkdtemp(path.join(tmpdir(), "aws-config-"));
+    try {
+      for (const [host, role, configured, notice] of [
+        ["harness", "", "false", "AIEXT_CLOUD_E2E_AWS_ROLE_ARN is not set"],
+        [
+          "copilot-app",
+          "arn:aws:iam::123456789012:role/ai-extensions-cloud-e2e",
+          "false",
+          "runs only on the harness host"
+        ],
+        [
+          "harness",
+          "arn:aws:iam::123456789012:role/ai-extensions-cloud-e2e",
+          "true",
+          ""
+        ]
+      ]) {
+        const output = path.join(directory, `output-${host}-${configured}`);
+        const summary = path.join(directory, `summary-${host}-${configured}`);
+        const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+          input: check?.run,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH ?? "",
+            RADIUS_CLOUD_E2E_CANVAS_HOST: host,
+            AWS_TEST_ROLE_ARN: role,
+            GITHUB_OUTPUT: output,
+            GITHUB_STEP_SUMMARY: summary
+          }
+        });
+        expect(result.status).toBe(0);
+        expect(await readFile(output, "utf8")).toBe(
+          `configured=${configured}\n`
+        );
+        if (notice) expect(result.stdout).toContain(`::notice::`);
+        if (notice) expect(result.stdout).toContain(notice);
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("signs in to the test role for the role's full six hours", async () => {
+    const login = await step("aws-login");
+    expect(login?.uses).toMatch(
+      /^aws-actions\/configure-aws-credentials@[0-9a-f]{40}$/
+    );
+    expect(login?.with).toEqual({
+      "role-to-assume": "${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}",
+      "aws-region": "${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}",
+      "role-session-name": "cloud-e2e-${{ github.run_id }}",
+      // The role's MaxSessionDuration. It must outlast the AWS suite and its
+      // teardown, which start after Azure's share of the job.
+      "role-duration-seconds": 21600
+    });
+    expect(21600 / 60).toBeGreaterThan(
+      selectCloudSuite("aws", "harness").globalTimeout / 60_000 + 25
+    );
+  });
+
+  it("gives the AWS run a fresh token and every AWS value its configuration reads", async () => {
+    const token = await step("aws-app-token");
+    expect(token?.uses).toMatch(/^actions\/create-github-app-token@/);
+    expect(
+      Object.keys(token?.with ?? {}).filter((key) =>
+        key.startsWith("permission-")
+      )
+    ).toEqual([]);
+    const run = await step("aws");
+    expect(run?.run).toBe("pnpm run test:cloud");
+    expect(run?.["working-directory"]).toBe("packages/adapter-canvas");
+    expect(run?.env).toMatchObject({
+      RADIUS_CLOUD_E2E_CLOUD: "aws",
+      AIEXT_CLOUD_E2E_FIXTURE_REPOSITORY:
+        "${{ steps.fixture.outputs.full-name }}",
+      GH_TOKEN: "${{ steps.aws-app-token.outputs.token }}",
+      CLOUD_E2E_BOT_INSTALLATION_ID:
+        "${{ steps.aws-app-token.outputs.installation-id }}",
+      CLOUD_E2E_BOT_CLIENT_ID: "${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}",
+      CLOUD_E2E_BOT_PRIVATE_KEY: "${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}",
+      GH_PACKAGES_TOKEN: "${{ secrets.GH_RAD_CI_BOT_PAT }}",
+      GH_PACKAGES_USER: "${{ secrets.CLOUD_E2E_PACKAGES_USER }}"
+    });
+    for (const name of AWS_JOURNEY_VARIABLES)
+      expect(run?.env?.[name]).toBe(`\${{ vars.${name} }}`);
+    expect(run?.["continue-on-error"]).toBeUndefined();
+  });
+
+  it("scales the node groups to zero after any AWS run, and fails when it can't", async () => {
+    const scale = steps(await job()).find(
+      (item) => item.name === "Scale the AWS node groups to zero"
+    );
+    expect(scale?.if).toBe(
+      "${{ always() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' }}"
+    );
+    const directory = await mkdtemp(path.join(tmpdir(), "aws-scale-"));
+    try {
+      const log = path.join(directory, "calls");
+      const fake = path.join(directory, "aws");
+      // Answers describe-nodegroup from SIZES_<group>, or fails for "error".
+      await writeFile(
+        fake,
+        [
+          "#!/usr/bin/env bash",
+          `echo "$*" >>"${log}"`,
+          'if [[ "$2" == describe-nodegroup ]]; then',
+          '  for arg; do [[ -n "${next:-}" ]] && group="$arg" && break; [[ "$arg" == --nodegroup-name ]] && next=1; done',
+          '  var="SIZES_$group"; value="${!var}"',
+          '  [[ "$value" == error ]] && { echo "AccessDenied" >&2; exit 254; }',
+          '  printf "%s\\n" "$value"',
+          "fi"
+        ].join("\n"),
+        { mode: 0o755 }
+      );
+      const run = async (sizes: Record<string, string>) => {
+        await rm(log, { force: true });
+        const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+          input: scale?.run,
+          encoding: "utf8",
+          env: {
+            PATH: `${directory}:${process.env.PATH ?? ""}`,
+            AWS_MAIN_REGION: "us-east-2",
+            AWS_MAIN_CLUSTER: "ai-extensions-e2e-use2",
+            SIZES_default: sizes.default,
+            SIZES_isolated: sizes.isolated
+          }
+        });
+        const calls = (await readFile(log, "utf8").catch(() => ""))
+          .split("\n")
+          .filter((line) => line.includes("update-nodegroup-config"));
+        return { status: result.status, stdout: result.stdout, calls };
+      };
+      expect(await run({ default: "0\t0", isolated: "0\t0" })).toMatchObject({
+        status: 0,
+        calls: []
+      });
+      expect(await run({ default: "0\t2", isolated: "0\t0" })).toMatchObject({
+        status: 0,
+        calls: [
+          "eks update-nodegroup-config --region us-east-2 --cluster-name ai-extensions-e2e-use2 --nodegroup-name default --scaling-config minSize=0,desiredSize=0"
+        ]
+      });
+      const failed = await run({ default: "error", isolated: "0\t1" });
+      expect(failed.status).toBe(1);
+      expect(failed.stdout).toContain(
+        "::error::Could not read node group default."
+      );
+      expect(failed.calls).toHaveLength(1);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("collects AWS diagnostics without replacing the journey's result", async () => {
+    const collect = steps(await job()).find(
+      (item) => item.name === "Collect AWS diagnostics"
+    );
+    expect(collect?.if).toBe(
+      "${{ always() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' }}"
+    );
+    expect(collect?.["continue-on-error"]).toBe(true);
+    expect(collect?.run).toContain('out="$RUNNER_TEMP/cloud-e2e-artifact"');
+  });
+
+  it("names each cloud's result in the scheduled failure issue", async () => {
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    expect(workflow.jobs?.["cloud-e2e"]?.outputs).toEqual({
+      azure: "${{ steps.azure.outcome || 'skipped' }}",
+      aws: "${{ steps.aws.outcome || 'skipped' }}"
+    });
+    const result = steps(workflow.jobs?.["notify-scheduled-result"])[0]?.env
+      ?.RESULT;
+    expect(result).toContain("Azure ${{ needs.cloud-e2e.outputs.azure");
+    expect(result).toContain("AWS ${{ needs.cloud-e2e.outputs.aws");
   });
 });
 
@@ -964,59 +1366,87 @@ describe("cloud-e2e-cleanup.yml", () => {
   });
 
   // The gate deletes nothing, so it must report state that the delete steps
-  // safely skip: an application that setup did not tag.
+  // safely skip: an application that setup did not tag, and a Pod whose
+  // Deployment is already gone.
   it.each([
-    { case: "untagged application", leaked: true, status: 1 },
-    { case: "clean cluster", leaked: false, status: 0 }
-  ])("runs the Azure gate: $case", async ({ leaked, status }) => {
-    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
-    const gate = steps(workflow.jobs?.["purge-azure"]).find(
-      (step) => step.id === "azure-verification"
-    );
-    const directory = await mkdtemp(path.join(tmpdir(), "azure-gate-"));
-    const application = JSON.stringify(
-      leaked ?
-        [
-          {
-            id: "untagged-object",
-            appId: "untagged-app",
-            displayName: "radius-deploy-owner-fixture-repo",
-            tags: []
-          }
-        ]
-      : []
-    );
-    const stubs = [
-      'timeout() { shift; "$@"; }',
-      `az() { echo '${application}'; }`,
-      'kubectl() { case "$1 $2" in "get namespace") ;; *) echo \'{"items":[]}\' ;; esac; }'
-    ].join("\n");
-    try {
-      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
-        cwd: REPOSITORY_ROOT,
-        encoding: "utf8",
-        env: {
+    {
+      case: "untagged application",
+      application: true,
+      terminatingPod: false,
+      findings: ["Entra application untagged-object (appId untagged-app)"]
+    },
+    {
+      case: "terminating Pod of a deleted Deployment",
+      application: false,
+      terminatingPod: true,
+      findings: [
+        "cluster ReplicaSet default/web-7d9",
+        "cluster Pod default/web-7d9-a"
+      ]
+    },
+    {
+      case: "clean fixture",
+      application: false,
+      terminatingPod: false,
+      findings: []
+    }
+  ])(
+    "runs the Azure gate: $case",
+    async ({ application, terminatingPod, findings }) => {
+      const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+      const job = workflow.jobs?.["purge-azure"];
+      const gate = steps(job).find((step) => step.id === "azure-verification");
+      const kube = new FakeKubernetes();
+      kube.addCluster(CLUSTER);
+      addDefaultServiceAccount(kube, "default");
+      if (terminatingPod) {
+        addStaleWorkloads(kube, { deployment: true });
+        startRadiusBackgroundDelete(kube);
+      }
+      const command = await startFakeKubectl(new FakeKubectl(kube, CLUSTER));
+      const directory = await mkdtemp(path.join(tmpdir(), "azure-gate-"));
+      const applications = JSON.stringify(
+        application ?
+          [
+            {
+              id: "untagged-object",
+              appId: "untagged-app",
+              displayName: "radius-deploy-owner-fixture-repo",
+              tags: []
+            }
+          ]
+        : []
+      );
+      const stubs = [
+        shellPrelude(6),
+        command.shellFunction,
+        'timeout() { shift; "$@"; }',
+        `az() { echo '${applications}'; }`
+      ].join("\n");
+      try {
+        const result = await runScript(`${stubs}\n${gate?.run}`, {
           PATH: process.env.PATH,
           RUNNER_TEMP: directory,
           GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
           APPLICATION_NAME: "radius-deploy-owner-fixture-repo",
           ENVIRONMENT_PREFIX: "radtest-",
-          FIXTURE_APPLICATION: "fixture",
-          RADIUS_ENVIRONMENT_NAMESPACE: "default"
-        },
-        input: `${stubs}\n${gate?.run}`
-      });
-      expect(result.stderr).not.toMatch(/error|unbound/i);
-      expect(result.status).toBe(status);
-      if (leaked)
-        expect(result.stdout).toContain(
-          "Entra application untagged-object (appId untagged-app)"
-        );
-      else expect(result.stdout).not.toContain("Leaked Azure state remains");
-    } finally {
-      await rm(directory, { recursive: true, force: true });
+          FIXTURE_APPLICATION: FIXTURE_APP,
+          RADIUS_ENVIRONMENT_NAMESPACE: FIXTURE_NAMESPACE,
+          RADIUS_CLEANUP_KINDS: job?.env?.RADIUS_CLEANUP_KINDS
+        });
+        expect(result.stderr).not.toMatch(/error|unbound/i);
+        expect(result.status).toBe(findings.length > 0 ? 1 : 0);
+        for (const finding of findings)
+          expect(result.stdout).toContain(`  - ${finding}`);
+        if (findings.length === 0)
+          expect(result.stdout).not.toContain("Leaked Azure state remains");
+        expect(result.stdout).not.toContain("ServiceAccount");
+      } finally {
+        await command.close();
+        await rm(directory, { recursive: true, force: true });
+      }
     }
-  });
+  );
 
   // Each cloud's job leaves the other cloud's environments alone, so this is
   // the one check that sees both. A package with no readable timestamp is
@@ -1323,7 +1753,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(script).toContain(
       '[[ -n "$linked_repository" && "${linked_repository,,}" != "${FIXTURE_REPOSITORY,,}" ]]'
     );
-    expect(script).toContain('cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago"');
+    expect(script).toContain('cutoff="$CLEANUP_CUTOFF"');
     expect(script).toContain(
       "orphaned GHCR package $package_name is still readable after deletion"
     );
@@ -1376,7 +1806,7 @@ describe("cloud-e2e-cleanup.yml", () => {
           GH_PACKAGES_TOKEN: "packages-token",
           FIXTURE_OWNER: "owner",
           FIXTURE_REPOSITORY: "owner/fixture-repo",
-          MAX_AGE_HOURS: "6",
+          CLEANUP_CUTOFF: "2026-09-17T06:00:00Z",
           ENVIRONMENT_PREFIX: ENVIRONMENT_NAME_PREFIX
         },
         input: `${stubs}\n${sweep?.run}`
@@ -1430,7 +1860,7 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     // A workload is stranded here precisely when that delete fails.
     expect(clusterCleanup?.if).not.toContain("steps.radius-app-cleanup");
-    expect(script).toContain('cutoff="$(date -u -d "$MAX_AGE_HOURS hours ago"');
+    expect(script).toContain('cutoff="$CLEANUP_CUTOFF"');
     expect(clusterCleanup?.env?.FIXTURE_APPLICATION).toBe(
       "${{ needs.scope.outputs.fixture-application }}"
     );
@@ -1450,6 +1880,38 @@ describe("cloud-e2e-cleanup.yml", () => {
     expect(script).toMatch(
       /kubectl delete namespace "\$RADIUS_ENVIRONMENT_NAMESPACE" \\\s+--ignore-not-found=true \\\s+--wait=true \\\s+--timeout=5m/
     );
+  });
+
+  it("lists and deletes every kind the label rule reclaims, owners first", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    expect(workflow.jobs?.["purge-azure"]?.env?.RADIUS_CLEANUP_KINDS).toBe(
+      RADIUS_CLEANUP_KINDS.join(",")
+    );
+  });
+
+  // Each needs the sweep to pass on its own, not only as the fallback for a
+  // failed Radius delete: that delete runs in the background, so a successful
+  // one can still leave Pods running.
+  it("keeps identity and GitHub recovery state until the cluster sweep passes", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const purge = steps(workflow.jobs?.["purge-azure"]);
+    const sweep = purge.findIndex(
+      (step) => step.id === "cluster-workload-cleanup"
+    );
+    for (const id of [
+      "stale-ghcr-state-cleanup",
+      // It selects a package whose environment still exists, too.
+      "ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup"
+    ]) {
+      const index = purge.findIndex((step) => step.id === id);
+      expect(index, id).toBeGreaterThan(sweep);
+      expect(topLevelConjuncts(purge[index]?.if ?? ""), id).toContain(
+        "steps.cluster-workload-cleanup.outcome == 'success'"
+      );
+    }
   });
 
   it("empties the shared resource group of everything but the cluster", async () => {
@@ -1869,7 +2331,56 @@ describe("cloud-e2e-cleanup.yml", () => {
     );
     expect(ageGatedDestructiveSteps).toHaveLength(3);
     for (const step of ageGatedDestructiveSteps)
-      expect(step.run).toContain("MAX_AGE_HOURS hours ago");
+      expect(step.run).toMatch(
+        /MAX_AGE_HOURS hours ago|cutoff="\$CLEANUP_CUTOFF"/
+      );
+  });
+
+  // The cluster sweep keeps the workloads of environments younger than its
+  // cutoff. A later step with its own, later cutoff would count one of those
+  // environments as expired and remove its state while its Pods still run.
+  it("gives every purge-azure step the one cutoff the job picks first", async () => {
+    const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
+    const purge = steps(workflow.jobs?.["purge-azure"]);
+    const [pick, ...rest] = purge;
+    const directory = await mkdtemp(path.join(tmpdir(), "cleanup-cutoff-"));
+    const environment = path.join(directory, "github-env");
+    try {
+      const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+        cwd: REPOSITORY_ROOT,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_ENV: environment,
+          MAX_AGE_HOURS: "6"
+        },
+        input: [
+          'date() { [[ "$*" == "-u -d 6 hours ago +%Y-%m-%dT%H:%M:%SZ" ]] || return 99; echo 2026-09-17T06:00:00Z; }',
+          pick?.run
+        ].join("\n")
+      });
+      expect(result.status).toBe(0);
+      expect(await readFile(environment, "utf8")).toBe(
+        "CLEANUP_CUTOFF=2026-09-17T06:00:00Z\n"
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+
+    const cutoffSteps = rest.filter((step) => step.run?.includes("cutoff="));
+    expect(cutoffSteps.map((step) => step.id)).toEqual([
+      "radius-app-cleanup",
+      "cluster-workload-cleanup",
+      "stale-ghcr-state-cleanup",
+      "ghcr-state-cleanup",
+      "entra-identity-cleanup",
+      "deployment-records-cleanup",
+      "environment-cleanup"
+    ]);
+    for (const step of cutoffSteps)
+      expect(step.run, step.id).toContain('cutoff="$CLEANUP_CUTOFF"');
+    for (const step of rest)
+      expect(step.run ?? "", step.name).not.toContain("MAX_AGE_HOURS");
   });
 
   it("deletes age-eligible service principals before applications", async () => {
