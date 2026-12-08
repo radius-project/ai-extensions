@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync
+} from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 
@@ -13,6 +19,7 @@ import {
   collectInlinedPackages,
   findInlinedPackage,
   inlinedPackageNames,
+  packageDirectory,
   renderNotices
 } from "./licenses.ts";
 
@@ -25,7 +32,9 @@ interface FixturePackage {
 }
 
 async function tempRoot(t: TestContext): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), "radius-uploader-licenses-"));
+  const root = realpathSync(
+    await mkdtemp(join(tmpdir(), "radius-uploader-licenses-"))
+  );
   t.after(() => rm(root, { recursive: true, force: true }));
   return root;
 }
@@ -36,7 +45,8 @@ function storeDirectory(root: string, pkg: FixturePackage): string {
 }
 
 // Lays packages out like pnpm: each one in its own store directory, with its
-// dependencies as symlinks beside it.
+// dependencies linked beside it. Junctions need no extra rights on Windows;
+// other platforms ignore the type.
 function installPackages(
   root: string,
   packages: FixturePackage[]
@@ -71,7 +81,7 @@ function installPackages(
     for (const dependency of pkg.dependencies ?? []) {
       const link = join(owner, "..", dependency);
       mkdirSync(join(link, ".."), { recursive: true });
-      symlinkSync(directories.get(dependency) as string, link, "dir");
+      symlinkSync(directories.get(dependency) as string, link, "junction");
     }
   }
   return directories;
@@ -134,29 +144,48 @@ function globFixture(root: string): Map<string, string> {
 }
 
 test("lists bundled dependency files from nested ncc stats modules", () => {
+  const repo = resolve("repo");
+  const a = join(repo, "node_modules", "a", "index.js");
+  const b = join(repo, "node_modules", "b", "index.js");
   const stats = {
     modules: [
-      { nameForCondition: "/repo/src/upload.ts" },
+      { nameForCondition: join(repo, "src", "upload.ts") },
       {
-        nameForCondition: "/repo/node_modules/a/index.js",
+        nameForCondition: a,
         modules: [
-          { nameForCondition: "/repo/node_modules/b/index.js" },
-          { nameForCondition: "/repo/node_modules/a/index.js" },
+          { nameForCondition: b },
+          { nameForCondition: a },
+          { nameForCondition: "./node_modules/c/index.js" },
           {}
         ]
       }
     ]
   };
 
-  assert.deepEqual(bundledDependencyFiles(stats, "/repo"), [
-    "/repo/node_modules/a/index.js",
-    "/repo/node_modules/b/index.js"
+  assert.deepEqual(bundledDependencyFiles(stats, repo), [
+    a,
+    b,
+    join(repo, "node_modules", "c", "index.js")
   ]);
 });
 
 test("rejects ncc stats without a modules list", () => {
-  assert.throws(() => bundledDependencyFiles({}, "/repo"), /modules list/);
-  assert.throws(() => bundledDependencyFiles(null, "/repo"), /modules list/);
+  const repo = resolve("repo");
+  assert.throws(() => bundledDependencyFiles({}, repo), /modules list/);
+  assert.throws(() => bundledDependencyFiles(null, repo), /modules list/);
+});
+
+test("finds the package directory with the input's own separators", () => {
+  assert.equal(
+    packageDirectory(
+      "C:\\repo\\node_modules\\.pnpm\\glob@14.0.8\\node_modules\\glob\\dist\\index.min.js"
+    ),
+    "C:\\repo\\node_modules\\.pnpm\\glob@14.0.8\\node_modules\\glob"
+  );
+  assert.equal(
+    packageDirectory("/repo/node_modules/@isaacs/scoped/dist/index.js"),
+    "/repo/node_modules/@isaacs/scoped"
+  );
 });
 
 test("reads inlined package names from a sibling source map, excluding the owner", async (t) => {
@@ -266,12 +295,59 @@ test("collects one sorted notice per inlined package and owner", async (t) => {
   assert.deepEqual(
     packages.map(({ label, license }) => [label, license]),
     [
-      ["@isaacs/scoped@1.1.0 (inlined in glob@14.0.8)", "UNKNOWN"],
-      ["balanced-match@4.0.4 (inlined in glob@14.0.8)", "MIT"],
-      ["brace-expansion@5.1.2 (inlined in glob@14.0.8)", "MIT"]
+      [
+        "@isaacs/scoped (inlined in glob@14.0.8; notice from installed @isaacs/scoped@1.1.0)",
+        "UNKNOWN"
+      ],
+      [
+        "balanced-match (inlined in glob@14.0.8; notice from installed balanced-match@4.0.4)",
+        "MIT"
+      ],
+      [
+        "brace-expansion (inlined in glob@14.0.8; notice from installed brace-expansion@5.1.2)",
+        "MIT"
+      ]
     ]
   );
   assert.equal(packages[1]?.text, "balanced-match license text");
+});
+
+test("names the installed copy as the notice source when the embedded release differs", async (t) => {
+  const root = await tempRoot(t);
+  const directories = installPackages(root, [
+    {
+      name: "glob",
+      version: "14.0.8",
+      license: "BlueOak-1.0.0",
+      licenseFile: "LICENSE.md",
+      dependencies: ["lru-cache"]
+    },
+    {
+      name: "lru-cache",
+      version: "11.5.4",
+      license: "BlueOak-1.0.0",
+      licenseFile: "LICENSE.md"
+    }
+  ]);
+  const file = join(directories.get("glob") as string, "dist", "index.min.js");
+  mkdirSync(join(file, ".."), { recursive: true });
+  writeFileSync(file, `"use strict";\n`);
+  writeFileSync(
+    `${file}.map`,
+    JSON.stringify({
+      version: 3,
+      sources: ["../../node_modules/lru-cache/src/index.ts"],
+      sourcesContent: ["// lru-cache 11.5.3"]
+    })
+  );
+
+  const [notice] = collectInlinedPackages([file]);
+
+  assert.equal(
+    notice?.label,
+    "lru-cache (inlined in glob@14.0.8; notice from installed lru-cache@11.5.4)"
+  );
+  assert.doesNotMatch(notice?.label ?? "", /lru-cache@11\.5\.3/);
 });
 
 test("skips bundled files that inline nothing", async (t) => {
@@ -344,12 +420,12 @@ test("appends inlined notices to the ncc notices file", async (t) => {
   const notices = readFileSync(licensesPath, "utf8");
   assert.ok(
     notices.startsWith(
-      "glob\nBlueOak-1.0.0\nglob license text\n\n@isaacs/scoped@1.1.0"
+      "glob\nBlueOak-1.0.0\nglob license text\n\n@isaacs/scoped (inlined"
     )
   );
   assert.ok(
     notices.includes(
-      "\nbalanced-match@4.0.4 (inlined in glob@14.0.8)\nMIT\nbalanced-match license text\n"
+      "\nbalanced-match (inlined in glob@14.0.8; notice from installed balanced-match@4.0.4)\nMIT\nbalanced-match license text\n"
     )
   );
 });
@@ -384,7 +460,7 @@ test("runs as a build step and fails without both paths", async (t) => {
   assert.equal(runCli(["stats.json", "notices.txt"], root).status, 0);
   assert.match(
     readFileSync(join(root, "notices.txt"), "utf8"),
-    /brace-expansion@5\.1\.2 \(inlined in glob@14\.0\.8\)/
+    /brace-expansion \(inlined in glob@14\.0\.8; notice from installed brace-expansion@5\.1\.2\)/
   );
 
   const missing = runCli(["stats.json"], root);

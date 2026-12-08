@@ -97,20 +97,22 @@ export function inlinedPackageNames(file: string): string[] {
   return [...names].sort();
 }
 
-function packageDirectory(file: string): string {
+// Keeps the input's own separators, so Windows paths stay native.
+export function packageDirectory(file: string): string {
   const posix = toPosix(file);
   const name = lastPackageName(posix);
   if (!name) {
     throw new Error(`${file} is not inside node_modules`);
   }
   const marker = `node_modules/${name}`;
-  return posix.slice(0, posix.lastIndexOf(marker) + marker.length);
+  return file.slice(0, posix.lastIndexOf(marker) + marker.length);
 }
 
 function readManifest(directory: string): Record<string, unknown> {
-  const manifest = readJson(join(directory, "package.json"));
+  const path = join(directory, "package.json");
+  const manifest = readJson(path);
   if (!isRecord(manifest)) {
-    throw new Error(`${directory}/package.json is not an object`);
+    throw new Error(`${path} is not an object`);
   }
   return manifest;
 }
@@ -168,6 +170,13 @@ function describePackage(directory: string): { id: string; license: string } {
   return { id: `${manifest.name}@${manifest.version}`, license };
 }
 
+// The owner's manifest only gives a range for an inlined package, so the
+// embedded release can be older than the installed one. Name the installed
+// copy as the notice source rather than as the embedded version.
+function noticeLabel(name: string, owner: string, installed: string): string {
+  return `${name} (inlined in ${owner}; notice from installed ${installed})`;
+}
+
 function licenseText(directory: string): string {
   const file = readdirSync(directory)
     .filter((entry) => LICENSE_FILE.test(entry))
@@ -190,7 +199,7 @@ export function collectInlinedPackages(files: string[]): InlinedPackage[] {
     for (const name of names) {
       const directory = findInlinedPackage(ownerDirectory, name);
       const { id, license } = describePackage(directory);
-      const label = `${id} (inlined in ${owner})`;
+      const label = noticeLabel(name, owner, id);
       notices.set(label, { label, license, text: licenseText(directory) });
     }
   }

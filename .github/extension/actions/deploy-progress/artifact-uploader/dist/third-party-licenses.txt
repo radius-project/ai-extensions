@@ -3578,7 +3578,7 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 
-@isaacs/nonrecursive-glob-match@1.1.0 (inlined in glob@14.0.8)
+@isaacs/nonrecursive-glob-match (inlined in glob@14.0.8; notice from installed @isaacs/nonrecursive-glob-match@1.1.0)
 BlueOak-1.0.0
 # Blue Oak Model License
 
@@ -3636,7 +3636,7 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 
-balanced-match@4.0.4 (inlined in glob@14.0.8)
+balanced-match (inlined in glob@14.0.8; notice from installed balanced-match@4.0.4)
 MIT
 (MIT)
 
@@ -3662,7 +3662,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-brace-expansion@5.1.2 (inlined in glob@14.0.8)
+brace-expansion (inlined in glob@14.0.8; notice from installed brace-expansion@5.1.2)
 MIT
 MIT License
 
@@ -3688,7 +3688,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-lru-cache@11.5.4 (inlined in glob@14.0.8)
+lru-cache (inlined in glob@14.0.8; notice from installed lru-cache@11.5.4)
 BlueOak-1.0.0
 # Blue Oak Model License
 
@@ -3746,7 +3746,7 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 
-minimatch@11.0.10 (inlined in glob@14.0.8)
+minimatch (inlined in glob@14.0.8; notice from installed minimatch@11.0.10)
 BlueOak-1.0.0
 # Blue Oak Model License
 
@@ -3804,7 +3804,7 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim._**
 
-minipass@7.1.3 (inlined in glob@14.0.8)
+minipass (inlined in glob@14.0.8; notice from installed minipass@7.1.3)
 BlueOak-1.0.0
 # Blue Oak Model License
 
@@ -3862,7 +3862,7 @@ without any warranty or condition, and no contributor
 will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 
-path-scurry@3.0.3 (inlined in glob@14.0.8)
+path-scurry (inlined in glob@14.0.8; notice from installed path-scurry@3.0.3)
 BlueOak-1.0.0
 # Blue Oak Model License
 
