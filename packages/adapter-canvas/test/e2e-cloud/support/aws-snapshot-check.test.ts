@@ -12,6 +12,7 @@ import {
 import { RDS_SNAPSHOT_NOT_FOUND } from "../../support/aws/recorded-errors.js";
 import { AWS_ENVIRONMENT_NAME_PREFIX } from "./fixture-repository.js";
 import { checkAndDeleteFinalSnapshot } from "./aws-snapshot-check.js";
+import { AWS_SNAPSHOT_TAGS_SETTLE_MS } from "./aws-timeout-budget.js";
 
 const ENVIRONMENT = "radtest-aws-run1-main";
 const INSTANCE = "mysql-run1main";
@@ -65,6 +66,29 @@ describe("checkAndDeleteFinalSnapshot", () => {
     expect(await check(world)).toEqual({ snapshot: SNAPSHOT, failures: [] });
     expect(snapshots(world)).toEqual([]);
     expect(awsWrites(world)).toEqual(["rds delete-db-snapshot"]);
+  });
+
+  it("waits for the snapshot's copied tags to show", async () => {
+    const world = createJourneyWorld();
+    addSnapshot(world);
+    world.aws.rds.snapshots.forEach((snapshot) => (snapshot.tagReads = 3));
+    expect(await check(world)).toEqual({ snapshot: SNAPSHOT, failures: [] });
+    expect(snapshots(world)).toEqual([]);
+  });
+
+  it("gives up on tags that never show, without deleting anything", async () => {
+    const world = createJourneyWorld();
+    addSnapshot(world, { tags: [] });
+    const before = world.clock.now;
+    expect((await check(world)).failures).toEqual([
+      expect.stringContaining(
+        `No final snapshot of ${WHERE} carries the app's tags.`
+      )
+    ]);
+    expect(world.clock.now - before).toBeGreaterThanOrEqual(
+      AWS_SNAPSHOT_TAGS_SETTLE_MS
+    );
+    expect(awsWrites(world)).toEqual([]);
   });
 
   it("waits while the snapshot is being created", async () => {

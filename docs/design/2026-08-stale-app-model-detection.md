@@ -78,7 +78,7 @@ Passing the version along removes the cause, but it cannot repair records alread
 
 We do not, for two reasons.
 
-The loop is already bounded. Every regeneration request goes through `shouldRequestRefresh`, whose key is the branch, the classification, and the evidence — the recorded commit and version — and *not* the time the record was written. A regeneration that reproduces the same mismatched pair therefore produces the same key, and the request is suppressed. Within one extension process the user is asked exactly once, which is the behaviour we want anyway.
+The loop is already bounded. Every regeneration request goes through `shouldRequestRefresh`, whose key is the branch, the classification, and the evidence — the recorded commit and version — and *not* the time the record was written. A regeneration that reproduces the same mismatched pair therefore produces the same key, and the request is suppressed. Within one extension process the user is asked exactly once, which is the behavior we want anyway.
 
 And the mismatch now heals itself. A regeneration run by a writer that records the version it was handed replaces the disputed value with the one the canvas resolves for itself, so the second graph open agrees. The case that survives is a *stale duplicate copy* whose own writer still guesses; that one is bounded by the memo above, and the honest fix is to remove the duplicate.
 
