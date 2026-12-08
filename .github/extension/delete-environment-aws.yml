@@ -155,6 +155,9 @@ jobs:
         with:
           release-override: ${{ vars.RADIUS_RELEASE_OVERRIDE || '{{AWS_RADIUS_RELEASE_OVERRIDE}}' }}
           allow-edge: "true"
+          # Restores the environment's AWS fingerprint key, as the deploy does. A
+          # delete sends no write-only values, so it never saves a new key.
+          aws-fingerprint-key: "true"
 
       - name: Project cloud OIDC tokens into Radius pods
         env:

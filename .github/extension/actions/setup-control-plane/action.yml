@@ -18,6 +18,15 @@ inputs:
     description: Set to "true" to let release-override select the edge tag. Only the AWS templates set it.
     required: false
     default: "false"
+  aws-fingerprint-key:
+    description: >-
+      Set to "true" to restore the environment's AWS fingerprint key from the
+      state package before Radius is installed, or to create a new one when none
+      is saved. Only the AWS templates set it. The deploy workflow then checks
+      and saves the key with restore-state's aws-fingerprint-key input. Needs a
+      registry login and RADIUS_STATE_REGISTRY.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -97,6 +106,15 @@ runs:
           --namespace radius-system \
           --from-file=kubeconfig="$RADIUS_TARGET_KUBECONFIG" \
           --dry-run=client -o yaml | kubectl apply -f -
+
+    - name: Restore the AWS fingerprint key
+      # UCP fingerprints write-only AWS values, such as passwords, with this key
+      # so an unchanged value isn't sent again. `rad startup` doesn't restore it
+      # (radius-project/radius#14109), and the chart only generates a new key
+      # when the Secret is missing, so it must exist before `rad install`.
+      if: ${{ inputs.aws-fingerprint-key == 'true' }}
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" restore
 
     - name: Install Radius on control plane
       shell: bash
