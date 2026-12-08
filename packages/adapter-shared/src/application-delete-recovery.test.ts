@@ -9,6 +9,7 @@ import {
   type PrepareDeleteJournal
 } from "./application-delete-recovery.js";
 import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
+import { dispatchApprovedApplicationDelete } from "./application-delete-dispatch.js";
 
 const target = {
   host: "github.com",
@@ -156,6 +157,90 @@ it("holds an ambiguous dispatch through restart and only reconciles later reques
   expect(send).toHaveBeenCalledTimes(1);
   expect(claims.pendingDelete(target)).toBeNull();
 });
+
+it.each([
+  { conclusion: "failure", latestId: 10 },
+  { conclusion: "cancelled", latestId: 9 }
+])(
+  "reconciles a terminal reviewed run ($conclusion) and checks the newest deployment ($latestId) for a fresh request",
+  async ({ conclusion, latestId }) => {
+    const { claims, make, gh } = fixture();
+    const pending = seedUnconfirmed(claims);
+    claims.recordReceipt(pending, run.id);
+    const deploymentPath = `/repos/${target.repo}/deployments?environment=${target.environment}&per_page=1`;
+    gh.read.mockImplementation(async (request) => {
+      if (request === path) return { ...run, status: "completed", conclusion };
+      if (request === "/user") return account;
+      if (request === deploymentPath)
+        return [{ id: latestId, environment: target.environment }];
+      throw new Error(`Unexpected GitHub read: ${request}`);
+    });
+    const send = vi.fn<
+      Parameters<typeof dispatchApprovedApplicationDelete>[0]["send"]
+    >(async (_args, options) => {
+      options.beforeExecute();
+      return {
+        code: 0,
+        stdout: 'HTTP/2 200\n\n{"workflow_run_id":43}',
+        stderr: ""
+      };
+    });
+    const freshRequest = vi.fn(async (prepare: PrepareDeleteJournal) =>
+      dispatchApprovedApplicationDelete({
+        target: { ...target, application: evidence.application },
+        identity: {
+          deploymentId: evidence.deploymentId,
+          runId: evidence.sourceRunId,
+          runAttempt: evidence.sourceRunAttempt,
+          runUrl: `https://github.com/${target.repo}/actions/runs/${evidence.sourceRunId}`,
+          provider: evidence.provider
+        },
+        force: false,
+        ref: evidence.ref,
+        workflowId: evidence.workflowId,
+        read: gh.read,
+        send,
+        journal: prepare(evidence),
+        redact: (value) => value,
+        now: () => correlation.dispatchedAt,
+        id: () => "fresh",
+        assertCurrent() {},
+        async verifyApproval() {}
+      })
+    );
+    await expect(
+      make().execute(target, gh, freshRequest)
+    ).resolves.toMatchObject({
+      kind: "refused",
+      error: expect.stringContaining("confirm again")
+    });
+    expect(freshRequest).not.toHaveBeenCalled();
+    expect(claims.pendingDelete(target)).toBeNull();
+
+    const response = make().execute(target, gh, freshRequest);
+    if (latestId === 10) {
+      await expect(response).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining(
+          "not the newest GitHub deployment record"
+        )
+      });
+      expect(send).not.toHaveBeenCalled();
+      expect(claims.pendingDelete(target)).toBeNull();
+    } else {
+      await expect(response).resolves.toMatchObject({
+        kind: "accepted",
+        runId: 43,
+        correlationId: "dep-fresh"
+      });
+      expect(send).toHaveBeenCalledOnce();
+      expect(claims.pendingDelete(target)?.intent.correlationId).toBe(
+        "dep-fresh"
+      );
+    }
+    expect(freshRequest).toHaveBeenCalledOnce();
+  }
+);
 
 it("keeps a receiptless claim blocked when automatic lookup finds a different actor", async () => {
   const { claims, make, gh } = fixture();

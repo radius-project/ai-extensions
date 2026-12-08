@@ -84,6 +84,22 @@ function isSet(value: string | undefined): boolean {
 export function evaluateCreateEnvironmentGate(
   input: JourneyGateInput
 ): JourneyGate {
+  return evaluateCloudJourneyGate(
+    input,
+    isSet(input.subscriptionId) ? undefined : (
+      "AZURE_SUBSCRIPTION_ID is not set; the fixture needs a subscription to provision the per-run resource group and cluster in."
+    )
+  );
+}
+
+/**
+ * The same gate for any cloud. `cloudFailure` says why the cloud's own
+ * settings can't start a run, or is undefined when they can.
+ */
+export function evaluateCloudJourneyGate(
+  input: Omit<JourneyGateInput, "subscriptionId">,
+  cloudFailure: string | undefined
+): JourneyGate {
   if (!isSet(input.cloudE2eFlag))
     return {
       enabled: false,
@@ -103,13 +119,8 @@ export function evaluateCreateEnvironmentGate(
       disposition: "fail",
       reason: input.unprovisionedReason
     };
-  if (!isSet(input.subscriptionId))
-    return {
-      enabled: false,
-      disposition: "fail",
-      reason:
-        "AZURE_SUBSCRIPTION_ID is not set; the fixture needs a subscription to provision the per-run resource group and cluster in."
-    };
+  if (cloudFailure !== undefined)
+    return { enabled: false, disposition: "fail", reason: cloudFailure };
   if (!isSet(input.githubToken))
     return {
       enabled: false,

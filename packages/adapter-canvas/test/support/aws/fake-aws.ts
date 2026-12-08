@@ -82,12 +82,19 @@ export interface FakePodIdentityAssociation {
   createdAt: string;
 }
 
+// Not stated by EKS, so taken pessimistically: a new access entry shows in
+// DescribeAccessEntry a read after it was created, and a deleted one still
+// shows for a read after it was deleted. Until it is gone, creating it again
+// is refused as in use.
+// https://docs.aws.amazon.com/eks/latest/APIReference/API_DescribeAccessEntry.html
 export interface FakeAccessEntry {
   principalArn: string;
   createdAt: string;
   type: string;
   tags: Record<string, string>;
   policies: string[];
+  // DescribeAccessEntry reads left before a new entry shows.
+  hiddenReads: number;
 }
 
 // DescribeCluster returns the control plane's Kubernetes `version`, the
@@ -112,7 +119,12 @@ export interface FakeEksCluster {
   supportType: string;
   // The eks-pod-identity-agent add-on's status, or null when it is missing.
   podIdentityAgent: string | null;
+  // The metrics-server add-on's status. The one-time setup removes it, so
+  // null by default.
+  metricsServer: string | null;
   entries: Map<string, FakeAccessEntry>;
+  // Deleted entries, with the DescribeAccessEntry reads left before they go.
+  deletedEntries: Map<string, { entry: FakeAccessEntry; reads: number }>;
   nodegroups: Map<string, FakeNodegroup>;
   podIdentity: Map<string, FakePodIdentityAssociation>;
   // Deleted associations still listed, with the list reads left for each.
@@ -334,6 +346,11 @@ export class FakeAws {
   readonly rds: FakeRds;
   // Set to make every call fail the way an expired sign-in does.
   sessionExpired = false;
+  // How many DescribeAccessEntry reads a created or deleted entry lags. The
+  // Cloud E2E journey and cleanup worlds turn it on. The product's setup
+  // tests keep it off: its rollback reads a lagging entry as absent and
+  // leaves it, which this fake doesn't yet hold the product to.
+  accessEntryLagReads = 0;
   // How many list reads a deleted role or association is still listed for.
   lingeringReads = 2;
   // Deleted roles still listed, with the ListRoles reads left for each.
@@ -396,7 +413,9 @@ export class FakeAws {
       clusterSecurityGroupId: `sg-cluster-${name}`,
       supportType: "STANDARD",
       podIdentityAgent: "ACTIVE",
+      metricsServer: null,
       entries: new Map(),
+      deletedEntries: new Map(),
       nodegroups: new Map(),
       podIdentity: new Map(),
       lingering: new Map()
@@ -554,7 +573,8 @@ export class FakeAws {
       createdAt: this.time(),
       type: "STANDARD",
       tags: { ...tags },
-      policies: [...policies]
+      policies: [...policies],
+      hiddenReads: 0
     });
   }
 
@@ -842,20 +862,15 @@ export class FakeAws {
       case "eks create-access-entry":
         return this.createAccessEntry(args);
       case "eks describe-access-entry":
-        return this.withEntry(args, "DescribeAccessEntry", (cluster, entry) =>
-          ok({
-            accessEntry: {
-              clusterName: cluster.name,
-              principalArn: entry.principalArn,
-              createdAt: entry.createdAt,
-              type: entry.type,
-              tags: { ...entry.tags }
-            }
-          })
-        );
+        return this.describeAccessEntry(args);
       case "eks delete-access-entry":
         return this.withEntry(args, "DeleteAccessEntry", (cluster, entry) => {
           cluster.entries.delete(entry.principalArn);
+          if (this.accessEntryLagReads > 0)
+            cluster.deletedEntries.set(entry.principalArn, {
+              entry,
+              reads: this.accessEntryLagReads
+            });
           return ok();
         });
       case "eks associate-access-policy":
@@ -995,11 +1010,11 @@ export class FakeAws {
   private describeAddon(args: readonly string[]): AwsCommandResult {
     const cluster = this.cluster(args);
     const name = flag(args, "--addon-name");
-    if (
-      !cluster ||
-      name !== "eks-pod-identity-agent" ||
-      cluster.podIdentityAgent === null
-    ) {
+    const status =
+      name === "eks-pod-identity-agent" ? cluster?.podIdentityAgent
+      : name === "metrics-server" ? cluster?.metricsServer
+      : null;
+    if (!cluster || status === null || status === undefined) {
       return serviceError(
         "ResourceNotFoundException",
         "DescribeAddon",
@@ -1010,7 +1025,7 @@ export class FakeAws {
       addon: {
         addonName: name,
         clusterName: cluster.name,
-        status: cluster.podIdentityAgent
+        status
       }
     });
   }
@@ -1331,6 +1346,21 @@ export class FakeAws {
   }
 
   // Roles under `--path-prefix`, without PermissionsBoundary and Tags.
+  /**
+   * Deletes a role, as DeleteRole or a Cloud Control delete does. Its
+   * boundary still counts it for `iamSettleMs`.
+   */
+  removeRole(name: string): void {
+    const role = this.roles.get(name.toLowerCase());
+    if (!role) return;
+    this.roles.delete(name.toLowerCase());
+    if (role.boundary)
+      this.settlingBoundaryUse.push({
+        arn: role.boundary,
+        until: this.now() + this.iamSettleMs
+      });
+  }
+
   private listRoles(args: readonly string[]): AwsCommandResult {
     const prefix = flag(args, "--path-prefix") || "/";
     const lingering = advanceLingering(this.lingeringRoles).map(
@@ -1476,7 +1506,10 @@ export class FakeAws {
         "No cluster found."
       );
     }
-    if (cluster.entries.has(principalArn)) {
+    if (
+      cluster.entries.has(principalArn) ||
+      cluster.deletedEntries.has(principalArn)
+    ) {
       return serviceError(
         "ResourceInUseException",
         "CreateAccessEntry",
@@ -1500,7 +1533,8 @@ export class FakeAws {
       createdAt: this.time(),
       type: flag(args, "--type") || "STANDARD",
       tags,
-      policies: []
+      policies: [],
+      hiddenReads: this.accessEntryLagReads
     };
     cluster.entries.set(principalArn, entry);
     return ok({
@@ -1645,6 +1679,41 @@ export class FakeAws {
       );
     }
     return work(cluster, association);
+  }
+
+  private describeAccessEntry(args: readonly string[]): AwsCommandResult {
+    const cluster = this.cluster(args);
+    const principalArn = flag(args, "--principal-arn");
+    const entry = cluster?.entries.get(principalArn);
+    const deleted = cluster?.deletedEntries.get(principalArn);
+    if (entry && entry.hiddenReads > 0) {
+      entry.hiddenReads -= 1;
+      return serviceError(
+        "ResourceNotFoundException",
+        "DescribeAccessEntry",
+        "The specified access entry resource could not be found."
+      );
+    }
+    const shown = entry ?? deleted?.entry;
+    if (cluster && deleted) {
+      deleted.reads -= 1;
+      if (deleted.reads <= 0) cluster.deletedEntries.delete(principalArn);
+    }
+    if (!cluster || !shown)
+      return serviceError(
+        "ResourceNotFoundException",
+        "DescribeAccessEntry",
+        "The specified access entry resource could not be found."
+      );
+    return ok({
+      accessEntry: {
+        clusterName: cluster.name,
+        principalArn: shown.principalArn,
+        createdAt: shown.createdAt,
+        type: shown.type,
+        tags: { ...shown.tags }
+      }
+    });
   }
 
   private withEntry(

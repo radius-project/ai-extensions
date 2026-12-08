@@ -16,6 +16,7 @@ import {
   defaultAwsDeployRoleName
 } from "../../../src/aws-deploy-role-name.js";
 import { resolveOidcSubject } from "../../../src/azure-oidc.js";
+import { FIXTURE_AWS_SECRET_NAMES } from "../../e2e-cloud/support/fixture-repository.js";
 import { RADIUS_CLEANUP_KINDS } from "../../e2e-cloud/support/radius-workload-kinds.js";
 import {
   ApplicationDeleteFailed,
@@ -25,12 +26,15 @@ import {
   type AwsCleanupConfig,
   type AwsCleanupGitHub,
   type AwsCleanupKubernetes,
+  type AwsLeftoverOptions,
   type AwsCleanupPorts,
   type AwsCleanupReport
 } from "../../e2e-cloud/support/aws-cloud-cleanup.js";
 import {
   createAwsCleanupAccessRemoval,
-  readRepositoryId
+  NAMESPACE_CONTENT_KINDS,
+  readRepositoryId,
+  WORKLOAD_SELECTOR
 } from "../../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import {
   FakeAws,
@@ -64,6 +68,8 @@ export const ROLE_ARN = `arn:aws:iam::${ACCOUNT}:role/${ROLE}`;
 export const APP_ROLES_POLICY = buildAwsAppRolesPolicyName(REPO_ID);
 // The fixture app's one container.
 export const CONTAINER = "web";
+// The environment's Kubernetes namespace, where the recipes render the app.
+export const APP_NAMESPACE = "default";
 const START = Date.parse("2026-11-14T02:23:00Z");
 const DAY = 24 * 3600 * 1000;
 
@@ -90,8 +96,9 @@ export interface CleanupScenario {
   readonly clock: { now: number };
   ports: AwsCleanupPorts;
   // How delete-application.yml behaves for each environment: "fail" ends
-  // failed, "leave" succeeds but leaves the database, the app role, and its
-  // Pod Identity association, as when Radius loses track, and `unfinished`
+  // failed, "leave" succeeds but leaves the database, the app role, its Pod
+  // Identity association, and the recipe Secrets, as when Radius loses
+  // track, and `unfinished`
   // throws that error while its run keeps going until the next day.
   readonly appDelete: Map<string, AppDeleteBehavior>;
   // Runs still going, by environment, and the ones that then couldn't sign
@@ -153,6 +160,12 @@ export function recipeTags(environment: string) {
 
 export function databaseName(environment: string): string {
   return `mysql-${environment.slice(PREFIX.length).replace(/[^a-z0-9]/g, "")}`;
+}
+
+/** Both databases the fixture app deploys: the first, then the late one. */
+export function databaseNames(environment: string): [string, string] {
+  const first = databaseName(environment);
+  return [first, `${first}late`];
 }
 
 /** The containers Recipe's tags on a container's app role and association. */
@@ -303,7 +316,7 @@ function kubernetesPort(scenario: CleanupScenario): AwsCleanupKubernetes {
   return {
     listWorkloads: (cluster) =>
       outside.outside(`kubectl get workloads ${cluster.name}`, false, () =>
-        kube.list(clusterKey(cluster), RADIUS_CLEANUP_KINDS)
+        kube.list(clusterKey(cluster), RADIUS_CLEANUP_KINDS, WORKLOAD_SELECTOR)
       ),
     deleteWorkload: (cluster, workload) =>
       outside.outside(
@@ -322,9 +335,30 @@ function kubernetesPort(scenario: CleanupScenario): AwsCleanupKubernetes {
       outside.outside(`kubectl get namespace ${cluster.name}`, false, () =>
         kube.namespaceExists(clusterKey(cluster), namespace)
       ),
+    listNamespaceWorkloads: (cluster, namespace) =>
+      outside.outside(
+        `kubectl get -n ${namespace} ${cluster.name}`,
+        false,
+        () =>
+          kube.listNamespace(
+            clusterKey(cluster),
+            namespace,
+            NAMESPACE_CONTENT_KINDS.split(",")
+          )
+      ),
     deleteNamespace: (cluster, namespace) =>
       outside.outside(`kubectl delete namespace ${cluster.name}`, true, () =>
         kube.deleteNamespace(clusterKey(cluster), namespace)
+      ),
+    listSecrets: (cluster, selector) =>
+      outside.outside(`kubectl get secrets ${cluster.name}`, false, () =>
+        kube.list(clusterKey(cluster), ["secrets"], selector)
+      ),
+    deleteSecret: (cluster, namespace, name) =>
+      outside.outside(
+        `kubectl delete Secret ${name} ${cluster.name}`,
+        true,
+        () => kube.delete(clusterKey(cluster), "Secret", name, namespace)
       )
   };
 }
@@ -333,7 +367,9 @@ function kubernetesPort(scenario: CleanupScenario): AwsCleanupKubernetes {
  * What delete-application.yml does for an environment: Cloud Control deletes
  * the database with a final snapshot that carries its tags, and the
  * container's Pod Identity association and app role, and Radius deletes the
- * workloads it rendered.
+ * workloads it rendered. When the workflow ends, the snapshot is still being
+ * created and its copied tags haven't shown yet, and IAM still counts the
+ * deleted role against its boundary for a while.
  */
 function deleteApplication(
   scenario: CleanupScenario,
@@ -343,16 +379,18 @@ function deleteApplication(
   const variables = scenario.github.environment(environment)?.variables;
   const region = variables?.get("AWS_REGION") ?? "";
   const cluster = variables?.get("AWS_EKS_CLUSTER_NAME") ?? "";
-  const name = databaseName(environment);
   const rds = scenario.aws.rds;
-  const instance = rds.instances.get(`${region}:${name}`);
-  if (instance && !leave) {
+  for (const name of databaseNames(environment)) {
+    const instance = rds.instances.get(`${region}:${name}`);
+    if (!instance || leave) continue;
     rds.addSnapshot({
       id: `rds-snapshot-${name}`,
       region,
       instanceId: name,
       vpcId: instance.vpcId,
-      tags: instance.tags
+      tags: instance.tags,
+      status: "creating",
+      tagReads: rds.copiedTagReads
     });
     rds.instances.delete(`${region}:${name}`);
     rds.subnetGroups.delete(`${region}:${name}`);
@@ -365,7 +403,7 @@ function deleteApplication(
     )?.podIdentity;
     for (const [id, item] of podIdentity ?? [])
       if (item.roleArn === appRole.Arn) podIdentity?.delete(id);
-    scenario.aws.roles.delete(appRole.RoleName.toLowerCase());
+    scenario.aws.removeRole(appRole.RoleName);
   }
   // Radius deletes what it rendered, and the probe Jobs go with it, in the
   // background: the ReplicaSets and Pods outlive their Deployment a while.
@@ -377,6 +415,11 @@ function deleteApplication(
       item.labels["radapp.io/environment"] === environment
     )
       scenario.kube.delete(key, item.kind, item.name, item.namespace);
+  // And the recipe Secrets, by the IDs it recorded for them.
+  if (!leave)
+    for (const item of scenario.kube.objects(key))
+      if (isRecipeSecret(item) && item.terminating === undefined)
+        scenario.kube.delete(key, item.kind, item.name, item.namespace);
 }
 
 // A new process's ports: nothing a crashed run cached carries over.
@@ -441,6 +484,7 @@ export function createCleanupScenario(): CleanupScenario {
     accountId: ACCOUNT,
     now: () => (clock.now += 1000)
   });
+  aws.accessEntryLagReads = 1;
   aws.iamSettleMs = 10_000;
   aws.addCluster(MAIN.name, MAIN.region, "API", MAIN_VPC);
   aws.addCluster(SECOND.name, SECOND.region, "API", SECOND_VPC);
@@ -493,7 +537,8 @@ export interface AwsEnvironmentOptions {
   readonly cluster?: "main" | "second";
   // Hours before the sweep starts.
   readonly ageHours?: number;
-  // Deployed: a database, its workloads, a deployment record, and state.
+  // Deployed: a database, its workloads and recipe Secrets, a deployment
+  // record, and state.
   readonly deployed?: boolean;
   // A role outside the app path that still uses the environment's app
   // boundary. The sweep doesn't own it, so IAM keeps refusing to delete the
@@ -506,8 +551,8 @@ export interface AwsEnvironmentOptions {
  * and its variables, the role's trust subjects, inline policy, and the
  * repository's app-roles policy, the environment's app boundary, and the
  * cluster's access entry, and, once deployed, the recipe's database, the
- * container's app role and Pod Identity association, the app's workloads, a
- * deployment record, and the state package.
+ * container's app role and Pod Identity association, the app's workloads,
+ * the recipe Secrets, a deployment record, and the state package.
  */
 export async function addAwsEnvironment(
   scenario: CleanupScenario,
@@ -564,17 +609,18 @@ export async function addAwsEnvironment(
     AWS_EKS_CLUSTER_NAME: cluster.name,
     AWS_TRUST_SUBJECTS: JSON.stringify(subjects),
     RADIUS_MANAGED: "true",
-    KUBERNETES_NAMESPACE: "default"
+    KUBERNETES_NAMESPACE: APP_NAMESPACE
   });
   environment.createdAt = created;
   scenario.kube.addNamespace(clusterKey(cluster), NAMESPACE);
   if (!options.deployed) return;
-  scenario.aws.rds.addRecipeDatabase({
-    name: databaseName(name),
-    region: cluster.region,
-    vpcId: vpc,
-    tags: recipeTags(name)
-  });
+  for (const database of databaseNames(name))
+    scenario.aws.rds.addRecipeDatabase({
+      name: database,
+      region: cluster.region,
+      vpcId: vpc,
+      tags: recipeTags(name)
+    });
   const appRole = addAppRole(scenario, name);
   scenario.aws.addPodIdentityAssociation(cluster.region, cluster.name, {
     namespace: NAMESPACE,
@@ -583,6 +629,7 @@ export async function addAwsEnvironment(
     tags: containerTags(name)
   });
   addRenderedContainer(scenario, clusterKey(cluster), name, created);
+  addRecipeSecrets(scenario, clusterKey(cluster), created);
   scenario.deployments.push({
     id: 1000 + scenario.deployments.length,
     environment: name,
@@ -685,6 +732,59 @@ function addRenderedContainer(
   });
 }
 
+function isRecipeSecret(item: {
+  kind: string;
+  labels: Record<string, string>;
+}): boolean {
+  return (
+    item.kind === "Secret" &&
+    item.labels.app === APPLICATION &&
+    "resource" in item.labels
+  );
+}
+
+/**
+ * What the secrets recipe renders for the app's `Radius.Security/secrets`
+ * resources: a Secret named after each, labelled only `app` and `resource`.
+ * Every environment's have the same names, so a deploy on a cluster that
+ * still has them updates them in place.
+ */
+function addRecipeSecrets(
+  scenario: CleanupScenario,
+  key: string,
+  created: string
+): void {
+  for (const name of FIXTURE_AWS_SECRET_NAMES)
+    if (
+      !scenario.kube
+        .objects(key)
+        .some(
+          (item) =>
+            item.kind === "Secret" &&
+            item.name === name &&
+            item.namespace === APP_NAMESPACE
+        )
+    )
+      scenario.kube.addWorkload(key, {
+        kind: "Secret",
+        name,
+        namespace: APP_NAMESPACE,
+        labels: { app: APPLICATION, resource: name },
+        creationTimestamp: created
+      });
+}
+
+/** The recipe Secrets on every cluster, as `cluster Secret namespace/name`. */
+export function recipeSecrets(scenario: CleanupScenario): string[] {
+  return [...scenario.kube.clusters]
+    .flatMap(([key, cluster]) =>
+      cluster.workloads
+        .filter(isRecipeSecret)
+        .map((item) => `${key} Secret ${item.namespace}/${item.name}`)
+    )
+    .sort();
+}
+
 /**
  * What an environment deleted a week ago left when its app delete lost track
  * of its app role: the role, and the app boundary it still uses.
@@ -725,8 +825,11 @@ export function runSweep(
 }
 
 /** The leftover check, as the job's last step runs it. */
-export function runVerify(scenario: CleanupScenario) {
-  return findAwsLeftovers(cleanupConfig(scenario), scenario.ports);
+export function runVerify(
+  scenario: CleanupScenario,
+  options: AwsLeftoverOptions = {}
+) {
+  return findAwsLeftovers(cleanupConfig(scenario), scenario.ports, options);
 }
 
 // The delete workflow signs in as the deploy role through the environment's

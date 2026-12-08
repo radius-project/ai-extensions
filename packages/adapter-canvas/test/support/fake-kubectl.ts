@@ -138,7 +138,11 @@ export class FakeKubectl {
     if (flags.get("output") !== "json")
       throw new Error("fake kubectl lists only --output json");
     try {
-      const list = this.kube.list(this.cluster, resources.split(",")) as {
+      const list = this.kube.list(
+        this.cluster,
+        resources.split(","),
+        SELECTOR
+      ) as {
         items: unknown[];
       };
       if (this.reverseLists) list.items.reverse();
@@ -225,7 +229,7 @@ export class FakeKubectl {
     if (
       flags.get("wait") === "false" ||
       this.waitUntil(() => {
-        this.kube.list(this.cluster, [`${resource}s`]);
+        this.kube.list(this.cluster, [`${resource}s`], SELECTOR);
         return !present();
       })
     )

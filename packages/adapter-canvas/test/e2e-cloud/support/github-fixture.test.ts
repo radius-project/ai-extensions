@@ -103,6 +103,7 @@ function baselineStubs(): FakeCommandStub[] {
       respond: {}
     },
     { tool: "gh", match: ["repo", "clone"], respond: {} },
+    { tool: "git", match: ["cat-file", "-e"], respond: {} },
     { tool: "git", match: ["reset", "--hard"], respond: {} },
     {
       tool: "gh",
@@ -317,7 +318,40 @@ describe("cloneFixtureAtBaseline", () => {
         args: ["repo", "clone", REPOSITORY, WORKSPACE],
         cwd: undefined
       },
+      {
+        tool: "git",
+        args: ["cat-file", "-e", `${BASELINE}^{commit}`],
+        cwd: WORKSPACE
+      },
       { tool: "git", args: ["reset", "--hard", BASELINE], cwd: WORKSPACE }
+    ]);
+    await unwindAll(unwind);
+    expect(fake.removed).toEqual([WORKSPACE]);
+  });
+
+  it("names the repository and branches when the pinned baseline isn't in the fixture, before resetting anything", async () => {
+    const { fake, fixture } = createHarness([
+      {
+        tool: "git",
+        match: ["cat-file", "-e"],
+        // What git prints, and its exit status, for a commit it doesn't have.
+        respond: {
+          code: 128,
+          stderr: `fatal: Not a valid object name ${BASELINE}^{commit}`
+        }
+      }
+    ]);
+    const unwind: UnwindStep[] = [];
+
+    await expect(
+      cloneFixtureAtBaseline(fake.ports, fixture, "radtest-canvas-x", unwind)
+    ).rejects.toThrow(
+      `The pinned baseline ${BASELINE} isn't in ${REPOSITORY}. ` +
+        `Push it to the branch that keeps it (${BRANCH} for the Azure baseline, baselines/aws for the AWS one) before running. Nothing was changed.`
+    );
+    expect(fake.commands.calls.map((call) => call.args.slice(0, 2))).toEqual([
+      ["repo", "clone"],
+      ["cat-file", "-e"]
     ]);
     await unwindAll(unwind);
     expect(fake.removed).toEqual([WORKSPACE]);

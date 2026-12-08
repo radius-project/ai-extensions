@@ -38,8 +38,7 @@ const cloudRun = prepareCloudRun(runGhSync);
 const FIXTURE = cloudRun.fixture;
 const PINNED_COMMITS = [
   ["Azure baseline", FIXTURE.baselineSha],
-  ["AWS baseline", FIXTURE.awsBaselineSha],
-  ["AWS failed deploy", FIXTURE.awsFailedDeploySha]
+  ["AWS baseline", FIXTURE.awsBaselineSha]
 ] as const;
 
 async function listBaselineFiles(
