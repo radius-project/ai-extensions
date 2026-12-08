@@ -16,13 +16,15 @@ import {
 import {
   AWS_RDS_POLL_MS,
   AWS_SNAPSHOT_GONE_TIMEOUT_MS,
-  AWS_SNAPSHOT_READY_TIMEOUT_MS
+  AWS_SNAPSHOT_READY_TIMEOUT_MS,
+  AWS_SNAPSHOT_TAGS_SETTLE_MS
 } from "./aws-timeout-budget.js";
 
 // After the app delete, AWS Cloud Control has taken a final snapshot of the
 // MySQL recipe's DB instance, a known Radius issue. The pinned recipe copies
 // the app's tags to it. The check finds exactly one manual `rds-snapshot-*`
-// snapshot of that instance carrying those tags, waits while it is being
+// snapshot of that instance carrying those tags (waiting a while for the
+// snapshot and its copied tags to show), waits while it is being
 // created, deletes it, and confirms it is gone. The cleanup's own selector
 // limits the search to the test's region, VPCs, and environments.
 
@@ -106,12 +108,20 @@ export async function checkAndDeleteFinalSnapshot(
     );
   const { region } = input.scope;
   const where = `RDS DB instance ${input.instanceId} in ${region}`;
-  const fromInstance = (await readCandidates(ports, input.scope)).filter(
-    (item) => item.instanceId === input.instanceId
-  );
-  const ours = fromInstance.filter((item) =>
-    APP_TAG_KEYS.every((key) => item.tags.get(key) === input.tags[key])
-  );
+  let fromInstance: Candidate[] = [];
+  let ours: Candidate[] = [];
+  const read = async () => {
+    fromInstance = (await readCandidates(ports, input.scope)).filter(
+      (item) => item.instanceId === input.instanceId
+    );
+    ours = fromInstance.filter((item) =>
+      APP_TAG_KEYS.every((key) => item.tags.get(key) === input.tags[key])
+    );
+    return ours.length > 0;
+  };
+  // The snapshot, and the tags copied to it, can show a little after the
+  // delete. More than one is final, so only none waits.
+  await waitFor(ports, AWS_SNAPSHOT_TAGS_SETTLE_MS, AWS_RDS_POLL_MS, read);
   const [snapshot, ...extra] = ours;
   if (!snapshot || extra.length > 0) {
     const others = fromInstance

@@ -5,7 +5,9 @@ name: Cloud E2E
 # The twelfth test layer, and the only one that touches a real cloud. It runs
 # `pnpm test:cloud` against real Microsoft Graph, real Azure Resource Manager,
 # and real GitHub, so it proves the thing every hermetic layer structurally
-# cannot: that the commands the product issues are *accepted*.
+# cannot: that the commands the product issues are *accepted*. The same job
+# then runs the AWS journey against a real AWS account, even when Azure fails,
+# so one cloud's failure never hides the other's result.
 #
 # See docs/eng/CLOUD_E2E_RUNBOOK.md before triaging a failure. A red run here is
 # one of three completely different things - a product regression, an
@@ -93,19 +95,24 @@ jobs:
     # The opt-in Copilot app host needs Windows: the app is Tauri + WebView2,
     # and only WebView2 exposes a CDP port.
     runs-on: ${{ (inputs.canvas-host || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') == 'copilot-app' && 'windows-2025' || 'ubuntu-24.04' }}
-    # Strictly greater than Playwright's aggregate serial-stage timeout in
-    # packages/adapter-canvas/playwright.cloud.config.ts. The
-    # ordering is the requirement: Playwright must be the thing that gives up
-    # first, because it writes the trace on the way out. If GitHub cancelled the
-    # job first, the single most useful diagnostic for a run nobody can reproduce
+    # Strictly greater than the sum of both clouds' Playwright suite timeouts
+    # in packages/adapter-canvas/playwright.cloud.config.ts. The ordering is
+    # the requirement: Playwright must be the thing that gives up first,
+    # because it writes the trace on the way out. If GitHub cancelled the job
+    # first, the single most useful diagnostic for a run nobody can reproduce
     # locally is exactly what would be lost. The remaining headroom covers
-    # dependency install, browser download, teardown, and artifact upload.
-    # One value covers both canvas hosts; the Copilot app host has the longer
-    # suite budget, because it adds the app start and modeling stages.
-    timeout-minutes: 340
+    # dependency install, browser download, sign-ins, node group scale-down,
+    # and artifact upload. 360 minutes is the most GitHub allows a job. One
+    # value covers both canvas hosts; the AWS journey runs only on the harness.
+    timeout-minutes: 360
     permissions:
       contents: read # actions/checkout
-      id-token: write # OIDC token exchanged for an Azure token by azure/login
+      id-token: write # OIDC token exchanged by azure/login and configure-aws-credentials
+    # Each cloud's own result, so the scheduled failure issue names the cloud
+    # that failed. A cloud that didn't run reports "skipped".
+    outputs:
+      azure: ${{ steps.azure.outcome || 'skipped' }}
+      aws: ${{ steps.aws.outcome || 'skipped' }}
     env:
       # Turns the suite on. Without it the journey skips rather than fails, so
       # an ordinary `pnpm test` is never broken by absent credentials.
@@ -117,6 +124,7 @@ jobs:
       RADIUS_SOURCE_REF: ${{ github.sha }}
     steps:
       - name: Checkout
+        timeout-minutes: 2
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -135,6 +143,7 @@ jobs:
       # that is set but malformed does fail, because that is a real mistake.
       - name: Resolve the fixture repository
         id: fixture
+        timeout-minutes: 1
         env:
           FIXTURE_REPOSITORY: ${{ vars.AIEXT_CLOUD_E2E_FIXTURE_REPOSITORY }}
         shell: bash
@@ -160,10 +169,12 @@ jobs:
 
       - name: Install pnpm
         if: steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 1
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
         if: steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 2
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .node-version
@@ -174,6 +185,7 @@ jobs:
       # two trust boundaries cannot quietly point at different repositories.
       - name: Verify the published fixture repository matches the pin
         if: steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 1
         env:
           PUBLISHED: ${{ steps.fixture.outputs.full-name }}
         shell: bash
@@ -193,10 +205,12 @@ jobs:
 
       - name: Install dependencies
         if: steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 4
         run: pnpm install --frozen-lockfile
 
       - name: Select the Radius release
         if: steps.fixture.outputs.configured == 'true' && inputs.radius-version != ''
+        timeout-minutes: 2
         shell: bash
         env:
           REQUESTED_RADIUS_VERSION: ${{ inputs.radius-version }}
@@ -213,6 +227,7 @@ jobs:
 
       - name: Install the Chromium browser
         if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'harness'
+        timeout-minutes: 2
         run: pnpm exec playwright install --with-deps chromium
 
       # The Copilot app host drives the real desktop app, not a browser that
@@ -220,6 +235,7 @@ jobs:
       # suite looks for it.
       - name: Install the GitHub Copilot app
         if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app'
+        timeout-minutes: 10
         shell: pwsh
         run: |
           winget install --exact --id GitHub.CopilotApp --scope user --silent --accept-package-agreements --accept-source-agreements --disable-interactivity
@@ -234,6 +250,7 @@ jobs:
       - name: Enable Copilot app browser debugging
         id: copilot-cdp
         if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'copilot-app'
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -260,6 +277,7 @@ jobs:
       # default branch only, so no pull request can mint a token for it.
       - name: Sign in to Azure
         if: steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 2
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -276,6 +294,7 @@ jobs:
       - name: Create a GitHub App token for the fixture repository
         id: app-token
         if: steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 1
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
@@ -283,7 +302,8 @@ jobs:
           owner: ${{ steps.fixture.outputs.owner }}
           repositories: ${{ steps.fixture.outputs.name }}
 
-      - name: Run the cloud create-environment journey
+      - name: Run Azure Cloud E2E
+        id: azure
         if: steps.fixture.outputs.configured == 'true'
         working-directory: packages/adapter-canvas
         env:
@@ -317,37 +337,27 @@ jobs:
           CLOUD_E2E_BOT_PRIVATE_KEY: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
         run: pnpm run test:cloud
 
-      - name: Remove Copilot app browser debugging policy
-        if: always() && steps.fixture.outputs.configured == 'true' && steps.copilot-cdp.outputs.configured == 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
-          Remove-ItemProperty -LiteralPath $policy -Name 'github.exe'
-
-      - name: Create a fresh read-only GitHub App token for diagnostics
-        id: diagnostics-token
+      # A fresh Azure token for the captures below. The OIDC sign-in's token
+      # lasts about an hour and isn't renewed, and a failing Azure journey can
+      # run past that.
+      - name: Sign in to Azure for diagnostics
         if: always() && steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 2
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
-          client-id: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
-          private-key: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
-          owner: ${{ steps.fixture.outputs.owner }}
-          repositories: ${{ steps.fixture.outputs.name }}
-          permission-actions: read
-          permission-administration: read
-          permission-contents: read
-          permission-pull-requests: read
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      # Preserve the journey's result while surfacing diagnostic capture errors
-      # as a failed, non-blocking step. Azure output remains identifier-level.
-      - name: Collect az and gh diagnostics
+      # Right after the Azure journey, before the AWS journey runs. Preserve
+      # the journey's result while surfacing capture errors as a failed,
+      # non-blocking step. Azure output remains identifier-level.
+      - name: Collect Azure diagnostics
         if: always() && steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 2
         continue-on-error: true
         env:
-          GH_TOKEN: ${{ steps.diagnostics-token.outputs.token }}
-          FIXTURE_REPOSITORY: ${{ steps.fixture.outputs.full-name }}
           RESOURCE_GROUP_PREFIX: radtest-canvas
         shell: bash
         run: |
@@ -390,6 +400,152 @@ jobs:
             --query "[?starts_with(name, '$RESOURCE_GROUP_PREFIX')].{name:name,location:location,tags:tags}"
           capture_azure az-leftover-applications.json az ad app list --filter "startswith(displayName, 'radius-deploy-')" \
             --query '[].{appId:appId,displayName:displayName,createdDateTime:createdDateTime}'
+          exit "$capture_failed"
+
+      # The AWS journey runs after Azure's, even when Azure failed, and only
+      # on the harness host. Until the AWS variables are set, it skips and says
+      # why, as the fixture step above does for an unpublished fixture.
+      - name: Check the AWS configuration
+        id: aws-config
+        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' }}
+        timeout-minutes: 1
+        env:
+          AWS_TEST_ROLE_ARN: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          reason=""
+          if [[ "$RADIUS_CLOUD_E2E_CANVAS_HOST" != "harness" ]]; then
+            reason="The AWS journey runs only on the harness host for now, so this $RADIUS_CLOUD_E2E_CANVAS_HOST run skips it."
+          elif [[ -z "${AWS_TEST_ROLE_ARN:-}" ]]; then
+            reason="AIEXT_CLOUD_E2E_AWS_ROLE_ARN is not set, so the AWS journey skips. See docs/eng/CLOUD_E2E_RUNBOOK.md, \"AWS configuration\"."
+          fi
+          if [[ -n "$reason" ]]; then
+            echo "configured=false" >>"$GITHUB_OUTPUT"
+            echo "::notice::$reason"
+            echo "$reason" >>"$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "configured=true" >>"$GITHUB_OUTPUT"
+
+      # The test role trusts only this repository's main branch, and its
+      # session lasts six hours, the role's maximum, so it covers the AWS suite
+      # and its teardown even when Azure used its whole share first.
+      - name: Sign in to AWS
+        id: aws-login
+        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.aws-config.outputs.configured == 'true' }}
+        timeout-minutes: 2
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
+          role-session-name: cloud-e2e-${{ github.run_id }}
+          role-duration-seconds: 21600
+
+      # The first token is more than an hour old by now. The journey also
+      # renews it before every stage, as the Azure journey does.
+      - name: Create a GitHub App token for the AWS journey
+        id: aws-app-token
+        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' }}
+        timeout-minutes: 1
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
+          owner: ${{ steps.fixture.outputs.owner }}
+          repositories: ${{ steps.fixture.outputs.name }}
+
+      - name: Run AWS Cloud E2E
+        id: aws
+        if: ${{ !cancelled() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' && steps.aws-app-token.outcome == 'success' }}
+        working-directory: packages/adapter-canvas
+        env:
+          RADIUS_CLOUD_E2E_CLOUD: aws
+          AIEXT_CLOUD_E2E_AWS_ROLE_ARN: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
+          AIEXT_CLOUD_E2E_AWS_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
+          AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME }}
+          AIEXT_CLOUD_E2E_AWS_SECOND_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_SECOND_REGION }}
+          AIEXT_CLOUD_E2E_AWS_SECOND_EKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AWS_SECOND_EKS_CLUSTER_NAME }}
+          AIEXT_CLOUD_E2E_FIXTURE_REPOSITORY: ${{ steps.fixture.outputs.full-name }}
+          GH_TOKEN: ${{ steps.aws-app-token.outputs.token }}
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_RAD_CI_BOT_PAT }}
+          GH_PACKAGES_USER: ${{ secrets.CLOUD_E2E_PACKAGES_USER }}
+          CLOUD_E2E_BOT_CLIENT_ID: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
+          CLOUD_E2E_BOT_INSTALLATION_ID: ${{ steps.aws-app-token.outputs.installation-id }}
+          CLOUD_E2E_BOT_PRIVATE_KEY: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
+        run: pnpm run test:cloud
+
+      # The journey scales the node groups to zero itself. This catches a run
+      # that was stopped before its teardown, so the nodes never keep billing.
+      - name: Scale the AWS node groups to zero
+        if: ${{ always() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' }}
+        timeout-minutes: 2
+        env:
+          AWS_MAIN_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
+          AWS_MAIN_CLUSTER: ${{ vars.AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          for group in default isolated; do
+            if ! sizes="$(aws eks describe-nodegroup --region "$AWS_MAIN_REGION" --cluster-name "$AWS_MAIN_CLUSTER" \
+              --nodegroup-name "$group" --query 'nodegroup.scalingConfig.[minSize,desiredSize]' --output text)"; then
+              echo "::error::Could not read node group $group. Run cloud-e2e-cleanup.yml, which scales it to zero."
+              failed=1
+              continue
+            fi
+            if [[ "$sizes" == $'0\t0' ]]; then
+              continue
+            fi
+            if aws eks update-nodegroup-config --region "$AWS_MAIN_REGION" --cluster-name "$AWS_MAIN_CLUSTER" \
+              --nodegroup-name "$group" --scaling-config minSize=0,desiredSize=0 >/dev/null; then
+              echo "Scaled node group $group to zero."
+            else
+              echo "::error::Could not scale node group $group to zero. Run cloud-e2e-cleanup.yml, which scales it down."
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Remove Copilot app browser debugging policy
+        if: always() && steps.fixture.outputs.configured == 'true' && steps.copilot-cdp.outputs.configured == 'true'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          Remove-ItemProperty -LiteralPath $policy -Name 'github.exe'
+
+      - name: Create a fresh read-only GitHub App token for diagnostics
+        id: diagnostics-token
+        if: always() && steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.CLOUD_E2E_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.CLOUD_E2E_BOT_PRIVATE_KEY }}
+          owner: ${{ steps.fixture.outputs.owner }}
+          repositories: ${{ steps.fixture.outputs.name }}
+          permission-actions: read
+          permission-administration: read
+          permission-contents: read
+          permission-pull-requests: read
+
+      # The fixture repository's state and its failing workflow logs, read with
+      # the fresh token above. Failures here never change the journey result.
+      - name: Collect gh diagnostics
+        if: always() && steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 3
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.diagnostics-token.outputs.token }}
+          FIXTURE_REPOSITORY: ${{ steps.fixture.outputs.full-name }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/cloud-e2e-artifact"
+          mkdir -p "$out"
 
           gh --version >"$out/gh-version.txt" 2>&1 || true
           if [[ -n "${FIXTURE_REPOSITORY:-}" ]]; then
@@ -412,24 +568,75 @@ jobs:
             echo "AIEXT_CLOUD_E2E_FIXTURE_REPOSITORY is unset; no fixture repository to inspect." \
               >"$out/gh-fixture-repository.txt"
           fi
-          exit "$capture_failed"
+
+      # Identifier-level reads of what the AWS journey creates, with the same
+      # test role. The journey's own leftover check is the gate; these help a
+      # person see what a failed run left.
+      - name: Collect AWS diagnostics
+        if: ${{ always() && steps.fixture.outputs.configured == 'true' && steps.aws-login.outcome == 'success' }}
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          AWS_MAIN_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
+          AWS_MAIN_CLUSTER: ${{ vars.AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME }}
+          AWS_SECOND_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_SECOND_REGION }}
+          AWS_SECOND_CLUSTER: ${{ vars.AIEXT_CLOUD_E2E_AWS_SECOND_EKS_CLUSTER_NAME }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          out="$RUNNER_TEMP/cloud-e2e-artifact"
+          mkdir -p "$out"
+          failed=0
+          capture() {
+            local file="$1"
+            shift
+            if ! "$@" >"$out/$file" 2>&1; then
+              echo "::error::AWS diagnostic capture failed: $file"
+              failed=1
+            fi
+          }
+          capture aws-caller.json aws sts get-caller-identity --query '{account:Account,arn:Arn}'
+          for group in default isolated; do
+            capture "aws-nodegroup-$group.json" aws eks describe-nodegroup --region "$AWS_MAIN_REGION" \
+              --cluster-name "$AWS_MAIN_CLUSTER" --nodegroup-name "$group" \
+              --query 'nodegroup.{status:status,version:version,scaling:scalingConfig}'
+          done
+          for target in "$AWS_MAIN_REGION:$AWS_MAIN_CLUSTER" "$AWS_SECOND_REGION:$AWS_SECOND_CLUSTER"; do
+            region="${target%%:*}"
+            cluster="${target##*:}"
+            capture "aws-rds-instances-$region.json" aws rds describe-db-instances --region "$region" \
+              --query "DBInstances[?starts_with(DBInstanceIdentifier, 'mysql-')].{id:DBInstanceIdentifier,status:DBInstanceStatus,vpc:DBSubnetGroup.VpcId}"
+            capture "aws-rds-snapshots-$region.json" aws rds describe-db-snapshots --region "$region" --snapshot-type manual \
+              --query "DBSnapshots[?starts_with(DBSnapshotIdentifier, 'rds-snapshot-')].{id:DBSnapshotIdentifier,status:Status,instance:DBInstanceIdentifier}"
+            capture "aws-pod-identity-$cluster.json" aws eks list-pod-identity-associations --region "$region" --cluster-name "$cluster"
+            capture "aws-access-entries-$cluster.json" aws eks list-access-entries --region "$region" --cluster-name "$cluster"
+          done
+          capture aws-app-roles.json aws iam list-roles --path-prefix /radius/apps/ --query 'Roles[].{name:RoleName,path:Path}'
+          capture aws-app-boundaries.json aws iam list-policies --scope Local --path-prefix /radius/apps/ --query 'Policies[].Arn'
+          exit "$failed"
 
       - name: Stage Playwright traces and report
         if: always() && steps.fixture.outputs.configured == 'true'
+        timeout-minutes: 1
         shell: bash
         run: |
           set -uo pipefail
           out="$RUNNER_TEMP/cloud-e2e-artifact"
           mkdir -p "$out/test-results"
-          if [[ -d packages/adapter-canvas/test-results/cloud ]]; then
-            cp -R packages/adapter-canvas/test-results/cloud "$out/test-results/cloud"
-          fi
-          if [[ -d packages/adapter-canvas/playwright-report-cloud ]]; then
-            cp -R packages/adapter-canvas/playwright-report-cloud "$out/playwright-report-cloud"
-          fi
+          # Each cloud's run has its own folders, so the AWS run never erases
+          # Azure's traces.
+          for name in cloud cloud-aws; do
+            if [[ -d "packages/adapter-canvas/test-results/$name" ]]; then
+              cp -R "packages/adapter-canvas/test-results/$name" "$out/test-results/$name"
+            fi
+            if [[ -d "packages/adapter-canvas/playwright-report-$name" ]]; then
+              cp -R "packages/adapter-canvas/playwright-report-$name" "$out/playwright-report-$name"
+            fi
+          done
 
       - name: Upload traces, reports, and cloud diagnostics
         if: always()
+        timeout-minutes: 3
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cloud-e2e-diagnostics
@@ -451,7 +658,7 @@ jobs:
       - name: Report or clear scheduled failure
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: cloud-e2e=${{ needs.cloud-e2e.result }}
+          RESULT: cloud-e2e=${{ needs.cloud-e2e.result }} (Azure ${{ needs.cloud-e2e.outputs.azure || 'skipped' }}, AWS ${{ needs.cloud-e2e.outputs.aws || 'skipped' }})
           SCHEDULE_FAILED: ${{ needs.cloud-e2e.result != 'success' }}
         shell: bash
         run: |
