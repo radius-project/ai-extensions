@@ -1032,15 +1032,26 @@ describe("build/cloud-e2e/aws", () => {
     expect(second.managedNodeGroups).toBeUndefined();
   });
 
-  it("budgets only the two test regions", async () => {
-    expect((await rendered("budget.json")).CostFilters).toEqual({
+  it("budgets $200 for the two test regions with one alert", async () => {
+    const budget = await rendered("budget.json");
+    expect(budget.BudgetLimit).toEqual({ Amount: "200", Unit: "USD" });
+    expect(budget.CostFilters).toEqual({
       Region: [VALUES.MAIN_REGION, VALUES.SECOND_REGION]
     });
-    expect(
-      (await rendered("budget-notifications.json")).map(
-        (item: { Notification: { NotificationType: string } }) =>
-          item.Notification.NotificationType
-      )
-    ).toEqual(["ACTUAL", "FORECASTED"]);
+    // One alert at actual spend over the budget. Expected spend is near 80%,
+    // so an earlier or forecast alert would fire most months.
+    expect(await rendered("budget-notifications.json")).toEqual([
+      {
+        Notification: {
+          NotificationType: "ACTUAL",
+          ComparisonOperator: "GREATER_THAN",
+          Threshold: 100,
+          ThresholdType: "PERCENTAGE"
+        },
+        Subscribers: [
+          { SubscriptionType: "EMAIL", Address: VALUES.BUDGET_EMAIL }
+        ]
+      }
+    ]);
   });
 });
