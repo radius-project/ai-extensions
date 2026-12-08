@@ -470,7 +470,7 @@ for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; do
      --tags "file://$WORK/deploy-role-tags.json"
    ```
 
-5. Create the spend alarm. It counts only the two test regions.
+5. Create the spend alarm: a $200 monthly budget for the two test regions, with one email alert when actual spend passes $200. Expected spend is about $155, near 80% of the budget, so an earlier or forecast alert would fire most months.
 
    ```bash
    aws budgets create-budget --account-id "$ACCOUNT" --budget "file://$WORK/budget.json" \
