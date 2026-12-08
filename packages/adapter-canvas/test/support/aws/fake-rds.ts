@@ -34,6 +34,11 @@ import type { AwsCommandResult } from "../../../src/server/services/aws-cli-sess
 //   https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBParameterGroup.html
 // - A DB instance created with CopyTagsToSnapshot copies its tags to the
 //   final snapshot.
+// - An instance has an Endpoint (Address and Port) only once RDS has created
+//   it, so one still `creating` has none.
+// - Not stated by AWS, so taken pessimistically: the tags copied to a final
+//   snapshot show up a few describe reads after the snapshot itself.
+//   https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBInstance.html
 
 export type RdsTag = { Key: string; Value: string };
 
@@ -76,6 +81,8 @@ export interface FakeDbSnapshot {
   creatingReads: number;
   // Describe reads left before a `deleting` snapshot is gone.
   deletingReads: number;
+  // Describe reads left before its tags show.
+  tagReads: number;
 }
 
 export interface FakeRdsSnapshot {
@@ -125,6 +132,8 @@ export class FakeRds {
   // How many describe reads a delete or a snapshot takes to finish.
   deletingReads = 2;
   creatingReads = 1;
+  // How many describe reads a final snapshot's copied tags take to show.
+  copiedTagReads = 2;
 
   constructor(
     private readonly accountId: string,
@@ -205,6 +214,7 @@ export class FakeRds {
     tags: RdsTag[];
     status?: string;
     instanceId?: string;
+    tagReads?: number;
   }): void {
     this.snapshots.set(key(input.region, input.id), {
       id: input.id,
@@ -215,7 +225,8 @@ export class FakeRds {
       tags: [...input.tags],
       createTime: this.time(),
       creatingReads: this.creatingReads,
-      deletingReads: this.deletingReads
+      deletingReads: this.deletingReads,
+      tagReads: input.tagReads ?? 0
     });
   }
 
@@ -378,6 +389,15 @@ export class FakeRds {
         }
       ],
       CopyTagsToSnapshot: instance.copyTagsToSnapshot,
+      ...(instance.status === "creating" ?
+        {}
+      : {
+          Endpoint: {
+            Address: `${instance.id}.abc123.${instance.region}.rds.amazonaws.com`,
+            Port: 3306,
+            HostedZoneId: "Z2XHWR1WZ565X2"
+          }
+        }),
       TagList: instance.tags.map((tag) => ({ ...tag }))
     };
   }
@@ -493,7 +513,8 @@ export class FakeRds {
         instanceId: instance.id,
         vpcId: instance.vpcId,
         status: "creating",
-        tags: instance.copyTagsToSnapshot ? instance.tags : []
+        tags: instance.copyTagsToSnapshot ? instance.tags : [],
+        tagReads: instance.copyTagsToSnapshot ? this.copiedTagReads : 0
       });
     }
     instance.status = "deleting";
@@ -565,20 +586,23 @@ export class FakeRds {
       "DBSnapshotNotFound"
     );
     if (missing) return missing;
+    const listed = this.inRegion(this.snapshots, region, id)
+      // Every snapshot here is manual, as a final snapshot is.
+      .filter(() => type === "" || type === "manual");
+    const lagging = new Set(listed.filter((snapshot) => snapshot.tagReads > 0));
+    for (const snapshot of lagging) snapshot.tagReads -= 1;
     return ok({
-      DBSnapshots: this.inRegion(this.snapshots, region, id)
-        // Every snapshot here is manual, as a final snapshot is.
-        .filter(() => type === "" || type === "manual")
-        .map((snapshot) => ({
-          DBSnapshotIdentifier: snapshot.id,
-          DBSnapshotArn: this.arn(snapshot.region, "snapshot", snapshot.id),
-          DBInstanceIdentifier: snapshot.instanceId,
-          SnapshotType: "manual",
-          Status: snapshot.status,
-          VpcId: snapshot.vpcId,
-          SnapshotCreateTime: snapshot.createTime,
-          TagList: snapshot.tags.map((tag) => ({ ...tag }))
-        }))
+      DBSnapshots: listed.map((snapshot) => ({
+        DBSnapshotIdentifier: snapshot.id,
+        DBSnapshotArn: this.arn(snapshot.region, "snapshot", snapshot.id),
+        DBInstanceIdentifier: snapshot.instanceId,
+        SnapshotType: "manual",
+        Status: snapshot.status,
+        VpcId: snapshot.vpcId,
+        SnapshotCreateTime: snapshot.createTime,
+        TagList:
+          lagging.has(snapshot) ? [] : snapshot.tags.map((tag) => ({ ...tag }))
+      }))
     });
   }
 

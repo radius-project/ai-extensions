@@ -13,6 +13,12 @@ import chromiumConfig from "../../playwright.config.js";
 import reliabilityConfig from "../../vitest.reliability.config.js";
 import vitestConfig from "../../vitest.config.js";
 import {
+  AWS_HOOK_TIMEOUT_MS,
+  AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS,
+  AWS_STAGE_TIMEOUTS_MS,
+  AWS_SUITE_TIMEOUT_MS
+} from "./support/aws-timeout-budget.js";
+import {
   CLOUD_HOOK_TEARDOWN_HEADROOM_MS,
   CLOUD_INSTALLATION_TOKEN_LIFETIME_MS,
   CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS,
@@ -26,6 +32,8 @@ import {
   DELETE_OPERATION_TIMEOUT_MS,
   DELETE_POSTCONDITION_TIMEOUT_MS,
   DELETE_TEST_TIMEOUT_MS,
+  DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS,
+  DEPLOYMENT_DELETE_TEST_TIMEOUT_MS,
   DEPLOYMENT_OPERATION_TIMEOUT_MS,
   DEPLOYMENT_TEST_TIMEOUT_MS,
   MODEL_GENERATION_TIMEOUT_MS,
@@ -37,6 +45,7 @@ import {
   SERIAL_TEST_TIMEOUT_BUDGET_MS
 } from "./support/cloud-timeout-budget.js";
 import { CLOUD_CANVAS_HOST_ENV } from "./support/cloud-canvas-host.js";
+import { CLOUD_E2E_CLOUD_ENV } from "./support/cloud-suite.js";
 
 const packageRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -49,9 +58,9 @@ async function packageManifest(): Promise<{ scripts: Record<string, string> }> {
 }
 
 describe("the cloud Playwright config", () => {
-  it("collects this directory's cloud specs", () => {
+  it("collects the Azure journey by default", () => {
     expect(cloudConfig.testDir).toBe("./test/e2e-cloud");
-    expect(cloudConfig.testMatch).toBe("**/*.cloud.spec.ts");
+    expect(cloudConfig.testMatch).toBe("**/create-environment.cloud.spec.ts");
   });
 
   it("never retries, because later stages of the journey are destructive", () => {
@@ -81,6 +90,9 @@ describe("the cloud Playwright config", () => {
     expect(DEPLOYMENT_TEST_TIMEOUT_MS).toBeGreaterThan(
       DEPLOYMENT_OPERATION_TIMEOUT_MS
     );
+    expect(DEPLOYMENT_DELETE_TEST_TIMEOUT_MS).toBeGreaterThan(
+      DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS
+    );
     expect(globalTimeout).toBe(CLOUD_SUITE_TIMEOUT_MS);
     expect(globalTimeout - SERIAL_TEST_TIMEOUT_BUDGET_MS).toBe(
       CLOUD_HOOK_TEARDOWN_HEADROOM_MS
@@ -89,6 +101,7 @@ describe("the cloud Playwright config", () => {
       Math.max(
         CREATE_TEST_TIMEOUT_MS,
         DEPLOYMENT_TEST_TIMEOUT_MS,
+        DEPLOYMENT_DELETE_TEST_TIMEOUT_MS,
         DELETE_REFUSAL_TEST_TIMEOUT_MS,
         DELETE_TEST_TIMEOUT_MS,
         PRE_MUTATION_REFUSAL_TEST_TIMEOUT_MS,
@@ -101,7 +114,8 @@ describe("the cloud Playwright config", () => {
     );
     expect(SERIAL_TEST_TIMEOUT_BUDGET_MS).toBe(
       CREATE_TEST_TIMEOUT_MS +
-        2 * DEPLOYMENT_TEST_TIMEOUT_MS +
+        DEPLOYMENT_TEST_TIMEOUT_MS +
+        DEPLOYMENT_DELETE_TEST_TIMEOUT_MS +
         DELETE_REFUSAL_TEST_TIMEOUT_MS +
         DELETE_TEST_TIMEOUT_MS +
         PRE_MUTATION_REFUSAL_TEST_COUNT * PRE_MUTATION_REFUSAL_TEST_TIMEOUT_MS +
@@ -185,11 +199,61 @@ describe("the cloud Playwright config with the Copilot app host", () => {
   });
 });
 
+describe("the cloud Playwright config for AWS", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
+
+  async function loadConfig(cloud: string): Promise<typeof cloudConfig> {
+    vi.stubEnv(CLOUD_E2E_CLOUD_ENV, cloud);
+    vi.resetModules();
+    return (await import("../../playwright.cloud.config.js")).default;
+  }
+
+  it("collects only the AWS journey, with its own budget and output", async () => {
+    const config = await loadConfig("aws");
+    expect(config.testMatch).toBe("**/aws-environment.cloud.spec.ts");
+    expect(config.globalTimeout).toBe(AWS_SUITE_TIMEOUT_MS);
+    expect(config.outputDir).toBe("test-results/cloud-aws");
+    expect(
+      (config.reporter as [string, unknown][]).find(
+        (entry) => entry[0] === "html"
+      )?.[1]
+    ).toMatchObject({
+      outputFolder: path.join(packageRoot, "playwright-report-cloud-aws")
+    });
+    expect(config.retries).toBe(0);
+    expect(config.workers).toBe(1);
+    expect(config.globalSetup).toBe(chromiumConfig.globalSetup);
+  });
+
+  it("keeps every AWS stage and its teardown inside one renewed token", async () => {
+    const config = await loadConfig("aws");
+    expect(config.timeout).toBe(
+      Math.max(...Object.values(AWS_STAGE_TIMEOUTS_MS), AWS_HOOK_TIMEOUT_MS)
+    );
+    expect(config.timeout).toBeLessThan(
+      CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
+    );
+    expect(AWS_SUITE_TIMEOUT_MS - AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS).toBe(
+      AWS_HOOK_TIMEOUT_MS
+    );
+  });
+
+  it("fails to load for an unknown cloud instead of running the wrong journey", async () => {
+    await expect(loadConfig("gcp")).rejects.toThrow(CLOUD_E2E_CLOUD_ENV);
+  });
+});
+
 describe("the cloud tier's file sets", () => {
   it("names every journey so this config, and only this config, collects it", async () => {
     const files = await readdir(path.join(packageRoot, "test", "e2e-cloud"));
     const specs = files.filter((file) => file.endsWith(".spec.ts"));
-    expect(specs.length).toBeGreaterThan(0);
+    expect(specs.sort()).toEqual([
+      "aws-environment.cloud.spec.ts",
+      "create-environment.cloud.spec.ts"
+    ]);
     expect(specs.every((file) => file.endsWith(".cloud.spec.ts"))).toBe(true);
   });
 
