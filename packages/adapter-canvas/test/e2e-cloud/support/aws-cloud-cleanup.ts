@@ -76,6 +76,10 @@ const RDS_ARN_PATTERN = /^arn:aws:rds:([a-z0-9-]+):\d{12}:[a-z]+:/;
 export const RDS_DELETE_TIMEOUT_MS = 40 * 60 * 1000;
 export const SNAPSHOT_READY_TIMEOUT_MS = 20 * 60 * 1000;
 export const SNAPSHOT_DELETE_TIMEOUT_MS = 20 * 60 * 1000;
+// Right after an app delete, the final snapshot Cloud Control took can show
+// before the tags it copies to it do. How long the sweep waits for an
+// untagged one to get its tags before it only reports it.
+const UNTAGGED_SNAPSHOT_SETTLE_MS = 5 * 60 * 1000;
 // RDS deletes a group at once, but a read just after can still list it.
 export const GROUP_GONE_TIMEOUT_MS = 5 * 60 * 1000;
 export const NODE_GROUP_READY_TIMEOUT_MS = 15 * 60 * 1000;
@@ -147,7 +151,20 @@ export interface AwsCleanupKubernetes {
     cluster: AwsCleanupCluster,
     namespace: string
   ): Promise<boolean>;
+  // `kubectl get <workload kinds>,pods -n <namespace> -o json`, whatever
+  // their labels.
+  listNamespaceWorkloads(
+    cluster: AwsCleanupCluster,
+    namespace: string
+  ): Promise<unknown>;
   deleteNamespace(cluster: AwsCleanupCluster, namespace: string): Promise<void>;
+  // `kubectl get secrets -A --selector <selector> -o json`.
+  listSecrets(cluster: AwsCleanupCluster, selector: string): Promise<unknown>;
+  deleteSecret(
+    cluster: AwsCleanupCluster,
+    namespace: string,
+    name: string
+  ): Promise<void>;
 }
 
 export interface AwsAccessRemovalRequest {
@@ -1144,7 +1161,17 @@ async function sweepRds(
   sweepable: (environment: string) => boolean,
   report: Report
 ): Promise<boolean> {
-  const footprint = await readRdsFootprint(ports, scope);
+  let footprint = await readRdsFootprint(ports, scope);
+  if (footprint.untaggedSnapshots.length > 0)
+    await waitFor(
+      ports,
+      UNTAGGED_SNAPSHOT_SETTLE_MS,
+      LEFTOVER_POLL_MS,
+      async () => {
+        footprint = await readRdsFootprint(ports, scope);
+        return footprint.untaggedSnapshots.length === 0;
+      }
+    );
   const region = scope.region;
   for (const id of footprint.untaggedSnapshots) {
     report.warn(
@@ -1380,12 +1407,113 @@ async function readWorkloads(
   );
 }
 
+/**
+ * The selector for the Secrets the `Radius.Security/secrets` recipe renders
+ * for `application`. The recipe labels each only `app` and `resource`, not
+ * with the `radapp.io` labels the workload reads select, so nothing on a
+ * Secret names its environment.
+ */
+export function recipeSecretSelector(application: string): string {
+  return `app=${application},resource`;
+}
+
+export interface RecipeSecret {
+  readonly namespace: string;
+  readonly name: string;
+}
+
+export function recipeSecretLabel(secret: RecipeSecret): string {
+  return `${secret.namespace}/${secret.name}`;
+}
+
+/**
+ * The Secrets in a `kubectl get secrets -o json` listing, sorted. A listing
+ * without an items array, or an entry without a name or namespace, throws, so
+ * it can't read as "no Secrets left".
+ */
+export function readRecipeSecrets(payload: unknown): RecipeSecret[] {
+  return requireList(payload, "items", "kubectl get secrets")
+    .map((item, index) => {
+      const metadata = asRecord(asRecord(item)?.metadata);
+      const secret = {
+        namespace: text(metadata?.namespace),
+        name: text(metadata?.name)
+      };
+      if (!secret.namespace || !secret.name)
+        throw new Error(
+          `kubectl get secrets carried an entry at index ${index} with no name or namespace.`
+        );
+      return secret;
+    })
+    .sort((a, b) => recipeSecretLabel(a).localeCompare(recipeSecretLabel(b)));
+}
+
+async function readSecrets(
+  config: AwsCleanupConfig,
+  ports: AwsCleanupPorts,
+  cluster: AwsCleanupCluster
+): Promise<RecipeSecret[]> {
+  return readRecipeSecrets(
+    await ports.kubernetes.listSecrets(
+      cluster,
+      recipeSecretSelector(config.application)
+    )
+  );
+}
+
+// Deletes the fixture app's recipe Secrets wherever the recipe wrote them,
+// and waits for them to go.
+async function sweepRecipeSecrets(
+  config: AwsCleanupConfig,
+  ports: AwsCleanupPorts,
+  cluster: AwsCleanupCluster,
+  report: Report
+): Promise<boolean> {
+  const where = `cluster ${cluster.name} (${cluster.region})`;
+  const leaked = await readSecrets(config, ports, cluster);
+  let clean = true;
+  for (const secret of leaked) {
+    try {
+      await ports.kubernetes.deleteSecret(
+        cluster,
+        secret.namespace,
+        secret.name
+      );
+    } catch (error) {
+      report.fail(
+        `Deleting Secret ${recipeSecretLabel(secret)} on ${where}: ${errorMessage(error)}`
+      );
+      clean = false;
+    }
+  }
+  if (leaked.length === 0) return clean;
+  const names = new Set(leaked.map(recipeSecretLabel));
+  const gone = await waitFor(
+    ports,
+    WORKLOAD_GONE_TIMEOUT_MS,
+    WORKLOAD_POLL_MS,
+    async () =>
+      !(await readSecrets(config, ports, cluster)).some((secret) =>
+        names.has(recipeSecretLabel(secret))
+      )
+  );
+  if (gone) report.did(`Deleted ${leaked.length} recipe Secrets on ${where}`);
+  else {
+    report.fail(`Recipe Secrets on ${where} were still there after deletion.`);
+    clean = false;
+  }
+  return clean;
+}
+
 async function sweepWorkloads(
   config: AwsCleanupConfig,
   ports: AwsCleanupPorts,
   cluster: AwsCleanupCluster,
   sweepable: (environment: string) => boolean,
-  keepNamespace: boolean,
+  // Another environment is live. The fixture namespace and the recipe
+  // Secrets, whose names every run shares and which no label ties to an
+  // environment, may be its, so they stay.
+  keepShared: boolean,
   report: Report
 ): Promise<boolean> {
   const where = `cluster ${cluster.name} (${cluster.region})`;
@@ -1425,32 +1553,102 @@ async function sweepWorkloads(
       clean = false;
     }
   }
-  if (keepNamespace) return clean;
-  if (!(await ports.kubernetes.namespaceExists(cluster, config.namespace)))
-    return clean;
+  if (keepShared) return clean;
+  if (!(await sweepRecipeSecrets(config, ports, cluster, report)))
+    clean = false;
+  let outcome: NamespaceDeletion;
   try {
-    await ports.kubernetes.deleteNamespace(cluster, config.namespace);
+    outcome = await deleteNamespaceAndWait(ports, cluster, config.namespace);
   } catch (error) {
     report.fail(
       `Deleting namespace ${config.namespace} on ${where}: ${errorMessage(error)}`
     );
     return false;
   }
-  const gone = await waitFor(
-    ports,
-    WORKLOAD_GONE_TIMEOUT_MS,
-    WORKLOAD_POLL_MS,
-    async () =>
-      !(await ports.kubernetes.namespaceExists(cluster, config.namespace))
-  );
-  if (!gone) {
+  if (outcome === "terminating") {
     report.fail(
       `Namespace ${config.namespace} on ${where} is still terminating.`
     );
     return false;
   }
-  report.did(`Deleted namespace ${config.namespace} on ${where}`);
+  if (outcome === "deleted")
+    report.did(`Deleted namespace ${config.namespace} on ${where}`);
   return clean;
+}
+
+type NamespaceDeletion = "absent" | "deleted" | "terminating";
+
+// Deletes exactly `namespace`, and waits for it to go.
+async function deleteNamespaceAndWait(
+  ports: Pick<AwsCleanupPorts, "kubernetes" | "sleep" | "now">,
+  cluster: AwsCleanupCluster,
+  namespace: string
+): Promise<NamespaceDeletion> {
+  if (!(await ports.kubernetes.namespaceExists(cluster, namespace)))
+    return "absent";
+  await ports.kubernetes.deleteNamespace(cluster, namespace);
+  const gone = await waitFor(
+    ports,
+    WORKLOAD_GONE_TIMEOUT_MS,
+    WORKLOAD_POLL_MS,
+    async () => !(await ports.kubernetes.namespaceExists(cluster, namespace))
+  );
+  return gone ? "deleted" : "terminating";
+}
+
+/**
+ * The journey's teardown, once its leftover check passed: deletes the
+ * fixture-owned app namespace on each cluster, and nothing else. Answers with
+ * what it deleted, and throws naming what it couldn't.
+ */
+export async function deleteOwnedNamespace(
+  config: AwsCleanupConfig,
+  ports: Pick<AwsCleanupPorts, "kubernetes" | "sleep" | "now">,
+  ownedNamespace: string
+): Promise<string[]> {
+  if (ownedNamespace !== config.namespace)
+    throw new Error(
+      `Refusing to delete namespace ${ownedNamespace}: only the fixture-owned namespace ${config.namespace} is the run's to delete.`
+    );
+  const deleted: string[] = [];
+  const failures: string[] = [];
+  for (const cluster of config.clusters) {
+    const where = `cluster ${cluster.name} (${cluster.region})`;
+    try {
+      const outcome = await deleteNamespaceAndWait(
+        ports,
+        cluster,
+        ownedNamespace
+      );
+      if (outcome === "deleted")
+        deleted.push(`namespace ${ownedNamespace} on ${where}`);
+      else if (outcome === "terminating")
+        failures.push(
+          `namespace ${ownedNamespace} on ${where} is still terminating`
+        );
+    } catch (error) {
+      failures.push(
+        `deleting namespace ${ownedNamespace} on ${where}: ${errorMessage(error)}`
+      );
+    }
+  }
+  if (failures.length > 0)
+    throw new Error(
+      "Deleting the fixture-owned namespace failed, so the cleanup workflow removes it:\n" +
+        failures.map((failure) => `  - ${failure}`).join("\n")
+    );
+  return deleted;
+}
+
+// Every object a namespace listing returned, as `kind/name`, but the
+// `default` ServiceAccount Kubernetes makes in every namespace.
+function namespaceContents(payload: unknown): string[] {
+  return requireList(payload, "items", "kubectl get -n")
+    .map((entry) => {
+      const item = asRecord(entry);
+      return `${text(item?.kind)}/${text(asRecord(item?.metadata)?.name)}`;
+    })
+    .filter((item) => item !== "ServiceAccount/default");
 }
 
 export interface AppRole extends AppRoleCandidate {
@@ -2595,15 +2793,25 @@ async function clearStaleLock(
  * deletes nothing. A read that fails is itself a finding, so the job fails
  * rather than passing on what it couldn't see.
  */
+export interface AwsLeftoverOptions {
+  /**
+   * The namespace the journey's fixture owns. While it holds no workload it
+   * isn't a leftover: the fixture deletes it at teardown. Any other
+   * namespace, or this one holding anything, still is.
+   */
+  readonly ownedNamespace?: string;
+}
+
 export async function findAwsLeftovers(
   config: AwsCleanupConfig,
-  ports: AwsCleanupPorts
+  ports: AwsCleanupPorts,
+  options: AwsLeftoverOptions = {}
 ): Promise<{ findings: string[]; warnings: string[] }> {
   // A delete the sweep just made can take a moment to show, so findings get
   // a short while to clear. A wrong account is final.
   const deadline = ports.now() + LEFTOVER_SETTLE_MS;
   for (;;) {
-    const result = await readAwsLeftovers(config, ports);
+    const result = await readAwsLeftovers(config, ports, options);
     if (
       result.findings.length === 0 ||
       result.wrongAccount ||
@@ -2616,7 +2824,8 @@ export async function findAwsLeftovers(
 
 async function readAwsLeftovers(
   config: AwsCleanupConfig,
-  ports: AwsCleanupPorts
+  ports: AwsCleanupPorts,
+  options: AwsLeftoverOptions
 ): Promise<{ findings: string[]; warnings: string[]; wrongAccount: boolean }> {
   const findings: string[] = [];
   const warnings: string[] = [];
@@ -2655,9 +2864,24 @@ async function readAwsLeftovers(
         findings.push(
           `${item.kind} ${item.namespace}/${item.name} on cluster ${cluster.name}`
         );
-      if (await ports.kubernetes.namespaceExists(cluster, config.namespace))
+      for (const secret of await readSecrets(config, ports, cluster))
+        findings.push(
+          `Secret ${recipeSecretLabel(secret)} on cluster ${cluster.name}`
+        );
+      if (!(await ports.kubernetes.namespaceExists(cluster, config.namespace)))
+        return;
+      if (options.ownedNamespace !== config.namespace) {
         findings.push(
           `namespace ${config.namespace} on cluster ${cluster.name}`
+        );
+        return;
+      }
+      const held = namespaceContents(
+        await ports.kubernetes.listNamespaceWorkloads(cluster, config.namespace)
+      );
+      if (held.length > 0)
+        findings.push(
+          `namespace ${config.namespace} on cluster ${cluster.name}, which still holds ${held.join(", ")}`
         );
     });
   }

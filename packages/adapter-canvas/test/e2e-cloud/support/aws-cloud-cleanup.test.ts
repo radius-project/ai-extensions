@@ -5,6 +5,7 @@ import {
   ACCOUNT,
   addAwsEnvironment,
   addUntaggedAppRole,
+  APP_NAMESPACE,
   APP_ROLES_POLICY,
   addOrphanedAppRole,
   appBoundary,
@@ -15,6 +16,7 @@ import {
   containerTags,
   createCleanupScenario,
   databaseName,
+  databaseNames,
   deployRoleTrust,
   environmentId,
   MAIN,
@@ -25,6 +27,7 @@ import {
   recipeTags,
   REPO,
   REPO_ID,
+  recipeSecrets,
   retryInputs,
   ROLE,
   runSweep,
@@ -44,10 +47,13 @@ import {
   awsEnvironmentFromTag,
   awsStatePackagePrefix,
   describedAssociation,
+  deleteOwnedNamespace,
   findAwsLeftovers,
   LEFTOVER_SETTLE_MS,
   RDS_DELETE_TIMEOUT_MS,
+  readRecipeSecrets,
   recipeEnvironment,
+  recipeSecretSelector,
   resolveAwsCleanupConfig,
   selectAppBoundaries,
   selectAppRoleCandidates,
@@ -68,6 +74,7 @@ const PREFIX = AWS_ENVIRONMENT_NAME_PREFIX;
 const OLD = "radtest-aws-aaaa11112222";
 const SECOND_ENV = "radtest-aws-bbbb33334444";
 const ORPHAN_ENV = "radtest-aws-cccc55556666";
+const NEWER_ENV = "radtest-aws-dddd77778888";
 const REGION = MAIN.region;
 const SCOPE = { region: REGION, vpcIds: new Set([MAIN_VPC]), prefix: PREFIX };
 const ARN = (type: string, name: string, region = REGION) =>
@@ -487,13 +494,15 @@ describe("sweepAwsCloudE2E", () => {
       "iam update-assume-role-policy",
       // The app boundary, then the access entry. IAM still counts the app
       // role step 2 just deleted against the boundary, so the removal keeps
-      // it, and its retry deletes it.
+      // it, and its retry deletes it, and the access entry EKS still
+      // describes for a read after its delete.
       "iam delete-policy",
       "eks delete-access-entry",
       "iam delete-policy",
       "iam create-policy",
       "iam delete-role-policy",
       "iam delete-policy",
+      "eks delete-access-entry",
       `DELETE environment ${OLD}`,
       "iam delete-policy",
       `DELETE package ${statePackageName(REPO, SECOND_ENV)}`,
@@ -539,13 +548,14 @@ describe("sweepAwsCloudE2E", () => {
     expect(s.aws.rds.snapshot().snapshots).toEqual([]);
   });
 
-  it("deletes the final snapshot Cloud Control took when the app delete removed the database", async () => {
+  it("deletes the final snapshot Cloud Control took of each database the app delete removed", async () => {
     const s = await twoEnvironments();
     const report = await runSweep(s);
     expect(report.failures).toEqual([]);
-    expect(report.done).toContain(
-      `Deleted RDS DB snapshot rds-snapshot-${databaseName(OLD)} in ${REGION}`
-    );
+    for (const name of databaseNames(OLD))
+      expect(report.done).toContain(
+        `Deleted RDS DB snapshot rds-snapshot-${name} in ${REGION}`
+      );
     expect(writes(s)).not.toContain("rds delete-db-instance");
   });
 
@@ -921,14 +931,19 @@ describe("sweepAwsCloudE2E", () => {
       `RDS DB snapshot rds-snapshot-untagged in ${REGION} has no environment tag, so the sweep kept it. See the AWS section of docs/eng/CLOUD_E2E_RUNBOOK.md.`
     ]);
     const after = rds.snapshot();
+    const ours = databaseNames(OLD);
     expect(after.instances).toEqual(
-      decoys.instances.filter((item) => item.id !== databaseName(OLD))
+      decoys.instances.filter((item) => !ours.includes(item.id))
     );
     expect(after.subnetGroups).toEqual(
-      decoys.subnetGroups.filter((item) => !item.endsWith(databaseName(OLD)))
+      decoys.subnetGroups.filter(
+        (item) => !ours.some((name) => item.endsWith(`:${name}`))
+      )
     );
     expect(after.parameterGroups).toEqual(
-      decoys.parameterGroups.filter((item) => !item.endsWith(databaseName(OLD)))
+      decoys.parameterGroups.filter(
+        (item) => !ours.some((name) => item.endsWith(`:${name}`))
+      )
     );
     expect(after.snapshots).toEqual([
       { region: REGION, id: "rds-snapshot-untagged", status: "available" }
@@ -989,10 +1004,11 @@ describe("sweepAwsCloudE2E", () => {
   it("waits for an instance RDS is already deleting instead of deleting it again", async () => {
     const s = await twoEnvironments();
     s.appDelete.set(OLD, "leave");
-    s.aws.rds.instances.get(`${REGION}:${databaseName(OLD)}`)!.status =
-      "deleting";
-    s.aws.rds.instances.get(`${REGION}:${databaseName(OLD)}`)!.deletingReads =
-      4;
+    for (const name of databaseNames(OLD)) {
+      const instance = s.aws.rds.instances.get(`${REGION}:${name}`)!;
+      instance.status = "deleting";
+      instance.deletingReads = 4;
+    }
     expect((await runSweep(s)).failures).toEqual([]);
     expect(writes(s)).not.toContain("rds delete-db-instance");
     expect(appResources(s, OLD)).toEqual([]);
@@ -1160,6 +1176,8 @@ describe("sweepAwsCloudE2E", () => {
   it("doesn't wait on an instance whose delete AWS refused", async () => {
     const s = await twoEnvironments();
     s.appDelete.set(OLD, "leave");
+    // One instance, so no other delete is waited on.
+    s.aws.rds.instances.delete(`${REGION}:${databaseNames(OLD)[1]}`);
     s.aws.refuseOnce("rds delete-db-instance", "AccessDenied");
     const start = s.clock.now;
     const report = await runSweep(s);
@@ -1788,7 +1806,298 @@ describe("sweepAwsCloudE2E", () => {
   });
 });
 
+describe("recipe Secrets", () => {
+  const MAIN_KEY = `${MAIN.region}/${MAIN.name}`;
+  // Secrets in the app's namespace the recipe didn't write: one with no
+  // labels, one missing the recipe's resource label, and another app's.
+  const LOOK_ALIKES = [
+    ["registry-credentials", {}],
+    ["cloud-e2e-notes", { app: APPLICATION }],
+    ["other-db", { app: "other", resource: "other-db" }]
+  ] as const;
+
+  function addLookAlikes(s: CleanupScenario) {
+    for (const [name, labels] of LOOK_ALIKES)
+      s.kube.addWorkload(MAIN_KEY, {
+        kind: "Secret",
+        name,
+        namespace: APP_NAMESPACE,
+        labels,
+        creationTimestamp: "2026-11-01T00:00:00Z"
+      });
+  }
+
+  function secrets(s: CleanupScenario): string[] {
+    return s.kube
+      .objects(MAIN_KEY)
+      .filter((item) => item.kind === "Secret")
+      .map((item) => `${item.namespace}/${item.name}`)
+      .sort();
+  }
+
+  const RECIPE = [
+    `${MAIN_KEY} Secret ${APP_NAMESPACE}/cloud-e2e-late-write`,
+    `${MAIN_KEY} Secret ${APP_NAMESPACE}/cloud-e2e-mysql-client`
+  ];
+
+  it("deletes both Secrets a run that died after its deploy left, and no other Secret", async () => {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, OLD, { deployed: true });
+    // Radius lost track of the app, so its delete leaves the Secrets.
+    s.appDelete.set(OLD, "leave");
+    addLookAlikes(s);
+    expect(recipeSecrets(s)).toEqual(RECIPE);
+
+    const report = await runSweep(s);
+    expect(report.failures).toEqual([]);
+    expect(report.done).toContain(
+      `Deleted 2 recipe Secrets on cluster ${MAIN.name} (${MAIN.region})`
+    );
+    expect(recipeSecrets(s)).toEqual([]);
+    expect(secrets(s)).toEqual(
+      LOOK_ALIKES.map(([name]) => `${APP_NAMESPACE}/${name}`).sort()
+    );
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+
+  it("keeps them while a newer environment is live, names them in the leftover check, and deletes them once it is stale", async () => {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, OLD, { deployed: true });
+    await addAwsEnvironment(s, NEWER_ENV, {
+      cluster: "second",
+      deployed: true,
+      ageHours: 1
+    });
+    s.appDelete.set(OLD, "leave");
+    s.appDelete.set(NEWER_ENV, "leave");
+    const both = [
+      ...RECIPE,
+      `${SECOND.region}/${SECOND.name} Secret ${APP_NAMESPACE}/cloud-e2e-late-write`,
+      `${SECOND.region}/${SECOND.name} Secret ${APP_NAMESPACE}/cloud-e2e-mysql-client`
+    ].sort();
+    expect(recipeSecrets(s)).toEqual(both);
+
+    // Nothing on a Secret says whose it is, so the old environment's stay
+    // too while the newer one is live.
+    expect((await runSweep(s)).failures).toEqual([]);
+    expect(recipeSecrets(s)).toEqual(both);
+    expect((await runVerify(s)).findings).toEqual(
+      expect.arrayContaining(
+        ["cloud-e2e-late-write", "cloud-e2e-mysql-client"].flatMap((name) =>
+          [MAIN, SECOND].map(
+            (cluster) =>
+              `Secret ${APP_NAMESPACE}/${name} on cluster ${cluster.name}`
+          )
+        )
+      )
+    );
+
+    nextDay(s);
+    expect((await runSweep(s)).failures).toEqual([]);
+    expect(recipeSecrets(s)).toEqual([]);
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+
+  it("keeps the environment's access when a Secret can't be deleted", async () => {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, OLD, { deployed: true });
+    s.appDelete.set(OLD, "leave");
+    s.ports.kubernetes.deleteSecret = async () => {
+      throw new Error("Error from server (Forbidden)");
+    };
+    const report = await runSweep(s);
+    expect(report.failures).toContain(
+      `Deleting Secret ${APP_NAMESPACE}/cloud-e2e-late-write on cluster ${MAIN.name} (${MAIN.region}): Error from server (Forbidden)`
+    );
+    expect(report.failures).toContain(
+      `Recipe Secrets on cluster ${MAIN.name} (${MAIN.region}) were still there after deletion.`
+    );
+    expect(retryInputs(s, OLD)).toHaveLength(7);
+  });
+
+  it("selects the recipe's Secrets by both labels it writes", () => {
+    expect(recipeSecretSelector("cloud-e2e")).toBe("app=cloud-e2e,resource");
+  });
+
+  it("reads each Secret's namespace and name, sorted, and an empty listing as none left", () => {
+    const secret = (namespace: string, name: string) => ({
+      kind: "Secret",
+      metadata: {
+        name,
+        namespace,
+        labels: { resource: name, app: "cloud-e2e" }
+      }
+    });
+    expect(
+      readRecipeSecrets({
+        items: [
+          secret("default", "cloud-e2e-mysql-client"),
+          secret("apps", "cloud-e2e-late-write"),
+          secret("default", "cloud-e2e-late-write")
+        ]
+      })
+    ).toEqual([
+      { namespace: "apps", name: "cloud-e2e-late-write" },
+      { namespace: "default", name: "cloud-e2e-late-write" },
+      { namespace: "default", name: "cloud-e2e-mysql-client" }
+    ]);
+    expect(readRecipeSecrets({ kind: "List", items: [] })).toEqual([]);
+  });
+
+  it.each([
+    ["no items array", {}, "kubectl get secrets did not include a items array"],
+    [
+      "a non-object listing",
+      null,
+      "kubectl get secrets did not include a items array"
+    ],
+    [
+      "an entry with no name",
+      { items: [{ metadata: { namespace: "default" } }] },
+      "index 0 with no name or namespace"
+    ],
+    [
+      "an entry with no namespace",
+      { items: [{ metadata: { name: "s" } }] },
+      "index 0 with no name or namespace"
+    ]
+  ])(
+    "refuses %s, so it can't read as no Secrets left",
+    (_label, payload, message) => {
+      expect(() => readRecipeSecrets(payload)).toThrow(message);
+    }
+  );
+});
+
 describe("findAwsLeftovers", () => {
+  // The journey's fixture owns its app namespace and deletes it at teardown,
+  // so its leftover check accepts that namespace while it holds nothing.
+  describe("with the fixture-owned namespace", () => {
+    const MAIN_KEY = `${MAIN.region}/${MAIN.name}`;
+    const workload = (kind: string, name: string, namespace = NAMESPACE) => ({
+      kind,
+      name,
+      namespace,
+      labels: {},
+      creationTimestamp: "2026-01-01T00:00:00Z"
+    });
+
+    it("accepts the empty namespace", async () => {
+      const s = createCleanupScenario();
+      s.kube.addNamespace(MAIN_KEY, NAMESPACE);
+      expect(await runVerify(s, { ownedNamespace: NAMESPACE })).toEqual({
+        findings: [],
+        warnings: []
+      });
+      // The sweep's own check still names it, and removes it.
+      expect((await runVerify(s)).findings).toEqual([
+        `namespace ${NAMESPACE} on cluster ${MAIN.name}`
+      ]);
+    });
+
+    it.each([
+      ["a Deployment", "Deployment"],
+      ["a StatefulSet", "StatefulSet"],
+      ["a DaemonSet", "DaemonSet"],
+      ["a probe Job", "Job"],
+      ["a Service", "Service"],
+      ["a HorizontalPodAutoscaler", "HorizontalPodAutoscaler"],
+      ["a ReplicaSet its Deployment left", "ReplicaSet"],
+      ["a pod", "Pod"]
+    ])(
+      "names the namespace while it still holds %s, even without Radius labels",
+      async (_label, kind) => {
+        const s = createCleanupScenario();
+        s.kube.addWorkload(MAIN_KEY, workload(kind, "left"));
+        expect(
+          (await runVerify(s, { ownedNamespace: NAMESPACE })).findings
+        ).toEqual([
+          `namespace ${NAMESPACE} on cluster ${MAIN.name}, which still holds ${kind}/left`
+        ]);
+      }
+    );
+
+    it("accepts the namespace's default ServiceAccount", async () => {
+      const s = createCleanupScenario();
+      s.kube.addWorkload(MAIN_KEY, workload("ServiceAccount", "default"));
+      expect(await runVerify(s, { ownedNamespace: NAMESPACE })).toEqual({
+        findings: [],
+        warnings: []
+      });
+    });
+
+    it("names an unlabelled ServiceAccount other than default", async () => {
+      const s = createCleanupScenario();
+      s.kube.addWorkload(MAIN_KEY, workload("ServiceAccount", "default"));
+      s.kube.addWorkload(MAIN_KEY, workload("ServiceAccount", "left"));
+      expect(
+        (await runVerify(s, { ownedNamespace: NAMESPACE })).findings
+      ).toEqual([
+        `namespace ${NAMESPACE} on cluster ${MAIN.name}, which still holds ServiceAccount/left`
+      ]);
+    });
+
+    it("names any other namespace the check reads", async () => {
+      const s = createCleanupScenario();
+      s.kube.addNamespace(MAIN_KEY, NAMESPACE);
+      expect(
+        (await runVerify(s, { ownedNamespace: "default-other" })).findings
+      ).toEqual([`namespace ${NAMESPACE} on cluster ${MAIN.name}`]);
+    });
+
+    it("deletes exactly the owned namespace on each cluster, and waits for it", async () => {
+      const s = createCleanupScenario();
+      const secondKey = `${SECOND.region}/${SECOND.name}`;
+      s.kube.addNamespace(MAIN_KEY, NAMESPACE);
+      s.kube.addNamespace(secondKey, NAMESPACE);
+      s.kube.addNamespace(MAIN_KEY, "default");
+      s.kube.terminatingReads = 2;
+      expect(
+        await deleteOwnedNamespace(cleanupConfig(s), s.ports, NAMESPACE)
+      ).toEqual([
+        `namespace ${NAMESPACE} on cluster ${MAIN.name} (${MAIN.region})`,
+        `namespace ${NAMESPACE} on cluster ${SECOND.name} (${SECOND.region})`
+      ]);
+      expect(s.kube.namespaceExists(MAIN_KEY, NAMESPACE)).toBe(false);
+      expect(s.kube.namespaceExists(secondKey, NAMESPACE)).toBe(false);
+      expect(s.kube.namespaceExists(MAIN_KEY, "default")).toBe(true);
+      // Nothing left to delete the second time.
+      expect(
+        await deleteOwnedNamespace(cleanupConfig(s), s.ports, NAMESPACE)
+      ).toEqual([]);
+    });
+
+    it("refuses to delete any namespace but the owned one", async () => {
+      const s = createCleanupScenario();
+      s.kube.addNamespace(MAIN_KEY, "default");
+      await expect(
+        deleteOwnedNamespace(cleanupConfig(s), s.ports, "default")
+      ).rejects.toThrow(
+        `Refusing to delete namespace default: only the fixture-owned namespace ${NAMESPACE} is the run's to delete.`
+      );
+      expect(s.kube.namespaceExists(MAIN_KEY, "default")).toBe(true);
+    });
+
+    it("names a namespace that is still terminating, and one it couldn't delete", async () => {
+      const s = createCleanupScenario();
+      s.kube.addNamespace(MAIN_KEY, NAMESPACE);
+      s.kube.addNamespace(`${SECOND.region}/${SECOND.name}`, NAMESPACE);
+      s.kube.terminatingReads = 1_000_000;
+      const deleteNamespace = s.ports.kubernetes.deleteNamespace;
+      s.ports.kubernetes.deleteNamespace = async (cluster, namespace) => {
+        if (cluster.name === SECOND.name) throw new Error("Forbidden");
+        return deleteNamespace(cluster, namespace);
+      };
+      await expect(
+        deleteOwnedNamespace(cleanupConfig(s), s.ports, NAMESPACE)
+      ).rejects.toThrow(
+        "Deleting the fixture-owned namespace failed, so the cleanup workflow removes it:\n" +
+          `  - namespace ${NAMESPACE} on cluster ${MAIN.name} (${MAIN.region}) is still terminating\n` +
+          `  - deleting namespace ${NAMESPACE} on cluster ${SECOND.name} (${SECOND.region}): Forbidden`
+      );
+    });
+  });
+
   it("names every kind of state the AWS stage leaves", async () => {
     const s = createCleanupScenario();
     await addAwsEnvironment(s, OLD, { deployed: true, ageHours: 1 });
@@ -1812,19 +2121,24 @@ describe("findAwsLeftovers", () => {
       "{}"
     ]);
     const { findings, warnings } = await runVerify(s);
-    const name = databaseName(OLD);
+    const [name, late] = databaseNames(OLD);
     const appRole = s.aws.role(appRoleName(OLD))!;
     const [association] = [
       ...s.aws.clusters.get(`${MAIN.region}:${MAIN.name}`)!.podIdentity.values()
     ];
     expect(findings).toEqual([
       `RDS DB instance ${name} (available) in ${REGION}`,
+      `RDS DB instance ${late} (available) in ${REGION}`,
       `RDS DB subnet group ${name} in ${REGION}`,
+      `RDS DB subnet group ${late} in ${REGION}`,
       `RDS DB parameter group ${name} in ${REGION}`,
+      `RDS DB parameter group ${late} in ${REGION}`,
       `Deployment ${NAMESPACE}/web on cluster ${MAIN.name}`,
       `ServiceAccount ${NAMESPACE}/radius-app-web on cluster ${MAIN.name}`,
       `ReplicaSet ${NAMESPACE}/web-aaaa11112222 on cluster ${MAIN.name}`,
       `Pod ${NAMESPACE}/web-aaaa11112222-a on cluster ${MAIN.name}`,
+      `Secret ${APP_NAMESPACE}/cloud-e2e-late-write on cluster ${MAIN.name}`,
+      `Secret ${APP_NAMESPACE}/cloud-e2e-mysql-client on cluster ${MAIN.name}`,
       `namespace ${NAMESPACE} on cluster ${MAIN.name}`,
       `app role ${appRole.Arn}`,
       `Pod Identity association ${association.associationId} (${NAMESPACE}/radius-app-web) on cluster ${MAIN.name}, for ${appRole.Arn}`,
