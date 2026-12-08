@@ -139,10 +139,30 @@ case "$*" in
     *) echo "fake kubectl: unsupported $*" >&2; exit 2 ;;
 esac
 KUBECTL
-chmod +x "${TEST_ROOT}/bin/oras" "${TEST_ROOT}/bin/kubectl"
+cat >"${TEST_ROOT}/bin/gh" <<'GH'
+#!/usr/bin/env bash
+# Fake gh api: one GitHub account and its state package. Like the REST API, a
+# package is found only under the path for the account's type.
+set -euo pipefail
+printf 'gh' >>"${FAKE_LOG}"
+printf ' %q' "$@" >>"${FAKE_LOG}"
+printf '\n' >>"${FAKE_LOG}"
+[[ "$1 $3" == "api --jq" && -n "${GH_TOKEN:-}" ]] || { echo "fake gh: unsupported $*" >&2; exit 2; }
+[[ -z "${FAKE_GH_FAIL:-}" ]] || { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
+type="${FAKE_GH_ACCOUNT_TYPE:-User}"
+scope=users
+[[ "${type}" == Organization ]] && scope=orgs
+case "$2" in
+    users/octo) jq -nr --arg type "${type}" '$type' ;;
+    "${scope}/octo/packages/container/${FAKE_REPO#ghcr.io/octo/}")
+        jq -nr --arg visibility "${FAKE_GH_VISIBILITY-private}" '$visibility' ;;
+    *) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
+GH
+chmod +x "${TEST_ROOT}/bin/oras" "${TEST_ROOT}/bin/kubectl" "${TEST_ROOT}/bin/gh"
 
 export PATH="${TEST_ROOT}/bin:${PATH}"
-export FAKE_REPO="${REPO}" FAKE_TAG="${TAG}"
+export FAKE_TAG="${TAG}" GH_TOKEN=fake-token
 
 # A new environment: an empty package with only the canvas bootstrap tag.
 new_environment() {
@@ -152,8 +172,8 @@ new_environment() {
     printf '{}' >"${FAKE_REGISTRY}/manifests/bootstrap"
     RUN=0
     unset FAKE_ORAS_FAIL FAKE_RACE_AFTER_LISTS FAKE_PUSH_OTHER_CONTENT FAKE_EXPECT_PLAIN_HTTP \
-        RADIUS_ARCHIVE_PLAIN_HTTP GITHUB_ACTIONS
-    export RADIUS_STATE_REGISTRY="${REPO}" RADIUS_STATE_ARCHIVE=radius-state
+        RADIUS_ARCHIVE_PLAIN_HTTP GITHUB_ACTIONS FAKE_GH_FAIL FAKE_GH_ACCOUNT_TYPE FAKE_GH_VISIBILITY
+    export RADIUS_STATE_REGISTRY="${REPO}" RADIUS_STATE_ARCHIVE=radius-state FAKE_REPO="${REPO}"
     new_run
 }
 
@@ -269,12 +289,6 @@ test_redeploy_after_a_fresh_restore_keeps_the_key() {
     assert_output "AWS fingerprint key ${id} is already saved"
     [[ "$(push_count)" -eq 0 ]] || fail "a saved key was pushed again"
     assert_key_hidden
-
-    # A delete run restores the same key and saves nothing.
-    new_run
-    run_script restore || fail "delete restore failed: $(cat "${OUT}")"
-    [[ "$(jq -r .data.key "${FAKE_CLUSTER}/secret.json")" == "${first_key}" ]] ||
-        fail "the delete run got another key"
 }
 
 test_lost_key_with_fingerprints_fails_without_saving() {
@@ -442,6 +456,43 @@ test_save_never_overwrites_a_key_saved_meanwhile() {
     run_script save && fail "a key saved meanwhile was overwritten"
     assert_output "Another run saved an AWS fingerprint key"
     [[ "$(push_count)" -eq 0 ]] || fail "the key was pushed"
+}
+
+# Like `rad shutdown`, never save to a GHCR package that isn't private.
+test_save_requires_a_private_package() {
+    local visibility
+    for visibility in public ""; do
+        new_environment "visibility-${visibility:-unknown}"
+        export FAKE_GH_VISIBILITY="${visibility}"
+        run_script restore || fail "restore failed: $(cat "${OUT}")"
+        run_script save && fail "a key was saved to a ${visibility:-unknown} package"
+        assert_output "so the AWS fingerprint key wasn't saved. Make the package private"
+        [[ "$(push_count)" -eq 0 ]] || fail "the key was pushed"
+    done
+
+    new_environment organization-internal
+    export FAKE_GH_ACCOUNT_TYPE=Organization FAKE_GH_VISIBILITY=internal
+    deploy || fail "an internal organization package was refused: $(cat "${OUT}")"
+    grep -qF "gh api orgs/octo/packages/container/app-radius-state-dev-123456789abc --jq .visibility" "${FAKE_LOG}" ||
+        fail "the organization package path was not read"
+
+    new_environment bot-account
+    export FAKE_GH_ACCOUNT_TYPE=Bot
+    run_script restore || fail "restore failed"
+    run_script save && fail "an unsupported account type was accepted"
+    assert_output "unsupported type Bot"
+
+    new_environment api-fails
+    export FAKE_GH_FAIL=1
+    run_script restore || fail "restore failed"
+    run_script save && fail "save passed without reading the visibility"
+    assert_output "Could not read the GitHub account octo"
+    [[ "$(push_count)" -eq 0 ]] || fail "the key was pushed"
+
+    new_environment local-registry
+    export RADIUS_STATE_REGISTRY=localhost:5000/octo/state FAKE_REPO=localhost:5000/octo/state
+    deploy || fail "a registry outside GHCR failed: $(cat "${OUT}")"
+    if grep -q '^gh ' "${FAKE_LOG}"; then fail "GitHub was asked about a registry outside GHCR"; fi
 }
 
 test_configuration_errors() {

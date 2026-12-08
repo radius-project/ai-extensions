@@ -21,7 +21,7 @@
 #            then save a new key. Run it before anything deploys.
 #
 # Reads RADIUS_STATE_REGISTRY, RADIUS_STATE_ARCHIVE (default radius-state),
-# RADIUS_ARCHIVE_PLAIN_HTTP, and RUNNER_TEMP. The key only ever goes to files
+# RADIUS_ARCHIVE_PLAIN_HTTP, RUNNER_TEMP, and, for save to GHCR, GH_TOKEN. The key only ever goes to files
 # under RUNNER_TEMP, the Secret, and the registry; it is never printed or passed
 # as a command argument.
 
@@ -55,12 +55,12 @@ configure() {
     [[ -n "${registry}" ]] ||
         error "RADIUS_STATE_REGISTRY is not set, so the AWS fingerprint key can't be saved with the Radius state. Rerun environment setup in Radius canvas."
     [[ "${registry}" =~ ^[a-z0-9.:-]+(/[a-z0-9._-]+)+$ ]] ||
-        error "RADIUS_STATE_REGISTRY '${registry}' is not a registry repository without a tag."
+        error "RADIUS_STATE_REGISTRY is not a registry repository without a tag."
 
     local archive="${RADIUS_STATE_ARCHIVE:-radius-state}"
     tag="${archive}-aws-fingerprint-key"
     [[ "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]] ||
-        error "RADIUS_STATE_ARCHIVE '${archive}' can't name the tag of the AWS fingerprint key."
+        error "RADIUS_STATE_ARCHIVE can't name the tag of the AWS fingerprint key."
     ref="${registry}:${tag}"
 
     key_dir="${RUNNER_TEMP:?RUNNER_TEMP is not set}/radius-aws-fingerprint-key"
@@ -120,6 +120,30 @@ fetch_saved_key() {
     if ! oras blob fetch "${oras_flags[@]}" --output "$1" "${registry}@${digest}" >/dev/null; then
         error "Could not read the saved AWS fingerprint key ${ref}. Check registry access, then rerun."
     fi
+}
+
+# Like `rad shutdown` does for the state archive, save to GHCR only when the
+# package is private or internal. GH_TOKEN reads the GitHub Packages API.
+require_private_package() {
+    [[ "${registry}" == ghcr.io/* ]] || return 0
+    local path="${registry#ghcr.io/}" owner package account scope visibility
+    owner="${path%%/*}"
+    package="$(jq -rn --arg name "${path#*/}" '$name | @uri')"
+    if ! account="$(gh api "users/${owner}" --jq .type)"; then
+        error "Could not read the GitHub account ${owner}, so the visibility of ${registry} can't be checked. Nothing was deployed."
+    fi
+    case "${account}" in
+        Organization) scope=orgs ;;
+        User) scope=users ;;
+        *) error "GitHub account ${owner} has unsupported type ${account}. Nothing was deployed." ;;
+    esac
+    if ! visibility="$(gh api "${scope}/${owner}/packages/container/${package}" --jq .visibility)"; then
+        error "Could not read the visibility of ${registry}, so the AWS fingerprint key wasn't saved. Nothing was deployed."
+    fi
+    case "${visibility}" in
+        private | internal) ;;
+        *) error "${registry} is ${visibility:-of unknown visibility}, so the AWS fingerprint key wasn't saved. Make the package private, then rerun. Nothing was deployed." ;;
+    esac
 }
 
 restore() {
@@ -202,6 +226,7 @@ save() {
         echo "The restored state has no fingerprints made with another key; AWS fingerprint key ${id} is already saved."
         return 0
     fi
+    require_private_package
     # Never overwrite a key another run saved after this one looked.
     if key_is_saved; then
         error "Another run saved an AWS fingerprint key to ${ref} while this run was starting. Nothing was deployed; rerun to use the saved key."

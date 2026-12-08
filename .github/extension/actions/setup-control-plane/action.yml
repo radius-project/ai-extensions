@@ -22,9 +22,9 @@ inputs:
     description: >-
       Set to "true" to restore the environment's AWS fingerprint key from the
       state package before Radius is installed, or to create a new one when none
-      is saved. Only the AWS templates set it. The deploy workflow then checks
-      and saves the key with restore-state's aws-fingerprint-key input. Needs a
-      registry login and RADIUS_STATE_REGISTRY.
+      is saved. Only the AWS deploy template sets it, and its restore-state
+      step then checks and saves the key. Deletes send no write-only values, so
+      they don't need the key. Needs a registry login and RADIUS_STATE_REGISTRY.
     required: false
     default: "false"
 

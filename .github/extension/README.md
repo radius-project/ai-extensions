@@ -143,9 +143,9 @@ UCP fingerprints write-only AWS values, such as passwords, with the key in the `
 The AWS workflows keep the key as the `<RADIUS_STATE_ARCHIVE>-aws-fingerprint-key` tag in the environment's state package, next to the state archive. It has the same access as the archive, which already holds Terraform state, and is deleted with the package. [`aws-fingerprint-key.sh`](scripts/aws-fingerprint-key.sh) does the work:
 
 - `setup-control-plane` with `aws-fingerprint-key: "true"` creates the Secret from the saved key before `rad install`, or from a new key when none is saved. The chart reuses an existing Secret. A registry error or a corrupted key stops the run; it never makes a new key.
-- In the deploy workflow, `restore-state` with `aws-fingerprint-key: "true"` runs after `rad startup`. It stops the deploy when the restored state has fingerprints made with another key, then saves a new key. Delete workflows only restore the key, because a delete sends no write-only values.
+- `restore-state` with `aws-fingerprint-key: "true"` runs after `rad startup`. It stops the deploy when the restored state has fingerprints made with another key, then saves a new key.
 
-Azure workflows don't use the key.
+Only `run-rad-commands-aws.yml` sets these inputs. UCP uses the key only to create or update AWS resources, so the delete workflows don't need it, and a broken saved key can't block deleting the applications whose fingerprints it made. Azure workflows don't use the key.
 
 ## `delete-application.yml` / `delete-environment.yml` (delete dispatchers and provider workflows)
 

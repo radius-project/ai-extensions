@@ -298,6 +298,15 @@ describe(".github/extension release assets", () => {
               step.uses?.startsWith("docker/login-action@")
             ),
             setupIndex,
+            saveIndex: index("restore-state"),
+            // The first step that can create or update cloud resources.
+            deployIndex: steps.findIndex(
+              (step) =>
+                /\brad deploy\b/u.test(step.run ?? "") ||
+                /\/actions\/(?:run-rad-commands|attach-recipe-pack|apply-custom-recipe-packs)@/u.test(
+                  step.uses ?? ""
+                )
+            ),
             restoreKey: steps[setupIndex].with?.["aws-fingerprint-key"],
             saveKey:
               steps[index("restore-state")]?.with?.["aws-fingerprint-key"]
@@ -309,12 +318,16 @@ describe(".github/extension release assets", () => {
     expect(callers).toHaveLength(6);
     for (const caller of callers) {
       const aws = caller.file.includes("aws");
-      // Every AWS run restores the key; only a deploy, which can send
-      // write-only values, checks the restored state and saves a new key.
-      expect(caller.restoreKey, caller.file).toBe(aws ? "true" : undefined);
-      expect(caller.saveKey, caller.file).toBe(
-        caller.file === "run-rad-commands-aws.yml" ? "true" : undefined
-      );
+      // Only the AWS deploy sends write-only values. A delete must not need
+      // the key, so a broken saved key can't block deleting the applications
+      // whose fingerprints it made.
+      const deploy = caller.file === "run-rad-commands-aws.yml";
+      expect(caller.restoreKey, caller.file).toBe(deploy ? "true" : undefined);
+      expect(caller.saveKey, caller.file).toBe(deploy ? "true" : undefined);
+      if (deploy) {
+        expect(caller.setupIndex).toBeLessThan(caller.saveIndex);
+        expect(caller.deployIndex).toBeGreaterThan(caller.saveIndex);
+      }
       if (aws) {
         expect(caller.loginIndex, caller.file).toBeGreaterThanOrEqual(0);
         expect(caller.loginIndex, caller.file).toBeLessThan(caller.setupIndex);

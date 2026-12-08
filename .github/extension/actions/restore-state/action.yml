@@ -16,8 +16,7 @@ inputs:
       Set to "true" in the AWS deploy workflow, whose setup-control-plane step
       restored the AWS fingerprint key. After the restore, fails when the state
       has fingerprints made with another key, then saves a new key to the state
-      package. Delete workflows leave it unset: they send no write-only values,
-      so they don't need to save a key.
+      package.
     required: false
     default: "false"
 
@@ -98,4 +97,7 @@ runs:
     - name: Check and save the AWS fingerprint key
       if: ${{ inputs.aws-fingerprint-key == 'true' }}
       shell: bash
+      env:
+        # Reads the state package's visibility before the key is saved there.
+        GH_TOKEN: ${{ github.token }}
       run: bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" save
