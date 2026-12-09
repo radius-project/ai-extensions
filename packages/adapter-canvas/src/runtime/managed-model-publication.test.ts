@@ -5,6 +5,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -178,6 +179,30 @@ describe("direct managed authoring with production staging", () => {
       "active managed"
     );
     await h.owner.close();
+  });
+
+  it("keeps the checkout reserved when its original alias disappears", async () => {
+    const h = fixture();
+    const other = fixture();
+    const alias = join(other.workspace, "alias");
+    symlinkSync(h.workspace, alias, "junction");
+    h.target.workspace = alias;
+    h.stage();
+    try {
+      unlinkSync(alias);
+      h.target.workspace = h.workspace;
+      expect(() => h.owner.assertStandalone(h.workspace)).toThrow(
+        "active managed"
+      );
+      expect(
+        h.owner.currentRun(h.target.repo, [h.target.branch], h.workspace)?.token
+      ).toBe(token);
+      await expect(
+        h.publication.recipe(token, recipe, registry)
+      ).resolves.toEqual({ kind: "published", reference: registry });
+    } finally {
+      await h.owner.close();
+    }
   });
 
   it("compiles and publishes the request's artifacts, then promotes only the checked model", async () => {
