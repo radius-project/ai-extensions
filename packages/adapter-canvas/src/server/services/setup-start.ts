@@ -9,11 +9,11 @@ import {
 import type {
   CreateOperationDependencies,
   OperationRecord
-} from "../routes/operations-status.js";
+} from "./setup-operation-contracts.js";
 import type { SelectionHandleClaim } from "./github-account-readiness.js";
 import type { OperationControlResult } from "./operation-control.js";
 import { finishSchedulingFailure } from "./operation-resume.js";
-import { setupStartConflictResponse } from "../routes/operation-start-conflict.js";
+import { setupStartConflictResponse } from "./operation-start-conflict.js";
 
 export type SetupStartDependencies = Omit<
   CreateOperationDependencies,

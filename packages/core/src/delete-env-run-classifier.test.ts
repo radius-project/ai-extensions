@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { DELETE_ENV_GUARD_STEP_NAME } from "@radius-project/core";
+import { DELETE_ENV_GUARD_STEP_NAME } from "./workflows/delete.js";
 import { classifyCompletedDeleteEnvRun } from "./delete-env-run-classifier.js";
 
 describe("classifyCompletedDeleteEnvRun", () => {

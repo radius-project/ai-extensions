@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isValidRepoSlug, isUuid } from "../azure-oidc.js";
 import { canExitSetup, getOperationControl } from "../operations.js";
 import type { SelectedGhExecutor } from "../gh.js";
-import type { OperationRecord } from "../server/routes/operations-status.js";
+import type { OperationRecord } from "../server/services/setup-operation-contracts.js";
 import type {
   OperationControlService,
   OperationControlResult

@@ -11,6 +11,14 @@ inputs:
     description: Target Kubernetes namespace (vars.KUBERNETES_NAMESPACE, defaults to default).
     required: false
     default: default
+  aws-fingerprint-key:
+    description: >-
+      Set to "true" in the AWS deploy workflow, whose setup-control-plane step
+      restored the AWS fingerprint key. After the restore, fails when the state
+      has fingerprints made with another key, then saves a new key to the state
+      package.
+    required: false
+    default: "false"
 
 outputs:
   state-restored:
@@ -85,3 +93,11 @@ runs:
         # not the restored state already contained the group.
         rad group create default
         rad group switch default
+
+    - name: Check and save the AWS fingerprint key
+      if: ${{ inputs.aws-fingerprint-key == 'true' }}
+      shell: bash
+      env:
+        # Reads the state package's visibility before the key is saved there.
+        GH_TOKEN: ${{ github.token }}
+      run: bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" save

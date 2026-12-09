@@ -1,0 +1,150 @@
+import { describe, expect, it, vi } from "vitest";
+import { admitEnvironmentDelete } from "./environment-delete-admission.js";
+import type { DeploymentApplicationIdentity } from "./deployment-lookup-policy.js";
+
+const input = { repo: "octo/app", environment: "dev", awsEnabled: false };
+const target = {
+  provider: "azure",
+  clientId: "app",
+  tenantId: "tenant",
+  repoId: 42
+};
+const operation = { operationId: "delete-dev" };
+const known = {
+  state: "known",
+  application: "app"
+} satisfies DeploymentApplicationIdentity;
+
+function ports() {
+  return {
+    activeDeleteOperation: vi.fn<() => typeof operation | null>(() => null),
+    readActiveDeployment: vi.fn<
+      () => Promise<{
+        app: string;
+        status: string;
+        identity?: DeploymentApplicationIdentity;
+      } | null>
+    >(async () => null),
+    discoverEnvironmentTarget: vi.fn(async () => target)
+  };
+}
+
+describe("environment delete admission", () => {
+  it("reports the existing operation before reading GitHub", async () => {
+    const dependencies = ports();
+    dependencies.activeDeleteOperation.mockReturnValue(operation);
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+      kind: "duplicate",
+      operation
+    });
+    expect(dependencies.readActiveDeployment).not.toHaveBeenCalled();
+    expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+  });
+
+  it("refuses to discover a target when the active deployment read fails", async () => {
+    const dependencies = ports();
+    const error = new Error("Deployment read failed");
+    dependencies.readActiveDeployment.mockRejectedValue(error);
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+      kind: "deployment-unreadable",
+      error
+    });
+    expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [undefined, false, undefined],
+    [{ state: "unavailable", reason: "Ambiguous" }, false, "Ambiguous"],
+    [
+      { state: "unavailable", reason: "Unreadable", readFailed: true },
+      true,
+      "Unreadable"
+    ]
+  ] satisfies [
+    DeploymentApplicationIdentity | undefined,
+    boolean,
+    string | undefined
+  ][])(
+    "refuses to guess an unavailable application identity (%j)",
+    async (identity, readFailed, reason) => {
+      const dependencies = ports();
+      dependencies.readActiveDeployment.mockResolvedValue({
+        identity,
+        app: "app",
+        status: "active"
+      });
+
+      expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+        kind: "identity-unavailable",
+        readFailed,
+        reason
+      });
+      expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["active", "deployed"],
+    ["deleting", "deleting"],
+    ["delete-failed", "delete-failed"]
+  ])("refuses an identified deployment in %s state", async (status, state) => {
+    const dependencies = ports();
+    dependencies.readActiveDeployment.mockResolvedValue({
+      identity: known,
+      app: "app",
+      status
+    });
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+      kind: "app-deployed",
+      app: "app",
+      state
+    });
+    expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the target cannot be read", async () => {
+    const dependencies = ports();
+    const error = new Error("Environment read failed");
+    dependencies.discoverEnvironmentTarget.mockRejectedValue(error);
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+      kind: "target-unreadable",
+      error
+    });
+  });
+
+  it.each([
+    ["azure", false, true],
+    ["aws", false, false],
+    ["aws", true, true],
+    ["unknown", true, false]
+  ])(
+    "admits %s with AWS enabled=%s only when supported",
+    async (provider, awsEnabled, admitted) => {
+      const dependencies = ports();
+      const discovered = { ...target, provider };
+      dependencies.discoverEnvironmentTarget.mockResolvedValue(discovered);
+      const result = await admitEnvironmentDelete(
+        { ...input, awsEnabled },
+        dependencies
+      );
+
+      expect(result).toEqual(
+        admitted ?
+          { kind: "admitted", provider, target: discovered }
+        : { kind: "provider-unsupported", provider }
+      );
+      expect(dependencies.readActiveDeployment).toHaveBeenCalledWith(
+        "octo/app",
+        "dev"
+      );
+      expect(dependencies.discoverEnvironmentTarget).toHaveBeenCalledWith(
+        "octo/app",
+        "dev"
+      );
+    }
+  );
+});

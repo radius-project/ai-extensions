@@ -9,7 +9,7 @@ import {
   setAzureAppCreateContinuation
 } from "../../operations.js";
 import type { AzureAppCreateContinuation } from "../../azure-app-create-continuation.js";
-import { ENTRA_APP_RETENTION_NOTICE } from "../routes/azure-auto-setup-application.js";
+import { ENTRA_APP_RETENTION_NOTICE } from "./azure-auto-setup-application.js";
 import {
   createAzureSetupService,
   type AzureSetupRequest
@@ -20,7 +20,7 @@ import type {
   AzureAutoSetupDependencies,
   AzureAutoSetupFailureInput,
   AzureAutoSetupOperation
-} from "../routes/azure-auto-setup-types.js";
+} from "./azure-auto-setup-types.js";
 import { createAzureAutoSetupTestDependencies } from "../../../test/support/server/azure-auto-setup.js";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import type { SelectedGhExecutor } from "../../gh.js";

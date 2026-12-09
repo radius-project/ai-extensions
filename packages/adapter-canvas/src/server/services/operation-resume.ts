@@ -12,7 +12,7 @@ import {
 import type {
   OperationActionDependencies,
   OperationRecord
-} from "../routes/operations-status.js";
+} from "./setup-operation-contracts.js";
 import type { OperationControlResult } from "./operation-control.js";
 
 export type OperationResumeDependencies = Pick<
