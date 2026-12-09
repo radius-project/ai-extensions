@@ -40,12 +40,16 @@ Each workflow runs on `ubuntu-24.04`. No long-lived cloud secrets are stored —
 
 **`verify-aws.yml`:**
 
-1. **Authenticate via OIDC.** Runs `aws-actions/configure-aws-credentials` with the environment's AWS variables.
-2. **Verify access.** Runs `aws sts get-caller-identity` to confirm the login.
-3. **Check the deploy role's AWS account.** Fails unless the role's account, from `aws sts get-caller-identity`, equals `AWS_ACCOUNT_ID`. The deploy and delete workflows run the same check.
-4. **Verify EKS access.** Updates the kubeconfig with `aws eks update-kubeconfig` and runs `kubectl cluster-info`.
-5. **Verify GHCR package push permission.** Confirms the workflow token can push to the OCI state archive package (`RADIUS_STATE_REGISTRY`) that `rad startup` / `rad shutdown` write to. See [GHCR package push check](#ghcr-package-push-check).
-6. **Summary.** Writes the environment, provider, and GHCR check result to the job summary.
+1. **Check AWS environment variables.** The shared [`validate-aws-inputs`](actions/validate-aws-inputs/action.yml) action checks the form of `AWS_ROLE_ARN`, `AWS_ACCOUNT_ID`, `AWS_REGION`, `AWS_EKS_CLUSTER_NAME`, `RADIUS_SUBNET_IDS`, and `AWS_APP_BOUNDARY_ARN` without calling AWS, and that the role is in `AWS_ACCOUNT_ID`. It reports every bad or empty variable in one run.
+2. **Authenticate via OIDC.** Runs `aws-actions/configure-aws-credentials` with the environment's AWS variables.
+3. **Verify access.** Runs `aws sts get-caller-identity` to confirm the login.
+4. **Check the deploy role's AWS account.** Fails unless the role's account, from `aws sts get-caller-identity`, equals `AWS_ACCOUNT_ID`. The deploy and delete workflows run the same check.
+5. **Verify AWS subnets.** The shared [`aws-subnet-check`](actions/aws-subnet-check/action.yml) action fails unless every subnet in `RADIUS_SUBNET_IDS` exists in the cluster's VPC and a standard Availability Zone, and the subnets cover at least two zones with one subnet per zone. Amazon RDS and DocumentDB need two zones, and the VPC endpoint that Amazon ElastiCache Serverless creates [takes one subnet per zone](https://docs.aws.amazon.com/vpc/latest/privatelink/create-interface-endpoint.html). The fix is to rerun environment setup.
+6. **Verify EKS access.** The shared [`eks-preflight`](actions/eks-preflight/action.yml) action checks that the cluster is `ACTIVE` (`UPDATING` only warns) and uses access entries, that the runner can connect to its API server (explaining when the runner's address is outside `publicAccessCidrs`), that the API server accepts the deploy role's token, and that the role has the Kubernetes permissions a deploy needs, using `kubectl auth can-i`.
+7. **Verify GHCR package push permission.** Confirms the workflow token can push to the OCI state archive package (`RADIUS_STATE_REGISTRY`) that `rad startup` / `rad shutdown` write to. See [GHCR package push check](#ghcr-package-push-check).
+8. **Summary.** Writes the environment, provider, and GHCR check result to the job summary.
+
+Every AWS check only reads, has its own time limit, and fails with a coded annotation such as `[AWS_SUBNET_SHARED_ZONE]` that names the problem and the fix. The job stops after 10 minutes. Canvas classifies a failed run by the failed step's name and the log, so keep the step names: a bad variable, account, or subnet set is never something the user can skip, while an unreachable cluster or a missing permission in **Verify EKS Access** can be.
 
 ### GHCR package push check
 
@@ -66,7 +70,7 @@ The workflows read GitHub Actions **variables** (`vars`) — never long-lived se
 |----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | Common   | `RADIUS_STATE_REGISTRY` (optional; enables the GHCR package push check)                                                                                                                                                      |
 | Azure    | `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_RESOURCE_GROUP`, `AZURE_AKS_CLUSTER_NAME`, `AZURE_AKS_RESOURCE_GROUP` (optional; the cluster's own resource group, defaults to `AZURE_RESOURCE_GROUP`) |
-| AWS      | `AWS_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`, `AWS_EKS_CLUSTER_NAME`                                                                                                                                                       |
+| AWS      | `AWS_ROLE_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`, `AWS_EKS_CLUSTER_NAME`, `RADIUS_SUBNET_IDS`, `AWS_APP_BOUNDARY_ARN`                                                                                                          |
 
 ### Prerequisites on the cloud side
 

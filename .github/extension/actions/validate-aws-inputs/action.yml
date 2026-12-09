@@ -1,0 +1,55 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Offline checks of the AWS settings an AWS workflow reads, before it signs in
+# or changes anything. Each bad or empty variable becomes a coded error that
+# names the variable and the fix. The checks run from a script file so the job
+# log, which Canvas scans to classify a failed verify run, shows only what the
+# script prints.
+name: Radius - Validate AWS inputs
+description: Check the AWS environment variables an AWS workflow needs, without calling AWS.
+
+inputs:
+  role-arn:
+    description: The deploy role (vars.AWS_ROLE_ARN). Its account must equal account-id.
+    required: true
+  account-id:
+    description: The AWS account Radius records resources under (vars.AWS_ACCOUNT_ID).
+    required: true
+  region:
+    description: The AWS Region (vars.AWS_REGION).
+    required: true
+  cluster-name:
+    description: The EKS cluster name (vars.AWS_EKS_CLUSTER_NAME).
+    required: true
+  subnet-ids:
+    description: Comma-separated subnet IDs for the recipes (vars.RADIUS_SUBNET_IDS).
+    required: false
+    default: ""
+  require-subnet-ids:
+    description: Set to "true" to check subnet-ids. Workflows that don't pass subnets to recipes leave it "false".
+    required: false
+    default: "false"
+  app-boundary-arn:
+    description: The permissions boundary for app roles (vars.AWS_APP_BOUNDARY_ARN).
+    required: false
+    default: ""
+  require-app-boundary-arn:
+    description: Set to "true" to check app-boundary-arn against this repository and account-id.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Validate AWS inputs
+      shell: bash
+      env:
+        AWS_ROLE_ARN: ${{ inputs.role-arn }}
+        AWS_ACCOUNT_ID: ${{ inputs.account-id }}
+        AWS_REGION: ${{ inputs.region }}
+        AWS_EKS_CLUSTER_NAME: ${{ inputs.cluster-name }}
+        RADIUS_SUBNET_IDS: ${{ inputs.subnet-ids }}
+        REQUIRE_SUBNET_IDS: ${{ inputs.require-subnet-ids }}
+        AWS_APP_BOUNDARY_ARN: ${{ inputs.app-boundary-arn }}
+        REQUIRE_APP_BOUNDARY_ARN: ${{ inputs.require-app-boundary-arn }}
+      run: bash "$GITHUB_ACTION_PATH/validate-aws-inputs.sh"
