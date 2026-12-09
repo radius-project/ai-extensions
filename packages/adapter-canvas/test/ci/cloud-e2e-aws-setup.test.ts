@@ -1007,6 +1007,9 @@ describe("build/cloud-e2e/aws", () => {
       [second, VALUES.SECOND_CLUSTER, VALUES.SECOND_REGION]
     ]) {
       expect(config.metadata).toMatchObject({ name, region });
+      // The runbook adds a version in standard support at setup time, so a
+      // pinned one here would go out of support and give a duplicate key.
+      expect(config.metadata.version).toBeUndefined();
       expect(config.accessConfig.authenticationMode).toBe("API");
       expect(config.vpc.clusterEndpoints).toEqual({
         publicAccess: true,
