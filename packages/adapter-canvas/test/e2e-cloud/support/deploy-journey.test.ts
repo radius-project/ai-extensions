@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DELETE_APP_DISPATCHER_FILE,
@@ -23,6 +23,9 @@ import {
   findDeployedApplicationProblems,
   findSurvivingArtifactProblems,
   isDeploymentDeletionSettled,
+  DELETION_POLL_INTERVAL_MS,
+  waitForDeploymentDeletion,
+  withReadTimeout,
   isKubernetesWorkloadReady,
   RADIUS_APPLICATION_LABEL,
   radiusApplicationSelector,
@@ -31,6 +34,8 @@ import {
   readDeployStatusSnapshot,
   readKubernetesResourceNames,
   readKubernetesWorkloads,
+  RADIUS_WORKLOAD_KINDS,
+  selectRenderedWorkloads,
   readOptionalDispatchedWorkflowRunId,
   readWorkflowRunStatus,
   quiesceOwnedWorkflowRuns,
@@ -256,6 +261,42 @@ describe("workflow run ownership", () => {
       waitUntilCompleted: wait
     });
     expect(wait).toHaveBeenCalledWith("17");
+  });
+
+  it("with neverCancel, waits for each active run instead of cancelling it", async () => {
+    const calls: string[] = [];
+    await quiesceOwnedWorkflowRuns(new Set(["20", "21", "22"]), {
+      readStatus: async (runId) =>
+        runId === "20" ? "completed" : "in_progress",
+      neverCancel: true,
+      cancel: async (runId) => {
+        calls.push(`cancel:${runId}`);
+      },
+      waitUntilCompleted: async (runId) => {
+        calls.push(`wait:${runId}`);
+      }
+    });
+    expect(calls).toEqual(["wait:21", "wait:22"]);
+  });
+
+  it("with neverCancel, fails naming a run still running at the deadline, and leaves it running", async () => {
+    const cancel = vi.fn(async () => {});
+    const stillRunning = new Error("workflow remained active");
+    const failure = await quiesceOwnedWorkflowRuns(new Set(["23"]), {
+      readStatus: async () => "in_progress",
+      neverCancel: true,
+      cancel,
+      waitUntilCompleted: async () => {
+        throw stillRunning;
+      }
+    }).catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe(
+      "Workflow run 23 was still running, so it was left to finish rather than cancelled. " +
+        "The fixture keeps its state and lease for the cleanup workflow."
+    );
+    expect((failure as Error).cause).toBe(stillRunning);
+    expect(cancel).not.toHaveBeenCalled();
   });
 
   it("accepts a successful cancellation response", () => {
@@ -740,6 +781,183 @@ describe("classifyDeploymentDeletion", () => {
   );
 });
 
+describe("waitForDeploymentDeletion", () => {
+  const row = (status: string) => ({
+    app: "cloud-e2e",
+    environment: "radtest-env",
+    status,
+    runUrl: "https://example.invalid/run"
+  });
+  const gap = {
+    deployments: [],
+    environmentDiagnostics: [
+      {
+        environment: "radtest-env",
+        kind: "error",
+        message: "Could not identify GitHub deployment 1."
+      }
+    ]
+  };
+
+  // Answers each read from `script` in turn (the last entry repeats), on a
+  // clock only `sleep` moves.
+  // A read that stalls until its limit, as the bounded real read does.
+  const STALL = Symbol("stall");
+  function world(script: readonly unknown[]) {
+    let clock = 0;
+    const reads: { at: number; fresh: boolean; timeoutMs: number }[] = [];
+    const port = {
+      readListing: async (fresh: boolean, timeoutMs: number) => {
+        reads.push({ at: clock, fresh, timeoutMs });
+        const answer = script[Math.min(reads.length - 1, script.length - 1)];
+        if (answer === STALL) {
+          clock += timeoutMs;
+          throw new Error(`stalled for ${timeoutMs} ms`);
+        }
+        return answer;
+      },
+      now: () => clock,
+      sleep: async (ms: number) => {
+        clock += ms;
+      }
+    };
+    return { port, reads };
+  }
+  const input = {
+    application: "cloud-e2e",
+    environment: "radtest-env",
+    timeoutMs: 20 * 60_000
+  };
+
+  it("reads the listing at most 8 times in any minute of a 12-minute delete", async () => {
+    const deleting = Array.from({ length: 48 }, () => ({
+      deployments: [row("deleting")]
+    }));
+    const { port, reads } = world([...deleting, { deployments: [] }]);
+    await expect(waitForDeploymentDeletion(port, input)).resolves.toEqual({
+      state: "deleted"
+    });
+    expect(DELETION_POLL_INTERVAL_MS).toBe(15_000);
+    for (const { at } of reads)
+      expect(
+        reads.filter((read) => read.at >= at && read.at < at + 60_000).length
+      ).toBeLessThanOrEqual(8);
+  });
+
+  it("gives each read only the time left before its deadline", async () => {
+    const { port, reads } = world([
+      { deployments: [row("deleting")] },
+      { deployments: [] },
+      { deployments: [] }
+    ]);
+    await waitForDeploymentDeletion(port, input);
+    for (const read of reads)
+      expect(read.timeoutMs).toBe(input.timeoutMs - read.at);
+  });
+
+  it("fails at its own deadline, naming the stall, when a read never answers", async () => {
+    const { port, reads } = world([{ deployments: [row("deleting")] }, STALL]);
+    await expect(waitForDeploymentDeletion(port, input)).rejects.toThrow(
+      `did not settle within 20 minutes. The listing last reported status "deleting".\n  The last attempt failed with: stalled for ${input.timeoutMs - DELETION_POLL_INTERVAL_MS} ms`
+    );
+    expect(port.now()).toBeLessThanOrEqual(input.timeoutMs);
+    expect(reads).toHaveLength(2);
+  });
+
+  it("uses the uncached listing only to confirm a settled delete", async () => {
+    const { port, reads } = world([
+      { deployments: [row("deleting")] },
+      { deployments: [] },
+      { deployments: [] }
+    ]);
+    await waitForDeploymentDeletion(port, input);
+    expect(reads.map((read) => read.fresh)).toEqual([false, false, true]);
+  });
+
+  it("keeps waiting when the uncached read doesn't confirm the cached one", async () => {
+    const { port, reads } = world([
+      { deployments: [] },
+      { deployments: [row("deleting")] },
+      { deployments: [] },
+      { deployments: [] }
+    ]);
+    await expect(waitForDeploymentDeletion(port, input)).resolves.toEqual({
+      state: "deleted"
+    });
+    expect(reads.map((read) => read.fresh)).toEqual([false, true, false, true]);
+  });
+
+  it("waits through the listing gap while a delete job's record has no status", async () => {
+    const { port } = world([
+      gap,
+      { deployments: [row("deleting")] },
+      gap,
+      { deployments: [] }
+    ]);
+    await expect(waitForDeploymentDeletion(port, input)).resolves.toEqual({
+      state: "deleted"
+    });
+  });
+
+  it("settles on delete-failed, confirmed uncached", async () => {
+    const { port } = world([{ deployments: [row(DELETE_FAILED_STATUS)] }]);
+    await expect(waitForDeploymentDeletion(port, input)).resolves.toEqual({
+      state: "failed",
+      status: "delete-failed",
+      runUrl: "https://example.invalid/run"
+    });
+  });
+
+  it("times out naming the last status and the last read failure", async () => {
+    const { port } = world([{ deployments: [row("deleting")] }, gap]);
+    await expect(
+      waitForDeploymentDeletion(port, { ...input, timeoutMs: 60_000 })
+    ).rejects.toThrow(
+      /did not settle within 1 minutes\. The listing last reported status "deleting"\.\n  The last attempt failed with: The deployment listing carried environment diagnostics/
+    );
+  });
+});
+
+describe("withReadTimeout", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("rejects a read that never answers at the limit, and aborts its signal", async () => {
+    vi.useFakeTimers();
+    let signal: AbortSignal | undefined;
+    const pending = withReadTimeout(
+      (abort) => {
+        signal = abort;
+        return new Promise<never>(() => {});
+      },
+      30_000,
+      "the deployment listing"
+    );
+    const failure = expect(pending).rejects.toThrow(
+      "Reading the deployment listing took longer than 30 seconds."
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    await failure;
+    expect(signal?.aborted).toBe(true);
+  });
+
+  it("answers a read that finishes in time and leaves no timer behind", async () => {
+    vi.useFakeTimers();
+    await expect(
+      withReadTimeout(async () => "listing", 30_000, "the deployment listing")
+    ).resolves.toBe("listing");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("passes a read's own failure through", async () => {
+    const failure = new Error("page closed");
+    await expect(
+      withReadTimeout(() => Promise.reject(failure), 30_000, "x")
+    ).rejects.toBe(failure);
+  });
+});
+
 describe("requireDeploymentDeleted", () => {
   it("accepts a completed delete", () => {
     expect(() =>
@@ -1134,6 +1352,61 @@ describe("findDeleteEnvironmentRefusalProblems", () => {
     );
     expect(problems).toHaveLength(1);
     expect(problems[0]).toMatch(/worse than no guard/);
+  });
+});
+
+describe("selectRenderedWorkloads", () => {
+  const labels = { "radapp.io/application": "cloud-e2e" };
+  const item = (kind: string, name: string, extra: object = {}) => ({
+    kind,
+    metadata: { name, labels },
+    ...extra
+  });
+
+  it("judges a running app on its rendered kinds, not the ReplicaSets, Pods, and ServiceAccounts a wider listing returns", () => {
+    // Run 12's listing of the cleanup kinds, with a healthy client.
+    const listed = readKubernetesWorkloads({
+      items: [
+        item("Deployment", "mysql-client", {
+          spec: { replicas: 1 },
+          status: { availableReplicas: 1 }
+        }),
+        item("ServiceAccount", "radius-app-mysql-client"),
+        item("ReplicaSet", "mysql-client-86cb6575b6", {
+          spec: { replicas: 1 },
+          status: { availableReplicas: 1 }
+        }),
+        item("Pod", "mysql-client-86cb6575b6-4gwxn")
+      ]
+    });
+    const check = (workloads: typeof listed) =>
+      findDeployedApplicationProblems({
+        application: "cloud-e2e",
+        namespace: "default-cloud-e2e",
+        namespaceExists: true,
+        workloads
+      });
+    expect(check(listed)).toHaveLength(2);
+    expect(check(selectRenderedWorkloads(listed))).toEqual([]);
+  });
+
+  it("keeps every kind Radius renders", () => {
+    const kinds = [
+      "Deployment",
+      "StatefulSet",
+      "DaemonSet",
+      "Service",
+      "HorizontalPodAutoscaler"
+    ];
+    expect(kinds).toHaveLength(RADIUS_WORKLOAD_KINDS.length);
+    const workloads = kinds.map((kind) => ({
+      kind,
+      name: kind,
+      application: "cloud-e2e",
+      desiredReplicas: 1,
+      availableReplicas: 0
+    }));
+    expect(selectRenderedWorkloads(workloads)).toEqual(workloads);
   });
 });
 

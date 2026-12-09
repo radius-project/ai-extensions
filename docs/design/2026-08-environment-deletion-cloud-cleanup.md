@@ -214,7 +214,7 @@ N/A. All of this lives in the canvas adapter. The services call `az`/`gh` and to
   builds the delete stages, runs them in the fail-closed order above, and
   reports progress. Owns the delete-specific decision layer.
 - `src/server/services/github-environment.ts` — the shared cleanup primitive module. `buildGitHubEnvironmentDeleteArgs(repo, env)` supplies the mutation argv to deletion and rollback. The 404-tolerant `deleteGitHubEnvironmentIdempotent(repo, env, ports)` is deletion's port-injected execution and result-classification layer. It takes injected `runGh` and `invalidateEnvListCache` ports; `server.ts` binds its `gh` runner and `envListCache` to it. Rollback shares the builder and cache contract but wraps execution in its stronger identity and mutation-journal rules.
-- `src/server/services/delete-env-run-classifier.ts` — classifies the committed delete-workflow run outcome. Azure and GitHub command outcomes remain classified by their shared provider-specific helpers.
+- [`packages/core/src/delete-env-run-classifier.ts`](../../packages/core/src/delete-env-run-classifier.ts) — classifies the committed delete-workflow run outcome. Azure and GitHub command outcomes remain classified by their shared provider-specific helpers.
 - Azure argv builders in `src/azure-oidc.ts` (`buildFederatedCredentialDeleteArgs`, `buildFederatedCredentialListArgs`, `parseFederatedCredentials`, and friends) are pure functions used by both deletion and rollback rather than re-authored `az` commands. Both flows also use `isAzResourceNotFound`; their surrounding safety proofs and durable recovery remain flow-owned.
 
 #### Shared adapter — packages/adapter-shared (if applicable)
@@ -254,7 +254,7 @@ tests and each changed seam keeps its boundary tests:
   string vs. numeric exit code, and that the env-list cache is invalidated on the
   deleting paths), `environment-deletion.ts` (stage order, fail-closed stop when
   the Radius-environment delete is unconfirmed, app-registration left-in-place
-  step), and `delete-env-run-classifier.ts` (not-found convergence).
+  step), and the core `delete-env-run-classifier.ts` (completed-workflow outcomes).
 - **Boundary tests.** HTTP-integration coverage for the operation status the browser reads during a delete; real-loopback coverage drives the accepted delete through the background runner and observes both shared command shapes, cache invalidation, and the refreshed environment listing. The rollback integration case separately proves its journaled adapter uses the shared GitHub delete argv and invalidates the same cache. The artifact (built-extension) suite stays green after rebuilding `plugins/radius/dist`.
 - **No coverage regression.** Changed production paths target 100% line/branch;
   the repo `coverage-baseline.json` floor must hold.

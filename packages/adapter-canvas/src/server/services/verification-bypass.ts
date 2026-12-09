@@ -1,10 +1,10 @@
 import { WORKFLOW_READ_LIMITS } from "@radius-project/core";
 import { createWorkflowReadBudget } from "@radius-project/adapter-shared";
-import { classifyVerifyFailure } from "../routes/verify-failure-classification.js";
+import { classifyVerifyFailure } from "./verify-failure-classification.js";
 import type {
-  EnvironmentsDependencies,
+  VerificationStatusDependencies,
   EnvironmentRunStep
-} from "../routes/environments-types.js";
+} from "./verification-status-contracts.js";
 import type { WorkflowObservationScope } from "./workflow-observation-scope.js";
 import type { OperationControlResult } from "./operation-control.js";
 
@@ -46,6 +46,19 @@ interface BypassVerificationOperation {
   context?: { githubLogin?: unknown } | null;
 }
 
+export type VerificationBypassDependencies = Pick<
+  VerificationStatusDependencies,
+  | "getOperation"
+  | "hasCompleteVerificationIdentity"
+  | "getSelectedGitHubExecutor"
+  | "getRunDetail"
+  | "fetchRunLog"
+  | "extractGitHubActionsStepLog"
+  | "explainOidcEnterpriseClaim"
+  | "explainNoSubscriptions"
+  | "errorMessage"
+> & { envListCacheDelete(repo: string): void };
+
 export async function verificationBypass(
   input: {
     data: Record<string, unknown>;
@@ -53,19 +66,7 @@ export async function verificationBypass(
     isCurrent(): boolean;
     permissionsOnly?: boolean;
   },
-  dependencies: Pick<
-    EnvironmentsDependencies,
-    | "getOperation"
-    | "hasCompleteVerificationIdentity"
-    | "getSelectedGitHubExecutor"
-    | "getRunDetail"
-    | "fetchRunLog"
-    | "extractGitHubActionsStepLog"
-    | "explainOidcEnterpriseClaim"
-    | "explainNoSubscriptions"
-    | "envListCacheDelete"
-    | "errorMessage"
-  >
+  dependencies: VerificationBypassDependencies
 ): Promise<OperationControlResult> {
   const { data, scope } = input;
   const result = (

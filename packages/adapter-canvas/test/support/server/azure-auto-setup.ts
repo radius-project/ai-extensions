@@ -5,7 +5,7 @@ import type {
   AzureAutoSetupOperation,
   AzureAutoSetupOperationPort,
   AzureAutoSetupTempFilePort
-} from "../../../src/server/routes/azure-auto-setup-types.js";
+} from "../../../src/server/services/azure-auto-setup-types.js";
 import { successfulSelectedGhExecutor } from "./selected-gh.js";
 import { normalizeAzureAppCreateContinuation } from "../../../src/azure-app-create-continuation.js";
 

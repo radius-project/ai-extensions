@@ -297,6 +297,8 @@ Add the deletion tool declarations/handlers and update the source `radius-delete
 
 **Outcome:** Every in-scope capability is exercised without Canvas, and Canvas no longer owns a second implementation of the same decisions.
 
+See the [revision-pinned reuse audit](./2026-09-github-radius-implementation-plan/stage-7-reuse-audit.md) and [workspace-only consumer draft](./2026-09-github-radius-implementation-plan/stage-7-consumer-draft.md) for partial evidence and outstanding closure gates.
+
 Audit imports and the capability inventory, including transitive helper dependencies. Remove residual business logic from routes/tools, remove unused dependencies and forwarders only when their caller inventory is empty, and retain thin Canvas translation/presentation wrappers.
 
 Extend the non-Canvas fixtures introduced in stage 1 across setup, verification, managed `rad` invocation, graph reads/diffs, authoring, deployment/status/repair, inspection, and both deletion flows. Use ordinary tests, not a new conformance framework. Demonstrate the actual environment, deployment, and deletion tool handlers without a Canvas server as well as the library calls with controlled dependencies.

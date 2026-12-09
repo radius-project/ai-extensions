@@ -48,7 +48,7 @@ export default defineConfig({
           functions: 100,
           lines: 100
         },
-        "packages/adapter-canvas/src/server/routes/create-environment-refusals.ts":
+        "packages/adapter-canvas/src/server/services/create-environment-refusals.ts":
           {
             statements: 100,
             branches: 100,

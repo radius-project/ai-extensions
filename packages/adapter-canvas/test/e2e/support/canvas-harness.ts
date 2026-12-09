@@ -1891,11 +1891,24 @@ export class CanvasHarness {
         reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
+      const { createProductionEnvironmentBinding } =
+        await import("../../../src/runtime/production-environment-binding.js");
       let environmentOperationRunner: EnvironmentOperationRunner | undefined;
+      const executionOwner = createEnvironmentExecutionOwner();
+      const environment = createProductionEnvironmentBinding({
+        executionOwner,
+        accountContext,
+        awsEnabled: options.awsEnabled ?? false,
+        invalidateEnvironmentListing: production.invalidateEnvironmentListCache,
+        get environmentOperationRunner() {
+          return environmentOperationRunner;
+        }
+      });
       serverModule = {
         ...production,
         ...production.createProductionCanvasServerRuntime({
-          executionOwner: createEnvironmentExecutionOwner(),
+          executionOwner,
+          environment,
           applicationDeleteRecovery,
           reserveDeploymentMutation,
           accountContext,
@@ -1904,9 +1917,6 @@ export class CanvasHarness {
           serverDependencies: {
             preferredPort: async () => 0,
             prepareIdentity: () => {}
-          },
-          get environmentOperationRunner() {
-            return environmentOperationRunner;
           }
         }),
         deploymentRuntime,

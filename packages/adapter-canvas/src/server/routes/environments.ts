@@ -1,10 +1,8 @@
+import { admitEnvironmentDelete } from "@radius-project/core";
 import { observeVerificationStatus } from "../services/verification-status.js";
 import type { CanvasRequestContext } from "../request-context.js";
 import type { RouteHandlerRegistry } from "../route-table.js";
-import type {
-  EnvironmentActiveDeployment,
-  EnvironmentsDependencies
-} from "./environments-types.js";
+import type { EnvironmentsDependencies } from "./environments-types.js";
 import { verificationBypass } from "../services/verification-bypass.js";
 
 // Setup uses direct services rather than this HTTP family. The five
@@ -115,10 +113,7 @@ export async function handleAppParams(
   }
 }
 
-// Deletes a GitHub environment, failing closed at every rung: bad input → 400;
-// an unconfirmable active-app check → 503 (never delete on an unknown); a
-// still-deployed app → 409 pointing at the app-deletion flow; a delete-command
-// failure → 500. Only a clean pass reaches the cache invalidation and 200.
+// Admit and durably register teardown before handing it to the host scheduler.
 export async function handleDeleteEnvironment(
   context: CanvasRequestContext,
   dependencies: EnvironmentsDependencies
@@ -139,8 +134,19 @@ export async function handleDeleteEnvironment(
       );
       return;
     }
-    const existingDelete = dependencies.activeDeleteOperation(repo, envName);
-    if (existingDelete) {
+    const admission = await admitEnvironmentDelete(
+      { repo, environment: envName, awsEnabled: dependencies.awsEnabled },
+      {
+        activeDeleteOperation: (repo, environment) =>
+          dependencies.activeDeleteOperation(repo, environment),
+        readActiveDeployment: (repo, environment) =>
+          dependencies.resolveEnvDeployment(repo, environment, ""),
+        discoverEnvironmentTarget: (repo, environment) =>
+          dependencies.discoverEnvironmentTarget(repo, environment)
+      }
+    );
+    if (admission.kind === "duplicate") {
+      const existingDelete = admission.operation;
       response.setHeader("Content-Type", "application/json");
       response.writeHead(409);
       response.end(
@@ -153,17 +159,8 @@ export async function handleDeleteEnvironment(
       );
       return;
     }
-    // Guard: an environment must not be deleted while an application is still
-    // deployed to it (its cloud resources would be orphaned). Require the app
-    // deployment to be torn down first and point the client at the app-deletion
-    // flow.
-    let active: EnvironmentActiveDeployment | null = null;
-    try {
-      active = await dependencies.resolveEnvDeployment(repo, envName, "");
-    } catch (e) {
-      // Fail closed: if we can't confirm whether an app is still deployed (e.g.
-      // GitHub is unavailable), do NOT delete — that could orphan the
-      // application's cloud resources.
+    if (admission.kind === "deployment-unreadable") {
+      const e = admission.error;
       dependencies.logError(
         `[radius delete-environment] active-app check failed for ${repo}/${envName}: ${dependencies.errorMessage(
           e
@@ -180,97 +177,68 @@ export async function handleDeleteEnvironment(
       );
       return;
     }
-    if (active) {
-      if (active.identity?.state !== "known") {
-        response.setHeader("Content-Type", "application/json");
-        response.writeHead(active.identity?.readFailed ? 503 : 409);
-        response.end(
-          JSON.stringify({
-            error:
-              active.identity?.reason ||
-              "A deployment exists but its application identity is unavailable. The environment was not deleted.",
-            code: "app-identity-unavailable",
-            environment: envName
-          })
-        );
-        return;
-      }
-      const deleting = active.status === "deleting";
-      const deleteFailed = active.status === "delete-failed";
+    if (admission.kind === "identity-unavailable") {
+      response.setHeader("Content-Type", "application/json");
+      response.writeHead(admission.readFailed ? 503 : 409);
+      response.end(
+        JSON.stringify({
+          error:
+            admission.reason ||
+            "A deployment exists but its application identity is unavailable. The environment was not deleted.",
+          code: "app-identity-unavailable",
+          environment: envName
+        })
+      );
+      return;
+    }
+    if (admission.kind === "app-deployed") {
+      const { app } = admission;
+      const deleting = admission.state === "deleting";
+      const deleteFailed = admission.state === "delete-failed";
       response.setHeader("Content-Type", "application/json");
       response.writeHead(409);
       response.end(
         JSON.stringify({
           error:
             deleting ?
-              `Application "${active.app}" is still being deleted from environment "${envName}". Wait for that to finish before deleting the environment.`
+              `Application "${app}" is still being deleted from environment "${envName}". Wait for that to finish before deleting the environment.`
             : deleteFailed ?
-              `The previous teardown of application "${active.app}" from environment "${envName}" failed. Retry Delete or stop tracking the deployment before deleting the environment.`
-            : `Application "${active.app}" is still deployed to environment "${envName}". Delete the application deployment first, then delete the environment.`,
+              `The previous teardown of application "${app}" from environment "${envName}" failed. Retry Delete or stop tracking the deployment before deleting the environment.`
+            : `Application "${app}" is still deployed to environment "${envName}". Delete the application deployment first, then delete the environment.`,
           code: "app-deployed",
-          app: active.app,
+          app,
           environment: envName,
           redirect:
             deleteFailed ?
               `/?page=deployed&application=${encodeURIComponent(
-                active.app
+                app
               )}&environment=${encodeURIComponent(envName)}`
             : `/?page=deploying&app=${encodeURIComponent(
-                active.app
+                app
               )}&env=${encodeURIComponent(envName)}`
         })
       );
       return;
     }
-    // Deleting an environment is now an async operation (issue #303): it tears
-    // down the Radius environment on the cluster, removes the per-environment
-    // federated credential, deletes the GitHub environment and its dedicated
-    // GHCR state package, and records that the shared app registration remains.
-    // The work runs
-    // in the background under the same OperationRecord + progress-panel model as
-    // environment creation, so the route only starts it and returns 202.
-    let target: {
-      provider: string;
-      clientId: string;
-      tenantId: string;
-      repoId: number;
-      roleArn?: string;
-      trustSubjects?: string[] | null;
-      region?: string;
-      cluster?: string;
-    };
-    try {
-      target = await dependencies.discoverEnvironmentTarget(repo, envName);
-    } catch (e) {
-      // Fail closed: without the provider/identity we cannot clean up the cloud
-      // artifacts, so refuse rather than delete only the GitHub environment and
-      // silently orphan the federated credential.
+    if (admission.kind === "target-unreadable") {
       response.setHeader("Content-Type", "application/json");
       response.writeHead(503);
       response.end(
         JSON.stringify({
           error: `Could not read the configuration for environment "${envName}" (${dependencies.errorMessage(
-            e
+            admission.error
           )}). The environment was not deleted — please try again.`
         })
       );
       return;
     }
-    const provider = target.provider;
-    // Radius deletes Azure-backed environments, and AWS-backed ones while the
-    // developer-only AWS switch is on. Anything else has no delete workflow, so
-    // refuse up front, leaving the environment in place, rather than start an
-    // operation that is guaranteed to fail closed deep in the runner.
-    if (
-      provider !== "azure" &&
-      !(provider === "aws" && dependencies.awsEnabled)
-    ) {
+    if (admission.kind === "provider-unsupported") {
       response.setHeader("Content-Type", "application/json");
       response.writeHead(400);
       response.end(
         JSON.stringify({
           error:
-            provider === "aws" ?
+            admission.provider === "aws" ?
               `Deleting AWS environments isn't supported yet. "${envName}" was not deleted. Remove its resources in AWS and delete the GitHub environment manually.`
             : `Deleting this environment isn't supported: Radius can only delete ${dependencies.awsEnabled ? "Azure- and AWS-backed" : "Azure-backed"} environments today. "${envName}" was not deleted.`,
           code: "provider-unsupported"
@@ -278,7 +246,7 @@ export async function handleDeleteEnvironment(
       );
       return;
     }
-    const clientId = target.clientId;
+    const { provider, target } = admission;
     // An environment is only classified Azure when its canonical
     // AZURE_CLIENT_ID variable is present, and AWS when AWS_ROLE_ARN is, so the
     // identity each cleanup stage targets was readable.
@@ -299,7 +267,7 @@ export async function handleDeleteEnvironment(
       repoId: target.repoId,
       environment: envName,
       provider,
-      clientId,
+      clientId: target.clientId,
       tenantId: target.tenantId,
       ...(includeAwsCleanup ?
         {

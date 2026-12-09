@@ -1056,7 +1056,7 @@ describe("setupAwsDeployIdentity failure paths", () => {
       expect(message).toContain(
         "10,240-character inline-policy limit, which cannot be raised"
       );
-      expect(message).toContain("about 15 environments");
+      expect(message).toContain("about 14 environments");
       expect(message).toContain("Maximum policy size of 10240 bytes exceeded");
       expect(message).toContain(
         "Delete an unused environment or choose another role."

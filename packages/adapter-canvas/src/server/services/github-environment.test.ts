@@ -1204,6 +1204,19 @@ describe("deleteGitHubEnvironmentIdempotent", () => {
     expect(invalidated).toEqual([]);
   });
 
+  it.each([{ code: 0, stdout: "", timedOut: true }, { code: 0 }])(
+    "does not treat a 404 as absence with incomplete listing output: %j",
+    async (listing) => {
+      const { ports, invalidated } = deletePorts(
+        deleteThenList({ code: 1, stderr: "gh: HTTP 404 Not Found" }, listing)
+      );
+      await expect(
+        deleteGitHubEnvironmentIdempotent("octo/app", "dev", ports)
+      ).resolves.toMatchObject({ outcome: "failed" });
+      expect(invalidated).toEqual([]);
+    }
+  );
+
   it("falls back to a default detail when a 404 listing is unreadable without stderr", async () => {
     const { ports, invalidated } = deletePorts(
       deleteThenList({ code: 1, stderr: "gh: HTTP 404 Not Found" }, { code: 1 })
