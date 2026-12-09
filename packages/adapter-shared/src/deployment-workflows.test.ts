@@ -167,6 +167,15 @@ describe("deployment workflow production bindings", () => {
       error: "must not run teardown"
     },
     {
+      name: "teardown gated only on control-plane setup",
+      path: ["jobs", "run", "steps", 3],
+      value: {
+        uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
+        if: "${{ always() && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
+      },
+      error: "must not run teardown"
+    },
+    {
       name: "missing Radius model-aware command runner",
       path: ["jobs", "run", "steps", 2, "uses"],
       value: "another/action@fixture",
@@ -195,6 +204,32 @@ describe("deployment workflow production bindings", () => {
       ).rejects.toThrow(error);
     }
   );
+
+  it.each([
+    "${{ always() && steps.identity.outcome == 'success' }}",
+    "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
+  ])("accepts teardown gated on the identity preflight: %s", async (gate) => {
+    const h = fixture();
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+    const source = h.files.get(key);
+    if (!source) throw new Error("Missing fixture workflow");
+    const document = parseDocument(source);
+    document.setIn(["jobs", "run", "steps", 3], {
+      uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
+      if: gate
+    });
+    h.files.set(key, document.toString());
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic")
+    ).resolves.toBeUndefined();
+  });
 
   it.each(
     [

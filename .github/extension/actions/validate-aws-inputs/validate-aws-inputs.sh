@@ -10,11 +10,16 @@
 #   RADIUS_SUBNET_IDS     checked when REQUIRE_SUBNET_IDS is "true"
 #   AWS_APP_BOUNDARY_ARN  checked when REQUIRE_APP_BOUNDARY_ARN is "true";
 #                         needs GITHUB_REPOSITORY_ID
+#   RECIPE_PACK_URL, RECIPE_PACK_REF  checked when REQUIRE_RECIPE_PACK is "true"
+#   RAD_COMMANDS          checked when set
+#   RADIUS_DEPLOY_PARAMS  checked when set; a secret, so never printed
 
 set -euo pipefail
 
 # shellcheck source=.github/extension/scripts/workflow-annotation.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/workflow-annotation.sh"
+# shellcheck source=.github/extension/actions/run-rad-commands/allowed-commands.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../run-rad-commands/allowed-commands.sh"
 
 readonly FIX="Rerun environment setup to record it again, or correct it in \
 this GitHub environment's variables."
@@ -25,6 +30,9 @@ readonly CLUSTER_PATTERN='^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$'
 readonly SUBNETS_PATTERN='^subnet-[0-9a-f]+(,subnet-[0-9a-f]+)*$'
 readonly ROLE_PATTERN='^arn:aws(-cn|-us-gov)?:iam::([0-9]{12}):role/[A-Za-z0-9+=,.@_/-]+$'
 readonly NAME_CHARS='[A-Za-z0-9+=,.@_-]+'
+readonly COMMANDS_FIX="Pass one rad command, such as 'deploy app.bicep', or \
+one JSON array of them, in the rad_commands input or the RADIUS_RAD_COMMANDS \
+variable."
 
 problems=0
 
@@ -32,6 +40,12 @@ invalid() {
     local variable="$1" message="$2"
     annotate error AWS_INPUT_INVALID "${variable} is not valid" \
         "${message} ${FIX}"
+    problems=$((problems + 1))
+}
+
+# A problem with a fix of its own, rather than the environment variables' FIX.
+problem() {
+    annotate error "$1" "$2" "$3"
     problems=$((problems + 1))
 }
 
@@ -134,10 +148,74 @@ boundaries in AWS account ${AWS_ACCOUNT_ID}."
     fi
 }
 
+check_recipe_pack() {
+    if ! [[ "${RECIPE_PACK_REF:-}" =~ ^[0-9a-f]{40}$ ]] ||
+        [[ "${RECIPE_PACK_URL:-}" != *"/${RECIPE_PACK_REF:-}/"* ]]; then
+        problem RECIPE_PACK_INVALID "RECIPE_PACK_REF is not valid" \
+            "RECIPE_PACK_REF is '${RECIPE_PACK_REF:-}', but it must be the \
+40-character commit that RECIPE_PACK_URL ('${RECIPE_PACK_URL:-}') reads the \
+aws-eks recipe pack from, because the pack's recipes are tagged with that \
+commit. Update the Radius extension and deploy again so it commits its \
+current workflows."
+    fi
+}
+
+# Reads the override the way run-rad-commands does: one JSON array is a list
+# of commands, one per line of its entries, and text that isn't JSON is one
+# command. A stream of JSON values would run every value's commands, so it is
+# refused. Command text is not printed, because it can carry parameters.
+check_rad_commands() {
+    local commands_text="${RAD_COMMANDS:-}" shape command reason=""
+    local -a commands=()
+    [[ -n "${commands_text//[[:space:]]/}" ]] || return 0
+    if shape="$(printf '%s' "${commands_text}" | jq -sr '
+        if length != 1 then "values"
+        elif (.[0] | type) != "array" then "not-array"
+        elif any(.[0][]; type != "string") then "not-strings"
+        else "array" end' 2>/dev/null)"; then
+        case "${shape}" in
+            values) reason="is more than one JSON value" ;;
+            not-array) reason="is JSON but not an array" ;;
+            not-strings) reason="is a JSON array with an entry that is not \
+a string" ;;
+            *) mapfile -t commands < <(jq -r '.[]' <<<"${commands_text}") ;;
+        esac
+    else
+        commands=("${commands_text}")
+    fi
+    for command in "${commands[@]}"; do
+        if [[ -n "${command//[[:space:]]/}" ]] && ! is_allowed "${command}"; then
+            reason="has a command that does not start with an allowed rad \
+command (${ALLOWED_VERBS// /, })"
+            break
+        fi
+    done
+    if [[ -n "${reason}" ]]; then
+        problem RAD_COMMANDS_INVALID "rad_commands is not valid" \
+            "rad_commands ${reason}. ${COMMANDS_FIX}"
+    fi
+}
+
+# jq's errors quote the input, so they are discarded to keep the secret out of
+# the log.
+check_deploy_params() {
+    local params="${RADIUS_DEPLOY_PARAMS:-}"
+    [[ -n "${params//[[:space:]]/}" ]] || return 0
+    if ! printf '%s' "${params}" |
+        jq -se 'length == 1 and (.[0] | type == "object")' \
+            >/dev/null 2>&1; then
+        problem DEPLOY_PARAMS_INVALID "RADIUS_DEPLOY_PARAMS is not valid" \
+            "RADIUS_DEPLOY_PARAMS is not exactly one JSON object. Set this \
+GitHub environment secret to one object such as {\"name\": \"value\"}, or \
+delete it."
+    fi
+}
+
 main() {
     local account_valid=false
     require_flag REQUIRE_SUBNET_IDS "${REQUIRE_SUBNET_IDS:-false}"
     require_flag REQUIRE_APP_BOUNDARY_ARN "${REQUIRE_APP_BOUNDARY_ARN:-false}"
+    require_flag REQUIRE_RECIPE_PACK "${REQUIRE_RECIPE_PACK:-false}"
     if check_account; then
         account_valid=true
     fi
@@ -154,6 +232,11 @@ main() {
         fi
         check_boundary "${account_valid}"
     fi
+    if [[ "${REQUIRE_RECIPE_PACK:-false}" == true ]]; then
+        check_recipe_pack
+    fi
+    check_rad_commands
+    check_deploy_params
     if ((problems > 0)); then
         echo "Found ${problems} invalid AWS setting(s). Nothing was changed." >&2
         exit 1

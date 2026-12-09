@@ -41,6 +41,14 @@ export interface DeploymentWorkflowPorts extends DeploymentTemplatePorts {
   reportDiagnostic(message: string): void;
 }
 
+// Teardown runs only after the identity preflight passed. The AWS workflow
+// also skips it when its own preflight stopped the run before the control
+// plane started.
+const TEARDOWN_CONDITIONS = new Set([
+  "${{ always() && steps.identity.outcome == 'success' }}",
+  "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
+]);
+
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -161,7 +169,7 @@ export function createDeploymentWorkflows(
           if (
             typeof step.uses === "string" &&
             step.uses.includes("/actions/teardown@") &&
-            step.if !== "${{ always() && steps.identity.outcome == 'success' }}"
+            !TEARDOWN_CONDITIONS.has(String(step.if))
           )
             throw new Error(
               `${file} must not run teardown after identity preflight refuses.`

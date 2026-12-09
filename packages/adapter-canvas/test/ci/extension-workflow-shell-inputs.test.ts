@@ -53,14 +53,10 @@ const EXTENSION_DIRECTORY = path.resolve(
 // is a deliberate, reviewable act: the entry says the vulnerability is present
 // and accepted for now, rather than letting it pass unnoticed.
 //
-// The AWS provider workflows carry the same pattern the Azure ones just shed.
-// They are a separate change because the fix cannot be verified from this
-// repository, and doing both at once would put two unverifiable rewrites in one
-// diff.
-const KNOWN_UNHARDENED = new Set([
-  "delete-aws.yml",
-  "run-rad-commands-aws.yml"
-]);
+// The AWS application delete workflow carries the same pattern the Azure ones
+// and the AWS deploy workflow shed. It is a separate change because the fix
+// cannot be verified from this repository.
+const KNOWN_UNHARDENED = new Set(["delete-aws.yml"]);
 
 interface Step {
   readonly name?: string;

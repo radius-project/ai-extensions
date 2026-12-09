@@ -134,6 +134,56 @@ fi
 grep -q "is 'x%0A::warning::injected %250A'" "${OUTPUT}" ||
     fail "value was not escaped"
 
+readonly PACK_REF=0123456789abcdef0123456789abcdef01234567
+readonly PACK_URL="https://raw.githubusercontent.com/radius-project/\
+resource-types-contrib/${PACK_REF}/recipe-packs/aws-eks/aws-eks.bicep"
+expect_pass REQUIRE_RECIPE_PACK=true RECIPE_PACK_URL="${PACK_URL}" \
+    RECIPE_PACK_REF="${PACK_REF}"
+expect_pass RECIPE_PACK_URL= RECIPE_PACK_REF=
+for ref in "" main "${PACK_REF:1}" "${PACK_REF^^}" \
+    fedcba9876543210fedcba9876543210fedcba98 "{{AWS_EKS_RECIPE_PACK_REF}}"; do
+    expect_error RECIPE_PACK_INVALID RECIPE_PACK_REF REQUIRE_RECIPE_PACK=true \
+        RECIPE_PACK_URL="${PACK_URL}" RECIPE_PACK_REF="${ref}"
+done
+expect_error RECIPE_PACK_INVALID RECIPE_PACK_REF REQUIRE_RECIPE_PACK=true \
+    RECIPE_PACK_URL= RECIPE_PACK_REF="${PACK_REF}"
+
+# Commands run-rad-commands accepts today still pass.
+expect_pass RAD_COMMANDS=
+expect_pass "RAD_COMMANDS= "
+expect_pass "RAD_COMMANDS=deploy .radius/app.bicep --environment dev"
+expect_pass 'RAD_COMMANDS=["deploy app.bicep","app graph app -o json"]'
+expect_pass 'RAD_COMMANDS=[]'
+expect_pass 'RAD_COMMANDS=["", "  ", "version"]'
+expect_pass $'RAD_COMMANDS= [ "app list" ]\n'
+for commands in '[] ["deploy app.bicep"]' '["deploy app.bicep"]["version"]' \
+    '"deploy app.bicep"' '{"deploy": "app.bicep"}' 42 \
+    '["deploy app.bicep", 1]' '[["deploy app.bicep"]]' \
+    'install kubernetes' ' deploy app.bicep' '["deploy app.bicep","upgrade"]' \
+    '["deploy app.bicep"' $'["version","deploy a.bicep\\nworkspace create"]'; do
+    expect_error RAD_COMMANDS_INVALID rad_commands "RAD_COMMANDS=${commands}"
+done
+# The command text can carry parameters, so it is not printed.
+status="$(run 'RAD_COMMANDS=["deploy a.bicep --parameters pw=hunter2","hunter2"]')"
+[[ "${status}" == 1 ]] || fail "expected a disallowed command to fail"
+if grep -q hunter2 "${OUTPUT}"; then
+    fail "rad_commands text was printed"
+fi
+
+expect_pass RADIUS_DEPLOY_PARAMS=
+expect_pass $'RADIUS_DEPLOY_PARAMS= \n'
+expect_pass 'RADIUS_DEPLOY_PARAMS={}'
+expect_pass 'RADIUS_DEPLOY_PARAMS={"password": "p@ss", "count": 2}'
+for params in '{"password": "s3cr3t-value"' \
+    '{"password": "s3cr3t-value"} {}' '[{"password": "s3cr3t-value"}]' \
+    '"s3cr3t-value"' 's3cr3t-value' 'null'; do
+    expect_error DEPLOY_PARAMS_INVALID RADIUS_DEPLOY_PARAMS \
+        "RADIUS_DEPLOY_PARAMS=${params}"
+    if grep -q s3cr3t "${OUTPUT}"; then
+        fail "RADIUS_DEPLOY_PARAMS was printed for ${params}"
+    fi
+done
+
 status="$(run REQUIRE_SUBNET_IDS=yes)"
 [[ "${status}" == 2 ]] || fail "expected a bad flag to stop the script"
 grep -q "REQUIRE_SUBNET_IDS must be 'true' or 'false', got 'yes'." \

@@ -77,7 +77,9 @@ jobs:
       RADIUS_STATE_REGISTRY: ${{ vars.RADIUS_STATE_REGISTRY }}
       RADIUS_STATE_ARCHIVE: ${{ vars.RADIUS_STATE_ARCHIVE }}
       RADIUS_GRAPH_REGISTRY: ${{ vars.RADIUS_GRAPH_REGISTRY }}
-      RADIUS_TARGET_KUBECONFIG: ${{ vars.AWS_EKS_CLUSTER_NAME != '' && format('{0}/.radius-target-kubeconfig', github.workspace) || '' }}
+      # Every AWS deploy targets the environment's EKS cluster; there is no
+      # fallback to the runner's control-plane cluster.
+      RADIUS_TARGET_KUBECONFIG: ${{ github.workspace }}/.radius-target-kubeconfig
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,36 +93,55 @@ jobs:
           environment: ${{ inputs.environment }}
           rad-commands: ${{ inputs.rad_commands || vars.RADIUS_RAD_COMMANDS }}
 
+      # The checks up to "Set up control plane" only read. They run before
+      # Radius starts or restores state, so a bad target, input, or permission
+      # fails before anything changes.
+      - name: Check AWS deployment inputs
+        timeout-minutes: 1
+        uses: radius-project/ai-extensions/.github/extension/actions/validate-aws-inputs@{{RADIUS_REF}}
+        with:
+          role-arn: ${{ vars.AWS_ROLE_ARN }}
+          account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+          require-subnet-ids: "true"
+          app-boundary-arn: ${{ vars.AWS_APP_BOUNDARY_ARN }}
+          require-app-boundary-arn: "true"
+          # The same pinned pack the provider setup step downloads.
+          recipe-pack-url: '{{AWS_EKS_RECIPE_PACK_URL}}'
+          recipe-pack-ref: '{{AWS_EKS_RECIPE_PACK_REF}}'
+          require-recipe-pack: "true"
+          rad-commands: ${{ inputs.rad_commands || vars.RADIUS_RAD_COMMANDS }}
+          deploy-params: ${{ secrets.RADIUS_DEPLOY_PARAMS }}
+
       - name: Configure AWS Credentials (OIDC)
-        if: ${{ vars.AWS_ROLE_ARN != '' }}
+        timeout-minutes: 3
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Check the deploy role's AWS account
-        # Radius makes every AWS call with this role and reads only the region
-        # from the environment, so a role in another account would act there
-        # while Radius records the resources under AWS_ACCOUNT_ID.
-        if: ${{ vars.AWS_ROLE_ARN != '' }}
-        env:
-          ENVIRONMENT_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
-        run: |
-          if ! [[ "$ENVIRONMENT_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
-            echo "::error::AWS_ACCOUNT_ID is not a 12-digit AWS account ID. Set it in this GitHub environment's variables to the account of AWS_ROLE_ARN."
-            exit 1
-          fi
-          # No pipe, so under bash -e a failed call fails this assignment and the step.
-          ROLE_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          if ! [[ "$ROLE_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
-            echo "::error::aws sts get-caller-identity returned no account for AWS_ROLE_ARN."
-            exit 1
-          fi
-          if [ "$ROLE_ACCOUNT_ID" != "$ENVIRONMENT_ACCOUNT_ID" ]; then
-            echo "::error::AWS_ROLE_ARN is in AWS account $ROLE_ACCOUNT_ID, but AWS_ACCOUNT_ID is $ENVIRONMENT_ACCOUNT_ID. Fix AWS_ROLE_ARN or AWS_ACCOUNT_ID in this GitHub environment's variables so both name the same account."
-            exit 1
-          fi
-          echo "AWS_ROLE_ARN is in AWS account $ROLE_ACCOUNT_ID, matching AWS_ACCOUNT_ID."
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-account-check@{{RADIUS_REF}}
+        with:
+          account-id: ${{ vars.AWS_ACCOUNT_ID }}
+
+      - name: Verify AWS subnets
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-subnet-check@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+
+      - name: Verify EKS Access
+        timeout-minutes: 4
+        uses: radius-project/ai-extensions/.github/extension/actions/eks-preflight@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
 
       - name: Log in to GHCR for the state archive
         # The OCI-backed Radius state archive authenticates to GHCR using the
@@ -137,20 +158,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Get target cluster kubeconfig
-        run: |
-          if [ -z "$RADIUS_TARGET_KUBECONFIG" ]; then
-            echo "No external EKS cluster configured; using the control-plane cluster."
-            exit 0
-          fi
-          mkdir -p "$(dirname "$RADIUS_TARGET_KUBECONFIG")"
+      # Teardown pushes the state with rad shutdown after the deploy changed
+      # resources, so a token that can't push must fail here instead.
+      - name: Verify GHCR package push permission
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}
+        with:
+          state-registry: ${{ vars.RADIUS_STATE_REGISTRY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Connect to EKS cluster
-        if: ${{ vars.AWS_EKS_CLUSTER_NAME != '' }}
+        env:
+          CLUSTER: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          REGION: ${{ vars.AWS_REGION }}
         run: |
-          CLUSTER="${{ vars.AWS_EKS_CLUSTER_NAME }}"
-          REGION="${{ vars.AWS_REGION }}"
           TARGET="$RADIUS_TARGET_KUBECONFIG"
+          mkdir -p "$(dirname "$TARGET")"
 
           # Build a static kubeconfig with a bearer token instead of exec-based auth.
           # The exec-based config requires aws CLI inside the container, which Radius
@@ -160,12 +183,13 @@ jobs:
           TOKEN=$(aws eks get-token --cluster-name "$CLUSTER" --region "$REGION" --output json | jq -er '.status.token | strings | select(length > 0)')
           printf 'apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: %s\n    server: %s\n  name: eks\ncontexts:\n- context:\n    cluster: eks\n    user: eks-user\n  name: eks\ncurrent-context: eks\nkind: Config\nusers:\n- name: eks-user\n  user:\n    token: %s\n' "$CA_DATA" "$ENDPOINT" "$TOKEN" > "$TARGET"
           echo "EKS kubeconfig saved with static token"
-          if ! kubectl --kubeconfig "$TARGET" cluster-info; then
+          if ! kubectl --kubeconfig "$TARGET" cluster-info --request-timeout=10s; then
             echo "::error::Could not access EKS. Check runner reachability and rerun environment setup to grant the deployment role cluster access."
             exit 1
           fi
 
       - name: Set up control plane
+        id: setup-control-plane
         uses: radius-project/ai-extensions/.github/extension/actions/setup-control-plane@{{RADIUS_REF}}
         # AWS-only default: Radius edge at a pinned installer and catalog commit,
         # because no Radius release yet has the fix that keeps request secrets out
@@ -187,72 +211,74 @@ jobs:
 
       - name: Project cloud OIDC tokens into Radius pods
         run: |
-          # Mint GitHub OIDC tokens and mount them where Radius expects them.
-          # GitHub Actions is already a trusted OIDC issuer for both AWS and Azure
-          # (via the CloudFormation template / AAD federated credential), so no
-          # custom issuer setup is needed.
-
-          if [ -n "${{ vars.AWS_ROLE_ARN }}" ]; then
-            echo "Projecting AWS OIDC token..."
-            AWS_TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-              "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r '.value')
-            kubectl create secret generic aws-oidc-token -n radius-system \
-              --from-literal=token="$AWS_TOKEN" --dry-run=client -o yaml | kubectl apply -f -
+          # Mint a GitHub OIDC token and mount it where Radius expects it.
+          # GitHub Actions is already a trusted OIDC issuer for AWS (via the
+          # CloudFormation template), so no custom issuer setup is needed.
+          echo "Projecting AWS OIDC token..."
+          # Assigned on its own, so under bash -e a failed request stops the step
+          # instead of storing an empty or "null" token that fails later as a
+          # vague AWS error.
+          OIDC_RESPONSE=$(curl -fsS --connect-timeout 10 --max-time 30 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          if ! AWS_TOKEN=$(jq -er '.value | strings | select(length > 0)' <<<"$OIDC_RESPONSE"); then
+            echo "::error::GitHub returned no OIDC token for the sts.amazonaws.com audience. Rerun the workflow."
+            exit 1
           fi
+          kubectl create secret generic aws-oidc-token -n radius-system \
+            --from-literal=token="$AWS_TOKEN" --dry-run=client -o yaml | kubectl apply -f -
 
-          # Mount the projected token at the fixed paths Radius reads from. The
-          # cloud identity selectors (AWS role ARN, Azure client/tenant id) are NOT
-          # set as SDK-native env vars here -- they come from the UCP credential
-          # registered later via `rad credential register`. We only project the raw
-          # token file that the credential needs for the federated token exchange.
+          # Mount the projected token at the fixed path Radius reads from. The
+          # AWS role ARN is NOT set as an SDK-native env var here -- it comes from
+          # the UCP credential registered later via `rad credential register`. We
+          # only project the raw token file that the credential needs for the
+          # federated token exchange.
 
           # AWS IRSA: the UCP AWS proxy (ucp) and the Terraform AWS provider
           # (dynamic-rp) both read the token from the hard-coded path
-          # /var/run/secrets/eks.amazonaws.com/serviceaccount/token.
-          if [ -n "${{ vars.AWS_ROLE_ARN }}" ]; then
-            AWS_PATCH='[
-              {"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"aws-oidc-token","secret":{"secretName":"aws-oidc-token"}}},
-              {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts/-","value":{"name":"aws-oidc-token","mountPath":"/var/run/secrets/eks.amazonaws.com/serviceaccount","readOnly":true}}
-            ]'
-            for deploy in applications-rp dynamic-rp ucp; do
-              kubectl patch deployment $deploy -n radius-system --type=json -p="$AWS_PATCH" 2>/dev/null || true
-            done
-          fi
+          # /var/run/secrets/eks.amazonaws.com/serviceaccount/token. The control
+          # plane is new in every run and its chart leaves IRSA off, so the
+          # mount is added exactly once and a failed patch is a real error.
+          AWS_PATCH='[
+            {"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"aws-oidc-token","secret":{"secretName":"aws-oidc-token"}}},
+            {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts/-","value":{"name":"aws-oidc-token","mountPath":"/var/run/secrets/eks.amazonaws.com/serviceaccount","readOnly":true}}
+          ]'
+          for deploy in applications-rp dynamic-rp ucp; do
+            kubectl patch deployment "$deploy" -n radius-system --type=json -p="$AWS_PATCH"
+          done
 
-          # Wait for any patched deployments to roll out.
+          # Wait for the patched deployments to roll out. A pod that never becomes
+          # ready fails here rather than as an AWS error during the deploy.
           for deploy in applications-rp dynamic-rp bicep-de ucp; do
-            kubectl rollout status deployment/$deploy -n radius-system --timeout=300s || true
+            kubectl rollout status deployment/$deploy -n radius-system --timeout=300s
           done
           echo "✅ Cloud OIDC tokens projected into Radius pods."
 
       - name: Refresh external deployment target credentials
+        env:
+          CLUSTER: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          REGION: ${{ vars.AWS_REGION }}
         run: |
           TARGET_KUBECONFIG="$RADIUS_TARGET_KUBECONFIG"
 
           if [ ! -f "$TARGET_KUBECONFIG" ]; then
-            echo "No target kubeconfig found, resources will deploy to k3d cluster"
-            exit 0
+            echo "::error::No EKS kubeconfig at RADIUS_TARGET_KUBECONFIG. The Connect to EKS cluster step writes it, and Radius must not deploy to the runner's cluster instead."
+            exit 1
           fi
 
           # Refresh the EKS token right before deploy (EKS tokens are short-lived
           # and the one minted earlier may have expired during install).
-          SECRET_FILES=(--from-file=kubeconfig="$TARGET_KUBECONFIG")
-          if [ -n "${{ vars.AWS_ROLE_ARN }}" ] && [ -n "${{ vars.AWS_EKS_CLUSTER_NAME }}" ]; then
-            echo "Generating fresh EKS token..."
-            CLUSTER="${{ vars.AWS_EKS_CLUSTER_NAME }}"
-            REGION="${{ vars.AWS_REGION }}"
-            ENDPOINT=$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" --query 'cluster.endpoint' --output text)
-            CA_DATA=$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" --query 'cluster.certificateAuthority.data' --output text)
-            TOKEN=$(aws eks get-token --cluster-name "$CLUSTER" --region "$REGION" --output json | jq -er '.status.token | strings | select(length > 0)')
-            # tokenFile is where the pods see this Secret's token key. The run
-            # action's token refresher keeps both the key and the inline token
-            # current: the Go clients re-read tokenFile, and the Deployment Engine
-            # re-reads the kubeconfig.
-            printf 'apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: %s\n    server: %s\n  name: eks\ncontexts:\n- context:\n    cluster: eks\n    user: eks-user\n  name: eks\ncurrent-context: eks\nkind: Config\nusers:\n- name: eks-user\n  user:\n    token: %s\n    tokenFile: /etc/radius/target-kubeconfig/token\n' "$CA_DATA" "$ENDPOINT" "$TOKEN" > "$TARGET_KUBECONFIG"
-            TOKEN_FILE=$(mktemp "$RUNNER_TEMP/eks-token.XXXXXX")
-            printf '%s' "$TOKEN" > "$TOKEN_FILE"
-            SECRET_FILES+=(--from-file=token="$TOKEN_FILE")
-          fi
+          echo "Generating fresh EKS token..."
+          ENDPOINT=$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" --query 'cluster.endpoint' --output text)
+          CA_DATA=$(aws eks describe-cluster --name "$CLUSTER" --region "$REGION" --query 'cluster.certificateAuthority.data' --output text)
+          TOKEN=$(aws eks get-token --cluster-name "$CLUSTER" --region "$REGION" --output json | jq -er '.status.token | strings | select(length > 0)')
+          # tokenFile is where the pods see this Secret's token key. The run
+          # action's token refresher keeps both the key and the inline token
+          # current: the Go clients re-read tokenFile, and the Deployment Engine
+          # re-reads the kubeconfig.
+          printf 'apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: %s\n    server: %s\n  name: eks\ncontexts:\n- context:\n    cluster: eks\n    user: eks-user\n  name: eks\ncurrent-context: eks\nkind: Config\nusers:\n- name: eks-user\n  user:\n    token: %s\n    tokenFile: /etc/radius/target-kubeconfig/token\n' "$CA_DATA" "$ENDPOINT" "$TOKEN" > "$TARGET_KUBECONFIG"
+          TOKEN_FILE=$(mktemp "$RUNNER_TEMP/eks-token.XXXXXX")
+          printf '%s' "$TOKEN" > "$TOKEN_FILE"
 
           # Update the secret the chart mounted at install with the refreshed
           # kubeconfig, then restart the recipe-executing pods so they re-read it.
@@ -264,8 +290,9 @@ jobs:
           # provider). The Terraform state backend deliberately stays on the
           # control-plane cluster, so no backend override is needed here.
           kubectl create secret generic target-kubeconfig --namespace radius-system \
-            "${SECRET_FILES[@]}" --dry-run=client -o yaml | kubectl apply -f -
-          rm -f "${TOKEN_FILE:-}"
+            --from-file=kubeconfig="$TARGET_KUBECONFIG" --from-file=token="$TOKEN_FILE" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          rm -f "$TOKEN_FILE"
           for deploy in applications-rp dynamic-rp bicep-de; do
             kubectl rollout restart deployment/$deploy -n radius-system
           done
@@ -284,17 +311,17 @@ jobs:
           aws-fingerprint-key: "true"
 
       - name: Register cloud credentials with Radius
+        env:
+          DEPLOY_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
         run: |
           # Register the cloud identity with Radius using its UCP credential model.
-          # Radius stores only the identity selector (AWS role ARN / Azure client +
-          # tenant id); the short-lived token is read at runtime from the GitHub
-          # OIDC token file projected into the pods in the earlier step. This keeps
-          # the credential visible to `rad credential show`, rotatable, and usable
-          # by both the Bicep and Terraform code paths.
-          if [ -n "${{ vars.AWS_ROLE_ARN }}" ]; then
-            echo "Registering AWS IRSA credential..."
-            rad credential register aws irsa --iam-role "${{ vars.AWS_ROLE_ARN }}"
-          fi
+          # Radius stores only the identity selector (the AWS role ARN); the
+          # short-lived token is read at runtime from the GitHub OIDC token file
+          # projected into the pods in the earlier step. This keeps the credential
+          # visible to `rad credential show`, rotatable, and usable by both the
+          # Bicep and Terraform code paths.
+          echo "Registering AWS IRSA credential..."
+          rad credential register aws irsa --iam-role "$DEPLOY_ROLE_ARN"
           echo "✅ Cloud credentials registered with Radius."
 
       - name: Create Radius environment and deploy provider recipe pack
@@ -323,39 +350,9 @@ jobs:
           source "$RADIUS_CONTRIB_CATALOG_HELPER"
           NAMESPACE="$KUBERNETES_NAMESPACE"
 
-          # These values are written into Bicep below, so refuse anything that is
-          # not the shape the environment setup records.
-          if ! [[ "$AWS_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
-            echo "ERROR: AWS_ACCOUNT_ID must be a 12-digit AWS account ID." >&2
-            exit 1
-          fi
-          if ! [[ "$AWS_REGION" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]$ ]]; then
-            echo "ERROR: AWS_REGION must be an AWS region such as us-west-2." >&2
-            exit 1
-          fi
-          if ! [[ "$AWS_EKS_CLUSTER_NAME" =~ ^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$ ]]; then
-            echo "ERROR: AWS_EKS_CLUSTER_NAME must be an EKS cluster name." >&2
-            exit 1
-          fi
-          # Environment setup records the subnets as a comma-separated list. The
-          # pack accepts that or a JSON array string; pass the list on.
-          if ! [[ "$RADIUS_SUBNET_IDS" =~ ^subnet-[0-9a-f]+(,subnet-[0-9a-f]+)*$ ]]; then
-            echo "ERROR: RADIUS_SUBNET_IDS must be a comma-separated list of subnet IDs." >&2
-            exit 1
-          fi
-          # Environment setup creates this permissions boundary for the IAM roles
-          # the containers Recipe creates. The deploy role may create roles only
-          # with this repository's boundaries, so refuse any other ARN up front.
-          if ! [[ "$AWS_APP_BOUNDARY_ARN" =~ ^arn:aws:iam::${AWS_ACCOUNT_ID}:policy/radius/apps/${GITHUB_REPOSITORY_ID}/[A-Za-z0-9+=,.@_-]+/radius-app-boundary-${GITHUB_REPOSITORY_ID}-[A-Za-z0-9+=,.@_-]+$ ]]; then
-            echo "ERROR: AWS_APP_BOUNDARY_ARN must be one of this repository's permissions boundaries in AWS account ${AWS_ACCOUNT_ID}. Set up the environment again to record it." >&2
-            exit 1
-          fi
-          # The aws-eks recipes are tagged with the contrib commit that published
-          # them, so the pack and its recipes must come from the same commit.
-          if ! [[ "$RECIPE_PACK_REF" =~ ^[0-9a-f]{40}$ ]] || [[ "$RECIPE_PACK_URL" != *"/${RECIPE_PACK_REF}/"* ]]; then
-            echo "ERROR: RECIPE_PACK_REF must be the 40-character commit RECIPE_PACK_URL reads the pack from." >&2
-            exit 1
-          fi
+          # Check AWS deployment inputs refused any of these values that is not
+          # the shape environment setup records, before anything changed. They
+          # are written into Bicep below.
 
           # Registry and credentials for the Radius.Compute/containerImages recipe.
           # The recipe builds images with the in-pod BuildKit and pushes them to
@@ -501,16 +498,19 @@ jobs:
       # Publish status on failure too: an empty Deployed tab is least helpful
       # exactly when a deploy failed and the user is trying to see which
       # resource broke. `!cancelled()` covers success and failure but skips
-      # cancellation, where the control plane is already being torn down.
+      # cancellation, where the control plane is already being torn down. A run
+      # that stopped before the control plane was up has nothing to publish.
       - name: Publish deployed graph and status
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.setup-control-plane.outcome == 'success' }}
         uses: radius-project/ai-extensions/.github/extension/actions/publish-deploy-status@{{RADIUS_REF}}
         with:
           environment: ${{ inputs.environment }}
           app-file: ${{ env.APP_FILE }}
 
+      # Teardown deletes the k3d cluster even when its setup failed part way,
+      # but has nothing to do when a preflight check stopped the run first.
       - name: Teardown
-        if: ${{ always() && steps.identity.outcome == 'success' }}
+        if: ${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}
         uses: radius-project/ai-extensions/.github/extension/actions/teardown@{{RADIUS_REF}}
         with:
           state-restored: ${{ steps.restore-state.outputs.state-restored }}

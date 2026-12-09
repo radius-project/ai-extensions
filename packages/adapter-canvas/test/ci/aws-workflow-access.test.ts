@@ -39,9 +39,21 @@ async function connectionScript(file: string): Promise<string> {
         step.name === "Connect to EKS cluster" &&
         typeof step.run === "string"
       ) {
-        return step.run
-          .replaceAll("${{ vars.AWS_EKS_CLUSTER_NAME }}", "test-cluster")
-          .replaceAll("${{ vars.AWS_REGION }}", "us-east-2");
+        // GitHub fills each expression, whether the step reads it from `env:`
+        // or from its script.
+        const fill = (text: string) =>
+          text
+            .replaceAll("${{ vars.AWS_EKS_CLUSTER_NAME }}", "test-cluster")
+            .replaceAll("${{ vars.AWS_REGION }}", "us-east-2");
+        const env =
+          "env" in step && typeof step.env === "object" && step.env !== null ?
+            Object.entries(step.env)
+          : [];
+        const exports = env.map(
+          ([name, value]) =>
+            `export ${name}='${fill(String(value)).replaceAll("'", "'\\''")}'\n`
+        );
+        return exports.join("") + fill(step.run);
       }
     }
   }
@@ -100,6 +112,9 @@ if (tool === "aws" && args[0] === "eks" && args[1] === "describe-cluster") {
           expect(result.error).toBeUndefined();
           expect(result.status).toBe(scenario === "ready" ? 0 : 1);
           const calls = await readFile(log, "utf8");
+          expect(calls).toContain(
+            '"--name","test-cluster","--region","us-east-2"'
+          );
           expect(calls).not.toMatch(
             /create-access-entry|associate-access-policy|update-access-entry|delete-access-entry/
           );

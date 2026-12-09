@@ -744,6 +744,42 @@ it("shows why a step stopped a deploy before any rad command ran", async () => {
   expect(result.narration).toContain("  ##[error]" + cause);
 });
 
+it("shows the coded cause when an AWS preflight check stops a deploy", async () => {
+  const steps = [
+    { name: "Check AWS deployment inputs", conclusion: "success" },
+    { name: "Configure AWS Credentials (OIDC)", conclusion: "success" },
+    { name: "Check the deploy role's AWS account", conclusion: "success" },
+    { name: "Verify AWS subnets", conclusion: "failure" },
+    { name: "Set up control plane", conclusion: "skipped" },
+    { name: "Run rad commands", conclusion: "skipped" },
+    { name: "Publish deployed graph and status", conclusion: "skipped" },
+    { name: "Teardown", conclusion: "skipped" }
+  ];
+  const cause =
+    "[AWS_SUBNET_SHARED_ZONE] RADIUS_SUBNET_IDS has more than one subnet in the same zone (us-west-2a: subnet-0a1 and subnet-0a2). Rerun environment setup and choose one private subnet in each of at least two Availability Zones in the cluster's VPC.";
+  const log = [
+    `##[error]${cause}`,
+    "##[error]Process completed with exit code 1."
+  ]
+    .map((line) => `deploy\tUNKNOWN STEP\t2026-11-05T00:00:00Z ${line}`)
+    .join("\n");
+  const result = await collectWorkflowFailure(
+    { repo: "org/app", runId: 42 },
+    { status: "completed", conclusion: "failure", steps, jobs: [] },
+    { provider: "aws", resourcesTouched: false },
+    {
+      readLog: async () => log,
+      redactDiagnostic: redactCredentials,
+      sleep: async () => {},
+      readControlPlaneLog: async () => null
+    }
+  );
+  expect(result.message).toContain(
+    "Failed step: Verify AWS subnets.\n\n##[error]" + cause + "\n"
+  );
+  expect(result.authDriftMessage).toBe("");
+});
+
 describe("explainOidcEnterpriseClaim", () => {
   it("explains the Microsoft-tenant rejection, parsing accepted + empty actual value", () => {
     const out = explainOidcEnterpriseClaim(MS_ERROR);
