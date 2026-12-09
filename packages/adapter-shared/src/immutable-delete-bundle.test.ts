@@ -12,7 +12,10 @@ import {
   verifyDeleteBundleCommit,
   verifyDeleteBundleDraft
 } from "./application-delete-revision.js";
-import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
+import {
+  azureOnlyDeleteWorkflows,
+  renderDeleteWorkflowBundle
+} from "./delete-workflow-templates.js";
 import { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
 import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
 import { createApplicationDeleteRecovery } from "./application-delete-recovery.js";
@@ -804,6 +807,18 @@ describe("immutable delete bundle", () => {
     expect(ports.file).not.toHaveBeenCalled();
   });
 
+  it("derives the Azure-only bundle from the AWS-aware one", async () => {
+    const full = await renderDeleteWorkflowBundle(
+      "Preview",
+      true,
+      source,
+      template
+    );
+    expect(azureOnlyDeleteWorkflows(full)).toEqual(
+      await renderDeleteWorkflowBundle("Preview", false, source, template)
+    );
+  });
+
   it.each([
     ["leaves an AWS job", "  AWS:"],
     ["hides an AWS reference under another job name", "  cloud:"]
@@ -1032,7 +1047,7 @@ describe("immutable delete bundle", () => {
         names.map((tag_name) => ({ tag_name, draft: false, immutable: true }))
       );
       await expect(
-        resolveApplicationDeleteRevision(repo, {}, ports)
+        resolveApplicationDeleteRevision(repo, [{}], ports)
       ).resolves.toEqual({ kind: "rollout" });
     }
   });

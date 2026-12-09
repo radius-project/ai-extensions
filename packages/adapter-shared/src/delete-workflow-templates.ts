@@ -23,6 +23,27 @@ export function deleteEnvironmentWorkflowFiles(includeAws: boolean): string[] {
     : [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE];
 }
 
+// The delete workflows a release before AWS committed: no AWS provider
+// workflows, and dispatchers without their `aws:` job. They still delete Azure
+// applications and environments, so an Azure repository whose branch declined
+// the update keeps working.
+export function azureOnlyDeleteWorkflows(
+  workflows: Readonly<Record<string, string>>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [file, content] of Object.entries(workflows)) {
+    if (file === DELETE_AWS_FILE || file === DELETE_ENV_AWS_FILE) continue;
+    result[file] =
+      (
+        file === DELETE_APP_DISPATCHER_FILE ||
+        file === DELETE_ENV_DISPATCHER_FILE
+      ) ?
+        stripAwsDispatcherJob(content)
+      : content;
+  }
+  return result;
+}
+
 export async function renderDeleteWorkflowBundle(
   environment: string,
   includeAws: boolean,
@@ -44,21 +65,12 @@ export async function renderDeleteWorkflowBundle(
     templates[DELETE_AWS_FILE] = templates[DELETE_AZURE_FILE];
     templates[DELETE_ENV_AWS_FILE] = templates[DELETE_ENV_AZURE_FILE];
   }
-  const generated = generateDeleteWorkflow(
+  const rendered = generateDeleteWorkflow(
     environment,
     templates,
     sourceRevision
   );
-  if (!includeAws) {
-    delete generated[DELETE_AWS_FILE];
-    delete generated[DELETE_ENV_AWS_FILE];
-    for (const dispatcher of [
-      DELETE_APP_DISPATCHER_FILE,
-      DELETE_ENV_DISPATCHER_FILE
-    ]) {
-      generated[dispatcher] = stripAwsDispatcherJob(generated[dispatcher]);
-    }
-  }
+  const generated = includeAws ? rendered : azureOnlyDeleteWorkflows(rendered);
   for (const [file, workflow] of Object.entries(generated)) {
     const providers =
       file === DELETE_APP_DISPATCHER_FILE ? applicationFiles.slice(1)
