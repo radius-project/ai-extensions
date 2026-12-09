@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { createWorkflowFileCommitter as createCoreCommitter } from "@radius-project/core";
-import { createSetupWorkflowRecoveryPort } from "../services/setup-workflow-recovery.js";
+import { createSetupWorkflowRecoveryPort } from "./setup-workflow-recovery.js";
 import {
   createOperation,
   fromPersistedOperation,

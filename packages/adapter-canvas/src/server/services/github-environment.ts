@@ -58,6 +58,7 @@ export interface GitHubEnvironmentDeletionPorts {
     code: number | string;
     stdout?: string;
     stderr?: string;
+    timedOut?: boolean;
   }>;
   // Drop the cached environment list for the repo so the next listing reflects
   // the deletion. Called on every path that converges the environment to "gone"
@@ -107,14 +108,19 @@ function looksLikeNotFound(stderr: string | undefined): boolean {
 // non-zero exit) or one that still names the environment is treated as "not
 // confirmed absent", so a permission-masked 404 can never be recorded as a
 // successful idempotent deletion.
-async function confirmGitHubEnvironmentAbsent(
+export async function confirmGitHubEnvironmentAbsent(
   repo: string,
   environment: string,
   ports: GitHubEnvironmentDeletionPorts
 ): Promise<{ absent: boolean; detail?: string }> {
   const listing = await ports.runGh(buildGitHubEnvironmentListArgs(repo));
   const code = Number(listing.code);
-  if (!Number.isFinite(code) || code !== 0) {
+  if (
+    listing.timedOut ||
+    !Number.isFinite(code) ||
+    code !== 0 ||
+    typeof listing.stdout !== "string"
+  ) {
     return {
       absent: false,
       detail:
@@ -123,7 +129,7 @@ async function confirmGitHubEnvironmentAbsent(
     };
   }
   const target = environment.trim().toLowerCase();
-  const stillListed = (listing.stdout || "")
+  const stillListed = listing.stdout
     .split(/\r?\n/)
     .map((name) => name.trim())
     .filter(Boolean)

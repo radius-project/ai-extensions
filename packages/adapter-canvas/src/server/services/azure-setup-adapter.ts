@@ -8,8 +8,8 @@ import type {
   AzureAutoSetupCredentialInput,
   AzureAutoSetupWorkflow
 } from "./azure-auto-setup-types.js";
-import { createAzureRecoveryPort } from "../services/azure-setup-recovery.js";
-import { deterministicProviderUuid } from "../services/provider-mutation-recovery.js";
+import { createAzureRecoveryPort } from "./azure-setup-recovery.js";
+import { deterministicProviderUuid } from "./provider-mutation-recovery.js";
 import { createAzureSetupPresentation } from "./azure-setup-presentation.js";
 
 function execution(

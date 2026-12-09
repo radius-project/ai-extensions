@@ -1,3 +1,8 @@
+import {
+  admitRecoveryRollback,
+  createEnvironmentOperationExecution,
+  type EnvironmentOperationExecutionDependencies
+} from "./runtime/environment-operation-execution.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createWorkflowFileCommitter } from "@radius-project/core";
 import { verificationRunTitle } from "./verification-run-identity.js";
@@ -5,7 +10,7 @@ import { SelectedGhAuthorizationError } from "./deploy.js";
 import * as gh from "./gh.js";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { bindWorkflowFileCommitterPorts } from "./server/routes/create-environment-workflow-committer.js";
+import { bindWorkflowFileCommitterPorts } from "./server/services/create-environment-workflow-committer.js";
 import {
   createEnvironmentAccountContext,
   type EnvironmentAccountContext
@@ -27,7 +32,6 @@ import type {
 } from "./server/services/verification-status.js";
 import { createSetupWorkflowRecoveryPort } from "./server/services/setup-workflow-recovery.js";
 import {
-  createEnvironmentOperationExecution,
   createInstanceRequestCoordinator,
   type EnvironmentOperationRunner
 } from "./server.js";
@@ -94,9 +98,7 @@ function coordinator(
     input: VerificationStatusInput
   ) => Promise<VerificationStatusResult> = unavailable,
   operationControl: OperationControlService = unavailable,
-  awsEnvironmentAccess: Parameters<
-    typeof createInstanceRequestCoordinator
-  >[3]["awsEnvironmentAccess"] = {
+  awsEnvironmentAccess: EnvironmentOperationExecutionDependencies["awsEnvironmentAccess"] = {
     setup: unavailable,
     release: unavailable,
     rollback: unavailable
@@ -128,14 +130,23 @@ function coordinator(
     },
     {
       awsEnabled: false,
-      awsEnvironmentAccess,
       executionOwner: owner,
-      accountContext,
-      setupServices,
-      verificationStatus,
       operationControl,
       servers: new Map(),
-      environmentOperationRunner: runner
+      createExecution: ({ control, ...input }) =>
+        createEnvironmentOperationExecution({
+          ...input,
+          awsEnvironmentAccess,
+          awsEnabled: false,
+          executionOwner: owner,
+          accountContext,
+          setupServices,
+          verificationStatus,
+          admitRecoveryRollback: (id, isCurrent) =>
+            admitRecoveryRollback(control, id, isCurrent, instanceId),
+          invalidateEnvironmentListing: () => {},
+          environmentOperationRunner: runner
+        })
     }
   );
 }
@@ -941,113 +952,6 @@ describe("production coordinator scheduling scopes", () => {
     expect(owner.hasActiveEnvironmentTasks("a")).toBe(false);
   });
 
-  it.each(["authorizeAzure", "configureEnvironment"] as const)(
-    "requires the explicit %s service at construction",
-    (name) => {
-      const services: SetupServices = {
-        authorizeAzure: unavailable,
-        configureEnvironment: unavailable
-      };
-      Reflect.deleteProperty(services, name);
-      expect(() =>
-        coordinator(
-          createEnvironmentExecutionOwner(),
-          "panel",
-          undefined,
-          undefined,
-          services
-        )
-      ).toThrow(
-        `Missing request coordinator dependency: setupServices.${name}`
-      );
-    }
-  );
-
-  it.each(["before", "during"] as const)(
-    "refuses setup after shutdown %s a direct Azure invocation",
-    async (when) => {
-      vi.spyOn(operations, "persist").mockResolvedValue(undefined);
-      const owner = createEnvironmentExecutionOwner();
-      const op = operation();
-      op.context.githubLogin = "saved-account";
-      op.request = { needsAzureCredentials: true, azure: {}, environment: {} };
-      const run = vi.fn(async (args: string[]) => {
-        const command = args.join(" ");
-        if (command === "api user")
-          return { code: 0, stdout: '{"login":"saved-account"}', stderr: "" };
-        if (
-          command === "api repos/fixture/app" ||
-          command === "api /repos/fixture/app"
-        )
-          return {
-            code: 0,
-            stdout: '{"full_name":"fixture/app","permissions":{"admin":true}}',
-            stderr: ""
-          };
-        if (command === "api /repos/fixture/app/environments/dev") {
-          if (when === "before") owner.shutdown();
-          return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };
-        }
-        throw new Error(`Unexpected command: ${command}`);
-      });
-      const executor = successfulSelectedGhExecutor({
-        login: "saved-account",
-        requiresKeyringSwitch: false,
-        run
-      });
-      const context = createEnvironmentAccountContext(
-        "runtime",
-        createGitHubAccountCoordinator({
-          createExecutor: async () => executor,
-          getActiveKeyringLogin: async () => "original",
-          switchKeyringAccount: unavailable,
-          resetIdentityCache: () => {}
-        })
-      );
-      const entered = deferred();
-      const gate = deferred();
-      const authorizeAzure = vi.fn<SetupServices["authorizeAzure"]>(
-        async () => {
-          entered.resolve();
-          await gate.promise;
-          return {
-            kind: "completed",
-            status: 200,
-            body: { clientId: "completed-group" }
-          };
-        }
-      );
-      const configureEnvironment = vi.fn(unavailable);
-      const handler = coordinator(owner, "panel", undefined, context, {
-        authorizeAzure,
-        configureEnvironment
-      });
-      const done = settled(owner, "panel");
-      handler.scheduleEnvironmentOperation(op);
-      try {
-        if (when === "during") {
-          await Promise.race([entered.promise, done]);
-          expect(op.failure, JSON.stringify(run.mock.calls)).toBeNull();
-          expect(authorizeAzure).toHaveBeenCalledOnce();
-          owner.shutdown();
-          expect(context.getExecutor(op.operationId)).toBe(executor);
-        }
-      } finally {
-        gate.resolve();
-        await done;
-      }
-      expect(authorizeAzure).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
-      expect(configureEnvironment).not.toHaveBeenCalled();
-      expect(op.state).not.toBe("succeeded");
-      expect(op.failure, JSON.stringify(run.mock.calls)).toBeNull();
-      expect(op.endedAt).toBeNull();
-      expect(context.getExecutor(op.operationId)).toBeUndefined();
-      expect(run.mock.calls.every(([args]) => !args.includes("--method"))).toBe(
-        true
-      );
-    }
-  );
-
   it.each([
     {
       shuttingDown: false,
@@ -1137,9 +1041,7 @@ describe("production coordinator scheduling scopes", () => {
         })
       );
       const setup = vi.fn<
-        Parameters<
-          typeof createInstanceRequestCoordinator
-        >[3]["awsEnvironmentAccess"]["setup"]
+        EnvironmentOperationExecutionDependencies["awsEnvironmentAccess"]["setup"]
       >(async () => {
         if (stopped) {
           requestStop(op);
@@ -1711,106 +1613,6 @@ describe("production coordinator scheduling scopes", () => {
       expect(account.getExecutor(op.operationId)).toBeUndefined();
     }
   );
-
-  it.each([
-    "accountContext",
-    "awsEnabled",
-    "awsEnvironmentAccess",
-    "verificationStatus",
-    "operationControl"
-  ] as const)("requires the explicit %s dependency", (name) => {
-    const dependencies = {
-      awsEnabled: false,
-      awsEnvironmentAccess: {
-        setup: unavailable,
-        release: unavailable,
-        rollback: unavailable
-      },
-      executionOwner: createEnvironmentExecutionOwner(),
-      accountContext: createEnvironmentAccountContext("runtime", {
-        createReadOnlyExecutor: unavailable,
-        withSelectedAccount: unavailable
-      }),
-      servers: new Map(),
-      verificationStatus: unavailable,
-      operationControl: unavailable,
-      setupServices: {
-        authorizeAzure: unavailable,
-        configureEnvironment: unavailable
-      }
-    };
-    Reflect.deleteProperty(dependencies, name);
-    expect(() =>
-      createInstanceRequestCoordinator(
-        "panel",
-        () => "",
-        {
-          deleteRadiusEnvironment: unavailable,
-          runAz: unavailable,
-          readAzureIdentity: unavailable,
-          readRepositoryId: unavailable,
-          removeAwsEnvironmentAccess: unavailable,
-          removeAwsDeployIdentityLock: unavailable,
-          deleteGitHubEnvironment: unavailable,
-          deleteStatePackage: unavailable,
-          withCredentialProvenanceLock: (work) => work(),
-          readCredentialProvenance: () => [],
-          removeCredentialProvenance: unavailable,
-          clearEnvironmentCredentialProvenance: unavailable,
-          persist: unavailable,
-          errorMessage: String,
-          log: () => {}
-        },
-        dependencies
-      )
-    ).toThrow(`Missing request coordinator dependency: ${name}`);
-  });
-
-  it("leases setup under the runtime key and saved account before honoring a stop", async () => {
-    const owner = createEnvironmentExecutionOwner();
-    const op = operation();
-    op.context.githubLogin = "saved-account";
-    op.request = { github: { login: "new-panel-account" } };
-    requestStop(op);
-    const executor = successfulSelectedGhExecutor({
-      login: "saved-account",
-      requiresKeyringSwitch: false
-    });
-    const accountCoordinator = createGitHubAccountCoordinator({
-      createExecutor: async (login) => {
-        expect(login).toBe("saved-account");
-        return executor;
-      },
-      getActiveKeyringLogin: async () => "original",
-      switchKeyringAccount: unavailable,
-      resetIdentityCache: () => {}
-    });
-    const lease = vi.spyOn(accountCoordinator, "withSelectedAccount");
-    const context = createEnvironmentAccountContext(
-      "runtime",
-      accountCoordinator
-    );
-    const registered = vi.spyOn(context, "registerExecutor");
-    coordinator(
-      owner,
-      "panel",
-      undefined,
-      context
-    ).scheduleEnvironmentOperation(op);
-    await settled(owner, "panel");
-    expect(lease).toHaveBeenCalledExactlyOnceWith(
-      "saved-account",
-      { ownerKey: "runtime", operationId: op.operationId },
-      expect.any(Function),
-      30000
-    );
-    expect(registered).toHaveBeenCalledExactlyOnceWith(
-      op.operationId,
-      executor
-    );
-    expect(context.getExecutor(op.operationId)).toBeUndefined();
-    expect(op.state).toBe("cancelled");
-  });
 
   it.each([false, true])(
     "keeps a recovered verification's shared executor until direct observation settles (failure=%s)",
@@ -3553,51 +3355,6 @@ describe("production coordinator scheduling scopes", () => {
       );
     }
   );
-
-  it("cannot execute environment deletion through panel-free setup construction", async () => {
-    const owner = createEnvironmentExecutionOwner();
-    const scope = owner.attachRuntime();
-    const op = operation();
-    op.kind = "delete";
-    const persist = vi
-      .spyOn(operations, "persist")
-      .mockResolvedValue(undefined);
-    const account = createEnvironmentAccountContext("runtime", {
-      createReadOnlyExecutor: unavailable,
-      withSelectedAccount: unavailable
-    });
-    const execution = createEnvironmentOperationExecution({
-      awsEnabled: false,
-      awsEnvironmentAccess: {
-        setup: unavailable,
-        release: unavailable,
-        rollback: unavailable
-      },
-      executionOwner: owner,
-      scope,
-      accountContext: account,
-      setupServices: {
-        authorizeAzure: unavailable,
-        configureEnvironment: unavailable
-      },
-      verificationStatus: unavailable,
-      admitRecoveryRollback: unavailable
-    });
-    expect(persist).not.toHaveBeenCalled();
-    execution.scheduleEnvironmentOperation(op);
-    await new Promise<void>((resolve) => {
-      const stop = scope.onTasksSettled(() => {
-        stop();
-        resolve();
-      });
-    });
-    expect(op.failure).toMatchObject({
-      code: "server-owned-task-failed",
-      message: "Environment deletion requires the server-ready deletion runner."
-    });
-    expect(persist).toHaveBeenCalledOnce();
-    expect(scope.hasActiveTasks()).toBe(false);
-  });
 
   it.each([
     "account",

@@ -1,3 +1,4 @@
+import { createProductionEnvironmentBinding } from "../../../src/runtime/production-environment-binding.js";
 import os from "node:os";
 import path from "node:path";
 import { promises as fs } from "node:fs";
@@ -179,6 +180,8 @@ describe("production environment owner HTTP binding", () => {
         );
         expect(response.status).toBe(202);
         await entered.promise;
+        expect(owner.hasActiveEnvironmentTasks("preflight")).toBe(true);
+        expect(owner.hasActiveEnvironmentTasks(undefined)).toBe(false);
         done = new Promise<void>((resolve) => {
           const stop = owner.onEnvironmentTasksSettled("preflight", () => {
             stop();
@@ -195,6 +198,7 @@ describe("production environment owner HTTP binding", () => {
         expect(switchAccount).toHaveBeenCalledTimes(1);
         gate.resolve();
         await done;
+        expect(owner.hasActiveEnvironmentTasks("preflight")).toBe(false);
         expect(run).toHaveBeenCalledTimes(issuedReads);
         expect(packages).toHaveBeenCalledTimes(packageChecks);
         expect(cli).not.toHaveBeenCalled();
@@ -2554,13 +2558,18 @@ describe("production environment owner HTTP binding", () => {
   it("refuses construction without the shared owner", () => {
     const options = {
       ...createTestMutationClaims(),
+      invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
       awsEnabled: false
     };
-    Reflect.deleteProperty(options, "executionOwner");
-    expect(() => createProductionCanvasServerRuntime(options)).toThrow(
+    const complete = {
+      ...options,
+      environment: createProductionEnvironmentBinding(options)
+    };
+    Reflect.deleteProperty(complete, "executionOwner");
+    expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
       "Missing canvas server dependency: executionOwner"
     );
   });
@@ -2568,13 +2577,18 @@ describe("production environment owner HTTP binding", () => {
   it("refuses construction without the shared account context", () => {
     const options = {
       ...createTestMutationClaims(),
+      invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
       awsEnabled: false
     };
-    Reflect.deleteProperty(options, "accountContext");
-    expect(() => createProductionCanvasServerRuntime(options)).toThrow(
+    const complete = {
+      ...options,
+      environment: createProductionEnvironmentBinding(options)
+    };
+    Reflect.deleteProperty(complete, "accountContext");
+    expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
       "Missing canvas server dependency: accountContext"
     );
   });
@@ -2582,13 +2596,18 @@ describe("production environment owner HTTP binding", () => {
   it("refuses construction without the AWS switch", () => {
     const options = {
       ...createTestMutationClaims(),
+      invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
       awsEnabled: false
     };
-    Reflect.deleteProperty(options, "awsEnabled");
-    expect(() => createProductionCanvasServerRuntime(options)).toThrow(
+    const complete = {
+      ...options,
+      environment: createProductionEnvironmentBinding(options)
+    };
+    Reflect.deleteProperty(complete, "awsEnabled");
+    expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
       "Missing canvas server dependency: awsEnabled"
     );
   });

@@ -53,7 +53,7 @@ import {
 } from "../../src/infra.js";
 import type { DeployRepairHandoffInput } from "../../src/server.js";
 import { GITHUB_ENVIRONMENT_RECHECK_DELAY_MS } from "../../src/browser/environment/profiles.js";
-import { createSelectedNamespaceClaimsPorts } from "../../src/server/routes/create-environment-namespace-claims.js";
+import { createSelectedNamespaceClaimsPorts } from "../../src/server/services/create-environment-namespace-claims.js";
 // Bound to the production constants so the retry cadence is exercised at the
 // value the compiled browser bundle actually schedules, not a copy of it.
 import { DIFF_RETRY_MS } from "../../src/browser/pages/graph-diff-page.js";
@@ -2066,10 +2066,16 @@ test.describe("Radius Canvas in Chromium", () => {
     "planned",
     "managed"
   ] as const) {
-    test(`production ${launch} deploy masks credentials and accepted deletion cannot resurrect it @safety`, async ({
-      page,
-      canvas
-    }, testInfo) => {
+    // Background workflow sync can outlive the panel. Separate workers keep it
+    // from inheriting the next case's process-wide fake CLI and command log.
+    const isolatedDeploy = test.extend<
+      Record<never, never>,
+      { deploymentFixture: typeof launch }
+    >({
+      deploymentFixture: [launch, { scope: "worker", option: true }]
+    });
+    const title = `production ${launch} deploy masks credentials and accepted deletion cannot resurrect it @safety`;
+    isolatedDeploy(title, async ({ page, canvas }, testInfo) => {
       const environment = "fixture-environment";
       const isTool =
         launch === "tool" ||
@@ -2392,29 +2398,30 @@ test.describe("Radius Canvas in Chromium", () => {
         )
       };
       for (const [file, content] of Object.entries(workflows)) {
+        const bytes = Buffer.from(content);
+        const sha = createHash("sha1")
+          .update(`blob ${bytes.length}\0`)
+          .update(bytes)
+          .digest("hex");
+        const endpoint = `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
         for (const branch of ["main", WORKTREE_BRANCH]) {
           scenario.commands.unshift(
             command(
-              [
-                "api",
-                `/repos/${REPOSITORY}/contents/.github/workflows/${file}?ref=${branch}`
-              ],
+              ["api", `${endpoint}?ref=${branch}`],
               JSON.stringify({
-                content: Buffer.from(content).toString("base64"),
+                sha,
+                content: bytes.toString("base64"),
                 encoding: "base64",
-                size: Buffer.byteLength(content)
+                size: bytes.length
               })
-            ),
-            command(
-              [
-                "api",
-                `/repos/${REPOSITORY}/contents/.github/workflows/${file}?ref=${encodeURIComponent(branch)}`,
-                "--jq",
-                ".sha"
-              ],
-              "fixture-workflow-sha\n"
             )
           );
+          // The publication guard encodes the ref; the sync writer uses it raw.
+          for (const ref of new Set([branch, encodeURIComponent(branch)])) {
+            scenario.commands.unshift(
+              command(["api", `${endpoint}?ref=${ref}`, "--jq", ".sha"], sha)
+            );
+          }
         }
       }
       await canvas.setScenario(scenario);
@@ -5456,9 +5463,9 @@ test.describe("Radius Canvas in Chromium", () => {
       const { cliExec } = await import("../../src/gh.js");
       const { writeFileSync, rmSync } = await import("node:fs");
       const { createWorkflowFileCommitter } =
-        await import("../../src/server/routes/create-environment-workflow-committer.js");
+        await import("../../src/server/services/create-environment-workflow-committer.js");
       const { describeWorkflowCommitFailure } =
-        await import("../../src/server/routes/create-environment-workflow-publisher.js");
+        await import("../../src/server/services/create-environment-workflow-publisher.js");
       const operation = ops.operations.get(operationId);
       if (!operation) throw new Error("Setup operation was not saved.");
       ops.enterStage(operation, ops.STAGE_CONFIGURE_ENVIRONMENT);
@@ -8373,7 +8380,7 @@ test.describe("Radius Canvas in Chromium", () => {
       });
       const ops = await import("../../src/operations.js");
       const { ensureServicePrincipal, finalizeSetupFailure } =
-        await import("../../src/server.js");
+        await import("../../src/runtime/environment-setup-effects.js");
       const operation = ops.operations.get(operationId);
       if (!operation) throw new Error("Setup operation was not saved.");
       ops.enterStage(operation, "authorize_identity");

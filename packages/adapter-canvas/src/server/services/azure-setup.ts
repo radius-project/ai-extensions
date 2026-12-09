@@ -7,8 +7,8 @@ import {
 import {
   createAzureApplicationPorts,
   createAzureCredentialPorts
-} from "../routes/azure-setup-adapter.js";
-import { createAzureIdentityPresentation } from "../routes/azure-setup-identity-presentation.js";
+} from "./azure-setup-adapter.js";
+import { createAzureIdentityPresentation } from "./azure-setup-identity-presentation.js";
 import { setupIdentityEqual } from "@radius-project/adapter-shared";
 import {
   isAksClusterName,
@@ -28,9 +28,9 @@ import type {
   AzureAutoSetupFailureInput,
   AzureAutoSetupOperation,
   AzureAutoSetupWorkflow
-} from "../routes/azure-auto-setup-types.js";
+} from "./azure-auto-setup-types.js";
 import { ProviderMutationRecoveryError } from "./provider-mutation-recovery.js";
-import { setupStartConflictResponse } from "../routes/operation-start-conflict.js";
+import { setupStartConflictResponse } from "./operation-start-conflict.js";
 import { selectedEnvironmentReader } from "./github-environment.js";
 import {
   setupHandlerFailure,

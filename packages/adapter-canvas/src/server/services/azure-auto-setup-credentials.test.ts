@@ -7,7 +7,7 @@ import type {
   AzureAutoSetupOperation,
   AzureAutoSetupWorkflow
 } from "./azure-auto-setup-types.js";
-import { deterministicProviderUuid } from "../services/provider-mutation-recovery.js";
+import { deterministicProviderUuid } from "./provider-mutation-recovery.js";
 import { createAzureAutoSetupTestDependencies } from "../../../test/support/server/azure-auto-setup.js";
 import {
   prepareProviderMutation,
