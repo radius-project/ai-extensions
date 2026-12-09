@@ -18,6 +18,8 @@ import {
   STAGING_RUN_RECORD,
   STAGING_SELF_IGNORE,
   STAGING_SELF_IGNORE_FILE,
+  discardedFilesMessage,
+  discardedStagedFiles,
   evaluateStagedRun,
   publishableFiles
 } from "@radius-project/core/modeling";
@@ -830,6 +832,53 @@ describe("--begin", () => {
     expect(fs.existsSync(begin(target))).toBe(true);
   });
 
+  // Publish and abort canonicalize .radius before confining the staging
+  // directory to it, so the path a first run prints must already be canonical.
+  // The "junction" type is ignored on POSIX and lets Windows create the
+  // directory link without Developer Mode or administrator rights.
+  it.each([
+    ["publish", ["--staging"]],
+    ["abort", ["--abort", "--staging"]]
+  ])(
+    "prints a path %s accepts when it creates .radius under a symlinked parent",
+    (_, flags) => {
+      const target = repo();
+      fs.rmSync(target.radiusDir, { recursive: true, force: true });
+      const linked = path.join(
+        fs.realpathSync(
+          fs.mkdtempSync(path.join(os.tmpdir(), "promote-link-"))
+        ),
+        "repo"
+      );
+      temporaryDirectories.add(path.dirname(linked));
+      fs.symlinkSync(target.root, linked, "junction");
+      const radiusDir = path.join(linked, ".radius");
+
+      const started = run(linked, [
+        "--begin",
+        "--run-id",
+        "linked",
+        "--radius-dir",
+        radiusDir
+      ]);
+      expect(started.status, started.stderr).toBe(0);
+      expect(started.stdout).toBe(
+        path.join(target.radiusDir, `${STAGING_DIR_PREFIX}linked`)
+      );
+      stageCompleteRun(started.stdout);
+
+      const finished = run(linked, [
+        ...flags,
+        started.stdout,
+        "--radius-dir",
+        radiusDir
+      ]);
+
+      expect(finished.status, finished.stderr).toBe(0);
+      expect(fs.existsSync(started.stdout)).toBe(false);
+    }
+  );
+
   // Starting a run writes NOTHING outside its staging directory, including the
   // ignore rule. That is what lets a failed run be byte-identical by
   // construction rather than by a revert that has to be correct.
@@ -1308,6 +1357,77 @@ describe("publish", () => {
     expect(stagedInGit(target.root)).not.toContain(".radius/.env");
   });
 
+  // Discarding unlisted files is deliberate; discarding them silently would let
+  // a misnamed model file vanish from a run that reports success.
+  it("names every entry it discarded, alongside the files it published", () => {
+    const target = repo();
+    const stagingDir = begin(target);
+    stageCompleteRun(stagingDir);
+    fs.writeFileSync(path.join(stagingDir, "notes.md"), "scratch\n");
+    fs.writeFileSync(
+      path.join(stagingDir, "postgres_recipe.bicep"),
+      "// authored\n"
+    );
+    // Only top-level files are published, so a recipe written one level down
+    // is discarded with the directory that holds it.
+    fs.mkdirSync(path.join(stagingDir, "recipes"));
+    fs.writeFileSync(
+      path.join(stagingDir, "recipes", "postgres-recipe.bicep"),
+      "// authored\n"
+    );
+
+    const result = run(target.root, ["--staging", stagingDir]);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout.split("\n")).toEqual(
+      REQUIRED_STAGED_FILES.map((file) => path.join(target.radiusDir, file))
+    );
+    expect(result.stderr).toBe(
+      discardedFilesMessage(["notes.md", "postgres_recipe.bicep", "recipes"])
+    );
+    expect(fs.existsSync(stagingDir)).toBe(false);
+  });
+
+  it("does not report its own bookkeeping as discarded", () => {
+    const target = repo();
+    const stagingDir = begin(target);
+    stageCompleteRun(stagingDir);
+    fs.writeFileSync(path.join(stagingDir, "resolved-types.json"), "{}\n");
+
+    const result = run(target.root, ["--staging", stagingDir]);
+
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe("");
+  });
+
+  it("names discarded files even when it cannot stage the published ones", () => {
+    const target = repo();
+    const stagingDir = begin(target);
+    stageCompleteRun(stagingDir);
+    fs.writeFileSync(path.join(stagingDir, "notes.md"), "scratch\n");
+    fs.writeFileSync(path.join(target.root, ".git", "index.lock"), "");
+
+    const result = run(target.root, ["--staging", stagingDir]);
+
+    expect(result.status).toBe(2);
+    expect(result.stderr).toContain(discardedFilesMessage(["notes.md"]));
+    expect(result.stderr).toContain("NOT staged");
+  });
+
+  it("reports no discarded files for a run it refuses", () => {
+    const target = repo();
+    const stagingDir = begin(target);
+    stageCompleteRun(stagingDir);
+    fs.rmSync(path.join(stagingDir, "bicepconfig.json"));
+    fs.writeFileSync(path.join(stagingDir, "notes.md"), "scratch\n");
+
+    const result = run(target.root, ["--staging", stagingDir]);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Nothing was written");
+    expect(result.stderr).not.toContain("Not published:");
+  });
+
   // Each rename is atomic; the set of them is not. A destination that cannot be
   // replaced has to be found before anything moves.
   it("refuses rather than half-publishing when a destination is not a file", () => {
@@ -1771,6 +1891,9 @@ describe("agreement with the core rules", () => {
 
     expect(result.status === 0).toBe(core.publishable);
     if (core.publishable) {
+      expect(result.stderr).toBe(
+        discardedFilesMessage(discardedStagedFiles(staged))
+      );
       expect(publishableFiles(staged)).toEqual(
         expect.arrayContaining(
           fs
