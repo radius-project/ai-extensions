@@ -14,7 +14,7 @@ import {
 import {
   createSelectedNamespaceClaimsPorts,
   type NamespaceClaimsPorts
-} from "../../../src/server/routes/create-environment-namespace-claims.js";
+} from "../../../src/server/services/create-environment-namespace-claims.js";
 import {
   ApplicationDeleteFailed,
   type AwsAccessRemovalRequest,

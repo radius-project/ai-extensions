@@ -38,10 +38,9 @@ function decodeSegment(value: string): string {
 
 async function runControlRoute(
   context: CanvasRequestContext,
-  dependencies: OperationsControlDependencies,
   template: string,
   command: OperationControlInput["command"],
-  service = createOperationsControlService(dependencies)
+  service: OperationControlService
 ): Promise<void> {
   await context.readTextBody();
   const params = templatePathParameters(template, context.pathname);
@@ -67,7 +66,12 @@ export function handleStopOperation(
   context: CanvasRequestContext,
   dependencies: OperationsControlDependencies
 ): Promise<void> {
-  return runControlRoute(context, dependencies, STOP_OPERATION_ROUTE, "stop");
+  return runControlRoute(
+    context,
+    STOP_OPERATION_ROUTE,
+    "stop",
+    createOperationsControlService(dependencies)
+  );
 }
 
 export function handleContinueOperation(
@@ -76,9 +80,9 @@ export function handleContinueOperation(
 ): Promise<void> {
   return runControlRoute(
     context,
-    dependencies,
     CONTINUE_OPERATION_ROUTE,
-    "continue"
+    "continue",
+    createOperationsControlService(dependencies)
   );
 }
 
@@ -88,9 +92,9 @@ export function handleCancelWorkflow(
 ): Promise<void> {
   return runControlRoute(
     context,
-    dependencies,
     CANCEL_WORKFLOW_ROUTE,
-    "cancel-workflow"
+    "cancel-workflow",
+    createOperationsControlService(dependencies)
   );
 }
 
@@ -100,9 +104,9 @@ export function handleRollbackOperation(
 ): Promise<void> {
   return runControlRoute(
     context,
-    dependencies,
     ROLLBACK_OPERATION_ROUTE,
-    "rollback"
+    "rollback",
+    createOperationsControlService(dependencies)
   );
 }
 
@@ -110,14 +114,24 @@ export function handleExitOperation(
   context: CanvasRequestContext,
   dependencies: OperationsControlDependencies
 ): Promise<void> {
-  return runControlRoute(context, dependencies, EXIT_OPERATION_ROUTE, "exit");
+  return runControlRoute(
+    context,
+    EXIT_OPERATION_ROUTE,
+    "exit",
+    createOperationsControlService(dependencies)
+  );
 }
 
 export function handleRetryOperation(
   context: CanvasRequestContext,
   dependencies: OperationsControlDependencies
 ): Promise<void> {
-  return runControlRoute(context, dependencies, RETRY_OPERATION_ROUTE, "retry");
+  return runControlRoute(
+    context,
+    RETRY_OPERATION_ROUTE,
+    "retry",
+    createOperationsControlService(dependencies)
+  );
 }
 
 /**
@@ -130,22 +144,23 @@ export function handleRemoveAwsLock(
 ): Promise<void> {
   return runControlRoute(
     context,
-    dependencies,
     REMOVE_AWS_LOCK_ROUTE,
-    "remove-aws-lock"
+    "remove-aws-lock",
+    createOperationsControlService(dependencies)
   );
 }
 
 export function createOperationsControlRoutes(
-  dependencies: OperationsControlDependencies,
-  service: OperationControlService = createOperationsControlService(
-    dependencies
-  )
+  control: OperationControlService | OperationsControlDependencies
 ): RouteHandlerRegistry {
+  const service =
+    typeof control === "function" ? control : (
+      createOperationsControlService(control)
+    );
   const bind =
     (template: string, command: OperationControlInput["command"]) =>
     (context: CanvasRequestContext) =>
-      runControlRoute(context, dependencies, template, command, service);
+      runControlRoute(context, template, command, service);
   return {
     [`POST ${STOP_OPERATION_ROUTE}`]: bind(STOP_OPERATION_ROUTE, "stop"),
     [`POST ${CONTINUE_OPERATION_ROUTE}`]: bind(

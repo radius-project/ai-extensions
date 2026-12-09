@@ -136,6 +136,17 @@ AWS workflows (`run-rad-commands-aws.yml`, `delete-aws.yml`, and `delete-environ
 
 This variable changes the runner's Radius version, not the extension's local modeling CLI. The [Cloud E2E version input](../../docs/eng/CLOUD_E2E_RUNBOOK.md#select-a-radius-version) selects both. Leave the variable unset to retain the default pin. Do not change versions between deploy and delete unless the selected Radius release supports the saved state and application resources.
 
+### AWS fingerprint key
+
+UCP fingerprints write-only AWS values, such as passwords, with the key in the `radius-aws-fingerprint-key` Secret, so an unchanged redeploy doesn't send them again. `rad shutdown` and `rad startup` don't keep that Secret (radius-project/radius#14109), and the chart generates a new key when it is missing, so each fresh control plane would make the saved fingerprints useless. Amazon MQ for RabbitMQ rejects the resent users.
+
+The AWS workflows keep the key as the `<RADIUS_STATE_ARCHIVE>-aws-fingerprint-key` tag in the environment's state package, next to the state archive. It has the same access as the archive, which already holds Terraform state, and is deleted with the package. [`aws-fingerprint-key.sh`](scripts/aws-fingerprint-key.sh) does the work:
+
+- `setup-control-plane` with `aws-fingerprint-key: "true"` creates the Secret from the saved key before `rad install`, or from a new key when none is saved. The chart reuses an existing Secret. A registry error or a corrupted key stops the run; it never makes a new key.
+- `restore-state` with `aws-fingerprint-key: "true"` runs after `rad startup`. It stops the deploy when the restored state has fingerprints made with another key, then saves a new key.
+
+Only `run-rad-commands-aws.yml` sets these inputs. UCP uses the key only to create or update AWS resources, so the delete workflows don't need it, and a broken saved key can't block deleting the applications whose fingerprints it made. Azure workflows don't use the key.
+
 ## `delete-application.yml` / `delete-environment.yml` (delete dispatchers and provider workflows)
 
 Radius deletes a deployed application or an environment with the same ephemeral-control-plane model as the deploy flow. Because deleting recipe-backed resources runs the recipes' delete path (e.g. `terraform destroy`) against the target cluster and cloud, the delete workflows restore the persisted Radius state first, run the delete, then persist the updated state again — so subsequent runs plan against the post-delete state.

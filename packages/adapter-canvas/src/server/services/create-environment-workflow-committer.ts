@@ -11,13 +11,13 @@ import {
 } from "@radius-project/adapter-shared";
 import { providerMutationsByKind } from "../../operations.js";
 import type { CreateEnvironmentCommandResult } from "./create-environment-types.js";
-import { createSetupWorkflowRecoveryPort } from "../services/setup-workflow-recovery.js";
-import { parseBranchDeleteTarget } from "../services/recovered-branch-delete.js";
+import { createSetupWorkflowRecoveryPort } from "./setup-workflow-recovery.js";
+import { parseBranchDeleteTarget } from "./recovered-branch-delete.js";
 import {
   branchRefListingArgs,
   branchRefReadArgs,
   proveBranchAbsent
-} from "../services/branch-absence.js";
+} from "./branch-absence.js";
 export {
   isProtectedBranchFailure,
   readWorkflowCommitProvenance,

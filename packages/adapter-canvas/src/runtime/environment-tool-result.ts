@@ -5,7 +5,7 @@ import {
   isTerminalState,
   projectOperationActions
 } from "../operations.js";
-import type { OperationRecord } from "../server/routes/operations-status.js";
+import type { OperationRecord } from "../server/services/setup-operation-contracts.js";
 import type { WorkflowCancellationResult } from "../server/services/workflow-cancellation-target.js";
 import {
   environmentRecord,

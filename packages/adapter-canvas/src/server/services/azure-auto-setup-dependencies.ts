@@ -3,8 +3,8 @@ import type {
   AzureAutoSetupOperationArtifactPort,
   AzureAutoSetupOperationLifecyclePort,
   AzureAutoSetupOperationProgressPort
-} from "./routes/azure-auto-setup-types.js";
-import type { AzureSetupDependencies } from "./services/azure-setup.js";
+} from "./azure-auto-setup-types.js";
+import type { AzureSetupDependencies } from "./azure-setup.js";
 
 export interface AzureAutoSetupCompositionSeams extends Pick<
   AzureAutoSetupDependencies,
