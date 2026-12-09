@@ -248,6 +248,7 @@ const EXPECTED_FUNCTIONS = [
   "parseAwsZoneTypes",
   "parseAwsSubnets",
   "awsSubnetZones",
+  "awsSubnetZonesWithSeveral",
   "defaultAwsSubnetSelection",
   "isAwsSetupNetworkInput",
   "buildRemediation",

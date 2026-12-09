@@ -469,7 +469,7 @@ export function environmentsPaneMarkup(
             <span id="aws-subnets-label" style="display:block; font-weight:600; font-size:12px; color:var(--rad-text-tertiary); margin:0 0 4px;">Subnets</span>
             <div id="aws-restore-note" class="status info" role="status" hidden style="margin:0 0 4px;"></div>
             <div id="aws-subnets-list" role="group" aria-labelledby="aws-subnets-label" aria-describedby="aws-restore-note aws-subnets-note aws-subnets-error" style="border:1px solid var(--rad-stroke); border-radius:6px; padding:4px 0; max-height:220px; overflow:auto;"></div>
-            <div class="rad-field__help" id="aws-subnets-note">Two availability zones are required. Local Zone, Wavelength Zone, and Outpost subnets can't be selected.</div>
+            <div class="rad-field__help" id="aws-subnets-note">Select one subnet in each of at least two availability zones. Local Zone, Wavelength Zone, and Outpost subnets can't be selected.</div>
             <div id="aws-subnets-error" class="status error" role="alert" hidden></div>
           </div>
         </div>

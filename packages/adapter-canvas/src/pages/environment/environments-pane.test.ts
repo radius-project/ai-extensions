@@ -61,7 +61,7 @@ describe("environmentsPaneMarkup", () => {
       /<div id="aws-restore-note" class="status info" role="status" hidden[^>]*><\/div>\s*<div id="aws-subnets-list"/
     );
     expect(html).toContain(
-      '<div class="rad-field__help" id="aws-subnets-note">Two availability zones are required. Local Zone, Wavelength Zone, and Outpost subnets can\'t be selected.</div>'
+      '<div class="rad-field__help" id="aws-subnets-note">Select one subnet in each of at least two availability zones. Local Zone, Wavelength Zone, and Outpost subnets can\'t be selected.</div>'
     );
     expect(html).toContain(
       '<div id="aws-subnets-error" class="status error" role="alert" hidden></div>'
