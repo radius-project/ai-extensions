@@ -71,9 +71,20 @@ export interface AzureDeleteJournal {
   events: readonly AzureDeleteEvent[];
 }
 
+type AzureDeleteNonexecution =
+  | { kind: "send-rejected"; correlationId: string; evidenceDigest: string }
+  | {
+      kind: "not-executed";
+      runId: number;
+      attempt: 1;
+      evidenceDigest: string;
+    };
+
 interface AzureDeleteOwner {
   record(event: AzureDeleteEvent): void;
   discardUnsent(): void;
+  /** The caller must verify the original send or run evidence before settling. */
+  settleNonexecution(disposition: AzureDeleteNonexecution): void;
   complete(): void;
   /** Call in finally after all owned work has settled. */
   close(): void;
@@ -562,13 +573,13 @@ export function createDeploymentMutationClaims(
         );
     }
 
-    function finish(audit: boolean) {
+    function finish(audit: string | null) {
       access(key, (db) => {
         db.exec("BEGIN IMMEDIATE");
-        if (audit) {
+        if (audit !== null) {
           db.prepare(
             "INSERT INTO azure_delete_completion (operation_id, generation, journal) VALUES (?, ?, ?)"
-          ).run(current.reservation.operationId, generation, json);
+          ).run(current.reservation.operationId, generation, audit);
         }
         requireOwner(
           db
@@ -613,7 +624,28 @@ export function createDeploymentMutationClaims(
           throw new Error(
             "Cannot discard an Azure deletion after a possible send."
           );
-        finish(false);
+        finish(null);
+      },
+      settleNonexecution(disposition) {
+        assertHeld();
+        const [send, receipt] = current.events;
+        const valid =
+          digest(disposition.evidenceDigest, 64) &&
+          (disposition.kind === "send-rejected" ?
+            !resume &&
+            current.events.length === 1 &&
+            send?.kind === "possible-send" &&
+            send.correlationId === disposition.correlationId
+          : disposition.kind === "not-executed" &&
+            current.events.length === 2 &&
+            receipt?.kind === "receipt" &&
+            receipt.runId === disposition.runId &&
+            receipt.attempt === disposition.attempt);
+        if (!valid)
+          throw new Error(
+            "Cannot settle Azure deletion without matching nonexecution evidence."
+          );
+        finish(JSON.stringify({ ...current, disposition }));
       },
       complete() {
         assertHeld();
@@ -621,7 +653,7 @@ export function createDeploymentMutationClaims(
           throw new Error(
             "Cannot complete an Azure deletion without all cleanup evidence."
           );
-        finish(true);
+        finish(json);
       },
       close
     };
