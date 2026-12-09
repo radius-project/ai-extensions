@@ -1035,6 +1035,22 @@ describe("build/cloud-e2e/aws", () => {
     expect(second.managedNodeGroups).toBeUndefined();
   });
 
+  it("runs the setup runbook's behavior suite in CI", async () => {
+    // Steps 1 and 3 of the runbook are executed against stubs in
+    // build/scripts/cloud-e2e-aws-runbook_test.sh. If it stops being wired
+    // into a workflow it stops running, and nothing else would notice.
+    const selftests = await readFile(
+      path.resolve(
+        DIRECTORY,
+        "../../../.github/workflows/extension-selftests.yml"
+      ),
+      "utf8"
+    );
+
+    expect(selftests).toContain("build/scripts/cloud-e2e-aws-runbook_test.sh");
+    expect(selftests).toContain("build/scripts/cloud-e2e-aws-runbook*.sh");
+  });
+
   it("budgets $200 for the two test regions with one alert", async () => {
     const budget = await rendered("budget.json");
     expect(budget.BudgetLimit).toEqual({ Amount: "200", Unit: "USD" });

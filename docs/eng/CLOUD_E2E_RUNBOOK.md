@@ -371,7 +371,7 @@ Neither region may be `us-west-2`, which Radius's own tests and their cleanup jo
 
 ### AWS one-time setup
 
-An account administrator creates the clusters, the two roles, the deploy role's boundary, and a spend alarm once, from the files in [`build/cloud-e2e/aws/`](../../build/cloud-e2e/aws/). The test role can't create or delete roles, so setup fails rather than creating a deploy role if this hasn't been done. Run each block from the repository root with `eksctl` 0.226 or later. Steps 1 and 3 run in a subshell, so a failed command stops the step without closing your shell:
+An account administrator creates the clusters, the two roles, the deploy role's boundary, and a spend alarm once, from the files in [`build/cloud-e2e/aws/`](../../build/cloud-e2e/aws/). The test role can't create or delete roles, so setup fails rather than creating a deploy role if this hasn't been done. Run each block from the repository root with `eksctl` 0.226 or later. Steps 1 and 3 run in a subshell, so a failed command stops the step without closing your shell. `build/scripts/cloud-e2e-aws-runbook_test.sh` runs both against stubs on every pull request:
 
 ```bash
 export ACCOUNT=179022619019 CI_REPO=radius-project/ai-extensions
