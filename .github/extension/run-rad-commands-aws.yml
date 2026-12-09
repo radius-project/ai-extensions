@@ -177,6 +177,10 @@ jobs:
         with:
           release-override: ${{ vars.RADIUS_RELEASE_OVERRIDE || '{{AWS_RADIUS_RELEASE_OVERRIDE}}' }}
           allow-edge: "true"
+          # Keeps write-only AWS values, such as passwords, from being sent again on
+          # an unchanged redeploy (radius-project/radius#14109). restore-state
+          # below checks the restored fingerprints against it and saves a new key.
+          aws-fingerprint-key: "true"
 
       - name: Load Radius contrib catalog
         uses: radius-project/ai-extensions/.github/extension/actions/load-contrib-catalog@{{RADIUS_REF}}
@@ -277,6 +281,7 @@ jobs:
         uses: radius-project/ai-extensions/.github/extension/actions/restore-state@{{RADIUS_REF}}
         with:
           namespace: ${{ vars.KUBERNETES_NAMESPACE || 'default' }}
+          aws-fingerprint-key: "true"
 
       - name: Register cloud credentials with Radius
         run: |
