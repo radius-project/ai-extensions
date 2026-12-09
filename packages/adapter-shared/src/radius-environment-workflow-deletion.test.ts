@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   DELETE_ENV_DISPATCHER_FILE,
   DELETE_ENV_GUARD_STEP_NAME,
+  stripAwsDispatcherJob,
   type GhCommandResult
 } from "@radius-project/core";
 import {
@@ -73,9 +74,9 @@ function harness(
     dependencies,
     calls,
     sleeps,
-    run: (onHeartbeat?: () => void | Promise<void>) =>
+    run: (onHeartbeat?: () => void | Promise<void>, provider?: string) =>
       createRadiusEnvironmentWorkflowDeletion(dependencies)(
-        { repo: REPO, environment: "dev" },
+        { repo: REPO, environment: "dev", provider },
         onHeartbeat
       )
   };
@@ -171,6 +172,57 @@ describe("deleting a Radius environment through its workflow", () => {
       expect(h.calls).toEqual([]);
     }
   );
+
+  describe("with the workflows a release before AWS committed", () => {
+    const dispatcher = [
+      "jobs:",
+      "  azure:",
+      "    uses: ./.github/workflows/delete-environment-azure.yml",
+      "  aws:",
+      "    uses: ./.github/workflows/delete-environment-aws.yml"
+    ].join("\n");
+    const packaged = { ...TEMPLATES, [DELETE_ENV_DISPATCHER_FILE]: dispatcher };
+    const azureOnlyBranch: Record<string, string | null> = {
+      [DELETE_ENV_DISPATCHER_FILE]: stripAwsDispatcherJob(dispatcher),
+      "delete-environment-azure.yml": TEMPLATES["delete-environment-azure.yml"],
+      "delete-environment-aws.yml": null
+    };
+    const onBranch = (files: Record<string, string | null>) =>
+      harness({
+        generateDeleteWorkflow: vi.fn(async () => packaged),
+        fetchFileFromRepo: vi.fn(
+          async (_repo: string, path: string) =>
+            files[path.split("/").pop() ?? ""] ?? null
+        )
+      });
+
+    it("deletes an Azure environment without updating them", async () => {
+      const h = onBranch(azureOnlyBranch);
+      expect(await h.run(undefined, "azure")).toEqual({ outcome: "deleted" });
+      expect(h.calls).toHaveLength(1);
+    });
+
+    it.each(["aws", "", undefined])(
+      "refuses a %j environment, because only AWS-aware workflows delete it",
+      async (provider) => {
+        const h = onBranch(azureOnlyBranch);
+        const result = await h.run(undefined, provider);
+        expect(result.outcome).toBe("failed");
+        expect(result.detail).toContain(DELETE_ENV_DISPATCHER_FILE);
+        expect(h.calls).toEqual([]);
+      }
+    );
+
+    it("still refuses an Azure environment whose provider workflow is stale", async () => {
+      const h = onBranch({
+        ...azureOnlyBranch,
+        "delete-environment-azure.yml": "old guard"
+      });
+      const result = await h.run(undefined, "azure");
+      expect(result.outcome).toBe("failed");
+      expect(h.calls).toEqual([]);
+    });
+  });
 
   it("treats a workflow with no packaged template as stale", async () => {
     const { ["delete-environment-aws.yml"]: _omitted, ...withoutAws } =

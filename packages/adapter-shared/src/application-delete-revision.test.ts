@@ -115,12 +115,71 @@ describe("verified delete workflow revision", () => {
     await expect(
       resolveApplicationDeleteRevision(
         repo,
-        {
-          "delete-azure.yml": workflows["delete-azure.yml"]
-        },
+        [{ "delete-azure.yml": workflows["delete-azure.yml"] }],
         fixture()
       )
     ).rejects.toThrow("expected delete dispatcher");
+  });
+
+  // The release holds workflows committed before AWS: no AWS job, no AWS file.
+  const withAws = {
+    "delete-application.yml": `${workflows["delete-application.yml"]}\n  aws:\n    uses: ./.github/workflows/delete-aws.yml`,
+    "delete-azure.yml": workflows["delete-azure.yml"],
+    "delete-aws.yml": workflows["delete-azure.yml"]
+  };
+
+  it("verifies a release committed before AWS against the Azure-only set", async () => {
+    await expect(
+      resolveApplicationDeleteRevision(repo, [withAws, workflows], fixture())
+    ).resolves.toMatchObject({ kind: "verified", ref, commit });
+  });
+
+  it("refuses a release committed before AWS when only the AWS set is allowed", async () => {
+    await expect(
+      resolveApplicationDeleteRevision(repo, [withAws], fixture())
+    ).rejects.toThrow(
+      "The immutable release does not contain the expected delete-application.yml."
+    );
+  });
+
+  it("checks the first set when the release has no dispatcher", async () => {
+    const ports = fixture();
+    ports.files.delete(`${repo}/${dispatcher}@${commit}`);
+    await expect(
+      resolveApplicationDeleteRevision(repo, [withAws, workflows], ports)
+    ).rejects.toThrow(
+      "The immutable release does not contain the expected delete-application.yml."
+    );
+  });
+
+  it("skips a set without a dispatcher when choosing", async () => {
+    await expect(
+      resolveApplicationDeleteRevision(
+        repo,
+        [{ "delete-azure.yml": workflows["delete-azure.yml"] }, workflows],
+        fixture()
+      )
+    ).resolves.toMatchObject({ kind: "verified", ref, commit });
+  });
+
+  it("verifies a release with the AWS job against the full set", async () => {
+    const ports = fixture();
+    ports.files.set(
+      `${repo}/${dispatcher}@${commit}`,
+      withAws["delete-application.yml"]
+    );
+    ports.files.set(
+      `${repo}/.github/workflows/delete-aws.yml@${commit}`,
+      withAws["delete-aws.yml"]
+    );
+    await expect(
+      resolveApplicationDeleteRevision(repo, [withAws, workflows], ports)
+    ).resolves.toMatchObject({ kind: "verified", ref, commit });
+    expect(ports.file).toHaveBeenCalledWith(
+      repo,
+      ".github/workflows/delete-aws.yml",
+      commit
+    );
   });
 
   it("checks a pinned action only once even when several steps use it", async () => {
@@ -134,7 +193,7 @@ describe("verified delete workflow revision", () => {
       duplicateUses["delete-azure.yml"]
     );
     await expect(
-      resolveApplicationDeleteRevision(repo, duplicateUses, ports)
+      resolveApplicationDeleteRevision(repo, [duplicateUses], ports)
     ).resolves.toMatchObject({ kind: "verified", ref });
     expect(
       ports.file.mock.calls.filter(([owner]) => owner === "octo/composite")
@@ -144,7 +203,7 @@ describe("verified delete workflow revision", () => {
   it("uses an exact qualified tag and walks its pinned action manifests", async () => {
     const ports = fixture();
     await expect(
-      resolveApplicationDeleteRevision(repo, workflows, ports)
+      resolveApplicationDeleteRevision(repo, [workflows], ports)
     ).resolves.toEqual({
       kind: "verified",
       ref,
@@ -165,14 +224,14 @@ describe("verified delete workflow revision", () => {
       { tag_name: tag, draft: false, immutable: false }
     ]);
     await expect(
-      resolveApplicationDeleteRevision(repo, workflows, ports)
+      resolveApplicationDeleteRevision(repo, [workflows], ports)
     ).resolves.toEqual({ kind: "rollout" });
     expect(ports.file).not.toHaveBeenCalled();
     ports.responses.set(`${root}/releases?per_page=100&page=1`, [
       { tag_name: tag, draft: false }
     ]);
     await expect(
-      resolveApplicationDeleteRevision(repo, workflows, ports)
+      resolveApplicationDeleteRevision(repo, [workflows], ports)
     ).rejects.toThrow("immutable");
   });
 
@@ -189,7 +248,7 @@ describe("verified delete workflow revision", () => {
       { tag_name: tag, draft: false, immutable: true }
     ]);
     await expect(
-      resolveApplicationDeleteRevision(repo, workflows, ports)
+      resolveApplicationDeleteRevision(repo, [workflows], ports)
     ).resolves.toMatchObject({ kind: "verified", ref });
   });
 
@@ -205,7 +264,7 @@ describe("verified delete workflow revision", () => {
       );
     }
     await expect(
-      resolveApplicationDeleteRevision(repo, workflows, ports)
+      resolveApplicationDeleteRevision(repo, [workflows], ports)
     ).rejects.toThrow("inventory is incomplete");
     expect(ports.file).not.toHaveBeenCalled();
   });
@@ -229,7 +288,7 @@ describe("verified delete workflow revision", () => {
     await expect(
       resolveApplicationDeleteRevision(
         repo,
-        { ...workflows, "delete-application.yml": configured("dev") },
+        [{ ...workflows, "delete-application.yml": configured("dev") }],
         ports
       )
     ).resolves.toMatchObject({ kind: "verified", ref });
@@ -248,7 +307,7 @@ describe("verified delete workflow revision", () => {
       "runs:\n  using: node24"
     );
     await expect(
-      resolveApplicationDeleteRevision(repo, workflows, ports)
+      resolveApplicationDeleteRevision(repo, [workflows], ports)
     ).resolves.toMatchObject({ kind: "verified", ref });
     expect(ports.file).toHaveBeenCalledWith(
       "octo/nested",
@@ -346,7 +405,7 @@ describe("verified delete workflow revision", () => {
         );
       }
       await expect(
-        resolveApplicationDeleteRevision(repo, workflows, ports)
+        resolveApplicationDeleteRevision(repo, [workflows], ports)
       ).rejects.toThrow();
     }
   );
