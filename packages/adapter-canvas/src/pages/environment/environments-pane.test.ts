@@ -70,7 +70,7 @@ describe("environmentsPaneMarkup", () => {
       /<div id="aws-infra-warning" class="status info" role="status" hidden/
     );
     expect(html).toContain(
-      "Managed data services need subnets in at least two availability zones."
+      "one private subnet in each availability zone is selected. Managed data services need subnets in at least two zones, one per zone."
     );
   });
 

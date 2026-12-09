@@ -440,7 +440,7 @@ export function environmentsPaneMarkup(
 
       <!-- AWS infra -->
       <div id="panel-aws" style="display:none;">
-        <div class="rad-field__help">Select the EKS cluster your application runs on and the namespace for this environment. The VPC follows the cluster, and its private subnets are selected. Managed data services need subnets in at least two availability zones.</div>
+        <div class="rad-field__help">Select the EKS cluster your application runs on and the namespace for this environment. The VPC follows the cluster, and one private subnet in each availability zone is selected. Managed data services need subnets in at least two zones, one per zone.</div>
         <div style="display:flex; flex-direction:column; align-items:flex-start; gap:6px; margin:8px 0;">
           <div id="aws-discover-status" style="font-size:12px; color:var(--rad-text-tertiary);">Select a credential profile to discover resources.</div>
           <button type="button" id="aws-refresh-btn" class="rad-btn rad-btn--ghost" style="font-size:12px; padding:2px 10px;" disabled>↻ Refresh</button>
