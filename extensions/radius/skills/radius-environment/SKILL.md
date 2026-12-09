@@ -22,8 +22,6 @@ The environment tools and Canvas wizard share one operation owner: collect the e
 
 ### AWS
 
-AWS setup remains disabled by default. Enable the developer switch at extension startup; it is not a tool argument.
-
 1. **Form inputs**: env name, IAM role name or existing role ARN, AWS region, account ID, EKS cluster name, the cluster's VPC ID, and comma-separated subnet IDs in that VPC that cover at least two standard availability zones. Both role selectors may be supplied; the existing role ARN takes precedence. Setup authorizes the deploy identity and records its resolved role ARN and cloud settings as GitHub Environment variables.
 2. **Credential + cluster verification**: commits/updates `.github/workflows/verify-aws.yml` and dispatches it. The workflow logs into AWS via OIDC and runs `aws sts get-caller-identity`, then runs `aws eks update-kubeconfig` for the EKS cluster and `kubectl cluster-info` to confirm cluster access. Status is polled and shown live in the canvas.
 

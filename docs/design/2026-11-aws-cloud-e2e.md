@@ -7,7 +7,7 @@ This amends the [Cloud E2E environment lifecycle](./2026-08-cloud-e2e-environmen
 
 ## Current state
 
-The Cloud E2E tests run the canvas against real Azure once a day: create an environment, deploy, delete, and check that nothing is left. AWS setup, deploy, and delete are on `main` behind the `RADIUS_CANVAS_AWS=1` developer switch, but only tests with a fake `aws` CLI cover them. Setup creates one IAM role per repository, called the deploy role, that the repository's GitHub deploy workflows sign in to, and each environment adds its own permissions to it.
+The Cloud E2E tests run the canvas against real Azure once a day: create an environment, deploy, delete, and check that nothing is left. AWS setup, deploy, and delete are on `main`, but only tests with a fake `aws` CLI cover them. Setup creates one IAM role per repository, called the deploy role, that the repository's GitHub deploy workflows sign in to, and each environment adds its own permissions to it.
 
 A fake CLI can't show that AWS accepts the product's calls, that a pod can reach the database a recipe created, or that delete leaves nothing behind. A change that breaks AWS would reach users silently, and a leak would keep billing until someone noticed.
 
@@ -125,7 +125,7 @@ The ai-extensions maintainers own both clusters, and upgrades are automated. Eac
 
 ### What the test does
 
-Each step runs in the canvas, in order, with the AWS switch on.
+Each step runs in the canvas, in order.
 
 1. **Preflight.** The account, both clusters, and the isolated node group are as expected, and both clusters' upgrade policy is `STANDARD`. Nothing from an earlier run is left. The node groups are updated if needed and scaled up.
 2. **Create the main environment.** Setup reuses the deploy role, and adds exactly the trust subjects GitHub's format and the fixture's own OIDC settings give for the environment, one inline policy, and one access entry. Verify succeeds. The IAM policy simulator allows the deploy role RDS and EKS actions in `us-east-2` and denies them in `us-west-1`.

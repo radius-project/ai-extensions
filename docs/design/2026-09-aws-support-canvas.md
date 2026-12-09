@@ -179,7 +179,7 @@ Progress runs through the same three stages Azure reports.
 
 The compact policy is 610 characters for `us-east-2` and 615 for `ap-southeast-7`, excluding whitespace. Sixteen copies fit IAM's 10,240-character aggregate inline-policy limit if no other inline policies consume the space, or fourteen beside the repository's app-roles policy. Trust-policy limits apply separately. The compact policy no longer includes `account:GetPrimaryEmail`.
 
-AWS remains developer-gated. Setups from earlier experimental builds are not supported or migrated.
+Setups from earlier experimental builds are not supported or migrated.
 
 The policy name comes from the repository ID, so every attempt computes the same one, even after a rename. Another repository's policy on a shared role has a different name, so setup can't overwrite it. The setup journal saves each trust write's intent before sending it. Confirmed writes, including writes recovered after a lost response, record their subjects in the setup ledger. A retry reads that ledger to keep the subjects earlier attempts added before a rename. It never adds those old subjects back to the trust, because another repository can now claim that name. Completed setup also records `AWS_TRUST_SUBJECTS` in the GitHub environment. A rerun carries forward the saved subjects when the saved `AWS_ROLE_ARN` is the same role, and rereads them while holding the role lock. If the saved variables can't be read, or `AWS_TRUST_SUBJECTS` isn't a JSON list of subjects, setup stops before AWS changes rather than overwrite the list. Any repository admin can edit these variables, so setup uses them only to list what delete removes, never as proof of ownership. This does not enable automatic AWS authorization recovery after process restart.
 
