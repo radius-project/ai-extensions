@@ -4,6 +4,7 @@ import type {
   ObservedModelFile
 } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
+import { realpathSync } from "node:fs";
 
 export const AUTHORING_REVISION_POLL_MS = 5_000;
 
@@ -43,11 +44,30 @@ interface AuthoringRequest {
   nextRevisionCheckAt?: number;
 }
 
+function sameWorkspace(
+  left: string,
+  right: string | null | undefined
+): boolean {
+  if (left === right) return true;
+  if (!right) return false;
+  try {
+    return realpathSync.native(left) === realpathSync.native(right);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    )
+      return false;
+    throw error;
+  }
+}
+
 function sameCheckout(left: AuthoringTarget, right: AuthoringTarget): boolean {
   return (
     left.repo === right.repo &&
     left.branch === right.branch &&
-    left.workspace === right.workspace
+    sameWorkspace(left.workspace, right.workspace)
   );
 }
 
@@ -151,14 +171,16 @@ export function createModelAuthoringOwner(ports: {
         throw new Error("Cannot establish a current Radius authoring source.");
       }
       if (requests.has(token)) throw new Error("Duplicate authoring request.");
+      const replaced = [...requests.values()].filter(
+        (request) =>
+          !request.promoted &&
+          sameWorkspace(request.target.workspace, target.workspace)
+      );
       const staging =
         observed ?
           ports.staging(target.workspace, observed)
         : ports.staging(target.workspace);
-      for (const request of requests.values()) {
-        if (request.target.workspace === target.workspace && !request.promoted)
-          settle(request);
-      }
+      for (const request of replaced) settle(request);
       requests.set(token, {
         token,
         target: { ...target },
@@ -216,7 +238,10 @@ export function createModelAuthoringOwner(ports: {
     ) {
       if (closed || !workspace) return undefined;
       for (const request of requests.values()) {
-        if (request.promoted || request.target.workspace !== workspace)
+        if (
+          request.promoted ||
+          !sameWorkspace(request.target.workspace, workspace)
+        )
           continue;
         if (!request.current()) {
           settle(request);
@@ -269,7 +294,10 @@ export function createModelAuthoringOwner(ports: {
     assertStandalone(workspace: string | null | undefined) {
       if (closed) throw new Error("Radius publication is shutting down.");
       for (const request of requests.values()) {
-        if (request.target.workspace === workspace && request.current()) {
+        if (
+          sameWorkspace(request.target.workspace, workspace) &&
+          request.current()
+        ) {
           throw new Error(
             "This worktree has an active managed Radius authoring request; use its request token."
           );

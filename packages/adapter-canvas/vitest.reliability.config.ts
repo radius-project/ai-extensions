@@ -70,6 +70,7 @@ export default defineConfig({
       "src/runtime/app-model-handoff.test.ts",
       "src/runtime/canvas-model-authoring.test.ts",
       "src/runtime/model-authoring-owner.test.ts",
+      "src/runtime/managed-model-publication.test.ts",
       "src/runtime/modeling-activity.test.ts",
       "src/runtime/create-radius-canvas.test.ts",
       "src/graph-source-options.test.ts",
