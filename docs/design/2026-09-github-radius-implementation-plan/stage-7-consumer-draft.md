@@ -4,7 +4,7 @@ These runnable examples use existing workspace tests and production factories wi
 
 ## Graph: authorize the source, compile the staged snapshot
 
-Run [“compiles and disposes an owned workspace graph snapshot without Canvas”](https://github.com/radius-project/ai-extensions/blob/5222c038f3b05de9b20ab1e67cda2a12b2bf4ea1/packages/adapter-shared/src/graph-source-bindings.test.ts#L119) from the workspace root:
+Run [“compiles and disposes an owned workspace graph snapshot without Canvas”](../../../packages/adapter-shared/src/graph-source-bindings.test.ts) from the workspace root:
 
 ```sh
 pnpm exec vitest run packages/adapter-shared/src/graph-source-bindings.test.ts
@@ -14,7 +14,7 @@ The case imports the shared root barrel and the core workspace package, then cre
 
 ## Deployment: observe only an owner-issued invocation
 
-Run [“dispatches and observes success through the same concrete bindings without Canvas”](https://github.com/radius-project/ai-extensions/blob/5222c038f3b05de9b20ab1e67cda2a12b2bf4ea1/packages/adapter-shared/src/production-deployment.test.ts#L1090) and [“observes a confirmed failure without dispatching or requesting another repair”](https://github.com/radius-project/ai-extensions/blob/5222c038f3b05de9b20ab1e67cda2a12b2bf4ea1/packages/adapter-shared/src/production-deployment.test.ts#L1146):
+Run “dispatches and observes success through the same concrete bindings without Canvas” and “observes a confirmed failure without dispatching or requesting another repair” in the [shared deployment suite](../../../packages/adapter-shared/src/production-deployment.test.ts):
 
 ```sh
 pnpm exec vitest run packages/adapter-shared/src/production-deployment.test.ts
@@ -22,7 +22,7 @@ pnpm exec vitest run packages/adapter-shared/src/production-deployment.test.ts
 
 The fixture constructs `createProductionDeploymentRuntime` with controlled command ports. `start` returns an invocation with an `observationId`; pass that handle to `runtime.owner.lookup({ observationId })` on the same owner. The runtime, not the consumer's lookup, drives the monitor. On confirmed failure, the test waits for the runtime's first repair handoff and then verifies that repeated lookups add no commands or repair requests. Neither an unknown observation handle nor the workflow run ID can select the invocation. An observation handle never authorizes retry or repair.
 
-The separate [registered Canvas status case](https://github.com/radius-project/ai-extensions/blob/5222c038f3b05de9b20ab1e67cda2a12b2bf4ea1/packages/adapter-canvas/test/integration/runtime/runtime-contracts.test.ts#L367) waits for an unconfirmed run and its passive notice, then polls the actual `radius_deploy_status` handler without constructing a server. The handler returns fenced diagnostics and does not start, dispatch or request repair.
+The separate [registered Canvas status case](../../../packages/adapter-canvas/test/integration/runtime/runtime-contracts.test.ts) waits for an unconfirmed run and its passive notice, then polls the actual `radius_deploy_status` handler without constructing a server. The test checks the delivered notice, and the handler returns fenced diagnostics without starting, dispatching, or requesting repair.
 
 ## Host obligations
 
