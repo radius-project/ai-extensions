@@ -438,31 +438,34 @@ it.each([
   }
 );
 
-it.each(["unavailable", "mismatched"])(
-  "returns a durable receipt but keeps the claim when corroboration is %s",
-  async (observation) => {
-    const { claims, make, gh } = fixture();
-    const error = new Error("GitHub read unavailable");
-    gh.read.mockImplementation(async (request) => {
-      if (request === "/user") return account;
-      if (observation === "mismatched") return { ...run, workflow_id: 12 };
-      throw error;
-    });
-    await expect(
-      make().execute(target, gh, async (prepare) => {
-        const journal = prepare(evidence);
-        journal.beforeSend(correlation);
-        journal.received(42);
-        return { kind: "accepted", runId: 42, ...correlation };
-      })
-    ).resolves.toEqual({ kind: "accepted", runId: 42, ...correlation });
-    if (observation === "unavailable")
-      expect(gh.reportError).toHaveBeenCalledWith(error);
-    else expect(gh.reportError).not.toHaveBeenCalled();
-    expect(claims.pendingDelete(target)?.receipt).toBe(42);
-    expect(claims.acquireTransient(target)).toBeNull();
-  }
-);
+it("returns a durable receipt without reading the run and leaves the claim for reconciliation", async () => {
+  const { claims, make, gh } = fixture();
+  const completed = { ...run, status: "completed", conclusion: "success" };
+  gh.read.mockImplementation(async (request) => {
+    if (request === "/user") return account;
+    if (request === path) return completed;
+    throw new Error(`Unexpected read: ${request}`);
+  });
+  await expect(
+    make().execute(target, gh, async (prepare) => {
+      const journal = prepare(evidence);
+      journal.beforeSend(correlation);
+      journal.received(42);
+      return { kind: "accepted", runId: 42, ...correlation };
+    })
+  ).resolves.toEqual({ kind: "accepted", runId: 42, ...correlation });
+  expect(gh.read).not.toHaveBeenCalledWith(
+    expect.stringContaining("/actions/runs/")
+  );
+  expect(gh.reportError).not.toHaveBeenCalled();
+  expect(claims.pendingDelete(target)?.receipt).toBe(42);
+  expect(claims.acquireTransient(target)).toBeNull();
+  await expect(make().reconcile(target, gh)).resolves.toMatchObject({
+    run: { id: 42, terminal: true },
+    settled: true
+  });
+  expect(claims.pendingDelete(target)).toBeNull();
+});
 
 it("does not return a run receipt if the durable write fails", async () => {
   const { claims, gh } = fixture();

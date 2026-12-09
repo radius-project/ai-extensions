@@ -720,7 +720,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
         };
         let published = received;
         let terminal = false;
-        let observationUnavailable = true;
+        let observationUnavailable = !received;
+        let runReads = 0;
         let providerAvailable = true;
         let saveReceiptOnRunRead = false;
         const claims = createDeploymentMutationClaims(directory);
@@ -766,10 +767,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             });
           }
           if (args[1]?.endsWith("/actions/runs/8")) {
-            if (observationUnavailable) {
-              observationUnavailable = false;
-              throw observationFailure;
-            }
+            runReads += 1;
             if (saveReceiptOnRunRead) {
               const pending = claims.pendingDelete({
                 ...deleteFixtureTarget,
@@ -830,9 +828,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             dispatch: "unconfirmed"
           });
         }
-        expect(log).toHaveBeenCalledWith(
-          expect.stringContaining(observationFailure.message)
-        );
+        if (received) {
+          expect(runReads).toBe(0);
+          expect(log).not.toHaveBeenCalled();
+        } else
+          expect(log).toHaveBeenCalledWith(
+            expect.stringContaining(observationFailure.message)
+          );
         expect(
           claims.pendingDelete({
             ...deleteFixtureTarget,
