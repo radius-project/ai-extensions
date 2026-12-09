@@ -100,17 +100,17 @@ export function createRadiusTools(
         fromFile,
         target,
         log: logToSession,
-        beforeSpawn: () => authoring.assertStandalone(workspace)
+        beforeSpawn: () => authoring.assertStandaloneWorkspace(workspace)
       }),
     publishRecipe: (file, target, workspace) =>
       deps.withGhcrDockerConfig((env) => {
-        authoring.assertStandalone(workspace);
+        authoring.assertStandaloneWorkspace(workspace);
         return deps.rad.runRadBicepPublish({
           file,
           target,
           env,
           log: logToSession,
-          beforeSpawn: () => authoring.assertStandalone(workspace)
+          beforeSpawn: () => authoring.assertStandaloneWorkspace(workspace)
         });
       })
   });
@@ -385,9 +385,8 @@ export function createRadiusTools(
             return `Published custom-type extension to ${target}. Reference it from the staged bicepconfig.json.`;
           }
           const { workspacePath } = await workspaceState();
-          authoring.assertStandalone(workspacePath);
           const result = await publication.compileExtension(
-            workspacePath,
+            authoring.captureStandaloneWorkspace(workspacePath),
             args
           );
           if (result.kind === "missing") {
@@ -408,9 +407,17 @@ export function createRadiusTools(
             token ?
               await managedPublication.recipe(token, args.file, args.target)
             : await publication.publishRecipe(
-                workspaceState,
+                async () => {
+                  const { workspacePath, workspaceRepo } =
+                    await workspaceState();
+                  return {
+                    workspacePath:
+                      authoring.captureStandaloneWorkspace(workspacePath),
+                    workspaceRepo
+                  };
+                },
                 args,
-                authoring.assertStandalone
+                authoring.assertStandaloneWorkspace
               );
           if (result.kind === "refused") return result.error;
           if (result.kind === "missing") {

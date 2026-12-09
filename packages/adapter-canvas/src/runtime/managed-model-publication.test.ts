@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -42,7 +43,9 @@ afterEach(() => {
 });
 
 function fixture() {
-  const workspace = realpathSync(mkdtempSync(join(tmpdir(), "radius-direct-")));
+  const workspace = realpathSync.native(
+    mkdtempSync(join(tmpdir(), "radius-direct-"))
+  );
   trees.add(workspace);
   const git = (...args: string[]) =>
     execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
@@ -56,10 +59,11 @@ function fixture() {
     sourceRevision: "source-1"
   };
   const resolveTarget = vi.fn(async () => ({ ...target }));
+  const warnRevisionUnavailable = vi.fn();
   const owner = createModelAuthoringOwner({
     staging: beginManagedRun,
     resolveTarget,
-    warnRevisionUnavailable: vi.fn(),
+    warnRevisionUnavailable,
     now: () => 0
   });
   const runValidator = vi.fn<
@@ -148,6 +152,7 @@ function fixture() {
     git,
     target,
     resolveTarget,
+    warnRevisionUnavailable,
     owner,
     queue,
     runValidator,
@@ -161,21 +166,89 @@ function fixture() {
 }
 
 describe("direct managed authoring with production staging", () => {
+  it("does not identify a path below a file as the reserved checkout", async () => {
+    const h = fixture();
+    h.stage();
+    try {
+      const notDirectory = join(h.workspace, "README.md", "child");
+      expect(h.owner.captureStandaloneWorkspace(notDirectory)).toBe(
+        notDirectory
+      );
+      expect(() =>
+        h.owner.begin(
+          "not-directory",
+          { ...h.target, workspace: notDirectory },
+          () => true,
+          vi.fn()
+        )
+      ).toThrow();
+      h.resolveTarget.mockResolvedValue({
+        ...h.target,
+        workspace: notDirectory,
+        sourceRevision: "changed"
+      });
+      await h.owner.retireIfSourceChanged(token);
+      expect(h.warnRevisionUnavailable).not.toHaveBeenCalled();
+      expect(() => h.owner.captureStandaloneWorkspace(h.workspace)).toThrow(
+        "active managed"
+      );
+    } finally {
+      await h.owner.close();
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses an unresolvable workspace and reports the failed revision check",
+    async () => {
+      const h = fixture();
+      h.stage();
+      try {
+        const loop = join(h.workspace, "loop");
+        symlinkSync(loop, loop, "dir");
+        expect(() => h.owner.captureStandaloneWorkspace(loop)).toThrow();
+        expect(() =>
+          h.owner.begin(
+            "unresolvable",
+            { ...h.target, workspace: loop },
+            () => true,
+            vi.fn()
+          )
+        ).toThrow();
+        h.resolveTarget.mockResolvedValue({
+          ...h.target,
+          workspace: loop,
+          sourceRevision: "changed"
+        });
+        await h.owner.retireIfSourceChanged(token);
+        expect(h.warnRevisionUnavailable).toHaveBeenCalledOnce();
+        expect(() => h.owner.captureStandaloneWorkspace(h.workspace)).toThrow(
+          "active managed"
+        );
+      } finally {
+        await h.owner.close();
+      }
+    }
+  );
+
   it("recognizes a checkout alias without blocking a distinct checkout", async () => {
     const h = fixture();
     h.stage();
     const other = fixture();
     const alias = join(other.workspace, "alias");
     symlinkSync(h.workspace, alias, "junction");
-    expect(() => h.owner.assertStandalone(other.workspace)).not.toThrow();
-    expect(() => h.owner.assertStandalone(alias)).toThrow("active managed");
+    expect(h.owner.captureStandaloneWorkspace(other.workspace)).toBe(
+      other.workspace
+    );
+    expect(() => h.owner.captureStandaloneWorkspace(alias)).toThrow(
+      "active managed"
+    );
     expect(
       h.owner.currentRun(h.target.repo, [h.target.branch], alias)?.token
     ).toBe(token);
     h.target.workspace = alias;
     h.begin(process.execPath, undefined, "replacement");
     await expect(h.owner.finish(token)).rejects.toThrow("expired");
-    expect(() => h.owner.assertStandalone(h.workspace)).toThrow(
+    expect(() => h.owner.captureStandaloneWorkspace(h.workspace)).toThrow(
       "active managed"
     );
     await h.owner.close();
@@ -191,7 +264,7 @@ describe("direct managed authoring with production staging", () => {
     try {
       unlinkSync(alias);
       h.target.workspace = h.workspace;
-      expect(() => h.owner.assertStandalone(h.workspace)).toThrow(
+      expect(() => h.owner.captureStandaloneWorkspace(h.workspace)).toThrow(
         "active managed"
       );
       expect(
@@ -230,12 +303,15 @@ describe("direct managed authoring with production staging", () => {
     expect(h.compile).toHaveBeenCalledWith(
       expect.objectContaining({ fromFile: join(dir, "custom-types.yaml") })
     );
-    expect(() => h.owner.assertStandalone(h.workspace)).toThrow(
+    expect(() => h.owner.captureStandaloneWorkspace(h.workspace)).toThrow(
       "active managed"
     );
-    expect(() => h.owner.assertStandalone(`${h.workspace}${sep}.`)).toThrow(
-      "active managed"
-    );
+    expect(() =>
+      h.owner.captureStandaloneWorkspace(`${h.workspace}${sep}.${sep}`)
+    ).toThrow("active managed");
+    expect(() =>
+      h.owner.captureStandaloneWorkspace(`${h.workspace}${sep}absent${sep}..`)
+    ).toThrow("active managed");
     await expect(h.owner.finish(token)).resolves.toMatchObject({
       gitError: ""
     });
@@ -251,7 +327,7 @@ describe("direct managed authoring with production staging", () => {
     expect(
       readFileSync(join(h.workspace, ".radius", "app.bicep"), "utf8")
     ).toBe(model);
-    expect(() => h.owner.assertStandalone(h.workspace)).not.toThrow();
+    expect(h.owner.captureStandaloneWorkspace(h.workspace)).toBe(h.workspace);
     await expect(h.publication.compile(token)).rejects.toThrow("expired");
   });
 
@@ -273,7 +349,7 @@ describe("direct managed authoring with production staging", () => {
       /missing|incomplete/i
     );
     expect(h.runValidator).not.toHaveBeenCalled();
-    expect(() => h.owner.assertStandalone(h.workspace)).not.toThrow();
+    expect(h.owner.captureStandaloneWorkspace(h.workspace)).toBe(h.workspace);
   });
 
   it("does not commit if cancellation re-enters from the final liveness check", async () => {
@@ -332,6 +408,93 @@ describe("direct managed authoring with production staging", () => {
   });
 
   describe("registered managed authoring handlers", () => {
+    it.each([
+      { tool: "compile", change: "remove" },
+      { tool: "compile", change: "retarget" },
+      { tool: "recipe", change: "remove" },
+      { tool: "recipe", change: "retarget" }
+    ])(
+      "rechecks the captured checkout after $tool preparation and alias $change",
+      async ({ tool, change }) => {
+        const h = fixture();
+        const other = fixture();
+        const alias = join(other.workspace, "alias");
+        symlinkSync(h.workspace, alias, "junction");
+        const radius = join(h.workspace, ".radius");
+        mkdirSync(radius);
+        writeFileSync(join(radius, "custom-types.yaml"), "manifest");
+        writeFileSync(join(radius, recipe), "recipe");
+        const { deps, sessionHolder } = createFakeDependencies({
+          workspaceContext: { ...h.target, workspacePath: alias }
+        });
+        sessionHolder.set(createFakeSession());
+        deps.publishTargets.validateGhcrTargetForRepo =
+          validateGhcrTargetForRepo;
+        const entered = createDeferred<void>();
+        const release = createDeferred<void>();
+        const effect = vi.fn();
+        const prepare = async () => {
+          entered.resolve();
+          await release.promise;
+        };
+        deps.rad.runRadBicepPublishExtension = async ({
+          fromFile,
+          beforeSpawn
+        }) => {
+          expect(fromFile).toBe(join(radius, "custom-types.yaml"));
+          await prepare();
+          beforeSpawn?.();
+          effect();
+        };
+        deps.withGhcrDockerConfig = async (run) => {
+          if (change === "remove") await prepare();
+          return run({ DOCKER_CONFIG: "fixture-config" });
+        };
+        deps.rad.runRadBicepPublish = async ({ file, target, beforeSpawn }) => {
+          expect(file).toBe(join(radius, recipe));
+          if (change === "retarget") await prepare();
+          beforeSpawn?.();
+          effect();
+          return target;
+        };
+        const { tools } = createRadiusTools(
+          deps,
+          { announce: vi.fn(), release: vi.fn(), inFlight: async () => false },
+          createMissingModelHandoffClaims(() => 0),
+          h.owner
+        );
+        const name =
+          tool === "compile" ?
+            "radius_publish_custom_type_extension"
+          : "radius_publish_recipe";
+        const handler = tools.find((entry) => entry.name === name)?.handler;
+        if (!handler) throw new Error(`Missing registered tool: ${name}`);
+        const pending = handler(
+          tool === "compile" ? {} : { file: recipe, target: registry }
+        );
+        try {
+          await Promise.race([
+            entered.promise,
+            pending.then(() => {
+              throw new Error("Publication returned before preparation");
+            })
+          ]);
+          unlinkSync(alias);
+          if (change === "retarget")
+            symlinkSync(other.workspace, alias, "junction");
+          h.stage();
+        } finally {
+          release.resolve();
+          try {
+            await expect(pending).resolves.toContain("active managed");
+            expect(effect).not.toHaveBeenCalled();
+          } finally {
+            await h.owner.close();
+          }
+        }
+      }
+    );
+
     it("keeps managed and standalone result contracts through the registered boundary", async () => {
       const h = fixture();
       const dir = h.stage();

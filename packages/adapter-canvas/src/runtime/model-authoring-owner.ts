@@ -5,6 +5,7 @@ import type {
 } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
 import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 
 export const AUTHORING_REVISION_POLL_MS = 5_000;
 
@@ -47,15 +48,16 @@ interface AuthoringRequest {
 }
 
 function workspaceIdentity(workspace: string): string {
+  const normalized = resolve(workspace);
   try {
-    return realpathSync.native(workspace);
+    return realpathSync.native(normalized);
   } catch (error) {
     if (
       error instanceof Error &&
       "code" in error &&
       (error.code === "ENOENT" || error.code === "ENOTDIR")
     )
-      return workspace;
+      return normalized;
     throw error;
   }
 }
@@ -154,6 +156,18 @@ export function createModelAuthoringOwner(ports: {
     if (!request)
       throw new Error("Unknown or expired Radius authoring request.");
     return request;
+  }
+
+  function assertStandaloneWorkspace(identity: string | null | undefined) {
+    if (closed) throw new Error("Radius publication is shutting down.");
+    if (!identity) return;
+    for (const request of requests.values()) {
+      if (request.workspaceIdentity === identity && request.current()) {
+        throw new Error(
+          "This worktree has an active managed Radius authoring request; use its request token."
+        );
+      }
+    }
   }
 
   return {
@@ -289,18 +303,12 @@ export function createModelAuthoringOwner(ports: {
       await Promise.allSettled(activeWork);
       return !unconfirmedExit;
     },
-    assertStandalone(workspace: string | null | undefined) {
-      if (closed) throw new Error("Radius publication is shutting down.");
-      if (!workspace || !requests.size) return;
-      const identity = workspaceIdentity(workspace);
-      for (const request of requests.values()) {
-        if (request.workspaceIdentity === identity && request.current()) {
-          throw new Error(
-            "This worktree has an active managed Radius authoring request; use its request token."
-          );
-        }
-      }
+    captureStandaloneWorkspace(workspace: string | null | undefined) {
+      const identity = workspace ? workspaceIdentity(workspace) : workspace;
+      assertStandaloneWorkspace(identity);
+      return identity;
     },
+    assertStandaloneWorkspace,
     async publish<T>(
       token: string,
       publicationKey: (
