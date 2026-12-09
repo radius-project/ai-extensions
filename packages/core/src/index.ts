@@ -32,7 +32,14 @@ export {
   admitApplicationDelete,
   type AdmittedApplicationDelete
 } from "./application-delete-admission.js";
-export { evaluateDeleteConflictEvidence } from "./delete-conflict-evidence.js";
+export {
+  DELETE_RESULT_ARTIFACT,
+  DELETE_RESULT_FILE,
+  findDeleteResultArtifact,
+  evaluateDeleteConflictEvidence,
+  evaluateEnvironmentDeleteFailure,
+  evaluateForcedDeleteResult
+} from "./delete-conflict-evidence.js";
 export * from "./workflow-application-identity.js";
 export {
   selectLatestWorkflowRunId,

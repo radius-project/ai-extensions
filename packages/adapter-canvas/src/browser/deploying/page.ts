@@ -15,7 +15,9 @@ import {
   DELETE_FAILED_STATUS,
   FORCE_DELETE_ORPHAN_NOTICE,
   forceDeletePrompt,
-  probeDeleteConflict
+  forcedDeleteSkipNotice,
+  probeDeleteConflict,
+  readForcedDeleteResult
 } from "../force-delete.js";
 import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
 import { readBoolean, readNumber, readRecord, readString } from "../json.js";
@@ -490,11 +492,15 @@ export function initializeDeployingPage(
   // The message uses textContent by default so server-provided strings can
   // never inject markup; isHtml is only for intentionally-built, escaped
   // markup produced below.
+  // Counts messages shown or dismissed, so a late follow-up can tell whether
+  // the message it means to extend is still the one on screen.
+  let inlineShown = 0;
   const showInline = (
     kind: "success" | "error" | "info",
     message: string,
     isHtml = false
   ): void => {
+    inlineShown++;
     inlineStatus.style.display = "flex";
     inlineStatus.className = `rad-inline rad-inline--${kind}`;
     release(inlineBindings);
@@ -516,6 +522,7 @@ export function initializeDeployingPage(
     close.setAttribute("aria-label", "Dismiss");
     close.textContent = "✕";
     bind(inlineBindings, close, "click", () => {
+      inlineShown++;
       inlineStatus.style.display = "none";
     });
     inlineStatus.appendChild(icon);
@@ -1077,12 +1084,7 @@ export function initializeDeployingPage(
           return;
         }
         forceConfirm.show({
-          ...forceDeletePrompt(
-            app,
-            environment,
-            result.resourceState,
-            result.forced
-          ),
+          ...forceDeletePrompt(app, environment, result),
           onConfirm: () => {
             deletionTargets.set(key, expected);
             runDelete(app, environment, true);
@@ -1230,15 +1232,34 @@ export function initializeDeployingPage(
         if (!row) {
           finish();
           renderDeployments();
+          const deleted = `Deployment of ${names} has been successfully deleted.`;
+          if (!target.forced) {
+            showInline("success", deleted + runLink, true);
+            return;
+          }
+          const forcedDeleted = (followUp: string): string =>
+            `${deleted} ${escapeBrowserHtml([FORCE_DELETE_ORPHAN_NOTICE, followUp].filter(Boolean).join(" "))}${runLink}`;
           showInline(
             "success",
-            `Deployment of ${names} has been successfully deleted.` +
-              (target.forced ?
-                ` ${escapeBrowserHtml(FORCE_DELETE_ORPHAN_NOTICE)}`
-              : "") +
-              runLink,
+            forcedDeleted("Checking which recipe deployments Radius skipped…"),
             true
           );
+          const shown = inlineShown;
+          // A forced delete may have skipped recipe deployments whose
+          // resources remain, and only its own run can say which.
+          void readForcedDeleteResult(context, {
+            repo: options.repo,
+            application: app,
+            runUrl: target.runUrl,
+            deleteLogin
+          }).then((result) => {
+            if (!entry.active || inlineShown !== shown) return;
+            showInline(
+              "success",
+              forcedDeleted(forcedDeleteSkipNotice(result)),
+              true
+            );
+          });
           return;
         }
         if (isThisDeleteFailure(row, target)) {
