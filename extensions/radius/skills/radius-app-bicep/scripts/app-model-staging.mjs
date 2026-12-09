@@ -458,8 +458,14 @@ function directoryIdentity(target) {
 
 // --- begin -----------------------------------------------------------------
 
-function begin(radiusDir, dirName) {
-  mkdirSync(radiusDir, { recursive: true });
+function begin(requestedRadiusDir, dirName) {
+  mkdirSync(requestedRadiusDir, { recursive: true });
+  // resolveRadiusDir can canonicalize `.radius` only once it exists, and this
+  // call may have just created it. Publish and abort confine the staging
+  // directory to the canonical `.radius`, so a path printed under a symlinked
+  // parent, such as macOS's /tmp or /var, would be refused by the very
+  // commands it is printed for.
+  const radiusDir = realpathSync(requestedRadiusDir);
   // Age cannot prove that another session has finished writing.
   const stagingDir = path.join(radiusDir, dirName);
   try {
