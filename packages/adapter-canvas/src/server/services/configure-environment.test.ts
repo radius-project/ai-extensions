@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { requestStop } from "../../operations.js";
-import { guardStopBoundary } from "../../server.js";
+import { guardStopBoundary } from "../../runtime/environment-setup-effects.js";
 import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import { configureEnvironmentFixture as fixture } from "../../../test/support/server/configure-environment.js";
 import { createConfigureEnvironmentService } from "./configure-environment.js";

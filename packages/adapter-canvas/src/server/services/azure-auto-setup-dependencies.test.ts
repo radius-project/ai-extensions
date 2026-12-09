@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { successfulSelectedGhExecutor } from "../../test/support/server/selected-gh.js";
+import { successfulSelectedGhExecutor } from "../../../test/support/server/selected-gh.js";
 import type {
   AzureAutoSetupExternalPort,
   AzureAutoSetupOperation,
@@ -7,7 +7,7 @@ import type {
   AzureAutoSetupOperationLifecyclePort,
   AzureAutoSetupOperationProgressPort,
   AzureAutoSetupTempFilePort
-} from "./routes/azure-auto-setup-types.js";
+} from "./azure-auto-setup-types.js";
 import { composeAzureAutoSetupDependencies } from "./azure-auto-setup-dependencies.js";
 
 const operation: AzureAutoSetupOperation = {

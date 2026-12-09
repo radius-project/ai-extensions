@@ -24,7 +24,6 @@ export function configureEnvironmentFixture() {
   }));
   const dependencies: ConfigureEnvironmentDependencies = {
     getSelectedGitHubExecutor: () => successfulSelectedGhExecutor(),
-    readInstanceEntry: unexpected,
     isValidRepoSlug,
     getOperation: (id) => (id === operation.operationId ? operation : null),
     isStale: () => false,

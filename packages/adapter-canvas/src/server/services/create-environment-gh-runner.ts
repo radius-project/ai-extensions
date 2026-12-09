@@ -1,4 +1,4 @@
-import { toGhCommandResult } from "../services/gh-command-result.js";
+import { toGhCommandResult } from "./gh-command-result.js";
 import type {
   CreateEnvironmentCliExec,
   CreateEnvironmentCliOptions,
@@ -7,7 +7,7 @@ import type {
 import type { SelectedGhExecutor } from "../../gh.js";
 import { setSetupEnvironmentVariable } from "@radius-project/core";
 import { setupValueDigest } from "@radius-project/adapter-shared";
-import { createSetupWorkflowRecoveryPort } from "../services/setup-workflow-recovery.js";
+import { createSetupWorkflowRecoveryPort } from "./setup-workflow-recovery.js";
 
 // GitHub command binding for environment setup.
 // Create Environment supplies a selected-account executor, so every
@@ -65,7 +65,7 @@ export interface WorkflowScopeGhRunner {
 // Pure predicate, re-exported so the workflow committer and publisher keep
 // importing it from this slice while the canonical implementation lives with
 // the fallback decision it belongs to.
-export { needsWorkflowScope } from "../services/workflow-credential-fallback.js";
+export { needsWorkflowScope } from "./workflow-credential-fallback.js";
 
 export function createWorkflowScopeGhRunner(
   ports: WorkflowScopeGhRunnerPorts,

@@ -10,7 +10,7 @@ import {
   buildRadiusAppProvenanceTags,
   type ResolveOidcSubjectResult
 } from "../../azure-oidc.js";
-import { ensureServicePrincipal } from "../../server.js";
+import { ensureServicePrincipal } from "../../runtime/environment-setup-effects.js";
 import { resolveAzureAutoSetupApplication } from "./azure-auto-setup-application.js";
 import { configureAzureAutoSetupCredentials } from "./azure-auto-setup-credentials.js";
 import type {

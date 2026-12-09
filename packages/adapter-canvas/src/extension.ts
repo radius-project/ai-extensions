@@ -1,3 +1,4 @@
+import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 // Extension: radius — SDK entry (joinSession wiring).
 //
 // This is the ONLY place in the codebase that imports the SDK's joinSession
@@ -70,6 +71,7 @@ import {
 import {
   createProductionCanvasServerRuntime,
   invalidateDeployListCache,
+  invalidateEnvironmentListCache,
   setAppBicepHandoff,
   setSessionPromptHandler,
   setOpenSourceHandler
@@ -186,15 +188,21 @@ const deploymentAccount = createDeploymentAccountResolver({
   },
   redactDiagnostic: redactGhCredentials
 });
+const environment = createProductionEnvironmentBinding({
+  executionOwner,
+  accountContext,
+  awsEnabled,
+  invalidateEnvironmentListing: invalidateEnvironmentListCache
+});
 const {
   servers,
   getOrCreateServer,
   stopServer,
   getLastWebviewActivityAt,
-  environmentServices,
   prepareGraphSelection,
   setAuthoringLifecycle
 } = createProductionCanvasServerRuntime({
+  environment,
   executionOwner,
   accountContext,
   deploymentRuntime,
@@ -218,7 +226,7 @@ const dependencies: RadiusExtensionDependencies = {
   readDeploymentModel,
   executionOwner,
   environment: createEnvironmentTools({
-    ...environmentServices,
+    ...environment,
     owner: executionOwner,
     session: sessionHolder,
     account: deploymentAccount,
