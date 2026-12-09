@@ -166,7 +166,7 @@ import {
   findDeleteEnvironmentRefusalProblems,
   findDeployedApplicationProblems,
   findSurvivingArtifactProblems,
-  REQUIRED_LIFECYCLE_WORKFLOWS,
+  azureLifecycleWorkflows,
   readApplicationNames,
   repositoryListingPath,
   requireSingleApplication
@@ -222,6 +222,10 @@ const orphanAppGate = evaluateSeededAppGate(
   process.env[ORPHAN_APP_NAME_VARIABLE]
 );
 const WORKFLOW_DIRECTORY = ".github/workflows";
+// The Azure journey runs with the AWS developer switch on, so it covers what
+// AWS adds to every repository. The Copilot app reads the switch from its own
+// environment, which its host doesn't set yet, so that host keeps AWS off.
+const AWS_ON = cloudCanvasHost === "harness";
 // Runs first: a local run against the developer's own fixture copy signs in
 // here, before the token variables below are read.
 const cloudRun = prepareCloudRun(runGhSync);
@@ -787,7 +791,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         initialPage: "graph",
         repository: cloud.repository,
         branch: cloud.defaultBranch,
-        workspacePath: session.path
+        workspacePath: session.path,
+        aws: AWS_ON
       });
       await expect(
         canvas.target.locator(".react-flow__node").first()
@@ -822,7 +827,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "credentials",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
 
@@ -963,7 +969,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
           ),
           cloud.environmentName
         ),
-        requiredPaths: REQUIRED_LIFECYCLE_WORKFLOWS
+        requiredPaths: azureLifecycleWorkflows(AWS_ON)
       });
       expect(
         publication.outcome,
@@ -995,7 +1001,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "deploying",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
     const observer = workflowObserver();
@@ -1099,7 +1106,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "environment",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
     let primaryError: unknown;
@@ -1164,7 +1172,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "deploying",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
     let primaryError: unknown;
@@ -1278,7 +1287,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "environment",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
     const observer = workflowObserver();
@@ -1361,7 +1371,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "credentials",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     // An empty configuration directory is a CLI with no sign-in. The profile
     // and the form are completed first, while the CLI is still signed in.
@@ -1464,7 +1475,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         initialPage: "credentials",
         repository: cloud.repository,
         branch: cloud.defaultBranch,
-        workspacePath: cloud.workspacePath
+        workspacePath: cloud.workspacePath,
+        aws: AWS_ON
       });
       let primaryError: unknown;
       try {
@@ -1523,7 +1535,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "credentials",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
 
