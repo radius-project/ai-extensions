@@ -2,7 +2,8 @@ import type { AwsCommandResult } from "../../../src/server/services/aws-cli-sess
 
 // The RDS state the Cloud E2E cleanup sweep reads and deletes: DB instances,
 // DB subnet groups, DB parameter groups, and manual DB snapshots, each in one
-// region. It enforces the rules the RDS API reference documents, so a sweep
+// region, and the DocumentDB clusters and cluster snapshots that share the
+// RDS API. It enforces the rules the RDS API reference documents, so a sweep
 // that sends a call the real service refuses fails here too:
 //
 // - DeleteDBInstance takes exactly one of SkipFinalSnapshot or
@@ -36,8 +37,37 @@ import type { AwsCommandResult } from "../../../src/server/services/aws-cli-sess
 //   final snapshot.
 // - An instance has an Endpoint (Address and Port) only once RDS has created
 //   it, so one still `creating` has none.
+// - DocumentDB uses the RDS API, so `aws rds` lists its instances, clusters,
+//   subnet groups, and cluster snapshots, with their TagList, and the
+//   DescribeDBInstances, DescribeDBClusters, and DescribeDBClusterSnapshots
+//   filters narrow them by engine. `aws docdb` deletes them:
+//   - DeleteDBInstance takes no final-snapshot flag; a cluster's instance
+//     has none.
+//     https://docs.aws.amazon.com/documentdb/latest/developerguide/API_DeleteDBInstance.html
+//   - DeleteDBCluster takes exactly one of SkipFinalSnapshot or
+//     FinalDBSnapshotIdentifier (InvalidParameterCombination otherwise), and
+//     deletes only an `available` cluster with no instance
+//     (InvalidDBClusterStateFault otherwise) and without deletion protection
+//     (InvalidParameterCombination, as RDS answers; the code isn't
+//     documented for DocumentDB). A final snapshot name already
+//     taken is DBClusterSnapshotAlreadyExistsFault, and an unknown cluster
+//     DBClusterNotFoundFault.
+//     https://docs.aws.amazon.com/documentdb/latest/developerguide/db-cluster-delete.html
+//     https://docs.aws.amazon.com/documentdb/latest/developerguide/API_DeleteDBCluster.html
+//   - DeleteDBSubnetGroup refuses a group a cluster or instance uses.
+//     https://docs.aws.amazon.com/documentdb/latest/developerguide/API_DeleteDBSubnetGroup.html
+//   - DeleteDBClusterSnapshot deletes only an `available` snapshot
+//     (InvalidDBClusterSnapshotStateFault), and an unknown one is
+//     DBClusterSnapshotNotFoundFault.
+//     https://docs.aws.amazon.com/documentdb/latest/developerguide/API_DeleteDBClusterSnapshot.html
+//   - A DBCluster names its subnet group, not its VPC; a DBClusterSnapshot
+//     has its VpcId.
+//     https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBCluster.html
+//     https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBClusterSnapshot.html
 // - Not stated by AWS, so taken pessimistically: the tags copied to a final
-//   snapshot show up a few describe reads after the snapshot itself.
+//   snapshot show up a few describe reads after the snapshot itself, and
+//   a deleted cluster, like an instance, is listed as `deleting` for a few
+//   reads.
 //   https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBInstance.html
 
 export type RdsTag = { Key: string; Value: string };
@@ -45,6 +75,10 @@ export type RdsTag = { Key: string; Value: string };
 export interface FakeDbInstance {
   id: string;
   region: string;
+  // "mysql", "postgres", "sqlserver-ex", or "docdb".
+  engine: string;
+  // The DocumentDB cluster it is in, or "".
+  cluster: string;
   status: string;
   vpcId: string;
   subnetGroup: string;
@@ -69,6 +103,31 @@ export interface FakeDbParameterGroup {
   tags: RdsTag[];
 }
 
+export interface FakeDbCluster {
+  id: string;
+  region: string;
+  status: string;
+  deletionProtection: boolean;
+  subnetGroup: string;
+  tags: RdsTag[];
+  copyTagsToSnapshot: boolean;
+  // Describe reads left before a `deleting` cluster is gone.
+  deletingReads: number;
+}
+
+export interface FakeDbClusterSnapshot {
+  id: string;
+  region: string;
+  clusterId: string;
+  vpcId: string;
+  status: string;
+  tags: RdsTag[];
+  createTime: string;
+  creatingReads: number;
+  deletingReads: number;
+  tagReads: number;
+}
+
 export interface FakeDbSnapshot {
   id: string;
   region: string;
@@ -90,6 +149,8 @@ export interface FakeRdsSnapshot {
   subnetGroups: string[];
   parameterGroups: string[];
   snapshots: Array<{ region: string; id: string; status: string }>;
+  clusters: Array<{ region: string; id: string; status: string }>;
+  clusterSnapshots: Array<{ region: string; id: string; status: string }>;
 }
 
 function serviceError(
@@ -117,11 +178,40 @@ function key(region: string, name: string): string {
   return `${region}:${name.toLowerCase()}`;
 }
 
+// Each read moves a `creating` snapshot one step closer to available, and a
+// `deleting` one closer to gone.
+function advanceSnapshots(
+  snapshots: Map<
+    string,
+    { status: string; creatingReads: number; deletingReads: number }
+  >
+): void {
+  for (const [id, snapshot] of snapshots) {
+    if (snapshot.status === "creating") {
+      if (snapshot.creatingReads <= 0) snapshot.status = "available";
+      else snapshot.creatingReads -= 1;
+    } else if (snapshot.status === "deleting") {
+      if (snapshot.deletingReads <= 0) snapshots.delete(id);
+      else snapshot.deletingReads -= 1;
+    }
+  }
+}
+
+// The engines `--filters Name=engine,Values=a,b` keeps, or null for no filter.
+function engineFilter(args: readonly string[]): Set<string> | null {
+  const filter = /^Name=engine,Values=(.+)$/.exec(flag(args, "--filters"));
+  return filter ? new Set((filter[1] ?? "").split(",")) : null;
+}
+
 export const RDS_WRITES: ReadonlySet<string> = new Set([
   "rds delete-db-instance",
   "rds delete-db-subnet-group",
   "rds delete-db-parameter-group",
-  "rds delete-db-snapshot"
+  "rds delete-db-snapshot",
+  "docdb delete-db-instance",
+  "docdb delete-db-cluster",
+  "docdb delete-db-subnet-group",
+  "docdb delete-db-cluster-snapshot"
 ]);
 
 export class FakeRds {
@@ -129,6 +219,8 @@ export class FakeRds {
   readonly subnetGroups = new Map<string, FakeDbSubnetGroup>();
   readonly parameterGroups = new Map<string, FakeDbParameterGroup>();
   readonly snapshots = new Map<string, FakeDbSnapshot>();
+  readonly clusters = new Map<string, FakeDbCluster>();
+  readonly clusterSnapshots = new Map<string, FakeDbClusterSnapshot>();
   // How many describe reads a delete or a snapshot takes to finish.
   deletingReads = 2;
   creatingReads = 1;
@@ -140,13 +232,17 @@ export class FakeRds {
     private readonly time: () => string
   ) {}
 
-  /** A MySQL recipe's three resources, all named `name`, as one deploy makes. */
+  /**
+   * An RDS recipe's three resources, all named `name`, as one deploy makes:
+   * MySQL's unless `engine` says otherwise.
+   */
   addRecipeDatabase(input: {
     name: string;
     region: string;
     vpcId: string;
     tags: RdsTag[];
     status?: string;
+    engine?: string;
   }): void {
     this.subnetGroups.set(key(input.region, input.name), {
       name: input.name,
@@ -166,7 +262,69 @@ export class FakeRds {
       subnetGroup: input.name,
       parameterGroup: input.name,
       tags: input.tags,
-      ...(input.status ? { status: input.status } : {})
+      ...(input.status ? { status: input.status } : {}),
+      ...(input.engine ? { engine: input.engine } : {})
+    });
+  }
+
+  /**
+   * The MongoDB recipe's DocumentDB subnet group, cluster, and instance, all
+   * named `name`, as one deploy makes them.
+   */
+  addDocDbDatabase(input: {
+    name: string;
+    region: string;
+    vpcId: string;
+    tags: RdsTag[];
+  }): void {
+    this.addSubnetGroup({
+      name: input.name,
+      region: input.region,
+      vpcId: input.vpcId,
+      tags: input.tags
+    });
+    this.clusters.set(key(input.region, input.name), {
+      id: input.name,
+      region: input.region,
+      status: "available",
+      deletionProtection: false,
+      subnetGroup: input.name,
+      tags: [...input.tags],
+      copyTagsToSnapshot: true,
+      deletingReads: this.deletingReads
+    });
+    this.addInstance({
+      id: input.name,
+      region: input.region,
+      vpcId: input.vpcId,
+      subnetGroup: input.name,
+      parameterGroup: "default.docdb5.0",
+      tags: input.tags,
+      engine: "docdb",
+      cluster: input.name
+    });
+  }
+
+  addClusterSnapshot(input: {
+    id: string;
+    region: string;
+    vpcId: string;
+    tags: RdsTag[];
+    status?: string;
+    clusterId?: string;
+    tagReads?: number;
+  }): void {
+    this.clusterSnapshots.set(key(input.region, input.id), {
+      id: input.id,
+      region: input.region,
+      clusterId: input.clusterId ?? "",
+      vpcId: input.vpcId,
+      status: input.status ?? "available",
+      tags: [...input.tags],
+      createTime: this.time(),
+      creatingReads: this.creatingReads,
+      deletingReads: this.deletingReads,
+      tagReads: input.tagReads ?? 0
     });
   }
 
@@ -178,10 +336,14 @@ export class FakeRds {
     parameterGroup: string;
     tags: RdsTag[];
     status?: string;
+    engine?: string;
+    cluster?: string;
   }): void {
     this.instances.set(key(input.region, input.id), {
       id: input.id,
       region: input.region,
+      engine: input.engine ?? "mysql",
+      cluster: input.cluster ?? "",
       status: input.status ?? "available",
       vpcId: input.vpcId,
       subnetGroup: input.subnetGroup,
@@ -251,7 +413,14 @@ export class FakeRds {
       ).map((group) => `${group.region}:${group.name}`),
       snapshots: sorted(this.snapshots.values(), (item) => item.id).map(
         ({ region, id, status }) => ({ region, id, status })
-      )
+      ),
+      clusters: sorted(this.clusters.values(), (item) => item.id).map(
+        ({ region, id, status }) => ({ region, id, status })
+      ),
+      clusterSnapshots: sorted(
+        this.clusterSnapshots.values(),
+        (item) => item.id
+      ).map(({ region, id, status }) => ({ region, id, status }))
     };
   }
 
@@ -261,7 +430,31 @@ export class FakeRds {
       case "rds describe-db-instances":
         return this.describeInstances(
           region,
-          flag(args, "--db-instance-identifier")
+          flag(args, "--db-instance-identifier"),
+          engineFilter(args)
+        );
+      case "rds describe-db-clusters":
+        return this.describeClusters(region, args);
+      case "rds describe-db-cluster-snapshots":
+        return this.describeClusterSnapshots(region, args);
+      case "docdb delete-db-instance":
+        return this.deleteDocDbInstance(region, args);
+      case "docdb delete-db-cluster":
+        return this.deleteCluster(region, args);
+      case "docdb delete-db-subnet-group":
+        return this.deleteGroup(
+          region,
+          flag(args, "--db-subnet-group-name"),
+          this.subnetGroups,
+          "DeleteDBSubnetGroup",
+          "DBSubnetGroupNotFoundFault",
+          "InvalidDBSubnetGroupStateFault",
+          (instance) => instance.subnetGroup
+        );
+      case "docdb delete-db-cluster-snapshot":
+        return this.deleteClusterSnapshot(
+          region,
+          flag(args, "--db-cluster-snapshot-identifier")
         );
       case "rds delete-db-instance":
         return this.deleteInstance(region, args);
@@ -376,7 +569,8 @@ export class FakeRds {
       DBInstanceIdentifier: instance.id,
       DBInstanceArn: this.arn(instance.region, "db", instance.id),
       DBInstanceStatus: instance.status,
-      Engine: "mysql",
+      Engine: instance.engine,
+      ...(instance.cluster ? { DBClusterIdentifier: instance.cluster } : {}),
       InstanceCreateTime: instance.createTime,
       DBSubnetGroup: {
         DBSubnetGroupName: instance.subnetGroup,
@@ -405,6 +599,11 @@ export class FakeRds {
   /** Finish every delete and snapshot, as RDS has a day later. */
   settle(): void {
     for (const instance of this.instances.values()) instance.deletingReads = 0;
+    for (const cluster of this.clusters.values()) cluster.deletingReads = 0;
+    for (const snapshot of this.clusterSnapshots.values()) {
+      snapshot.creatingReads = 0;
+      snapshot.deletingReads = 0;
+    }
     for (const snapshot of this.snapshots.values()) {
       snapshot.creatingReads = 0;
       snapshot.deletingReads = 0;
@@ -420,18 +619,20 @@ export class FakeRds {
       if (instance.deletingReads <= 0) this.instances.delete(id);
       else instance.deletingReads -= 1;
     }
-    for (const [id, snapshot] of this.snapshots) {
-      if (snapshot.status === "creating") {
-        if (snapshot.creatingReads <= 0) snapshot.status = "available";
-        else snapshot.creatingReads -= 1;
-      } else if (snapshot.status === "deleting") {
-        if (snapshot.deletingReads <= 0) this.snapshots.delete(id);
-        else snapshot.deletingReads -= 1;
-      }
+    for (const [id, cluster] of this.clusters) {
+      if (cluster.status !== "deleting") continue;
+      if (cluster.deletingReads <= 0) this.clusters.delete(id);
+      else cluster.deletingReads -= 1;
     }
+    for (const snapshots of [this.snapshots, this.clusterSnapshots])
+      advanceSnapshots(snapshots);
   }
 
-  private describeInstances(region: string, id: string): AwsCommandResult {
+  private describeInstances(
+    region: string,
+    id: string,
+    engines: Set<string> | null
+  ): AwsCommandResult {
     this.advance();
     if (id) {
       const instance = this.instances.get(key(region, id));
@@ -445,9 +646,9 @@ export class FakeRds {
       return ok({ DBInstances: [this.instanceView(instance)] });
     }
     return ok({
-      DBInstances: this.inRegion(this.instances, region).map((instance) =>
-        this.instanceView(instance)
-      )
+      DBInstances: this.inRegion(this.instances, region)
+        .filter((instance) => !engines || engines.has(instance.engine))
+        .map((instance) => this.instanceView(instance))
     });
   }
 
@@ -524,16 +725,20 @@ export class FakeRds {
 
   private listTags(region: string, arn: string): AwsCommandResult {
     const match =
-      /^arn:aws:rds:([^:]+):\d{12}:(db|subgrp|pg|snapshot):(.+)$/.exec(arn);
+      /^arn:aws:rds:([^:]+):\d{12}:(db|subgrp|pg|snapshot|cluster|cluster-snapshot):(.+)$/.exec(
+        arn
+      );
+    const maps: Record<string, Map<string, { tags: RdsTag[] }>> = {
+      subgrp: this.subnetGroups,
+      pg: this.parameterGroups,
+      db: this.instances,
+      snapshot: this.snapshots,
+      cluster: this.clusters,
+      "cluster-snapshot": this.clusterSnapshots
+    };
     const tags =
       match?.[1] === region ?
-        match[2] === "subgrp" ?
-          this.subnetGroups.get(key(region, match[3] ?? ""))?.tags
-        : match[2] === "pg" ?
-          this.parameterGroups.get(key(region, match[3] ?? ""))?.tags
-        : match[2] === "db" ?
-          this.instances.get(key(region, match[3] ?? ""))?.tags
-        : this.snapshots.get(key(region, match[3] ?? ""))?.tags
+        maps[match[2] ?? ""]?.get(key(region, match[3] ?? ""))?.tags
       : undefined;
     if (!tags) {
       return serviceError(
@@ -557,14 +762,20 @@ export class FakeRds {
     if (!groups.has(key(region, name))) {
       return serviceError(notFound, operation, `Group ${name} not found.`);
     }
-    const user = this.inRegion(this.instances, region).find(
-      (instance) => usedBy(instance).toLowerCase() === name.toLowerCase()
-    );
+    const user =
+      this.inRegion(this.instances, region).find(
+        (instance) => usedBy(instance).toLowerCase() === name.toLowerCase()
+      ) ??
+      (operation === "DeleteDBSubnetGroup" ?
+        this.inRegion(this.clusters, region).find(
+          (cluster) => cluster.subnetGroup.toLowerCase() === name.toLowerCase()
+        )
+      : undefined);
     if (user) {
       return serviceError(
         inUse,
         operation,
-        `Group ${name} is in use by DB instance ${user.id}.`
+        `Group ${name} is in use by ${user.id}.`
       );
     }
     groups.delete(key(region, name));
@@ -625,5 +836,200 @@ export class FakeRds {
     snapshot.status = "deleting";
     snapshot.deletingReads = this.deletingReads;
     return ok({ DBSnapshot: { DBSnapshotIdentifier: id, Status: "deleted" } });
+  }
+
+  private clusterView(cluster: FakeDbCluster) {
+    return {
+      DBClusterIdentifier: cluster.id,
+      DBClusterArn: this.arn(cluster.region, "cluster", cluster.id),
+      Status: cluster.status,
+      Engine: "docdb",
+      DBSubnetGroup: cluster.subnetGroup,
+      DBClusterMembers: this.inRegion(this.instances, cluster.region)
+        .filter((instance) => instance.cluster === cluster.id)
+        .map((instance) => ({ DBInstanceIdentifier: instance.id })),
+      CopyTagsToSnapshot: cluster.copyTagsToSnapshot,
+      TagList: cluster.tags.map((tag) => ({ ...tag }))
+    };
+  }
+
+  private describeClusters(
+    region: string,
+    args: readonly string[]
+  ): AwsCommandResult {
+    this.advance();
+    const id = flag(args, "--db-cluster-identifier");
+    const missing = this.named(
+      this.clusters,
+      region,
+      id,
+      "DescribeDBClusters",
+      "DBClusterNotFoundFault"
+    );
+    if (missing) return missing;
+    const engines = engineFilter(args);
+    return ok({
+      DBClusters: this.inRegion(this.clusters, region, id)
+        .filter(() => !engines || engines.has("docdb"))
+        .map((cluster) => this.clusterView(cluster))
+    });
+  }
+
+  private describeClusterSnapshots(
+    region: string,
+    args: readonly string[]
+  ): AwsCommandResult {
+    this.advance();
+    const id = flag(args, "--db-cluster-snapshot-identifier");
+    const missing = this.named(
+      this.clusterSnapshots,
+      region,
+      id,
+      "DescribeDBClusterSnapshots",
+      "DBClusterSnapshotNotFoundFault"
+    );
+    if (missing) return missing;
+    const type = flag(args, "--snapshot-type");
+    const engines = engineFilter(args);
+    const listed = this.inRegion(this.clusterSnapshots, region, id).filter(
+      () =>
+        (type === "" || type === "manual") && (!engines || engines.has("docdb"))
+    );
+    const lagging = new Set(listed.filter((snapshot) => snapshot.tagReads > 0));
+    for (const snapshot of lagging) snapshot.tagReads -= 1;
+    return ok({
+      DBClusterSnapshots: listed.map((snapshot) => ({
+        DBClusterSnapshotIdentifier: snapshot.id,
+        DBClusterSnapshotArn: this.arn(
+          snapshot.region,
+          "cluster-snapshot",
+          snapshot.id
+        ),
+        DBClusterIdentifier: snapshot.clusterId,
+        SnapshotType: "manual",
+        Status: snapshot.status,
+        Engine: "docdb",
+        VpcId: snapshot.vpcId,
+        SnapshotCreateTime: snapshot.createTime,
+        TagList:
+          lagging.has(snapshot) ? [] : snapshot.tags.map((tag) => ({ ...tag }))
+      }))
+    });
+  }
+
+  private deleteDocDbInstance(
+    region: string,
+    args: readonly string[]
+  ): AwsCommandResult {
+    if (
+      args.includes("--skip-final-snapshot") ||
+      args.includes("--final-db-snapshot-identifier")
+    )
+      throw new Error(
+        "fake aws: aws docdb delete-db-instance takes no final-snapshot flag."
+      );
+    const id = flag(args, "--db-instance-identifier");
+    const instance = this.instances.get(key(region, id));
+    if (!instance || instance.engine !== "docdb")
+      return serviceError(
+        "DBInstanceNotFound",
+        "DeleteDBInstance",
+        `DBInstance ${id} not found.`
+      );
+    if (instance.status === "deleting")
+      return serviceError(
+        "InvalidDBInstanceState",
+        "DeleteDBInstance",
+        `Instance ${id} is already being deleted.`
+      );
+    instance.status = "deleting";
+    instance.deletingReads = this.deletingReads;
+    return ok({ DBInstance: this.instanceView(instance) });
+  }
+
+  private deleteCluster(
+    region: string,
+    args: readonly string[]
+  ): AwsCommandResult {
+    const id = flag(args, "--db-cluster-identifier");
+    const skip = args.includes("--skip-final-snapshot");
+    const finalSnapshot = flag(args, "--final-db-snapshot-identifier");
+    if (skip === Boolean(finalSnapshot))
+      return serviceError(
+        "InvalidParameterCombination",
+        "DeleteDBCluster",
+        skip ?
+          "Cannot specify both SkipFinalSnapshot and FinalDBSnapshotIdentifier."
+        : "FinalDBSnapshotIdentifier is required unless SkipFinalSnapshot is specified."
+      );
+    const cluster = this.clusters.get(key(region, id));
+    if (!cluster)
+      return serviceError(
+        "DBClusterNotFoundFault",
+        "DeleteDBCluster",
+        `DBCluster ${id} not found.`
+      );
+    const member = this.inRegion(this.instances, region).find(
+      (instance) => instance.cluster === cluster.id
+    );
+    if (cluster.deletionProtection)
+      return serviceError(
+        "InvalidParameterCombination",
+        "DeleteDBCluster",
+        "Cannot delete protected Cluster, please disable deletion protection and try again."
+      );
+    // DocumentDB deletes only an available cluster without instances.
+    if (cluster.status !== "available" || member)
+      return serviceError(
+        "InvalidDBClusterStateFault",
+        "DeleteDBCluster",
+        member ?
+          `Cluster ${id} still has instance ${member.id}.`
+        : `Cluster ${id} is ${cluster.status}.`
+      );
+    if (finalSnapshot && this.clusterSnapshots.has(key(region, finalSnapshot)))
+      return serviceError(
+        "DBClusterSnapshotAlreadyExistsFault",
+        "DeleteDBCluster",
+        `Cannot create the snapshot because a snapshot with the identifier ${finalSnapshot} already exists.`
+      );
+    if (finalSnapshot) {
+      const subnetGroup = this.subnetGroups.get(
+        key(region, cluster.subnetGroup)
+      );
+      this.addClusterSnapshot({
+        id: finalSnapshot,
+        region,
+        clusterId: cluster.id,
+        vpcId: subnetGroup?.vpcId ?? "",
+        status: "creating",
+        tags: cluster.copyTagsToSnapshot ? cluster.tags : [],
+        tagReads: cluster.copyTagsToSnapshot ? this.copiedTagReads : 0
+      });
+    }
+    cluster.status = "deleting";
+    cluster.deletingReads = this.deletingReads;
+    return ok({ DBCluster: this.clusterView(cluster) });
+  }
+
+  private deleteClusterSnapshot(region: string, id: string): AwsCommandResult {
+    const snapshot = this.clusterSnapshots.get(key(region, id));
+    if (!snapshot)
+      return serviceError(
+        "DBClusterSnapshotNotFoundFault",
+        "DeleteDBClusterSnapshot",
+        `DBClusterSnapshot ${id} not found.`
+      );
+    if (snapshot.status !== "available")
+      return serviceError(
+        "InvalidDBClusterSnapshotStateFault",
+        "DeleteDBClusterSnapshot",
+        `Snapshot ${id} is ${snapshot.status}, not available.`
+      );
+    snapshot.status = "deleting";
+    snapshot.deletingReads = this.deletingReads;
+    return ok({
+      DBClusterSnapshot: { DBClusterSnapshotIdentifier: id, Status: "deleting" }
+    });
   }
 }

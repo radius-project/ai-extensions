@@ -18,6 +18,7 @@ import {
   databaseName,
   databaseNames,
   deployRoleTrust,
+  docdbFinalSnapshot,
   environmentId,
   MAIN,
   MAIN_VPC,
@@ -33,6 +34,7 @@ import {
   runSweep,
   runVerify,
   SECOND,
+  serviceNames,
   tagList,
   type CleanupScenario
 } from "../../support/aws/cleanup-scenario.js";
@@ -268,6 +270,9 @@ describe("AWS cleanup selectors", () => {
           ]
         }),
         instance("postgres-ours"),
+        instance("sqlserver-ours"),
+        instance("mariadb-ours"),
+        instance("mongo-ours"),
         instance("rds-mysql-ours"),
         instance("mysql-othervpc", { vpc: "vpc-radius" }),
         instance("mysql-untagged", { tags: [] }),
@@ -276,7 +281,9 @@ describe("AWS cleanup selectors", () => {
       ]
     };
     expect(selectRecipeDbInstances(payload, SCOPE)).toEqual([
-      { id: "mysql-ours", status: "available", environment: OLD }
+      { id: "mysql-ours", status: "available", environment: OLD },
+      { id: "postgres-ours", status: "available", environment: OLD },
+      { id: "sqlserver-ours", status: "available", environment: OLD }
     ]);
     expect(() => selectRecipeDbInstances({}, SCOPE)).toThrow(
       "did not include a DBInstances array"
@@ -444,7 +451,7 @@ function deleteFailed(environment: string): string {
 }
 
 function wentOn(environment: string): string {
-  return `The Radius application delete in ${environment} failed, but AWS and the clusters list none of its RDS resources, app roles, Pod Identity associations, or workloads, so the sweep goes on to remove its access and GitHub environment.`;
+  return `The Radius application delete in ${environment} failed, but AWS and the clusters list none of its recipe resources, app roles, Pod Identity associations, or workloads, so the sweep goes on to remove its access and GitHub environment.`;
 }
 
 describe("sweepAwsCloudE2E", () => {
@@ -830,8 +837,10 @@ describe("sweepAwsCloudE2E", () => {
       expect(report.warnings).not.toContain(wentOn(OLD));
       expect(retryInputs(s, OLD)).toEqual(before);
 
-      // A day later the delete has finished, and the delete still fails.
+      // A day later the delete has finished, AWS is back to its usual
+      // pace, and the delete still fails.
       nextDay(s);
+      s.aws.rds.deletingReads = 2;
       expect((await runSweep(s)).failures).toEqual([deleteFailed(OLD)]);
       expect(retryInputs(s, OLD)).toEqual([]);
       expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
@@ -931,7 +940,13 @@ describe("sweepAwsCloudE2E", () => {
       `RDS DB snapshot rds-snapshot-untagged in ${REGION} has no environment tag, so the sweep kept it. See the AWS section of docs/eng/CLOUD_E2E_RUNBOOK.md.`
     ]);
     const after = rds.snapshot();
-    const ours = databaseNames(OLD);
+    const services = serviceNames(OLD, REGION);
+    const ours = [
+      ...databaseNames(OLD),
+      services.postgres,
+      services.sqlserver,
+      services.mongo
+    ];
     expect(after.instances).toEqual(
       decoys.instances.filter((item) => !ours.includes(item.id))
     );
@@ -995,7 +1010,9 @@ describe("sweepAwsCloudE2E", () => {
       instances: [],
       subnetGroups: [],
       parameterGroups: [],
-      snapshots: []
+      snapshots: [],
+      clusters: [],
+      clusterSnapshots: []
     });
     expect(s.deployments.map((item) => item.id)).toEqual([8]);
     expect([...s.packages.keys()]).toEqual([young]);
@@ -1010,7 +1027,13 @@ describe("sweepAwsCloudE2E", () => {
       instance.deletingReads = 4;
     }
     expect((await runSweep(s)).failures).toEqual([]);
-    expect(writes(s)).not.toContain("rds delete-db-instance");
+    expect(
+      s.outside.calls.filter(
+        (call) =>
+          call.command === "rds delete-db-instance" &&
+          databaseNames(OLD).some((name) => call.args.includes(name))
+      )
+    ).toEqual([]);
     expect(appResources(s, OLD)).toEqual([]);
   });
 
@@ -1148,19 +1171,24 @@ describe("sweepAwsCloudE2E", () => {
     "rds list-tags-for-resource",
     "rds describe-db-snapshots",
     "eks describe-cluster"
-  ])("stops the RDS sweep without deleting when %s fails", async (command) => {
-    const s = await twoEnvironments();
-    s.appDelete.set(OLD, "leave");
-    s.aws.refuseOnce(command, "AccessDenied");
-    const report = await runSweep(s);
-    expect(
-      report.failures.some((line) =>
-        line.startsWith("RDS sweep stopped without deleting further")
-      )
-    ).toBe(true);
-    expect(writes(s).filter((line) => line.startsWith("rds "))).toEqual([]);
-    expect(retryInputs(s, OLD)).toHaveLength(7);
-  });
+  ])(
+    "stops the recipe resource sweep without deleting when %s fails",
+    async (command) => {
+      const s = await twoEnvironments();
+      s.appDelete.set(OLD, "leave");
+      s.aws.refuseOnce(command, "AccessDenied");
+      const report = await runSweep(s);
+      expect(
+        report.failures.some((line) =>
+          line.startsWith(
+            "Recipe resource sweep stopped without deleting further"
+          )
+        )
+      ).toBe(true);
+      expect(writes(s).filter((line) => line.startsWith("rds "))).toEqual([]);
+      expect(retryInputs(s, OLD)).toHaveLength(7);
+    }
+  );
 
   it("refuses an RDS delete AWS rejects, and keeps the environment", async () => {
     const s = await twoEnvironments();
@@ -1187,7 +1215,7 @@ describe("sweepAwsCloudE2E", () => {
       s.outside.calls.filter(
         (call) =>
           call.command === "rds describe-db-instances" &&
-          call.args.includes("--db-instance-identifier")
+          call.args.includes(databaseName(OLD))
       )
     ).toEqual([]);
   });
@@ -1415,7 +1443,7 @@ describe("sweepAwsCloudE2E", () => {
     };
     const report = await runSweep(s);
     expect(report.failures).toEqual([
-      "Could not list the fixture's GitHub environments: HTTP 401. No environment, RDS resource, app role, or workload was deleted."
+      "Could not list the fixture's GitHub environments: HTTP 401. No environment, recipe resource, app role, or workload was deleted."
     ]);
     expect(writes(s)).toEqual(["eks update-nodegroup-config"]);
   });
@@ -2112,6 +2140,19 @@ describe("findAwsLeftovers", () => {
       vpcId: MAIN_VPC,
       tags: []
     });
+    const services = serviceNames(OLD, REGION);
+    s.aws.rds.addClusterSnapshot({
+      id: docdbFinalSnapshot("mongo-earlier"),
+      region: REGION,
+      vpcId: MAIN_VPC,
+      tags: recipeTags(OLD)
+    });
+    s.aws.rds.addClusterSnapshot({
+      id: docdbFinalSnapshot("mongo-untagged"),
+      region: REGION,
+      vpcId: MAIN_VPC,
+      tags: []
+    });
     s.aws.run([
       "iam",
       "create-policy",
@@ -2129,10 +2170,24 @@ describe("findAwsLeftovers", () => {
     expect(findings).toEqual([
       `RDS DB instance ${name} (available) in ${REGION}`,
       `RDS DB instance ${late} (available) in ${REGION}`,
+      `RDS DB instance ${services.postgres} (available) in ${REGION}`,
+      `RDS DB instance ${services.sqlserver} (available) in ${REGION}`,
       `RDS DB subnet group ${name} in ${REGION}`,
       `RDS DB subnet group ${late} in ${REGION}`,
+      `RDS DB subnet group ${services.postgres} in ${REGION}`,
+      `RDS DB subnet group ${services.sqlserver} in ${REGION}`,
       `RDS DB parameter group ${name} in ${REGION}`,
       `RDS DB parameter group ${late} in ${REGION}`,
+      `RDS DB parameter group ${services.postgres} in ${REGION}`,
+      `RDS DB parameter group ${services.sqlserver} in ${REGION}`,
+      `DocumentDB instance ${services.mongo} (available) in ${REGION}`,
+      `DocumentDB cluster ${services.mongo} (available) in ${REGION}`,
+      `DocumentDB subnet group ${services.mongo} in ${REGION}`,
+      `DocumentDB cluster snapshot ${docdbFinalSnapshot("mongo-earlier")} (available) in ${REGION}`,
+      `ElastiCache serverless cache ${services.redis} (available) in ${REGION}`,
+      `OpenSearch domain ${services.search} (active) in ${REGION}`,
+      `Amazon MQ broker ${services.rabbitmq} (RUNNING) in ${REGION}`,
+      `S3 bucket ${services.bucket} in ${REGION}`,
       `Deployment ${NAMESPACE}/web on cluster ${MAIN.name}`,
       `ServiceAccount ${NAMESPACE}/radius-app-web on cluster ${MAIN.name}`,
       `ReplicaSet ${NAMESPACE}/web-aaaa11112222 on cluster ${MAIN.name}`,
@@ -2155,7 +2210,8 @@ describe("findAwsLeftovers", () => {
       `access entry for ${ROLE} on cluster ${MAIN.name}`
     ]);
     expect(warnings).toEqual([
-      `RDS DB snapshot rds-snapshot-untagged in ${REGION} has no environment tag`
+      `RDS DB snapshot rds-snapshot-untagged in ${REGION} has no environment tag`,
+      `DocumentDB cluster snapshot ${docdbFinalSnapshot("mongo-untagged")} in ${REGION} has no environment tag`
     ]);
   });
 
@@ -2182,7 +2238,7 @@ describe("findAwsLeftovers", () => {
     const { findings } = await runVerify(s);
     expect(findings).toEqual([
       expect.stringMatching(
-        /^Could not check RDS: aws rds describe-db-instances: .*AccessDenied/
+        /^Could not check the recipes. AWS resources: aws rds describe-db-instances: .*AccessDenied/
       ),
       `Could not check cluster ${MAIN.name}: timeout`,
       `Could not check cluster ${SECOND.name}: timeout`,
@@ -2260,7 +2316,7 @@ describe("findAwsLeftovers", () => {
 });
 
 describe("AWS answers the sweep can't use", () => {
-  it("stops the RDS sweep on output that isn't JSON or names no VPC", async () => {
+  it("stops the recipe resource sweep on output that isn't JSON or names no VPC", async () => {
     const s = await twoEnvironments();
     answer(s, "describe-db-instances", () => ({
       code: 0,
@@ -2268,7 +2324,7 @@ describe("AWS answers the sweep can't use", () => {
       stderr: ""
     }));
     expect((await runSweep(s)).failures).toContain(
-      "RDS sweep stopped without deleting further: aws rds describe-db-instances did not return JSON."
+      "Recipe resource sweep stopped without deleting further: aws rds describe-db-instances did not return JSON."
     );
     const t = await twoEnvironments();
     answer(t, "describe-cluster", () => ({
@@ -2277,7 +2333,7 @@ describe("AWS answers the sweep can't use", () => {
       stderr: ""
     }));
     expect((await runSweep(t)).failures).toContain(
-      `RDS sweep stopped without deleting further: EKS reported no VPC for cluster ${MAIN.name}.`
+      `Recipe resource sweep stopped without deleting further: EKS reported no VPC for cluster ${MAIN.name}.`
     );
   });
 

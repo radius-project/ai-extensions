@@ -18,6 +18,43 @@ import {
 import type { AwsEnvironmentRemovalResult } from "../../../src/server/services/aws-environment-access.js";
 import { parseTrustSubjects } from "../../../src/server/services/environment-target.js";
 import {
+  asRecord,
+  awsDetail,
+  awsError,
+  ENVIRONMENT_TAG,
+  errorMessage,
+  RADIUS_CREATION_TAG,
+  radiusTagged,
+  ReadFailure,
+  readAws,
+  readAwsIfFound,
+  readTags,
+  recipeEnvironment,
+  requireList,
+  startAll,
+  startDelete,
+  succeeded,
+  text,
+  waitFor,
+  waitUntilGone,
+  type PendingDelete,
+  type StartedDeletes,
+  type SweepReport
+} from "./aws-cleanup-primitives.js";
+import {
+  docdbSnapshotTargets,
+  readBucketContents,
+  readServiceFootprint,
+  serviceLabels,
+  startDocDbClusterDeletes,
+  startDocDbGroupDeletes,
+  startServiceOwnerDeletes,
+  type AwsRecipeScope,
+  type BucketContents,
+  type FinalSnapshotTarget,
+  type RecipeServiceFootprint
+} from "./aws-recipe-services.js";
+import {
   selectExpiredEnvironments,
   selectLeakedClusterWorkloads,
   selectPrefixedEnvironments,
@@ -25,13 +62,27 @@ import {
   type LeakedClusterWorkload
 } from "./cloud-cleanup.js";
 
+// Kept importable from here, where the sweep's callers already read them.
+export {
+  awsDetail,
+  awsEnvironmentFromTag,
+  awsError,
+  radiusTagged,
+  readAws,
+  readAwsIfFound,
+  recipeEnvironment,
+  succeeded,
+  waitFor
+} from "./aws-cleanup-primitives.js";
+
 // The AWS half of the scheduled Cloud E2E cleanup. For each stale AWS test
 // environment it follows the order the AWS Cloud E2E design sets:
 //
 //   1. Ask the product to delete the application, and wait.
-//   2. Sweep the MySQL recipe's RDS resources, the containers Recipe's app
-//      roles and Pod Identity associations, and the Radius workloads that
-//      are left.
+//   2. Sweep the recipes' AWS resources (RDS, DocumentDB, ElastiCache,
+//      OpenSearch, Amazon MQ, and S3, in aws-recipe-services.ts), the
+//      containers Recipe's app roles and Pod Identity associations, and the
+//      Radius workloads that are left.
 //   3. Check nothing of that environment is left.
 //   4. Only then remove its deployment records and GHCR state, and, under the
 //      deploy role's lock, its trust subject, inline policy, app boundary, and
@@ -49,8 +100,13 @@ import {
 // sweep find the environment again.
 //
 // Every delete is limited to what the suite creates: in one of the two test
-// regions, named the way the MySQL recipe names it, tagged with an AWS test
-// environment, and in one of the two clusters' VPCs. App roles and
+// regions, named the way its recipe names it, tagged with an AWS test
+// environment, and in one of the two clusters' VPCs or using a cluster's
+// security group (an S3 bucket's name carries the account and region
+// instead). Owners go before what they use: instances, caches, domains,
+// brokers, and buckets, then DocumentDB clusters, then subnet and parameter
+// groups, then final snapshots, each step under one deadline for all of
+// them. App roles and
 // associations are deleted only when their role's IAM path is a test
 // environment's folder under the fixture repository's app path and their tag
 // names the same environment. The deploy and test roles, the identity
@@ -62,25 +118,30 @@ export const AWS_MAIN_NODE_GROUPS = ["default", "isolated"] as const;
 // act in it, and this sweep refuses to be pointed at it.
 export const RADIUS_TEST_REGION = "us-west-2";
 
-const RECIPE_RESOURCE_PREFIX = "mysql-";
+// The MySQL, PostgreSQL, and SQL Server recipes' names. The MongoDB recipe's
+// `mongo-` resources also show in RDS's lists; aws-recipe-services.ts owns
+// those.
+export const RDS_RECIPE_PREFIXES = [
+  "mysql-",
+  "postgres-",
+  "sqlserver-"
+] as const;
 const FINAL_SNAPSHOT_PREFIX = "rds-snapshot-";
-const ENVIRONMENT_TAG = "radapp.io/environment";
-// The tag Radius's own cleanup job matches. A resource carrying it is
-// Radius's, whatever else it looks like.
-const RADIUS_CREATION_TAG = "RadiusCreationTimestamp";
-const ENVIRONMENT_ID_PATTERN = /\/providers\/[^/]+\/environments\/([^/]+)$/i;
 const CLUSTER_NAME_PATTERN = /^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$/;
 const RDS_ARN_PATTERN = /^arn:aws:rds:([a-z0-9-]+):\d{12}:[a-z]+:/;
 
 // How long the sweep waits on AWS and Kubernetes to finish what it started.
+// One deadline for every instance, cache, domain, broker, and bucket.
 export const RDS_DELETE_TIMEOUT_MS = 40 * 60 * 1000;
+export const DOCDB_CLUSTER_DELETE_TIMEOUT_MS = 30 * 60 * 1000;
 export const SNAPSHOT_READY_TIMEOUT_MS = 20 * 60 * 1000;
 export const SNAPSHOT_DELETE_TIMEOUT_MS = 20 * 60 * 1000;
 // Right after an app delete, the final snapshot Cloud Control took can show
 // before the tags it copies to it do. How long the sweep waits for an
 // untagged one to get its tags before it only reports it.
 const UNTAGGED_SNAPSHOT_SETTLE_MS = 5 * 60 * 1000;
-// RDS deletes a group at once, but a read just after can still list it.
+// RDS and DocumentDB delete a group at once, but a read just after can still
+// list it.
 export const GROUP_GONE_TIMEOUT_MS = 5 * 60 * 1000;
 export const NODE_GROUP_READY_TIMEOUT_MS = 15 * 60 * 1000;
 export const WORKLOAD_GONE_TIMEOUT_MS = 5 * 60 * 1000;
@@ -200,34 +261,6 @@ export interface AwsCleanupReport {
   readonly done: string[];
 }
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return typeof value === "object" && value !== null && !Array.isArray(value) ?
-      (value as Record<string, unknown>)
-    : null;
-}
-
-function text(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-export function succeeded(result: AwsCommandResult): boolean {
-  return result.code === 0 || result.code === "0";
-}
-
-export function awsDetail(result: AwsCommandResult): string {
-  return (result.stderr || result.stdout).trim() || `exit ${result.code}`;
-}
-
-export function awsError(result: AwsCommandResult, code: string): boolean {
-  return result.stderr.includes(`(${code})`);
-}
-
-class ReadFailure extends Error {}
-
 /**
  * The delete-application.yml run finished without succeeding. Only then is
  * nothing still deleting the app, so only then can the sweep go on to step 4
@@ -332,46 +365,12 @@ export function resolveAwsCleanupConfig(
 
 // --- Selectors ------------------------------------------------------------
 
-/**
- * The environment a `radapp.io/environment` tag names, when it is an AWS
- * test environment. The MySQL recipe tags each resource with the Radius
- * environment's resource ID, whose last segment is the GitHub environment's
- * name.
- */
-export function awsEnvironmentFromTag(
-  value: unknown,
-  prefix: string
-): string | null {
-  const match = ENVIRONMENT_ID_PATTERN.exec(text(value));
-  const name = match?.[1]?.toLowerCase() ?? "";
-  return name.startsWith(prefix.toLowerCase()) ? name : null;
-}
-
-function readTags(value: unknown): Map<string, string> {
-  const tags = new Map<string, string>();
-  if (!Array.isArray(value)) return tags;
-  for (const entry of value) {
-    const tag = asRecord(entry);
-    if (typeof tag?.Key === "string") tags.set(tag.Key, text(tag.Value));
-  }
-  return tags;
-}
-
-/**
- * The AWS test environment a resource's tags name, or null when the tags
- * don't name one, or carry Radius's own cleanup tag.
- */
-export function recipeEnvironment(
-  tagList: unknown,
-  prefix: string
-): string | null {
-  const tags = readTags(tagList);
-  if (tags.has(RADIUS_CREATION_TAG)) return null;
-  return awsEnvironmentFromTag(tags.get(ENVIRONMENT_TAG), prefix);
-}
-
 function arnRegion(arn: unknown): string {
   return RDS_ARN_PATTERN.exec(text(arn))?.[1] ?? "";
+}
+
+function rdsRecipeName(name: string): boolean {
+  return RDS_RECIPE_PREFIXES.some((prefix) => name.startsWith(prefix));
 }
 
 export interface AwsRdsScope {
@@ -386,14 +385,7 @@ export interface RecipeDbInstance {
   readonly environment: string;
 }
 
-function requireList(payload: unknown, field: string, context: string) {
-  const list = asRecord(payload)?.[field];
-  if (!Array.isArray(list))
-    throw new Error(`${context} did not include a ${field} array.`);
-  return list;
-}
-
-/** DB instances the MySQL recipe made for an AWS test environment. */
+/** DB instances the RDS recipes made for an AWS test environment. */
 export function selectRecipeDbInstances(
   payload: unknown,
   scope: AwsRdsScope
@@ -406,7 +398,7 @@ export function selectRecipeDbInstances(
   )) {
     const item = asRecord(entry);
     const id = text(item?.DBInstanceIdentifier);
-    if (!id.startsWith(RECIPE_RESOURCE_PREFIX)) continue;
+    if (!rdsRecipeName(id)) continue;
     if (arnRegion(item?.DBInstanceArn) !== scope.region) continue;
     if (!scope.vpcIds.has(text(asRecord(item?.DBSubnetGroup)?.VpcId))) continue;
     const environment = recipeEnvironment(item?.TagList, scope.prefix);
@@ -441,7 +433,7 @@ export function selectRecipeSubnetGroupCandidates(
     .map(asRecord)
     .filter(
       (item) =>
-        text(item?.DBSubnetGroupName).startsWith(RECIPE_RESOURCE_PREFIX) &&
+        rdsRecipeName(text(item?.DBSubnetGroupName)) &&
         arnRegion(item?.DBSubnetGroupArn) === scope.region &&
         scope.vpcIds.has(text(item?.VpcId))
     )
@@ -467,7 +459,7 @@ export function selectRecipeParameterGroupCandidates(
     .map(asRecord)
     .filter(
       (item) =>
-        text(item?.DBParameterGroupName).startsWith(RECIPE_RESOURCE_PREFIX) &&
+        rdsRecipeName(text(item?.DBParameterGroupName)) &&
         arnRegion(item?.DBParameterGroupArn) === scope.region
     )
     .map((item) => ({
@@ -639,11 +631,6 @@ function rolePath(roleArn: string, scope: AwsAppScope): string {
 /** Whether a role is under the repository's app path, in the scope's account. */
 export function underAppPath(roleArn: string, scope: AwsAppScope): boolean {
   return rolePath(roleArn, scope).startsWith(appPathRoot(scope.repositoryId));
-}
-
-/** Whether tags carry Radius's own cleanup tag, which makes a resource Radius's. */
-export function radiusTagged(tagList: unknown): boolean {
-  return readTags(tagList).has(RADIUS_CREATION_TAG);
 }
 
 /**
@@ -835,7 +822,7 @@ interface Target {
 
 // Failures and warnings are logged as GitHub annotations, in the order they
 // happen.
-class Report implements AwsCleanupReport {
+class Report implements AwsCleanupReport, SweepReport {
   readonly failures: string[] = [];
   readonly warnings: string[] = [];
   readonly done: string[] = [];
@@ -854,56 +841,12 @@ class Report implements AwsCleanupReport {
   }
 }
 
-function parseAwsJson(result: AwsCommandResult, args: string[]): unknown {
-  if (!succeeded(result))
-    throw new ReadFailure(
-      `aws ${args.slice(0, 2).join(" ")}: ${awsDetail(result)}`
-    );
-  try {
-    return JSON.parse(result.stdout);
-  } catch {
-    throw new ReadFailure(
-      `aws ${args.slice(0, 2).join(" ")} did not return JSON.`
-    );
-  }
-}
-
-export async function readAws(
-  ports: Pick<AwsCleanupPorts, "runAws">,
-  args: string[]
-): Promise<unknown> {
-  return parseAwsJson(await ports.runAws([...args, "--output", "json"]), args);
-}
-
-// As readAws, but undefined when AWS answers `notFound`: the resource is
-// already gone. JSON never parses to undefined.
-export async function readAwsIfFound(
-  ports: Pick<AwsCleanupPorts, "runAws">,
-  args: string[],
-  notFound: string
-): Promise<unknown> {
-  const result = await ports.runAws([...args, "--output", "json"]);
-  return awsError(result, notFound) ? undefined : parseAwsJson(result, args);
-}
-
-export async function waitFor(
-  ports: Pick<AwsCleanupPorts, "sleep" | "now">,
-  timeoutMs: number,
-  pollMs: number,
-  done: () => Promise<boolean>
-): Promise<boolean> {
-  const deadline = ports.now() + timeoutMs;
-  for (;;) {
-    if (await done()) return true;
-    if (ports.now() >= deadline) return false;
-    await ports.sleep(pollMs);
-  }
-}
-
-async function clusterVpc(
+// The cluster's VPC, and the security group EKS made for it, which the
+// recipes attach to what they create.
+async function clusterNetwork(
   ports: Pick<AwsCleanupPorts, "runAws">,
   cluster: AwsCleanupCluster
-): Promise<string> {
+): Promise<{ vpc: string; securityGroup: string }> {
   const described = await readAws(ports, [
     "eks",
     "describe-cluster",
@@ -912,30 +855,50 @@ async function clusterVpc(
     "--name",
     cluster.name
   ]);
-  const vpc = text(
-    asRecord(asRecord(asRecord(described)?.cluster)?.resourcesVpcConfig)?.vpcId
+  const config = asRecord(
+    asRecord(asRecord(described)?.cluster)?.resourcesVpcConfig
   );
+  const vpc = text(config?.vpcId);
+  const securityGroup = text(config?.clusterSecurityGroupId);
   if (!vpc)
     throw new ReadFailure(`EKS reported no VPC for cluster ${cluster.name}.`);
-  return vpc;
+  if (!securityGroup)
+    throw new ReadFailure(
+      `EKS reported no cluster security group for cluster ${cluster.name}.`
+    );
+  return { vpc, securityGroup };
 }
 
-/** The regions the sweep reads, each with its clusters' VPCs. */
+/**
+ * The regions the sweep reads, each with its clusters' VPCs and security
+ * groups.
+ */
 export async function rdsScopes(
-  config: Pick<AwsCleanupConfig, "clusters" | "environmentPrefix">,
+  config: Pick<
+    AwsCleanupConfig,
+    "clusters" | "environmentPrefix" | "accountId"
+  >,
   ports: Pick<AwsCleanupPorts, "runAws">
-): Promise<AwsRdsScope[]> {
-  const scopes = new Map<string, Set<string>>();
+): Promise<AwsRecipeScope[]> {
+  const scopes = new Map<
+    string,
+    { vpcIds: Set<string>; securityGroupIds: Set<string> }
+  >();
   for (const cluster of config.clusters) {
-    const vpc = await clusterVpc(ports, cluster);
-    const vpcs = scopes.get(cluster.region) ?? new Set<string>();
-    vpcs.add(vpc);
-    scopes.set(cluster.region, vpcs);
+    const network = await clusterNetwork(ports, cluster);
+    const scope = scopes.get(cluster.region) ?? {
+      vpcIds: new Set<string>(),
+      securityGroupIds: new Set<string>()
+    };
+    scope.vpcIds.add(network.vpc);
+    scope.securityGroupIds.add(network.securityGroup);
+    scopes.set(cluster.region, scope);
   }
-  return [...scopes].map(([region, vpcIds]) => ({
+  return [...scopes].map(([region, scope]) => ({
     region,
-    vpcIds,
-    prefix: config.environmentPrefix
+    ...scope,
+    prefix: config.environmentPrefix,
+    accountId: config.accountId
   }));
 }
 
@@ -1150,89 +1113,103 @@ const SNAPSHOT_DESCRIBE = {
   notFound: "DBSnapshotNotFound"
 };
 
-/**
- * Delete one region's recipe resources of the environments `sweepable`
- * accepts. Instances first, without a final snapshot, then, once they are
- * gone, the groups they used, then the final snapshots Cloud Control took.
- */
-async function sweepRds(
+/** Every recipe resource of AWS test environments in one region. */
+export interface RecipeFootprint {
+  readonly rds: RdsFootprint;
+  readonly services: RecipeServiceFootprint;
+}
+
+export async function readRecipeFootprint(
+  ports: Pick<AwsCleanupPorts, "runAws">,
+  scope: AwsRecipeScope
+): Promise<RecipeFootprint> {
+  return {
+    rds: await readRdsFootprint(ports, scope),
+    services: await readServiceFootprint(ports, scope)
+  };
+}
+
+export function recipeLabels(
+  region: string,
+  footprint: RecipeFootprint
+): Array<{ environment: string; label: string }> {
+  return [
+    ...rdsLabels(region, footprint.rds),
+    ...serviceLabels(region, footprint.services)
+  ];
+}
+
+/** Final snapshots with no environment tag, which the sweep only reports. */
+export function untaggedSnapshotLabels(
+  region: string,
+  footprint: RecipeFootprint
+): string[] {
+  return [
+    ...footprint.rds.untaggedSnapshots.map(
+      (id) => `RDS DB snapshot ${id} in ${region}`
+    ),
+    ...footprint.services.untaggedDocdbSnapshots.map(
+      (id) => `DocumentDB cluster snapshot ${id} in ${region}`
+    )
+  ];
+}
+
+// Start deleting a region's recipe DB instances, without a final snapshot.
+function startRdsInstanceDeletes(
   ports: AwsCleanupPorts,
-  scope: AwsRdsScope,
+  scope: AwsRecipeScope,
+  footprint: RdsFootprint,
   sweepable: (environment: string) => boolean,
   report: Report
-): Promise<boolean> {
-  let footprint = await readRdsFootprint(ports, scope);
-  if (footprint.untaggedSnapshots.length > 0)
-    await waitFor(
-      ports,
-      UNTAGGED_SNAPSHOT_SETTLE_MS,
-      LEFTOVER_POLL_MS,
-      async () => {
-        footprint = await readRdsFootprint(ports, scope);
-        return footprint.untaggedSnapshots.length === 0;
-      }
-    );
+): Promise<StartedDeletes> {
   const region = scope.region;
-  for (const id of footprint.untaggedSnapshots) {
-    report.warn(
-      `RDS DB snapshot ${id} in ${region} has no environment tag, so the sweep kept it. See the AWS section of docs/eng/CLOUD_E2E_RUNBOOK.md.`
-    );
-  }
-  let clean = true;
-  const instances = footprint.instances.filter((item) =>
-    sweepable(item.environment)
+  return startAll(
+    footprint.instances
+      .filter((item) => sweepable(item.environment))
+      .map(
+        (instance) => () =>
+          startDelete(
+            {
+              label: `RDS DB instance ${instance.id} in ${region}`,
+              // Only an instance RDS is deleting is waited on. One whose
+              // delete was refused would never go, and waiting on it would
+              // only use up the job.
+              deleting: instance.status === "deleting",
+              send: () =>
+                ports.runAws([
+                  "rds",
+                  "delete-db-instance",
+                  "--region",
+                  region,
+                  "--db-instance-identifier",
+                  instance.id,
+                  "--skip-final-snapshot"
+                ]),
+              notFound: "DBInstanceNotFound",
+              // RDS refuses a second delete of an instance it is already
+              // deleting, as when the app delete started one after the sweep
+              // read the list.
+              invalidState: "InvalidDBInstanceState",
+              readStatus: () => instanceStatus(ports, region, instance.id),
+              deletingStatus: "deleting",
+              gone: () => instanceGone(ports, region, instance.id)
+            },
+            report
+          )
+      )
   );
-  // Only an instance RDS is deleting is waited on. One whose delete was
-  // refused would never go, and waiting on it would only use up the job.
-  const deleting: RecipeDbInstance[] = [];
-  for (const instance of instances) {
-    if (instance.status === "deleting") {
-      deleting.push(instance);
-      continue;
-    }
-    const result = await ports.runAws([
-      "rds",
-      "delete-db-instance",
-      "--region",
-      region,
-      "--db-instance-identifier",
-      instance.id,
-      "--skip-final-snapshot"
-    ]);
-    if (succeeded(result) || awsError(result, "DBInstanceNotFound")) {
-      deleting.push(instance);
-      continue;
-    }
-    // RDS refuses a second delete of an instance it is already deleting, as
-    // when the app delete started one after the sweep read the list.
-    if (
-      awsError(result, "InvalidDBInstanceState") &&
-      (await instanceStatus(ports, region, instance.id)) === "deleting"
-    ) {
-      deleting.push(instance);
-      continue;
-    }
-    report.fail(
-      `Deleting RDS DB instance ${instance.id} in ${region}: ${awsDetail(result)}`
-    );
-    clean = false;
-  }
-  for (const instance of deleting) {
-    const gone = await waitFor(ports, RDS_DELETE_TIMEOUT_MS, RDS_POLL_MS, () =>
-      instanceGone(ports, region, instance.id)
-    );
-    if (gone) {
-      report.did(`Deleted RDS DB instance ${instance.id} in ${region}`);
-    } else {
-      report.fail(
-        `RDS DB instance ${instance.id} in ${region} was still there after ${RDS_DELETE_TIMEOUT_MS / 60000} minutes.`
-      );
-      clean = false;
-    }
-  }
-  // A group an instance still uses can't be deleted, so the groups wait for
-  // every instance to be gone.
-  if (!clean) return false;
+}
+
+// Start deleting a region's recipe parameter and subnet groups, once every
+// instance is gone: RDS refuses to delete a group an instance still uses.
+function startRdsGroupDeletes(
+  ports: AwsCleanupPorts,
+  scope: AwsRecipeScope,
+  footprint: RdsFootprint,
+  sweepable: (environment: string) => boolean,
+  report: Report
+): Promise<StartedDeletes> {
+  const region = scope.region;
   const groups = [
     ...footprint.parameterGroups.map((group) => ({
       ...group,
@@ -1255,119 +1232,271 @@ async function sweepRds(
       }
     }))
   ].filter((group) => sweepable(group.environment));
-  for (const group of groups) {
-    const result = await ports.runAws([
-      "rds",
-      group.verb,
-      "--region",
-      region,
-      group.describe.nameFlag,
-      group.name
-    ]);
-    if (!succeeded(result) && !awsError(result, group.describe.notFound)) {
+  return startAll(
+    groups.map(
+      (group) => () =>
+        startDelete(
+          {
+            label: `RDS DB ${group.kind} group ${group.name} in ${region}`,
+            deleting: false,
+            send: () =>
+              ports.runAws([
+                "rds",
+                group.verb,
+                "--region",
+                region,
+                group.describe.nameFlag,
+                group.name
+              ]),
+            notFound: group.describe.notFound,
+            gone: () =>
+              rdsResourceGone(ports, region, group.describe, group.name)
+          },
+          report
+        )
+    )
+  );
+}
+
+function rdsSnapshotTargets(
+  ports: AwsCleanupPorts,
+  scope: AwsRecipeScope,
+  footprint: RdsFootprint,
+  sweepable: (environment: string) => boolean
+): FinalSnapshotTarget[] {
+  return footprint.snapshots
+    .filter((item) => sweepable(item.environment))
+    .map((snapshot) => ({
+      label: `RDS DB snapshot ${snapshot.id} in ${scope.region}`,
+      status: snapshot.status,
+      environment: snapshot.environment,
+      readStatus: () => snapshotStatus(ports, scope, snapshot.id),
+      delete: () =>
+        ports.runAws([
+          "rds",
+          "delete-db-snapshot",
+          "--region",
+          scope.region,
+          "--db-snapshot-identifier",
+          snapshot.id
+        ]),
+      notFound: "DBSnapshotNotFound",
+      invalidState: "InvalidDBSnapshotState",
+      gone: () =>
+        rdsResourceGone(ports, scope.region, SNAPSHOT_DESCRIBE, snapshot.id)
+    }));
+}
+
+/**
+ * Delete final snapshots: wait for those still being created, delete the
+ * available ones, and wait for every delete to finish. One deadline covers
+ * all of them at each step.
+ */
+async function sweepFinalSnapshots(
+  ports: AwsCleanupPorts,
+  targets: readonly FinalSnapshotTarget[],
+  report: Report
+): Promise<boolean> {
+  const status = new Map(targets.map((item) => [item, item.status]));
+  const creating = () =>
+    targets.filter((item) => status.get(item) === "creating");
+  if (creating().length > 0)
+    await waitFor(ports, SNAPSHOT_READY_TIMEOUT_MS, RDS_POLL_MS, async () => {
+      for (const item of creating()) status.set(item, await item.readStatus());
+      return creating().length === 0;
+    });
+  let clean = true;
+  const deleting: PendingDelete[] = [];
+  for (const item of targets) {
+    const current = status.get(item);
+    if (current === "gone") continue;
+    if (current === "creating") {
       report.fail(
-        `Deleting RDS DB ${group.kind} group ${group.name} in ${region}: ${awsDetail(result)}`
+        `${item.label} was still being created after ${SNAPSHOT_READY_TIMEOUT_MS / 60000} minutes.`
       );
       clean = false;
       continue;
     }
-    const gone = await waitFor(
-      ports,
-      GROUP_GONE_TIMEOUT_MS,
-      GROUP_POLL_MS,
-      () => rdsResourceGone(ports, region, group.describe, group.name)
-    );
-    if (gone) {
-      report.did(
-        `Deleted RDS DB ${group.kind} group ${group.name} in ${region}`
-      );
-    } else {
+    if (current === "available") {
+      // An available snapshot is deleted. One being deleted is refused, as
+      // when an earlier request landed with its answer lost.
+      const result = await item.delete();
+      const refused =
+        !succeeded(result) &&
+        !awsError(result, item.notFound) &&
+        !(
+          awsError(result, item.invalidState) &&
+          (await item.readStatus()) === "deleting"
+        );
+      if (refused) {
+        report.fail(`Deleting ${item.label}: ${awsDetail(result)}`);
+        clean = false;
+        continue;
+      }
+    } else if (current !== "deleting") {
       report.fail(
-        `RDS DB ${group.kind} group ${group.name} in ${region} was still there after ${GROUP_GONE_TIMEOUT_MS / 60000} minutes.`
+        `${item.label} is ${current}, and only an available snapshot can be deleted.`
       );
       clean = false;
+      continue;
     }
-  }
-  for (const snapshot of footprint.snapshots.filter((item) =>
-    sweepable(item.environment)
-  )) {
-    if (!(await deleteSnapshot(ports, scope, snapshot, report))) clean = false;
-  }
-  return clean;
-}
-
-async function deleteSnapshot(
-  ports: AwsCleanupPorts,
-  scope: AwsRdsScope,
-  snapshot: RecipeSnapshot,
-  report: Report
-): Promise<boolean> {
-  const region = scope.region;
-  let status = snapshot.status;
-  if (status === "creating") {
-    const ready = await waitFor(
-      ports,
-      SNAPSHOT_READY_TIMEOUT_MS,
-      RDS_POLL_MS,
-      async () => {
-        status = await snapshotStatus(ports, scope, snapshot.id);
-        return status !== "creating";
-      }
-    );
-    if (!ready) {
-      report.fail(
-        `RDS DB snapshot ${snapshot.id} in ${region} was still being created after ${SNAPSHOT_READY_TIMEOUT_MS / 60000} minutes.`
-      );
-      return false;
-    }
-  }
-  if (status === "gone") return true;
-  if (status === "available") {
-    const result = await ports.runAws([
-      "rds",
-      "delete-db-snapshot",
-      "--region",
-      region,
-      "--db-snapshot-identifier",
-      snapshot.id
-    ]);
-    // RDS refuses a snapshot it is already deleting, as when an earlier
-    // request landed with its answer lost.
-    const refused =
-      !succeeded(result) &&
-      !awsError(result, "DBSnapshotNotFound") &&
-      !(
-        awsError(result, "InvalidDBSnapshotState") &&
-        (await snapshotStatus(ports, scope, snapshot.id)) === "deleting"
-      );
-    if (refused) {
-      report.fail(
-        `Deleting RDS DB snapshot ${snapshot.id} in ${region}: ${awsDetail(result)}`
-      );
-      return false;
-    }
-  } else if (status !== "deleting") {
-    report.fail(
-      `RDS DB snapshot ${snapshot.id} in ${region} is ${status}, and only an available snapshot can be deleted.`
-    );
-    return false;
+    deleting.push({ label: item.label, gone: item.gone });
   }
   // An accepted delete leaves the snapshot listed as `deleting` for a while,
   // and the check that follows must not find it.
-  const gone = await waitFor(
-    ports,
-    SNAPSHOT_DELETE_TIMEOUT_MS,
-    RDS_POLL_MS,
-    () => rdsResourceGone(ports, region, SNAPSHOT_DESCRIBE, snapshot.id)
-  );
-  if (!gone) {
-    report.fail(
-      `RDS DB snapshot ${snapshot.id} in ${region} was still being deleted after ${SNAPSHOT_DELETE_TIMEOUT_MS / 60000} minutes.`
-    );
-    return false;
+  if (
+    !(await waitUntilGone(
+      ports,
+      SNAPSHOT_DELETE_TIMEOUT_MS,
+      RDS_POLL_MS,
+      deleting,
+      report,
+      "was still being deleted"
+    ))
+  )
+    clean = false;
+  return clean;
+}
+
+function merged(...started: StartedDeletes[]): StartedDeletes {
+  return {
+    clean: started.every((item) => item.clean),
+    pending: started.flatMap((item) => item.pending)
+  };
+}
+
+/**
+ * Delete the recipe resources of the environments `sweepable` accepts, in
+ * every region. Every read comes first, so one that fails stops the sweep
+ * before it deletes anything. Then owners go before what they use, each step
+ * started in every region and waited on under one deadline:
+ *
+ *   1. RDS and DocumentDB instances, serverless caches, domains, brokers,
+ *      and buckets, each emptied first;
+ *   2. DocumentDB clusters, once their instances are gone;
+ *   3. RDS parameter and subnet groups and DocumentDB subnet groups;
+ *   4. the final snapshots the app delete left.
+ *
+ * A step that fails keeps everything after it, but for the groups, which
+ * keep no snapshot.
+ */
+async function sweepRecipeResources(
+  ports: AwsCleanupPorts,
+  scopes: readonly AwsRecipeScope[],
+  sweepable: (environment: string) => boolean,
+  report: Report
+): Promise<boolean> {
+  const regions: Array<{ scope: AwsRecipeScope; footprint: RecipeFootprint }> =
+    [];
+  for (const scope of scopes) {
+    let footprint = await readRecipeFootprint(ports, scope);
+    if (untaggedSnapshotLabels(scope.region, footprint).length > 0)
+      await waitFor(
+        ports,
+        UNTAGGED_SNAPSHOT_SETTLE_MS,
+        LEFTOVER_POLL_MS,
+        async () => {
+          footprint = await readRecipeFootprint(ports, scope);
+          return untaggedSnapshotLabels(scope.region, footprint).length === 0;
+        }
+      );
+    for (const label of untaggedSnapshotLabels(scope.region, footprint))
+      report.warn(
+        `${label} has no environment tag, so the sweep kept it. See the AWS section of docs/eng/CLOUD_E2E_RUNBOOK.md.`
+      );
+    regions.push({ scope, footprint });
   }
-  report.did(`Deleted RDS DB snapshot ${snapshot.id} in ${region}`);
-  return true;
+  // What each bucket holds is read before anything is deleted too.
+  const buckets = new Map<string, Map<string, BucketContents | null>>();
+  for (const { scope, footprint } of regions)
+    buckets.set(
+      scope.region,
+      await readBucketContents(ports, scope, footprint.services, sweepable)
+    );
+  const step = async (
+    start: (
+      scope: AwsRecipeScope,
+      footprint: RecipeFootprint
+    ) => Promise<StartedDeletes>,
+    timeoutMs: number,
+    pollMs: number
+  ): Promise<boolean> => {
+    const started: StartedDeletes[] = [];
+    for (const { scope, footprint } of regions)
+      started.push(await start(scope, footprint));
+    const all = merged(...started);
+    const gone = await waitUntilGone(
+      ports,
+      timeoutMs,
+      pollMs,
+      all.pending,
+      report
+    );
+    return all.clean && gone;
+  };
+  const owners = await step(
+    async (scope, footprint) =>
+      merged(
+        await startRdsInstanceDeletes(
+          ports,
+          scope,
+          footprint.rds,
+          sweepable,
+          report
+        ),
+        await startServiceOwnerDeletes(
+          ports,
+          scope,
+          footprint.services,
+          buckets.get(scope.region) ?? new Map(),
+          sweepable,
+          report
+        )
+      ),
+    RDS_DELETE_TIMEOUT_MS,
+    RDS_POLL_MS
+  );
+  if (!owners) return false;
+  const clusters = await step(
+    (scope, footprint) =>
+      startDocDbClusterDeletes(
+        ports,
+        scope,
+        footprint.services,
+        sweepable,
+        report
+      ),
+    DOCDB_CLUSTER_DELETE_TIMEOUT_MS,
+    RDS_POLL_MS
+  );
+  if (!clusters) return false;
+  let clean = await step(
+    async (scope, footprint) =>
+      merged(
+        await startRdsGroupDeletes(
+          ports,
+          scope,
+          footprint.rds,
+          sweepable,
+          report
+        ),
+        await startDocDbGroupDeletes(
+          ports,
+          scope,
+          footprint.services,
+          sweepable,
+          report
+        )
+      ),
+    GROUP_GONE_TIMEOUT_MS,
+    GROUP_POLL_MS
+  );
+  const snapshots = regions.flatMap(({ scope, footprint }) => [
+    ...rdsSnapshotTargets(ports, scope, footprint.rds, sweepable),
+    ...docdbSnapshotTargets(ports, scope, footprint.services, sweepable)
+  ]);
+  if (!(await sweepFinalSnapshots(ports, snapshots, report))) clean = false;
+  return clean;
 }
 
 // The snapshot's status, or "gone" once RDS no longer lists it.
@@ -1958,21 +2087,22 @@ async function deleteAppRole(
 async function readFootprintByEnvironment(
   config: AwsCleanupConfig,
   ports: AwsCleanupPorts,
-  scopes: readonly AwsRdsScope[],
+  scopes: readonly AwsRecipeScope[],
   app: AwsAppScope,
   // What the sweep just deleted, which IAM may still list.
   deleted: ReadonlySet<string>,
-  gone?: ListedButGone[]
+  gone?: ListedButGone[],
+  // Recipe resources AWS lists but whose ownership it didn't answer for.
+  unresolved?: string[]
 ): Promise<Map<string, string[]>> {
   const left = new Map<string, string[]>();
   const add = (environment: string, label: string) =>
     left.set(environment, [...(left.get(environment) ?? []), label]);
   for (const scope of scopes) {
-    for (const item of rdsLabels(
-      scope.region,
-      await readRdsFootprint(ports, scope)
-    ))
+    const footprint = await readRecipeFootprint(ports, scope);
+    for (const item of recipeLabels(scope.region, footprint))
       add(item.environment, item.label);
+    unresolved?.push(...footprint.services.unresolved);
   }
   for (const role of await readAppRoles(ports, app, gone)) {
     const environment = appFolderEnvironment(role.arn, role.tags, app);
@@ -2006,7 +2136,7 @@ async function readFootprintByEnvironment(
 async function settledFootprint(
   config: AwsCleanupConfig,
   ports: AwsCleanupPorts,
-  scopes: readonly AwsRdsScope[],
+  scopes: readonly AwsRecipeScope[],
   app: AwsAppScope,
   names: readonly string[]
 ): Promise<Map<string, string[]>> {
@@ -2133,7 +2263,7 @@ export async function sweepAwsCloudE2E(
     }
   } catch (error) {
     report.fail(
-      `Could not list the fixture's GitHub environments: ${errorMessage(error)}. No environment, RDS resource, app role, or workload was deleted.`
+      `Could not list the fixture's GitHub environments: ${errorMessage(error)}. No environment, recipe resource, app role, or workload was deleted.`
     );
   }
   for (const target of targets) {
@@ -2171,15 +2301,14 @@ export async function sweepAwsCloudE2E(
 
     // Steps 2 and 3. Any failure here keeps every environment.
     let swept = true;
-    let scopes: AwsRdsScope[] = [];
+    let scopes: AwsRecipeScope[] = [];
     try {
       scopes = await rdsScopes(config, ports);
-      for (const scope of scopes) {
-        if (!(await sweepRds(ports, scope, sweepable, report))) swept = false;
-      }
+      if (!(await sweepRecipeResources(ports, scopes, sweepable, report)))
+        swept = false;
     } catch (error) {
       report.fail(
-        `RDS sweep stopped without deleting further: ${errorMessage(error)}`
+        `Recipe resource sweep stopped without deleting further: ${errorMessage(error)}`
       );
       swept = false;
     }
@@ -2233,13 +2362,24 @@ export async function sweepAwsCloudE2E(
     let left = new Map<string, string[]>();
     if (swept && app.scope) {
       try {
+        const unresolved: string[] = [];
         left = await readFootprintByEnvironment(
           config,
           ports,
           scopes,
           app.scope,
-          appIdentities.deleted
+          appIdentities.deleted,
+          undefined,
+          unresolved
         );
+        // Nothing says whose it is, so every environment keeps its access
+        // until AWS answers.
+        for (const label of unresolved) {
+          report.fail(
+            `${label}, so every environment keeps its access and GitHub state for a retry.`
+          );
+          swept = false;
+        }
         const unconfirmed = targets
           .filter((item) => item.deleteFailed && !item.blocked)
           .map((item) => item.name.toLowerCase())
@@ -2265,13 +2405,13 @@ export async function sweepAwsCloudE2E(
     for (const target of targets.filter((item) => !item.blocked)) {
       const items = left.get(target.name.toLowerCase());
       if (!swept) {
-        target.blocked = `The RDS, app role, or workload sweep failed, so ${target.name} keeps its access and GitHub state for a retry.`;
+        target.blocked = `The recipe resource, app role, or workload sweep failed, so ${target.name} keeps its access and GitHub state for a retry.`;
       } else if (items) {
         target.blocked = `${target.deleteFailed ? `The Radius application delete in ${target.name} failed, and it` : target.name} still has ${items.join(", ")}, so it keeps its access and GitHub state for a retry.`;
         report.fail(target.blocked);
       } else if (target.deleteFailed) {
         report.warn(
-          `The Radius application delete in ${target.name} failed, but AWS and the clusters list none of its RDS resources, app roles, Pod Identity associations, or workloads, so the sweep goes on to remove its access and GitHub environment.`
+          `The Radius application delete in ${target.name} failed, but AWS and the clusters list none of its recipe resources, app roles, Pod Identity associations, or workloads, so the sweep goes on to remove its access and GitHub environment.`
         );
       }
     }
@@ -2844,16 +2984,16 @@ async function readAwsLeftovers(
       );
   });
   if (findings.length > 0) return { findings, warnings, wrongAccount: true };
-  await check("RDS", async () => {
+  await check("the recipes' AWS resources", async () => {
     for (const scope of await rdsScopes(config, ports)) {
-      const footprint = await readRdsFootprint(ports, scope);
+      const footprint = await readRecipeFootprint(ports, scope);
       findings.push(
-        ...rdsLabels(scope.region, footprint).map((item) => item.label)
+        ...recipeLabels(scope.region, footprint).map((item) => item.label),
+        ...footprint.services.unresolved
       );
       warnings.push(
-        ...footprint.untaggedSnapshots.map(
-          (id) =>
-            `RDS DB snapshot ${id} in ${scope.region} has no environment tag`
+        ...untaggedSnapshotLabels(scope.region, footprint).map(
+          (label) => `${label} has no environment tag`
         )
       );
     }

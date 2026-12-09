@@ -15,7 +15,16 @@
         "eks:List*",
         "ec2:Describe*",
         "rds:Describe*",
-        "rds:ListTagsForResource"
+        "rds:ListTagsForResource",
+        "elasticache:DescribeServerlessCaches",
+        "elasticache:ListTagsForResource",
+        "es:ListDomainNames",
+        "es:DescribeDomain",
+        "es:DescribeDomains",
+        "es:ListTags",
+        "mq:ListBrokers",
+        "mq:DescribeBroker",
+        "s3:ListAllMyBuckets"
       ],
       "Resource": "*",
       "Condition": {
@@ -141,7 +150,7 @@
       ]
     },
     {
-      "Sid": "DeleteRecipeMySqlLeftovers",
+      "Sid": "DeleteRecipeRdsLeftovers",
       "Effect": "Allow",
       "Action": [
         "rds:DeleteDBInstance",
@@ -152,13 +161,110 @@
       "Resource": [
         "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:db:mysql-*",
         "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:db:mysql-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:db:postgres-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:db:postgres-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:db:sqlserver-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:db:sqlserver-*",
         "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:subgrp:mysql-*",
         "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:subgrp:mysql-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:subgrp:postgres-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:subgrp:postgres-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:subgrp:sqlserver-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:subgrp:sqlserver-*",
         "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:pg:mysql-*",
         "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:pg:mysql-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:pg:postgres-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:pg:postgres-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:pg:sqlserver-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:pg:sqlserver-*",
         "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:snapshot:rds-snapshot-*",
         "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:snapshot:rds-snapshot-*"
       ]
+    },
+    {
+      "Sid": "DeleteRecipeDocumentDbLeftovers",
+      "Effect": "Allow",
+      "Action": [
+        "rds:DeleteDBInstance",
+        "rds:DeleteDBCluster",
+        "rds:DeleteDBSubnetGroup",
+        "rds:DeleteDBClusterSnapshot"
+      ],
+      "Resource": [
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:db:mongo-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:db:mongo-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:cluster:mongo-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:cluster:mongo-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:subgrp:mongo-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:subgrp:mongo-*",
+        "arn:aws:rds:${MAIN_REGION}:${ACCOUNT}:cluster-snapshot:mongo-*",
+        "arn:aws:rds:${SECOND_REGION}:${ACCOUNT}:cluster-snapshot:mongo-*"
+      ]
+    },
+    {
+      "Sid": "DeleteRecipeCacheLeftovers",
+      "Effect": "Allow",
+      "Action": "elasticache:DeleteServerlessCache",
+      "Resource": [
+        "arn:aws:elasticache:${MAIN_REGION}:${ACCOUNT}:serverlesscache:redis-*",
+        "arn:aws:elasticache:${SECOND_REGION}:${ACCOUNT}:serverlesscache:redis-*"
+      ]
+    },
+    {
+      "Sid": "DeleteRecipeSearchLeftovers",
+      "Effect": "Allow",
+      "Action": "es:DeleteDomain",
+      "Resource": [
+        "arn:aws:es:${MAIN_REGION}:${ACCOUNT}:domain/search-*",
+        "arn:aws:es:${SECOND_REGION}:${ACCOUNT}:domain/search-*"
+      ]
+    },
+    {
+      "Sid": "DeleteRecipeBrokerLeftovers",
+      "Effect": "Allow",
+      "Action": "mq:DeleteBroker",
+      "Resource": [
+        "arn:aws:mq:${MAIN_REGION}:${ACCOUNT}:broker:rabbitmq-*:*",
+        "arn:aws:mq:${SECOND_REGION}:${ACCOUNT}:broker:rabbitmq-*:*"
+      ]
+    },
+    {
+      "Sid": "EmptyAndDeleteRecipeBuckets",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetBucketTagging",
+        "s3:ListBucket",
+        "s3:ListBucketVersions",
+        "s3:ListBucketMultipartUploads",
+        "s3:DeleteBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${MAIN_REGION}-an",
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${SECOND_REGION}-an"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": ["${MAIN_REGION}", "${SECOND_REGION}"]
+        }
+      }
+    },
+    {
+      "Sid": "EmptyRecipeBucketObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${MAIN_REGION}-an/*",
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${SECOND_REGION}-an/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": ["${MAIN_REGION}", "${SECOND_REGION}"]
+        }
+      }
     }
   ]
 }
