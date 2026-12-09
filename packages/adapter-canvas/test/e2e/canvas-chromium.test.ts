@@ -2355,10 +2355,13 @@ test.describe("Radius Canvas in Chromium", () => {
         ["verify-aws.yml", RADIUS_REF],
         ["run-rad-commands.yml", RADIUS_REF],
         ["run-rad-commands-azure.yml", RADIUS_REF],
+        ["run-rad-commands-aws.yml", RADIUS_REF],
         ["delete-application.yml", DELETE_RADIUS_REF],
         ["delete-azure.yml", DELETE_RADIUS_REF],
+        ["delete-aws.yml", DELETE_RADIUS_REF],
         ["delete-environment.yml", DELETE_RADIUS_REF],
-        ["delete-environment-azure.yml", DELETE_RADIUS_REF]
+        ["delete-environment-azure.yml", DELETE_RADIUS_REF],
+        ["delete-environment-aws.yml", DELETE_RADIUS_REF]
       ]) {
         const content = await fs.readFile(
           path.join(REPOSITORY_ROOT, ".github", "extension", file)
@@ -2837,7 +2840,11 @@ test.describe("Radius Canvas in Chromium", () => {
         },
         sourceCommit
       );
-      for (const name of ["delete-application.yml", "delete-azure.yml"]) {
+      for (const name of [
+        "delete-application.yml",
+        "delete-azure.yml",
+        "delete-aws.yml"
+      ]) {
         const file = `.github/workflows/${name}`;
         for (const ref of ["main", branchCommit])
           scenario.commands.unshift(
@@ -8185,25 +8192,27 @@ test.describe("Radius Canvas in Chromium", () => {
     });
 
     await gotoCanvas(page, canvas, "credentials");
-    for (const name of ["fixture-aws", "fixture-future"]) {
-      const row = page.getByRole("row").filter({ hasText: name });
-      await expect(row).toBeVisible();
-      await expect(
-        row.getByRole("button", { name: "Create Env" })
-      ).toBeDisabled();
-      await expect(row.locator(".js-cred-createenv")).toHaveCount(0);
-    }
+    const awsRow = page.getByRole("row").filter({ hasText: "fixture-aws" });
+    await expect(
+      awsRow.getByRole("button", { name: "Create Env" })
+    ).toBeEnabled();
+    const futureRow = page
+      .getByRole("row")
+      .filter({ hasText: "fixture-future" });
+    await expect(futureRow).toBeVisible();
+    await expect(
+      futureRow.getByRole("button", { name: "Create Env" })
+    ).toBeDisabled();
+    await expect(futureRow.locator(".js-cred-createenv")).toHaveCount(0);
 
     await gotoCanvas(page, canvas, "environment");
     await page.getByRole("button", { name: "New Environment" }).click();
     const profileButton = page.locator("#env-profile-button");
     await profileButton.click();
     await expect(profileButton).toHaveAttribute("aria-expanded", "true");
-    await expect(page.locator("#env-profile-options")).toBeEmpty();
-    await expect(page.locator("#env-profile-empty")).toHaveText(
-      "No supported credential profiles yet."
-    );
-    await expect(page.locator("#env-step1-next")).toBeDisabled();
+    const options = page.locator("#env-profile-options");
+    await expect(options).toContainText("fixture-aws");
+    await expect(options).not.toContainText("fixture-future");
   });
 
   test("exposes setup service failure details and diagnostic download through the real task owner by keyboard @safety", async ({

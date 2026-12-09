@@ -1200,10 +1200,13 @@ export function cleanupHistoryScenario(
       "verify-aws.yml",
       "run-rad-commands.yml",
       "run-rad-commands-azure.yml",
+      "run-rad-commands-aws.yml",
       "delete-application.yml",
       "delete-azure.yml",
+      "delete-aws.yml",
       "delete-environment.yml",
-      "delete-environment-azure.yml"
+      "delete-environment-azure.yml",
+      "delete-environment-aws.yml"
     ].map((file) =>
       missingGhContent(
         `/repos/radius-project/ai-extensions/contents/.github/extension/${file}?ref=main`

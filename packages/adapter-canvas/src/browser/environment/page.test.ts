@@ -524,7 +524,7 @@ describe("initializeEnvironmentPage", () => {
     expect(page.elements["env-step1-hint"].style.display).toBe("none");
   });
 
-  it("offers AWS profiles in the environment wizard with the AWS switch on and discovers in their account and region", async () => {
+  it("offers AWS profiles in the environment wizard and discovers in their account and region", async () => {
     const page = fixture();
     page.browser.nav.search = "?page=environment&new=1&profile=aws-prod";
     page.browser.net.handle(

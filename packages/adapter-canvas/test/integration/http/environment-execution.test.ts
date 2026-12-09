@@ -2996,7 +2996,7 @@ async function waitForWithEvidence(
   }
 }
 
-// A canvas runtime with the AWS switch on whose GitHub account answers the
+// A canvas runtime whose GitHub account answers the
 // reads AWS setup makes for fixture/app. `subjectCustomization` is GitHub's
 // OIDC subject customization for it; by default it has none.
 function awsSetupRuntime(subjectCustomization?: unknown) {

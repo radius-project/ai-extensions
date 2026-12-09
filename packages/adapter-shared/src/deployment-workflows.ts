@@ -1,4 +1,5 @@
 import {
+  DEPLOY_AWS_FILE,
   DEPLOY_DISPATCHER_FILE,
   deployWorkflowFiles,
   requireCurrentAwsWorkflows,
@@ -49,7 +50,8 @@ export function createDeploymentWorkflows(ports: DeploymentWorkflowPorts) {
   const files = deployWorkflowFiles();
   async function verifyAppFileInput(
     repo: string,
-    branch: string
+    branch: string,
+    environment: string
   ): Promise<void> {
     const readWorkflow = async (file: string) => {
       const source = await ports.readFile(
@@ -108,6 +110,15 @@ export function createDeploymentWorkflows(ports: DeploymentWorkflowPorts) {
       const routes = jobs.filter(
         (job) => job.uses === `./.github/workflows/${file}`
       );
+      // A dispatcher committed before AWS has no AWS job. It still deploys
+      // Azure, so a branch that declined the update keeps working until an
+      // environment saved as AWS needs that job.
+      if (
+        !routes.length &&
+        file === DEPLOY_AWS_FILE &&
+        (await ports.environmentProvider(repo, environment)) !== "aws"
+      )
+        continue;
       if (
         !routes.length ||
         routes.some(
@@ -217,7 +228,13 @@ export function createDeploymentWorkflows(ports: DeploymentWorkflowPorts) {
       `Publishing deploy workflow(s) to branch "${branch}": ${missing.join(", ")}`
     );
     const generated = await generate(environment, ".radius/app.bicep");
-    for (const file of missing) {
+    // Providers first: GitHub rejects a dispatcher that references a missing
+    // provider, so a failed provider commit must stop before the dispatcher.
+    const ordered = [
+      ...missing.filter((file) => file !== DEPLOY_DISPATCHER_FILE),
+      ...missing.filter((file) => file === DEPLOY_DISPATCHER_FILE)
+    ];
+    for (const file of ordered) {
       if (
         await ports.commitFile(
           repo,

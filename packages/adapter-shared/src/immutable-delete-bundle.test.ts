@@ -25,7 +25,6 @@ const target = "b".repeat(40);
 const input = { repo, sourceRevision: source, variant: "azure" } as const;
 const tag = immutableDeleteBundleTag(source, "azure");
 const releasePath = `${root}/releases/tags/${tag}`;
-const bundleTag = immutableDeleteBundleTag(source, "azure-aws");
 const template = (name: string) =>
   readFile(
     new URL(`../../../.github/extension/${name}`, import.meta.url),
@@ -112,8 +111,8 @@ describe("unregistered immutable application deletion", () => {
     identity: { state: "known", application: "todo" } as const
   };
 
-  async function execution() {
-    const ports = await fixture(true);
+  async function execution(aws = false) {
+    const ports = await fixture(aws);
     const dir = await mkdtemp(join(tmpdir(), "radius-delete-"));
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
     ports.replies.set(root, {
@@ -270,7 +269,7 @@ describe("unregistered immutable application deletion", () => {
       `${root}/actions/workflows/1/dispatches`
     );
     expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
-      ref: `refs/tags/${bundleTag}`,
+      ref: `refs/tags/${tag}`,
       inputs: {
         force: false,
         approved_deployment_id: "7",
@@ -287,7 +286,7 @@ describe("unregistered immutable application deletion", () => {
         runAttempt: 1
       }),
       login: request.approvedLogin,
-      workflow: { ref: `refs/tags/${bundleTag}`, commit: target, id: 1 }
+      workflow: { ref: `refs/tags/${tag}`, commit: target, id: 1 }
     });
     expect(request.github.verifyIdentity).toHaveBeenCalledTimes(2);
     expect(ports.read).not.toHaveBeenCalledWith(runPath);
@@ -318,7 +317,7 @@ describe("unregistered immutable application deletion", () => {
   });
 
   it("uses the combined bundle for an admitted AWS deployment", async () => {
-    const { request, send } = await execution();
+    const { request, send } = await execution(true);
     const aws = { ...deployment, provider: "aws" };
     request.github.resolveDeployment.mockResolvedValue(aws);
     await expect(
@@ -443,14 +442,14 @@ describe("unregistered immutable application deletion", () => {
   it.each([
     [undefined, "missing or inaccessible"],
     [
-      { tag_name: bundleTag, draft: false, immutable: false },
+      { tag_name: tag, draft: false, immutable: false },
       "published and immutable"
     ]
   ])(
     "does not fall back when bundle evidence is missing or invalid (%j)",
     async (release, message) => {
       const { request, ports, send } = await execution();
-      ports.replies.set(`${root}/releases/tags/${bundleTag}`, release);
+      ports.replies.set(releasePath, release);
       await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
         message
       );
@@ -495,7 +494,7 @@ describe("unregistered immutable application deletion", () => {
   });
 
   it("uses the original AWS target across identity verification", async () => {
-    const { request, send } = await execution();
+    const { request, send } = await execution(true);
     request.selection.provider = "aws";
     request.github.resolveDeployment.mockResolvedValue({
       ...deployment,
