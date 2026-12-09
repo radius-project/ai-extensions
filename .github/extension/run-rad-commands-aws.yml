@@ -135,6 +135,8 @@ jobs:
           region: ${{ vars.AWS_REGION }}
           cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
           subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+          # A deploy must not go on with subnets it could not check.
+          require-cluster: "true"
 
       - name: Verify EKS Access
         timeout-minutes: 4

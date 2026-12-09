@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -65,6 +67,11 @@ describe("run-rad-commands-aws.yml preflight", () => {
       expect(step["timeout-minutes"], name).toBeGreaterThan(0);
       if (uses) expect(step.uses, name).toBe(uses);
     }
+    // A cluster the subnet check can't read fails the deploy rather than
+    // letting an unchecked subnet set through.
+    expect(
+      steps[names.indexOf("Verify AWS subnets")].with?.["require-cluster"]
+    ).toBe("true");
     // Restore Radius state is the first step that reads or writes saved state.
     expect(names.indexOf("Restore Radius state")).toBeGreaterThan(setup);
   });
@@ -82,15 +89,107 @@ describe("run-rad-commands-aws.yml preflight", () => {
       );
   });
 
-  it("stops when the OIDC token projection or a rollout fails", async () => {
+  // Runs the real step under GitHub's `bash -e` with fake curl and kubectl.
+  // FAIL names the one operation that fails.
+  async function projectTokens(fail: string) {
     const { steps } = await deployJob();
-    const project = steps.find(
+    const script = steps.find(
       (step) => step.name === "Project cloud OIDC tokens into Radius pods"
-    );
-    expect(project?.run).toBeDefined();
-    expect(project?.run).not.toMatch(/\|\|\s*true|2>\/dev\/null/);
-    expect(project?.run).toContain("curl -fsS");
-    expect(project?.run).toContain("jq -er");
+    )?.run;
+    if (!script) throw new Error("Missing the OIDC projection step");
+    const root = await mkdtemp(path.join(tmpdir(), "radius-oidc-projection-"));
+    try {
+      const calls = path.join(root, "calls.jsonl");
+      const shim = `#!${process.execPath}
+const fs = require("node:fs");
+const tool = require("node:path").basename(process.argv[1]);
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.TEST_CALLS, JSON.stringify([tool, ...args]) + "\\n");
+const fail = process.env.FAIL;
+if (tool === "curl") {
+  if (fail === "curl") process.exit(22);
+  console.log(fail === "no-token" ? "{}" : JSON.stringify({ value: "oidc-token-1" }));
+} else if (args[0] === "create") {
+  console.log("kind: Secret");
+} else if (args[0] === "apply") {
+  if (!fs.readFileSync(0, "utf8").trim()) process.exit(1);
+} else if (args[0] === "patch" || (args[0] === "rollout" && args[1] === "status")) {
+  if (fail === args[0]) process.exit(1);
+} else process.exit(97);
+`;
+      await Promise.all(
+        ["curl", "kubectl"].map((tool) =>
+          writeFile(path.join(root, tool), shim, { mode: 0o700 })
+        )
+      );
+      const result = spawnSync(
+        "bash",
+        ["--noprofile", "--norc", "-e", "-c", script],
+        {
+          env: {
+            PATH: `${root}${path.delimiter}${process.env.PATH ?? ""}`,
+            TEST_CALLS: calls,
+            FAIL: fail,
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN: "request-token",
+            ACTIONS_ID_TOKEN_REQUEST_URL: "https://token.example/?x=1"
+          },
+          encoding: "utf8",
+          timeout: 10_000
+        }
+      );
+      const log = await readFile(calls, "utf8").catch(() => "");
+      return {
+        status: result.status,
+        output: result.stdout + result.stderr,
+        calls: log
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as string[])
+      };
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it.skipIf(process.platform === "win32")(
+    "mounts the OIDC token in every AWS consumer and waits for the rollouts",
+    async () => {
+      const run = await projectTokens("");
+      expect(run.status, run.output).toBe(0);
+      expect(
+        run.calls.filter(([, verb]) => verb === "patch").map((call) => call[3])
+      ).toEqual(["applications-rp", "dynamic-rp", "ucp"]);
+      expect(
+        run.calls
+          .filter(([, verb, sub]) => verb === "rollout" && sub === "status")
+          .map((call) => call[3])
+      ).toEqual([
+        "deployment/applications-rp",
+        "deployment/dynamic-rp",
+        "deployment/bicep-de",
+        "deployment/ucp"
+      ]);
+      expect(run.output).not.toContain("oidc-token-1");
+    }
+  );
+
+  it.skipIf(process.platform === "win32").each([
+    ["the token request fails", "curl"],
+    ["GitHub returns no token", "no-token"],
+    ["a patch fails", "patch"],
+    ["a rollout fails", "rollout"]
+  ])("stops when %s", async (_, fail) => {
+    const run = await projectTokens(fail);
+    expect(run.status, run.output).not.toBe(0);
+    if (fail === "curl" || fail === "no-token")
+      expect(run.calls.some(([tool]) => tool === "kubectl")).toBe(false);
+    if (fail === "no-token")
+      expect(run.output).toContain(
+        "::error::GitHub returned no OIDC token for the sts.amazonaws.com audience."
+      );
+    if (fail === "patch")
+      expect(run.calls.some(([, verb]) => verb === "rollout")).toBe(false);
   });
 
   it("publishes and tears down only after the control plane started", async () => {
