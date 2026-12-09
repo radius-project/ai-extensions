@@ -2083,7 +2083,11 @@ async function deleteAppRole(
   return false;
 }
 
-/** What is left of each AWS test environment, by environment name. */
+/**
+ * What is left of each AWS test environment, by environment name, and the
+ * recipe resources AWS lists but whose ownership it didn't answer for, which
+ * no environment can be cleared past.
+ */
 async function readFootprintByEnvironment(
   config: AwsCleanupConfig,
   ports: AwsCleanupPorts,
@@ -2091,18 +2095,17 @@ async function readFootprintByEnvironment(
   app: AwsAppScope,
   // What the sweep just deleted, which IAM may still list.
   deleted: ReadonlySet<string>,
-  gone?: ListedButGone[],
-  // Recipe resources AWS lists but whose ownership it didn't answer for.
-  unresolved?: string[]
-): Promise<Map<string, string[]>> {
+  gone?: ListedButGone[]
+): Promise<{ left: Map<string, string[]>; unresolved: string[] }> {
   const left = new Map<string, string[]>();
+  const unresolved: string[] = [];
   const add = (environment: string, label: string) =>
     left.set(environment, [...(left.get(environment) ?? []), label]);
   for (const scope of scopes) {
     const footprint = await readRecipeFootprint(ports, scope);
     for (const item of recipeLabels(scope.region, footprint))
       add(item.environment, item.label);
-    unresolved?.push(...footprint.services.unresolved);
+    unresolved.push(...footprint.services.unresolved);
   }
   for (const role of await readAppRoles(ports, app, gone)) {
     const environment = appFolderEnvironment(role.arn, role.tags, app);
@@ -2121,7 +2124,7 @@ async function readFootprintByEnvironment(
         `${item.kind} ${item.namespace}/${item.name} on cluster ${cluster.name}`
       );
   }
-  return left;
+  return { left, unresolved };
 }
 
 /**
@@ -2131,7 +2134,8 @@ async function readFootprintByEnvironment(
  * on trust, so a role, association, or workload that IAM, EKS, or Kubernetes
  * still lists while it goes keeps the environment. That includes one a list
  * shows but its describe no longer finds. An association's list doesn't say
- * whose it is, so it keeps every one of `names`.
+ * whose it is, and nor does a recipe resource whose tags AWS won't give, so
+ * either keeps every one of `names`.
  */
 async function settledFootprint(
   config: AwsCleanupConfig,
@@ -2143,7 +2147,7 @@ async function settledFootprint(
   let left = new Map<string, string[]>();
   await waitFor(ports, LEFTOVER_SETTLE_MS, LEFTOVER_POLL_MS, async () => {
     const gone: ListedButGone[] = [];
-    left = await readFootprintByEnvironment(
+    const read = await readFootprintByEnvironment(
       config,
       ports,
       scopes,
@@ -2151,6 +2155,10 @@ async function settledFootprint(
       new Set(),
       gone
     );
+    left = read.left;
+    for (const label of read.unresolved)
+      for (const name of names)
+        left.set(name, [...(left.get(name) ?? []), label]);
     for (const item of gone)
       for (const name of item.environment === null ? names : [item.environment])
         left.set(name, [
@@ -2362,16 +2370,15 @@ export async function sweepAwsCloudE2E(
     let left = new Map<string, string[]>();
     if (swept && app.scope) {
       try {
-        const unresolved: string[] = [];
-        left = await readFootprintByEnvironment(
+        const read = await readFootprintByEnvironment(
           config,
           ports,
           scopes,
           app.scope,
-          appIdentities.deleted,
-          undefined,
-          unresolved
+          appIdentities.deleted
         );
+        left = read.left;
+        const unresolved = read.unresolved;
         // Nothing says whose it is, so every environment keeps its access
         // until AWS answers.
         for (const label of unresolved) {

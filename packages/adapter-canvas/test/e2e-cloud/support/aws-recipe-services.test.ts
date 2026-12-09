@@ -734,6 +734,75 @@ describe("sweeping the recipes' other services", () => {
     expect(recipeWrites(s)).toEqual([]);
   });
 
+  describe("after an app delete that failed", () => {
+    // The sweep deletes everything, so the check after it finds nothing and
+    // settles with fresh reads before the environment loses its access.
+    async function failedDelete(): Promise<CleanupScenario> {
+      const s = await deployed();
+      s.appDelete.set(OLD, "fail");
+      return s;
+    }
+
+    const LATE = "redis-late000000000";
+
+    // AWS lists a recipe cache from the `from`th region-wide cache list on,
+    // and won't give its tags. The sweep's own read is the first list, the
+    // check after the sweep the second, and its settling reads the rest.
+    function lateUnreadableCache(s: CleanupScenario, from: number): void {
+      let lists = 0;
+      intercept(s, (args) => {
+        if (args[0] !== "elasticache") return null;
+        if (
+          args[1] === "list-tags-for-resource" &&
+          args.join(" ").includes(LATE)
+        )
+          return refused("ServerlessCacheNotFoundFault", "ListTagsForResource");
+        if (
+          args[1] !== "describe-serverless-caches" ||
+          args.includes("--serverless-cache-name") ||
+          !args.includes(REGION)
+        )
+          return null;
+        lists += 1;
+        if (lists < from) return null;
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ServerlessCaches: [
+              {
+                ServerlessCacheName: LATE,
+                ARN: `arn:aws:elasticache:${REGION}:${ACCOUNT}:serverlesscache:${LATE}`,
+                Status: "available",
+                SecurityGroupIds: [`sg-cluster-${MAIN.name}`]
+              }
+            ]
+          }),
+          stderr: ""
+        };
+      });
+    }
+
+    it.each([
+      ["the check after the sweep", 2],
+      ["only a settling read", 3]
+    ])(
+      "keeps its access when %s finds a recipe resource whose tags AWS won't give",
+      async (_, from) => {
+        const s = await failedDelete();
+        lateUnreadableCache(s, from);
+        const before = retryInputs(s, OLD);
+        const report = await runSweep(s);
+        const unread = `ElastiCache serverless cache ${LATE} (available) in ${REGION} is listed, but AWS didn't give its tags`;
+        expect(report.failures).toContainEqual(expect.stringContaining(unread));
+        // Step 4 left everything a retry needs.
+        expect(retryInputs(s, OLD)).toEqual(before);
+        expect(report.warnings.join("\n")).not.toContain(
+          "so the sweep goes on to remove its access"
+        );
+      }
+    );
+  });
+
   it("keeps every environment while AWS lists a recipe resource but won't say whose it is", async () => {
     const s = await deployed();
     const restores = [
