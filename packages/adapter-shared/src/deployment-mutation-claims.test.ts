@@ -352,6 +352,63 @@ it("does not treat unknown journal versions or unavailable storage as an empty r
   }
 });
 
+it.each([
+  ["a receipt for a rerun", [possibleSend, { ...receipt, attempt: 2 }]],
+  [
+    "an invalid cleanup evidence digest",
+    [
+      possibleSend,
+      receipt,
+      stateSaved,
+      credentialIntent,
+      {
+        kind: "cleanup-settled",
+        stage: "credential",
+        evidenceDigest: "invalid"
+      }
+    ]
+  ],
+  [
+    "cleanup out of order",
+    [
+      possibleSend,
+      receipt,
+      stateSaved,
+      { kind: "cleanup-intent", stage: "environment" }
+    ]
+  ]
+] as const)(
+  "rejects a journal with %s without unblocking deploy",
+  (_description, events) => {
+    const { directory, first, second } = fixture();
+    acquired(first.reserveAzureDelete(reservation)).close();
+    const file = readdirSync(directory).find((entry) =>
+      entry.endsWith(".sqlite")
+    );
+    if (!file) throw new Error("Missing database");
+    const db = new DatabaseSync(join(directory, file));
+    try {
+      db.prepare(
+        "UPDATE deployment_claims SET intent = json_set(intent, '$.events', json(?))"
+      ).run(JSON.stringify(events));
+      const readClaim = db.prepare(
+        "SELECT token, intent FROM deployment_claims"
+      );
+      const corruptClaim = readClaim.get();
+      expect(() => second.readAzureDelete(target)).toThrow(
+        "invalid or unsupported"
+      );
+      expect(() => second.resumeAzureDelete(reservation)).toThrow(
+        "invalid or unsupported"
+      );
+      expect(second.acquireTransient(target)).toBeNull();
+      expect(readClaim.get()).toEqual(corruptClaim);
+    } finally {
+      db.close();
+    }
+  }
+);
+
 it("distinguishes a legacy application journal without altering it", () => {
   const { first } = fixture();
   expect(first.resumeAzureDelete(reservation)).toEqual({ kind: "missing" });
