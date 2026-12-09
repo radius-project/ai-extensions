@@ -257,8 +257,8 @@ describe("unregistered immutable application deletion", () => {
     expect(request.verifyApproval).toHaveBeenCalledOnce();
   });
 
-  it("uses the verified workflow and tag and corroborates the exact returned run", async () => {
-    const { request, send } = await execution();
+  it("uses the verified workflow and tag and returns the run receipt without reading the run", async () => {
+    const { request, ports, send } = await execution();
     await expect(executeImmutableApplicationDelete(request)).resolves.toEqual({
       kind: "accepted",
       runId: 99,
@@ -289,7 +289,8 @@ describe("unregistered immutable application deletion", () => {
       login: request.approvedLogin,
       workflow: { ref: `refs/tags/${tag}`, commit: target, id: 1 }
     });
-    expect(request.github.verifyIdentity).toHaveBeenCalledTimes(3);
+    expect(request.github.verifyIdentity).toHaveBeenCalledTimes(2);
+    expect(ports.read).not.toHaveBeenCalledWith(runPath);
   });
 
   it.each([
@@ -520,7 +521,7 @@ describe("unregistered immutable application deletion", () => {
     });
   });
 
-  it("returns the saved link and does not resend when the run evidence is unreadable", async () => {
+  it("returns the saved link without reading run evidence that is not readable yet", async () => {
     const { request, ports, send, dir } = await execution();
     ports.replies.delete(runPath);
     await expect(
@@ -530,7 +531,8 @@ describe("unregistered immutable application deletion", () => {
       correlationId: "dep-one",
       runId: 99
     });
-    expect(request.reportError).toHaveBeenCalledOnce();
+    expect(ports.read).not.toHaveBeenCalledWith(runPath);
+    expect(request.reportError).not.toHaveBeenCalled();
     expect(
       createDeploymentMutationClaims(dir).acquireTransient({
         ...request.target,
@@ -550,7 +552,7 @@ describe("unregistered immutable application deletion", () => {
     { repository: undefined },
     { repository: { full_name: "fixture/other" } }
   ])(
-    "does not settle a saved receipt using unrelated run evidence (%j)",
+    "does not settle a saved receipt when reconciliation finds unrelated run evidence (%j)",
     async (change) => {
       const { request, ports, send, dir } = await execution();
       ports.replies.set(runPath, {
@@ -566,6 +568,13 @@ describe("unregistered immutable application deletion", () => {
         correlationId: "dep-one",
         runId: 99
       });
+      await expect(
+        executeImmutableApplicationDelete(request)
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("(dep-one)")
+      });
+      expect(ports.read).toHaveBeenCalledWith(runPath);
       expect(
         createDeploymentMutationClaims(dir).acquireTransient({
           ...request.target,

@@ -19,8 +19,10 @@
 //                             model it produced, and that `.radius/app.bicep`
 //                             is still the file the run started from — then move
 //                             the files in, delete the staging directory, and
-//                             `git add` what was published. Any refusal leaves
-//                             `.radius/` untouched and discards the staged run.
+//                             `git add` what was published, naming on stderr
+//                             any other staged file it discarded. Any refusal
+//                             leaves `.radius/` untouched and discards the
+//                             staged run.
 //
 // The staging directory lives inside `.radius/` so the publish is a rename
 // within one filesystem, which either happens or does not, rather than a
@@ -79,6 +81,14 @@ const STAGING_RUN_RECORD = "run.json";
 // failure paths already delete, so no failure path has to remember to undo it.
 const STAGING_SELF_IGNORE_FILE = ".gitignore";
 const STAGING_SELF_IGNORE = "*\n";
+const STAGING_RESOLVED_TYPES = "resolved-types.json";
+// Every successful run discards its tooling's own files, so the discard report
+// leaves them out rather than burying a file that matters under them.
+const STAGING_BOOKKEEPING_FILES = [
+  STAGING_SELF_IGNORE_FILE,
+  STAGING_RUN_RECORD,
+  STAGING_RESOLVED_TYPES
+];
 const PUBLISHED_BACKUP_SUFFIX = ".published-backup";
 const REQUIRED_STAGED_FILES = [
   "app.bicep",
@@ -242,6 +252,24 @@ function publishableFiles(present, required) {
     )
     .sort();
   return [...required, ...extra];
+}
+
+// Staged entries the publish leaves behind to be discarded with the staging
+// directory, minus bookkeeping. Discarding them is deliberate; discarding them
+// silently would let a misnamed model file vanish from a run that reports
+// success.
+function discardedStagedFiles(entries, files) {
+  return entries
+    .filter(
+      (name) =>
+        !files.includes(name) && !STAGING_BOOKKEEPING_FILES.includes(name)
+    )
+    .sort();
+}
+
+function discardedFilesMessage(discarded) {
+  if (discarded.length === 0) return "";
+  return `Not published: ${discarded.join(", ")}. Only the files listed in the radius-app-bicep skill are published, and anything else in the staging directory is discarded with it. If one of these belongs to the application model, the published model is missing it: rename it to a listed name and re-run modeling.`;
 }
 
 // Fingerprints of every file this run could replace, so a concurrent edit to any
@@ -430,8 +458,14 @@ function directoryIdentity(target) {
 
 // --- begin -----------------------------------------------------------------
 
-function begin(radiusDir, dirName) {
-  mkdirSync(radiusDir, { recursive: true });
+function begin(requestedRadiusDir, dirName) {
+  mkdirSync(requestedRadiusDir, { recursive: true });
+  // resolveRadiusDir can canonicalize `.radius` only once it exists, and this
+  // call may have just created it. Publish and abort confine the staging
+  // directory to the canonical `.radius`, so a path printed under a symlinked
+  // parent, such as macOS's /tmp or /var, would be refused by the very
+  // commands it is printed for.
+  const radiusDir = realpathSync(requestedRadiusDir);
   // Age cannot prove that another session has finished writing.
   const stagingDir = path.join(radiusDir, dirName);
   try {
@@ -523,7 +557,7 @@ export function beginManagedRun(workspaceRoot, observed = []) {
     const present = new Set(readdirSync(dir));
     const files = publishableFiles(present, requiredStagedFiles(present));
     if (includeRunRecord) files.push(STAGING_RUN_RECORD);
-    if (present.has("resolved-types.json")) files.push("resolved-types.json");
+    if (present.has(STAGING_RESOLVED_TYPES)) files.push(STAGING_RESOLVED_TYPES);
     return files.map((name) => {
       const file = path.join(dir, name);
       const entry = readStableRegularFile(file);
@@ -903,10 +937,9 @@ function commitPromotion(radiusDir, stagingDir, managedBaseline) {
     );
   }
 
+  const entries = readdirSync(stagingDir, { withFileTypes: true });
   const present = new Set(
-    readdirSync(stagingDir, { withFileTypes: true })
-      .filter((entry) => entry.isFile())
-      .map((entry) => entry.name)
+    entries.filter((entry) => entry.isFile()).map((entry) => entry.name)
   );
   const required = requiredStagedFiles(present);
   const missing = required.filter((file) => !present.has(file));
@@ -1027,6 +1060,15 @@ function commitPromotion(radiusDir, stagingDir, managedBaseline) {
       `Note: the model was promoted, but the staging directory at ${stagingDir} could not be removed (${error.message}).`
     );
   }
+  // Every entry counts, not just regular files: a directory or a link left in
+  // the staging directory is discarded too, even when its name is publishable.
+  const discardNote = discardedFilesMessage(
+    discardedStagedFiles(
+      entries.map((entry) => entry.name),
+      files
+    )
+  );
+  if (discardNote) console.error(discardNote);
 
   const published = files.map((file) => path.join(radiusDir, file));
   // The ignore rule is staged only when THIS run wrote it. A `.gitignore` that

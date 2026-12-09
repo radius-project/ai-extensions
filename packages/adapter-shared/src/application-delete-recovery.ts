@@ -474,14 +474,16 @@ export function createApplicationDeleteRecovery(
           accountId
         );
         if (!intent || released) return result;
+        // GitHub can briefly 404 a run it just created, and the run isn't
+        // terminal yet. The next reconcile checks provenance and settles.
+        if (receipt) return receipt;
         const findRun = async () => {
           const pending = claims.pendingDelete(target);
           if (pending?.claim.token !== sentClaim().token) return null;
           const run = await observeRecordedDelete(target, pending, github);
           return run ? { pending, run } : null;
         };
-        const observed =
-          receipt ? await findRun() : await retryObservation(findRun);
+        const observed = await retryObservation(findRun);
         if (observed) {
           // A read that finishes after the retry budget must not settle the claim.
           if (observed.run.terminal) claims.settleDelete(observed.pending);
@@ -492,7 +494,7 @@ export function createApplicationDeleteRecovery(
             dispatchedAt: intent.dispatchedAt
           };
         }
-        return receipt ?? uncertain(intent);
+        return uncertain(intent);
       } catch (error) {
         if (!intent || released) throw error;
         github.reportError(error);
