@@ -10,7 +10,8 @@ export const AUTHORING_REVISION_POLL_MS = 5_000;
 
 export type AuthoringValidator = (
   appFile: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  workspace: string
 ) => Promise<void>;
 
 export interface AuthoringTarget {
@@ -367,7 +368,12 @@ export function createModelAuthoringOwner(ports: {
             await assertCurrentTarget(request);
             assertCurrentBaseline(request);
             await request.staging.validate(
-              (appFile) => request.validate(appFile, request.validation.signal),
+              (appFile) =>
+                request.validate(
+                  appFile,
+                  request.validation.signal,
+                  request.workspaceIdentity
+                ),
               isRadProcessExitUnconfirmed
             );
             return await request.staging.promote(

@@ -44,12 +44,7 @@ export function beginManagedModel(
     token,
     target,
     current,
-    createManagedModelValidator(
-      runValidator,
-      target.workspace,
-      node,
-      skillBase
-    ),
+    createManagedModelValidator(runValidator, node, skillBase),
     settled,
     mode,
     observed,
@@ -74,11 +69,10 @@ type OmitValidator = [
 
 function createManagedModelValidator(
   runValidator: RadiusExtensionDependencies["process"]["runValidator"],
-  workspace: string,
   node: string,
   skillBase: string
 ): AuthoringValidator {
-  return async (appFile, signal) => {
+  return async (appFile, signal, workspace) => {
     try {
       await runValidator(
         node,

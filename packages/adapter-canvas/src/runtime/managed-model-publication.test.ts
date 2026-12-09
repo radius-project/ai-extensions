@@ -200,6 +200,12 @@ describe("direct managed authoring with production staging", () => {
       await expect(
         h.publication.recipe(token, recipe, registry)
       ).resolves.toEqual({ kind: "published", reference: registry });
+      await expect(h.owner.finish(token)).resolves.toMatchObject({
+        gitError: ""
+      });
+      expect(
+        readFileSync(join(h.workspace, ".radius", "app.bicep"), "utf8")
+      ).toBe(model);
     } finally {
       await h.owner.close();
     }
