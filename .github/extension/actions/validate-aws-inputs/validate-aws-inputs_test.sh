@@ -176,7 +176,8 @@ expect_pass 'RADIUS_DEPLOY_PARAMS={}'
 expect_pass 'RADIUS_DEPLOY_PARAMS={"password": "p@ss", "count": 2}'
 for params in '{"password": "s3cr3t-value"' \
     '{"password": "s3cr3t-value"} {}' '[{"password": "s3cr3t-value"}]' \
-    '"s3cr3t-value"' 's3cr3t-value' 'null'; do
+    '"s3cr3t-value"' 's3cr3t-value' 'null' '{"count": 01, "k": "s3cr3t-value"}' \
+    '{"k": "s3cr3t-value", "n": NaN}' '{"k": "s3cr3t-value",}'; do
     expect_error DEPLOY_PARAMS_INVALID RADIUS_DEPLOY_PARAMS \
         "RADIUS_DEPLOY_PARAMS=${params}"
     if grep -q s3cr3t "${OUTPUT}"; then

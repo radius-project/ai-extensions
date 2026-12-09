@@ -27,6 +27,43 @@ interface Step {
   "timeout-minutes"?: number;
 }
 
+// Resolves a composite action's step env the way GitHub does for one caller:
+// each `${{ inputs.NAME }}` takes the caller's `with:` value or the input's
+// default, and each `${{ vars.NAME }}` takes the given variable.
+async function actionEnv(
+  action: string,
+  caller: Step,
+  vars: Record<string, string>
+): Promise<Record<string, string>> {
+  const definition = parse(
+    await readFile(
+      path.join(extension, "actions", action, "action.yml"),
+      "utf8"
+    )
+  ) as {
+    inputs: Record<string, { default?: string }>;
+    runs: { steps: { env?: Record<string, string> }[] };
+  };
+  const fill = (value: string) =>
+    value.replace(
+      /\$\{\{ vars\.([A-Z_]+) \}\}/g,
+      (_, name: string) => vars[name] ?? ""
+    );
+  return Object.fromEntries(
+    Object.entries(definition.runs.steps[0].env ?? {}).map(([name, value]) => {
+      const input = /^\$\{\{ inputs\.([a-z-]+) \}\}$/.exec(value)?.[1];
+      return [
+        name,
+        fill(
+          input ?
+            (caller.with?.[input] ?? definition.inputs[input]?.default ?? "")
+          : value
+        )
+      ];
+    })
+  );
+}
+
 async function deployJob(): Promise<{
   env: Record<string, string>;
   steps: Step[];
@@ -88,6 +125,67 @@ describe("run-rad-commands-aws.yml preflight", () => {
         /AWS_ROLE_ARN|AWS_EKS_CLUSTER_NAME/
       );
   });
+
+  // The workflow input reaches the script only through the action's env
+  // mapping, so this runs the real script with the env each caller produces.
+  it.skipIf(process.platform === "win32")(
+    "fails a deploy, but not verify, when the subnet check can't read the cluster",
+    async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "radius-subnet-binding-"));
+      try {
+        await writeFile(
+          path.join(root, "aws"),
+          `#!/bin/bash
+if [[ " $* " == *" eks describe-cluster "* ]]; then
+  echo "aws: [ERROR]: An error occurred (AccessDeniedException) when calling the DescribeCluster operation" >&2
+  exit 254
+fi
+exit 97
+`,
+          { mode: 0o700 }
+        );
+        const vars = {
+          AWS_REGION: "us-west-2",
+          AWS_EKS_CLUSTER_NAME: "radius-cluster",
+          RADIUS_SUBNET_IDS: "subnet-0a1,subnet-0a2"
+        };
+        const verify = parse(
+          await readFile(path.join(extension, "verify-aws.yml"), "utf8")
+        ) as { jobs: { verify: { steps: Step[] } } };
+        const callers = {
+          deploy: (await deployJob()).steps,
+          verify: verify.jobs.verify.steps
+        };
+        const status: Record<string, number | null> = {};
+        for (const [name, steps] of Object.entries(callers)) {
+          const caller = steps.find(
+            (step) => step.name === "Verify AWS subnets"
+          );
+          if (!caller) throw new Error(`${name} has no subnet check`);
+          status[name] = spawnSync(
+            "bash",
+            [
+              path.join(
+                extension,
+                "actions/aws-subnet-check/aws-subnet-check.sh"
+              )
+            ],
+            {
+              env: {
+                PATH: `${root}${path.delimiter}${process.env.PATH ?? ""}`,
+                ...(await actionEnv("aws-subnet-check", caller, vars))
+              },
+              encoding: "utf8",
+              timeout: 10_000
+            }
+          ).status;
+        }
+        expect(status).toEqual({ deploy: 1, verify: 0 });
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    }
+  );
 
   // Runs the real step under GitHub's `bash -e` with fake curl and kubectl.
   // FAIL names the one operation that fails.
@@ -157,9 +255,34 @@ if (tool === "curl") {
     async () => {
       const run = await projectTokens("");
       expect(run.status, run.output).toBe(0);
-      expect(
-        run.calls.filter(([, verb]) => verb === "patch").map((call) => call[3])
-      ).toEqual(["applications-rp", "dynamic-rp", "ucp"]);
+      const patches = run.calls.filter(([, verb]) => verb === "patch");
+      expect(patches.map((call) => call[3])).toEqual([
+        "applications-rp",
+        "dynamic-rp",
+        "ucp"
+      ]);
+      for (const patch of patches) {
+        const body = patch.find((arg) => arg.startsWith("-p="));
+        expect(JSON.parse(body?.slice(3) ?? "null")).toEqual([
+          {
+            op: "add",
+            path: "/spec/template/spec/volumes/-",
+            value: {
+              name: "aws-oidc-token",
+              secret: { secretName: "aws-oidc-token" }
+            }
+          },
+          {
+            op: "add",
+            path: "/spec/template/spec/containers/0/volumeMounts/-",
+            value: {
+              name: "aws-oidc-token",
+              mountPath: "/var/run/secrets/eks.amazonaws.com/serviceaccount",
+              readOnly: true
+            }
+          }
+        ]);
+      }
       expect(
         run.calls
           .filter(([, verb, sub]) => verb === "rollout" && sub === "status")

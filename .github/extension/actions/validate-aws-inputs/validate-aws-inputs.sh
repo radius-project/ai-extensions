@@ -13,6 +13,7 @@
 #   RECIPE_PACK_URL, RECIPE_PACK_REF  checked when REQUIRE_RECIPE_PACK is "true"
 #   RAD_COMMANDS          checked when set
 #   RADIUS_DEPLOY_PARAMS  checked when set; a secret, so never printed
+# Needs jq, and node when RADIUS_DEPLOY_PARAMS is set.
 
 set -euo pipefail
 
@@ -196,14 +197,16 @@ command (${ALLOWED_VERBS// /, })"
     fi
 }
 
-# jq's errors quote the input, so they are discarded to keep the secret out of
-# the log.
+# JSON.parse is strict JSON and takes one value, where jq also reads streams
+# and forms such as 01. Its errors quote the input, so they are discarded to
+# keep the secret out of the log.
 check_deploy_params() {
     local params="${RADIUS_DEPLOY_PARAMS:-}"
     [[ -n "${params//[[:space:]]/}" ]] || return 0
-    if ! printf '%s' "${params}" |
-        jq -se 'length == 1 and (.[0] | type == "object")' \
-            >/dev/null 2>&1; then
+    if ! printf '%s' "${params}" | node -e '
+        const value = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        if (value === null || typeof value !== "object" || Array.isArray(value))
+            process.exit(1);' >/dev/null 2>&1; then
         problem DEPLOY_PARAMS_INVALID "RADIUS_DEPLOY_PARAMS is not valid" \
             "RADIUS_DEPLOY_PARAMS is not exactly one JSON object. Set this \
 GitHub environment secret to one object such as {\"name\": \"value\"}, or \
