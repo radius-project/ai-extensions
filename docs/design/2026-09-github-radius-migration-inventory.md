@@ -67,6 +67,14 @@ Canvas rechecks deployment identity after artifact reads so a superseded run can
 
 The authoring and publication unit suites exercise the refactored core entry points without an SDK or panel. Runtime contracts exercise registered tools and authoring transitions; loopback contracts exercise inspection, including run-scoped evidence and stale inventory. The built-extension fixture checks skill bootstrap, packaged assets and publication refusal against registered tools.
 
+### Direct managed authoring evidence
+
+Code and fixtures at `ddf9cb2f08833695227ccdbc661d2628d7fd6ca6` reuse the same request owner, staged checker invocation and publication queue for direct and registered calls. The [direct composition](../../packages/adapter-canvas/src/runtime/managed-model-publication.test.ts) runs real staging and promotion in a synthetic checkout without a Canvas, SDK session or HTTP server. It controls the validator, credential and publication ports. It verifies token-bound publication and promotion, invalidation during validation and publication, and the latest result per publication key. It also verifies that equivalent paths share the managed-request fence without blocking unrelated checkouts. The no-Node result creates no managed request.
+
+The registered-handler cases and [runtime integration](../../packages/adapter-canvas/test/integration/runtime/runtime-contracts.test.ts) separately cover tool results, Canvas handoff and publication timing with a fake SDK. The [promotion suite](../../packages/adapter-canvas/src/promote-app-model.test.ts) verifies filesystem commit before Git indexing and rollback without index changes. The [built-extension smoke](../../packages/adapter-canvas/test/integration/artifact/built-extension.test.ts) exercises the packaged checker and skill assets, invalid publication inputs and tokenless local compilation through a controlled process. None of this exercises live agent delivery, GHCR publication or deployment.
+
+The independent [inspection slice](https://github.com/radius-project/ai-extensions/pull/1397) owns the replaced-run and replaced-attempt regressions and the exit-gate wording. [#1325](https://github.com/radius-project/ai-extensions/pull/1325) is on hold and does not block this authoring work. Verify both slices together on `main` before recording the non-SDK gate as met; request-correlated SDK outcomes remain deferred.
+
 ## Stage 6 application deletion admission
 
 Core `application-delete-admission.ts` checks the current deployment against the user's selection and returns the exact deployment ID, run ID and provider. Core `delete-conflict-evidence.ts` interprets the result payload. The Canvas preview is advisory; the forced POST reads fresh evidence from the admitted run, not from a second selection. The Canvas probe module forwards `DELETE_FAILED_STATUS` from core for existing callers; remove that export when those callers no longer import it.
