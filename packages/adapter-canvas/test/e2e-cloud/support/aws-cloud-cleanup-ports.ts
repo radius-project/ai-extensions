@@ -14,7 +14,7 @@ import {
 import {
   createSelectedNamespaceClaimsPorts,
   type NamespaceClaimsPorts
-} from "../../../src/server/routes/create-environment-namespace-claims.js";
+} from "../../../src/server/services/create-environment-namespace-claims.js";
 import {
   ApplicationDeleteFailed,
   type AwsAccessRemovalRequest,
@@ -512,6 +512,13 @@ export function createGhCleanupGitHub(
 
 // Every kind the label rule reclaims, owners first.
 const WORKLOAD_KINDS = RADIUS_CLEANUP_KINDS.join(",");
+// The label every object Radius renders for an environment carries.
+export const WORKLOAD_SELECTOR = "radapp.io/environment";
+
+// Everything that can be left in the fixture-owned namespace, labelled or not.
+// Every namespace holds an unlabelled `default` ServiceAccount, which the
+// leftover check ignores; any other ServiceAccount is a leftover.
+export const NAMESPACE_CONTENT_KINDS = WORKLOAD_KINDS;
 
 export interface KubectlCleanupOptions {
   run: CommandRunner;
@@ -575,7 +582,7 @@ export function createKubectlCleanupKubernetes(
         WORKLOAD_KINDS,
         "--all-namespaces",
         "--selector",
-        "radapp.io/environment",
+        WORKLOAD_SELECTOR,
         "--request-timeout=60s",
         "--output",
         "json"
@@ -619,10 +626,58 @@ export function createKubectlCleanupKubernetes(
       return result.stdout.trim() !== "";
     },
 
+    async listNamespaceWorkloads(cluster, namespace) {
+      const result = await kubectl(cluster, [
+        "get",
+        NAMESPACE_CONTENT_KINDS,
+        "--namespace",
+        namespace,
+        "--request-timeout=60s",
+        "--output",
+        "json"
+      ]);
+      if (result.code !== 0)
+        throw new Error(
+          `Listing namespace ${namespace} on ${cluster.name}: ${detail(result)}`
+        );
+      return parse(result, "kubectl get");
+    },
+
     async deleteNamespace(cluster, namespace) {
       const result = await kubectl(cluster, [
         "delete",
         "namespace",
+        namespace,
+        "--ignore-not-found",
+        "--wait=false",
+        "--request-timeout=60s"
+      ]);
+      if (result.code !== 0) throw new Error(detail(result));
+    },
+
+    async listSecrets(cluster, selector) {
+      const result = await kubectl(cluster, [
+        "get",
+        "secrets",
+        "--all-namespaces",
+        "--selector",
+        selector,
+        "--request-timeout=60s",
+        "--output",
+        "json"
+      ]);
+      if (result.code !== 0)
+        throw new Error(
+          `Listing Secrets on ${cluster.name}: ${detail(result)}`
+        );
+      return parse(result, "kubectl get secrets");
+    },
+
+    async deleteSecret(cluster, namespace, name) {
+      const result = await kubectl(cluster, [
+        "delete",
+        `secret/${name}`,
+        "--namespace",
         namespace,
         "--ignore-not-found",
         "--wait=false",

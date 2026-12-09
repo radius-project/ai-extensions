@@ -11,7 +11,6 @@ import {
   findUnprovisionedFixtureFields,
   FIXTURE_APPLICATION_NAME,
   FIXTURE_AWS_BASELINE_SHA,
-  FIXTURE_AWS_FAILED_DEPLOY_SHA,
   FIXTURE_BASELINE_SHA,
   FIXTURE_KUBERNETES_NAMESPACE,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
@@ -35,14 +34,10 @@ import {
 } from "./fixture-repository.js";
 
 describe("pinned baseline constants", () => {
-  it("pins three different 40-character commits", () => {
-    const pins = [
-      FIXTURE_BASELINE_SHA,
-      FIXTURE_AWS_BASELINE_SHA,
-      FIXTURE_AWS_FAILED_DEPLOY_SHA
-    ];
+  it("pins two different 40-character commits", () => {
+    const pins = [FIXTURE_BASELINE_SHA, FIXTURE_AWS_BASELINE_SHA];
     for (const sha of pins) expect(sha).toMatch(/^[0-9a-f]{40}$/);
-    expect(new Set(pins).size).toBe(3);
+    expect(new Set(pins).size).toBe(2);
   });
 
   it("selects the pinned commits in the shared repository by default", () => {
@@ -50,7 +45,6 @@ describe("pinned baseline constants", () => {
       repository: FIXTURE_REPOSITORY,
       baselineSha: FIXTURE_BASELINE_SHA,
       awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
-      awsFailedDeploySha: FIXTURE_AWS_FAILED_DEPLOY_SHA,
       overridden: false
     });
   });
@@ -385,8 +379,7 @@ describe("resolveFixtureSelection", () => {
   const OVERRIDE = {
     RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY: "octo-cat/my.fixture_copy",
     RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA: "A".repeat(40),
-    RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "b".repeat(40),
-    RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "c".repeat(40)
+    RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "b".repeat(40)
   };
 
   it("uses the pinned fixture when no override is set", () => {
@@ -407,7 +400,7 @@ describe("resolveFixtureSelection", () => {
     ).toBe(PINNED_FIXTURE);
   });
 
-  it("selects a developer's copy when all four are set", () => {
+  it("selects a developer's copy when all three are set", () => {
     expect(
       resolveFixtureSelection({
         ...OVERRIDE,
@@ -417,7 +410,6 @@ describe("resolveFixtureSelection", () => {
       repository: "octo-cat/my.fixture_copy",
       baselineSha: "a".repeat(40),
       awsBaselineSha: "b".repeat(40),
-      awsFailedDeploySha: "c".repeat(40),
       overridden: true
     });
   });
@@ -486,19 +478,13 @@ describe("resolveFixtureSelection", () => {
     );
   });
 
-  it.each([
-    [
-      "the two baselines",
-      { RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "A".repeat(40) }
-    ],
-    [
-      "the AWS baseline and failed deploy",
-      { RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "b".repeat(40) }
-    ]
-  ])("refuses the same commit for %s", (_label, patch) => {
-    expect(() => resolveFixtureSelection({ ...OVERRIDE, ...patch })).toThrow(
-      "must name three different commits"
-    );
+  it("refuses the same commit for the two baselines", () => {
+    expect(() =>
+      resolveFixtureSelection({
+        ...OVERRIDE,
+        RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "A".repeat(40)
+      })
+    ).toThrow("must name two different commits");
   });
 });
 

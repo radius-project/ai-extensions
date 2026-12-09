@@ -17,6 +17,7 @@ import { awsAppBoundary } from "../../src/aws-deploy-role-name.js";
 import { AWS_MAIN_NODE_GROUPS } from "../e2e-cloud/support/aws-cloud-cleanup.js";
 import { collectAwsPreflightFindings } from "../e2e-cloud/support/aws-cloud-fixture.js";
 import { checkAwsFootprint } from "../e2e-cloud/support/aws-footprint.js";
+import { WORKLOAD_SELECTOR } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import { RADIUS_CLEANUP_KINDS } from "../e2e-cloud/support/radius-workload-kinds.js";
 import {
   scaleAwsNodeGroupsToZero,
@@ -809,11 +810,20 @@ describe("build/cloud-e2e/aws", () => {
       log: () => {},
       kubernetes: {
         listWorkloads: async (target: { region: string; name: string }) =>
-          kube.list(`${target.region}/${target.name}`, RADIUS_CLEANUP_KINDS),
+          kube.list(
+            `${target.region}/${target.name}`,
+            RADIUS_CLEANUP_KINDS,
+            WORKLOAD_SELECTOR
+          ),
         namespaceExists: async (
           target: { region: string; name: string },
           namespace: string
         ) => kube.namespaceExists(`${target.region}/${target.name}`, namespace),
+        listSecrets: async (
+          target: { region: string; name: string },
+          selector: string
+        ) =>
+          kube.list(`${target.region}/${target.name}`, ["secrets"], selector),
         // Every desired node is Ready.
         listNodes: async (
           target: { region: string; name: string },
@@ -1003,6 +1013,14 @@ describe("build/cloud-e2e/aws", () => {
         privateAccess: false
       });
       expect(config.vpc.nat).toEqual({ gateway: "Disable" });
+      // Only the listed add-ons, so eksctl never adds metrics-server, which
+      // leaves namespace deletes stuck while a cluster has no nodes.
+      expect(config.addonsConfig).toEqual({ disableDefaultAddons: true });
+      const addons = config.addons.map((addon: { name: string }) => addon.name);
+      expect(addons).toEqual(
+        expect.arrayContaining(["vpc-cni", "kube-proxy", "coredns"])
+      );
+      expect(addons).not.toContain("metrics-server");
     }
     expect(main.addons.map((addon: { name: string }) => addon.name)).toContain(
       "eks-pod-identity-agent"
@@ -1014,15 +1032,26 @@ describe("build/cloud-e2e/aws", () => {
     expect(second.managedNodeGroups).toBeUndefined();
   });
 
-  it("budgets only the two test regions", async () => {
-    expect((await rendered("budget.json")).CostFilters).toEqual({
+  it("budgets $200 for the two test regions with one alert", async () => {
+    const budget = await rendered("budget.json");
+    expect(budget.BudgetLimit).toEqual({ Amount: "200", Unit: "USD" });
+    expect(budget.CostFilters).toEqual({
       Region: [VALUES.MAIN_REGION, VALUES.SECOND_REGION]
     });
-    expect(
-      (await rendered("budget-notifications.json")).map(
-        (item: { Notification: { NotificationType: string } }) =>
-          item.Notification.NotificationType
-      )
-    ).toEqual(["ACTUAL", "FORECASTED"]);
+    // One alert at actual spend over the budget. Expected spend is near 80%,
+    // so an earlier or forecast alert would fire most months.
+    expect(await rendered("budget-notifications.json")).toEqual([
+      {
+        Notification: {
+          NotificationType: "ACTUAL",
+          ComparisonOperator: "GREATER_THAN",
+          Threshold: 100,
+          ThresholdType: "PERCENTAGE"
+        },
+        Subscribers: [
+          { SubscriptionType: "EMAIL", Address: VALUES.BUDGET_EMAIL }
+        ]
+      }
+    ]);
   });
 });

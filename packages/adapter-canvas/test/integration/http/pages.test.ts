@@ -105,7 +105,7 @@ describe("canvas pages over real loopback HTTP", () => {
     [
       "deploying",
       () => deployingPage(entry.state),
-      "<title>Deployments — Radius</title>"
+      'id="delete-recovery-confirmation" hidden'
     ]
   ])(
     "serves ?page=%s with the renderer that owns it",

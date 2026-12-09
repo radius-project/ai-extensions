@@ -38,7 +38,7 @@ Keep the pnpm version only in the root `packageManager` field; do not duplicate 
 The deploy-progress artifact uploader has a separate workspace and lockfile, but uses pnpm installed from the root manifest rather than maintaining another pin. After the installation above, run its commands from the repository root with `--dir` to keep its dependencies isolated:
 
 ```bash
-pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install --frozen-lockfile --ignore-workspace
+pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install --frozen-lockfile
 pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader run test
 pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader run build
 ```

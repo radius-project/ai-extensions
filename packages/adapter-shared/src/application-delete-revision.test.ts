@@ -148,6 +148,7 @@ describe("verified delete workflow revision", () => {
     ).resolves.toEqual({
       kind: "verified",
       ref,
+      commit,
       workflowId: 8
     });
     expect(ports.file).toHaveBeenCalledWith(repo, provider, commit);

@@ -1,18 +1,18 @@
 import type { SelectedGhExecutor } from "../../gh.js";
-import type { CanvasState } from "../../shared.js";
+import type { SetupEnvironmentPorts } from "@radius-project/core";
 import { isSetupExecutionInterrupted } from "@radius-project/core";
 import {
   admitCreateEnvironmentRequest,
   type AdmissionPorts,
   type CreateEnvironmentRequestData
-} from "../routes/create-environment-refusals.js";
-import type { WorkflowScopeGhRunnerPorts } from "../routes/create-environment-gh-runner.js";
+} from "./create-environment-refusals.js";
+import type { WorkflowScopeGhRunnerPorts } from "./create-environment-gh-runner.js";
 import { configureSetupEnvironment } from "@radius-project/core";
-import { createSetupEnvironmentPorts } from "../routes/setup-environment-adapter.js";
-import { presentSetupVerificationSkip } from "../routes/setup-environment-presentation.js";
+import { createSetupEnvironmentPorts } from "./setup-environment-adapter.js";
+import { presentSetupVerificationSkip } from "./setup-environment-presentation.js";
 import type { GhCommandPresentation } from "../../gh-command-display.js";
 import type { GitHubEnvironmentReadResult } from "../services/github-environment.js";
-import type { WorkflowTempFilePort } from "../routes/create-environment-workflow-committer.js";
+import type { WorkflowTempFilePort } from "./create-environment-workflow-committer.js";
 import type {
   CreateEnvironmentCommandResult,
   CreateEnvironmentOperation,
@@ -20,7 +20,7 @@ import type {
   CredentialVerificationPlanResult,
   GhcrPreflightResult,
   SetupFailureResponse
-} from "../routes/create-environment-types.js";
+} from "./create-environment-types.js";
 import { ProviderMutationRecoveryError } from "../services/provider-mutation-recovery.js";
 import { selectedEnvironmentReader } from "../services/github-environment.js";
 import type { WorkflowFileReadResult } from "../../verification-plan.js";
@@ -34,9 +34,9 @@ import {
 // Core owns setup ordering. These Canvas admission and cleanup bindings retain
 // the checkpoint boundaries and operation lock scope for both callers.
 
-export interface CreateEnvironmentInstanceEntry {
-  state: CanvasState;
-}
+export type VerificationProjection = Parameters<
+  SetupEnvironmentPorts["projectVerification"]
+>[0];
 
 export interface ConfigureEnvironmentDependencies
   extends AdmissionPorts, WorkflowScopeGhRunnerPorts {
@@ -46,9 +46,10 @@ export interface ConfigureEnvironmentDependencies
   getSelectedGitHubExecutor(
     operationId: string
   ): SelectedGhExecutor | null | undefined;
-  readInstanceEntry(
-    instanceId: string
-  ): CreateEnvironmentInstanceEntry | undefined;
+  projectVerification?(
+    instanceId: string,
+    projection: VerificationProjection
+  ): void;
 
   // --- narration + operation finalization ---
   addLegacyStep(operation: CreateEnvironmentOperation, text: string): void;
@@ -284,7 +285,6 @@ const REQUIRED_BINDINGS = {
   cliExec: "function",
   readProcessEnv: "function",
   getSelectedGitHubExecutor: "function",
-  readInstanceEntry: "function",
   addLegacyStep: "function",
   finalizeSetupFailure: "function",
   persistMutationCheckpoint: "function",
@@ -331,7 +331,7 @@ const REQUIRED_BINDINGS = {
 } satisfies Record<
   Exclude<
     keyof ConfigureEnvironmentDependencies,
-    "ghCommandPresentation" | "tempFile"
+    "ghCommandPresentation" | "tempFile" | "projectVerification"
   >,
   "function" | "string"
 >;

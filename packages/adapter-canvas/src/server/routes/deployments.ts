@@ -78,6 +78,19 @@ export interface DeploymentsInstanceEntry {
 export interface DeploymentsDependencies {
   readDeleteLogin(): Promise<string>;
   bindDelete(login: string): Promise<{
+    reconcile?(
+      target: DeleteConflictRequest,
+      recoveryRunId?: number
+    ): Promise<{ settled: boolean; message: string } | null>;
+    operatorRecovery?: {
+      inspect(
+        target: DeleteConflictRequest
+      ): Promise<{ correlationId: string; eligibleAt: number }>;
+      abandon(
+        target: DeleteConflictRequest,
+        correlationId: string
+      ): Promise<{ correlationId: string; abandonedAt: number }>;
+    };
     resolveDeployment(
       target: DeleteConflictRequest
     ): Promise<DeploymentRow | null>;
@@ -728,6 +741,14 @@ export async function handleDeleteDeployment(
       return;
     }
     const selected = await dependencies.bindDelete(data.deleteLogin);
+    if (selected.reconcile) {
+      const blocked = await selected.reconcile(target);
+      if (blocked) {
+        releaseReservation();
+        respond(409, { error: blocked.message });
+        return;
+      }
+    }
     // Backstop the UI with GitHub's persisted state too. This covers a
     // deployment started from another canvas instance or browser session.
     const admission = await admitApplicationDelete(
@@ -765,6 +786,11 @@ export async function handleDeleteDeployment(
         execution.dispatchedAt
       );
     if (execution.kind === "uncertain") {
+      if (selected.reconcile) {
+        releaseReservation();
+        respond(504, { dispatch: "unconfirmed", error: execution.error });
+        return;
+      }
       let runId: number | string | null = null;
       try {
         runId = await reconcileApplicationDelete(findRun);
@@ -810,11 +836,105 @@ export async function handleDeleteDeployment(
           ).slice(0, 2000)
       );
     }
-    retainPublicationGrace();
+    if (selected.reconcile) releaseReservation();
+    else retainPublicationGrace();
     respond(200, { success: true, runUrl, forced: force });
   } catch (e) {
     releaseReservation();
     respond(400, { error: errorMessage(e) });
+  }
+}
+
+export async function handleApplicationDeleteRecovery(
+  context: CanvasRequestContext,
+  dependencies: Pick<DeploymentsDependencies, "bindDelete" | "isValidRepoSlug">
+): Promise<void> {
+  try {
+    const {
+      repo,
+      environment,
+      application,
+      deleteLogin,
+      recoveryRunId,
+      action,
+      correlationId,
+      acceptLateDeleteRisk
+    } = record(await context.readJsonBody());
+    if (
+      typeof repo !== "string" ||
+      !dependencies.isValidRepoSlug(repo) ||
+      typeof environment !== "string" ||
+      !environment ||
+      typeof application !== "string" ||
+      !application ||
+      typeof deleteLogin !== "string" ||
+      !deleteLogin
+    ) {
+      context.json(400, {
+        error: "Recovery requires a valid target and selected GitHub account."
+      });
+      return;
+    }
+    const target = { repo, environment, application };
+    if (action !== undefined) {
+      const abandonment =
+        (
+          action === "abandon-unconfirmed" &&
+          typeof correlationId === "string" &&
+          correlationId &&
+          acceptLateDeleteRisk === true
+        ) ?
+          correlationId
+        : undefined;
+      if (action !== "inspect" && abandonment === undefined) {
+        context.json(400, {
+          error:
+            "Abandonment requires the exact correlation and explicit acceptance of late-delete risk."
+        });
+        return;
+      }
+      const { operatorRecovery } = await dependencies.bindDelete(deleteLogin);
+      if (!operatorRecovery) {
+        context.json(503, {
+          error: "Operator delete recovery is unavailable."
+        });
+        return;
+      }
+      if (abandonment !== undefined) {
+        context.json(200, {
+          abandoned: true,
+          ...(await operatorRecovery.abandon(target, abandonment))
+        });
+      } else {
+        context.json(200, await operatorRecovery.inspect(target));
+      }
+      return;
+    }
+    if (
+      typeof recoveryRunId !== "number" ||
+      !Number.isSafeInteger(recoveryRunId) ||
+      recoveryRunId < 1
+    ) {
+      context.json(400, { error: "Recovery requires a positive run ID." });
+      return;
+    }
+    const selected = await dependencies.bindDelete(deleteLogin);
+    if (!selected.reconcile) {
+      context.json(503, {
+        error: "Application delete recovery is unavailable."
+      });
+      return;
+    }
+    const recovery = await selected.reconcile(target, recoveryRunId);
+    if (recovery?.settled) {
+      context.json(200, { recovered: true, message: recovery.message });
+      return;
+    }
+    context.json(409, {
+      error: recovery?.message ?? "No pending application delete was found."
+    });
+  } catch (error) {
+    context.json(400, { error: errorMessage(error) });
   }
 }
 
@@ -1014,6 +1134,8 @@ export function createDeploymentsRoutes(
       handleDeployReset(context, dependencies),
     "POST /api/delete-deployment": (context) =>
       handleDeleteDeployment(context, dependencies),
+    "POST /api/recover-application-delete": (context) =>
+      handleApplicationDeleteRecovery(context, dependencies),
     "POST /api/abandon-deployment": (context) =>
       handleAbandonDeployment(context, dependencies)
   };

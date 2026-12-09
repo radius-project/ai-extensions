@@ -1,3 +1,4 @@
+import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 // Extension: radius — SDK entry (joinSession wiring).
 //
 // This is the ONLY place in the codebase that imports the SDK's joinSession
@@ -32,6 +33,8 @@ import {
   runRadBicepPublish,
   spawnRad,
   createDeploymentRepository,
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims,
   createGraphSourceBindings
 } from "@radius-project/adapter-shared";
 import { createRadiusCliVersionReader } from "./radius-cli-version.js";
@@ -43,6 +46,7 @@ import {
   fetchFileFromRepo,
   getBranchHeadSha,
   getGitHubIdentity,
+  primeGhIdentity,
   resetGhIdentityCache,
   redactGhCredentials
 } from "./gh.js";
@@ -67,11 +71,13 @@ import {
 import {
   createProductionCanvasServerRuntime,
   invalidateDeployListCache,
+  invalidateEnvironmentListCache,
   setAppBicepHandoff,
   setSessionPromptHandler,
   setOpenSourceHandler
 } from "./server.js";
 import { createProductionDeploymentRuntime } from "./runtime/production-deployment.js";
+import { bindDeploymentMutationReservation } from "./server/services/guarded-application-delete.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import {
   getSourceRefResources,
@@ -133,7 +139,27 @@ const executionOwner = createEnvironmentExecutionOwner();
 const accountContext = createProductionGitHubAccountContext();
 const ghCommandPresentation = resolveGhCommandPresentation();
 const awsEnabled = readAwsSwitch(process.env);
-const deploymentRuntime = createProductionDeploymentRuntime({ awsEnabled });
+const deploymentMutationClaims = createDeploymentMutationClaims(
+  join(
+    process.env.USERPROFILE || os.homedir(),
+    ".copilot",
+    "radius",
+    "deployment-claims"
+  )
+);
+const applicationDeleteRecovery = createApplicationDeleteRecovery(
+  deploymentMutationClaims
+);
+const reserveDeploymentMutation = bindDeploymentMutationReservation({
+  recovery: applicationDeleteRecovery,
+  prepareCredential: primeGhIdentity,
+  execute: cliExec,
+  redact: redactGhCredentials
+});
+const deploymentRuntime = createProductionDeploymentRuntime({
+  awsEnabled,
+  reserveMutation: reserveDeploymentMutation
+});
 const graphSources = createGraphSourceBindings(graphSourceOptions(cliExec));
 const readDeploymentModel = createDeployModelSource({
   readWorkspace: fetchWorkspaceFile,
@@ -162,18 +188,26 @@ const deploymentAccount = createDeploymentAccountResolver({
   },
   redactDiagnostic: redactGhCredentials
 });
+const environment = createProductionEnvironmentBinding({
+  executionOwner,
+  accountContext,
+  awsEnabled,
+  invalidateEnvironmentListing: invalidateEnvironmentListCache
+});
 const {
   servers,
   getOrCreateServer,
   stopServer,
   getLastWebviewActivityAt,
-  environmentServices,
   prepareGraphSelection,
   setAuthoringLifecycle
 } = createProductionCanvasServerRuntime({
+  environment,
   executionOwner,
   accountContext,
   deploymentRuntime,
+  applicationDeleteRecovery,
+  reserveDeploymentMutation,
   awsEnabled
 });
 const dependencies: RadiusExtensionDependencies = {
@@ -192,7 +226,7 @@ const dependencies: RadiusExtensionDependencies = {
   readDeploymentModel,
   executionOwner,
   environment: createEnvironmentTools({
-    ...environmentServices,
+    ...environment,
     owner: executionOwner,
     session: sessionHolder,
     account: deploymentAccount,

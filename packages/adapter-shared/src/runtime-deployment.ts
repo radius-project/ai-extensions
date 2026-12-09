@@ -41,6 +41,9 @@ export interface DeploymentStartContext {
 }
 
 export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
+  reserveMutation(
+    target: Pick<DeploymentTarget, "repo" | "environment">
+  ): Promise<(() => void) | null>;
   awsEnabled: boolean;
   resolveDefaultBranch(repo: string): Promise<string>;
   normalizeAppFile(path: string): string;
@@ -96,6 +99,7 @@ function clonePending(resources: DeploymentResource[]): DeploymentResource[] {
 /** One runtime/session authority, shared by panel and direct-tool consumers. */
 export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
   assertDeployDependencies("createDeploymentRuntime", ports, [
+    "reserveMutation",
     "now",
     "id",
     "reportError",
@@ -148,7 +152,10 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
     const previous =
       input.attemptId ? owner.lookup({ attemptId: input.attemptId })
       : input.repo && input.environment ?
-        owner.lookupTarget({ repo: input.repo, environment: input.environment })
+        owner.lookupTarget({
+          repo: input.repo,
+          environment: input.environment
+        })
       : owner.lookup();
     if (input.attemptId && previous.kind !== "found")
       return {
@@ -223,11 +230,21 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
         error:
           "Another deployment operation for this repository and environment is in progress."
       };
+    let releaseMutation: (() => void) | undefined;
     try {
       // Preserve the legacy remote lookup; the model application name can differ.
       const compatibilityApplicationName = repo.slice(repo.indexOf("/") + 1);
       let remote: { status: string } | null;
       try {
+        const release = await ports.reserveMutation(target);
+        if (!release)
+          return {
+            ok: false,
+            status: 409,
+            error:
+              "Another deployment mutation owns this environment. No deployment was dispatched."
+          };
+        releaseMutation = release;
         remote = await ports.resolveDeployment(
           repo,
           target.environment,
@@ -399,77 +416,85 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
       };
       const workspace =
         context.workspace ? Object.freeze({ ...context.workspace }) : undefined;
-      void owner
-        .run(invocation, async () => {
-          let execution:
-            ReturnType<DeploymentRuntimePorts["createExecution"]> | undefined;
-          try {
-            execution = ports.createExecution(
-              invocation,
-              workspace,
-              context.plannedGraph
+      const monitoring = owner.run(invocation, async () => {
+        let execution:
+          ReturnType<DeploymentRuntimePorts["createExecution"]> | undefined;
+        try {
+          execution = ports.createExecution(
+            invocation,
+            workspace,
+            context.plannedGraph
+          );
+          invocation.signal.addEventListener(
+            "abort",
+            execution.observation.stop,
+            { once: true }
+          );
+          await execution.monitor.run({
+            entry: { state, observation: execution.observation },
+            repo,
+            branch: target.branch,
+            provider: target.provider,
+            requestedEnvironment: target.environment,
+            appFile: target.appFile,
+            resources: state.deployingResources ?? [],
+            log,
+            onProgress: () => owner.publish(invocation),
+            isCurrent
+          });
+          if (!isCurrent()) return;
+          if (state.deployStatus === "in_progress")
+            throw new Error(
+              "Monitoring ended without confirming the workflow outcome."
             );
-            invocation.signal.addEventListener(
+        } catch (error) {
+          if (!isCurrent()) return;
+          state.deployStatus = "failed";
+          state.deployErrorKind ??= "run-unconfirmed";
+          const reason = error instanceof Error ? error.message : String(error);
+          state.deployError ??= ports.delivery.redactDiagnostic(
+            `Deploy monitoring stopped unexpectedly: ${reason}`
+          );
+          log(`\u274c Deploy monitor stopped unexpectedly: ${reason}`);
+          ports.reportError(error);
+        } finally {
+          if (execution) {
+            invocation.signal.removeEventListener(
               "abort",
-              execution.observation.stop,
-              { once: true }
+              execution.observation.stop
             );
-            await execution.monitor.run({
-              entry: { state, observation: execution.observation },
-              repo,
-              branch: target.branch,
-              provider: target.provider,
-              requestedEnvironment: target.environment,
-              appFile: target.appFile,
-              resources: state.deployingResources ?? [],
-              log,
-              onProgress: () => owner.publish(invocation),
-              isCurrent
-            });
-            if (!isCurrent()) return;
-            if (state.deployStatus === "in_progress")
-              throw new Error(
-                "Monitoring ended without confirming the workflow outcome."
-              );
-          } catch (error) {
-            if (!isCurrent()) return;
-            state.deployStatus = "failed";
-            state.deployErrorKind ??= "run-unconfirmed";
-            const reason =
-              error instanceof Error ? error.message : String(error);
-            state.deployError ??= ports.delivery.redactDiagnostic(
-              `Deploy monitoring stopped unexpectedly: ${reason}`
-            );
-            log(`\u274c Deploy monitor stopped unexpectedly: ${reason}`);
-            ports.reportError(error);
-          } finally {
-            if (execution) {
-              invocation.signal.removeEventListener(
-                "abort",
-                execution.observation.stop
-              );
-              execution.observation.stop();
-            }
-            owner.publish(invocation);
+            execution.observation.stop();
           }
-        })
-        .then(() => {
-          if (isCurrent())
-            return owner.observeDelivery(invocation, () =>
-              publishDelivery(invocation, () =>
-                repair.coordinate({
-                  appFile: invocation.target.appFile,
-                  state,
-                  attemptId: invocation.attemptId,
-                  generation: invocation.generation,
-                  repo,
-                  branch: target.branch,
-                  instanceId: context.instanceId,
-                  isCurrent
-                })
-              )
-            );
-        })
+          owner.publish(invocation);
+        }
+      });
+      const releaseAfterMonitoring = releaseMutation;
+      releaseMutation = undefined;
+      void monitoring
+        .then(
+          () => {
+            releaseAfterMonitoring?.();
+            if (isCurrent())
+              return owner.observeDelivery(invocation, () =>
+                publishDelivery(invocation, () =>
+                  repair.coordinate({
+                    appFile: invocation.target.appFile,
+                    state,
+                    attemptId: invocation.attemptId,
+                    generation: invocation.generation,
+                    repo,
+                    branch: target.branch,
+                    instanceId: context.instanceId,
+                    isCurrent
+                  })
+                )
+              );
+          },
+          (error: unknown) => {
+            releaseAfterMonitoring?.();
+            throw error;
+          }
+        )
         .catch(ports.reportError);
       return {
         ok: true,
@@ -484,6 +509,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
     } finally {
       // Once admitted, the tracked task (not a wall-clock lease) holds the target.
       owner.release(reservation);
+      releaseMutation?.();
     }
   }
 

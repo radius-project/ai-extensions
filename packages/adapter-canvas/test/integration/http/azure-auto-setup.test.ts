@@ -5,7 +5,7 @@ import { createRequestHandler } from "../../../src/server/create-request-handler
 import {
   ensureServicePrincipal,
   finalizeSetupFailure
-} from "../../../src/server.js";
+} from "../../../src/runtime/environment-setup-effects.js";
 import {
   addLegacyStep,
   canDismissOperation,
@@ -22,7 +22,7 @@ import {
   toClientView,
   toPersistedOperation
 } from "../../../src/operations.js";
-import { ENTRA_APP_RETENTION_NOTICE } from "../../../src/server/routes/azure-auto-setup-application.js";
+import { ENTRA_APP_RETENTION_NOTICE } from "../../../src/server/services/azure-auto-setup-application.js";
 import {
   createAzureSetupService,
   type AzureSetupRequest
@@ -42,7 +42,7 @@ import type {
   AzureAutoSetupDependencies,
   AzureAutoSetupFailureInput,
   AzureAutoSetupOperation
-} from "../../../src/server/routes/azure-auto-setup-types.js";
+} from "../../../src/server/services/azure-auto-setup-types.js";
 import type { CanvasServerContainer } from "../../../src/server/create-canvas-server.js";
 import type { RouteHandlerRegistry } from "../../../src/server/route-table.js";
 import {

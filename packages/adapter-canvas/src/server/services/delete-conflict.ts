@@ -57,7 +57,7 @@ export interface DeleteConflictDependencies {
     environment: string,
     application: string
   ): Promise<DeploymentRow | null>;
-  listArtifacts: ListArtifacts;
+  listArtifacts(repo: string, runId: number): ReturnType<ListArtifacts>;
   downloadArtifact: DownloadArtifact;
 }
 

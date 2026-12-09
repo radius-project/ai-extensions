@@ -1,0 +1,50 @@
+name: Radius - Qualify Application Delete Dispatch
+run-name: Radius - Delete ${{ inputs.environment }} [radius:v1 app=${{ inputs.application }}] ${{ inputs.correlation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: string
+        required: true
+      application:
+        type: string
+        required: true
+      correlation_id:
+        type: string
+        required: true
+      force:
+        type: boolean
+        required: true
+      approved_provider:
+        type: string
+        required: true
+      approved_deployment_id:
+        type: string
+        required: true
+      approved_run_id:
+        type: string
+        required: true
+      approved_run_attempt:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  detect:
+    if: ${{ inputs.approved_deployment_id == '' && inputs.approved_run_id == '' && inputs.approved_run_attempt == '' && inputs.approved_provider == '' }}
+    runs-on: ubuntu-latest
+    environment: radius-delete-qualification
+    steps:
+      - name: Record first protected job
+        env:
+          QUALIFICATION_REF: ${{ github.ref }}
+          QUALIFICATION_SHA: ${{ github.sha }}
+        run: printf 'Protected detection reached at %s (%s)\n' "$QUALIFICATION_REF" "$QUALIFICATION_SHA"
+  azure:
+    needs: detect
+    if: ${{ !cancelled() && needs.detect.result == 'skipped' && inputs.approved_deployment_id != '' && inputs.approved_run_id != '' && inputs.approved_run_attempt != '' && inputs.approved_provider == 'azure' && !inputs.force }}
+    uses: ./.github/workflows/qualify-application-delete-reusable.yml
+    with:
+      environment: ${{ inputs.environment }}

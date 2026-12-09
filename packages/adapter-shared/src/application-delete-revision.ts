@@ -157,7 +157,8 @@ export async function resolveApplicationDeleteRevision(
   expected: Readonly<Record<string, string>>,
   ports: RevisionPorts
 ): Promise<
-  { kind: "rollout" } | { kind: "verified"; ref: string; workflowId: number }
+  | { kind: "rollout" }
+  | { kind: "verified"; ref: string; commit: string; workflowId: number }
 > {
   const base = `/repos/${repo}`;
   let tag: string | undefined;
@@ -202,7 +203,7 @@ export async function resolveApplicationDeleteRevision(
     ports,
     matchesApplicationDeleteWorkflow
   );
-  return { kind: "verified", ref, workflowId };
+  return { kind: "verified", ref, commit, workflowId };
 }
 
 function createBundleMatcher(): typeof matchesApplicationDeleteWorkflow {

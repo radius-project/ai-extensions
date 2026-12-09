@@ -478,6 +478,7 @@ describe("server route ownership boundary", () => {
       "POST /api/github-account",
       "POST /api/bypass-verification",
       "POST /api/operations",
+      "POST /api/recover-application-delete",
       "POST /api/abandon-deployment",
       "POST /api/deployment-cleanup-details",
       "POST /api/deploy/repair-aws-trust",

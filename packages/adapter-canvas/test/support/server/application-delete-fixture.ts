@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { vi } from "vitest";
 import { successfulSelectedGhExecutor } from "./selected-gh.js";
+import { createTestMutationClaims } from "./mutation-claims.js";
 import type { SelectedGhExecutor } from "../../../src/gh.js";
 import { generateDeleteWorkflow } from "../../../src/infra.js";
 import type { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
@@ -122,6 +123,7 @@ export async function fixture(
     }
     if (path === `/repos/${target.repo}`)
       return ok({ id: 5, full_name: target.repo, default_branch: "main" });
+    if (path === "/user") return ok({ id: 17, login });
     if (path.includes("/releases?")) return ok([]);
     if (path.includes("/deployments?"))
       return ok([{ id: 42, environment: target.environment }]);
@@ -158,6 +160,7 @@ export async function fixture(
   });
   const executor = successfulSelectedGhExecutor({ run });
   const ports: Ports = {
+    recovery: createTestMutationClaims().applicationDeleteRecovery,
     createExecutor: async () => executor,
     isShuttingDown: () => false,
     readDeleteLogin: async () => login,

@@ -6,7 +6,10 @@ import {
 } from "./runtime-deployment.js";
 import { createWorkflowObservationScope } from "./workflow-observation-scope.js";
 import type { DeployMonitorRequest } from "./deployment-monitor.js";
-import { createDeploymentDeferred } from "../test/support/deployment.js";
+import {
+  createDeploymentDeferred,
+  testDeploymentReservation
+} from "../test/support/deployment.js";
 
 const target = {
   repo: "fixture/app",
@@ -46,6 +49,7 @@ function fixture(
     })
   }));
   const runtime = createDeploymentRuntime({
+    reserveMutation: overrides.reserveMutation ?? testDeploymentReservation(),
     now: () => 0,
     id: () => String(++id),
     reportError,
@@ -82,6 +86,84 @@ afterEach(async () => {
 });
 
 describe("panel-independent deployment runtime", () => {
+  it("does not start a deployment while a shared delete claim owns the environment", async () => {
+    const reserveMutation = vi.fn(async () => null);
+    const h = fixture({ reserveMutation });
+    await expect(h.runtime.start(target)).resolves.toMatchObject({
+      ok: false,
+      status: 409
+    });
+    expect(reserveMutation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        repo: target.repo,
+        environment: target.environment
+      })
+    );
+    expect(h.resolveDeployment).not.toHaveBeenCalled();
+    expect(h.createExecution).not.toHaveBeenCalled();
+  });
+
+  it("holds the shared lease until monitoring exits", async () => {
+    const finished = held();
+    const released = held();
+    const release = vi.fn(() => released.resolve());
+    const h = fixture(
+      { reserveMutation: async () => release },
+      async ({ entry }) => {
+        await finished.promise;
+        entry.state.deployStatus = "complete";
+      }
+    );
+    await expect(h.runtime.start(target)).resolves.toMatchObject({ ok: true });
+    expect(release).not.toHaveBeenCalled();
+    finished.resolve();
+    await released.promise;
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("releases the shared lease on a refusal before starting a monitor", async () => {
+    const release = vi.fn();
+    const h = fixture({
+      reserveMutation: async () => release,
+      resolveDeployment: async () => ({ status: "deploying" })
+    });
+    await expect(h.runtime.start(target)).resolves.toMatchObject({
+      ok: false,
+      status: 409
+    });
+    expect(h.createExecution).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledOnce();
+  });
+
+  it("releases the lease and reports a failure cleaning up the monitor", async () => {
+    const release = vi.fn();
+    const cleaned = createDeploymentDeferred<unknown>();
+    const error = new Error("Observation cleanup failed");
+    const h = fixture({
+      reserveMutation: async () => release,
+      reportError: cleaned.resolve,
+      createExecution: () => ({
+        monitor: {
+          run: async ({ entry }) => {
+            entry.state.deployStatus = "complete";
+          }
+        },
+        observation: {
+          ...createWorkflowObservationScope(() => {
+            throw new Error("Unexpected read");
+          }),
+          stop: () => {
+            throw error;
+          }
+        }
+      })
+    });
+    await expect(h.runtime.start(target)).resolves.toMatchObject({ ok: true });
+    expect(await cleaned.promise).toBe(error);
+    expect(release).toHaveBeenCalledOnce();
+    expect(h.sendRepair).not.toHaveBeenCalled();
+  });
+
   it.each(["repair", "notice"] as const)(
     "releases mutation exclusion before issuing a hanging %s, observing stale errors without resending",
     async (kind) => {

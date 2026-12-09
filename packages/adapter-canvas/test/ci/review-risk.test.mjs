@@ -236,6 +236,28 @@ describe("path risk policy", () => {
     ["packages/core/src/platforms/oidc-subject.test.ts", "high", false],
     ["packages/core/src/workflows/deploy.test.ts", "high", false],
     ["packages/core/src/setup-workflow-publication.ts", "high", false],
+    ["packages/core/src/environment-delete-admission.ts", "high", false],
+    ["packages/core/src/delete-env-run-classifier.ts", "high", false],
+    [
+      "packages/adapter-shared/src/azure-environment-delete-binding.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-shared/src/azure-environment-delete-dispatch.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-shared/src/azure-environment-delete-dispatch.test.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-shared/src/radius-environment-workflow-deletion.ts",
+      "high",
+      false
+    ],
     [
       "packages/adapter-shared/src/setup-workflow-content.test.ts",
       "high",
@@ -257,6 +279,23 @@ describe("path risk policy", () => {
     ],
     ["packages/adapter-canvas/src/gh.windows.test.ts", "high", false],
     ["packages/adapter-canvas/src/operations.ts", "high", false],
+    ["packages/adapter-canvas/src/credentials.ts", "high", false],
+    [
+      "packages/adapter-canvas/src/runtime/production-environment-binding.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-canvas/src/runtime/environment-operation-execution.ts",
+      "high",
+      false
+    ],
+    [
+      "packages/adapter-canvas/src/runtime/environment-setup-effects.test.ts",
+      "high",
+      false
+    ],
+    ["packages/adapter-canvas/src/runtime/environment-tools.ts", "high", false],
     [
       "packages/adapter-canvas/src/runtime/environment-account-context.ts",
       "high",
@@ -268,17 +307,17 @@ describe("path risk policy", () => {
       false
     ],
     [
-      "packages/adapter-canvas/src/server/routes/create-environment-gh-runner.ts",
+      "packages/adapter-canvas/src/server/services/create-environment-gh-runner.ts",
       "high",
       false
     ],
     [
-      "packages/adapter-canvas/src/server/routes/create-environment-workflow-committer.ts",
+      "packages/adapter-canvas/src/server/services/create-environment-workflow-committer.ts",
       "high",
       false
     ],
     [
-      "packages/adapter-canvas/src/server/routes/create-environment-workflow-committer.test.ts",
+      "packages/adapter-canvas/src/server/services/create-environment-workflow-committer.test.ts",
       "high",
       false
     ],

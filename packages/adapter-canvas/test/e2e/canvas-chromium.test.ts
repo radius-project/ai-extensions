@@ -53,7 +53,7 @@ import {
 } from "../../src/infra.js";
 import type { DeployRepairHandoffInput } from "../../src/server.js";
 import { GITHUB_ENVIRONMENT_RECHECK_DELAY_MS } from "../../src/browser/environment/profiles.js";
-import { createSelectedNamespaceClaimsPorts } from "../../src/server/routes/create-environment-namespace-claims.js";
+import { createSelectedNamespaceClaimsPorts } from "../../src/server/services/create-environment-namespace-claims.js";
 // Bound to the production constants so the retry cadence is exercised at the
 // value the compiled browser bundle actually schedules, not a copy of it.
 import { DIFF_RETRY_MS } from "../../src/browser/pages/graph-diff-page.js";
@@ -2066,10 +2066,16 @@ test.describe("Radius Canvas in Chromium", () => {
     "planned",
     "managed"
   ] as const) {
-    test(`production ${launch} deploy masks credentials and accepted deletion cannot resurrect it @safety`, async ({
-      page,
-      canvas
-    }, testInfo) => {
+    // Background workflow sync can outlive the panel. Separate workers keep it
+    // from inheriting the next case's process-wide fake CLI and command log.
+    const isolatedDeploy = test.extend<
+      Record<never, never>,
+      { deploymentFixture: typeof launch }
+    >({
+      deploymentFixture: [launch, { scope: "worker", option: true }]
+    });
+    const title = `production ${launch} deploy masks credentials and accepted deletion cannot resurrect it @safety`;
+    isolatedDeploy(title, async ({ page, canvas }, testInfo) => {
       const environment = "fixture-environment";
       const isTool =
         launch === "tool" ||
@@ -2392,29 +2398,30 @@ test.describe("Radius Canvas in Chromium", () => {
         )
       };
       for (const [file, content] of Object.entries(workflows)) {
+        const bytes = Buffer.from(content);
+        const sha = createHash("sha1")
+          .update(`blob ${bytes.length}\0`)
+          .update(bytes)
+          .digest("hex");
+        const endpoint = `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
         for (const branch of ["main", WORKTREE_BRANCH]) {
           scenario.commands.unshift(
             command(
-              [
-                "api",
-                `/repos/${REPOSITORY}/contents/.github/workflows/${file}?ref=${branch}`
-              ],
+              ["api", `${endpoint}?ref=${branch}`],
               JSON.stringify({
-                content: Buffer.from(content).toString("base64"),
+                sha,
+                content: bytes.toString("base64"),
                 encoding: "base64",
-                size: Buffer.byteLength(content)
+                size: bytes.length
               })
-            ),
-            command(
-              [
-                "api",
-                `/repos/${REPOSITORY}/contents/.github/workflows/${file}?ref=${encodeURIComponent(branch)}`,
-                "--jq",
-                ".sha"
-              ],
-              "fixture-workflow-sha\n"
             )
           );
+          // The publication guard encodes the ref; the sync writer uses it raw.
+          for (const ref of new Set([branch, encodeURIComponent(branch)])) {
+            scenario.commands.unshift(
+              command(["api", `${endpoint}?ref=${ref}`, "--jq", ".sha"], sha)
+            );
+          }
         }
       }
       await canvas.setScenario(scenario);
@@ -2853,6 +2860,14 @@ test.describe("Radius Canvas in Chromium", () => {
           ...entry,
           args: entry.args?.map((arg) => arg.replace("dep-1", deploymentId))
         })),
+        read("/user", { id: 17, login: "acting-user" }),
+        {
+          ...read(`${repositoryEndpoint}/actions/runs/103`, {
+            message: "Not Found"
+          }),
+          exitCode: 1,
+          stderr: "gh: Not Found (HTTP 404)"
+        },
         read(
           `${sourceEndpoint}/commits/${encodeURIComponent(DELETE_RADIUS_REF)}`,
           { sha: sourceCommit }
@@ -2917,7 +2932,10 @@ test.describe("Radius Canvas in Chromium", () => {
       await page.locator("#del-confirm-btn").click();
       const deleted = await accepted;
       expect(deleted.status(), await deleted.text()).toBe(200);
-      expect(await deleted.json()).toMatchObject({ success: true });
+      expect(await deleted.json()).toMatchObject({
+        success: true,
+        runUrl: `https://github.com/${REPOSITORY}/actions/runs/103`
+      });
       const dispatch = (await canvas.cliCalls()).find(({ args }) =>
         args.includes(dispatchEndpoint)
       );
@@ -5445,9 +5463,9 @@ test.describe("Radius Canvas in Chromium", () => {
       const { cliExec } = await import("../../src/gh.js");
       const { writeFileSync, rmSync } = await import("node:fs");
       const { createWorkflowFileCommitter } =
-        await import("../../src/server/routes/create-environment-workflow-committer.js");
+        await import("../../src/server/services/create-environment-workflow-committer.js");
       const { describeWorkflowCommitFailure } =
-        await import("../../src/server/routes/create-environment-workflow-publisher.js");
+        await import("../../src/server/services/create-environment-workflow-publisher.js");
       const operation = ops.operations.get(operationId);
       if (!operation) throw new Error("Setup operation was not saved.");
       ops.enterStage(operation, ops.STAGE_CONFIGURE_ENVIRONMENT);
@@ -8362,7 +8380,7 @@ test.describe("Radius Canvas in Chromium", () => {
       });
       const ops = await import("../../src/operations.js");
       const { ensureServicePrincipal, finalizeSetupFailure } =
-        await import("../../src/server.js");
+        await import("../../src/runtime/environment-setup-effects.js");
       const operation = ops.operations.get(operationId);
       if (!operation) throw new Error("Setup operation was not saved.");
       ops.enterStage(operation, "authorize_identity");
@@ -10707,6 +10725,127 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(row).toContainText("Delete failed");
 
     await expectNoMoreDeleteChecks(page, listings);
+  });
+
+  test("recovers a blocked application delete without dispatching from Deployments @safety", async ({
+    page,
+    canvas
+  }) => {
+    const requests: unknown[] = [];
+    const deletes: string[] = [];
+    await page.route("**/api/delete-deployment", async (route) => {
+      deletes.push(route.request().url());
+      await route.abort();
+    });
+    await page.route("**/api/recover-application-delete", async (route) => {
+      const body = route.request().postDataJSON();
+      requests.push(body);
+      expect(route.request().headers()["x-radius-mutation-nonce"]).toBeTruthy();
+      if (body.recoveryRunId) {
+        await route.fulfill({
+          status: 409,
+          json: { error: "The original run is not terminal." }
+        });
+      } else {
+        await route.fulfill({
+          json:
+            body.action === "inspect" ?
+              { correlationId: "dep-original", eligibleAt: 0 }
+            : { abandoned: true }
+        });
+      }
+    });
+    await gotoCanvas(page, canvas, "deploying");
+    const panel = page.locator("#delete-recovery");
+    await panel.locator("summary").focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Tab");
+    await expect(panel.getByLabel("Application name")).toBeFocused();
+    await page.keyboard.type("radius-app");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("fixture-environment");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("fixture-user");
+    await page.keyboard.press("Tab");
+    await page.keyboard.type("42");
+    await page.keyboard.press("Tab");
+    await expect(
+      panel.getByRole("button", { name: "Verify original run" })
+    ).toBeFocused();
+    await page.keyboard.press("Enter");
+    const status = panel.getByRole("status");
+    await expect(status).toHaveText("The original run is not terminal.");
+    await expect(status).toBeFocused();
+    const heading = await panel.locator("summary").boundingBox();
+    const instructions = await panel
+      .getByText("Use this only when", {
+        exact: false
+      })
+      .boundingBox();
+    const verifyButton = await panel
+      .getByRole("button", { name: "Verify original run" })
+      .boundingBox();
+    const inspectButton = await panel
+      .getByRole("button", { name: "Inspect unconfirmed delete" })
+      .boundingBox();
+    const message = await status.boundingBox();
+    if (
+      !heading ||
+      !instructions ||
+      !verifyButton ||
+      !inspectButton ||
+      !message
+    ) {
+      throw new Error("Missing recovery panel layout");
+    }
+    const instructionGap = instructions.y - heading.y - heading.height;
+    const controlsBottom = Math.max(
+      verifyButton.y + verifyButton.height,
+      inspectButton.y + inspectButton.height
+    );
+    expect(instructionGap).toBeCloseTo(8);
+    expect(message.y - controlsBottom).toBeCloseTo(instructionGap);
+    await panel
+      .getByRole("button", { name: "Inspect unconfirmed delete" })
+      .press("Enter");
+    await expect(status).toContainText("dep-original");
+    await expect(status).toBeFocused();
+    const abandon = panel.getByRole("button", {
+      name: "Abandon unconfirmed delete"
+    });
+    await expect(abandon).toBeDisabled();
+    const correlation = panel.getByLabel("Retype the displayed correlation");
+    await expect(correlation).toHaveValue("");
+    await correlation.focus();
+    await page.keyboard.type("dep-original");
+    await page.keyboard.press("Tab");
+    await expect(panel.getByRole("checkbox")).toBeFocused();
+    await expect(abandon).toBeDisabled();
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Tab");
+    await expect(abandon).toBeFocused();
+    expect(
+      (
+        await new AxeBuilder({ page })
+          .include("#delete-recovery")
+          .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+          .analyze()
+      ).violations
+    ).toEqual([]);
+    expect(requests).toHaveLength(2);
+    await page.keyboard.press("Enter");
+    await expect(status).toContainText("No workflow was sent");
+    await expect(status).toBeFocused();
+    expect(requests).toEqual([
+      expect.objectContaining({ recoveryRunId: 42 }),
+      expect.objectContaining({ action: "inspect" }),
+      expect.objectContaining({
+        action: "abandon-unconfirmed",
+        correlationId: "dep-original",
+        acceptLateDeleteRisk: true
+      })
+    ]);
+    expect(deletes).toEqual([]);
   });
 
   for (const outcome of ["deleted", "failed"] as const) {
