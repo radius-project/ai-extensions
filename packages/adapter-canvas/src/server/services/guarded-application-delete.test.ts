@@ -1,7 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { ChildProcess } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createApplicationDeleteRecovery,
+  createDeploymentMutationClaims
+} from "@radius-project/adapter-shared";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
+import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
 import {
   assertOriginalFailedDeleteRun,
+  bindDeploymentMutationReservation,
   createSelectedDeleteGitHub,
   executeGuardedApplicationDelete,
   readDeleteRepository
@@ -45,6 +55,122 @@ function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
 }
 
 describe("guarded application delete dispatch", () => {
+  it("reserves the canonical target using the deployment CLI without selecting an executor", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "radius-reservation-"));
+    onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+    const claims = createDeploymentMutationClaims(directory);
+    const execute = vi.fn<
+      Parameters<typeof bindDeploymentMutationReservation>[0]["execute"]
+    >((_tool, _args, _options, callback) => {
+      callback(
+        null,
+        JSON.stringify({
+          id: 5,
+          full_name: repo,
+          default_branch: "main"
+        }),
+        ""
+      );
+      return new ChildProcess();
+    });
+    const prepareCredential = vi.fn(async () => {});
+    const reserve = bindDeploymentMutationReservation({
+      recovery: createApplicationDeleteRecovery(claims),
+      prepareCredential,
+      execute,
+      redact: String
+    });
+
+    const release = await reserve({ repo, environment: "preview" });
+    if (!release) throw new Error("Missing mutation reservation.");
+    try {
+      expect(prepareCredential).toHaveBeenCalledOnce();
+      expect(execute).toHaveBeenCalledWith(
+        "gh",
+        ["api", `/repos/${repo}`],
+        {
+          timeout: 15000
+        },
+        expect.any(Function)
+      );
+      expect(
+        claims.prepareDelete({
+          host: "github.com",
+          repositoryId: 5,
+          environment: "preview"
+        })
+      ).toBeNull();
+    } finally {
+      release();
+    }
+  });
+
+  it.each([
+    [
+      "a non-bot login",
+      "octocat",
+      "Resource not accessible by integration (HTTP 403)",
+      false
+    ],
+    [
+      "an ordinary permission failure",
+      "radius-app[bot]",
+      "Forbidden (HTTP 403)",
+      false
+    ],
+    [
+      "a non-403 error",
+      "radius-app[bot]",
+      "Resource not accessible by integration (HTTP 500)",
+      false
+    ],
+    [
+      "a timeout",
+      "radius-app[bot]",
+      "Resource not accessible by integration (HTTP 403)",
+      true
+    ]
+  ])(
+    "does not use a public actor lookup for %s",
+    async (_label, login, stderr, timedOut) => {
+      const run = vi.fn<SelectedGhExecutor["run"]>(async () => ({
+        code: 1,
+        stdout: "",
+        stderr,
+        timedOut
+      }));
+      const github = createSelectedDeleteGitHub({
+        ...selectedExecutor(run),
+        login
+      });
+      await expect(github.readAccount()).rejects.toThrow(stderr);
+      expect(run.mock.calls.map(([args]) => args)).toEqual([["api", "/user"]]);
+    }
+  );
+
+  it("rejects a non-bot user record for an installation login", async () => {
+    const login = "radius-app[bot]";
+    const run: SelectedGhExecutor["run"] = async ([, path]) => {
+      if (path === "/user")
+        return {
+          code: 1,
+          stdout: "",
+          stderr: "gh: Resource not accessible by integration (HTTP 403)"
+        };
+      expect(path).toBe("/users/radius-app%5Bbot%5D");
+      return {
+        code: 0,
+        stdout: JSON.stringify({ id: 17, login, type: "User" }),
+        stderr: ""
+      };
+    };
+    const github = createSelectedDeleteGitHub({
+      ...selectedExecutor(run),
+      login
+    });
+    await expect(github.readAccount()).rejects.toThrow("installation bot");
+  });
+
   it.each([
     ["missing pages", [], "run history"],
     ["missing runs", [{}], "history page"],
@@ -262,6 +388,8 @@ describe("guarded application delete dispatch", () => {
         throw new Error("Execution did not start");
       options?.beforeExecute?.();
       const route = args.find((arg) => arg.startsWith("/repos/"));
+      if (args[1] === "/user")
+        return { code: 0, stdout: '{"id":17,"login":"octocat"}', stderr: "" };
       if (args.includes("PUT")) {
         expect(installs || updates).toBe(true);
         const name =
@@ -303,6 +431,20 @@ describe("guarded application delete dispatch", () => {
       }
       const read = new Map([
         [`/repos/${repo}`, { id: 5, full_name: repo, default_branch: "main" }],
+        [
+          `/repos/${repo}/actions/runs/8`,
+          {
+            id: 8,
+            run_attempt: 1,
+            workflow_id: 21,
+            display_title: "Radius - Delete dev [radius:v1 app=todo] dep-test",
+            repository: { id: 5 },
+            event: "workflow_dispatch",
+            path: workflowPath,
+            head_sha: sha,
+            status: "in_progress"
+          }
+        ],
         [
           `/repos/${repo}/releases?per_page=100&page=1`,
           rollout ? [] : [{ tag_name: tag, draft: false, immutable: true }]
@@ -377,6 +519,7 @@ describe("guarded application delete dispatch", () => {
     };
     const executor = selectedExecutor(run);
     const input = {
+      recovery: createTestMutationClaims().applicationDeleteRecovery,
       target: {
         repo,
         application: "todo",

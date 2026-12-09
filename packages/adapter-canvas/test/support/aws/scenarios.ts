@@ -1,3 +1,4 @@
+import { createTestMutationClaims } from "../server/mutation-claims.js";
 import {
   applySetupProviderConfiguration,
   AWS_EKS_CLUSTER_ADMIN_POLICY_ARN,
@@ -45,7 +46,7 @@ import { createAwsTrustRepairService } from "../../../src/server/services/aws-tr
 import { honorStopBoundary } from "../../../src/server/services/operation-stop-boundary.js";
 import { createEnvironmentTargetReader } from "../../../src/server/services/environment-target.js";
 import type { EnvironmentOperationRecord } from "../../../src/server/services/environment-operation.js";
-import { createWorkflowScopeGhRunner } from "../../../src/server/routes/create-environment-gh-runner.js";
+import { createWorkflowScopeGhRunner } from "../../../src/server/services/create-environment-gh-runner.js";
 import { successfulSelectedGhExecutor } from "../server/selected-gh.js";
 import { FakeAws } from "./fake-aws.js";
 import { FakeGitHub } from "./fake-github.js";
@@ -527,6 +528,7 @@ export async function runRepair(
   scenario: AwsScenario
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const service = createAwsTrustRepairService({
+    reserveMutation: createTestMutationClaims().reserveDeploymentMutation,
     awsEnabled: true,
     readInstanceState: () => ({
       deployStatus: "failed",

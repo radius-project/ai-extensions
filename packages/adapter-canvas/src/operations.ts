@@ -26,6 +26,12 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
+  readAzureEnvironmentDeleteDispatch,
+  readAzureEnvironmentDeleteTarget,
+  type AzureEnvironmentDeleteDispatch,
+  type AzureEnvironmentDeleteTarget
+} from "@radius-project/adapter-shared";
+import {
   formatAwsLockTime,
   namesOneEnvironment,
   readRecordedAwsLock
@@ -4482,6 +4488,25 @@ const DELETE_RETRY_TERMINAL_STATES = Object.freeze([
   "succeeded_with_warnings"
 ]);
 
+function isSettledGuardedCredentialWarning(
+  op: {
+    request?: { azureDeleteDispatch?: { state: string } };
+    stages?: readonly { id: string; state: string }[];
+  },
+  stage: { id: string; state: string }
+): boolean {
+  return (
+    stage.id === STAGE_DELETE_CREDENTIAL &&
+    stage.state === "warning" &&
+    op.request?.azureDeleteDispatch?.state === "received" &&
+    op.stages?.some(
+      (entry) =>
+        entry.id === STAGE_DELETE_GITHUB_ENV &&
+        (entry.state === "succeeded" || entry.state === "warning")
+    ) === true
+  );
+}
+
 /**
  * Whether a terminal delete operation has unfinished teardown work to repeat.
  *
@@ -4497,8 +4522,10 @@ export function canRetryDeletion(op: any): any {
     return { ok: false, code: "operation-active" };
   if (!DELETE_RETRY_TERMINAL_STATES.includes(op.state))
     return { ok: false, code: "deletion-retry-not-retryable" };
-  const stage = op.stages?.find((entry: any) =>
-    ["failed", "warning", "skipped"].includes(entry.state)
+  const stage = op.stages?.find(
+    (entry: { id: string; state: string }) =>
+      ["failed", "warning", "skipped"].includes(entry.state) &&
+      !isSettledGuardedCredentialWarning(op, entry)
   );
   if (stage) {
     return {
@@ -4533,7 +4560,11 @@ export function applyDeletionRetry(op: any): any {
   const resetStages = new Set<string>();
   let resumeFrom = "";
   for (const stage of op.stages) {
-    if (stage.state === "succeeded") continue;
+    if (
+      stage.state === "succeeded" ||
+      isSettledGuardedCredentialWarning(op, stage)
+    )
+      continue;
     if (!resumeFrom) resumeFrom = stage.id;
     stage.state = "pending";
     resetStages.add(stage.id);
@@ -6299,6 +6330,8 @@ interface PersistedDeleteRecovery {
   cluster?: string;
   repoId?: number;
   credentialConsumerRetirementReady?: boolean;
+  azureDeleteTarget?: AzureEnvironmentDeleteTarget | null;
+  azureDeleteDispatch?: AzureEnvironmentDeleteDispatch | null | false;
 }
 
 function persistedDeleteRecovery(request: any): PersistedDeleteRecovery | null {
@@ -6336,6 +6369,18 @@ function persistedDeleteRecovery(request: any): PersistedDeleteRecovery | null {
   }
   if (typeof request.repoId === "number" && Number.isFinite(request.repoId)) {
     out.repoId = request.repoId;
+  }
+  if (request.azureDeleteTarget !== undefined) {
+    out.azureDeleteTarget = readAzureEnvironmentDeleteTarget(
+      request.azureDeleteTarget
+    );
+  }
+  if (request.azureDeleteDispatch !== undefined) {
+    out.azureDeleteDispatch =
+      request.azureDeleteDispatch === null ?
+        null
+      : (readAzureEnvironmentDeleteDispatch(request.azureDeleteDispatch) ??
+        false);
   }
   return Object.keys(out).length > 0 ? out : null;
 }

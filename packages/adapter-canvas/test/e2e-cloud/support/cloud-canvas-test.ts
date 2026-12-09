@@ -46,6 +46,8 @@ export interface OpenCloudCanvasOptions {
   readonly repository: string;
   readonly branch: string;
   readonly workspacePath: string;
+  // Turns on the developer-only AWS switch, as RADIUS_CANVAS_AWS=1 does.
+  readonly aws?: boolean;
 }
 
 /** One test's view of the Radius canvas. */
@@ -100,7 +102,8 @@ const harnessTest = base.extend<CloudCanvasFixtures>({
             title: options.title,
             mode: "cloud",
             workspacePath: options.workspacePath,
-            initialPage: options.initialPage
+            initialPage: options.initialPage,
+            awsEnabled: options.aws === true
           });
           let diagnostics:
             Awaited<ReturnType<typeof observeCloudDiscovery>> | undefined;
@@ -199,6 +202,12 @@ const appTest = copilotAppTest.extend<
           return radiusCanvasSlot.current.target;
         },
         async open(options) {
+          // The app reads the AWS switch from its own environment, which
+          // this host doesn't set yet.
+          if (options.aws)
+            throw new Error(
+              "The Copilot app host doesn't run the AWS journey yet. Use the harness host."
+            );
           const attached = radiusCanvasSlot.current;
           if (!attached)
             throw new Error(

@@ -30,7 +30,7 @@ After changing the pin, run these commands from the repository root:
 npm install --global "$(node -p "require('./package.json').packageManager")"
 pnpm --version
 pnpm install --frozen-lockfile
-pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install --frozen-lockfile --ignore-workspace
+pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install --frozen-lockfile
 ```
 
 The reported version must match the root declaration. Preserve the uploader's independent workspace and lockfile while invoking pnpm from the repository root with `--dir`. If the upgrade requires a lockfile migration, regenerate the affected lockfile with the declared pnpm version, review its changes, and confirm frozen installs succeed before running the repository checks. Do not update unrelated dependency versions just to upgrade the package manager.

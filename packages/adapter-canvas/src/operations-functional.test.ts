@@ -36,11 +36,8 @@ import {
   legacyRecoveryQuarantine
 } from "./operations.js";
 import type { OperationStore } from "./operation-store.js";
-import {
-  cleanupAzureSetupArtifacts,
-  persistBestEffort,
-  persistMutationCheckpoint
-} from "./server.js";
+import { persistBestEffort, persistMutationCheckpoint } from "./server.js";
+import { cleanupAzureSetupArtifacts } from "./runtime/environment-setup-effects.js";
 
 const directories: string[] = [];
 

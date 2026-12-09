@@ -1870,22 +1870,53 @@ export class CanvasHarness {
       const { createProductionGitHubAccountContext } =
         await import("../../../src/runtime/production-github-account-context.js");
       const accountContext = createProductionGitHubAccountContext();
-      const { createTestCanvasServerRuntime } =
-        await import("../../support/server/production-runtime.js");
+      const {
+        createApplicationDeleteRecovery,
+        createDeploymentMutationClaims
+      } = await import("@radius-project/adapter-shared");
+      const { bindDeploymentMutationReservation } =
+        await import("../../../src/server/services/guarded-application-delete.js");
+      ghModule = await import("../../../src/gh.js");
+      const applicationDeleteRecovery = createApplicationDeleteRecovery(
+        createDeploymentMutationClaims(path.join(rootParent, "mutation-claims"))
+      );
+      const reserveDeploymentMutation = bindDeploymentMutationReservation({
+        recovery: applicationDeleteRecovery,
+        prepareCredential: ghModule.primeGhIdentity,
+        execute: ghModule.cliExec,
+        redact: ghModule.redactGhCredentials
+      });
       deploymentRuntime = production.createProductionDeploymentRuntime({
-        awsEnabled: options.awsEnabled ?? false
+        awsEnabled: options.awsEnabled ?? false,
+        reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
+      const { createProductionEnvironmentBinding } =
+        await import("../../../src/runtime/production-environment-binding.js");
       let environmentOperationRunner: EnvironmentOperationRunner | undefined;
+      const executionOwner = createEnvironmentExecutionOwner();
+      const environment = createProductionEnvironmentBinding({
+        executionOwner,
+        accountContext,
+        awsEnabled: options.awsEnabled ?? false,
+        invalidateEnvironmentListing: production.invalidateEnvironmentListCache,
+        get environmentOperationRunner() {
+          return environmentOperationRunner;
+        }
+      });
       serverModule = {
         ...production,
-        ...createTestCanvasServerRuntime({
-          executionOwner: createEnvironmentExecutionOwner(),
+        ...production.createProductionCanvasServerRuntime({
+          executionOwner,
+          environment,
+          applicationDeleteRecovery,
+          reserveDeploymentMutation,
           accountContext,
           awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
-          get environmentOperationRunner() {
-            return environmentOperationRunner;
+          serverDependencies: {
+            preferredPort: async () => 0,
+            prepareIdentity: () => {}
           }
         }),
         deploymentRuntime,
@@ -1895,7 +1926,6 @@ export class CanvasHarness {
           environmentOperationRunner = runner ?? undefined;
         }
       };
-      ghModule = await import("../../../src/gh.js");
       sharedModule = await import("../../../src/shared.js");
       if (
         !credentialIsolationVerified &&

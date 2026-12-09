@@ -6,14 +6,18 @@ import {
   resolveCloudCanvasHost
 } from "./test/e2e-cloud/support/cloud-canvas-host.js";
 import {
-  CLOUD_SUITE_TIMEOUT_MS,
-  COPILOT_APP_SUITE_TIMEOUT_MS,
-  DELETE_TEST_TIMEOUT_MS
-} from "./test/e2e-cloud/support/cloud-timeout-budget.js";
+  CLOUD_E2E_CLOUD_ENV,
+  resolveCloudE2ECloud,
+  selectCloudSuite
+} from "./test/e2e-cloud/support/cloud-suite.js";
 
 const packageRoot = path.dirname(fileURLToPath(import.meta.url));
-const copilotAppHost =
-  resolveCloudCanvasHost(process.env[CLOUD_CANVAS_HOST_ENV]) === "copilot-app";
+const host = resolveCloudCanvasHost(process.env[CLOUD_CANVAS_HOST_ENV]);
+const copilotAppHost = host === "copilot-app";
+const suite = selectCloudSuite(
+  resolveCloudE2ECloud(process.env[CLOUD_E2E_CLOUD_ENV]),
+  host
+);
 
 // The cloud tier, kept as its own config rather than a project inside
 // `playwright.config.ts`, because the two runs disagree about everything that
@@ -31,13 +35,17 @@ const copilotAppHost =
 // unknown `test.describe.configure`. The `.cloud.spec.ts` suffix is what keeps
 // the two runners' file sets disjoint.
 //
+// `RADIUS_CLOUD_E2E_CLOUD` picks the cloud: Azure by default, or AWS. Each
+// has its own spec, time limits, and output folders, because one job runs
+// both and the second must not erase the first one's traces.
+//
 // `RADIUS_CLOUD_E2E_CANVAS_HOST=copilot-app` opts in to the GitHub Copilot app
 // host. The product then runs inside the app, not in this process, so that
 // host skips the in-process server setup and gets the longer suite budget for
 // its app start and modeling stages. The default host keeps this config as is.
 export default defineConfig({
   testDir: "./test/e2e-cloud",
-  testMatch: "**/*.cloud.spec.ts",
+  testMatch: suite.testMatch,
   // Shared with the Chromium tier on purpose: both need the credential-store
   // isolation installed before the first production import, and cloud mode
   // still relies on the same server warm-up and Windows shim.
@@ -48,10 +56,10 @@ export default defineConfig({
       globalTeardown: "./test/e2e/global-teardown.ts"
     }),
   // No single stage may consume the freshly renewed installation token's full
-  // lifetime. The serial suite receives the sum of every declared stage budget.
-  timeout: DELETE_TEST_TIMEOUT_MS,
-  globalTimeout:
-    copilotAppHost ? COPILOT_APP_SUITE_TIMEOUT_MS : CLOUD_SUITE_TIMEOUT_MS,
+  // lifetime. Every stage sets its own limit; this default bounds the hooks.
+  // The serial suite receives the sum of every declared stage budget.
+  timeout: suite.timeout,
+  globalTimeout: suite.globalTimeout,
   expect: { timeout: 60_000 },
   // Serializes tests inside one process. Cross-process/cloud-run serialization
   // is enforced by the repository-scoped lease acquired by the cloud fixture.
@@ -60,14 +68,14 @@ export default defineConfig({
   fullyParallel: false,
   // Kept apart from `test-results/chromium` so a cloud run cannot erase the
   // Chromium tier's traces, or be erased by them.
-  outputDir: "test-results/cloud",
+  outputDir: suite.outputDir,
   reporter: [
     ["list"],
     [
       "html",
       {
         open: "never",
-        outputFolder: path.join(packageRoot, "playwright-report-cloud")
+        outputFolder: path.join(packageRoot, suite.reportFolder)
       }
     ]
   ],

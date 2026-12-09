@@ -22,6 +22,10 @@ export interface DeploymentAbandonmentReservation {
 }
 
 export interface DeploymentAbandonmentDependencies {
+  reserveMutation(target: {
+    repo: string;
+    environment: string;
+  }): Promise<(() => void) | null>;
   ghCommandPresentation?: GhCommandPresentation;
   isValidRepoSlug(value: unknown): boolean;
   readInstanceState(instanceId: string): CanvasState | undefined;
@@ -64,6 +68,7 @@ export interface DeploymentAbandonmentService {
 
 const REQUIRED_DEPENDENCIES: readonly (keyof DeploymentAbandonmentDependencies)[] =
   [
+    "reserveMutation",
     "isValidRepoSlug",
     "readInstanceState",
     "activeDeploymentMutation",
@@ -240,9 +245,23 @@ export function createDeploymentAbandonmentService(
         application,
         typeof data.runId === "number" ? data.runId : undefined
       );
+      let releaseMutation: (() => void) | undefined;
       try {
         let current: DeploymentRow | null;
         try {
+          const release = await dependencies.reserveMutation({
+            repo,
+            environment
+          });
+          if (!release)
+            return {
+              status: 409,
+              body: {
+                error:
+                  "Another deployment mutation owns this environment. Tracking was not changed."
+              }
+            };
+          releaseMutation = release;
           current = await dependencies.resolveEnvDeployment(
             repo,
             environment,
@@ -432,6 +451,7 @@ export function createDeploymentAbandonmentService(
         return { status: 200, body: { outcome: "abandoned" } };
       } finally {
         dependencies.releaseDeploymentMutation(state, reservation);
+        releaseMutation?.();
       }
     }
   };

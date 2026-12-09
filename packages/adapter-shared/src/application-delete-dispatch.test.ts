@@ -44,6 +44,77 @@ function fixture() {
 }
 
 describe("delete dispatch transport", () => {
+  it("journals the time at the send boundary, even when confirmation takes a while", async () => {
+    const { input, send } = fixture();
+    let time = 1;
+    const journal = {
+      verifyAccount: vi.fn(async () => {}),
+      beforeSend: vi.fn(),
+      rejected: vi.fn(),
+      received: vi.fn()
+    };
+    input.now = () => time;
+    input.verifyApproval = async () => {
+      time = 2_000_000;
+    };
+    input.journal = journal;
+    send.mockImplementationOnce(async (_args, options) => {
+      expect(journal.beforeSend).not.toHaveBeenCalled();
+      await Promise.resolve();
+      time = 3_000_000;
+      options.beforeExecute();
+      expect(journal.beforeSend).toHaveBeenCalledExactlyOnceWith({
+        correlationId: "dep-one",
+        dispatchedAt: 3_000_000
+      });
+      return {
+        code: 0,
+        stdout: 'HTTP/2 200\n\n{"workflow_run_id":42}',
+        stderr: ""
+      };
+    });
+    await expect(
+      dispatchApprovedApplicationDelete(input)
+    ).resolves.toMatchObject({
+      kind: "accepted",
+      dispatchedAt: 3_000_000
+    });
+    expect(journal.received).toHaveBeenCalledExactlyOnceWith(42);
+  });
+
+  it.each(["preparation", "journal", "missing hook"])(
+    "does not accept an executor response or record a receipt without a successful pre-spawn hook (%s)",
+    async (failure) => {
+      const { input, send } = fixture();
+      const beforeSend = vi.fn(() => {
+        throw new Error("storage unavailable");
+      });
+      const received = vi.fn();
+      input.journal = {
+        verifyAccount: async () => {},
+        beforeSend,
+        rejected: vi.fn(),
+        received
+      };
+      send.mockImplementationOnce(async (_args, options) => {
+        if (failure === "preparation") throw new Error("executor unavailable");
+        if (failure === "journal") options.beforeExecute();
+        return {
+          code: 0,
+          stdout: 'HTTP/2 200\n\n{"workflow_run_id":42}',
+          stderr: ""
+        };
+      });
+      await expect(dispatchApprovedApplicationDelete(input)).rejects.toThrow(
+        failure === "preparation" ? "executor unavailable"
+        : failure === "journal" ? "storage unavailable"
+        : "executor did not report"
+      );
+      expect(beforeSend).toHaveBeenCalledTimes(failure === "journal" ? 1 : 0);
+      expect(received).not.toHaveBeenCalled();
+    }
+  );
+
   it("uses the workflow's exact correlation title", () => {
     expect(
       applicationDeleteRunTitle(
@@ -245,6 +316,52 @@ describe("delete dispatch transport", () => {
       error: expect.stringContaining("did not resend")
     });
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each(["ENOENT", "EACCES", "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"])(
+    "keeps the send uncertain when the executor reports %s without structured evidence",
+    async (code) => {
+      const { input, send } = fixture();
+      const rejected = vi.fn();
+      input.journal = {
+        verifyAccount: async () => {},
+        beforeSend: vi.fn(),
+        rejected,
+        received: vi.fn()
+      };
+      send.mockImplementationOnce(async (_args, options) => {
+        options.beforeExecute();
+        return { code, stdout: "", stderr: "" };
+      });
+      await expect(
+        dispatchApprovedApplicationDelete(input)
+      ).resolves.toMatchObject({ kind: "uncertain" });
+      expect(rejected).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledOnce();
+    }
+  );
+
+  it("does not allow the same journaled dispatch boundary to be entered twice", async () => {
+    const { input, send } = fixture();
+    const beforeSend = vi.fn();
+    input.journal = {
+      verifyAccount: async () => {},
+      beforeSend,
+      rejected: vi.fn(),
+      received: vi.fn()
+    };
+    send.mockImplementationOnce(async (_args, options) => {
+      options.beforeExecute();
+      options.beforeExecute();
+      throw new Error("Unreachable after the repeated hook.");
+    });
+    await expect(
+      dispatchApprovedApplicationDelete(input)
+    ).resolves.toMatchObject({
+      kind: "uncertain"
+    });
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(input.journal.rejected).not.toHaveBeenCalled();
   });
 
   it.each([256, 257])(

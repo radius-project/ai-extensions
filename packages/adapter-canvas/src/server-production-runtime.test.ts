@@ -1,3 +1,5 @@
+import { createTestCanvasServerRuntime } from "../test/support/server/production-runtime.js";
+import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 import { ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +19,7 @@ import { createEnvironmentAccountContext } from "./runtime/environment-account-c
 import { createEnvironmentExecutionOwner } from "./runtime/environment-execution-owner.js";
 import type { CanvasState } from "./shared.js";
 import { createTestDeploymentRuntime } from "../test/support/server/deployment-runtime.js";
+import { createTestMutationClaims } from "../test/support/server/mutation-claims.js";
 import { createDeferred } from "../test/support/browser/fakes.js";
 
 const unexpectedDeletion = async (): Promise<never> => {
@@ -64,7 +67,8 @@ function runtime(
     >
   > = {}
 ) {
-  return createProductionCanvasServerRuntime({
+  return createTestCanvasServerRuntime({
+    ...createTestMutationClaims(),
     deploymentRuntime: createTestDeploymentRuntime(),
     awsEnabled: false,
     executionOwner: createEnvironmentExecutionOwner(),
@@ -106,6 +110,29 @@ afterEach(async () => {
 });
 
 describe("production canvas server runtime", () => {
+  it.each([
+    "applicationDeleteRecovery",
+    "reserveDeploymentMutation",
+    "environment"
+  ] as const)("refuses to construct production HTTP without %s", (missing) => {
+    const options = {
+      ...createTestMutationClaims(),
+      deploymentRuntime: createTestDeploymentRuntime(),
+      awsEnabled: false,
+      invalidateEnvironmentListing: () => {},
+      executionOwner: createEnvironmentExecutionOwner(),
+      accountContext: accountContext()
+    };
+    const complete = {
+      ...options,
+      environment: createProductionEnvironmentBinding(options)
+    };
+    Reflect.deleteProperty(complete, missing);
+    expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
+      `Missing canvas server dependency: ${missing}`
+    );
+  });
+
   it("reuses a loopback instance, updates its page, isolates instances, and cleans up idempotently", async () => {
     let now = 100;
     const createdStates: CanvasState[] = [];
@@ -453,7 +480,8 @@ describe("production canvas server runtime", () => {
     const runner = vi.fn(async () => {
       throw new Error("Environment runner must not start for invalid input");
     });
-    const server = createProductionCanvasServerRuntime({
+    const server = createTestCanvasServerRuntime({
+      ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
       awsEnabled: false,
       executionOwner: createEnvironmentExecutionOwner(),
@@ -561,7 +589,8 @@ describe("production canvas server runtime", () => {
     const runner = vi.fn(async () => {
       throw new Error("Unexpected operation scheduling");
     });
-    const server = createProductionCanvasServerRuntime({
+    const server = createTestCanvasServerRuntime({
+      ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
       awsEnabled: false,
       executionOwner: createEnvironmentExecutionOwner(),
@@ -671,7 +700,8 @@ describe("production canvas server runtime", () => {
     const runner = vi.fn(async () => {
       throw new Error("Stop must not start environment work");
     });
-    const server = createProductionCanvasServerRuntime({
+    const server = createTestCanvasServerRuntime({
+      ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
       awsEnabled: false,
       executionOwner: createEnvironmentExecutionOwner(),

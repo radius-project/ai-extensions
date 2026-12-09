@@ -11,6 +11,13 @@ type Send = (
   timedOut?: boolean;
 }>;
 
+export interface ApplicationDeleteDispatchJournal {
+  verifyAccount(): Promise<void>;
+  beforeSend(evidence: { correlationId: string; dispatchedAt: number }): void;
+  rejected(): void;
+  received(runId: number): void;
+}
+
 export type ApplicationDeleteDispatchResult =
   | {
       kind: "accepted";
@@ -78,7 +85,8 @@ export async function dispatchApprovedApplicationDelete(input: {
   now(): number;
   id(): string;
   assertCurrent(): void;
-  verifyApproval(): Promise<void>;
+  verifyApproval(evidence: { correlationId: string }): Promise<void>;
+  journal?: ApplicationDeleteDispatchJournal;
   rejectionHint?(status: string, detail: string): string;
 }): Promise<ApplicationDeleteDispatchResult> {
   const { target, identity, force, assertCurrent } = input;
@@ -94,19 +102,13 @@ export async function dispatchApprovedApplicationDelete(input: {
     throw new Error("The force deletion has no verifiable conflict artifact.");
 
   const correlation = `dep-${input.id()}`;
-  const dispatchedAt = input.now();
   if (applicationDeleteRunTitle(target, correlation).length > 256)
     throw new Error(
       "The deletion target cannot fit the supported workflow run title."
     );
   assertCurrent();
-  const uncertain = {
-    kind: "uncertain" as const,
-    correlationId: correlation,
-    dispatchedAt,
-    error: `GitHub did not confirm the delete dispatch (${correlation}). The delete may already have started. Check GitHub Actions for the original run before taking further action. Radius did not resend this request.`
-  };
-  await input.verifyApproval();
+  await input.verifyApproval({ correlationId: correlation });
+  await input.journal?.verifyAccount();
   const history = await input.read(
     `${base}/deployments?environment=${encodeURIComponent(environment)}&per_page=1`
   );
@@ -125,8 +127,9 @@ export async function dispatchApprovedApplicationDelete(input: {
     };
   }
 
+  assertCurrent();
   // The selected executor invokes this hook immediately before starting the subprocess.
-  let dispatchStarted = false;
+  const boundary: { dispatchedAt?: number } = {};
   let response;
   try {
     response = await input.send(
@@ -145,7 +148,14 @@ export async function dispatchApprovedApplicationDelete(input: {
         timeout: 20000,
         beforeExecute: () => {
           assertCurrent();
-          dispatchStarted = true;
+          if (boundary.dispatchedAt !== undefined)
+            throw new Error("Cannot start the same delete dispatch twice.");
+          const dispatchedAt = input.now();
+          input.journal?.beforeSend({
+            correlationId: correlation,
+            dispatchedAt
+          });
+          boundary.dispatchedAt = dispatchedAt;
         },
         stdin: JSON.stringify({
           ref: input.ref,
@@ -167,12 +177,22 @@ export async function dispatchApprovedApplicationDelete(input: {
       }
     );
   } catch (error) {
-    if (!dispatchStarted) throw error;
-    return uncertain;
+    if (boundary.dispatchedAt === undefined) throw error;
   }
+  const { dispatchedAt } = boundary;
+  if (dispatchedAt === undefined)
+    throw new Error("The executor did not report the delete send boundary.");
+  const uncertain = {
+    kind: "uncertain" as const,
+    correlationId: correlation,
+    dispatchedAt,
+    error: `GitHub did not confirm the delete dispatch (${correlation}). The delete may already have started. Check GitHub Actions for the original run before taking further action. Radius did not resend this request.`
+  };
+  if (!response) return uncertain;
   const raw = readDispatchResponse(response.stdout);
   if (response.timedOut || !raw) return uncertain;
   const { status, headers, body } = raw;
+  if (dispatchWasRejected(status)) input.journal?.rejected();
   if (status === "429") {
     const retryHeaders = headers
       .split(/\r?\n/u)
@@ -215,6 +235,7 @@ export async function dispatchApprovedApplicationDelete(input: {
     )
       return uncertain;
     runId = value.workflow_run_id;
+    input.journal?.received(runId);
   }
   return { kind: "accepted", runId, correlationId: correlation, dispatchedAt };
 }
