@@ -14,9 +14,7 @@ import {
   DEPLOY_STATUS_FILES,
   DEPLOY_RAD_COMMANDS_STEP,
   DEPLOY_DISPATCHER_FILE,
-  DEPLOY_AWS_FILE,
   generateDeployWorkflow,
-  stripAwsDispatcherJob,
   stripWorkflowRunTrigger
 } from "@radius-project/core";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
@@ -62,9 +60,8 @@ function fixture(
     ".radius/app.bicep",
     deploymentTemplates
   );
-  delete generated[DEPLOY_AWS_FILE];
-  generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
-    stripWorkflowRunTrigger(generated[DEPLOY_DISPATCHER_FILE])
+  generated[DEPLOY_DISPATCHER_FILE] = stripWorkflowRunTrigger(
+    generated[DEPLOY_DISPATCHER_FILE]
   );
   const http = (value: unknown) => "HTTP/2 200\n\n" + JSON.stringify(value);
   const execute: ProductionDeploymentPorts["execute"] = (
@@ -328,7 +325,6 @@ function fixture(
   const sendNotice = vi.fn();
   const ports: ProductionDeploymentPorts = {
     reserveMutation: testDeploymentReservation(),
-    awsEnabled: false,
     execute,
     readProcessEnv: () => ({}),
     ghCredentialSource: () => "injected",

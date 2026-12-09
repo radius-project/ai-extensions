@@ -51,7 +51,6 @@ interface EnvironmentPageState {
   readonly repo: string;
   readonly branch: string;
   readonly activeSubtab: "credentials" | "environments";
-  readonly awsEnabled: boolean;
   readonly mutationNonce: string;
   readonly ghCommandPresentation: GhCommandPresentation;
 }
@@ -66,7 +65,6 @@ function parsePageState(context: BrowserContext): EnvironmentPageState {
     repo: readString(state, "repo"),
     branch: readString(state, "branch"),
     mutationNonce: readString(state, "mutationNonce"),
-    awsEnabled: state.awsEnabled === true,
     ghCommandPresentation: parseGhCommandPresentation(
       state.ghCommandPresentation
     ),
@@ -206,9 +204,7 @@ export function initializeEnvironmentPage(
 
   const profiles = initializeCredentialProfilesPanel(context, {
     repo: state.repo,
-    selectableProviders:
-      options.selectableProviders ??
-      (state.awsEnabled ? ["azure", "aws"] : ["azure"]),
+    selectableProviders: options.selectableProviders ?? ["azure", "aws"],
     mutationNonce: state.mutationNonce,
     ghCommandPresentation: state.ghCommandPresentation,
     environmentName: () => environmentInput.value,
@@ -333,7 +329,6 @@ export function initializeEnvironmentPage(
       repo: state.repo,
       mutationNonce: state.mutationNonce,
       ghCommandPresentation: state.ghCommandPresentation,
-      awsEnabled: state.awsEnabled,
       decisions: context.dialogs,
       ...(confirmDialog ? { confirmDialog } : {})
     },

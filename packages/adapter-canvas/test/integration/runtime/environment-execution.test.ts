@@ -741,7 +741,6 @@ describe("real server and fake SDK runtime ownership", () => {
           return new ChildProcess();
         });
       const runtime = createTestCanvasServerRuntime({
-        awsEnabled: true,
         executionOwner: owner,
         accountContext
       });

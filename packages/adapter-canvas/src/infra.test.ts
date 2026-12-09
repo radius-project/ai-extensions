@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { parseDocument } from "yaml";
+import { stripAwsDispatcherJob } from "@radius-project/core";
 import { automaticBranchVerificationPolicy } from "./verification-plan.js";
 
 interface RecordedCommit {
@@ -244,20 +245,36 @@ jobs:
 // environment, so tests can seed an "in sync" branch.
 async function expectedFilesFor(
   env: string,
-  provider: string,
-  includeAws = false
+  provider: string
 ): Promise<Record<string, string>> {
   const files: Record<string, string> = {};
   files[VERIFY_PATH] = await generateVerifyWorkflow(env, provider);
   for (const [name, body] of Object.entries(
-    await generateDeployWorkflow(env, ".radius/app.bicep", { includeAws })
+    await generateDeployWorkflow(env, ".radius/app.bicep")
   )) {
     files[`.github/workflows/${name}`] = body;
   }
   for (const [name, body] of Object.entries(
-    await generateDeleteWorkflow(env, { includeAws })
+    await generateDeleteWorkflow(env)
   )) {
     files[`.github/workflows/${name}`] = body;
+  }
+  return files;
+}
+
+// What a release before AWS committed for an Azure environment: no AWS
+// provider workflows, and dispatchers without their `aws:` jobs.
+async function azureOnlyFilesFor(env: string): Promise<Record<string, string>> {
+  const files = await expectedFilesFor(env, "azure");
+  for (const path of Object.keys(files))
+    if (path.endsWith("-aws.yml")) delete files[path];
+  for (const name of [
+    "run-rad-commands.yml",
+    "delete-application.yml",
+    "delete-environment.yml"
+  ]) {
+    const path = `.github/workflows/${name}`;
+    files[path] = stripAwsDispatcherJob(files[path]);
   }
   return files;
 }
@@ -463,26 +480,6 @@ describe("generated workflow YAML validation", () => {
     );
   });
 
-  it("rejects dispatcher drift that leaves an AWS job or reference", async () => {
-    h.upstream["delete-application.yml"] = BASE_UPSTREAM[
-      "delete-application.yml"
-    ].replace("  aws:", "  AWS:");
-
-    await expect(generateDeleteWorkflow("prod")).rejects.toThrow(
-      /must not contain an AWS job or workflow reference/u
-    );
-  });
-
-  it("rejects dispatcher drift that hides an AWS reference under another job name", async () => {
-    h.upstream["delete-application.yml"] = BASE_UPSTREAM[
-      "delete-application.yml"
-    ].replace("  aws:", "  cloud:");
-
-    await expect(generateDeleteWorkflow("prod")).rejects.toThrow(
-      /must not contain an AWS job or workflow reference/u
-    );
-  });
-
   it("rejects dispatcher drift that removes the Azure provider reference", async () => {
     h.upstream["run-rad-commands.yml"] = BASE_UPSTREAM[
       "run-rad-commands.yml"
@@ -510,6 +507,8 @@ jobs:
     run: echo hi
   azure:
     uses: ./.github/workflows/run-rad-commands-azure.yml
+  aws:
+    uses: ./.github/workflows/run-rad-commands-aws.yml
 `;
 
     await expect(
@@ -553,26 +552,20 @@ describe("generateDeleteWorkflow", () => {
     expireTemplateCache();
   });
 
-  it("emits both dispatchers plus the app and environment Azure providers, never AWS", async () => {
+  it("emits both dispatchers plus the app and environment providers for every cloud", async () => {
     const files = await generateDeleteWorkflow("dev");
     expect(Object.keys(files).sort()).toEqual([
       "delete-application.yml",
+      "delete-aws.yml",
       "delete-azure.yml",
+      "delete-environment-aws.yml",
       "delete-environment-azure.yml",
       "delete-environment.yml"
     ]);
-    expect(files["delete-aws.yml"]).toBeUndefined();
-  });
-
-  it("strips the aws job from the application dispatcher so GitHub can parse it", async () => {
-    const files = await generateDeleteWorkflow("dev");
-    expect(files["delete-application.yml"]).not.toContain("delete-aws.yml");
-    // The environment dispatcher is authored Azure-only and reuses the static,
-    // ai-extensions-owned environment provider rather than delete-azure.yml.
+    expect(files["delete-application.yml"]).toContain("delete-aws.yml");
     expect(files["delete-environment.yml"]).toContain(
-      "delete-environment-azure.yml"
+      "delete-environment-aws.yml"
     );
-    expect(files["delete-environment.yml"]).not.toContain("delete-aws.yml");
   });
 
   it("keeps the guard step in the environment provider", async () => {
@@ -603,10 +596,13 @@ describe("generateDeleteWorkflow", () => {
       ...[
         "run-rad-commands.yml",
         "run-rad-commands-azure.yml",
+        "run-rad-commands-aws.yml",
         "delete-application.yml",
         "delete-azure.yml",
+        "delete-aws.yml",
         "delete-environment.yml",
-        "delete-environment-azure.yml"
+        "delete-environment-azure.yml",
+        "delete-environment-aws.yml"
       ].map((file) => ({
         repo: "radius-project/ai-extensions",
         path: `.github/extension/${file}`,
@@ -1151,9 +1147,7 @@ describe("syncRepoWorkflows", () => {
   });
 });
 
-describe("with the AWS switch on", () => {
-  const includeAws = true;
-
+describe("AWS workflows", () => {
   beforeEach(() => {
     h.committed = {};
     h.commits = [];
@@ -1179,43 +1173,26 @@ describe("with the AWS switch on", () => {
       ["delete-environment.yml", "delete-environment-azure.yml"],
       "delete-environment-aws.yml"
     ]
-  ])(
-    "lists the AWS provider workflow only while the switch is on",
-    (list, azure, aws) => {
-      expect(list(false)).toEqual(azure);
-      expect(list(true)).toEqual([...azure, aws]);
-    }
-  );
+  ])("lists the AWS provider workflow", (list, azure, aws) => {
+    expect(list(true)).toEqual([...azure, aws]);
+  });
 
-  it.each([false, true])(
-    "binds the switch (%s) into the templates a runtime commits",
-    async (switchOn) => {
-      const templates = workflowTemplates(switchOn);
+  it("commits the AWS workflows from the templates a runtime uses", async () => {
+    const deploy = await workflowTemplates.deploy("prod", ".radius/app.bicep");
+    const remove = await workflowTemplates.delete("prod");
 
-      const deploy = await templates.deploy("prod", ".radius/app.bicep");
-      const remove = await templates.delete("prod");
-
-      expect(deploy).toEqual(
-        await generateDeployWorkflow("prod", ".radius/app.bicep", {
-          includeAws: switchOn
-        })
-      );
-      expect(remove).toEqual(
-        await generateDeleteWorkflow("prod", { includeAws: switchOn })
-      );
-      expect("run-rad-commands-aws.yml" in deploy).toBe(switchOn);
-      expect("delete-environment-aws.yml" in remove).toBe(switchOn);
-      expect(/^\s+aws:/m.test(deploy["run-rad-commands.yml"] ?? "")).toBe(
-        switchOn
-      );
-    }
-  );
+    expect(deploy).toEqual(
+      await generateDeployWorkflow("prod", ".radius/app.bicep")
+    );
+    expect(remove).toEqual(await generateDeleteWorkflow("prod"));
+    expect("run-rad-commands-aws.yml" in deploy).toBe(true);
+    expect("delete-environment-aws.yml" in remove).toBe(true);
+    expect(/^\s+aws:/m.test(deploy["run-rad-commands.yml"] ?? "")).toBe(true);
+  });
 
   it("keeps the dispatchers' AWS jobs and emits every provider workflow", async () => {
-    const deploy = await generateDeployWorkflow("prod", ".radius/app.bicep", {
-      includeAws
-    });
-    const remove = await generateDeleteWorkflow("prod", { includeAws });
+    const deploy = await generateDeployWorkflow("prod", ".radius/app.bicep");
+    const remove = await generateDeleteWorkflow("prod");
 
     expect(Object.keys(deploy).sort()).toEqual([
       "run-rad-commands-aws.yml",
@@ -1253,43 +1230,31 @@ describe("with the AWS switch on", () => {
     );
   });
 
-  it("strips the environment dispatcher's AWS job while the switch is off", async () => {
-    const remove = await generateDeleteWorkflow("prod");
-
-    const envDispatcher = parseDocument(remove["delete-environment.yml"]);
-    expect(envDispatcher.getIn(["jobs", "aws"])).toBeUndefined();
-    expect(envDispatcher.getIn(["jobs", "azure", "uses"])).toBe(
-      "./.github/workflows/delete-environment-azure.yml"
-    );
-    expect(remove["delete-environment-aws.yml"]).toBeUndefined();
-  });
-
   it("accepts dispatcher drift that renames the AWS job but keeps its reference", async () => {
     h.upstream["delete-application.yml"] = BASE_UPSTREAM[
       "delete-application.yml"
     ].replace("  aws:", "  cloud:");
 
-    await expect(
-      generateDeleteWorkflow("prod", { includeAws })
-    ).resolves.toHaveProperty("delete-application.yml");
+    await expect(generateDeleteWorkflow("prod")).resolves.toHaveProperty(
+      "delete-application.yml"
+    );
   });
 
   it.each([
     {
       dispatcher: "run-rad-commands.yml",
       provider: "run-rad-commands-aws.yml",
-      generate: () =>
-        generateDeployWorkflow("prod", ".radius/app.bicep", { includeAws })
+      generate: () => generateDeployWorkflow("prod", ".radius/app.bicep")
     },
     {
       dispatcher: "delete-application.yml",
       provider: "delete-aws.yml",
-      generate: () => generateDeleteWorkflow("prod", { includeAws })
+      generate: () => generateDeleteWorkflow("prod")
     },
     {
       dispatcher: "delete-environment.yml",
       provider: "delete-environment-aws.yml",
-      generate: () => generateDeleteWorkflow("prod", { includeAws })
+      generate: () => generateDeleteWorkflow("prod")
     }
   ])(
     "rejects $dispatcher drift that removes the $provider reference",
@@ -1306,7 +1271,7 @@ describe("with the AWS switch on", () => {
   );
 
   it("keeps the guard step in the AWS environment provider", async () => {
-    const files = await generateDeleteWorkflow("dev", { includeAws });
+    const files = await generateDeleteWorkflow("dev");
     expect(files["delete-environment-aws.yml"]).toContain(
       "Guard - environment has no deployed applications"
     );
@@ -1316,38 +1281,34 @@ describe("with the AWS switch on", () => {
   it("fails when the AWS environment-delete template cannot be fetched", async () => {
     delete h.upstream["delete-environment-aws.yml"];
 
-    await expect(generateDeleteWorkflow("dev", { includeAws })).rejects.toThrow(
+    await expect(generateDeleteWorkflow("dev")).rejects.toThrow(
       'Failed to fetch workflow template radius-project/ai-extensions/.github/extension/delete-environment-aws.yml at "main": no template delete-environment-aws.yml'
     );
   });
 
   it("authors the missing AWS env-delete provider when its dispatcher is present", async () => {
     const path = ".github/workflows/delete-environment-aws.yml";
-    h.committed.main = await expectedFilesFor("dev", "aws", includeAws);
+    h.committed.main = await expectedFilesFor("dev", "aws");
     delete h.committed.main[path];
 
-    const res = await syncRepoWorkflows(
-      "acme/app",
-      [{ name: "dev", provider: "aws" }],
-      { includeAws }
-    );
+    const res = await syncRepoWorkflows("acme/app", [
+      { name: "dev", provider: "aws" }
+    ]);
 
     expect(res.created).toEqual([path]);
-    const expected = await generateDeleteWorkflow("dev", { includeAws });
+    const expected = await generateDeleteWorkflow("dev");
     expect(h.commits.find((c) => c.path === path)?.content).toBe(
       expected["delete-environment-aws.yml"]
     );
   });
 
   it("authors a missing deploy AWS provider when its dispatcher is on the branch", async () => {
-    h.committed.main = await expectedFilesFor("dev", "aws", includeAws);
+    h.committed.main = await expectedFilesFor("dev", "aws");
     delete h.committed.main[".github/workflows/run-rad-commands-aws.yml"];
 
-    const res = await syncRepoWorkflows(
-      "acme/app",
-      [{ name: "dev", provider: "aws" }],
-      { includeAws }
-    );
+    const res = await syncRepoWorkflows("acme/app", [
+      { name: "dev", provider: "aws" }
+    ]);
 
     expect(res.created).toEqual([".github/workflows/run-rad-commands-aws.yml"]);
   });
@@ -1359,14 +1320,10 @@ describe("with the AWS switch on", () => {
   ])(
     "commits the AWS provider before updating the Azure-only %s it now references",
     async (dispatcher, provider) => {
-      // An Azure-only repository from before the switch: its dispatchers have
-      // no AWS job and no AWS provider is committed.
-      h.committed.main = await expectedFilesFor("dev", "azure");
-      const res = await syncRepoWorkflows(
-        "acme/app",
-        [{ name: "dev", provider: "azure" }],
-        { includeAws }
-      );
+      h.committed.main = await azureOnlyFilesFor("dev");
+      const res = await syncRepoWorkflows("acme/app", [
+        { name: "dev", provider: "azure" }
+      ]);
 
       const order = h.commits.map((commit) => commit.path);
       expect(res.created).toContain(`.github/workflows/${provider}`);
@@ -1378,14 +1335,12 @@ describe("with the AWS switch on", () => {
   );
 
   it("leaves a dispatcher unchanged and reports it when its AWS provider cannot be committed", async () => {
-    h.committed.main = await expectedFilesFor("dev", "azure");
+    h.committed.main = await azureOnlyFilesFor("dev");
     h.failCommits = true;
 
-    const res = await syncRepoWorkflows(
-      "acme/app",
-      [{ name: "dev", provider: "azure" }],
-      { includeAws }
-    );
+    const res = await syncRepoWorkflows("acme/app", [
+      { name: "dev", provider: "azure" }
+    ]);
 
     expect(h.commits).toEqual([]);
     expect(res.failed.map((failure) => failure.path).sort()).toEqual([
@@ -1399,12 +1354,12 @@ describe("with the AWS switch on", () => {
   });
 
   it("checks a provider outside an `only` pass before writing its dispatcher", async () => {
-    h.committed.main = await expectedFilesFor("dev", "azure");
+    h.committed.main = await azureOnlyFilesFor("dev");
 
     const res = await syncRepoWorkflows(
       "acme/app",
       [{ name: "dev", provider: "azure" }],
-      { includeAws, only: ["run-rad-commands.yml"] }
+      { only: ["run-rad-commands.yml"] }
     );
 
     expect(h.commits).toEqual([]);
@@ -1413,67 +1368,45 @@ describe("with the AWS switch on", () => {
     ]);
 
     h.committed.main[".github/workflows/run-rad-commands-aws.yml"] = (
-      await generateDeployWorkflow("dev", ".radius/app.bicep", { includeAws })
+      await generateDeployWorkflow("dev", ".radius/app.bicep")
     )["run-rad-commands-aws.yml"];
     const ready = await syncRepoWorkflows(
       "acme/app",
       [{ name: "dev", provider: "azure" }],
-      { includeAws, only: ["run-rad-commands.yml"] }
+      { only: ["run-rad-commands.yml"] }
     );
     expect(ready.updated).toEqual([".github/workflows/run-rad-commands.yml"]);
-  });
-
-  it("never commits AWS workflows while the switch is off", async () => {
-    h.committed.main = await expectedFilesFor("dev", "azure");
-
-    const res = await syncRepoWorkflows(
-      "acme/app",
-      [{ name: "dev", provider: "azure" }],
-      { create: true }
-    );
-
-    expect(res.created).toEqual([]);
-    expect(
-      Object.keys(h.committed.main).filter((path) => path.includes("aws"))
-    ).toEqual([]);
   });
 });
 
 describe("publishing deploy workflows to a working branch", () => {
-  it.each([false, true])(
-    "reads back the selected branch's input contract without writing (AWS %s)",
-    async (includeAws) => {
-      for (const file of deployWorkflowFiles(includeAws)) {
-        h.upstream[file] = readFileSync(
-          new URL(`../../../.github/extension/${file}`, import.meta.url),
-          "utf8"
-        );
-      }
-      const generated = await generateDeployWorkflow(
-        "dev",
-        ".radius/app.bicep",
-        { includeAws }
+  it("reads back the selected branch's input contract without writing", async () => {
+    for (const file of deployWorkflowFiles()) {
+      h.upstream[file] = readFileSync(
+        new URL(`../../../.github/extension/${file}`, import.meta.url),
+        "utf8"
       );
-      h.committed.topic = Object.fromEntries(
-        Object.entries(generated).map(([file, source]) => [
-          `.github/workflows/${file}`,
-          source
-        ])
-      );
-      await expect(
-        verifyDeploymentWorkflowInputs(includeAws, "owner/app", "topic")
-      ).resolves.toBeUndefined();
-      const path = ".github/workflows/run-rad-commands.yml";
-      h.committed.topic[path] = h.committed.topic[path].replace(
-        "app_file:",
-        "legacy_input:"
-      );
-      await expect(
-        verifyDeploymentWorkflowInputs(includeAws, "owner/app", "topic")
-      ).rejects.toThrow();
-      expect(h.commits).toEqual([]);
     }
-  );
+    const generated = await generateDeployWorkflow("dev", ".radius/app.bicep");
+    h.committed.topic = Object.fromEntries(
+      Object.entries(generated).map(([file, source]) => [
+        `.github/workflows/${file}`,
+        source
+      ])
+    );
+    await expect(
+      verifyDeploymentWorkflowInputs("owner/app", "topic")
+    ).resolves.toBeUndefined();
+    const path = ".github/workflows/run-rad-commands.yml";
+    h.committed.topic[path] = h.committed.topic[path].replace(
+      "app_file:",
+      "legacy_input:"
+    );
+    await expect(
+      verifyDeploymentWorkflowInputs("owner/app", "topic")
+    ).rejects.toThrow();
+    expect(h.commits).toEqual([]);
+  });
   beforeEach(() => {
     h.committed = {};
     h.commits = [];
@@ -1483,55 +1416,43 @@ describe("publishing deploy workflows to a working branch", () => {
     expireTemplateCache();
   });
 
-  it.each([
-    [
-      true,
-      [
-        "run-rad-commands.yml",
-        "run-rad-commands-azure.yml",
-        "run-rad-commands-aws.yml"
-      ]
-    ],
-    [false, ["run-rad-commands.yml", "run-rad-commands-azure.yml"]]
-  ])(
-    "commits every workflow the dispatch needs (AWS switch on: %s)",
-    async (includeAws, expected) => {
-      const written: string[] = [];
-      const log = vi.fn();
+  it("commits every workflow the dispatch needs", async () => {
+    const expected = [
+      "run-rad-commands.yml",
+      "run-rad-commands-azure.yml",
+      "run-rad-commands-aws.yml"
+    ];
+    const written: string[] = [];
+    const log = vi.fn();
 
-      await ensureDeployWorkflowsOnBranch(
-        includeAws,
-        "octo/shop",
-        "feature/x",
-        "dev",
-        log,
-        (file) => written.push(file)
-      );
+    await ensureDeployWorkflowsOnBranch(
+      "octo/shop",
+      "feature/x",
+      "dev",
+      log,
+      (file) => written.push(file)
+    );
 
-      expect(written).toEqual(expected);
-      expect(h.commits.map(({ branch }) => branch)).toEqual(
-        expected.map(() => "feature/x")
-      );
-      expect(h.commits[0]?.message).toBe(
-        "Add Radius deploy workflow (run-rad-commands.yml) to feature/x for worktree-consistent deploy"
-      );
-      expect(
-        h.committed["feature/x"]?.[".github/workflows/run-rad-commands.yml"]
-      ).toContain(
-        includeAws ? "run-rad-commands-aws.yml" : "run-rad-commands-azure.yml"
-      );
-      expect(
-        /^ {2}aws:/m.test(
-          h.committed["feature/x"]?.[
-            ".github/workflows/run-rad-commands.yml"
-          ] ?? ""
-        )
-      ).toBe(includeAws);
-      expect(log).toHaveBeenCalledWith(
-        `Publishing deploy workflow(s) to branch "feature/x": ${expected.join(", ")}`
-      );
-    }
-  );
+    expect(written).toEqual(expected);
+    expect(h.commits.map(({ branch }) => branch)).toEqual(
+      expected.map(() => "feature/x")
+    );
+    expect(h.commits[0]?.message).toBe(
+      "Add Radius deploy workflow (run-rad-commands.yml) to feature/x for worktree-consistent deploy"
+    );
+    expect(
+      h.committed["feature/x"]?.[".github/workflows/run-rad-commands.yml"]
+    ).toContain("run-rad-commands-aws.yml");
+    expect(
+      /^ {2}aws:/m.test(
+        h.committed["feature/x"]?.[".github/workflows/run-rad-commands.yml"] ??
+          ""
+      )
+    ).toBe(true);
+    expect(log).toHaveBeenCalledWith(
+      `Publishing deploy workflow(s) to branch "feature/x": ${expected.join(", ")}`
+    );
+  });
 
   it("adds only the AWS provider workflow to a branch that has the others", async () => {
     h.committed["feature/x"] = {
@@ -1541,7 +1462,6 @@ describe("publishing deploy workflows to a working branch", () => {
     const written: string[] = [];
 
     await ensureDeployWorkflowsOnBranch(
-      true,
       "octo/shop",
       "feature/x",
       "dev",
@@ -1557,7 +1477,7 @@ describe("publishing deploy workflows to a working branch", () => {
 
   it("leaves a branch that already has every workflow alone", async () => {
     h.committed["feature/x"] = Object.fromEntries(
-      deployWorkflowFiles(true).map((file) => [
+      deployWorkflowFiles().map((file) => [
         `.github/workflows/${file}`,
         "existing"
       ])
@@ -1565,7 +1485,6 @@ describe("publishing deploy workflows to a working branch", () => {
     const log = vi.fn();
 
     await ensureDeployWorkflowsOnBranch(
-      true,
       "octo/shop",
       "feature/x",
       "dev",
@@ -1584,7 +1503,6 @@ describe("publishing deploy workflows to a working branch", () => {
     "does nothing without a repository and branch (%j, %j)",
     async (repo, branch) => {
       await ensureDeployWorkflowsOnBranch(
-        true,
         repo,
         branch,
         "dev",
@@ -1602,7 +1520,6 @@ describe("publishing deploy workflows to a working branch", () => {
     const written: string[] = [];
 
     await ensureDeployWorkflowsOnBranch(
-      false,
       "octo/shop",
       "feature/x",
       "dev",

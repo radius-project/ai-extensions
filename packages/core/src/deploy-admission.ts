@@ -30,7 +30,6 @@ export function resolveDeploymentTarget(
     /** Prior explicit request intent, never an automatically selected filename. */
     previousAppFile?: string;
     workspace?: DeploymentWorkspace;
-    awsEnabled: boolean;
     normalizeAppFile(path: string): string;
   }
 ): { target: DeploymentTarget } | { error: string; status: 400 | 409 } {
@@ -73,13 +72,10 @@ export function resolveDeploymentTarget(
       status: 400,
       error: "A valid repo (owner/repo) and environment are required."
     };
-  if (
-    target.provider !== "azure" &&
-    (target.provider !== "aws" || !options.awsEnabled)
-  )
+  if (target.provider !== "azure" && target.provider !== "aws")
     return {
       status: 400,
-      error: "The requested deployment provider is not enabled."
+      error: "The requested deployment provider is not supported."
     };
   target.appFile = options.normalizeAppFile(target.appFile);
   if (input.attemptId && prior) {

@@ -1816,11 +1816,9 @@ describe("environment deletion session reporting coordinator", () => {
         log
       },
       {
-        awsEnabled: false,
         executionOwner,
         createExecution: ({ scope, runDeletion }) =>
           createEnvironmentOperationExecution({
-            awsEnabled: false,
             awsEnvironmentAccess: {
               setup: unexpectedSetup,
               release: unexpectedSetup,

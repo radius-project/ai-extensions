@@ -16,7 +16,6 @@ export function createTestCanvasServerRuntime(
     ProductionCanvasServerRuntimeOptions,
     | "environment"
     | "accountContext"
-    | "awsEnabled"
     | "deploymentRuntime"
     | "applicationDeleteRecovery"
     | "reserveDeploymentMutation"
@@ -26,7 +25,6 @@ export function createTestCanvasServerRuntime(
         ProductionCanvasServerRuntimeOptions,
         | "environment"
         | "accountContext"
-        | "awsEnabled"
         | "deploymentRuntime"
         | "applicationDeleteRecovery"
         | "reserveDeploymentMutation"
@@ -44,7 +42,6 @@ export function createTestCanvasServerRuntime(
     createProductionEnvironmentBinding({
       ...options,
       accountContext,
-      awsEnabled: options.awsEnabled ?? false,
       invalidateEnvironmentListing: invalidateEnvironmentListCache,
       get environmentOperationRunner() {
         return options.environmentOperationRunner;
@@ -53,8 +50,6 @@ export function createTestCanvasServerRuntime(
   return {
     ...createProductionCanvasServerRuntime({
       ...options,
-      // Tests see what users see unless they turn the AWS switch on.
-      awsEnabled: options.awsEnabled ?? false,
       deploymentRuntime:
         options.deploymentRuntime ??
         createTestDeploymentRuntime({ reserveMutation }),

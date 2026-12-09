@@ -10,13 +10,13 @@ describe("credentialFormMarkup", () => {
   // <label for=...>, which left the whole credential form unnamed to assistive
   // technology. Assert the empty set so the next relocation cannot repeat it.
   it("gives every control in the credential form a programmatic name", () => {
-    const html = credentialFormMarkup(false);
+    const html = credentialFormMarkup();
     expect(unlabelledTextInputIds(html)).toEqual([]);
     expect(unlabelledSelectIds(html)).toEqual([]);
   });
 
   it("renders a single relocatable card", () => {
-    const html = credentialFormMarkup(false).trim();
+    const html = credentialFormMarkup().trim();
     expect(html.startsWith('<div class="rad-card" id="cred-form-card">')).toBe(
       true
     );
@@ -24,7 +24,7 @@ describe("credentialFormMarkup", () => {
   });
 
   it("names the fields the credential client script addresses by id", () => {
-    const html = credentialFormMarkup(false);
+    const html = credentialFormMarkup();
     for (const id of [
       "cred-form-title",
       "cred-name-input",
@@ -39,7 +39,7 @@ describe("credentialFormMarkup", () => {
   });
 
   it("leaves the deploy role out of the AWS profile", () => {
-    const html = credentialFormMarkup(false);
+    const html = credentialFormMarkup();
     expect(html).not.toContain('id="aws-role-arn"');
     expect(html).not.toContain("Role ARN");
     expect(html).toContain(
@@ -47,16 +47,8 @@ describe("credentialFormMarkup", () => {
     );
   });
 
-  it("keeps AWS coming soon while the AWS switch is off", () => {
-    const html = credentialFormMarkup(false);
-    expect(html).toContain(
-      '<option value="aws" disabled>AWS (coming soon)</option>'
-    );
-    expect(html).not.toContain('<option value="aws">AWS</option>');
-  });
-
-  it("offers AWS as an enabled provider alongside Azure with the AWS switch on", () => {
-    const html = credentialFormMarkup(true);
+  it("offers AWS as an enabled provider alongside Azure", () => {
+    const html = credentialFormMarkup();
     expect(html).toContain('<option value="aws">AWS</option>');
     expect(html).not.toContain("coming soon");
     expect(html).toContain('<div id="cred-panel-azure" class="rad-section">');
@@ -68,7 +60,7 @@ describe("credentialFormMarkup", () => {
   });
 
   it("holds the GitHub Packages gate and the verification result", () => {
-    const html = credentialFormMarkup(false);
+    const html = credentialFormMarkup();
     expect(html).toContain('id="cred-ghcr-section"');
     expect(html).toContain('id="cred-ghcr-command-row"');
     expect(html).toContain('id="cred-verify-action"');
@@ -78,19 +70,17 @@ describe("credentialFormMarkup", () => {
   });
 
   it("keeps saving disabled until the client enables it", () => {
-    expect(credentialFormMarkup(false)).toMatch(
-      /id="save-cred-btn"[^>]*disabled/
-    );
+    expect(credentialFormMarkup()).toMatch(/id="save-cred-btn"[^>]*disabled/);
   });
 
   it("declares every element id exactly once so the node can be relocated", () => {
-    const ids = [...credentialFormMarkup(false).matchAll(/id="([^"]+)"/g)].map(
+    const ids = [...credentialFormMarkup().matchAll(/id="([^"]+)"/g)].map(
       (match) => match[1]
     );
     expect(new Set(ids).size).toBe(ids.length);
   });
 
   it("is markup only, with no interpolation", () => {
-    expect(credentialFormMarkup(false)).not.toContain("${");
+    expect(credentialFormMarkup()).not.toContain("${");
   });
 });

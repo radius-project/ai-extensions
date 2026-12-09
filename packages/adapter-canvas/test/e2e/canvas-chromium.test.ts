@@ -902,14 +902,11 @@ async function workflowTemplateCommands(): Promise<FakeCliCommand[]> {
 // Requires the workflow templates in the active scenario, because the
 // production generators fetch them through the fake `gh`.
 async function existingWorkflowCommands(
-  provider: "azure" | "aws",
-  includeAws: boolean
+  provider: "azure" | "aws"
 ): Promise<FakeCliCommand[]> {
   const workflows = {
-    ...(await generateDeployWorkflow(RETRY_ENVIRONMENT, ".radius/app.bicep", {
-      includeAws
-    })),
-    ...(await generateDeleteWorkflow(RETRY_ENVIRONMENT, { includeAws })),
+    ...(await generateDeployWorkflow(RETRY_ENVIRONMENT, ".radius/app.bicep")),
+    ...(await generateDeleteWorkflow(RETRY_ENVIRONMENT)),
     "radius-verify-credentials.yml": await generateVerifyWorkflow(
       RETRY_ENVIRONMENT,
       provider
@@ -6226,8 +6223,8 @@ test.describe("Radius Canvas in Chromium", () => {
     const awsOption = page
       .getByLabel("Provider")
       .locator('option[value="aws"]');
-    await expect(awsOption).toBeDisabled();
-    await expect(awsOption).toHaveText("AWS (coming soon)");
+    await expect(awsOption).toBeEnabled();
+    await expect(awsOption).toHaveText("AWS");
     await page.getByRole("button", { name: "Verify Credentials" }).click();
 
     await expect(page.locator("#cred-verify-status")).toContainText(
@@ -6243,9 +6240,7 @@ test.describe("Radius Canvas in Chromium", () => {
     ).toBe(false);
   });
 
-  test.describe("with the AWS developer switch on", () => {
-    test.use({ awsEnabled: true });
-
+  test.describe("AWS environments", () => {
     const AWS_ACCOUNT = "123456789012";
     const PICKED_ROLE_ARN = `arn:aws:iam::${AWS_ACCOUNT}:role/platform-deploy`;
     const AWS_PROFILE = "fixture-aws";
@@ -7881,7 +7876,7 @@ test.describe("Radius Canvas in Chromium", () => {
           ])
         );
         scenario.commands.push(
-          ...(await existingWorkflowCommands("aws", true)),
+          ...(await existingWorkflowCommands("aws")),
           ghCommand(
             [
               "api",
@@ -9035,7 +9030,7 @@ test.describe("Radius Canvas in Chromium", () => {
         ])
       );
       scenario.commands.push(
-        ...(await existingWorkflowCommands("azure", false)),
+        ...(await existingWorkflowCommands("azure")),
         ghCommand(
           [
             "api",

@@ -136,7 +136,6 @@ function deps(
     throw new Error(`unexpected call: ${name}`);
   };
   const base: EnvironmentsDependencies = {
-    awsEnabled: false,
     errorMessage: (error) =>
       error instanceof Error ? error.message : String(error),
     // Deliberately distinct from identity so a route that forgets to redact a
@@ -918,8 +917,7 @@ describe("environments — delete-environment refusal ladder", () => {
         startOperation,
         persistOperations: () => Promise.resolve(),
         toClientView: () => ({ operationId: "op-del-aws" }),
-        scheduleEnvironmentOperation,
-        awsEnabled: true
+        scheduleEnvironmentOperation
       })
     );
     expect(buildDeleteStages).toHaveBeenCalledWith({
@@ -983,8 +981,7 @@ describe("environments — delete-environment refusal ladder", () => {
         startOperation: () => ({ ok: true as const, operation: op }),
         persistOperations: () => Promise.resolve(),
         toClientView: () => ({ operationId: "op-del-aws-2" }),
-        scheduleEnvironmentOperation: () => true,
-        awsEnabled: true
+        scheduleEnvironmentOperation: () => true
       })
     );
     expect(recording.status).toBe(202);
@@ -996,49 +993,9 @@ describe("environments — delete-environment refusal ladder", () => {
     });
   });
 
-  it("400s with provider-unsupported guidance for an AWS environment while the AWS switch is off", async () => {
-    const createOperation = vi.fn();
-    const startOperation = vi.fn();
-    const { recording, ctx } = context(
-      "POST",
-      "/api/delete-environment",
-      JSON.stringify({ repo: "o/r", environment: "dev" })
-    );
-    await handleDeleteEnvironment(
-      ctx,
-      deps({
-        readInstanceEntry: () => entryWith(),
-        resolveRepoAppName: () => Promise.resolve("app"),
-        resolveEnvDeployment: () => Promise.resolve(null),
-        discoverEnvironmentTarget: () =>
-          Promise.resolve({
-            provider: "aws",
-            clientId: "",
-            tenantId: "",
-            repoId: 7,
-            roleArn: "arn:aws:iam::123456789012:role/radius-deploy-o-r"
-          }),
-        createOperation,
-        startOperation
-      })
-    );
-    expect(recording.status).toBe(400);
-    expect(JSON.parse(recording.body)).toEqual({
-      error:
-        'Deleting AWS environments isn\'t supported yet. "dev" was not deleted. Remove its resources in AWS and delete the GitHub environment manually.',
-      code: "provider-unsupported"
-    });
-    expect(createOperation).not.toHaveBeenCalled();
-    expect(startOperation).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["gcp", false, "Azure-backed"],
-    ["", false, "Azure-backed"],
-    ["gcp", true, "Azure- and AWS-backed"]
-  ])(
-    "400s with provider-unsupported guidance for the %j provider (AWS switch %s)",
-    async (provider, awsEnabled, supported) => {
+  it.each(["gcp", ""])(
+    "400s with provider-unsupported guidance for the %j provider",
+    async (provider) => {
       const createOperation = vi.fn();
       const startOperation = vi.fn();
       const { recording, ctx } = context(
@@ -1060,13 +1017,12 @@ describe("environments — delete-environment refusal ladder", () => {
               repoId: 7
             }),
           createOperation,
-          startOperation,
-          awsEnabled
+          startOperation
         })
       );
       expect(recording.status).toBe(400);
       expect(JSON.parse(recording.body)).toEqual({
-        error: `Deleting this environment isn't supported: Radius can only delete ${supported} environments today. "dev" was not deleted.`,
+        error: `Deleting this environment isn't supported: Radius can only delete Azure- and AWS-backed environments today. "dev" was not deleted.`,
         code: "provider-unsupported"
       });
       // Nothing was started: no operation is created for an unsupported provider.

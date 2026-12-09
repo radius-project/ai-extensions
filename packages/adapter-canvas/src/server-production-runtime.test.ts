@@ -70,7 +70,6 @@ function runtime(
   return createTestCanvasServerRuntime({
     ...createTestMutationClaims(),
     deploymentRuntime: createTestDeploymentRuntime(),
-    awsEnabled: false,
     executionOwner: createEnvironmentExecutionOwner(),
     accountContext: accountContext(),
     environmentDeletionPorts: deletionPorts,
@@ -118,7 +117,6 @@ describe("production canvas server runtime", () => {
     const options = {
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
-      awsEnabled: false,
       invalidateEnvironmentListing: () => {},
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: accountContext()
@@ -483,7 +481,6 @@ describe("production canvas server runtime", () => {
     const server = createTestCanvasServerRuntime({
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
-      awsEnabled: false,
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: accountContext(),
       environmentOperationRunner: runner,
@@ -592,7 +589,6 @@ describe("production canvas server runtime", () => {
     const server = createTestCanvasServerRuntime({
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
-      awsEnabled: false,
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: accountContext(),
       environmentOperationRunner: runner,
@@ -703,7 +699,6 @@ describe("production canvas server runtime", () => {
     const server = createTestCanvasServerRuntime({
       ...createTestMutationClaims(),
       deploymentRuntime: createTestDeploymentRuntime(),
-      awsEnabled: false,
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: accountContext(),
       environmentOperationRunner: runner,

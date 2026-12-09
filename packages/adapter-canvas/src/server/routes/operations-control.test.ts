@@ -220,7 +220,6 @@ function dependencies(
     invalidateEnvironmentListing: (repo) => {
       journal.invalidatedListings.push(repo);
     },
-    awsEnabled: true,
     removeAwsDeployIdentityLock: () => {
       throw new Error("removeAwsDeployIdentityLock not stubbed");
     }
@@ -1721,24 +1720,6 @@ describe("POST /api/operations/{id}/exit", () => {
       );
     });
 
-    it("keeps the lock and runs no AWS command while AWS is turned off", async () => {
-      const op = holdingLock(reusedOnlyFailure());
-      const remove = vi.fn();
-
-      const out = await drive(handleExitOperation, op, "exit", {
-        awsEnabled: false,
-        removeAwsDeployIdentityLock: remove
-      });
-
-      expect(out.recording.status).toBe(200);
-      expect(out.payload()).toMatchObject({ code: "setup-exited" });
-      expect(remove).not.toHaveBeenCalled();
-      expect(recordedLock(op)).toEqual(LOCK);
-      expect(labels(op).at(-1)).toMatch(
-        /^AWS environments are turned off, so Radius did not release the lock this setup holds on IAM role radius-deploy-contoso-store\. /
-      );
-    });
-
     it("keeps the lock when the exit cannot be saved", async () => {
       const op = holdingLock(reusedOnlyFailure());
       const remove = vi.fn();
@@ -1795,24 +1776,6 @@ describe("POST /api/operations/{id}/exit", () => {
         code: "operation-exit-lock-persist-failed",
         message: "disk full"
       });
-    });
-
-    it("says in a refusal's view that the lock stays while AWS is turned off", async () => {
-      const op = holdingLock(reusedOnlyFailure());
-
-      const out = await drive(handleContinueOperation, op, "continue", {
-        awsEnabled: false
-      });
-
-      expect(out.recording.status).toBe(409);
-      const exit = out
-        .payload()
-        .operation.actions.find(
-          (action: { id: string }) => action.id === "exit-setup"
-        );
-      expect(exit.description).toContain(
-        "The lock it holds on the deploy identity stays, because AWS environments are turned off."
-      );
     });
 
     it("leaves the release to the disposal pass when there is more to remove", async () => {
@@ -2424,24 +2387,6 @@ describe("handleRemoveAwsLock", () => {
       expect(out.journal.persistCalls).toBe(0);
     }
   );
-
-  it("refuses to remove a lock while AWS is switched off", async () => {
-    const op = waiting();
-    const out = await drive(
-      handleRemoveAwsLock,
-      op,
-      "aws-lock/remove?policyId=LOCK0",
-      { awsEnabled: false }
-    );
-    expect(out.recording.status).toBe(400);
-    expect(out.payload()).toMatchObject({
-      code: "provider-unsupported",
-      error:
-        "AWS environments aren't supported yet, so Radius removed no AWS lock."
-    });
-    expect(op).toMatchObject({ context: { awsLockWait: { removable: true } } });
-    expect(out.journal.persistCalls).toBe(0);
-  });
 
   it("says when the lock was already gone", async () => {
     const out = await drive(

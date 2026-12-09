@@ -129,7 +129,6 @@ function coordinator(
       }
     },
     {
-      awsEnabled: false,
       executionOwner: owner,
       operationControl,
       servers: new Map(),
@@ -137,7 +136,6 @@ function coordinator(
         createEnvironmentOperationExecution({
           ...input,
           awsEnvironmentAccess,
-          awsEnabled: false,
           executionOwner: owner,
           accountContext,
           setupServices,
@@ -552,7 +550,6 @@ describe("production coordinator scheduling scopes", () => {
       invalidateEnvironmentListing: () => {
         throw new Error("Unexpected invalidation");
       },
-      awsEnabled: true,
       removeAwsDeployIdentityLock: unavailable
     });
     const pending = service({
@@ -2491,7 +2488,6 @@ describe("production coordinator scheduling scopes", () => {
         invalidateEnvironmentListing: () => {
           throw new Error("Unexpected invalidation");
         },
-        awsEnabled: true,
         removeAwsDeployIdentityLock: unavailable
       });
       const report = vi.spyOn(operations, "report");

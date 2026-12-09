@@ -8,7 +8,7 @@ import {
 } from "./deployment-workflows.js";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
 
-function fixture(includeAws = false) {
+function fixture() {
   const files = new Map<string, string>();
   const ports = {
     readRepositoryFile: vi.fn<DeploymentWorkflowPorts["readRepositoryFile"]>(
@@ -46,7 +46,7 @@ function fixture(includeAws = false) {
   return {
     files,
     ports,
-    workflows: createDeploymentWorkflows(includeAws, ports)
+    workflows: createDeploymentWorkflows(ports)
   };
 }
 
@@ -215,7 +215,7 @@ describe("deployment workflow production bindings", () => {
   )(
     "gives upgrade guidance for $shape $input on $kind",
     async ({ kind, input, value }) => {
-      const h = fixture(kind === "aws");
+      const h = fixture();
       await h.workflows.ensureCurrent(
         "owner/app",
         "dev",
@@ -285,58 +285,53 @@ describe("deployment workflow production bindings", () => {
     }
   );
 
-  it.each([false, true])(
-    "verifies the real generated templates after competing environment synchronization (AWS %s)",
-    async (aws) => {
-      const h = fixture(aws);
-      h.ports.readRepositoryFile.mockImplementation(async (_repo, path) => ({
-        content: await readFile(
-          new URL(`../../../${path}`, import.meta.url),
-          "utf8"
+  it("verifies the real generated templates after competing environment synchronization", async () => {
+    const h = fixture();
+    h.ports.readRepositoryFile.mockImplementation(async (_repo, path) => ({
+      content: await readFile(
+        new URL(`../../../${path}`, import.meta.url),
+        "utf8"
+      )
+    }));
+    await Promise.all(
+      ["dev", "prod"].map((environment) =>
+        h.workflows.ensureCurrent(
+          "owner/app",
+          environment,
+          "azure",
+          h.workflows.files,
+          "topic"
         )
-      }));
-      await Promise.all(
-        ["dev", "prod"].map((environment) =>
-          h.workflows.ensureCurrent(
-            "owner/app",
-            environment,
-            "azure",
-            h.workflows.files,
-            "topic"
-          )
-        )
-      );
-      await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic")
-      ).resolves.toBeUndefined();
-      for (const file of h.workflows.files) {
-        const source = h.files.get(`topic:.github/workflows/${file}`);
-        if (!source) throw new Error(`Missing generated workflow: ${file}`);
-        const workflow: unknown = parse(source);
-        const trigger =
-          file === DEPLOY_DISPATCHER_FILE ? "workflow_dispatch" : (
-            "workflow_call"
-          );
-        expect(workflow).toMatchObject({
-          on: {
-            [trigger]: {
-              inputs: {
-                app_file: {
-                  type: "string",
-                  required: false,
-                  default: ""
-                }
+      )
+    );
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic")
+    ).resolves.toBeUndefined();
+    for (const file of h.workflows.files) {
+      const source = h.files.get(`topic:.github/workflows/${file}`);
+      if (!source) throw new Error(`Missing generated workflow: ${file}`);
+      const workflow: unknown = parse(source);
+      const trigger =
+        file === DEPLOY_DISPATCHER_FILE ? "workflow_dispatch" : "workflow_call";
+      expect(workflow).toMatchObject({
+        on: {
+          [trigger]: {
+            inputs: {
+              app_file: {
+                type: "string",
+                required: false,
+                default: ""
               }
             }
           }
+        }
+      });
+      if (file !== DEPLOY_DISPATCHER_FILE)
+        expect(workflow).toMatchObject({
+          env: { APP_FILE: "${{ inputs.app_file || '.radius/app.bicep' }}" }
         });
-        if (file !== DEPLOY_DISPATCHER_FILE)
-          expect(workflow).toMatchObject({
-            env: { APP_FILE: "${{ inputs.app_file || '.radius/app.bicep' }}" }
-          });
-      }
     }
-  );
+  });
 
   it.each([true, false])(
     "requires readback capability when workflow writes are declined (existing capability %s)",
@@ -370,25 +365,22 @@ describe("deployment workflow production bindings", () => {
     }
   );
 
-  it.each([false, true])(
-    "verifies every enabled provider on the selected branch (AWS %s)",
-    async (aws) => {
-      const h = fixture(aws);
-      await h.workflows.ensureCurrent(
-        "owner/app",
-        "dev",
-        "azure",
-        h.workflows.files,
-        "topic"
-      );
-      await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic")
-      ).resolves.toBeUndefined();
-      h.ports.commitFile.mockClear();
-      await h.workflows.verifyAppFileInput("owner/app", "topic");
-      expect(h.ports.commitFile).not.toHaveBeenCalled();
-    }
-  );
+  it("verifies every provider on the selected branch", async () => {
+    const h = fixture();
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic")
+    ).resolves.toBeUndefined();
+    h.ports.commitFile.mockClear();
+    await h.workflows.verifyAppFileInput("owner/app", "topic");
+    expect(h.ports.commitFile).not.toHaveBeenCalled();
+  });
 
   it.each([
     ["missing", "provider"],
@@ -558,18 +550,24 @@ describe("deployment workflow production bindings", () => {
       workflows.files,
       "topic"
     );
-    expect(result.created).toHaveLength(2);
+    expect(result.created).toHaveLength(3);
     expect(result.updated).toEqual([]);
     expect(result.failed).toEqual([]);
     expect(
       ports.commitFile.mock.calls.map((call) => [call[1], call[3]])
     ).toEqual([
       [`.github/workflows/${workflows.files[1]}`, "main"],
+      [`.github/workflows/${workflows.files[2]}`, "main"],
       [`.github/workflows/${workflows.files[0]}`, "main"],
       [`.github/workflows/${workflows.files[1]}`, "topic"],
+      [`.github/workflows/${workflows.files[2]}`, "topic"],
       [`.github/workflows/${workflows.files[0]}`, "topic"]
     ]);
-    expect(ports.environmentProvider).not.toHaveBeenCalled();
+    // The stored provider decides whether AWS readback applies; Azure skips it.
+    expect(ports.environmentProvider).toHaveBeenCalledExactlyOnceWith(
+      "owner/app",
+      "dev"
+    );
     expect(ports.reportDiagnostic).toHaveBeenCalledWith(
       expect.stringContaining("before dispatch")
     );
@@ -586,8 +584,8 @@ describe("deployment workflow production bindings", () => {
       workflows.files,
       "main"
     );
-    expect(result.updated).toHaveLength(2);
-    expect(ports.commitFile).toHaveBeenCalledTimes(2);
+    expect(result.updated).toHaveLength(3);
+    expect(ports.commitFile).toHaveBeenCalledTimes(3);
   });
 
   it("honors the workflow allowlist without generating unrelated workflow families", async () => {
@@ -597,7 +595,7 @@ describe("deployment workflow production bindings", () => {
     ]);
     expect(result.created).toEqual([`.github/workflows/${workflows.files[1]}`]);
     expect(ports.commitFile).toHaveBeenCalledTimes(1);
-    expect(ports.readRepositoryFile).toHaveBeenCalledTimes(2);
+    expect(ports.readRepositoryFile).toHaveBeenCalledTimes(3);
   });
 
   it("includes concurrently created files in registration waits", async () => {
@@ -612,7 +610,7 @@ describe("deployment workflow production bindings", () => {
           workflows.files
         )
       ).created
-    ).toHaveLength(2);
+    ).toHaveLength(3);
   });
 
   it("retains per-branch refusal details without treating Azure best-effort sync as a dispatch failure", async () => {
@@ -624,7 +622,7 @@ describe("deployment workflow production bindings", () => {
       "azure",
       workflows.files
     );
-    expect(result.failed).toHaveLength(2);
+    expect(result.failed).toHaveLength(3);
     expect(result.created).toEqual([]);
   });
 
@@ -676,7 +674,7 @@ describe("deployment workflow production bindings", () => {
   );
 
   it("requires current AWS workflow readback on both selected branches", async () => {
-    const { ports, workflows } = fixture(true);
+    const { ports, workflows } = fixture();
     ports.environmentProvider.mockResolvedValue("aws");
     await workflows.ensureCurrent(
       "owner/app",
@@ -699,7 +697,7 @@ describe("deployment workflow production bindings", () => {
   });
 
   it("rejects stale AWS workflows even when publication claims success", async () => {
-    const { ports, workflows } = fixture(true);
+    const { ports, workflows } = fixture();
     ports.environmentProvider.mockResolvedValue("aws");
     ports.commitFile.mockResolvedValue(true);
     await expect(
@@ -708,7 +706,7 @@ describe("deployment workflow production bindings", () => {
   });
 
   it("uses the stored provider, not an editable request, when deciding AWS verification", async () => {
-    const { ports, workflows } = fixture(true);
+    const { ports, workflows } = fixture();
     await workflows.ensureCurrent("owner/app", "dev", "aws", workflows.files);
     expect(ports.environmentProvider).toHaveBeenCalledWith("owner/app", "dev");
     expect(ports.defaultBranch).toHaveBeenCalledTimes(1);

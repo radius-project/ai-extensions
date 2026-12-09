@@ -6,7 +6,6 @@ describe("Canvas deployment host composition", () => {
   it("constructs independent owners without opening a panel or issuing commands", async () => {
     const make = () =>
       createProductionDeploymentRuntime({
-        awsEnabled: false,
         reserveMutation: createTestMutationClaims().reserveDeploymentMutation
       });
     const first = make();

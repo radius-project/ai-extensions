@@ -26,11 +26,7 @@ afterEach(async () => {
   }
 });
 
-function harness(
-  abandonment = false,
-  graphBuild?: typeof buildGraphViaRad,
-  awsEnabled = false
-) {
+function harness(abandonment = false, graphBuild?: typeof buildGraphViaRad) {
   const modelSources = new Map<string, string | null | Error>();
   let trackedApplication = "another-app";
   let trackedRunId = 31;
@@ -42,7 +38,6 @@ function harness(
   let observation: WorkflowObservationScope | undefined;
   const resolveDeployment = vi.fn(async () => null);
   const deployment = createTestDeploymentRuntime({
-    awsEnabled,
     resolveDeployment,
     createExecution: (_invocation, _workspace, plannedGraph) => {
       observation = createWorkflowObservationScope(() => {
@@ -290,7 +285,7 @@ describe("shared deployment runtime through production Canvas HTTP", () => {
   });
 
   it("clears projected defaults before a new deployment after switching repositories", async () => {
-    const h = harness(false, undefined, true);
+    const h = harness();
     const entry = await h.server.getOrCreateServer("panel", "deploying");
     entry.state.contextRepo = target.repo;
     entry.state.plannedRepo = target.repo;

@@ -341,8 +341,7 @@ describe("direct deployment tools", () => {
 
   it.each([
     ["repo", "not-a-repository", "valid repo"],
-    ["provider", "aws", "not enabled"],
-    ["provider", "unknown", "not enabled"],
+    ["provider", "unknown", "not supported"],
     ["appFile", "../app.bicep", "Invalid deployment model"],
     ["appFile", "/app.bicep", "Invalid deployment model"],
     ["appFile", "models/my app.bicep", "Invalid deployment model"],

@@ -57,7 +57,6 @@ export const generateDeployWorkflow = createDeploymentTemplates({
   now: () => Date.now()
 });
 export function ensureDeployWorkflowsOnBranch(
-  includeAws: boolean,
   repo: string,
   branch: string,
   environment: string,
@@ -68,7 +67,7 @@ export function ensureDeployWorkflowsOnBranch(
     execute: cliExec,
     redactDiagnostic: redactGhCredentials
   });
-  return createDeploymentWorkflows(includeAws, {
+  return createDeploymentWorkflows({
     ...repository,
     commitFile: commitFileToRepo,
     readRepositoryFile: fetchFileFromRepoResult,
@@ -78,7 +77,6 @@ export function ensureDeployWorkflowsOnBranch(
 }
 
 export function verifyDeploymentWorkflowInputs(
-  includeAws: boolean,
   repo: string,
   branch: string
 ): Promise<void> {
@@ -86,7 +84,7 @@ export function verifyDeploymentWorkflowInputs(
     execute: cliExec,
     redactDiagnostic: redactGhCredentials
   });
-  return createDeploymentWorkflows(includeAws, {
+  return createDeploymentWorkflows({
     ...repository,
     readFile: fetchFileFromRepo,
     readRepositoryFile: fetchFileFromRepoResult,
@@ -100,9 +98,6 @@ export const LEGACY_DEPLOY_WORKFLOW_FILE = "radius-deploy.yml";
 
 export interface ProviderWorkflowOptions {
   fetchTemplate?(file: string, ref: string): Promise<string>;
-  // Commit the AWS provider workflows and keep the dispatchers' `aws:` jobs.
-  // Off unless the developer-only AWS switch is on.
-  includeAws?: boolean;
 }
 
 interface ManagedEnvironment {
@@ -373,8 +368,6 @@ ${indent}    echo "✅ GHCR accepted a non-mutating upload-session probe."`;
 /**
  * Generate the delete workflow files. Returns an object mapping bare workflow
  * filename -> YAML content; the caller commits each under `.github/workflows/`.
- * As with deploy, the AWS provider workflows are only committed, and the
- * dispatchers' `aws:` jobs only kept, while the AWS switch is on.
  *
  * Application and environment delete templates are all fetched from
  * radius-project/ai-extensions at DELETE_RADIUS_REF. This keeps one canonical
@@ -388,7 +381,7 @@ export async function generateDeleteWorkflow(
 ): Promise<Record<string, string>> {
   return renderDeleteWorkflowBundle(
     env,
-    options.includeAws ?? false,
+    true,
     sourceRevision,
     options.fetchTemplate ?? fetchRadiusTemplate
   );
@@ -399,15 +392,12 @@ export interface WorkflowTemplates {
   delete(environment: string): Promise<Record<string, string>>;
 }
 
-// The deploy and delete templates one runtime commits, with its AWS switch
-// bound in.
-export function workflowTemplates(includeAws: boolean): WorkflowTemplates {
-  return {
-    deploy: (environment, appFile) =>
-      generateDeployWorkflow(environment, appFile, { includeAws }),
-    delete: (environment) => generateDeleteWorkflow(environment, { includeAws })
-  };
-}
+// The deploy and delete templates one runtime commits.
+export const workflowTemplates: WorkflowTemplates = {
+  deploy: (environment, appFile) =>
+    generateDeployWorkflow(environment, appFile),
+  delete: (environment) => generateDeleteWorkflow(environment)
+};
 
 export function generatePortalUrl(
   resourceType: string,
@@ -536,8 +526,7 @@ export async function syncRepoWorkflows(
     try {
       const deploy = await generateDeployWorkflow(
         env.name,
-        ".radius/app.bicep",
-        { includeAws: opts.includeAws }
+        ".radius/app.bicep"
       );
       for (const [file, content] of Object.entries(deploy))
         add(wf(file), content, null);
@@ -545,9 +534,7 @@ export async function syncRepoWorkflows(
       log(`skipped deploy templates for "${env.name}": ${errorMessage(e)}`);
     }
     try {
-      const del = await generateDeleteWorkflow(env.name, {
-        includeAws: opts.includeAws
-      });
+      const del = await generateDeleteWorkflow(env.name);
       for (const [file, content] of Object.entries(del))
         add(wf(file), content, null);
     } catch (e) {
@@ -560,17 +547,10 @@ export async function syncRepoWorkflows(
   // branch, its providers are authored even in the background pass (a
   // `workflow_call`-only provider never runs on push, so that is safe), and a
   // dispatcher is only written once every provider it references is there.
-  const includeAws = opts.includeAws ?? false;
   const dispatcherProviders = new Map<string, string[]>([
-    [DEPLOY_DISPATCHER_FILE, deployWorkflowFiles(includeAws).slice(1)],
-    [
-      DELETE_APP_DISPATCHER_FILE,
-      deleteApplicationWorkflowFiles(includeAws).slice(1)
-    ],
-    [
-      DELETE_ENV_DISPATCHER_FILE,
-      deleteEnvironmentWorkflowFiles(includeAws).slice(1)
-    ]
+    [DEPLOY_DISPATCHER_FILE, deployWorkflowFiles().slice(1)],
+    [DELETE_APP_DISPATCHER_FILE, deleteApplicationWorkflowFiles(true).slice(1)],
+    [DELETE_ENV_DISPATCHER_FILE, deleteEnvironmentWorkflowFiles(true).slice(1)]
   ]);
   return synchronizeWorkflowCandidates(
     {

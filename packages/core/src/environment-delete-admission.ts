@@ -35,7 +35,7 @@ export type EnvironmentDeleteAdmission<Operation> =
     };
 
 export async function admitEnvironmentDelete<Operation>(
-  input: { repo: string; environment: string; awsEnabled: boolean },
+  input: { repo: string; environment: string },
   ports: {
     activeDeleteOperation(repo: string, environment: string): Operation | null;
     readActiveDeployment(
@@ -48,7 +48,7 @@ export async function admitEnvironmentDelete<Operation>(
     ): Promise<EnvironmentDeleteTarget>;
   }
 ): Promise<EnvironmentDeleteAdmission<Operation>> {
-  const { repo, environment, awsEnabled } = input;
+  const { repo, environment } = input;
   const operation = ports.activeDeleteOperation(repo, environment);
   if (operation !== null) return { kind: "duplicate", operation };
 
@@ -84,7 +84,7 @@ export async function admitEnvironmentDelete<Operation>(
     return { kind: "target-unreadable", error };
   }
   const { provider } = target;
-  if (provider === "azure" || (provider === "aws" && awsEnabled)) {
+  if (provider === "azure" || provider === "aws") {
     return { kind: "admitted", provider, target };
   }
   return { kind: "provider-unsupported", provider };

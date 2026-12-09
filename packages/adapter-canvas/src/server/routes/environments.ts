@@ -135,7 +135,7 @@ export async function handleDeleteEnvironment(
       return;
     }
     const admission = await admitEnvironmentDelete(
-      { repo, environment: envName, awsEnabled: dependencies.awsEnabled },
+      { repo, environment: envName },
       {
         activeDeleteOperation: (repo, environment) =>
           dependencies.activeDeleteOperation(repo, environment),
@@ -237,10 +237,7 @@ export async function handleDeleteEnvironment(
       response.writeHead(400);
       response.end(
         JSON.stringify({
-          error:
-            admission.provider === "aws" ?
-              `Deleting AWS environments isn't supported yet. "${envName}" was not deleted. Remove its resources in AWS and delete the GitHub environment manually.`
-            : `Deleting this environment isn't supported: Radius can only delete ${dependencies.awsEnabled ? "Azure- and AWS-backed" : "Azure-backed"} environments today. "${envName}" was not deleted.`,
+          error: `Deleting this environment isn't supported: Radius can only delete Azure- and AWS-backed environments today. "${envName}" was not deleted.`,
           code: "provider-unsupported"
         })
       );

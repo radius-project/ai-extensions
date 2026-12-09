@@ -4681,36 +4681,10 @@ function heldAwsLockEntry(op: any): { kind: string; target: string } | null {
   };
 }
 
-/**
- * How the server will act on a record, as far as its projection needs to say.
- * Only the deploy identity lock depends on it: while the AWS switch is off,
- * Radius runs no AWS command, so a destructive action keeps the lock.
- */
-export interface OperationProjectionOptions {
-  awsEnabled?: boolean;
-}
-
 /** The held lock, if any, as the list a destructive preview removes. */
-function heldAwsLockRemoval(
-  op: any,
-  options: OperationProjectionOptions
-): Array<{ kind: string; target: string }> {
+function heldAwsLockRemoval(op: any): Array<{ kind: string; target: string }> {
   const lock = heldAwsLockEntry(op);
-  return lock && options.awsEnabled !== false ? [lock] : [];
-}
-
-const AWS_OFF_LOCK_ACTION =
-  "AWS environments are turned off, so Radius will not release this lock. Turn them on and delete the setup, or run the command in its step to remove it by hand.";
-
-/** The held lock, if the AWS switch keeps it, as a preview keep. */
-function keptAwsLock(
-  op: any,
-  options: OperationProjectionOptions
-): Array<{ kind: string; target: string; reason: string; action: string }> {
-  const lock = heldAwsLockEntry(op);
-  return lock && options.awsEnabled === false ?
-      [{ ...lock, reason: "retained", action: AWS_OFF_LOCK_ACTION }]
-    : [];
+  return lock ? [lock] : [];
 }
 
 /**
@@ -4720,8 +4694,6 @@ function keptAwsLock(
  * the browser from the inventory groups would let the dialog promise a deletion
  * the server would then refuse to perform.
  */
-const AWS_OFF_KEEP_ACTION =
-  "AWS environments are turned off, so Radius will not change this in AWS. Turn them on, then delete the setup again.";
 const SHARED_SUBJECT_KEEP_ACTION =
   "This subject doesn't name one repository and this environment, so other environments may present it too. Radius keeps it.";
 // Rollback keeps these when something else uses them, which only AWS and
@@ -4734,9 +4706,8 @@ const AWS_REMOVED_IF_UNUSED: ReadonlySet<string> = new Set([
 
 /**
  * Split targets into what a deletion removes and what it keeps, by the same
- * rules the AWS rollback applies without reading AWS: with AWS turned off it
- * changes nothing there, and it keeps a trust subject other environments may
- * present. `keys` names every target, so a target is never also listed as
+ * rules the AWS rollback applies without reading AWS: it keeps a trust subject
+ * other environments may present. `keys` names every target, so a target is never also listed as
  * kept by another rule.
  */
 function previewTargets(
@@ -4745,8 +4716,7 @@ function previewTargets(
     artifactType: string;
     target: string;
     identity?: unknown;
-  }[],
-  options: OperationProjectionOptions
+  }[]
 ): {
   removes: Array<{ kind: string; target: string }>;
   keeps: Array<{
@@ -4773,10 +4743,6 @@ function previewTargets(
     const kind = entry.artifactType;
     const keep = (action: string) =>
       keeps.push({ kind, target: entry.target, reason: "retained", action });
-    if (kind.startsWith("aws_") && options.awsEnabled === false) {
-      keep(AWS_OFF_KEEP_ACTION);
-      continue;
-    }
     if (kind === "aws_trust_subject") {
       const subject = ledger.awsTrustSubjects.find(
         (item) =>
@@ -4801,20 +4767,14 @@ function previewTargets(
   return { removes, keeps, keys };
 }
 
-function projectRollbackPreview(
-  op: any,
-  targets: RollbackTarget[],
-  options: OperationProjectionOptions
-): any {
+function projectRollbackPreview(op: any, targets: RollbackTarget[]): any {
   const summary = projectCleanupSummary(op) || {};
-  const split = previewTargets(op, targets, options);
-  const removes = [...split.removes, ...heldAwsLockRemoval(op, options)];
-  const lockKept = keptAwsLock(op, options);
+  const split = previewTargets(op, targets);
+  const lock = heldAwsLockRemoval(op);
+  const removes = [...split.removes, ...lock];
   const removeKeys = new Set([
     ...split.keys,
-    ...[...heldAwsLockRemoval(op, options), ...lockKept].map(
-      (entry) => `${entry.kind}#${entry.target}`
-    )
+    ...lock.map((entry) => `${entry.kind}#${entry.target}`)
   ]);
   const keeps = [
     ...(summary.reused || []).map((entry: any) => ({
@@ -4835,8 +4795,7 @@ function projectRollbackPreview(
         reason: "retained",
         action: RETAINED_KEEP_ACTION
       })),
-    ...split.keeps,
-    ...lockKept
+    ...split.keeps
   ];
   return {
     removes,
@@ -4851,11 +4810,8 @@ function projectRollbackPreview(
   };
 }
 
-function projectAbandonPreview(
-  op: any,
-  options: OperationProjectionOptions
-): any {
-  const preview = projectRollbackPreview(op, [], options);
+function projectAbandonPreview(op: any): any {
+  const preview = projectRollbackPreview(op, []);
   return {
     ...preview,
     manualActionRequired: [
@@ -5146,10 +5102,7 @@ function removeAwsLockAction(op: any, base: string): any | null {
   };
 }
 
-export function projectOperationActions(
-  op: any,
-  options: OperationProjectionOptions = {}
-): any[] {
+export function projectOperationActions(op: any): any[] {
   if (!op) return [];
   const base = `/api/operations/${encodeURIComponent(op.operationId)}`;
   if (op.kind === OPERATION_KIND_DELETE) {
@@ -5360,7 +5313,7 @@ export function projectOperationActions(
       path: `${base}/rollback`,
       pending: false,
       scope: rollback.scope,
-      preview: projectRollbackPreview(op, rollback.targets, options)
+      preview: projectRollbackPreview(op, rollback.targets)
     });
   }
   const cleanup = canRetryCleanup(op);
@@ -5368,8 +5321,8 @@ export function projectOperationActions(
     // The retry removes its own unresolved subset, but keeps and manual items
     // are the same whole-record projection a rollback that removes nothing has,
     // less what the retry removes.
-    const kept = projectRollbackPreview(op, [], options);
-    const retry = previewTargets(op, cleanup.targets, options);
+    const kept = projectRollbackPreview(op, []);
+    const retry = previewTargets(op, cleanup.targets);
     actions.push({
       id: "retry-cleanup",
       kind: "retry_cleanup",
@@ -5386,7 +5339,7 @@ export function projectOperationActions(
       path: `${base}/retry/cleanup`,
       pending: false,
       preview: {
-        removes: [...retry.removes, ...heldAwsLockRemoval(op, options)],
+        removes: [...retry.removes, ...heldAwsLockRemoval(op)],
         keeps: [
           ...kept.keeps.filter(
             (entry: any) => !retry.keys.has(`${entry.kind}#${entry.target}`)
@@ -5406,11 +5359,7 @@ export function projectOperationActions(
     // panel rather than another attempt at the setup, so it never sits beside
     // the forward and destructive choices the command row offers.
     const abandons = exit.abandon === true;
-    const releasesLock = heldAwsLockRemoval(op, options).length > 0;
-    const keepsLock =
-      keptAwsLock(op, options).length > 0 ?
-        " The lock it holds on the deploy identity stays, because AWS environments are turned off."
-      : "";
+    const releasesLock = heldAwsLockRemoval(op).length > 0;
     const removes = exit.targets.length > 0 || releasesLock;
     actions.push({
       id: "exit-setup",
@@ -5438,20 +5387,20 @@ export function projectOperationActions(
       : {}),
       description:
         abandons ?
-          `Radius closes this setup without deleting resources that may still be used by external work.${releasesLock ? " It releases the lock this setup holds on the deploy identity." : keepsLock} You can start Create Environment again, but you may need to remove or reuse the remaining resources manually.`
+          `Radius closes this setup without deleting resources that may still be used by external work.${releasesLock ? " It releases the lock this setup holds on the deploy identity." : ""} You can start Create Environment again, but you may need to remove or reuse the remaining resources manually.`
         : exit.targets.length > 0 ?
-          `Radius closes this setup and removes only the resources it proved it created during this attempt, including the GitHub environment it added.${releasesLock ? " It also releases the lock this setup holds on the deploy identity." : keepsLock} Anything it reused is left alone. This cannot be undone.`
+          `Radius closes this setup and removes only the resources it proved it created during this attempt, including the GitHub environment it added.${releasesLock ? " It also releases the lock this setup holds on the deploy identity." : ""} Anything it reused is left alone. This cannot be undone.`
         : releasesLock ?
           "Radius closes this setup and releases the lock it holds on the deploy identity. Everything else that exists was already here before this attempt, so nothing else is removed."
-        : `Radius closes this setup. Everything that exists was already here before this attempt, so nothing is removed.${keepsLock}`,
+        : "Radius closes this setup. Everything that exists was already here before this attempt, so nothing is removed.",
       method: "POST",
       path: abandons ? `${base}/exit?mode=abandon` : `${base}/exit`,
       pending: false,
       removesResources: removes,
       preview:
         abandons ?
-          projectAbandonPreview(op, options)
-        : projectRollbackPreview(op, exit.targets, options)
+          projectAbandonPreview(op)
+        : projectRollbackPreview(op, exit.targets)
     });
   }
   return actions;
@@ -7108,10 +7057,7 @@ export function setupInFlight(): boolean {
  * instruction-shaped text) and is stripped here. The panel renders structured
  * fields; evidence travels only on the diagnostic path, fenced.
  */
-export function toClientView(
-  op: any,
-  options: OperationProjectionOptions = {}
-): any {
+export function toClientView(op: any): any {
   if (!op) return null;
   const cleanup = projectCleanupSummary(op);
   const control = op.control || createOperationControl();
@@ -7187,7 +7133,7 @@ export function toClientView(
       code: entry.code,
       recordedAt: entry.recordedAt
     })),
-    actions: projectOperationActions(op, options),
+    actions: projectOperationActions(op),
     guidance: projectActionGuidance(op),
     headline: projectOperationHeadline(op),
     activeCommandKind: activeCommandKind(op),

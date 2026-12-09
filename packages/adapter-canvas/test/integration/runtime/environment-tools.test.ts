@@ -72,7 +72,6 @@ function deferred() {
 }
 async function composition(
   options: {
-    awsEnabled?: boolean;
     logins?: string[];
     select?: (message: string, options: string[]) => Promise<string | null>;
     confirm?: (message: string) => Promise<boolean>;
@@ -179,7 +178,6 @@ async function composition(
   );
   const runner = vi.fn(async () => {});
   const runtime = createProductionEnvironmentBinding({
-    awsEnabled: options.awsEnabled ?? false,
     executionOwner: owner,
     accountContext,
     invalidateEnvironmentListing: () => {},
@@ -1252,7 +1250,6 @@ describe("registered environment tools with production runtime services", () => 
       resetIdentityCache() {}
     });
     const h = await composition({
-      awsEnabled: true,
       logins: ["first", "saved-account"],
       select,
       readiness: createGitHubAccountReadinessService(coordinator, {
@@ -1342,7 +1339,7 @@ describe("registered environment tools with production runtime services", () => 
     }
   );
 
-  it("refuses disabled AWS before identity reads or trusted account-choice interaction", async () => {
+  it("refuses an invalid AWS namespace before identity reads or trusted account-choice interaction", async () => {
     const select = vi.fn(async () => "saved-account");
     const h = await composition({
       logins: ["another", "saved-account"],
@@ -1361,7 +1358,10 @@ describe("registered environment tools with production runtime services", () => 
           roleName: "fixture",
           namespace: "INVALID"
         })
-      ).toMatchObject({ kind: "refused", code: "provider-unsupported" });
+      ).toMatchObject({
+        kind: "refused",
+        code: "invalid-kubernetes-namespace"
+      });
       expect(h.readIdentity).not.toHaveBeenCalled();
       expect(h.ready).not.toHaveBeenCalled();
       expect(select).not.toHaveBeenCalled();
@@ -1384,7 +1384,7 @@ describe("registered environment tools with production runtime services", () => 
   ])(
     "retains AWS selectors through registered setup admission: %j",
     async (selectors) => {
-      const h = await composition({ awsEnabled: true });
+      const h = await composition();
       try {
         const result = await h.invoke("radius_setup_environment", {
           ...target,
@@ -1410,7 +1410,7 @@ describe("registered environment tools with production runtime services", () => 
   it.each(["continue", "retry-setup"] as const)(
     "rejects a saved legacy AWS request through registered %s and the real coordinator",
     async (action) => {
-      const h = await composition({ awsEnabled: true, realSetup: true });
+      const h = await composition({ realSetup: true });
       const op = createOperation({ ...target, provider: "aws" });
       op.context.githubLogin = "saved-account";
       op.request = {
@@ -1495,7 +1495,7 @@ describe("registered environment tools with production runtime services", () => 
   ] as const)(
     "retries runtime-owned AWS selectors with the intended role: %j",
     async (selectors, expectedRole) => {
-      const h = await composition({ awsEnabled: true, realSetup: true });
+      const h = await composition({ realSetup: true });
       const op = createOperation({ ...target, provider: "aws" });
       op.context.githubLogin = "saved-account";
       op.request = {
@@ -3070,7 +3070,7 @@ describe("registered environment tools with production runtime services", () => 
         .mockRejectedValue(
           new Error("Environment tools must not use loopback HTTP")
         );
-      const h = await composition({ awsEnabled: true });
+      const h = await composition();
       try {
         const result = await h.invoke("radius_setup_environment", {
           ...target,
@@ -3144,7 +3144,6 @@ describe("registered environment tools with production runtime services", () => 
   it("uses a trusted target-bound account choice and rechecks it before admission", async () => {
     const select = vi.fn(async () => "saved-account");
     const h = await composition({
-      awsEnabled: true,
       logins: ["another", "saved-account"],
       select
     });

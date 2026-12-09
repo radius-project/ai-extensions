@@ -53,7 +53,6 @@ function fixture(
     now: () => 0,
     id: () => String(++id),
     reportError,
-    awsEnabled: false,
     resolveDefaultBranch: async () => "release",
     normalizeAppFile: (path) => path,
     resolveDeployment,
@@ -445,9 +444,6 @@ describe("panel-independent deployment runtime", () => {
   );
 
   it("refuses incomplete production bindings during construction", () => {
-    expect(() => fixture({ awsEnabled: undefined })).toThrow(
-      "requires awsEnabled"
-    );
     expect(() => fixture({ createExecution: undefined })).toThrow(
       "createExecution"
     );
@@ -598,7 +594,7 @@ describe("panel-independent deployment runtime", () => {
   });
 
   it("inherits explicit repeat intent across environment casing without rewriting the requested target", async () => {
-    const h = fixture({ awsEnabled: true });
+    const h = fixture();
     const first = await h.runtime.start({
       ...target,
       environment: "prod",
@@ -645,7 +641,7 @@ describe("panel-independent deployment runtime", () => {
   });
 
   it("does not retarget a pinned repair to another environment spelling", async () => {
-    const h = fixture({ awsEnabled: true }, async ({ entry }) => {
+    const h = fixture({}, async ({ entry }) => {
       entry.state.deployStatus = "failed";
       entry.state.deployError = "Model validation failed";
     });

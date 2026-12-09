@@ -477,8 +477,6 @@ interface CanvasHarnessOptions {
   initialPage?: string;
   /** Defaults to "fake", so every existing suite is unaffected. */
   mode?: CanvasHarnessMode;
-  /** The developer-only AWS switch. Off by default, as users run. */
-  awsEnabled?: boolean;
   /**
    * Cloud mode only: an absolute path to a real clone to run against, disjoint
    * from the checkout running the suite. The caller owns its lifecycle; the
@@ -1887,7 +1885,6 @@ export class CanvasHarness {
         redact: ghModule.redactGhCredentials
       });
       deploymentRuntime = production.createProductionDeploymentRuntime({
-        awsEnabled: options.awsEnabled ?? false,
         reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
@@ -1898,7 +1895,6 @@ export class CanvasHarness {
       const environment = createProductionEnvironmentBinding({
         executionOwner,
         accountContext,
-        awsEnabled: options.awsEnabled ?? false,
         invalidateEnvironmentListing: production.invalidateEnvironmentListCache,
         get environmentOperationRunner() {
           return environmentOperationRunner;
@@ -1912,7 +1908,6 @@ export class CanvasHarness {
           applicationDeleteRecovery,
           reserveDeploymentMutation,
           accountContext,
-          awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
           serverDependencies: {
             preferredPort: async () => 0,
@@ -2609,16 +2604,12 @@ export class CanvasHarness {
 }
 
 export const test = base.extend<{
-  awsEnabled: boolean;
   canvas: CanvasHarness;
 }>({
-  // Opt in per describe block with `test.use({ awsEnabled: true })`.
-  awsEnabled: [false, { option: true }],
-  canvas: async ({ page, awsEnabled }, use, testInfo) => {
+  canvas: async ({ page }, use, testInfo) => {
     const canvas = await CanvasHarness.create({
       page,
-      title: testInfo.title,
-      awsEnabled
+      title: testInfo.title
     });
     try {
       await use(canvas);

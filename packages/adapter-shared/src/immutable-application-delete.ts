@@ -40,7 +40,6 @@ export async function executeImmutableApplicationDelete(input: {
   selection: Selection;
   approvedLogin: string;
   force: boolean;
-  awsEnabled: boolean;
   github: SelectedGitHub;
   verifyApproval(context: {
     accountId: number;
@@ -60,7 +59,6 @@ export async function executeImmutableApplicationDelete(input: {
     github,
     approvedLogin,
     force,
-    awsEnabled,
     verifyApproval,
     now,
     id,
@@ -79,13 +77,10 @@ export async function executeImmutableApplicationDelete(input: {
       kind: "refused",
       error: "Deletion requires an exact deployment and source run."
     };
-  if (
-    selection.provider !== "azure" &&
-    !(selection.provider === "aws" && awsEnabled)
-  )
+  if (selection.provider !== "azure" && selection.provider !== "aws")
     return {
       kind: "refused",
-      error: "The approved deployment provider is not enabled."
+      error: "The approved deployment provider is not supported."
     };
 
   assertCurrent();
@@ -109,7 +104,7 @@ export async function executeImmutableApplicationDelete(input: {
       {
         repo: target.repo,
         sourceRevision,
-        variant: awsEnabled ? "azure-aws" : "azure"
+        variant: "azure-aws"
       },
       github
     );

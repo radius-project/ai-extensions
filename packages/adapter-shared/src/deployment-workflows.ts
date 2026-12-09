@@ -44,12 +44,9 @@ export interface DeploymentWorkflowPorts extends DeploymentTemplatePorts {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
-export function createDeploymentWorkflows(
-  includeAws: boolean,
-  ports: DeploymentWorkflowPorts
-) {
+export function createDeploymentWorkflows(ports: DeploymentWorkflowPorts) {
   const generate = createDeploymentTemplates(ports);
-  const files = deployWorkflowFiles(includeAws);
+  const files = deployWorkflowFiles();
   async function verifyAppFileInput(
     repo: string,
     branch: string
@@ -219,9 +216,7 @@ export function createDeploymentWorkflows(
     log(
       `Publishing deploy workflow(s) to branch "${branch}": ${missing.join(", ")}`
     );
-    const generated = await generate(environment, ".radius/app.bicep", {
-      includeAws
-    });
+    const generated = await generate(environment, ".radius/app.bicep");
     for (const file of missing) {
       if (
         await ports.commitFile(
@@ -268,9 +263,7 @@ export function createDeploymentWorkflows(
       const branches = [
         ...new Set([defaultBranch, workingBranch.trim()].filter(Boolean))
       ];
-      const generated = await generate(environment, ".radius/app.bicep", {
-        includeAws
-      });
+      const generated = await generate(environment, ".radius/app.bicep");
       const selected = new Set(only.map((file) => file.split("/").pop()));
       const candidates = new Map<string, WorkflowCandidate[]>();
       for (const [file, content] of Object.entries(generated)) {
@@ -313,20 +306,16 @@ export function createDeploymentWorkflows(
       // Azure retains its logged best-effort sync; AWS additionally requires readback below.
       log(errorMessage(error));
     }
-    if (includeAws) {
-      await requireCurrentAwsWorkflows(
-        { provider, files: only, workingBranch },
-        {
-          environmentProvider: () =>
-            ports.environmentProvider(repo, environment),
-          defaultBranch: () => ports.defaultBranch(repo),
-          templates: () =>
-            generate(environment, ".radius/app.bicep", { includeAws }),
-          readFile: (path, branch) => ports.readFile(repo, path, branch),
-          errorMessage
-        }
-      );
-    }
+    await requireCurrentAwsWorkflows(
+      { provider, files: only, workingBranch },
+      {
+        environmentProvider: () => ports.environmentProvider(repo, environment),
+        defaultBranch: () => ports.defaultBranch(repo),
+        templates: () => generate(environment, ".radius/app.bicep"),
+        readFile: (path, branch) => ports.readFile(repo, path, branch),
+        errorMessage
+      }
+    );
     return result;
   }
   return { files, generate, ensureOnBranch, ensureCurrent, verifyAppFileInput };

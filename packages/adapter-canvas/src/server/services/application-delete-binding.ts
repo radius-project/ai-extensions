@@ -42,7 +42,6 @@ interface ApplicationDeleteBindingDependencies {
     execute: Execute,
     redact: SelectedGhExecutor["redact"]
   ): ResolveDeployment;
-  awsEnabled: boolean;
   now: GuardedDelete["now"];
   id: GuardedDelete["id"];
   sleep: GuardedDelete["sleep"];
@@ -221,7 +220,6 @@ export function createApplicationDeleteBinding(
         const generated = await generateDeleteWorkflow(
           target.environment,
           {
-            includeAws: deps.awsEnabled,
             fetchTemplate: async (name, ref) => {
               const file = await github.file(
                 "radius-project/ai-extensions",
@@ -238,7 +236,7 @@ export function createApplicationDeleteBinding(
           sourceRevision
         );
         const workflows = Object.fromEntries(
-          deleteApplicationWorkflowFiles(deps.awsEnabled).map((name) => [
+          deleteApplicationWorkflowFiles(true).map((name) => [
             name,
             generated[name]
           ])

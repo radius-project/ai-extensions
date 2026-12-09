@@ -25,13 +25,11 @@ describe("production environment binding", () => {
   it.each([
     "executionOwner",
     "accountContext",
-    "awsEnabled",
     "invalidateEnvironmentListing"
   ] as const)("refuses construction without %s", (missing) => {
     const options: ProductionEnvironmentBindingOptions = {
       executionOwner: createEnvironmentExecutionOwner(),
       accountContext: createProductionGitHubAccountContext(),
-      awsEnabled: false,
       invalidateEnvironmentListing: () => {}
     };
     Reflect.deleteProperty(options, missing);
@@ -107,7 +105,6 @@ describe("production environment binding", () => {
           resetIdentityCache: () => {}
         })
       ),
-      awsEnabled: false,
       invalidateEnvironmentListing: vi.fn()
     });
     try {

@@ -3,11 +3,8 @@ import {
   RADIUS_WORKFLOW_REPO,
   RADIUS_WORKFLOW_DIR,
   DEPLOY_DISPATCHER_FILE,
-  DEPLOY_AZURE_FILE,
-  DEPLOY_AWS_FILE,
   generateDeployWorkflow,
   deployWorkflowFiles,
-  stripAwsDispatcherJob,
   stripWorkflowRunTrigger,
   assertTrustedGeneratedWorkflow,
   type DeployWorkflowOptions
@@ -44,31 +41,24 @@ export function createDeploymentTemplates(ports: DeploymentTemplatePorts) {
   return async (
     environment: string,
     appFile: string,
-    options: DeployWorkflowOptions & { includeAws?: boolean } = {}
+    options: DeployWorkflowOptions = {}
   ): Promise<Record<string, string>> => {
-    const { includeAws = false, ...deployOptions } = options;
-    const files = deployWorkflowFiles(includeAws);
+    const files = deployWorkflowFiles();
     const bodies = await Promise.all(files.map(readTemplate));
     const templates: Record<string, string> = {};
     files.forEach((file, index) => {
       templates[file] = bodies[index];
     });
-    if (!includeAws) templates[DEPLOY_AWS_FILE] = templates[DEPLOY_AZURE_FILE];
     const generated = generateDeployWorkflow(
       environment,
       appFile,
       templates,
-      deployOptions
+      options
     );
-    if (!includeAws) delete generated[DEPLOY_AWS_FILE];
     if (typeof generated[DEPLOY_DISPATCHER_FILE] === "string") {
       generated[DEPLOY_DISPATCHER_FILE] = stripWorkflowRunTrigger(
         generated[DEPLOY_DISPATCHER_FILE]
       );
-      if (!includeAws)
-        generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
-          generated[DEPLOY_DISPATCHER_FILE]
-        );
     }
     for (const [file, workflow] of Object.entries(generated)) {
       assertTrustedGeneratedWorkflow(

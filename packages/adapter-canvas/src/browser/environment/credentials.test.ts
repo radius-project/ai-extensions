@@ -84,7 +84,7 @@ function buildElements() {
   return elements;
 }
 
-function renderPage(repo = "octo/app", awsEnabled = false) {
+function renderPage(repo = "octo/app") {
   const browser = createFakeBrowser();
   const elements = buildElements();
   for (const element of Object.values(elements)) browser.document.add(element);
@@ -105,7 +105,7 @@ function renderPage(repo = "octo/app", awsEnabled = false) {
   };
   const initialized = initializeCredentialsPane(
     browser.context,
-    { repo, mutationNonce: "test-nonce", awsEnabled, decisions, confirmDialog },
+    { repo, mutationNonce: "test-nonce", decisions, confirmDialog },
     dependencies
   );
   if (!isCredentialsPaneController(initialized)) {
@@ -243,50 +243,25 @@ describe("credential profile parsing and markup", () => {
   });
 
   it("renders the empty state without a repository request", () => {
-    expect(credentialRowsMarkup([], false)).toContain(
+    expect(credentialRowsMarkup([])).toContain(
       "No credential profiles created yet"
     );
   });
 
-  it("disables environment creation for AWS profiles while the AWS switch is off", () => {
-    const markup = credentialRowsMarkup(
-      [
-        {
-          name: "acme-aws",
-          provider: "aws",
-          status: "verified",
-          tenantId: "",
-          subscriptionId: "",
-          accountId: "",
-          region: "",
-          roleArn: ""
-        }
-      ],
-      false
-    );
-    expect(markup).not.toContain("js-cred-createenv");
-    expect(markup).toContain(
-      'disabled title="AWS environments are not yet supported">Create Env'
-    );
-  });
-
-  it("renders escaped AWS rows with an environment creation action with the AWS switch on", () => {
+  it("renders escaped AWS rows with an environment creation action", () => {
     const hostile = '<img src=x onerror="alert(1)">';
-    const markup = credentialRowsMarkup(
-      [
-        {
-          name: hostile,
-          provider: "aws",
-          status: "verified",
-          tenantId: "",
-          subscriptionId: "",
-          accountId: "",
-          region: "",
-          roleArn: ""
-        }
-      ],
-      true
-    );
+    const markup = credentialRowsMarkup([
+      {
+        name: hostile,
+        provider: "aws",
+        status: "verified",
+        tenantId: "",
+        subscriptionId: "",
+        accountId: "",
+        region: "",
+        roleArn: ""
+      }
+    ]);
     expect(markup).not.toContain("<img");
     expect(markup).toContain("&lt;img");
     // Profiles are create-and-delete only: an environment snapshots a
@@ -304,41 +279,35 @@ describe("credential profile parsing and markup", () => {
   });
 
   it("keeps environment creation enabled for Azure profiles", () => {
-    const markup = credentialRowsMarkup(
-      [
-        {
-          name: "acme-azure",
-          provider: "azure",
-          status: "verified",
-          tenantId: "",
-          subscriptionId: "",
-          accountId: "",
-          region: "",
-          roleArn: ""
-        }
-      ],
-      false
-    );
+    const markup = credentialRowsMarkup([
+      {
+        name: "acme-azure",
+        provider: "azure",
+        status: "verified",
+        tenantId: "",
+        subscriptionId: "",
+        accountId: "",
+        region: "",
+        roleArn: ""
+      }
+    ]);
     expect(markup).toContain("js-cred-createenv");
     expect(markup).not.toContain("disabled title=");
   });
 
   it("disables environment creation for unknown credential providers", () => {
-    const markup = credentialRowsMarkup(
-      [
-        {
-          name: "future-profile",
-          provider: "future-cloud",
-          status: "verified",
-          tenantId: "",
-          subscriptionId: "",
-          accountId: "",
-          region: "",
-          roleArn: ""
-        }
-      ],
-      false
-    );
+    const markup = credentialRowsMarkup([
+      {
+        name: "future-profile",
+        provider: "future-cloud",
+        status: "verified",
+        tenantId: "",
+        subscriptionId: "",
+        accountId: "",
+        region: "",
+        roleArn: ""
+      }
+    ]);
     expect(markup).not.toContain("js-cred-createenv");
     expect(markup).toContain(
       'disabled title="This credential provider is not supported"'
@@ -693,27 +662,19 @@ describe("credential table loading", () => {
     expect(page.browser.net.calls).toHaveLength(0);
   });
 
-  it.each([
-    [false, 'disabled title="AWS environments are not yet supported"'],
-    [true, 'js-cred-createenv" data-name="acme-aws"']
-  ])(
-    "renders the AWS profile's Create Env action for the AWS switch (%s)",
-    async (awsEnabled, action) => {
-      const page = renderPage("octo/app", awsEnabled);
-      page.browser.net.handle(
-        `${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`,
-        () =>
-          jsonResponse({
-            profiles: [
-              { name: "acme-aws", provider: "aws", status: "verified" }
-            ]
-          })
-      );
-      page.controller.loadCredentialTable();
-      await flushPromises();
-      expect(page.elements.credTableBody.innerHTML).toContain(action);
-    }
-  );
+  it("renders the AWS profile's Create Env action", async () => {
+    const page = renderPage("octo/app");
+    page.browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
+      jsonResponse({
+        profiles: [{ name: "acme-aws", provider: "aws", status: "verified" }]
+      })
+    );
+    page.controller.loadCredentialTable();
+    await flushPromises();
+    expect(page.elements.credTableBody.innerHTML).toContain(
+      'js-cred-createenv" data-name="acme-aws"'
+    );
+  });
 
   it("loads, renders, and wires profile rows", async () => {
     const page = renderPage();

@@ -201,10 +201,7 @@ function start(
       | "logError"
     >
   > = {},
-  {
-    awsEnabled = true,
-    recoveryNonce
-  }: { awsEnabled?: boolean; recoveryNonce?: string } = {}
+  { recoveryNonce }: { recoveryNonce?: string } = {}
 ): Harness {
   const state: CanvasState = {};
   const runtime = createTestDeploymentRuntime();
@@ -262,7 +259,6 @@ function start(
   const mutations = createTestMutationClaims();
   const awsTrustRepair = createAwsTrustRepairService({
     reserveMutation: mutations.reserveDeploymentMutation,
-    awsEnabled,
     readInstanceState: () => readInstanceState(),
     cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
     readEnvironmentTarget: async () => environmentTarget,
@@ -571,7 +567,6 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     };
     const mutations = createTestMutationClaims();
     const deployment = createProductionDeploymentRuntime({
-      awsEnabled: false,
       reserveMutation: mutations.reserveDeploymentMutation
     });
     const sdk = await createRuntimeSdkHarness({}, (deps) => {
@@ -584,7 +579,6 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       createExecutor: unexpected,
       resolveDeploymentWith: unexpected,
       onExecutionShutdown: unexpected,
-      awsEnabled: false,
       now: unexpected,
       id: unexpected,
       sleep: unexpected
@@ -3734,7 +3728,6 @@ function startDeploy(
   let sequence = 0;
   const runtime = createTestDeploymentRuntime({
     normalizeAppFile: normalizeDeploymentAppFile,
-    awsEnabled: true,
     id: () => String(++sequence),
     reportError: () => {},
     statusBlocksMutation: deploymentStatusBlocksMutation,
@@ -4088,36 +4081,6 @@ describe("POST /api/deploy/repair-aws-trust real-loopback HIT", () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({
       code: "repair-not-applicable"
-    });
-    expect(harness.trustRepairs).toEqual([]);
-  });
-
-  it("refuses Repair while the AWS developer switch is off, changing nothing", async () => {
-    const harness = start({}, { awsEnabled: false });
-    failedSignIn(harness.state);
-    harness.setEnvironmentTarget({
-      provider: "aws",
-      clientId: "",
-      tenantId: "",
-      repoId: 0,
-      roleArn: ROLE_ARN,
-      trustSubjects: [],
-      region: "",
-      cluster: ""
-    });
-    const entry = await container!.getOrCreate("panel-a");
-
-    const response = await post(
-      entry.baseUrl,
-      "/api/deploy/repair-aws-trust",
-      JSON.stringify({ generation: 3 })
-    );
-
-    expect(response.status).toBe(400);
-    expect(await response.json()).toEqual({
-      code: "provider-unsupported",
-      error:
-        "AWS environments aren't supported yet, so Radius repaired nothing."
     });
     expect(harness.trustRepairs).toEqual([]);
   });
@@ -4492,7 +4455,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           return {};
         }
       });
-      const workflows = createDeploymentWorkflows(false, {
+      const workflows = createDeploymentWorkflows({
         readRepositoryFile: unexpected,
         now: () => 0,
         ghOrThrow: unexpected,

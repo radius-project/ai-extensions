@@ -169,7 +169,6 @@ export async function fixture(
       return unsubscribe;
     },
     resolveDeploymentWith: () => async () => row,
-    awsEnabled: false,
     now: () => 1800000000000,
     id: () => "fixture",
     sleep: async () => {}

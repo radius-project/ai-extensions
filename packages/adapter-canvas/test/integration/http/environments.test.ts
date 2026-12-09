@@ -958,7 +958,6 @@ describe("the async delete route through its background runner", () => {
   it("schedules AWS deletion using the saved trust subjects, never the request's", async () => {
     let captured: unknown;
     const harness = await start(listingScript("7\tdev"), {
-      awsEnabled: true,
       discoverEnvironmentTarget: awsTarget(
         `AWS_ROLE_ARN\tarn:aws:iam::123456789012:role/picked\nAWS_TRUST_SUBJECTS\t["repo:old/name:environment:dev"]`
       ),
@@ -1520,7 +1519,6 @@ describe("the async delete route through its background runner", () => {
     let capturedOp: DeletionOperation | undefined;
     const deletions = trackDeletions();
     const deleteDeps: Partial<EnvironmentsDependencies> = {
-      awsEnabled: true,
       discoverEnvironmentTarget: awsTarget(awsVariables("shop", dev)),
       createOperation: deletions.createOperation,
       buildDeleteStages: (options) => buildDeleteStages(options),

@@ -166,7 +166,6 @@ const GH_COMMAND_PRESENTATION = resolveGhCommandPresentation();
 export interface ProductionEnvironmentBindingOptions {
   executionOwner: EnvironmentExecutionOwner;
   accountContext: EnvironmentAccountContext;
-  awsEnabled: boolean;
   cliExec?: typeof cliExec;
   environmentOperationRunner?: EnvironmentOperationRunner;
   invalidateEnvironmentListing(repo: string): void;
@@ -178,7 +177,6 @@ export function createProductionEnvironmentBinding(
   const {
     executionOwner,
     accountContext,
-    awsEnabled,
     invalidateEnvironmentListing,
     cliExec: cliExecPort = cliExec
   } = options;
@@ -186,8 +184,6 @@ export function createProductionEnvironmentBinding(
     throw new Error("Missing environment binding dependency: executionOwner");
   if (!accountContext)
     throw new Error("Missing environment binding dependency: accountContext");
-  if (typeof awsEnabled !== "boolean")
-    throw new Error("Missing environment binding dependency: awsEnabled");
   if (typeof invalidateEnvironmentListing !== "function")
     throw new Error(
       "Missing environment binding dependency: invalidateEnvironmentListing"
@@ -202,7 +198,6 @@ export function createProductionEnvironmentBinding(
       > | null)
     | undefined;
   const githubAccountCoordinator = accountContext.coordinator;
-  const templates = workflowTemplates(awsEnabled);
   const awsEnvironmentAccess =
     createAwsEnvironmentAccess<EnvironmentOperationRecord>({
       runAws: runAwsCli,
@@ -457,8 +452,8 @@ export function createProductionEnvironmentBinding(
       generateVerifyWorkflow(environment, provider, undefined, {
         setupPushOperationMarker
       }),
-    generateDeployWorkflow: templates.deploy,
-    generateDeleteWorkflow: templates.delete,
+    generateDeployWorkflow: workflowTemplates.deploy,
+    generateDeleteWorkflow: workflowTemplates.delete,
     recordCommittedWorkflowFile,
     deleteLegacyDeployWorkflow,
     createPullRequestApi: (repo, head, base, title, body, executor) =>
@@ -497,7 +492,7 @@ export function createProductionEnvironmentBinding(
     canDismissOperation,
     dismissOperation,
     persistOperations: () => operations.persist(),
-    toClientView: (record: any) => toClientView(record, { awsEnabled }),
+    toClientView: (record: any) => toClientView(record),
     scheduleEnvironmentOperation: scheduleEnvironmentOperationForInstance,
     errorMessage,
     inputRequiredState: INPUT_REQUIRED_STATE
@@ -508,7 +503,6 @@ export function createProductionEnvironmentBinding(
   });
   const setupStartDependencies: Parameters<typeof createSetupStartService>[0] =
     {
-      awsEnabled,
       isValidRepoSlug,
       isResourceGroupName,
       isAksClusterName,
@@ -529,7 +523,6 @@ export function createProductionEnvironmentBinding(
     stopPendingResume: sharedOperationResume.stopPendingResume,
     isShuttingDown: () => executionOwner.isShuttingDown(),
     get: (operationId) => operations.get(operationId),
-    awsEnabled,
     removeAwsDeployIdentityLock: (lock) =>
       removeAwsDeployIdentityLock(lock, runAwsCli),
     acquireForRetry: (op) => operations.acquireForRetry(op),
@@ -635,7 +628,6 @@ export function createProductionEnvironmentBinding(
     };
     return createEnvironmentOperationExecution({
       ...input,
-      awsEnabled,
       awsEnvironmentAccess,
       executionOwner,
       accountContext,

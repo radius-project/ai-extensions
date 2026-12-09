@@ -28,7 +28,6 @@ describe("releaseRecordedAwsLock", () => {
     const remove = vi.fn(async () => ({ ok: true as const, removed: true }));
 
     await releaseRecordedAwsLock(op, {
-      awsEnabled: true,
       remove,
       errorMessage
     });
@@ -50,7 +49,6 @@ describe("releaseRecordedAwsLock", () => {
     const op = stoppedSetup();
 
     await releaseRecordedAwsLock(op, {
-      awsEnabled: true,
       remove: async () => ({ ok: true, removed: false }),
       errorMessage
     });
@@ -68,7 +66,6 @@ describe("releaseRecordedAwsLock", () => {
     const op = stoppedSetup();
 
     await releaseRecordedAwsLock(op, {
-      awsEnabled: true,
       remove: async () => ({
         ok: false,
         code: "aws-lock-changed",
@@ -118,7 +115,6 @@ describe("releaseRecordedAwsLock", () => {
       const op = stoppedSetup();
 
       await releaseRecordedAwsLock(op, {
-        awsEnabled: true,
         remove,
         errorMessage
       });
@@ -151,37 +147,11 @@ describe("releaseRecordedAwsLock", () => {
     const remove = vi.fn();
 
     await releaseRecordedAwsLock(op, {
-      awsEnabled: true,
       remove,
       errorMessage
     });
 
     expect(remove).not.toHaveBeenCalled();
     expect(op.steps).toEqual([]);
-  });
-});
-
-describe("releaseRecordedAwsLock with AWS turned off", () => {
-  it("keeps the lock recorded and names it, running no AWS command", async () => {
-    const op = stoppedSetup();
-    const remove = vi.fn();
-
-    await releaseRecordedAwsLock(op, {
-      awsEnabled: false,
-      remove,
-      errorMessage
-    });
-
-    expect(remove).not.toHaveBeenCalled();
-    expect(op.context.awsDeployIdentityLock).toEqual({
-      policyArn: LOCK_ARN,
-      policyId: "LOCK0"
-    });
-    expect(labels(op)).toEqual([
-      [
-        "warning",
-        `AWS environments are turned off, so Radius did not release the lock this setup holds on IAM role radius-deploy-octo-shop. Other Radius runs that change this role wait for it, and can remove it with Remove lock. ${RECOVERY}`
-      ]
-    ]);
   });
 });

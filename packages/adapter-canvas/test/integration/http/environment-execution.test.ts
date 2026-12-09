@@ -667,121 +667,105 @@ describe("production environment owner HTTP binding", () => {
     }
   });
 
-  it.each([true, false])(
-    "releases a rolled-back AWS setup's lock only while AWS is on (awsEnabled=%s)",
-    async (awsEnabled) => {
-      const lockArn =
-        "arn:aws:iam::123456789012:policy/radius-lock-radius-deploy-fixture-app";
-      const aws = await fakeAwsOnPath({
-        "--version": { stdout: "aws-cli/2.39.0" },
-        "sts get-caller-identity": { stdout: '{"Account":"123456789012"}' },
-        "iam get-policy": { stdout: '{"Policy":{"PolicyId":"LOCK0"}}' },
-        "iam delete-policy": { stdout: "" }
+  it("releases a rolled-back AWS setup's lock", async () => {
+    const lockArn =
+      "arn:aws:iam::123456789012:policy/radius-lock-radius-deploy-fixture-app";
+    const aws = await fakeAwsOnPath({
+      "--version": { stdout: "aws-cli/2.39.0" },
+      "sts get-caller-identity": { stdout: '{"Account":"123456789012"}' },
+      "iam get-policy": { stdout: '{"Policy":{"PolicyId":"LOCK0"}}' },
+      "iam delete-policy": { stdout: "" }
+    });
+    const run = vi.fn(async (args: string[]) => {
+      const command = args.join(" ");
+      if (command === "api /repos/fixture/app/environments/dev")
+        return { code: 0, stdout: '{"id":17,"name":"dev"}', stderr: "" };
+      if (command === "api --method DELETE /repos/fixture/app/environments/dev")
+        return { code: 0, stdout: "", stderr: "" };
+      throw new Error(`Unexpected cleanup command: ${command}`);
+    });
+    const executor = successfulSelectedGhExecutor({
+      login: "saved-account",
+      requiresKeyringSwitch: false,
+      run
+    });
+    const owner = createEnvironmentExecutionOwner();
+    const runtime = createTestCanvasServerRuntime({
+      executionOwner: owner,
+      accountContext: createEnvironmentAccountContext(
+        "aws-cleanup",
+        createGitHubAccountCoordinator({
+          createExecutor: async () => executor,
+          getActiveKeyringLogin: async () => executor.login,
+          switchKeyringAccount: async () => {
+            throw new Error("Unexpected keyring switch");
+          },
+          resetIdentityCache: () => {}
+        })
+      )
+    });
+    try {
+      const entry = await runtime.getOrCreateServer(
+        "aws-cleanup",
+        "environment"
+      );
+      const op = createOperation({
+        operationId: "op_aws_cleanup",
+        repo: "fixture/app",
+        environment: "dev",
+        provider: "aws"
       });
-      const run = vi.fn(async (args: string[]) => {
-        const command = args.join(" ");
-        if (command === "api /repos/fixture/app/environments/dev")
-          return { code: 0, stdout: '{"id":17,"name":"dev"}', stderr: "" };
-        if (
-          command === "api --method DELETE /repos/fixture/app/environments/dev"
-        )
-          return { code: 0, stdout: "", stderr: "" };
-        throw new Error(`Unexpected cleanup command: ${command}`);
+      op.context.githubLogin = executor.login;
+      setContext(op, {
+        awsDeployIdentityLock: { policyArn: lockArn, policyId: "LOCK0" }
       });
-      const executor = successfulSelectedGhExecutor({
-        login: "saved-account",
-        requiresKeyringSwitch: false,
-        run
+      recordGitHubEnvironment(op, {
+        state: "created",
+        origin: "this_operation",
+        repo: op.repo,
+        name: op.environment,
+        providerId: "17"
       });
-      const owner = createEnvironmentExecutionOwner();
-      const runtime = createTestCanvasServerRuntime({
-        executionOwner: owner,
-        awsEnabled,
-        accountContext: createEnvironmentAccountContext(
-          "aws-cleanup",
-          createGitHubAccountCoordinator({
-            createExecutor: async () => executor,
-            getActiveKeyringLogin: async () => executor.login,
-            switchKeyringAccount: async () => {
-              throw new Error("Unexpected keyring switch");
-            },
-            resetIdentityCache: () => {}
-          })
-        )
-      });
-      try {
-        const entry = await runtime.getOrCreateServer(
-          "aws-cleanup",
-          "environment"
-        );
-        const op = createOperation({
-          operationId: "op_aws_cleanup",
-          repo: "fixture/app",
-          environment: "dev",
-          provider: "aws"
-        });
-        op.context.githubLogin = executor.login;
-        setContext(op, {
-          awsDeployIdentityLock: { policyArn: lockArn, policyId: "LOCK0" }
-        });
-        recordGitHubEnvironment(op, {
-          state: "created",
-          origin: "this_operation",
-          repo: op.repo,
-          name: op.environment,
-          providerId: "17"
-        });
-        finish(op, "failed");
-        operations.put(op);
-        vi.spyOn(operations, "persist").mockResolvedValue(undefined);
+      finish(op, "failed");
+      operations.put(op);
+      vi.spyOn(operations, "persist").mockResolvedValue(undefined);
 
-        const response = await fetch(
-          `${entry.baseUrl}/api/operations/${op.operationId}/rollback`,
-          {
-            method: "POST",
-            headers: {
-              origin: entry.baseUrl,
-              "sec-fetch-site": "same-origin",
-              "x-radius-mutation-nonce": String(
-                entry.state.browserMutationNonce
-              )
-            }
+      const response = await fetch(
+        `${entry.baseUrl}/api/operations/${op.operationId}/rollback`,
+        {
+          method: "POST",
+          headers: {
+            origin: entry.baseUrl,
+            "sec-fetch-site": "same-origin",
+            "x-radius-mutation-nonce": String(entry.state.browserMutationNonce)
           }
-        );
-        expect(response.status).toBe(202);
-        await vi.waitFor(() => expect(op.endedAt).toBeTruthy(), {
-          timeout: 15000
-        });
-
-        expect(op.terminal).toMatchObject({ reason: "rollback-complete" });
-        const labels = op.steps.map((step: { label: string }) => step.label);
-        if (awsEnabled) {
-          expect(await aws.calls()).toEqual([
-            "--version",
-            "sts get-caller-identity --output json",
-            `iam get-policy --policy-arn ${lockArn} --output json`,
-            `iam delete-policy --policy-arn ${lockArn}`
-          ]);
-          expect(op.context.awsDeployIdentityLock).toBeNull();
-        } else {
-          expect(await aws.calls()).toEqual([]);
-          expect(op.context.awsDeployIdentityLock).toEqual({
-            policyArn: lockArn,
-            policyId: "LOCK0"
-          });
-          expect(labels).toContainEqual(
-            expect.stringMatching(
-              /^AWS environments are turned off, so Radius did not release the lock/
-            )
-          );
         }
-      } finally {
-        await owner.shutdown();
-        await runtime.stopServer("aws-cleanup", true);
-        await aws.restore();
-      }
+      );
+      expect(response.status).toBe(202);
+      await vi.waitFor(() => expect(op.endedAt).toBeTruthy(), {
+        timeout: 15000
+      });
+
+      expect(op.terminal).toMatchObject({ reason: "rollback-complete" });
+      const labels = op.steps.map((step: { label: string }) => step.label);
+      expect(await aws.calls()).toEqual([
+        "--version",
+        "sts get-caller-identity --output json",
+        `iam get-policy --policy-arn ${lockArn} --output json`,
+        `iam delete-policy --policy-arn ${lockArn}`
+      ]);
+      expect(op.context.awsDeployIdentityLock).toBeNull();
+      expect(labels).toContainEqual(
+        expect.stringContaining(
+          "Released the lock this setup held on IAM role radius-deploy-fixture-app"
+        )
+      );
+    } finally {
+      await owner.shutdown();
+      await runtime.stopServer("aws-cleanup", true);
+      await aws.restore();
     }
-  );
+  });
 
   it.each([
     ["an AWS setup", "aws", false],
@@ -800,7 +784,6 @@ describe("production environment owner HTTP binding", () => {
       // cleanup a rollback would schedule comes here too, with its command.
       const runtime = createTestCanvasServerRuntime({
         executionOwner: owner,
-        awsEnabled: true,
         environmentOperationRunner: async (operationId, commandId) => {
           runs.push(commandId);
           if (commandId) return;
@@ -1147,7 +1130,6 @@ describe("production environment owner HTTP binding", () => {
     const owner = createEnvironmentExecutionOwner();
     const runtime = createTestCanvasServerRuntime({
       executionOwner: owner,
-      awsEnabled: true,
       accountContext: createEnvironmentAccountContext(
         "aws-rollback",
         createGitHubAccountCoordinator({
@@ -1305,7 +1287,6 @@ describe("production environment owner HTTP binding", () => {
     const owner = createEnvironmentExecutionOwner();
     const runtime = createTestCanvasServerRuntime({
       executionOwner: owner,
-      awsEnabled: true,
       accountContext: createEnvironmentAccountContext(
         "aws-retry",
         createGitHubAccountCoordinator({
@@ -1452,8 +1433,7 @@ describe("production environment owner HTTP binding", () => {
       });
       const owner = createEnvironmentExecutionOwner();
       const runtime = createTestCanvasServerRuntime({
-        executionOwner: owner,
-        awsEnabled: true
+        executionOwner: owner
       });
       try {
         const entry = await runtime.getOrCreateServer(
@@ -2102,45 +2082,38 @@ describe("production environment owner HTTP binding", () => {
     }
   });
 
-  it.each([
-    [true, "releases the lock it holds"],
-    [false, "The lock it holds on the deploy identity stays"]
-  ])(
-    "projects the AWS switch (%s) into the status route's exit wording",
-    async (awsEnabled, wording) => {
-      const runtime = createTestCanvasServerRuntime({
-        executionOwner: createEnvironmentExecutionOwner(),
-        awsEnabled
+  it("projects the held AWS lock into the status route's exit wording", async () => {
+    const runtime = createTestCanvasServerRuntime({
+      executionOwner: createEnvironmentExecutionOwner()
+    });
+    try {
+      const entry = await runtime.getOrCreateServer("aws-off", "environment");
+      const op = createOperation({
+        operationId: "op_aws_switch_view",
+        repo: "fixture/app",
+        environment: "dev",
+        provider: "aws"
       });
-      try {
-        const entry = await runtime.getOrCreateServer("aws-off", "environment");
-        const op = createOperation({
-          operationId: "op_aws_switch_view",
-          repo: "fixture/app",
-          environment: "dev",
-          provider: "aws"
-        });
-        setContext(op, {
-          awsDeployIdentityLock: {
-            policyArn:
-              "arn:aws:iam::123456789012:policy/radius-lock-radius-deploy-fixture-app",
-            policyId: "LOCK0"
-          }
-        });
-        finish(op, "failed");
-        operations.put(op);
-        const status = await fetch(
-          `${entry.baseUrl}/api/operations/${op.operationId}`
-        );
-        const exit = (await status.json()).operation.actions.find(
-          (action: { id: string }) => action.id === "exit-setup"
-        );
-        expect(exit.description).toContain(wording);
-      } finally {
-        await runtime.stopServer("aws-off", true);
-      }
+      setContext(op, {
+        awsDeployIdentityLock: {
+          policyArn:
+            "arn:aws:iam::123456789012:policy/radius-lock-radius-deploy-fixture-app",
+          policyId: "LOCK0"
+        }
+      });
+      finish(op, "failed");
+      operations.put(op);
+      const status = await fetch(
+        `${entry.baseUrl}/api/operations/${op.operationId}`
+      );
+      const exit = (await status.json()).operation.actions.find(
+        (action: { id: string }) => action.id === "exit-setup"
+      );
+      expect(exit.description).toContain("releases the lock it holds");
+    } finally {
+      await runtime.stopServer("aws-off", true);
     }
-  );
+  });
 
   it("continues a restarted AWS setup from its saved request, taking back its own lock", async () => {
     const lockArn =
@@ -2359,8 +2332,7 @@ describe("production environment owner HTTP binding", () => {
       "iam delete-policy": { stdout: "" }
     });
     const runtime = createTestCanvasServerRuntime({
-      executionOwner: createEnvironmentExecutionOwner(),
-      awsEnabled: true
+      executionOwner: createEnvironmentExecutionOwner()
     });
     try {
       const entry = await runtime.getOrCreateServer("aws-panel", "environment");
@@ -2561,8 +2533,7 @@ describe("production environment owner HTTP binding", () => {
       invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
-      accountContext: createProductionGitHubAccountContext(),
-      awsEnabled: false
+      accountContext: createProductionGitHubAccountContext()
     };
     const complete = {
       ...options,
@@ -2580,8 +2551,7 @@ describe("production environment owner HTTP binding", () => {
       invalidateEnvironmentListing: () => {},
       deploymentRuntime: createFakeDeploymentRuntime(),
       executionOwner: createEnvironmentExecutionOwner(),
-      accountContext: createProductionGitHubAccountContext(),
-      awsEnabled: false
+      accountContext: createProductionGitHubAccountContext()
     };
     const complete = {
       ...options,
@@ -2590,25 +2560,6 @@ describe("production environment owner HTTP binding", () => {
     Reflect.deleteProperty(complete, "accountContext");
     expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
       "Missing canvas server dependency: accountContext"
-    );
-  });
-
-  it("refuses construction without the AWS switch", () => {
-    const options = {
-      ...createTestMutationClaims(),
-      invalidateEnvironmentListing: () => {},
-      deploymentRuntime: createFakeDeploymentRuntime(),
-      executionOwner: createEnvironmentExecutionOwner(),
-      accountContext: createProductionGitHubAccountContext(),
-      awsEnabled: false
-    };
-    const complete = {
-      ...options,
-      environment: createProductionEnvironmentBinding(options)
-    };
-    Reflect.deleteProperty(complete, "awsEnabled");
-    expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
-      "Missing canvas server dependency: awsEnabled"
     );
   });
 
@@ -3103,8 +3054,7 @@ function awsSetupRuntime(subjectCustomization?: unknown) {
         },
         resetIdentityCache: () => {}
       })
-    ),
-    awsEnabled: true
+    )
   });
   return { ...runtime, shutdown: owner.shutdown };
 }

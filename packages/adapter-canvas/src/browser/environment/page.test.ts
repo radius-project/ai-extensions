@@ -181,7 +181,6 @@ function fixture(
     repo?: string;
     branch?: string;
     activeSubtab?: string;
-    awsEnabled?: boolean;
     search?: string;
     omit?: readonly string[];
   } = {}
@@ -199,7 +198,6 @@ function fixture(
     repo,
     branch,
     activeSubtab: state.activeSubtab ?? "environments",
-    awsEnabled: state.awsEnabled ?? false,
     mutationNonce: "browser-nonce"
   });
   add(stateElement);
@@ -527,7 +525,7 @@ describe("initializeEnvironmentPage", () => {
   });
 
   it("offers AWS profiles in the environment wizard with the AWS switch on and discovers in their account and region", async () => {
-    const page = fixture({ awsEnabled: true });
+    const page = fixture();
     page.browser.nav.search = "?page=environment&new=1&profile=aws-prod";
     page.browser.net.handle(
       `${CREDENTIAL_PROFILES_PATH}?repo=${encodeURIComponent(page.repo)}`,
@@ -552,25 +550,6 @@ describe("initializeEnvironmentPage", () => {
       accountId: "123456789012",
       region: "us-east-1"
     });
-  });
-
-  it("keeps AWS profiles out of the wizard while the AWS switch is off", async () => {
-    const page = fixture();
-    page.browser.nav.search = "?page=environment&new=1&profile=aws-prod";
-    page.browser.net.handle(
-      `${CREDENTIAL_PROFILES_PATH}?repo=${encodeURIComponent(page.repo)}`,
-      () => jsonResponse({ profiles: [profile("aws")] })
-    );
-
-    initializeEnvironmentPage(page.browser.context);
-    await flushPromises();
-    await flushPromises();
-
-    expect(page.elements["env-profile-summary"].textContent).toBe(
-      "No credential profile selected"
-    );
-    expect(pageInput(page, "env-step1-next").disabled).toBe(true);
-    expect(page.elements["env-profile-options"].children).toHaveLength(0);
   });
 
   it("keeps AWS profiles unavailable when the wizard only selects Azure", async () => {
@@ -1508,7 +1487,7 @@ describe("initializeEnvironmentPage", () => {
   );
 
   it("disables Create Environment while the AWS subnets span fewer than two zones", async () => {
-    const page = fixture({ awsEnabled: true });
+    const page = fixture();
     page.browser.nav.search = "?page=environment&new=1&profile=aws-prod";
     page.browser.net.handle(
       `${CREDENTIAL_PROFILES_PATH}?repo=${encodeURIComponent(page.repo)}`,

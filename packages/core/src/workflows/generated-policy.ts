@@ -186,10 +186,8 @@ export function assertTrustedGeneratedWorkflow(
     fail("the trusted non-mutating GHCR push-permission probe is required.");
 }
 
-export function deployWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE]
-    : [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE];
+export function deployWorkflowFiles(): string[] {
+  return [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE];
 }
 
 export function stripAwsDispatcherJob(yaml: string): string {

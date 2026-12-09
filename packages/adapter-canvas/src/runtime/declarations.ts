@@ -379,7 +379,7 @@ export const RADIUS_TOOL_DECLARATIONS: readonly ToolDeclaration[] = deepFreeze([
           type: "string",
           enum: ["azure", "aws"],
           description:
-            "Cloud provider. Uses the prior target's provider, otherwise azure. AWS requires the runtime's AWS switch."
+            "Cloud provider. Uses the prior target's provider, otherwise azure."
         },
         appFile: {
           type: "string",

@@ -667,7 +667,6 @@ const workflowSyncState = new Map<string, number>();
 // the session worktree branch (when it matches the repo) so the sync updates
 // both the default branch and the branch a worktree-consistent deploy runs.
 function kickoffWorkflowSync(
-  includeAws: boolean,
   repo: string,
   managedEnvironments: ManagedEnvironment[],
   workingBranch: string
@@ -681,7 +680,6 @@ function kickoffWorkflowSync(
   workflowSyncState.set(key, Date.now());
   syncRepoWorkflows(repo, managedEnvironments, {
     workingBranch: workingBranch || "",
-    includeAws,
     log: (m) => console.error(`[radius workflow-sync] ${repo}: ${m}`)
   })
     .then((r) => {
@@ -715,7 +713,6 @@ function kickoffWorkflowSync(
 // matches the repo) is synced alongside the default branch so a
 // worktree-consistent run uses current files on both.
 async function ensureWorkflowsCurrent(
-  includeAws: boolean,
   repo: string,
   environment: string,
   provider: string,
@@ -745,7 +742,6 @@ async function ensureWorkflowsCurrent(
         // the default branch, so a never-committed (or wrongly-refed) file 404s;
         // creating it here makes the dispatch self-healing.
         create: true,
-        includeAws,
         log: (m) => console.error(`[radius workflow-presync] ${repo}: ${m}`)
       }
     );
@@ -770,25 +766,20 @@ async function ensureWorkflowsCurrent(
   } catch (e) {
     console.error(`[radius workflow-presync] ${repo}: ${errorMessage(e)}`);
   }
-  if (includeAws) {
-    await requireCurrentAwsWorkflows(
-      { provider, files: only, workingBranch },
-      {
-        environmentProvider: () =>
-          createEnvironmentProviderReader(runCommand)(repo, environment),
-        defaultBranch: () => getDefaultBranch(repo),
-        templates: async () => ({
-          ...(await workflowTemplates(true).deploy(
-            environment,
-            ".radius/app.bicep"
-          )),
-          ...(await workflowTemplates(true).delete(environment))
-        }),
-        readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
-        errorMessage
-      }
-    );
-  }
+  await requireCurrentAwsWorkflows(
+    { provider, files: only, workingBranch },
+    {
+      environmentProvider: () =>
+        createEnvironmentProviderReader(runCommand)(repo, environment),
+      defaultBranch: () => getDefaultBranch(repo),
+      templates: async () => ({
+        ...(await workflowTemplates.deploy(environment, ".radius/app.bicep")),
+        ...(await workflowTemplates.delete(environment))
+      }),
+      readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
+      errorMessage
+    }
+  );
   return result;
 }
 
@@ -1484,17 +1475,13 @@ export type EnvironmentDeletionCoordinatorPorts = Omit<
 >;
 
 function productionEnvironmentDeletionPorts(
-  includeAws: boolean,
   awsEnvironmentAccess: AwsEnvironmentAccess<EnvironmentOperationRecord>
 ): EnvironmentDeletionCoordinatorPorts {
   return {
     deleteRadiusEnvironment: createRadiusEnvironmentWorkflowDeletion({
-      workflowFiles: deleteEnvironmentWorkflowFiles(includeAws),
-      ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(
-        undefined,
-        includeAws
-      ),
-      generateDeleteWorkflow: workflowTemplates(includeAws).delete,
+      workflowFiles: deleteEnvironmentWorkflowFiles(true),
+      ensureWorkflowsCurrent,
+      generateDeleteWorkflow: workflowTemplates.delete,
       getDefaultBranch,
       fetchFileFromRepo,
       runGh: runGhForDeploy,
@@ -1582,16 +1569,12 @@ export function createInstanceRequestCoordinator(
   resolveBaseUrl: () => string,
   environmentDeletionPorts: EnvironmentDeletionCoordinatorPorts,
   dependencies: {
-    awsEnabled: boolean;
     executionOwner: EnvironmentExecutionOwner;
     createExecution: ProductionEnvironmentBinding["createExecution"];
     operationControl: OperationControlService;
     servers: ReadonlyMap<string, CanvasServerEntry>;
   }
 ) {
-  const { awsEnabled } = dependencies;
-  if (typeof awsEnabled !== "boolean")
-    throw new Error("Missing request coordinator dependency: awsEnabled");
   if (typeof dependencies.operationControl !== "function") {
     throw new Error("Missing request coordinator dependency: operationControl");
   }
@@ -1703,7 +1686,6 @@ export function createInstanceRequestCoordinator(
       state.activeSubtab =
         page === "credentials" ? "credentials" : "environments";
     }
-    state.awsEnabled = awsEnabled;
     if (renderer) {
       res.writeHead(200);
       res.end(renderer(state));
@@ -1786,10 +1768,6 @@ export interface ProductionCanvasServerRuntimeOptions {
   >[0]["reserveMutation"];
   cliExec?: typeof cliExec;
   buildGraphViaRad?: typeof buildGraphViaRad;
-  // The developer-only AWS switch, read once by the composition root. Off, AWS
-  // stays hidden: no AWS provider, no AWS environment create or delete, and no
-  // AWS workflows committed to the repository.
-  awsEnabled: boolean;
   serverDependencies?: Pick<
     CanvasServerDependencyOverrides,
     | "createHttpServer"
@@ -1844,14 +1822,11 @@ export function createProductionCanvasServerRuntime(
     accountContext,
     environmentDeletionPorts,
     serverDependencies,
-    awsEnabled,
     cliExec: cliExecPort = cliExec,
     buildGraphViaRad: buildGraphPort = buildGraphViaRad
   } = options;
   if (!executionOwner)
     throw new Error("Missing canvas server dependency: executionOwner");
-  if (typeof awsEnabled !== "boolean")
-    throw new Error("Missing canvas server dependency: awsEnabled");
   if (!accountContext)
     throw new Error("Missing canvas server dependency: accountContext");
   if (!environment)
@@ -2011,7 +1986,7 @@ export function createProductionCanvasServerRuntime(
       latest: (repo) => operations.latest(repo),
       latestAny: () => operations.latestAny(),
       get: (operationId) => operations.get(operationId),
-      toClientView: (record: any) => toClientView(record, { awsEnabled }),
+      toClientView: (record: any) => toClientView(record),
       productVersion: resolveGeneratorVersion,
       now: () => Date.now()
     },
@@ -2084,7 +2059,6 @@ export function createProductionCanvasServerRuntime(
       onExecutionShutdown: (listener) => executionOwner.onShutdown(listener),
       resolveDeploymentWith: (execute, redact) =>
         deploymentLookupFor(execute, redact).resolveEnvDeployment,
-      awsEnabled,
       now: Date.now,
       id: randomUUID,
       sleep: sleepMs,
@@ -2130,7 +2104,6 @@ export function createProductionCanvasServerRuntime(
     localDeploymentBlocksMutation: () => false,
     readProcessEnv: () => process.env,
     awsTrustRepair: createAwsTrustRepairService({
-      awsEnabled,
       reserveMutation: options.reserveDeploymentMutation,
       readInstanceState: (instanceId) =>
         canvasServer.instances.get(instanceId)?.state,
@@ -2325,7 +2298,6 @@ export function createProductionCanvasServerRuntime(
   // and are injected rather than moved, so the route module spawns nothing and
   // reads no module-level mutable state.
   const environmentsDependencies: EnvironmentsDependencies = {
-    awsEnabled,
     ...verificationStatusDependencies,
     repoMatchesWorkspace,
     readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
@@ -2347,7 +2319,7 @@ export function createProductionCanvasServerRuntime(
     createOperation,
     buildDeleteStages: (options) => buildDeleteStages(options),
     startOperation: (op) => operations.start(op),
-    toClientView: (record: any) => toClientView(record, { awsEnabled }),
+    toClientView: (record: any) => toClientView(record),
     scheduleEnvironmentOperation: scheduleEnvironmentOperationForInstance,
     cliExec: (command, args, options, callback) => {
       cliExecPort(command, args, options, callback);
@@ -2373,7 +2345,7 @@ export function createProductionCanvasServerRuntime(
     },
     envListCacheGeneration: (repo) => envListCache.generation(repo),
     envListTtlMs: ENV_LIST_TTL_MS,
-    kickoffWorkflowSync: kickoffWorkflowSync.bind(undefined, awsEnabled),
+    kickoffWorkflowSync,
     now: () => Date.now(),
     findWorkflowRun: (
       repo,
@@ -2451,12 +2423,8 @@ export function createProductionCanvasServerRuntime(
             instanceId,
             () => baseUrl,
             environmentDeletionPorts ??
-              productionEnvironmentDeletionPorts(
-                awsEnabled,
-                awsEnvironmentAccess
-              ),
+              productionEnvironmentDeletionPorts(awsEnvironmentAccess),
             {
-              awsEnabled,
               executionOwner,
               createExecution: environment.createExecution,
               operationControl: (input, publish) =>

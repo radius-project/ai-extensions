@@ -545,7 +545,6 @@ async function crashedHoldingLock(s: AwsScenario): Promise<string> {
 // Abandon setup and Exit setup release a lock the setup still records.
 async function releaseLock(s: AwsScenario, operationId: string) {
   await releaseRecordedAwsLock(operations.get(operationId), {
-    awsEnabled: true,
     remove: (lock) => removeAwsDeployIdentityLock(lock, s.outside.runAws),
     errorMessage: String
   });

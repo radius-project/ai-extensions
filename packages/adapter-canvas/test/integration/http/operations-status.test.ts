@@ -135,7 +135,7 @@ const DIAGNOSTIC_OPERATION: OperationActionRecord = {
   request: { azure: { clientSecret: "SECRET_CLIENT_SECRET" } }
 };
 
-function start(strictBrowserMutations = false, awsEnabled = false): Harness {
+function start(strictBrowserMutations = false): Harness {
   const claims: string[] = [];
   const attachment = { generation: 1 };
   const records = new Map<string, OperationActionRecord>([
@@ -234,7 +234,6 @@ function start(strictBrowserMutations = false, awsEnabled = false): Harness {
         throw new Error("Stop cannot schedule work");
       },
       invalidateEnvironmentListing: () => {},
-      awsEnabled: true,
       removeAwsDeployIdentityLock: async () => {
         throw new Error("Unexpected AWS lock removal");
       }
@@ -255,7 +254,6 @@ function start(strictBrowserMutations = false, awsEnabled = false): Harness {
         now: () => Date.parse("2026-08-27T11:00:00.000Z")
       },
       {
-        awsEnabled,
         claimSelectionHandle: ({ handle }) => {
           claims.push(handle);
           return {
@@ -425,7 +423,7 @@ describe("operations-status real-loopback HIT (RF-08)", () => {
     }
   });
 
-  it("keeps the disabled AWS gate ahead of namespace validation and account claims", async () => {
+  it("refuses an invalid AWS namespace before account claims", async () => {
     const h = start();
     const entry = await container!.getOrCreate("panel-a");
     const response = await fetch(`${entry.baseUrl}/api/operations`, {
@@ -440,9 +438,8 @@ describe("operations-status real-loopback HIT (RF-08)", () => {
     expect(response.status).toBe(400);
     expect(response.headers.get("content-type")).toBe("application/json");
     expect(response.headers.get("cache-control")).toBeNull();
-    expect(await response.json()).toEqual({
-      code: "provider-unsupported",
-      error: `Creating AWS environments isn't supported yet. "dev" was not created.`
+    expect(await response.json()).toMatchObject({
+      code: "invalid-kubernetes-namespace"
     });
     expect(h.claims).toEqual([]);
     expect(h.running.size).toBe(0);
@@ -459,7 +456,7 @@ describe("operations-status real-loopback HIT (RF-08)", () => {
   ])(
     "preserves enabled AWS selectors through the HTTP contract: %j",
     async (selectors) => {
-      const h = start(false, true);
+      const h = start();
       const entry = await container!.getOrCreate("panel-a");
       const response = await fetch(`${entry.baseUrl}/api/operations`, {
         method: "POST",
@@ -527,7 +524,7 @@ describe("operations-status real-loopback HIT (RF-08)", () => {
   ])(
     "rejects AWS setup with %s before registering setup work",
     async (_label, fields) => {
-      const harness = start(false, true);
+      const harness = start();
       const entry = await container!.getOrCreate("panel-a");
 
       const response = await fetch(`${entry.baseUrl}/api/operations`, {

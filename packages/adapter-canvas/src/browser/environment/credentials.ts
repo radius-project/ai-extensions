@@ -146,8 +146,6 @@ export interface CredentialsPaneOptions {
   /** Nonce for mutating requests; run-command hand-off is rejected without it. */
   mutationNonce: string;
   ghCommandPresentation?: GhCommandPresentation;
-  // The developer-only AWS switch; off, AWS profiles cannot create environments.
-  awsEnabled?: boolean;
   decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
@@ -182,8 +180,7 @@ export function parseCredentialProfiles(payload: unknown): CredentialProfile[] {
 }
 
 export function credentialRowsMarkup(
-  profiles: readonly CredentialProfile[],
-  awsEnabled: boolean
+  profiles: readonly CredentialProfile[]
 ): string {
   if (profiles.length === 0) {
     return '<tr><td class="rad-table__env">No credential profiles created yet.</td><td></td><td></td><td class="rad-table__actions"></td></tr>';
@@ -199,11 +196,8 @@ export function credentialRowsMarkup(
         )}</td>` +
         `<td>${environmentStatusMarkup(profile.status)}</td>` +
         '<td class="rad-table__actions">' +
-        ((
-          profile.provider !== "azure" &&
-          (profile.provider !== "aws" || !awsEnabled)
-        ) ?
-          `<button class="rad-btn rad-btn--neutral" style="margin:0;" disabled title="${profile.provider === "aws" ? "AWS environments are not yet supported" : "This credential provider is not supported"}">Create Env</button>`
+        (profile.provider !== "azure" && profile.provider !== "aws" ?
+          '<button class="rad-btn rad-btn--neutral" style="margin:0;" disabled title="This credential provider is not supported">Create Env</button>'
         : `<button class="rad-btn rad-btn--neutral js-cred-createenv" data-name="${name}" style="margin:0;">Create Env</button>`) +
         `<button class="rad-btn rad-btn--danger-outline js-cred-delete" data-name="${name}" style="margin:0;">Delete Profile</button>` +
         "</td></tr>"
@@ -639,7 +633,7 @@ export function initializeCredentialsPane(
     const request = ++tableRequest;
     release(rows);
     if (!options.repo) {
-      credTableBody.innerHTML = credentialRowsMarkup([], false);
+      credTableBody.innerHTML = credentialRowsMarkup([]);
       return;
     }
     credTableBody.innerHTML =
@@ -656,10 +650,7 @@ export function initializeCredentialsPane(
         (payload) => {
           if (!active || request !== tableRequest) return;
           const profiles = parseCredentialProfiles(payload);
-          credTableBody.innerHTML = credentialRowsMarkup(
-            profiles,
-            options.awsEnabled === true
-          );
+          credTableBody.innerHTML = credentialRowsMarkup(profiles);
           wireRows();
         },
         (error: unknown) => {

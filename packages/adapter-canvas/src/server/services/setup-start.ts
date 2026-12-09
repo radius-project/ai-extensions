@@ -58,12 +58,6 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         code: "environment-required"
       });
     }
-    if (provider === "aws" && !dependencies.awsEnabled) {
-      return result(400, {
-        error: `Creating AWS environments isn't supported yet. "${environment}" was not created.`,
-        code: "provider-unsupported"
-      });
-    }
     const namespace =
       (
         data.namespace === undefined ||

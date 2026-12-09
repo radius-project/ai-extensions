@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { admitEnvironmentDelete } from "./environment-delete-admission.js";
 import type { DeploymentApplicationIdentity } from "./deployment-lookup-policy.js";
 
-const input = { repo: "octo/app", environment: "dev", awsEnabled: false };
+const input = { repo: "octo/app", environment: "dev" };
 const target = {
   provider: "azure",
   clientId: "app",
@@ -117,34 +117,27 @@ describe("environment delete admission", () => {
   });
 
   it.each([
-    ["azure", false, true],
-    ["aws", false, false],
-    ["aws", true, true],
-    ["unknown", true, false]
-  ])(
-    "admits %s with AWS enabled=%s only when supported",
-    async (provider, awsEnabled, admitted) => {
-      const dependencies = ports();
-      const discovered = { ...target, provider };
-      dependencies.discoverEnvironmentTarget.mockResolvedValue(discovered);
-      const result = await admitEnvironmentDelete(
-        { ...input, awsEnabled },
-        dependencies
-      );
+    ["azure", true],
+    ["aws", true],
+    ["unknown", false]
+  ])("admits %s only when supported", async (provider, admitted) => {
+    const dependencies = ports();
+    const discovered = { ...target, provider };
+    dependencies.discoverEnvironmentTarget.mockResolvedValue(discovered);
+    const result = await admitEnvironmentDelete(input, dependencies);
 
-      expect(result).toEqual(
-        admitted ?
-          { kind: "admitted", provider, target: discovered }
-        : { kind: "provider-unsupported", provider }
-      );
-      expect(dependencies.readActiveDeployment).toHaveBeenCalledWith(
-        "octo/app",
-        "dev"
-      );
-      expect(dependencies.discoverEnvironmentTarget).toHaveBeenCalledWith(
-        "octo/app",
-        "dev"
-      );
-    }
-  );
+    expect(result).toEqual(
+      admitted ?
+        { kind: "admitted", provider, target: discovered }
+      : { kind: "provider-unsupported", provider }
+    );
+    expect(dependencies.readActiveDeployment).toHaveBeenCalledWith(
+      "octo/app",
+      "dev"
+    );
+    expect(dependencies.discoverEnvironmentTarget).toHaveBeenCalledWith(
+      "octo/app",
+      "dev"
+    );
+  });
 });

@@ -334,8 +334,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       initialPage,
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath,
-      aws: true
+      workspacePath: cloud.workspacePath
     });
   }
 

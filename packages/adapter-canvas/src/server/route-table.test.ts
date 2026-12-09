@@ -52,7 +52,6 @@ const productionHandlers = {
       now: () => 0
     },
     {
-      awsEnabled: false,
       isValidRepoSlug: () => false,
       isResourceGroupName: () => false,
       isAksClusterName: () => false,
@@ -111,7 +110,6 @@ const productionHandlers = {
     cancelVerificationWorkflow: () => Promise.resolve("inactive"),
     schedule: () => true,
     invalidateEnvironmentListing: () => {},
-    awsEnabled: true,
     removeAwsDeployIdentityLock: () =>
       Promise.resolve({ ok: true, removed: true })
   }),
@@ -376,7 +374,6 @@ const productionHandlers = {
     })
   }),
   ...createEnvironmentsRoutes({
-    awsEnabled: false,
     errorMessage: (error) => String(error),
     redactDiagnostic: (value) => value,
     repoMatchesWorkspace: () => false,

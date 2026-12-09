@@ -104,7 +104,6 @@ describe("environmentPage", () => {
       repo: "octo/app",
       branch: "feature/x",
       activeSubtab: "credentials",
-      awsEnabled: false,
       mutationNonce: ""
     });
     expect(html).toContain(browserEntryMarker("environment-page"));
@@ -112,20 +111,14 @@ describe("environmentPage", () => {
     expectSafeInlineScripts(html);
   });
 
-  it.each([
-    [false, '<option value="aws" disabled>AWS (coming soon)</option>'],
-    [true, '<option value="aws">AWS</option>']
-  ])(
-    "carries the AWS switch (%s) into page state and the credential form",
-    (awsEnabled, option) => {
-      const html = environmentPage({ contextRepo: "octo/app", awsEnabled });
+  it("offers AWS in the credential form without a page-state switch", () => {
+    const html = environmentPage({ contextRepo: "octo/app" });
 
-      expect(
-        readBrowserPageState(html, ENVIRONMENT_PAGE_STATE_ID)
-      ).toMatchObject({ awsEnabled });
-      expect(html).toContain(option);
-    }
-  );
+    expect(
+      readBrowserPageState(html, ENVIRONMENT_PAGE_STATE_ID)
+    ).not.toHaveProperty("awsEnabled");
+    expect(html).toContain('<option value="aws">AWS</option>');
+  });
 
   it("serializes the host-specific GitHub CLI presentation", () => {
     const html = environmentPage({
@@ -161,7 +154,6 @@ describe("environmentPage", () => {
       repo: "octo/app",
       branch: "feature/x",
       activeSubtab: "credentials",
-      awsEnabled: false,
       mutationNonce: HOSTILE_STATE
     });
     expectSafeInlineScripts(html);
@@ -178,7 +170,6 @@ describe("environmentPage", () => {
       repo: HOSTILE_STATE,
       branch: HOSTILE_STATE,
       activeSubtab: "environments",
-      awsEnabled: false,
       mutationNonce: ""
     });
     expect(html).not.toContain("<script>alert(1)</script>");

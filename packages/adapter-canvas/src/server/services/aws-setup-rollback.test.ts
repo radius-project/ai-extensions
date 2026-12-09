@@ -123,7 +123,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     const pass = await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access,
       steps
@@ -181,7 +180,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access,
       steps: []
@@ -203,7 +201,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     const pass = await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access: fakeAccess(deleted, {
         released: false,
@@ -232,7 +229,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     const pass = await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access,
       steps: []
@@ -256,7 +252,6 @@ describe("rollbackAwsSetupArtifacts", () => {
         saved.push(structuredClone(op.context.awsDeployIdentityLock));
       },
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access: fakeAccess(deleted, { lock }),
       steps: []
@@ -271,7 +266,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access: fakeAccess(deleted, { lock, released: false }),
       steps: []
@@ -286,7 +280,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access: fakeAccess(() => null),
       steps: []
@@ -302,7 +295,6 @@ describe("rollbackAwsSetupArtifacts", () => {
         persist,
         isStopped: () => true,
         attempt: 1,
-        awsEnabled: true,
         selected: provenOwnedCleanupTargets(op),
         access,
         steps: []
@@ -325,7 +317,6 @@ describe("rollbackAwsSetupArtifacts", () => {
       persist,
       isStopped,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access,
       steps: []
@@ -372,7 +363,6 @@ describe("rollbackAwsSetupArtifacts", () => {
           });
         },
         attempt: 1,
-        awsEnabled: true,
         selected: provenOwnedCleanupTargets(op),
         access,
         steps: []
@@ -399,7 +389,6 @@ describe("rollbackAwsSetupArtifacts", () => {
       rollbackAwsSetupArtifacts(op, {
         persist,
         attempt: 1,
-        awsEnabled: true,
         selected: provenOwnedCleanupTargets(op),
         access: fakeAccess(deleted, { fails: new Error("boom") }),
         steps: []
@@ -412,7 +401,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     const pass = await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access: fakeAccess((key) =>
         key.startsWith("aws_role#") ?
@@ -432,26 +420,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     expect(op.setupArtifacts.awsRole.state).toBe("created");
   });
 
-  it("runs no AWS command while AWS is turned off", async () => {
-    const op = setupWithChanges();
-    const access = fakeAccess(deleted);
-    const pass = await rollbackAwsSetupArtifacts(op, {
-      persist,
-      attempt: 1,
-      awsEnabled: false,
-      selected: provenOwnedCleanupTargets(op),
-      access,
-      steps: []
-    });
-    expect(access.rollback).not.toHaveBeenCalled();
-    expect(pass.results.every((entry) => entry.outcome === "warning")).toBe(
-      true
-    );
-    expect(pass.warnings[0]).toBe(
-      `AWS environments are turned off, so Radius did not remove IAM role ${ROLE} on EKS cluster shop (us-west-2).`
-    );
-  });
-
   it("does nothing when no AWS change is selected", async () => {
     const op = setupWithChanges();
     const access = fakeAccess(deleted);
@@ -459,7 +427,6 @@ describe("rollbackAwsSetupArtifacts", () => {
       await rollbackAwsSetupArtifacts(op, {
         persist,
         attempt: 1,
-        awsEnabled: true,
         selected: provenOwnedCleanupTargets(op).filter(
           (target) => target.artifactType === "github_environment"
         ),
@@ -477,7 +444,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access,
       steps: []
@@ -494,7 +460,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access,
       steps: []
@@ -510,7 +475,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     const pass = await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: provenOwnedCleanupTargets(op),
       access: fakeAccess((key) => ({
         key,
@@ -539,7 +503,6 @@ describe("rollbackAwsSetupArtifacts", () => {
     await rollbackAwsSetupArtifacts(op, {
       persist,
       attempt: 1,
-      awsEnabled: true,
       selected: [
         ...selected,
         { artifactType: "aws_role_policy", key: "x", identity: "missing" },
@@ -588,7 +551,6 @@ describe("rollbackAwsSetupArtifacts", () => {
           );
         },
         attempt: 1,
-        awsEnabled: true,
         selected: provenOwnedCleanupTargets(op),
         access: answering(deleted),
         steps: []
@@ -613,7 +575,6 @@ describe("rollbackAwsSetupArtifacts", () => {
       const pass = await rollbackAwsSetupArtifacts(op, {
         persist: persisted,
         attempt: 1,
-        awsEnabled: true,
         selected: provenOwnedCleanupTargets(op),
         access: answering((key) => ({
           key,

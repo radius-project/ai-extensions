@@ -358,38 +358,16 @@ describe("canvas pages over real loopback HTTP", () => {
     expect(entry.state.activeSubtab).toBe("environments");
   });
 
-  it("serves the AWS credential provider as visible but disabled while the AWS switch is off", async () => {
+  it("serves the AWS credential provider as an enabled option", async () => {
     resetState({ contextRepo: "octo/app" });
 
     const response = await get("/?page=credentials");
 
-    expect(response.body).toContain(
-      '<option value="aws" disabled>AWS (coming soon)</option>'
-    );
+    expect(response.body).toContain('<option value="aws">AWS</option>');
+    expect(response.body).not.toContain("coming soon");
     expect(
       readBrowserPageState(response.body, ENVIRONMENT_PAGE_STATE_ID)
-    ).toMatchObject({ awsEnabled: false });
-  });
-
-  it("serves the AWS credential provider as an enabled option with the AWS switch on", async () => {
-    const aws = createTestCanvasServerRuntime({
-      executionOwner: createEnvironmentExecutionOwner(),
-      awsEnabled: true
-    });
-    const awsEntry = await aws.getOrCreateServer("pages-http-aws", "graph");
-    try {
-      Object.assign(awsEntry.state, { contextRepo: "octo/app" });
-      const response = await fetch(awsEntry.baseUrl + "/?page=credentials");
-      const body = await response.text();
-
-      expect(body).toContain('<option value="aws">AWS</option>');
-      expect(body).not.toContain("coming soon");
-      expect(
-        readBrowserPageState(body, ENVIRONMENT_PAGE_STATE_ID)
-      ).toMatchObject({ awsEnabled: true });
-    } finally {
-      await aws.stopServer("pages-http-aws", true);
-    }
+    ).not.toHaveProperty("awsEnabled");
   });
 
   it("keeps the deploy role out of the AWS credential profile form", async () => {
