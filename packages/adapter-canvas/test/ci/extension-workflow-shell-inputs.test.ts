@@ -59,8 +59,7 @@ const EXTENSION_DIRECTORY = path.resolve(
 // diff.
 const KNOWN_UNHARDENED = new Set([
   "delete-aws.yml",
-  "run-rad-commands-aws.yml",
-  "verify-aws.yml"
+  "run-rad-commands-aws.yml"
 ]);
 
 interface Step {
