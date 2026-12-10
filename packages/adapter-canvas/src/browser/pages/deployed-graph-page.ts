@@ -5,7 +5,7 @@ import { createGraphProgress } from "../graph/progress.js";
 import {
   githubRepositoryUrl,
   parseGraphResources
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import { createEnvironmentConfirmDialog } from "../environment/confirm-dialog.js";
 import { deletionInventoryResources } from "../deletion-inventory.js";
 import {
@@ -983,12 +983,7 @@ export function initializeDeployedGraphPage(
         return;
       }
       forceConfirm.show({
-        ...forceDeletePrompt(
-          application,
-          environment,
-          result.resourceState,
-          result.forced
-        ),
+        ...forceDeletePrompt(application, environment, result),
         onConfirm: () => runDelete(application, environment, true, expected)
       });
     });

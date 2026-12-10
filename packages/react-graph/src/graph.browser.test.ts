@@ -1119,7 +1119,10 @@ async function dragBy(
     );
     await new Promise(requestAnimationFrame);
   }
-  window.dispatchEvent(new MouseEvent("mouseup", init(x + dx, y + dy)));
+  const dropTarget = document.elementFromPoint(x + dx, y + dy) ?? document;
+  dropTarget.dispatchEvent(
+    new MouseEvent("mouseup", { ...init(x + dx, y + dy), buttons: 0 })
+  );
 }
 
 async function waitForStableTransform(viewport: HTMLElement): Promise<string> {
@@ -1736,7 +1739,7 @@ describe("graph view in a real browser", () => {
     expect(Number(pattern?.getAttribute("width")) / zoom).toBeCloseTo(16);
 
     const before = wrapper?.style.transform;
-    // React Flow 12 spends the first move past its drag threshold starting the
+    // React Flow spends the first move past its drag threshold starting the
     // drag, so a single-step drop never moves the node. Drag in real steps.
     await dragBy(web, 100, 50);
     await waitFor(() => expect(wrapper?.style.transform).not.toBe(before));
@@ -1753,10 +1756,12 @@ describe("graph view in a real browser", () => {
     const hostBox = host.getBoundingClientRect();
     for (const node of host.querySelectorAll(".rad-node")) {
       const box = node.getBoundingClientRect();
-      expect(box.left).toBeGreaterThan(hostBox.left);
-      expect(box.right).toBeLessThan(hostBox.right);
-      expect(box.top).toBeGreaterThan(hostBox.top);
-      expect(box.bottom).toBeLessThan(hostBox.bottom);
+      expect(box.left - hostBox.left).toBeGreaterThan(hostBox.width * 0.07);
+      expect(hostBox.right - box.right).toBeGreaterThan(hostBox.width * 0.07);
+      expect(box.top - hostBox.top).toBeGreaterThan(hostBox.height * 0.07);
+      expect(hostBox.bottom - box.bottom).toBeGreaterThan(
+        hostBox.height * 0.07
+      );
     }
     for (const [name, expected] of [
       ["Zoom Out", 0.2],
@@ -2159,7 +2164,7 @@ describe("graph view in a real browser", () => {
     expect(graph.update(next.resources)).toBe(true);
 
     await card("api");
-    // React Flow 12 queues the fit until the new cards are measured, so wait
+    // React Flow queues the fit until the new cards are measured, so wait
     // for the outcome rather than a timer: every new card inside the frame.
     await waitFor(() => {
       const frame = host.getBoundingClientRect();

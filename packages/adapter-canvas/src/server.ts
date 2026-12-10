@@ -166,6 +166,8 @@ import {
   buildDeployMessageMap,
   buildDeployStatusMap,
   createDeployStatusReader,
+  downloadWorkflowArtifact,
+  listWorkflowArtifacts,
   settleDeployStatuses
 } from "./deploy-artifacts.js";
 import { graphPage } from "./pages/graph-page.js";
@@ -1501,6 +1503,8 @@ function productionEnvironmentDeletionPorts(
       processEnv: process.env,
       findWorkflowRun,
       getRunDetail,
+      listWorkflowArtifacts,
+      downloadWorkflowArtifact,
       sleep: sleepMs,
       now: Date.now,
       random: Math.random,

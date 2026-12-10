@@ -18,7 +18,7 @@ A red run here is one of three completely different things, and they need three 
 
 Open the run, open the failing step, and answer one question: **did the product's own command fail, or did something around it?**
 
-The job runs the Azure journey, then the AWS journey, even when Azure failed. Their steps are `Run Azure Cloud E2E` and `Run AWS Cloud E2E`, and the scheduled failure issue names each cloud's result. For an AWS failure, see also [AWS journey failures](#aws-journey-failures).
+The job runs the Azure journey, then the AWS journey, even when Azure failed. Their steps are `Run Azure Cloud E2E` and `Run AWS Cloud E2E`, and the scheduled failure issue names each cloud's result. On the default harness host, both journeys run with the `RADIUS_CANVAS_AWS` developer switch on, so the Azure journey also checks that Azure keeps working when the canvas adds the AWS workflows to a repository. For an AWS failure, see also [AWS journey failures](#aws-journey-failures).
 
 1. Read the top of the failure. `assertCleanSlate()` naming a leftover artifact is **leaked state** - stop, jump to [Leaked state](#leaked-state).
 2. If the failure is an `az` or Graph error before the journey reaches the product, it is **infrastructure** - jump to [Infrastructure failure](#infrastructure-failure).
@@ -323,7 +323,7 @@ The run signs in with your `gh` session only when `CI` isn't set and your copy's
 
 ## Run the journey in the GitHub Copilot app
 
-By default, the suite drives this checkout's canvas in headless Chromium on Linux. This is the production path. Scheduled runs use it unless the optional host variable selects the app. The workflow gives both hosts 360 minutes. The AWS journey runs only on the harness for now; on the app host its steps skip and say why.
+By default, the suite drives this checkout's canvas in headless Chromium on Linux. This is the production path. Scheduled runs use it unless the optional host variable selects the app. The workflow gives both hosts 360 minutes. The AWS journey runs only on the harness for now; on the app host its steps skip and say why. The app host also runs the Azure journey with the AWS switch off, because the app reads the switch from its own environment, which the host doesn't set.
 
 You can also drive the same journey through the GitHub Copilot desktop app on a disposable GitHub-hosted Windows runner. This host is opt-in. It adds one test that runs first. The test opens a preparation session and waits for an explicit Idle status. It verifies that the session belongs to the disposable profile, points to the fixture repository and baseline, and has no edits. It then removes the old `.radius` directory before sending the modeling prompt. The Radius agent generates a new model from source. The test requires stable files, an explicit Idle status, and a fresh origin record with the correct source commit and model hash. The suite publishes that model, then runs the lifecycle and edge-case tests in the app's Radius canvas. The signed-out probe skips on this host, because the product's Azure CLI runs in the app and not in the test process.
 

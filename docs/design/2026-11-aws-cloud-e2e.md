@@ -21,6 +21,7 @@ Run AWS in the daily Cloud E2E job right after Azure, in the Radius project's AW
 
 - The AWS test runs in Cloud E2E once a day and on manual dispatch, and never on pull requests.
 - The AWS test runs on both canvas hosts, the same as Azure: the default harness, and the opt-in GitHub Copilot app host, where the Radius agent also models the fixture's app.
+- The Azure test runs with the AWS switch on, so it catches Azure regressions from the AWS workflows the canvas adds to every repository.
 - A pod can reach every managed service in the `aws-eks` recipe pack, and the check catches nodes that can't.
 - Deleting both environments leaves only the deploy role and the GitHub identity provider.
 - Cleanup removes what a failed run leaves behind, without touching Radius's own test resources.

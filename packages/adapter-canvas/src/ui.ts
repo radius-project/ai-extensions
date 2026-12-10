@@ -10,7 +10,7 @@
 // values.
 
 import { escapeHtml } from "./shared.js";
-import { radiusBrandMarkSvg } from "@radius-project/graph-react/brand";
+import { radiusBrandMarkSvg } from "@radius-project/react-graph/brand";
 import { ICON_APP, ICON_ENV, ICON_DEP } from "./navicons.js";
 
 // The Radius brand mark (orange dial), owned by the shared graph library so the

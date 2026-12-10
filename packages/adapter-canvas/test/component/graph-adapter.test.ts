@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { waitFor, within } from "@testing-library/dom";
 import userEvent from "@testing-library/user-event";
-import { mountRadiusGraph } from "@radius-project/graph-react";
-import "@radius-project/graph-react/styles.css";
+import { mountRadiusGraph } from "@radius-project/react-graph";
+import "@radius-project/react-graph/styles.css";
 import { installGraphEntry } from "../../src/browser/entries/graph.js";
 import {
   asGraphController,

@@ -76,8 +76,8 @@ function workspace() {
     private: false,
     publishConfig: { access: "public" }
   });
-  writeJson(join(root, "packages", "graph-react", "package.json"), {
-    name: "@radius-project/graph-react",
+  writeJson(join(root, "packages", "react-graph", "package.json"), {
+    name: "@radius-project/react-graph",
     version: "0.1.0",
     private: false,
     dependencies: { "@radius-project/core": "workspace:*" },
@@ -126,8 +126,8 @@ function workspace() {
     '---\n"@radius-project/core": minor\n---\n\nAdd graph contracts.\n'
   );
   writeFileSync(
-    join(root, ".changeset", "graph-react.md"),
-    '---\n"@radius-project/graph-react": minor\n---\n\nAdd the graph renderer.\n'
+    join(root, ".changeset", "react-graph.md"),
+    '---\n"@radius-project/react-graph": minor\n---\n\nAdd the graph renderer.\n'
   );
   return root;
 }
@@ -211,7 +211,7 @@ describe("scripts/release-version.mjs", () => {
     ).toBe("1.0.0");
     expect(existsSync(join(root, ".changeset", "radius.md"))).toBe(false);
     expect(existsSync(join(root, ".changeset", "radius-aws.md"))).toBe(true);
-    for (const name of ["core", "graph-react"]) {
+    for (const name of ["core", "react-graph"]) {
       expect(existsSync(join(root, ".changeset", `${name}.md`))).toBe(true);
       expect(
         JSON.parse(
@@ -241,7 +241,7 @@ describe("scripts/release-version.mjs", () => {
   });
 
   it("excludes libraries from both all-plugin and selected-plugin plans", () => {
-    const libraries = ["@radius-project/core", "@radius-project/graph-react"];
+    const libraries = ["@radius-project/core", "@radius-project/react-graph"];
     expect(
       versionPlan(plugins, undefined, undefined, { libraries }).ignore
     ).toEqual(libraries);
@@ -272,7 +272,7 @@ describe("scripts/release-version.mjs", () => {
     });
     expect(libraryNames(root)).toEqual([
       "@radius-project/core",
-      "@radius-project/graph-react"
+      "@radius-project/react-graph"
     ]);
     expect(libraryNames(join(root, "empty"))).toEqual([]);
   });
@@ -288,7 +288,7 @@ describe("scripts/release-version.mjs", () => {
     );
     expect(result.status, result.stderr).toBe(0);
     expect(readFileSync(config, "utf8")).toBe(before);
-    for (const name of ["core", "graph-react"]) {
+    for (const name of ["core", "react-graph"]) {
       expect(existsSync(join(root, ".changeset", `${name}.md`))).toBe(false);
       expect(
         JSON.parse(
