@@ -80,6 +80,25 @@ type AzureDeleteNonexecution =
       evidenceDigest: string;
     };
 
+interface AzureDeleteLookup extends DeploymentMutationTarget {
+  operationId: string;
+  accountId: number;
+  login: string;
+}
+
+type AzureDeleteStatus =
+  | {
+      kind: "active";
+      phase:
+        | "reserved"
+        | "send-unconfirmed"
+        | "awaiting-save-evidence"
+        | "cleanup-unfinished";
+    }
+  | { kind: "completed" | "settled-nonexecution" }
+  | { kind: "not-found" | "different-operation" | "application-delete-claim" }
+  | { kind: "unavailable"; reason?: "storage-busy" };
+
 interface AzureDeleteOwner {
   record(event: AzureDeleteEvent): void;
   discardUnsent(): void;
@@ -126,10 +145,14 @@ export interface DeploymentMutationClaims {
     reservation: AzureDeleteReservation
   ): AzureDeleteAcquisition;
   readAzureDelete(target: DeploymentMutationTarget): AzureDeleteJournal | null;
+  /** Does not create or migrate the database or modify rows. SQLite may create WAL sidecars. */
+  lookupAzureDelete(input: AzureDeleteLookup): AzureDeleteStatus;
 }
 
 const azureKind = "azure-environment-delete";
 const azureGenerationPrefix = "azure:";
+const azureGenerationPattern =
+  /^azure:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const cleanupOrder = ["credential", "environment", "package"] as const;
 const azureTextFields = [
   "host",
@@ -294,12 +317,45 @@ function readAzureJournal(value: unknown, key: string): AzureDeleteJournal {
       "The Azure environment deletion journal is invalid or unsupported."
     );
   }
+
   return {
     kind: azureKind,
     version: 1,
     reservation: copyAzureReservation(value.reservation),
     events: value.events
   };
+}
+
+function matchesNonexecution(
+  disposition: unknown,
+  events: readonly AzureDeleteEvent[]
+): boolean {
+  if (!object(disposition) || !digest(disposition.evidenceDigest, 64))
+    return false;
+  const [send, receipt] = events;
+  if (disposition.kind === "send-rejected")
+    return (
+      send?.kind === "possible-send" &&
+      events.length === 1 &&
+      send.correlationId === disposition.correlationId
+    );
+  return (
+    disposition.kind === "not-executed" &&
+    receipt?.kind === "receipt" &&
+    events.length === 2 &&
+    receipt.runId === disposition.runId &&
+    receipt.attempt === disposition.attempt
+  );
+}
+
+function matchesAzureLookup(
+  reservation: AzureDeleteReservation,
+  input: AzureDeleteLookup
+): boolean {
+  return (
+    reservation.operationId === input.operationId &&
+    reservation.accountId === input.accountId
+  );
 }
 
 function isBusy(error: unknown): boolean {
@@ -634,20 +690,10 @@ export function createDeploymentMutationClaims(
       },
       settleNonexecution(disposition) {
         assertHeld();
-        const [send, receipt] = current.events;
-        const valid =
-          digest(disposition.evidenceDigest, 64) &&
-          (disposition.kind === "send-rejected" ?
-            !resume &&
-            current.events.length === 1 &&
-            send?.kind === "possible-send" &&
-            send.correlationId === disposition.correlationId
-          : disposition.kind === "not-executed" &&
-            current.events.length === 2 &&
-            receipt?.kind === "receipt" &&
-            receipt.runId === disposition.runId &&
-            receipt.attempt === disposition.attempt);
-        if (!valid)
+        if (
+          (resume && disposition.kind === "send-rejected") ||
+          !matchesNonexecution(disposition, current.events)
+        )
           throw new Error(
             "Cannot settle Azure deletion without matching nonexecution evidence."
           );
@@ -700,6 +746,109 @@ export function createDeploymentMutationClaims(
         return journal;
       } finally {
         db.close();
+      }
+    },
+    lookupAzureDelete(input) {
+      try {
+        if (!isId(input.accountId)) return { kind: "unavailable" };
+        const key = targetKey(input);
+        const file = filename(key);
+        try {
+          statSync(file);
+        } catch (error) {
+          if (object(error) && error.code === "ENOENT")
+            return { kind: "not-found" };
+          throw error;
+        }
+        const db = new DatabaseSync(file, { readOnly: true, timeout: 100 });
+        try {
+          db.exec("BEGIN");
+          const completionTable = db
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'azure_delete_completion'"
+            )
+            .get();
+          const archived =
+            completionTable &&
+            db
+              .prepare(
+                "SELECT generation, journal FROM azure_delete_completion WHERE operation_id = ?"
+              )
+              .get(input.operationId);
+          const active = db
+            .prepare(
+              "SELECT token, intent, receipt FROM deployment_claims WHERE target = ?"
+            )
+            .get(key);
+          let activeJournal: AzureDeleteJournal | undefined;
+          if (active) {
+            if (
+              typeof active.token !== "string" ||
+              typeof active.intent !== "string" ||
+              (active.receipt !== null && !isId(active.receipt))
+            )
+              return { kind: "unavailable" };
+            if (active.token.startsWith(azureGenerationPrefix)) {
+              if (
+                !azureGenerationPattern.test(active.token) ||
+                active.receipt !== null
+              )
+                return { kind: "unavailable" };
+              activeJournal = readAzureJournal(JSON.parse(active.intent), key);
+            } else {
+              parseIntent(active.intent);
+            }
+          }
+          if (archived) {
+            if (
+              typeof archived.generation !== "string" ||
+              !azureGenerationPattern.test(archived.generation) ||
+              typeof archived.journal !== "string" ||
+              activeJournal?.reservation.operationId === input.operationId
+            )
+              return { kind: "unavailable" };
+            const value: unknown = JSON.parse(archived.journal);
+            const journal = readAzureJournal(value, key);
+            if (journal.reservation.operationId !== input.operationId)
+              return { kind: "unavailable" };
+            if (!matchesAzureLookup(journal.reservation, input))
+              return { kind: "different-operation" };
+            if (object(value) && Object.hasOwn(value, "disposition"))
+              return {
+                kind:
+                  matchesNonexecution(value.disposition, journal.events) ?
+                    "settled-nonexecution"
+                  : "unavailable"
+              };
+            return {
+              kind:
+                journal.events.length === 3 + 2 * cleanupOrder.length ?
+                  "completed"
+                : "unavailable"
+            };
+          }
+          if (!active) return { kind: "not-found" };
+          if (!activeJournal) return { kind: "application-delete-claim" };
+          if (!matchesAzureLookup(activeJournal.reservation, input))
+            return { kind: "different-operation" };
+          return {
+            kind: "active",
+            phase:
+              (
+                [
+                  "reserved",
+                  "send-unconfirmed",
+                  "awaiting-save-evidence"
+                ] as const
+              )[activeJournal.events.length] ?? "cleanup-unfinished"
+          };
+        } finally {
+          db.close();
+        }
+      } catch (error) {
+        return isBusy(error) ?
+            { kind: "unavailable", reason: "storage-busy" }
+          : { kind: "unavailable" };
       }
     },
     prepareDelete(target) {
