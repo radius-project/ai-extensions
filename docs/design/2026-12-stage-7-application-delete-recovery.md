@@ -5,7 +5,7 @@
 
 ## Overview
 
-This amendment proposes releasing standalone application deletion without the ability to delete the original deployment again after a rejected delete workflow creates a newer GitHub deployment record. It substitutes a narrower, qualified recovery path. It does not relax admission or declare Stage 7 complete.
+**Status: Accepted; hosted qualification pending.** Standalone application deletion will not support deleting the original deployment again after a rejected delete workflow creates a newer GitHub deployment record. The release gate instead requires hosted qualification of recovery through a fresh deployment. This decision does not relax admission or declare Stage 7 complete.
 
 ## Terms and definitions
 
@@ -74,9 +74,9 @@ The existing local and provider freshness checks remain intact. A new approved d
 
 Redeployment has its own cost and effects. If redeployment is unacceptable or authoritative settlement is unavailable, the operator cannot complete this recovery.
 
-#### Proposed option
+#### Accepted option
 
-Choose option 2 if maintainers accept that limitation and the qualification passes. Until this amendment is accepted and merged, apply option 1 as the release gate. Settlement alone must never re-admit the original target.
+Adopt option 2. A fresh deploy is an acceptable recovery action when its effects are acceptable to the operator and it can be approved independently. If either condition is unmet, recovery stops. Settlement alone must never re-admit the original target. Hosted qualification and owner sign-off are still required before registration.
 
 ### API design
 
@@ -108,13 +108,8 @@ Use the existing redacted diagnostics and correlation ID to find the original ru
 
 ## Development plan
 
-1. Review the amendment separately from the unregistered candidate.
-2. Qualify the unregistered candidate against the active gate after obtaining authorization for hosted mutations.
-3. Register only after the scope decision, hosted evidence, and owner sign-off.
-
-## Open questions
-
-**Is fresh deployment an acceptable operator recovery action?** Maintainers must decide whether its effects and availability are an acceptable substitute for exact re-admission.
+1. Obtain separate authorization for hosted mutations and qualify the unregistered candidate against the fresh-deployment recovery gate.
+2. Record the candidate SHA, provider, and evidence, then obtain owner sign-off before registration.
 
 ## Alternatives considered
 
@@ -122,4 +117,4 @@ Do not treat a caller-supplied run ID, zero reported steps, or a job's own deplo
 
 ## Design review notes
 
-<!-- Record the decision here after review. -->
+2026-12-10: Nell Shamrell approved deferring exact re-admission in favor of qualifying fresh-deployment recovery. This approves the scope change, not hosted mutations or release.
