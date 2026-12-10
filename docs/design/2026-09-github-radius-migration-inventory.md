@@ -133,6 +133,8 @@ Completed cleanup and nonexecution settlement both consume the operation ID for 
 
 **Residual production callers:**
 
+The [Stage 6 offline closeout](./2026-09-github-radius-implementation-plan.md#stage-6-extract-deletion-and-remove-its-panel-prerequisite) does not change these callers. Their production cutover and qualification remain [Stage 7 exit requirements](./2026-09-github-radius-implementation-plan.md#blocking-production-deletion-carried-forward-from-stage-6).
+
 - [Canvas start](../../packages/adapter-canvas/src/server/routes/environments.ts) takes the repository and environment from the request, checks the active deployment, and discovers the provider through the current host execution path. It saves the discovered repository ID and Azure tenant/client IDs with the Canvas deletion operation before scheduling it. It does not reserve an authoritative Azure delete claim.
 - [Canvas retry](../../packages/adapter-canvas/src/server/routes/operations-control.ts) delegates the saved operation to [operation control](../../packages/adapter-canvas/src/server/services/operation-control.ts), which resumes eligible unfinished stages from the persisted request under the existing operation-admission owner. It does not consult the shared Azure journal.
 - [Server-ready recovery](../../packages/adapter-canvas/src/server.ts) schedules an unfinished saved deletion that has no current task, using the existing Canvas execution attachments and [operations store](../../packages/adapter-canvas/src/operations.ts). Start, retry and recovery reach the existing `runEnvironmentDeletion` composition. Persisted Canvas state is not exact guarded proof, and no change here alters legacy replay behavior.

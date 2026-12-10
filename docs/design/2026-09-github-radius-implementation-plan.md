@@ -1,10 +1,11 @@
 # GitHub Radius library: staged implementation plan
 
-- **Scope**: Continue from shared observation, verify-only environment tools and implemented Stage 3 deployment/runtime/tools. Remaining work is independent setup bindings, graph/source orchestration, authoring/inspection, deletion and final reuse evidence.
+- **Scope**: Shared observation, independent environment setup and verification, deployment and repair, and shared graph reads and committed comparisons have landed. The Stage 5 authoring and inspection implementation has landed; its non-SDK exit gate still needs a closure record. Stage 7 owns the remaining production deletion and final reuse qualification.
 - **Design**: [GitHub Radius: Extracting a Reusable Library from Canvas](./2026-09-github-radius.md), approved and merged in [#845](https://github.com/radius-project/ai-extensions/pull/845).
 - **Planning baseline**: `c1c9e938963bbca923984138c82173ec3f0d8b08`, inspected on September 23, 2026. Recheck the current code and concurrent work before starting each slice.
 - **Implementation basis**: The approved design and current production code only.
 - **Implementation assessment**: The [ownership ledger](./2026-09-github-radius-migration-inventory.md#migration-ownership-ledger) and [deployment qualification](./2026-09-github-radius-migration-inventory.md#deployment-admission-and-dispatch) describe delivered stage responsibilities and distinguish their exact-revision evidence from historical source results. Live review and delivery state is tracked on the linked PRs. Older slice records retain their original scope; their "remaining" statements are historical where superseded below.
+- **Deletion status**: Stage 6 closes on the offline safeguards only. Production Azure environment deletion and panel-free application deletion remain blocking requirements for Stage 7.
 
 ## Delivery strategy
 
@@ -281,25 +282,17 @@ Extract existing application/deployment discovery and inspection using the curre
 
 ## Stage 6: extract deletion and remove its panel prerequisite
 
-**Outcome:** Application deletion and environment deletion use shared authorization and sequencing, with explicit confirmations and tool entry points independent of Canvas.
+**Outcome: closed under the narrower offline gate.** Maintainer [@nellshamrell](https://github.com/nellshamrell) approved this scope on December 10, 2026. Production Canvas cutover, Azure tool registration, and panel-free application deletion move to Stage 7 with their original safety and hosted qualification requirements intact.
 
-Use separate PRs for application deletion and environment deletion. Trace admission and provider refusal in `server/routes/environments.ts` as well as the runner. Do not treat the existing environment-deletion service as already portable: it imports Canvas-owned operation/provenance helpers and `azure-oidc.ts`, and includes agent-facing narration. Extract policy into core, retain presentation in the adapter, and reuse the operation ports established in stage 2.
+[#1410](https://github.com/radius-project/ai-extensions/pull/1410) landed the Azure inventory guard and offline journal settlement at [`013cf98045d2b726500bf92fa15d0c512388c7e0`](https://github.com/radius-project/ai-extensions/commit/013cf98045d2b726500bf92fa15d0c512388c7e0). [#1414](https://github.com/radius-project/ai-extensions/pull/1414) landed the [legacy caller inventory](./2026-09-github-radius-migration-inventory.md#stage-6-environment-deletion-extraction) and unregistered handler coverage at [`8dd29e380392a748361c451e1127c977e4f08327`](https://github.com/radius-project/ai-extensions/commit/8dd29e380392a748361c451e1127c977e4f08327). Offline coverage shows that start and retry refuse before confirmation, journal writes, dispatch, or cleanup; status reads only the exact authorized operation and distinguishes unresolved, settled, and unavailable evidence.
 
-For application deletion, preserve workflow synchronization, allowed targets, run correlation, and the separate force confirmation. Re-read the conflict artifact before accepting force; a frontend approval flag does not authorize an otherwise invalid destructive request.
-
-For environment deletion, preserve the current Azure-only support boundary and teardown ordering: confirm Radius environment deletion while its credential still exists, then perform provenance-checked credential cleanup, GitHub environment removal, and confirmed state-package deletion. Leave shared app registrations untouched. Reuse the same GitHub-environment deletion primitive used by setup rollback.
-
-Add the deletion tool declarations/handlers and update the source `radius-delete` skill atomically with them. Missing inputs or confirmation must return a specific required interaction; the runtime must not silently open a panel or translate silence into approval.
-
-**Exit gate:** Cover deployed-app guards, wrong identity, missing ownership proof, unreadable artifacts, unsupported providers, force conflict revalidation, cancellation/failure, cleanup order, incomplete package deletion, and retries of unresolved stages only. Exercise existing persisted deletion records and Canvas/tool concurrency. Preserve workflow restore/save safeguards and report partial completion without claiming rollback.
-
-**Proposed narrower exit gate (not approved):** Land the reviewed Azure inventory guard and journal settlement in [#1410](https://github.com/radius-project/ai-extensions/pull/1410), plus a reviewed legacy caller inventory and offline tests for unregistered Azure handlers. Start and retry must refuse before confirmation, journal writes, dispatch, or cleanup. Status must read only the exact authorized operation and distinguish unresolved, settled and unavailable evidence. Verify retained Canvas and developer-gated AWS behavior. Production Canvas cutover, Azure registration, and panel-free application deletion would move to Stage 7 without waiving their original safety and hosted qualification requirements. Record explicit maintainer approval and both landed revisions before closing this narrower milestone. Until then, the original exit gate remains in force.
+The [#1410 CI run](https://github.com/radius-project/ai-extensions/actions/runs/48597502164) and [#1414 CI run](https://github.com/radius-project/ai-extensions/actions/runs/48604603328) passed the hosted test and Chromium gates, including the retained Canvas deletion journeys and developer-gated AWS behavior. The built-extension checks retain the existing registration surface. This evidence does not establish a provider write receipt, hosted deletion qualification, or production deletion readiness.
 
 ## Stage 7: close the migration, not just the file moves
 
 **Outcome:** Every in-scope capability is exercised without Canvas, and Canvas no longer owns a second implementation of the same decisions.
 
-See the [revision-pinned reuse audit](./2026-09-github-radius-implementation-plan/stage-7-reuse-audit.md#evidence-update-workspace-consumers-not-closure) and [runnable workspace-only consumer examples](./2026-09-github-radius-implementation-plan/stage-7-consumer-draft.md). Stage 7 remains partially ready pending the Stage 5 and 6 gates and reviewed scope decisions.
+See the [revision-pinned reuse audit](./2026-09-github-radius-implementation-plan/stage-7-reuse-audit.md#evidence-update-workspace-consumers-not-closure) and [runnable workspace-only consumer examples](./2026-09-github-radius-implementation-plan/stage-7-consumer-draft.md). Stage 7 remains partially ready pending the Stage 5 exit gate, production deletion, and the remaining reuse evidence.
 
 Audit imports and the capability inventory, including transitive helper dependencies. Remove residual business logic from routes/tools, remove unused dependencies and forwarders only when their caller inventory is empty, and retain thin Canvas translation/presentation wrappers.
 
@@ -310,6 +303,16 @@ Document the minimal consumer contract and a small tested example: authorized ex
 Preserve the current release layout rather than restoring the design's historical paths. At the planning baseline, `extensions/radius/package.json` is the release-unit manifest, and the build assembles `.artifacts/radius/com.github.copilot/extensions/radius/extension.mjs` for publication under `plugins/radius`. Keep one loadable runtime bundle with the SDK externalized; never hand-edit generated output.
 
 **Exit gate:** Every inventory row points to its shared implementation, Canvas binding, direct caller evidence, and relevant safety tests. No library call requires an instance ID, HTTP response, SDK handle, panel, or Canvas server. No duplicate coordinator, new operation store, workflow protocol, or separate package publication has been introduced.
+
+### Blocking production deletion carried forward from Stage 6
+
+Use separate PRs for application and environment deletion. Trace admission and provider refusal in `server/routes/environments.ts` as well as the runner. Extract policy into core, retain presentation in the adapter, and reuse the Stage 2 operation ports.
+
+1. **Application deletion:** Wire the panel-free handler to shared authorization, sequencing, and recovery. Preserve workflow synchronization and restore/save safeguards, allowed targets, run correlation, and the separate force confirmation. Re-read the conflict artifact before accepting force; frontend approval cannot authorize an otherwise invalid request. For re-admission after rejection, require provider-readable binding to the original approved deployment and attempt, definitive rejection and nonexecution without a later rerun, and authoritative post-approval freshness with race handling. Keep both freshness guards until that evidence exists.
+2. **Azure environment deletion:** Require exact-attempt approval bound to the immutable provider target, authoritative archive-write evidence from that attempt, and exclusion through host cleanup that covers queued, manual, legacy, rerun, and out-of-root callers. Cut Canvas start, retry, and restart recovery over to the shared journal and guarded executor, and close bypasses before registration. Preserve the Azure-only standalone boundary and existing developer-gated AWS behavior. Confirm Radius environment deletion while its credential exists, then perform provenance-checked credential cleanup, remove the GitHub environment using the setup rollback primitive, and confirm state-package deletion. Leave shared app registrations untouched.
+3. **Qualification and registration:** Exercise each actual handler without Canvas and qualify the production paths in the controlled hosted environment. Cover deployed-app guards, wrong identity, missing ownership proof, unreadable artifacts, unsupported providers, force conflict revalidation, cancellation and failure, cleanup order, incomplete package deletion, retries of unresolved stages only, persisted records, and Canvas/tool concurrency. Report partial completion without claiming rollback. Register matching declarations and handlers with the source `radius-delete` skill in the same change; missing inputs or confirmation must return a specific required interaction, never open a panel silently or treat silence as approval.
+
+Stage 7 cannot close on offline or no-op evidence alone. Review any required extension to the existing claim store or workflow protocol against the Stage 7 exit gate; the narrower Stage 6 decision does not approve an exception or waive the hosted gate.
 
 ## Evidence required for every slice
 
