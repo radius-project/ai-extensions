@@ -1,10 +1,12 @@
 import childProcess from "node:child_process";
+import { writeFileSync } from "node:fs";
 import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   artifactCloseCount,
-  assertArtifactPublicationRefusals,
+  assertArtifactPublication,
   renderArtifactPage,
   runArtifactReadiness
 } from "./sdk-stub.mjs";
@@ -22,6 +24,7 @@ const originalFetch = globalThis.fetch;
 const originalListen = net.Server.prototype.listen;
 const originalConnect = net.Socket.prototype.connect;
 const originalExecFile = childProcess.execFile;
+const originalSpawn = childProcess.spawn;
 const originalSpawnSync = childProcess.spawnSync;
 let renderingPage = false;
 let checkingReadiness = false;
@@ -99,8 +102,38 @@ net.Socket.prototype.connect = function (...args) {
   }
   return blocked("network-socket", JSON.stringify(args));
 };
-childProcess.spawn = (...args) =>
-  blocked("subprocess-spawn", String(args[0] ?? ""));
+childProcess.spawn = (...args) => {
+  const workspace = process.env.RADIUS_ARTIFACT_WORKSPACE;
+  if (
+    checkingPublication &&
+    workspace &&
+    args[0] === process.env.RADIUS_RAD_BINARY
+  ) {
+    const radius = join(workspace, ".radius");
+    const output = join(radius, "custom-types.tgz");
+    const expected = [
+      "bicep",
+      "publish-extension",
+      "--from-file",
+      join(radius, "custom-types.yaml"),
+      "--target",
+      output,
+      "--force"
+    ];
+    if (
+      JSON.stringify(args[1]) === JSON.stringify(expected) &&
+      args[2]?.cwd === radius
+    ) {
+      writeFileSync(output, "controlled extension output");
+      return originalSpawn(
+        process.execPath,
+        ["-e", "process.exit(0)"],
+        args[2]
+      );
+    }
+  }
+  return blocked("subprocess-spawn", String(args[0] ?? ""));
+};
 childProcess.execFile = (...args) => {
   const command = String(args[0] ?? "");
   const commandArgs = args[1];
@@ -204,7 +237,7 @@ if (!artifact) throw new Error("RADIUS_ARTIFACT_PATH is required");
 await import(pathToFileURL(artifact).href);
 checkingPublication = true;
 try {
-  await assertArtifactPublicationRefusals();
+  await assertArtifactPublication();
 } finally {
   checkingPublication = false;
 }
