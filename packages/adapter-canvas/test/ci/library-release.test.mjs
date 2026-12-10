@@ -19,6 +19,7 @@ import { publishLibrary } from "../../../../scripts/publish-libraries.mjs";
 
 const temporary = [];
 const repository = fileURLToPath(new URL("../../../..", import.meta.url));
+const registry = "https://npm.pkg.github.com/";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "radius-library-release-"));
@@ -42,7 +43,7 @@ function library(
       private: false,
       publishConfig: {
         access: "public",
-        registry: "https://registry.npmjs.org/"
+        registry
       },
       ...overrides
     })
@@ -96,6 +97,16 @@ describe("npm release planning", () => {
     ["prerelease", { version: "1.2.3-rc.1" }, "match"],
     ["leading-zero version", { version: "01.2.3" }, "match"],
     ["unsafe name", { name: "../../outside" }, "match"],
+    [
+      "npmjs.org registry",
+      {
+        publishConfig: {
+          access: "public",
+          registry: "https://registry.npmjs.org/"
+        }
+      },
+      "strictly equal"
+    ],
     [
       "wrong registry",
       {
@@ -171,17 +182,16 @@ describe("npm tarball publication", () => {
         "dist.integrity",
         "--json",
         "--registry",
-        "https://registry.npmjs.org/"
+        registry
       ],
       [
         "publish",
         path,
         "--access",
         "public",
-        "--provenance",
         "--ignore-scripts",
         "--registry",
-        "https://registry.npmjs.org/"
+        registry
       ],
       [
         "view",
@@ -189,7 +199,7 @@ describe("npm tarball publication", () => {
         "dist.integrity",
         "--json",
         "--registry",
-        "https://registry.npmjs.org/"
+        registry
       ]
     ]);
   });
@@ -315,7 +325,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   ));
   if (args[0] === "view") {
     assert.deepEqual(args.slice(2), [
-      "dist.integrity", "--json", "--registry", "https://registry.npmjs.org/"
+      "dist.integrity", "--json", "--registry", "${registry}"
     ]);
     assert.ok(plan.some((release) =>
       args[1] === release.name + "@" + release.version
@@ -325,8 +335,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   }
   assert.equal(args[0], "publish");
   assert.deepEqual(args.slice(2), [
-    "--access", "public", "--provenance", "--ignore-scripts",
-    "--registry", "https://registry.npmjs.org/"
+    "--access", "public", "--ignore-scripts", "--registry", "${registry}"
   ]);
   const release = plan.find((release) => basename(args[1]) === release.tarball);
   assert.ok(release);
@@ -414,7 +423,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
           "dist.integrity",
           "--json",
           "--registry",
-          "https://registry.npmjs.org/"
+          registry
         ];
         return [
           query,
@@ -423,10 +432,9 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
             join(context.directory, "packages", release.tarball),
             "--access",
             "public",
-            "--provenance",
             "--ignore-scripts",
             "--registry",
-            "https://registry.npmjs.org/"
+            registry
           ],
           query
         ];
@@ -434,7 +442,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
     );
     for (const release of context.plan) {
       expect(result.stdout).toContain(
-        `Verified ${release.name}@${release.version} on npm.`
+        `Verified ${release.name}@${release.version} on GitHub Packages.`
       );
     }
   });
@@ -495,22 +503,54 @@ describe("npm release workflow boundary", () => {
     ).toBe(true);
   });
 
-  it("grants OIDC only to the dependency-free protected publish job", () => {
+  it("grants package-write and attestation access only to the dependency-free protected publish job", () => {
     expect(candidate.permissions).toEqual({ contents: "read" });
     expect(publish.permissions).toEqual({
       contents: "write",
+      packages: "write",
+      attestations: "write",
       "id-token": "write"
     });
-    expect(publish.environment).toBe("npm");
+    expect(publish.environment).toBe("github-packages");
     const text = JSON.stringify(publish);
     expect(text).not.toMatch(
-      /NODE_AUTH_TOKEN|NPM_TOKEN|secrets\.|pnpm install|npm install/
+      /NPM_TOKEN|secrets\.|pnpm install|npm install|registry\.npmjs\.org|--provenance/
     );
+    const tokenSteps = publish.steps.filter((step) => step.env);
+    expect(
+      tokenSteps.map((step) => step.env.NODE_AUTH_TOKEN).filter(Boolean)
+    ).toEqual(["${{ github.token }}"]);
+    const setup = publish.steps.find((step) =>
+      step.uses?.startsWith("actions/setup-node@")
+    );
+    expect(setup.with["registry-url"]).toBe("https://npm.pkg.github.com");
+    expect(setup.with.scope).toBe("@radius-project");
     expect(
       publish.steps.every(
         (step) => !step.uses || /@[a-f0-9]{40}$/.test(step.uses)
       )
     ).toBe(true);
+  });
+
+  it("attests the exact qualified tarballs from a verified source before the first package is published", () => {
+    const steps = publish.steps;
+    const verify = steps.findIndex(
+      (step) => step.name === "Require a verified release source"
+    );
+    const attest = steps.findIndex((step) =>
+      step.uses?.startsWith("actions/attest@")
+    );
+    const publication = steps.findIndex(
+      (step) =>
+        step.run ===
+        "node scripts/publish-libraries.mjs .artifacts/npm-release/libraries"
+    );
+    expect(verify).toBeGreaterThan(-1);
+    expect(attest).toBeGreaterThan(verify);
+    expect(attest).toBeLessThan(publication);
+    expect(steps[attest].with["subject-path"]).toBe(
+      ".artifacts/npm-release/libraries/packages/*.tgz"
+    );
   });
 
   it("verifies the source signature before publishing and creates the tag before its draft release", () => {
@@ -520,7 +560,7 @@ describe("npm release workflow boundary", () => {
     );
     const publication = steps.findIndex(
       (step) =>
-        step.name === "Publish the qualified tarballs with npm provenance"
+        step.name === "Publish the qualified tarballs to GitHub Packages"
     );
     expect(verify).toBeGreaterThan(-1);
     expect(verify).toBeLessThan(publication);
