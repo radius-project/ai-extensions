@@ -109,7 +109,7 @@ export async function executeImmutableApplicationDelete(input: {
       {
         repo: target.repo,
         sourceRevision,
-        variant: awsEnabled ? "azure-aws" : "azure"
+        variant: selection.provider === "aws" ? "azure-aws" : "azure"
       },
       github
     );
