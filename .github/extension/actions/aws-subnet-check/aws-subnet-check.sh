@@ -9,7 +9,8 @@
 # coded error annotation.
 #
 # Environment: AWS_REGION, AWS_EKS_CLUSTER_NAME, RADIUS_SUBNET_IDS (all
-# validated by validate-aws-inputs first).
+# validated by validate-aws-inputs first), and REQUIRE_CLUSTER: "true" fails
+# when the cluster can't be read instead of leaving that to the EKS check.
 # Needs aws and jq.
 
 set -euo pipefail
@@ -53,14 +54,27 @@ joined() {
 
 main() {
     local vpc subnet_ids outside zones non_standard standard shared
+    case "${REQUIRE_CLUSTER:-false}" in
+        true | false) ;;
+        *)
+            echo "REQUIRE_CLUSTER must be 'true' or 'false', got \
+'${REQUIRE_CLUSTER}'." >&2
+            exit 2
+            ;;
+    esac
     WORK="$(mktemp -d)"
 
-    # Verify EKS Access reports a cluster it can't read, with the AWS error
-    # that classifies the failure. Printing that error here too would change
-    # how a later failure is classified, so it is dropped.
+    # In verify, Verify EKS Access reports a cluster it can't read, with the
+    # AWS error that classifies the failure. Printing that error here too
+    # would change how a later failure is classified, so it is kept unless the
+    # caller requires the check, as a deploy does.
     if ! vpc="$(aws_read eks describe-cluster \
         --name "${AWS_EKS_CLUSTER_NAME}" \
-        --query cluster.resourcesVpcConfig.vpcId 2>/dev/null | jq -r .)"; then
+        --query cluster.resourcesVpcConfig.vpcId 2>"${WORK}/err" |
+        jq -r .)"; then
+        if [[ "${REQUIRE_CLUSTER:-false}" == true ]]; then
+            api_error "eks:DescribeCluster for '${AWS_EKS_CLUSTER_NAME}'"
+        fi
         echo "::notice::Subnets were not checked because EKS cluster \
 '${AWS_EKS_CLUSTER_NAME}' could not be read. Verify EKS Access reports why."
         return 0
