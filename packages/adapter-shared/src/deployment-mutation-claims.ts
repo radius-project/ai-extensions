@@ -71,9 +71,20 @@ export interface AzureDeleteJournal {
   events: readonly AzureDeleteEvent[];
 }
 
+type AzureDeleteNonexecution =
+  | { kind: "send-rejected"; correlationId: string; evidenceDigest: string }
+  | {
+      kind: "not-executed";
+      runId: number;
+      attempt: 1;
+      evidenceDigest: string;
+    };
+
 interface AzureDeleteOwner {
   record(event: AzureDeleteEvent): void;
   discardUnsent(): void;
+  /** The caller must verify the original send or run evidence before settling. */
+  settleNonexecution(disposition: AzureDeleteNonexecution): void;
   complete(): void;
   /** Call in finally after all owned work has settled. */
   close(): void;
@@ -86,7 +97,7 @@ type AzureDeleteAcquisition =
   | { kind: "application-delete" }
   | { kind: "reservation-mismatch" }
   | { kind: "already-reserved" }
-  | { kind: "already-completed" };
+  | { kind: "operation-id-consumed" };
 
 export interface DeploymentMutationClaims {
   prepareDelete(target: DeploymentMutationTarget): {
@@ -102,9 +113,15 @@ export interface DeploymentMutationClaims {
     pending: PendingDelete,
     operator: { accountId: number; login: string; at: number }
   ): boolean;
+  /**
+   * After checking active claims, refuse IDs archived for this target.
+   * Both completion and nonexecution consume an ID; discarding an unsent
+   * reservation does not. Consumption does not prove deletion succeeded.
+   */
   reserveAzureDelete(
     reservation: AzureDeleteReservation
   ): AzureDeleteAcquisition;
+  /** A missing active claim does not distinguish an archived ID from an unused one. */
   resumeAzureDelete(
     reservation: AzureDeleteReservation
   ): AzureDeleteAcquisition;
@@ -536,7 +553,7 @@ export function createDeploymentMutationClaims(
               )
               .get(reservation.operationId)
           )
-            return "already-completed";
+            return "operation-id-consumed";
           // Older deploy readers refuse any row. Older application-delete
           // readers cannot parse this as a legacy send intent or obtain its token.
           db.prepare(
@@ -562,13 +579,13 @@ export function createDeploymentMutationClaims(
         );
     }
 
-    function finish(audit: boolean) {
+    function finish(audit: string | null) {
       access(key, (db) => {
         db.exec("BEGIN IMMEDIATE");
-        if (audit) {
+        if (audit !== null) {
           db.prepare(
             "INSERT INTO azure_delete_completion (operation_id, generation, journal) VALUES (?, ?, ?)"
-          ).run(current.reservation.operationId, generation, json);
+          ).run(current.reservation.operationId, generation, audit);
         }
         requireOwner(
           db
@@ -613,7 +630,28 @@ export function createDeploymentMutationClaims(
           throw new Error(
             "Cannot discard an Azure deletion after a possible send."
           );
-        finish(false);
+        finish(null);
+      },
+      settleNonexecution(disposition) {
+        assertHeld();
+        const [send, receipt] = current.events;
+        const valid =
+          digest(disposition.evidenceDigest, 64) &&
+          (disposition.kind === "send-rejected" ?
+            !resume &&
+            current.events.length === 1 &&
+            send?.kind === "possible-send" &&
+            send.correlationId === disposition.correlationId
+          : disposition.kind === "not-executed" &&
+            current.events.length === 2 &&
+            receipt?.kind === "receipt" &&
+            receipt.runId === disposition.runId &&
+            receipt.attempt === disposition.attempt);
+        if (!valid)
+          throw new Error(
+            "Cannot settle Azure deletion without matching nonexecution evidence."
+          );
+        finish(JSON.stringify({ ...current, disposition }));
       },
       complete() {
         assertHeld();
@@ -621,7 +659,7 @@ export function createDeploymentMutationClaims(
           throw new Error(
             "Cannot complete an Azure deletion without all cleanup evidence."
           );
-        finish(true);
+        finish(json);
       },
       close
     };
