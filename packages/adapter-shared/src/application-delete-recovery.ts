@@ -284,6 +284,8 @@ export function createApplicationDeleteRecovery(
     github: GitHubReader,
     candidate?: ExplicitRunCandidate & { application: string }
   ) {
+    // Mutation admission can clear a verified terminal run without requiring
+    // the original account. This only releases the claim; it cannot send a delete.
     const pending = claims.pendingDelete(target);
     if (!pending) return null;
     const run =
@@ -296,13 +298,16 @@ export function createApplicationDeleteRecovery(
 
   return {
     reconcile,
+    // Unlike automatic settlement, explicit status and reconciliation expose
+    // the pending run only to the original dispatch account.
     async observeForAccount(
       target: Target,
       application: string,
       github: OperatorGitHub,
       runId: number | undefined,
       now: () => number,
-      settle: boolean
+      settle: boolean,
+      assertCurrent: () => void
     ) {
       const pending = claims.pendingDelete(target);
       if (!pending || pending.intent.application !== application) return null;
@@ -320,6 +325,7 @@ export function createApplicationDeleteRecovery(
       await github.verifyIdentity();
       if ((await selectedAccountId(github)) !== pending.intent.accountId)
         throw new Error("The original GitHub account changed during recovery.");
+      assertCurrent();
       return {
         correlationId: pending.intent.correlationId,
         run,

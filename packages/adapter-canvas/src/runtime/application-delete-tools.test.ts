@@ -408,6 +408,69 @@ it("never resends during reconciliation and permits a newer deployment record af
   });
 });
 
+it("keeps the claim when reconciliation is cancelled during the final account lookup", async () => {
+  await setup(async ({ ports, context, abort, respond, send }) => {
+    const tools = createApplicationDeleteTools(ports);
+    await expect(tools.delete(request, context)).resolves.toMatchObject({
+      kind: "accepted"
+    });
+    respond(runUrl, { ...receipt, status: "completed", conclusion: "failure" });
+    const createExecutor = ports.createExecutor;
+    ports.createExecutor = async (login) => {
+      const executor = await createExecutor(login);
+      let observedRun = false;
+      return {
+        ...executor,
+        async run(args, options) {
+          const result = await executor.run(args, options);
+          if (args[1] === runUrl) observedRun = true;
+          if (observedRun && args[1] === "/user") abort.abort();
+          return result;
+        }
+      };
+    };
+    await expect(tools.reconcile(target, 99, context)).rejects.toMatchObject({
+      name: "AbortError"
+    });
+    ports.createExecutor = createExecutor;
+    await expect(
+      tools.status(target, { ...context, signal: new AbortController().signal })
+    ).resolves.toMatchObject({
+      run: { id: 99, terminal: true },
+      settled: false
+    });
+    expect(send).toHaveBeenCalledOnce();
+  });
+});
+
+it("refuses another account's explicit recovery but allows automatic settlement without dispatch", async () => {
+  await setup(async ({ ports, context, respond, send, confirm }) => {
+    const tools = createApplicationDeleteTools(ports);
+    await expect(tools.delete(request, context)).resolves.toMatchObject({
+      kind: "accepted"
+    });
+    respond(runUrl, { ...receipt, status: "completed", conclusion: "failure" });
+    const createExecutor = ports.createExecutor;
+    const otherLogin = "another";
+    ports.readDeleteLogin = async () => otherLogin;
+    ports.createExecutor = async () => ({
+      ...(await createExecutor(login)),
+      login: otherLogin
+    });
+    respond("/user", { id: 18, login: otherLogin });
+    await expect(tools.reconcile(target, 99, context)).rejects.toThrow(
+      "original GitHub account"
+    );
+    await expect(tools.delete(request, context)).resolves.toMatchObject({
+      kind: "refused",
+      error: expect.stringContaining("The original delete workflow finished")
+    });
+    await expect(tools.status(target, context)).resolves.toBeNull();
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+  });
+});
+
 it("retains a lost receipt until the original account reconciles its exact run without sending again", async () => {
   await setup(async ({ ports, context, respond, send, confirm }) => {
     const createExecutor = ports.createExecutor;

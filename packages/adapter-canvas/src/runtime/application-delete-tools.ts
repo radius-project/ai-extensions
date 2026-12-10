@@ -76,7 +76,7 @@ export function createApplicationDeleteTools(
     context: Context,
     recovery?: { runId: number }
   ) {
-    const { target, github } = await bind(request, context);
+    const { target, github, assertCurrent } = await bind(request, context);
     const repository = await readDeploymentMutationRepository(
       target.repo,
       github.read
@@ -87,7 +87,8 @@ export function createApplicationDeleteTools(
       github,
       recovery?.runId,
       deps.now,
-      recovery !== undefined
+      recovery !== undefined,
+      assertCurrent
     );
   }
 
