@@ -215,11 +215,14 @@
     color: var(--rad-text-tertiary);
   }
   :scope .react-flow__controls {
+    /* Keep the toolbar inset when a host reset overrides the xyflow layer. */
+    margin: 15px;
     box-shadow: 0 1px 4px var(--rad-shadow);
     border-radius: 6px;
     overflow: hidden;
   }
   :scope .react-flow__controls-button {
+    display: flex;
     /* React Flow v11 sized control buttons as content-box with 5px padding;
        v12 sets neither, so pin the established box despite the reset above. */
     box-sizing: content-box;

@@ -1,7 +1,8 @@
+import type { FitViewOptions } from "@xyflow/react";
 import { describe, expect, it } from "vitest";
 import { requestFit } from "./fit.js";
 
-const OPTIONS = { padding: 0.18 };
+const OPTIONS = { padding: "8%" } as const;
 
 describe("requestFit", () => {
   it("does nothing before the flow instance exists", () => {
@@ -9,7 +10,7 @@ describe("requestFit", () => {
   });
 
   it("asks the instance to fit with the given options", () => {
-    const calls: { padding: number }[] = [];
+    const calls: FitViewOptions[] = [];
     requestFit(
       {
         fitView(options) {
