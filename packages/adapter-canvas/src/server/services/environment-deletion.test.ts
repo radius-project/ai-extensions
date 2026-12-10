@@ -2319,6 +2319,12 @@ describe.skipIf(process.platform === "win32")(
                 ]
               };
             },
+            // Provider detection fails before anything is deleted, so the run
+            // uploads no delete result.
+            listWorkflowArtifacts: async () => [],
+            downloadWorkflowArtifact: async () => {
+              throw new Error("Unexpected artifact download");
+            },
             sleep: async () => {},
             now: () => 1_000_000,
             random: () => 0.5,
