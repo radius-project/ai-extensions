@@ -9,6 +9,7 @@ import {
   createDeploymentsRoutes,
   handleAbandonDeployment,
   handleDeleteConflict,
+  handleForcedDeleteResult,
   handleDeleteDeployment,
   handleDeploy,
   handleDeployNotification,
@@ -82,9 +83,13 @@ function dependencies(
     probeDeleteConflict?: Awaited<
       ReturnType<DeploymentsDependencies["bindDelete"]>
     >["probeConflict"];
+    readForcedDeleteResult?: Awaited<
+      ReturnType<DeploymentsDependencies["bindDelete"]>
+    >["readForcedResult"];
   } = {}
 ): DeploymentsDependencies {
-  const { probeDeleteConflict, ...routeOverrides } = overrides;
+  const { probeDeleteConflict, readForcedDeleteResult, ...routeOverrides } =
+    overrides;
   return {
     readDeleteLogin: async () => "",
     bindDelete: async () => ({
@@ -101,6 +106,11 @@ function dependencies(
         if (!probeDeleteConflict)
           throw new Error("probeDeleteConflict not stubbed");
         return probeDeleteConflict(target, admitted);
+      },
+      readForcedResult: (target) => {
+        if (!readForcedDeleteResult)
+          throw new Error("readForcedDeleteResult not stubbed");
+        return readForcedDeleteResult(target);
       },
       execute: () => {
         throw new Error("execute not stubbed");
@@ -270,6 +280,7 @@ describe("deployments routes (SU-06)", () => {
       "GET /api/list-deployments",
       "POST /api/deployment-cleanup-details",
       "GET /api/delete-conflict",
+      "GET /api/forced-delete-result",
       "POST /api/deploy",
       "POST /api/deploy-reset",
       "POST /api/delete-deployment",
@@ -1834,10 +1845,15 @@ describe("deployments routes (SU-06)", () => {
             {
               state: "conflict" as const,
               forced: false,
-              resourceState: "Updating"
+              resourceState: "Updating",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: []
             }
           : { state: "clear" as const }
         ),
+        readForcedResult: vi.fn(async () => {
+          throw new Error("readForcedResult not stubbed");
+        }),
         execute: vi.fn(async () =>
           input.outcome && input.outcome !== "accepted" ?
             {
@@ -2180,6 +2196,8 @@ describe("deployments routes (SU-06)", () => {
             return Promise.resolve({
               state: "conflict",
               resourceState: "Updating",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: [],
               forced: false
             });
           }
@@ -2191,6 +2209,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: true,
         resourceState: "Updating",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: ""
       });
@@ -2208,6 +2228,8 @@ describe("deployments routes (SU-06)", () => {
             Promise.resolve({
               state: "conflict",
               resourceState: "Deleting",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: [],
               forced: true
             })
         })
@@ -2216,6 +2238,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: true,
         resourceState: "Deleting",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: true,
         detail: ""
       });
@@ -2234,6 +2258,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: false,
         resourceState: "",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: ""
       });
@@ -2252,6 +2278,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: false,
         resourceState: "",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: "artifact expired."
       });
@@ -2272,8 +2300,147 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: false,
         resourceState: "",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: "gh exploded"
+      });
+    });
+
+    it("names the deployments a failed recipe deployment's cleanup inventory blocks", async () => {
+      const deployment =
+        "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+      const { recording, context: ctx } = context("GET", QUERY);
+      await handleDeleteConflict(
+        ctx,
+        dependencies({
+          probeDeleteConflict: () =>
+            Promise.resolve({
+              state: "conflict",
+              resourceState: "",
+              cleanupInventoryUnavailable: true,
+              unrecoverableDeployments: [deployment],
+              forced: false
+            })
+        })
+      );
+
+      expect(JSON.parse(recording.body)).toEqual({
+        conflict: true,
+        resourceState: "",
+        cleanupInventoryUnavailable: true,
+        unrecoverableDeployments: [deployment],
+        forced: false,
+        detail: ""
+      });
+    });
+  });
+
+  describe("GET /api/forced-delete-result", () => {
+    const RUN_URL = "https://github.com/octo/todolist/actions/runs/9";
+    const RESULT_QUERY = `/api/forced-delete-result?repo=octo%2Ftodolist&application=todolist&runUrl=${encodeURIComponent(RUN_URL)}`;
+    const skipped =
+      "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+
+    it.each([
+      ["repo is missing", "/api/forced-delete-result?application=a&runUrl=u"],
+      [
+        "application is missing",
+        "/api/forced-delete-result?repo=octo%2Ftodolist&runUrl=u"
+      ],
+      [
+        "run URL is missing",
+        "/api/forced-delete-result?repo=octo%2Ftodolist&application=a"
+      ],
+      [
+        "repo is invalid",
+        "/api/forced-delete-result?repo=bad&application=a&runUrl=u"
+      ]
+    ])("refuses the read when %s", async (_case, url) => {
+      const { recording, context: ctx } = context("GET", url);
+      await handleForcedDeleteResult(
+        ctx,
+        dependencies({
+          readForcedDeleteResult: () => {
+            throw new Error("must refuse before reading");
+          }
+        })
+      );
+
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: "A valid repo, application, and run URL are required."
+      });
+    });
+
+    it("reports the skipped deployments with the account that started the delete", async () => {
+      const reads: unknown[] = [];
+      const logins: string[] = [];
+      const { recording, context: ctx } = context(
+        "GET",
+        `${RESULT_QUERY}&deleteLogin=octocat`
+      );
+      const deps = dependencies({
+        readForcedDeleteResult: (target) => {
+          reads.push(target);
+          return Promise.resolve({
+            state: "read",
+            skippedDeployments: [skipped],
+            skippedListIncomplete: true
+          });
+        }
+      });
+      const bind = deps.bindDelete;
+      await handleForcedDeleteResult(ctx, {
+        ...deps,
+        bindDelete: (login) => {
+          logins.push(login);
+          return bind(login);
+        }
+      });
+
+      expect(recording.status).toBe(200);
+      expect(recording.headers).toEqual(JSON_HEADERS);
+      expect(JSON.parse(recording.body)).toEqual({
+        read: true,
+        skippedDeployments: [skipped],
+        skippedListIncomplete: true,
+        detail: ""
+      });
+      expect(reads).toEqual([
+        { repo: "octo/todolist", application: "todolist", runUrl: RUN_URL }
+      ]);
+      expect(logins).toEqual(["octocat"]);
+    });
+
+    it.each([
+      [
+        "an unreadable result",
+        () =>
+          Promise.resolve({ state: "unknown" as const, detail: "expired." }),
+        "expired."
+      ],
+      [
+        "a failed read",
+        () => Promise.reject(new Error("gh exploded")),
+        "gh exploded"
+      ]
+    ])("passes %s through as nothing read", async (_case, read, detail) => {
+      const { recording, context: ctx } = context("GET", RESULT_QUERY);
+      await handleForcedDeleteResult(
+        ctx,
+        dependencies({
+          readDeleteLogin: async () => "fixture",
+          readForcedDeleteResult: read
+        })
+      );
+
+      expect(recording.status).toBe(200);
+      expect(JSON.parse(recording.body)).toEqual({
+        read: false,
+        skippedDeployments: [],
+        skippedListIncomplete: false,
+        detail
       });
     });
   });

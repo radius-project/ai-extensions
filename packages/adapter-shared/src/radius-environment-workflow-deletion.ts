@@ -1,7 +1,12 @@
 import {
   DELETE_ENV_DISPATCHER_FILE,
+  DELETE_RESULT_FILE,
   WORKFLOW_READ_LIMITS,
   classifyCompletedDeleteEnvRun,
+  evaluateEnvironmentDeleteFailure,
+  findDeleteResultArtifact,
+  type DownloadArtifact,
+  type ListArtifacts,
   shouldRetryWithKeyringCredential,
   verifyWorkflowFilesMatchSource,
   type GhCommandResult,
@@ -54,6 +59,9 @@ export interface RadiusEnvironmentWorkflowDeletionDependencies {
         Partial<Pick<WorkflowRunDetail, "steps">>)
     | null
   >;
+  // Read the failed run's `rad-delete-result`, to name what Radius refused.
+  listWorkflowArtifacts: ListArtifacts;
+  downloadWorkflowArtifact: DownloadArtifact;
   sleep(milliseconds: number): Promise<void>;
   now(): number;
   random(): number;
@@ -238,10 +246,19 @@ export function createRadiusEnvironmentWorkflowDeletion(
           context: reads.observe(WORKFLOW_READ_LIMITS.runMs)
         });
         if (detail && detail.status === "completed") {
-          return classifyCompletedDeleteEnvRun(
+          const outcome = classifyCompletedDeleteEnvRun(
             detail.conclusion,
             detail.steps || []
           );
+          if (outcome.outcome !== "failed") return outcome;
+          const refused = await describeCleanupInventoryFailure(
+            dependencies,
+            repo,
+            environment,
+            Number(runId),
+            reads
+          );
+          return refused ? { ...outcome, detail: refused } : outcome;
         }
       }
       if (onHeartbeat) {
@@ -264,4 +281,48 @@ export function createRadiusEnvironmentWorkflowDeletion(
         : "The delete-environment workflow was dispatched but its run could not be found to confirm completion."
     };
   };
+}
+
+// The run already failed, so naming why is worth only a short wait.
+const RESULT_READ_MS = 30_000;
+
+// When Radius refused the environment delete because it can't confirm what a
+// failed recipe deployment created (radius-project/radius#13841), say which
+// deployments and what to do. Forcing is not offered for environments. Any
+// other failure, or a result that can't be read, keeps the generic detail.
+async function describeCleanupInventoryFailure(
+  dependencies: Pick<
+    RadiusEnvironmentWorkflowDeletionDependencies,
+    "listWorkflowArtifacts" | "downloadWorkflowArtifact"
+  >,
+  repo: string,
+  environment: string,
+  runId: number,
+  reads: ReturnType<typeof createWorkflowReadSession>
+): Promise<string | null> {
+  try {
+    const context = reads.observe(RESULT_READ_MS);
+    const artifact = findDeleteResultArtifact(
+      await dependencies.listWorkflowArtifacts(repo, runId, undefined, context),
+      runId
+    );
+    if (!artifact) return null;
+    const files = await dependencies.downloadWorkflowArtifact(
+      repo,
+      { ...artifact, workflow_run: { id: runId } },
+      context
+    );
+    const failure = evaluateEnvironmentDeleteFailure(
+      files?.[DELETE_RESULT_FILE],
+      environment
+    );
+    if (failure.state !== "cleanup-inventory-unavailable") return null;
+    const named =
+      failure.unrecoverableDeployments.length > 0 ?
+        ` These recipe deployments are affected: ${failure.unrecoverableDeployments.join(", ")}.`
+      : "";
+    return `Radius didn't delete environment "${environment}" because it can't confirm which resources a failed recipe deployment created, so they may still exist.${named} Check your cloud provider for resources those deployments created and remove them by hand. Radius Canvas doesn't offer force delete for environments. Redeploying the failed resource so its recipe succeeds clears this, and the environment delete can then go through.`;
+  } catch {
+    return null;
+  }
 }

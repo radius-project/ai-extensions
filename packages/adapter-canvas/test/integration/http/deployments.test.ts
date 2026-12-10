@@ -33,7 +33,10 @@ import type {
 } from "@radius-project/adapter-shared";
 import { createDeployDispatchService } from "../../../src/server/services/deploy-dispatch.js";
 import { resolveEnvironmentDeployment } from "../../../src/server/services/deployment-resolver.js";
-import { probeDeleteConflict } from "../../../src/server/services/delete-conflict.js";
+import {
+  probeDeleteConflict,
+  readForcedDeleteResult
+} from "../../../src/server/services/delete-conflict.js";
 import {
   createDeployMonitorService,
   type DeployMonitorService
@@ -315,6 +318,11 @@ function start(
               },
               admitted
             ),
+          readForcedResult: (target) =>
+            readForcedDeleteResult(target, {
+              listArtifacts: async () => artifacts,
+              downloadArtifact: async () => artifactFiles
+            }),
           execute: async (target, identity, force) => {
             workflowSyncs.push([
               target.repo,
@@ -3003,6 +3011,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(await probe.json()).toEqual({
       conflict: true,
       resourceState: "Updating",
+      cleanupInventoryUnavailable: false,
+      unrecoverableDeployments: [],
       forced: false,
       detail: ""
     });
@@ -3043,6 +3053,116 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(harness.dispatches[0]).toContain(
       `approved_force_proof=11:${digest}`
     );
+  });
+
+  it("forces a delete Radius refused because a failed recipe deployment can't be inventoried", async () => {
+    const deployment =
+      "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1795135835408970296";
+    const harness = start();
+    harness.setDeploymentStatus("delete-failed");
+    harness.setDeploymentResolver((_repo, environment) =>
+      Promise.resolve({
+        app: "todo-app",
+        identity: { state: "known", application: "todo-app" },
+        environment,
+        provider: "aws",
+        status: "delete-failed",
+        deploymentId: "42",
+        runAttempt: 1,
+        runUrl: "https://github.com/octo/todo/actions/runs/42"
+      })
+    );
+    harness.artifacts.push({
+      id: 12,
+      name: "rad-delete-result",
+      workflow_run: { id: 42 }
+    });
+    const result = {
+      "rad-delete-result.json": JSON.stringify({
+        resourceType: "application",
+        name: "todo-app",
+        outcome: "failed",
+        forced: false,
+        output: `Code: RecipeCleanupInventoryUnavailable\ncannot confirm which resources failed deployment "${deployment}" of recipe "default" created, so they may still exist.`
+      })
+    };
+    harness.setArtifactFiles(result);
+    const entry = await container!.getOrCreate("panel-a");
+
+    const probe = await fetch(
+      `${entry.baseUrl}/api/delete-conflict?repo=octo%2Ftodo&environment=dev&application=todo-app`
+    );
+    expect(await probe.json()).toEqual({
+      conflict: true,
+      resourceState: "",
+      cleanupInventoryUnavailable: true,
+      unrecoverableDeployments: [deployment],
+      forced: false,
+      detail: ""
+    });
+
+    const response = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app",
+        provider: "aws",
+        force: true
+      })
+    );
+    expect(response.status).toBe(200);
+    const digest = createHash("sha256")
+      .update(result["rad-delete-result.json"])
+      .digest("hex");
+    expect(harness.dispatches[0]).toEqual(
+      expect.arrayContaining([
+        "force=true",
+        `approved_force_proof=12:${digest}`
+      ])
+    );
+  });
+
+  it("reads the deployments a forced delete skipped from its own run", async () => {
+    const skipped =
+      "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+    const harness = start();
+    harness.artifacts.push({
+      id: 13,
+      name: "rad-delete-result",
+      workflow_run: { id: 77 }
+    });
+    harness.setArtifactFiles({
+      "rad-delete-result.json": JSON.stringify({
+        resourceType: "application",
+        name: "todo-app",
+        outcome: "succeeded",
+        forced: true,
+        output: `  Warning: /planes/radius/local/resourceGroups/default/providers/Radius.Security/secrets/rejected was deleted, but Radius could not confirm which resources its failed recipe deployments created, so the forced delete skipped them: ${skipped}. Check for leftover resources and remove them by hand.`
+      })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+    const runUrl = encodeURIComponent(
+      "https://github.com/octo/todo/actions/runs/77"
+    );
+
+    const response = await fetch(
+      `${entry.baseUrl}/api/forced-delete-result?repo=octo%2Ftodo&application=todo-app&runUrl=${runUrl}`
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({
+      read: true,
+      skippedDeployments: [skipped],
+      skippedListIncomplete: false,
+      detail: ""
+    });
+
+    const missing = await fetch(
+      `${entry.baseUrl}/api/forced-delete-result?repo=octo%2Ftodo&application=todo-app`
+    );
+    expect(missing.status).toBe(400);
   });
 
   // The POST must stand on its own evidence. A client that skips the probe, or
@@ -3927,6 +4047,9 @@ function startDeploy(
             runUrl: `https://github.com/${target.repo}/actions/runs/42`
           }),
           probeConflict: () => {
+            throw new Error("Unexpected force in the deploy harness");
+          },
+          readForcedResult: () => {
             throw new Error("Unexpected force in the deploy harness");
           },
           execute: deletion.execute,
