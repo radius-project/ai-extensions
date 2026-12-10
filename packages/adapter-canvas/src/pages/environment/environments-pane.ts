@@ -440,7 +440,7 @@ export function environmentsPaneMarkup(
 
       <!-- AWS infra -->
       <div id="panel-aws" style="display:none;">
-        <div class="rad-field__help">Select the EKS cluster your application runs on and the namespace for this environment. The VPC follows the cluster, and its private subnets are selected. Managed data services need subnets in at least two availability zones.</div>
+        <div class="rad-field__help">Select the EKS cluster your application runs on and the namespace for this environment. The VPC follows the cluster, and one private subnet in each availability zone is selected. Managed data services need subnets in at least two zones, one per zone.</div>
         <div style="display:flex; flex-direction:column; align-items:flex-start; gap:6px; margin:8px 0;">
           <div id="aws-discover-status" style="font-size:12px; color:var(--rad-text-tertiary);">Select a credential profile to discover resources.</div>
           <button type="button" id="aws-refresh-btn" class="rad-btn rad-btn--ghost" style="font-size:12px; padding:2px 10px;" disabled>↻ Refresh</button>
@@ -469,7 +469,7 @@ export function environmentsPaneMarkup(
             <span id="aws-subnets-label" style="display:block; font-weight:600; font-size:12px; color:var(--rad-text-tertiary); margin:0 0 4px;">Subnets</span>
             <div id="aws-restore-note" class="status info" role="status" hidden style="margin:0 0 4px;"></div>
             <div id="aws-subnets-list" role="group" aria-labelledby="aws-subnets-label" aria-describedby="aws-restore-note aws-subnets-note aws-subnets-error" style="border:1px solid var(--rad-stroke); border-radius:6px; padding:4px 0; max-height:220px; overflow:auto;"></div>
-            <div class="rad-field__help" id="aws-subnets-note">Two availability zones are required. Local Zone, Wavelength Zone, and Outpost subnets can't be selected.</div>
+            <div class="rad-field__help" id="aws-subnets-note">Select one subnet in each of at least two availability zones. Local Zone, Wavelength Zone, and Outpost subnets can't be selected.</div>
             <div id="aws-subnets-error" class="status error" role="alert" hidden></div>
           </div>
         </div>

@@ -191,27 +191,54 @@ export function awsSubnetZones(
 }
 
 /**
- * The default subnet selection for a VPC: its private subnets in standard
- * zones, but only when they span at least two zones. Otherwise, including when
- * routing is unknown, the selection is left empty rather than guessed.
+ * Zones that hold more than one of the chosen subnets. Amazon ElastiCache
+ * Serverless places a VPC endpoint in the subnets, and a VPC endpoint takes
+ * one subnet per zone, so a selection must not repeat a zone.
+ */
+export function awsSubnetZonesWithSeveral(
+  subnets: readonly AwsSubnet[],
+  selectedIds: readonly string[]
+): string[] {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const subnet of subnets) {
+    if (!selectedIds.includes(subnet.id) || !subnet.availabilityZone) continue;
+    if (seen.has(subnet.availabilityZone)) {
+      repeated.add(subnet.availabilityZone);
+    }
+    seen.add(subnet.availabilityZone);
+  }
+  return [...repeated].sort();
+}
+
+/**
+ * The default subnet selection for a VPC: one private subnet in each standard
+ * zone, the one with the lowest ID, but only when they span at least two
+ * zones. Otherwise, including when routing is unknown, the selection is left
+ * empty rather than guessed.
  */
 export function defaultAwsSubnetSelection(
   subnets: readonly AwsSubnet[],
   vpcId: string
 ): string[] {
-  const privateIds = subnets
-    .filter(
-      (subnet) =>
-        subnet.vpcId === vpcId &&
-        subnet.routing === "private" &&
-        subnet.zoneKind === "standard"
-    )
-    .map((subnet) => subnet.id);
-  return (
-      awsSubnetZones(subnets, privateIds).length >= AWS_MINIMUM_SUBNET_ZONES
-    ) ?
-      privateIds
-    : [];
+  const byZone = new Map<string, string>();
+  for (const subnet of subnets) {
+    if (
+      subnet.vpcId !== vpcId ||
+      subnet.routing !== "private" ||
+      subnet.zoneKind !== "standard" ||
+      !subnet.availabilityZone
+    ) {
+      continue;
+    }
+    const chosen = byZone.get(subnet.availabilityZone);
+    if (chosen === undefined || subnet.id < chosen) {
+      byZone.set(subnet.availabilityZone, subnet.id);
+    }
+  }
+  if (byZone.size < AWS_MINIMUM_SUBNET_ZONES) return [];
+  const chosenIds = new Set(byZone.values());
+  return subnets.map((subnet) => subnet.id).filter((id) => chosenIds.has(id));
 }
 
 const AWS_VPC_ID_PATTERN = /^vpc-[0-9a-f]+$/;

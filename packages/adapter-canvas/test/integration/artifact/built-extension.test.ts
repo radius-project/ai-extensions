@@ -164,7 +164,7 @@ function prepareBuildWorkspace(
     join(workspaceAdapter, "node_modules"),
     "junction"
   );
-  for (const packageName of ["adapter-shared", "core", "graph-react"]) {
+  for (const packageName of ["adapter-shared", "core", "react-graph"]) {
     symlinkSync(
       join(REPO_ROOT, "packages", packageName),
       join(workspaceRoot, "packages", packageName),
@@ -874,7 +874,7 @@ describe("P0-C built Radius extension artifact", () => {
     expectMatchingFile(SOURCE_CODE_REFERENCE, DIST_CODE_REFERENCE);
     const notices = readFileSync(join(DIST, "THIRD-PARTY-NOTICES.txt"), "utf8");
     const canvasRoot = join(REPO_ROOT, "packages", "adapter-canvas");
-    const graphRoot = join(REPO_ROOT, "packages", "graph-react");
+    const graphRoot = join(REPO_ROOT, "packages", "react-graph");
     const flow = installedPackageRoot(graphRoot, "@xyflow/react");
     const dagre = installedPackageRoot(graphRoot, "dagre");
     const graphlib = installedPackageRoot(dagre, "graphlib");

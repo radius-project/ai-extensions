@@ -19,7 +19,7 @@ import {
   probeDeleteConflict,
   readForcedDeleteResult
 } from "../force-delete.js";
-import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
+import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { readBoolean, readNumber, readRecord, readString } from "../json.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { queryValue } from "../query.js";
