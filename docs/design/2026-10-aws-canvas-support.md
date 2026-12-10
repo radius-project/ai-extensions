@@ -100,6 +100,7 @@ Sharing one role causes problems that Azure's separate objects avoid:
 - Creating or changing EKS clusters, VPCs, or subnets. The canvas only discovers them, the same as for AKS.
 - Deploying to a VPC other than the cluster's. Each recipe puts its service in the cluster's security group, which belongs to the cluster's VPC.
 - Clusters whose API is reachable only from a private network. GitHub's hosted runners can't reach them.
+- AWS GovCloud and China regions. They use other IAM partitions, and setup refuses them before it changes anything.
 - Force deleting an environment. Its apps are deleted one at a time first, where the canvas can say what each one leaves behind.
 
 ## Design overview
@@ -126,7 +127,7 @@ flowchart LR
   R[resource-types-contrib] -- "aws-eks recipe pack" --> G
 ```
 
-In the example, `prod`'s setup finds the role `dev` created, adds its own subject, a policy limited to `us-east-1`, and its own boundary, and adds an access entry on `storefront-prod`. Deleting `dev` later removes only `dev`'s four, and `prod` keeps working. A deploy runs MySQL as an Amazon RDS instance, the bucket in Amazon S3, and the container on the cluster with an app role that can read only that bucket.
+In the example, `prod`'s setup finds the role `dev` created, adds its own subject, a policy limited to `us-east-1`, and its own boundary, and adds an access entry on `storefront-prod`. Deleting `dev` later removes only `dev`'s four, and `prod` keeps working. A deploy runs MySQL as an Amazon RDS instance, the bucket in Amazon S3, and the container on the cluster with an app role that can use only that bucket.
 
 ## Detailed design
 
@@ -136,7 +137,8 @@ A credential profile holds an AWS account ID and a region, and no role. **Verify
 
 - **Signed in to the profile's account:** verified, and Save is enabled.
 - **Signed in to a different account:** verification fails and Save stays blocked, naming both accounts and saying nothing changed.
-- **No session, or an expired one:** the canvas shows **Sign in to AWS CLI**, which runs `aws sso login`.
+- **No credentials, or an expired SSO session:** the canvas shows **Sign in to AWS CLI**, which runs `aws sso login`.
+- **Other expired or invalid credentials:** the canvas tells the developer to refresh the credentials their AWS CLI profile uses, because only they know where those come from.
 - **CLI missing, or older than 2.15.3:** stops, naming the installed and required versions and linking to the installer. Access entries need 2.15.3 or later.
 
 Setup checks the CLI session's account again before it changes anything, because the developer can switch sessions after saving the profile. The profile stores no secrets. Deleting a profile never changes anything in AWS, and environments keep working, because each environment keeps its own copy of the values.
@@ -170,7 +172,7 @@ Radius never tags or deletes a picked role, and only adds and removes what each 
 
 ### Which GitHub environments can use the deploy identity
 
-Setup adds the environment's subjects to the trust policy and leaves every statement that doesn't name the GitHub identity provider unchanged. It extends a GitHub statement whose only subject condition is an exact list, as in the example under [Problem](#problem). It adds a new statement instead when the existing ones use patterns or conditions Radius can't read, so it never widens trust it doesn't understand.
+Setup adds the environment's subjects to the trust policy and leaves every statement that doesn't name the GitHub identity provider unchanged. It extends a GitHub statement whose only subject condition is an exact list, as in the example under [Problem](#problem). When the existing ones use patterns or conditions Radius can't read, it leaves them as they are and adds a new statement with only the subject condition. Creating the environment is the developer's explicit choice to trust it, so this can grant the subject more than an existing statement did, for example without a source IP condition.
 
 Setup asks GitHub how the repository's subject is built, and builds the subjects with Azure's code:
 
@@ -178,12 +180,18 @@ Setup asks GitHub how the repository's subject is built, and builds the subjects
 |----------------------------------------------------------|------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | GitHub reports it uses the ID form                       | One, `repo:owner@<ownerId>/repo@<repoId>:environment:<env>`                  | GitHub sends only this form                                                                                                                                    |
 | Older, with the default subject                          | Two, the name-based `repo:owner/repo:environment:<env>` and the ID-based one | GitHub moves a repository to the ID-based form when it's renamed or transferred. Trusting only the name-based form would break every AWS deploy after a rename |
-| A custom subject that includes `repo` or `repository_id` | One, exactly what GitHub sends                                               | The subject still names one repository                                                                                                                         |
+| A custom subject that includes `repo` or `repository_id` | One, exactly what GitHub sends                                               | The subject still names one repository. If it leaves out the environment, every workflow in the repository can sign in, and environment delete keeps it        |
 | A custom subject without `repo` or `repository_id`       | None. Setup stops                                                            | Every repository with the same claim values, such as the same owner, sends the same subject, so trusting it would let their workflows sign in                  |
 
 **Recording the subjects.** Setup writes the exact subjects it added to the GitHub environment variable `AWS_TRUST_SUBJECTS`, a JSON list. Environment delete removes those, so a repository renamed since setup still loses its old name-based subject.
 
-**Repair.** Someone can still change the trust policy by hand, outside Radius. The verify workflow fails when GitHub can't assume the deploy identity, and a deploy that fails for the same reason offers **Repair**, which takes the lock below and adds the missing subjects back. Repair refuses subjects that don't name the repository, the same as setup.
+**Repair.** Someone can still change the trust policy by hand, outside Radius. The verify workflow fails when GitHub can't assume the deploy identity, and a deploy that fails for the same reason offers **Repair**, which takes the lock below and adds the missing subjects back. Repair only restores trust that setup added, because anyone who can edit the GitHub environment's variables could otherwise point a new environment at the role. It refuses when:
+
+- The role was created by Radius for another repository.
+- The environment's policy isn't on the role, so setup never ran for it there.
+- A picked role no longer trusts the environment in any form, so Radius can't tell this repository set it up.
+- The subject is still covered under conditions Radius can't check, so adding it back would widen access.
+- The subject doesn't name the repository, the same as setup.
 
 If the trust policy can't be read, setup and Repair stop without writing, so they never replace a policy they couldn't see.
 
@@ -237,7 +245,7 @@ A boundary is fixed for its environment. If one already exists with the name, se
 - **Inline policies:** a role's inline policies share 10,240 characters, and AWS can't raise it. The environments' policies and the one app-roles policy fit about 14 environments when no other inline policies use the space.
 - **Trust policy:** it allows 2,048 characters by default. That holds about 20 environments for a repository with one subject each, and about 12 for one with two. A quota increase raises it to 8,192 characters.
 
-When either limit is reached, setup stops at that step with nothing changed on the role, names the limit, and quotes AWS's error. Each environment keeps its own policy, so adding or deleting one never changes another's permissions. Raising the limit, for example by splitting environments across roles, is a question for both clouds. See [Open questions](#open-questions).
+When either limit is reached, setup stops at that step, names the limit, and quotes AWS's error. The trust policy is written first, so at the trust limit nothing on the role has changed. At the inline limit the new subjects are already in the trust policy, and **Roll back** removes them. Each environment keeps its own policy, so adding or deleting one never changes another's permissions. Raising the limit, for example by splitting environments across roles, is a question for both clouds. See [Open questions](#open-questions).
 
 ### Access to the EKS cluster
 
@@ -271,11 +279,12 @@ sequenceDiagram
   participant C as Canvas
   participant AWS as AWS IAM and EKS
   participant GH as GitHub
-  C->>C: Check CLI version, account, cluster, subnets, GitHub environment
+  C->>C: Check region, CLI version, account, cluster, subnets, GitHub environment
   C->>AWS: Check the Pod Identity Agent add-on
+  C->>AWS: Take the lock on the deploy identity
+  C->>AWS: Read the role, and stop if Radius doesn't own it
   C->>AWS: Create GitHub identity provider if missing
   C->>AWS: Create, reuse, or use picked deploy identity
-  C->>AWS: Take the lock on the deploy identity
   C->>AWS: Read trust policy, add subjects, write it
   C->>AWS: Write the app-roles policy and the environment's policy
   C->>AWS: Create the permissions boundary
@@ -292,7 +301,7 @@ Setup runs in three stages:
 2. **Configure environment** writes the GitHub environment variables and commits the AWS workflows. The variables are `AWS_ROLE_ARN`, `AWS_APP_BOUNDARY_ARN`, `AWS_REGION`, `AWS_ACCOUNT_ID`, `AWS_EKS_CLUSTER_NAME`, `RADIUS_VPC_ID`, `RADIUS_SUBNET_IDS`, `KUBERNETES_NAMESPACE`, and `AWS_TRUST_SUBJECTS`, plus the state settings every environment gets.
 3. **Verify credentials** runs `verify-aws.yml`, which runs the checks under [Checking the target before anything changes](#checking-the-target-before-anything-changes) and checks it can push to GHCR.
 
-Every check that can't change anything runs before the first write to AWS. That includes the EKS Pod Identity Agent add-on, which app roles need: setup reads it with `eks describe-addon`, accepts `ACTIVE` and `UPDATING`, and otherwise stops with the `aws eks create-addon` command. Clusters in EKS Auto Mode include the agent, so setup skips the check for them.
+The checks that don't need the role run before the lock, which is the first write to AWS. The role and its trust policy are read under the lock, and a role Radius doesn't own stops setup before anything else is written. The checks before the lock include the EKS Pod Identity Agent add-on, which app roles need: setup reads it with `eks describe-addon`, accepts `ACTIVE` and `UPDATING`, and otherwise stops with the `aws eks create-addon` command. Clusters in EKS Auto Mode include the agent, so setup skips the check for them.
 
 The AWS workflows are committed only when the repository creates its first AWS environment. The deploy and delete dispatchers pick the Azure or AWS workflow from the environment's variables.
 
@@ -331,7 +340,15 @@ In verify, the canvas reads which step failed. A bad variable, account, or subne
 
 **Radius version.** Azure deploys install a Radius release. AWS deploys install Radius `edge` at a pinned commit, because the current release copies AWS request properties into its responses, including an RDS master password, and the fix and the `aws-eks` catalog entry are only on Radius main. AWS moves to the first release that has both. See [Recipes](#recipes).
 
-**Unchanged values aren't resent.** Radius records a hash, called a fingerprint, of each write-only value such as a database password, so an unchanged redeploy doesn't send it to AWS again. Some services reject a resent value: Amazon MQ fails every redeploy. The key for these fingerprints lives in the control plane, which every deploy creates new on the runner. So the deploy saves the key in the environment's state package, a private GHCR package, and restores it before Radius is installed. If the saved key can't be read, or the restored state has fingerprints made with another key, the deploy fails before it changes anything. It never makes a new key for an environment that may have fingerprints. Deletes send no write-only values, so they don't need the key.
+**Unchanged values aren't resent.** Radius records a hash, called a fingerprint, of each write-only value such as a database password, so an unchanged redeploy doesn't send it to AWS again. Some services reject a resent value: Amazon MQ fails every redeploy. The key for these fingerprints lives in the control plane, which every deploy creates new on the runner. So the deploy keeps the key in the environment's state package, a private GHCR package:
+
+1. Before Radius is installed, the deploy restores the saved key. An environment with no saved key gets a new one.
+2. After the state is restored and before anything deploys, it checks that every restored fingerprint was made with that key, and only then saves the key.
+
+- If the saved key is corrupted or can't be read, the deploy fails. It never replaces a saved key, because the state may have fingerprints made with it.
+- If the restored state has fingerprints made with another key, the deploy fails before it changes anything. An environment deployed before Radius saved the key can't get it back, so the fix is to delete the environment's AWS apps and deploy again.
+
+Deletes send no write-only values, so they don't need the key.
 
 ### Recipes
 
@@ -362,7 +379,7 @@ The pack's parameters come from the environment: the EKS cluster name, the subne
 
 ### How apps get AWS credentials
 
-On Azure, a recipe returns a key, such as a storage account key, and the app uses it. Amazon S3, Amazon Bedrock, and Amazon OpenSearch Service accept only IAM credentials, which a recipe can't hand back as a key. So the containers recipe gives each containers resource its own IAM role through **EKS Pod Identity**. In the example, the storefront container gets a role that can read the bucket, and nothing else.
+On Azure, a recipe returns a key, such as a storage account key, and the app uses it. Amazon S3, Amazon Bedrock, and Amazon OpenSearch Service accept only IAM credentials, which a recipe can't hand back as a key. So the containers recipe gives each containers resource its own IAM role through **EKS Pod Identity**. In the example, the storefront container gets a role that can list the bucket and read, write, and delete its objects, and can't reach any other bucket.
 
 For each containers resource, the recipe creates:
 
@@ -382,7 +399,7 @@ The deployed graph shows the Pod Identity association and the app role under the
 
 ### Application graph
 
-The planned graph reads the pinned `aws-eks` recipe pack, and shows each node with its AWS service name, such as "Amazon RDS for MySQL". A container's node is the EKS cluster it runs on.
+The planned graph reads the pinned `aws-eks` recipe pack, and shows each node whose recipe the canvas knows with its AWS service name, such as "Amazon RDS for MySQL". A container's node is the EKS cluster it runs on. A recipe the canvas doesn't know yet shows as unresolved.
 
 The deployed graph shows each resource's status from the deploy, including the resource's own error when it fails. A deployed AWS resource links to its service's list in the AWS console, in the environment's region, for example the RDS databases list. The link opens the list, not the resource: the developer finds the resource there by its name, such as `mysql-<hash>`, which the details panel shows. AWS has no link format that opens a single resource for every service, and building one per service would mean keeping each service's own address and identifier rules current. GovCloud regions use the GovCloud console. Kubernetes resources, unknown types, and regions in China get no link, because a link to the wrong page is worse than none.
 
@@ -393,6 +410,8 @@ Unlike Azure, whose portal opens any resource from its ID, each AWS service has 
 Application delete works the same as on Azure: the shared dispatcher, `delete-application.yml`, runs `delete-aws.yml` for an AWS environment, after the same sign-in and account check as a deploy. Radius deletes AWS resources through the AWS Cloud Control API.
 
 **Database snapshots.** When Radius deletes an RDS database, AWS first takes a final snapshot, which needs `rds:CreateDBSnapshot`, and the environment's policy grants it. The snapshot keeps the database's data and the recipe's tags, and AWS bills for it until someone deletes it. Nothing removes it, because it's the only copy of the data. The delete confirmation names each resource it deletes, and environment delete says where to find the snapshots. Letting a delete skip the snapshot needs a change in Radius.
+
+**S3 buckets.** Radius doesn't empty a bucket before it deletes it, and S3 deletes only empty buckets. If the bucket has objects, the delete retries for about 41 minutes and then fails, and the bucket and its resource stay. The developer empties the bucket, or copies what they want to keep, and deletes again.
 
 **Force delete.** After a recipe deploy fails, Radius may not know what that deploy created, so it refuses to delete the app with `RecipeCleanupInventoryUnavailable` rather than leave resources it can't see. The canvas then offers **Force delete**, which names the failed deployments. Force delete removes the app from Radius and skips cleanup for those deployments. Afterwards the canvas lists what Radius skipped and asks the developer to check for leftover AWS resources. This covers both clouds, which share the delete path.
 
@@ -415,7 +434,7 @@ It keeps the deploy identity and the GitHub identity provider, because other env
 | Created by Radius       | Removed when no remaining environment in the repository uses that cluster and the trust policy names no other repository. Only an entry setup tagged is removed | The picker refuses this role for other repositories, and the repository's GitHub environments say which clusters are still in use |
 | Picked by the developer | Always kept                                                                                                                                                     | Another repository may use the same role on the same cluster, and Radius can't see that repository's environments                 |
 
-The completion message names what was removed and what was kept, and where to find the final database snapshots. Once the last environment is gone, the trust policy accepts no GitHub subject, so no GitHub workflow can assume the deploy identity or use a kept access entry.
+The completion message names what was removed and what was kept, and where to find the final database snapshots. Once the last environment is gone, the trust policy accepts none of the subjects setup added for an environment, so no workflow in its GitHub environments can assume the deploy identity or use a kept access entry. Subjects setup added that don't name one environment stay, and the completion message names them. Trust a platform team added to a picked role also stays.
 
 ### Repositories set up before AWS
 
@@ -438,7 +457,7 @@ The changes land in small pull requests, with AWS hidden from users until a fina
 
 ## Failure handling
 
-Two rules run through every case. Every check that can't change anything runs before the first write to AWS. A read that fails never leads to a write, so setup never replaces something it couldn't see.
+Two rules run through every case. Checks run before the writes they protect, and the checks that don't need the role run before the lock, the first write to AWS. A read that fails never leads to a write, so setup never replaces something it couldn't see.
 
 The checks and their messages are in each section above: the CLI and account checks, cluster and subnet rules, role ownership, refused subjects, the picker, the deploy identity lock, the Pod Identity add-on, **Repair**, token retries, the checks before a deploy, and resources that fail at deploy. The cases below appear only here.
 
@@ -472,10 +491,10 @@ The checks and their messages are in each section above: the CLI and account che
 ## Security
 
 - **No stored secrets.** Deploys use GitHub's OIDC token, apps use Pod Identity's short-lived credentials, and the profile and GitHub environment hold only IDs.
-- **Scoped trust.** Each subject names one repository and one GitHub environment, so a workflow in another repository, or outside a GitHub environment, can't assume the deploy identity. Setup refuses custom subjects that don't name the repository.
+- **Scoped trust.** Each default subject names one repository and one GitHub environment, so a workflow in another repository, or outside a GitHub environment, can't assume the deploy identity. Setup refuses custom subjects that don't name the repository. A custom subject that names the repository but not the environment lets every workflow in the repository sign in, the same as that customization does on Azure.
 - **Ownership survives renames.** Roles, policies, and boundaries are tied to the repository ID, so a new repository at an old name can't take over another repository's role.
 - **Shared reach.** One deploy identity per repository means a workflow running in `dev` also has `prod`'s permissions and cluster access. Azure works the same way, because all environments share one app registration. Teams that need separation use separate AWS accounts, which get separate deploy identities.
-- **App roles can't escape the boundary.** The deploy identity can create roles only under the repository's path, only with one of its boundaries, and only for Pod Identity, and it can't change or remove a boundary. The boundary denies changes to account-wide security settings.
+- **App roles can't escape the boundary.** The deploy identity can create roles only under the repository's path and only with one of its boundaries, can pass them only to Pod Identity, and can't change or remove a boundary. The containers recipe sets each role's trust to Pod Identity, but IAM doesn't require it, so a role's trust is only as narrow as the recipe makes it. The boundary denies changes to account-wide security settings.
 - **Pod Identity doesn't block the node's role.** Unless the nodes require IMDSv2 with a hop limit of 1, a pod can still reach the node's instance role through the instance metadata service. The `aws-eks` pack's README tells cluster owners to set this.
 - **The fingerprint key is kept like state.** It's stored in the same private GHCR package as the environment's Radius state, and deleted with the environment.
 - **The lock is not access control.** It only orders Radius's own changes to the deploy identity. Anyone who can change the role in IAM can still change its trust policy.
