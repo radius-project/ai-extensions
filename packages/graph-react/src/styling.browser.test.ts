@@ -73,6 +73,28 @@ const hostCss = `
 `;
 
 describe("host stylesheet ownership", () => {
+  it("keeps the default toolbar inset and its glyphs centered under a host reset", async () => {
+    stylesheet("* { margin: 0; } button { display: inline-block; }");
+    const { host } = mount();
+    const button = await within(host).findByRole("button", { name: "Zoom In" });
+    const toolbar = element(
+      host,
+      ".react-flow__controls"
+    ).getBoundingClientRect();
+    const viewport = element(host, ".react-flow").getBoundingClientRect();
+    expect(toolbar.left - viewport.left).toBeCloseTo(15);
+    expect(viewport.bottom - toolbar.bottom).toBeCloseTo(15);
+    const glyph = button.querySelector("svg");
+    if (!glyph) throw new Error("Missing zoom glyph");
+    const icon = glyph.getBoundingClientRect();
+    const control = button.getBoundingClientRect();
+    expect(icon.left - control.left).toBeCloseTo(control.right - icon.right);
+    // The control's bottom border contributes one pixel below the glyph.
+    expect(icon.top - control.top).toBeCloseTo(
+      control.bottom - icon.bottom - 1
+    );
+  });
+
   it.each(["before", "after"])(
     "does not restyle another Flow renderer when host CSS loads %s",
     async (order) => {
