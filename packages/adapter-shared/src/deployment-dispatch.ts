@@ -125,7 +125,11 @@ export interface DeployDispatchDependencies {
     only: string[],
     workingBranch: string
   ): Promise<{ created: readonly string[]; updated: readonly string[] }>;
-  verifyAppFileInput(repo: string, branch: string): Promise<void>;
+  verifyAppFileInput(
+    repo: string,
+    branch: string,
+    environment: string
+  ): Promise<void>;
   // Suspends for `ms` so a dispatch can wait out GitHub's workflow
   // registration delay (#767: a just-authored/updated workflow file 404s on
   // `gh workflow run` for a short window after it is committed, because
@@ -1010,7 +1014,7 @@ export function createDeployDispatchService(
           deployRef
         );
         assertDispatchCurrent(request);
-        await dependencies.verifyAppFileInput(repo, deployRef);
+        await dependencies.verifyAppFileInput(repo, deployRef, envForDeploy);
         assertDispatchCurrent(request);
       } catch (error) {
         assertDispatchCurrent(request);
