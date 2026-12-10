@@ -841,17 +841,19 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         // removes the Secret.
         const [runId] = stageRunIds;
         try {
+          if (runId === undefined)
+            throw new Error("The deploy reported no workflow run.");
           tokenGap = measureTokenRefreshGap(
             expectSuccess(
               await ports.commands.runGh([
                 "run",
                 "view",
-                runId ?? "",
+                runId,
                 "--repo",
                 cloud.repository,
                 "--log"
               ]),
-              `gh run view ${runId ?? ""} --log`
+              `gh run view ${runId} --log`
             ).stdout,
             readKubernetesCreation(
               await kubernetes.listSecrets(
