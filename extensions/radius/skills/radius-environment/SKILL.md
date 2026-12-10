@@ -25,7 +25,7 @@ The environment tools and Canvas wizard share one operation owner: collect the e
 AWS setup remains disabled by default. Enable the developer switch at extension startup; it is not a tool argument.
 
 1. **Form inputs**: env name, IAM role name or existing role ARN, AWS region, account ID, EKS cluster name, the cluster's VPC ID, and comma-separated subnet IDs in that VPC: one subnet in each of at least two standard availability zones. Both role selectors may be supplied; the existing role ARN takes precedence. Setup authorizes the deploy identity and records its resolved role ARN and cloud settings as GitHub Environment variables.
-2. **Credential + cluster verification**: commits/updates `.github/workflows/verify-aws.yml` and dispatches it. The workflow logs into AWS via OIDC and runs `aws sts get-caller-identity`, then runs `aws eks update-kubeconfig` for the EKS cluster and `kubectl cluster-info` to confirm cluster access. Status is polled and shown live in the canvas.
+2. **Credential + cluster verification**: commits/updates `.github/workflows/verify-aws.yml` and dispatches it. The workflow checks the form of the AWS environment variables, logs into AWS via OIDC, and runs `aws sts get-caller-identity`. It then checks that the subnets are in the cluster's VPC, with one subnet in each of at least two standard availability zones, and that the EKS cluster is ACTIVE, reachable from the runner, accepts the deploy role, and gives it the Kubernetes permissions a deploy needs. A bad variable or subnet set fails verification with an error that names it; rerun environment setup to fix it. Status is polled and shown live in the canvas.
 
 ### Azure
 

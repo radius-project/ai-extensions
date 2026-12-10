@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Read-only check of the subnets the AWS recipes place managed services in:
+# each must exist in the EKS cluster's VPC and a standard Availability Zone,
+# and the set must cover at least two zones with one subnet per zone. A bad
+# set fails with a coded error that tells the user to rerun environment setup.
+#
+# When the cluster itself can't be read, this passes with a notice and leaves
+# the error to the EKS preflight, so the failure keeps that step's verify
+# classification. Run validate-aws-inputs first.
+name: Radius - Check AWS subnets
+description: Check that the recipe subnets fit the EKS cluster's VPC and Availability Zones, without changing anything.
+
+inputs:
+  region:
+    description: The AWS Region (vars.AWS_REGION).
+    required: true
+  cluster-name:
+    description: The EKS cluster whose VPC the subnets must be in (vars.AWS_EKS_CLUSTER_NAME).
+    required: true
+  subnet-ids:
+    description: Comma-separated subnet IDs (vars.RADIUS_SUBNET_IDS).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check AWS subnets
+      shell: bash
+      env:
+        AWS_REGION: ${{ inputs.region }}
+        AWS_EKS_CLUSTER_NAME: ${{ inputs.cluster-name }}
+        RADIUS_SUBNET_IDS: ${{ inputs.subnet-ids }}
+      run: bash "$GITHUB_ACTION_PATH/aws-subnet-check.sh"
