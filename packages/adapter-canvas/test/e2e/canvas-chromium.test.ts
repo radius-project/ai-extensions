@@ -650,28 +650,50 @@ function withoutScopedRules(html: string): string {
   return unscoped + html.slice(index);
 }
 
-const GRAPH_STYLE_SAMPLE = `(() => {
+function readGraphStyles() {
   const properties = [
-    "display", "position", "z-index", "box-sizing", "width", "color",
-    "background-color", "border-top-style", "border-top-width",
-    "border-top-color", "border-top-left-radius", "padding-top", "font-size",
-    "font-weight", "white-space", "stroke", "stroke-width", "cursor"
+    "display",
+    "position",
+    "z-index",
+    "box-sizing",
+    "width",
+    "color",
+    "background-color",
+    "border-top-style",
+    "border-top-width",
+    "border-top-color",
+    "border-top-left-radius",
+    "padding-top",
+    "font-size",
+    "font-weight",
+    "white-space",
+    "stroke",
+    "stroke-width",
+    "cursor"
   ];
   const selectors = [
-    ".radius-graph", ".react-flow", ".react-flow__renderer",
-    ".react-flow__pane", ".react-flow__node", ".rad-node",
-    ".rad-node__title", ".rad-node__type", ".react-flow__edge-path",
+    ".radius-graph",
+    ".react-flow",
+    ".react-flow__renderer",
+    ".react-flow__pane",
+    ".react-flow__node",
+    ".rad-node",
+    ".rad-node__title",
+    ".rad-node__type",
+    ".react-flow__edge-path",
     ".react-flow__controls-button"
   ];
-  return Object.fromEntries(selectors.map((selector) => {
+  const sample: Record<string, Record<string, string>> = {};
+  for (const selector of selectors) {
     const element = document.querySelector(selector);
-    if (!element) return [selector, null];
+    if (!element) return false;
     const style = getComputedStyle(element);
-    return [selector, Object.fromEntries(
+    sample[selector] = Object.fromEntries(
       properties.map((name) => [name, style.getPropertyValue(name)])
-    )];
-  }));
-})()`;
+    );
+  }
+  return sample;
+}
 
 // Buttons such as #plan-btn animate background-color (and opacity) over a
 // 0.15s CSS transition when they go from disabled to enabled, while their
@@ -3845,10 +3867,18 @@ test.describe("Radius Canvas in Chromium", () => {
     page,
     canvas
   }) => {
-    const sampleGraphStyles = async (): Promise<unknown> => {
+    const sampleGraphStyles = async () => {
       await expect(page.locator(".rad-node")).toHaveCount(3);
-      await expect(page.locator(".react-flow__edge-path")).not.toHaveCount(0);
-      return page.evaluate(GRAPH_STYLE_SAMPLE);
+      // Edges can render after the nodes are measured. Capture all styles
+      // in the same browser evaluation that finds every sampled element.
+      const sample = await page.waitForFunction(readGraphStyles, undefined, {
+        timeout: 5_000
+      });
+      try {
+        return await sample.jsonValue();
+      } finally {
+        await sample.dispose();
+      }
     };
     await gotoCanvas(page, canvas, "graph");
     const scoped = await sampleGraphStyles();
