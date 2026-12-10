@@ -6596,6 +6596,22 @@ test.describe("Radius Canvas in Chromium", () => {
       await expect(subnetError).toBeHidden();
       await expect(subnets).toHaveAttribute("aria-invalid", "false");
 
+      // A second subnet in a zone that already has one is refused, because an
+      // ElastiCache endpoint takes one subnet per zone.
+      const subnetC = subnets.getByRole("checkbox", { name: /subnet-c/ });
+      await subnetC.focus();
+      await page.keyboard.press("Space");
+      await expect(subnetC).toBeChecked();
+      await expect(subnetError).toHaveText(
+        "Select only one subnet in each availability zone. More than one is selected in us-west-2a."
+      );
+      await expect(subnets).toHaveAttribute("aria-invalid", "true");
+      await expect(create).toBeDisabled();
+      await page.keyboard.press("Space");
+      await expect(subnetC).not.toBeChecked();
+      await expect(subnetError).toBeHidden();
+      await expect(subnets).toHaveAttribute("aria-invalid", "false");
+
       // A role lookup that fails is reported beside the field, and the same
       // link retries it.
       const useExisting = page.getByRole("link", {
