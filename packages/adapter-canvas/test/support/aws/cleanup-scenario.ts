@@ -17,6 +17,7 @@ import {
 } from "../../../src/aws-deploy-role-name.js";
 import { resolveOidcSubject } from "../../../src/azure-oidc.js";
 import { FIXTURE_AWS_SECRET_NAMES } from "../../e2e-cloud/support/fixture-repository.js";
+import { RECIPE_PREFIX } from "../../e2e-cloud/support/aws-recipe-names.js";
 import { RADIUS_CLEANUP_KINDS } from "../../e2e-cloud/support/radius-workload-kinds.js";
 import {
   ApplicationDeleteFailed,
@@ -164,7 +165,7 @@ export function clusterSecurityGroup(cluster: { name: string }): string {
 }
 
 export function databaseName(environment: string): string {
-  return `mysql-${environment.slice(PREFIX.length).replace(/[^a-z0-9]/g, "")}`;
+  return `${RECIPE_PREFIX.mysql}${environment.slice(PREFIX.length).replace(/[^a-z0-9]/g, "")}`;
 }
 
 // The 13-character uniqueString the recipes put in their names, here made
@@ -185,14 +186,15 @@ function recipeHash(environment: string): string {
  */
 export function serviceNames(environment: string, region: string) {
   const hash = recipeHash(environment);
+  const prefix = RECIPE_PREFIX;
   return {
-    postgres: `postgres-${hash}`,
-    sqlserver: `sqlserver-${hash}`,
-    mongo: `mongo-${hash}`,
-    redis: `redis-${hash}`,
-    search: `search-${hash}`,
-    rabbitmq: `rabbitmq-${hash}`,
-    bucket: `objectstorage-${hash}-${ACCOUNT}-${region}-an`
+    postgresql: `${prefix.postgresql}${hash}`,
+    sqlserver: `${prefix.sqlserver}${hash}`,
+    mongo: `${prefix.mongo}${hash}`,
+    redis: `${prefix.redis}${hash}`,
+    search: `${prefix.search}${hash}`,
+    rabbitmq: `${prefix.rabbitmq}${hash}`,
+    bucket: `${prefix.objectstorage}${hash}-${ACCOUNT}-${region}-an`
   };
 }
 
@@ -417,7 +419,7 @@ function addRecipeServices(
   const tags = recipeTags(environment);
   const securityGroup = clusterSecurityGroup(cluster);
   for (const [name, engine] of [
-    [names.postgres, "postgres"],
+    [names.postgresql, "postgres"],
     [names.sqlserver, "sqlserver-ex"]
   ] as const)
     scenario.aws.rds.addRecipeDatabase({
@@ -539,7 +541,7 @@ function deleteRecipeServices(
 ): boolean {
   const names = serviceNames(environment, region);
   const { rds, elasticache, opensearch, mq, s3 } = scenario.aws;
-  for (const name of [names.postgres, names.sqlserver]) {
+  for (const name of [names.postgresql, names.sqlserver]) {
     const instance = rds.instances.get(`${region}:${name}`);
     if (!instance) continue;
     rds.addSnapshot({

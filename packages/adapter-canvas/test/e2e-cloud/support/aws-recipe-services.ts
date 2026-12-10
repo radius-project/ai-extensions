@@ -20,6 +20,7 @@ import {
   type StartedDeletes,
   type SweepReport
 } from "./aws-cleanup-primitives.js";
+import { RECIPE_PREFIX } from "./aws-recipe-names.js";
 
 // The AWS resources the aws-eks recipes create besides RDS: MongoDB on
 // DocumentDB, Redis on ElastiCache Serverless, search on OpenSearch, RabbitMQ
@@ -41,15 +42,17 @@ import {
 // returns their tags, and deleted with `aws docdb`, whose deletes take only
 // what DocumentDB accepts.
 
-export const DOCDB_PREFIX = "mongo-";
-export const CACHE_PREFIX = "redis-";
-export const DOMAIN_PREFIX = "search-";
-export const BROKER_PREFIX = "rabbitmq-";
-export const BUCKET_PREFIX = "objectstorage-";
+export const DOCDB_PREFIX = RECIPE_PREFIX.mongo;
+export const CACHE_PREFIX = RECIPE_PREFIX.redis;
+export const DOMAIN_PREFIX = RECIPE_PREFIX.search;
+export const BROKER_PREFIX = RECIPE_PREFIX.rabbitmq;
+export const BUCKET_PREFIX = RECIPE_PREFIX.objectstorage;
 // Radius's DocumentDB handler names a final cluster snapshot
 // `<cluster>-final-<UTC time>`, keeping its first 32 characters and a hash
 // when the name would be longer than 63.
-const DOCDB_FINAL_SNAPSHOT_PATTERN = /^mongo-[a-z0-9-]+-final-\d{8}-\d{6}$/;
+const DOCDB_FINAL_SNAPSHOT_PATTERN = new RegExp(
+  `^${DOCDB_PREFIX}[a-z0-9-]+-final-\\d{8}-\\d{6}$`
+);
 // How many domains one DescribeDomains call takes.
 const DESCRIBE_DOMAINS_BATCH = 5;
 // How many keys one DeleteObjects call takes.

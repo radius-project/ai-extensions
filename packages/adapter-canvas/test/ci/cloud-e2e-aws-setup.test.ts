@@ -14,7 +14,11 @@ import {
   removeGitHubTrustSubject
 } from "@radius-project/core";
 import { awsAppBoundary } from "../../src/aws-deploy-role-name.js";
-import { AWS_MAIN_NODE_GROUPS } from "../e2e-cloud/support/aws-cloud-cleanup.js";
+import {
+  AWS_MAIN_NODE_GROUPS,
+  RDS_RECIPE_PREFIXES
+} from "../e2e-cloud/support/aws-cloud-cleanup.js";
+import { RECIPE_PREFIX } from "../e2e-cloud/support/aws-recipe-names.js";
 import { collectAwsPreflightFindings } from "../e2e-cloud/support/aws-cloud-fixture.js";
 import { checkAwsFootprint } from "../e2e-cloud/support/aws-footprint.js";
 import { WORKLOAD_SELECTOR } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
@@ -814,39 +818,62 @@ describe("build/cloud-e2e/aws", () => {
     expect(list(statement("DeployRoleLock").Resource)).toEqual([
       awsLockPolicyArn(ACCOUNT!, DEPLOY_ROLE!)
     ]);
-    const regions = `(${MAIN_REGION}|${SECOND_REGION})`;
-    for (const [sid, pattern] of [
+    // Exactly the names the recipes give what they create, in each test
+    // region, and nothing else.
+    const regions = [MAIN_REGION!, SECOND_REGION!];
+    const each = (pattern: (region: string) => string[]) =>
+      regions.flatMap(pattern).sort();
+    const rds = (region: string, types: string[], prefixes: string[]) =>
+      types.flatMap((type) =>
+        prefixes.map(
+          (prefix) => `arn:aws:rds:${region}:${ACCOUNT}:${type}:${prefix}*`
+        )
+      );
+    const bucket = (region: string) =>
+      `arn:aws:s3:::${RECIPE_PREFIX.objectstorage}*-${ACCOUNT}-${region}-an`;
+    for (const [sid, expected] of [
       [
         "DeleteRecipeRdsLeftovers",
-        `^arn:aws:rds:${regions}:${ACCOUNT}:((db|subgrp|pg):(mysql|postgres|sqlserver)-|snapshot:rds-snapshot-)\\*$`
+        each((region) => [
+          ...rds(region, ["db", "subgrp", "pg"], [...RDS_RECIPE_PREFIXES]),
+          `arn:aws:rds:${region}:${ACCOUNT}:snapshot:rds-snapshot-*`
+        ])
       ],
       [
         "DeleteRecipeDocumentDbLeftovers",
-        `^arn:aws:rds:${regions}:${ACCOUNT}:(db|cluster|subgrp|cluster-snapshot):mongo-\\*$`
+        each((region) =>
+          rds(
+            region,
+            ["db", "cluster", "subgrp", "cluster-snapshot"],
+            [RECIPE_PREFIX.mongo]
+          )
+        )
       ],
       [
         "DeleteRecipeCacheLeftovers",
-        `^arn:aws:elasticache:${regions}:${ACCOUNT}:serverlesscache:redis-\\*$`
+        each((region) => [
+          `arn:aws:elasticache:${region}:${ACCOUNT}:serverlesscache:${RECIPE_PREFIX.redis}*`
+        ])
       ],
       [
         "DeleteRecipeSearchLeftovers",
-        `^arn:aws:es:${regions}:${ACCOUNT}:domain/search-\\*$`
+        each((region) => [
+          `arn:aws:es:${region}:${ACCOUNT}:domain/${RECIPE_PREFIX.search}*`
+        ])
       ],
       [
         "DeleteRecipeBrokerLeftovers",
-        `^arn:aws:mq:${regions}:${ACCOUNT}:broker:rabbitmq-\\*:\\*$`
+        each((region) => [
+          `arn:aws:mq:${region}:${ACCOUNT}:broker:${RECIPE_PREFIX.rabbitmq}*:*`
+        ])
       ],
-      [
-        "EmptyAndDeleteRecipeBuckets",
-        `^arn:aws:s3:::objectstorage-\\*-${ACCOUNT}-${regions}-an$`
-      ],
-      [
-        "EmptyRecipeBucketObjects",
-        `^arn:aws:s3:::objectstorage-\\*-${ACCOUNT}-${regions}-an/\\*$`
-      ]
+      ["EmptyAndDeleteRecipeBuckets", each((region) => [bucket(region)])],
+      ["EmptyRecipeBucketObjects", each((region) => [`${bucket(region)}/*`])]
     ] as const)
-      for (const resource of list(statement(sid).Resource))
-        expect(resource).toMatch(new RegExp(pattern));
+      expect({ sid, resources: list(statement(sid).Resource).sort() }).toEqual({
+        sid,
+        resources: expected
+      });
     expect(
       statement("ReadInTestRegions").Condition?.StringEquals?.[
         "aws:RequestedRegion"
@@ -994,12 +1021,36 @@ describe("build/cloud-e2e/aws", () => {
       `arn:aws:rds:${region}:${ACCOUNT}:${type}:${name}`;
     const bucket = (account: string, region: string) =>
       `arn:aws:s3:::objectstorage-abcdefghijklm-${account}-${region}-an`;
+    // Each RDS recipe's instance, subnet group, and parameter group, named
+    // as the recipe names them, in both regions.
+    for (const prefix of RDS_RECIPE_PREFIXES)
+      for (const region of [MAIN_REGION!, SECOND_REGION!])
+        for (const [action, type, suffix] of [
+          ["rds:DeleteDBInstance", "db", ""],
+          ["rds:DeleteDBSubnetGroup", "subgrp", ""],
+          ["rds:DeleteDBParameterGroup", "pg", "-16"]
+        ] as const) {
+          const resource = rds(region, type, `${prefix}abcdefghijklm${suffix}`);
+          expect({
+            action,
+            resource,
+            decision: decide(action, resource, region)
+          }).toEqual({
+            action,
+            resource,
+            decision: "allowed"
+          });
+        }
+    // A name no recipe gives, such as an earlier guess at PostgreSQL's.
+    for (const name of ["postgres-abcdefghijklm", "aurora-abcdefghijklm"])
+      expect(
+        decide(
+          "rds:DeleteDBInstance",
+          rds(MAIN_REGION!, "db", name),
+          MAIN_REGION!
+        )
+      ).toBe("implicitDeny");
     for (const [action, resource, region] of [
-      [
-        "rds:DeleteDBInstance",
-        rds(MAIN_REGION!, "db", "postgres-a"),
-        MAIN_REGION
-      ],
       [
         "rds:DeleteDBParameterGroup",
         rds(SECOND_REGION!, "pg", "sqlserver-a-16"),

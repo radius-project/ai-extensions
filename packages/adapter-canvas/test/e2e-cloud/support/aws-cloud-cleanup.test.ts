@@ -269,6 +269,7 @@ describe("AWS cleanup selectors", () => {
             { Key: "RadiusCreationTimestamp", Value: "1731000000" }
           ]
         }),
+        instance("postgresql-ours"),
         instance("postgres-ours"),
         instance("sqlserver-ours"),
         instance("mariadb-ours"),
@@ -282,7 +283,7 @@ describe("AWS cleanup selectors", () => {
     };
     expect(selectRecipeDbInstances(payload, SCOPE)).toEqual([
       { id: "mysql-ours", status: "available", environment: OLD },
-      { id: "postgres-ours", status: "available", environment: OLD },
+      { id: "postgresql-ours", status: "available", environment: OLD },
       { id: "sqlserver-ours", status: "available", environment: OLD }
     ]);
     expect(() => selectRecipeDbInstances({}, SCOPE)).toThrow(
@@ -943,7 +944,7 @@ describe("sweepAwsCloudE2E", () => {
     const services = serviceNames(OLD, REGION);
     const ours = [
       ...databaseNames(OLD),
-      services.postgres,
+      services.postgresql,
       services.sqlserver,
       services.mongo
     ];
@@ -1199,6 +1200,41 @@ describe("sweepAwsCloudE2E", () => {
       /^Deleting RDS DB instance mysql-aaaa11112222 in us-east-2: .*\(AccessDenied\)/
     );
     expect(retryInputs(s, OLD)).toHaveLength(7);
+  });
+
+  it("finds the PostgreSQL recipe's postgresql- database, and keeps the environment while it can't be deleted", async () => {
+    const s = await twoEnvironments();
+    s.appDelete.set(OLD, "leave");
+    const { postgresql } = serviceNames(OLD, REGION);
+    expect(postgresql).toMatch(/^postgresql-/);
+    expect((await runVerify(s)).findings).toEqual(
+      expect.arrayContaining([
+        `RDS DB instance ${postgresql} (available) in ${REGION}`,
+        `RDS DB subnet group ${postgresql} in ${REGION}`,
+        `RDS DB parameter group ${postgresql} in ${REGION}`
+      ])
+    );
+    const run = s.aws.run.bind(s.aws);
+    s.aws.run = (args) =>
+      args[1] === "delete-db-instance" && args.includes(postgresql) ?
+        {
+          code: 254,
+          stdout: "",
+          stderr:
+            "\naws: [ERROR]: An error occurred (AccessDenied) when calling the DeleteDBInstance operation: Refused by the test.\n"
+        }
+      : run(args);
+    const before = retryInputs(s, OLD);
+    const report = await runSweep(s);
+    expect(report.failures).toContainEqual(
+      expect.stringContaining(
+        `Deleting RDS DB instance ${postgresql} in ${REGION}: `
+      )
+    );
+    expect(retryInputs(s, OLD)).toEqual(before);
+    expect(s.aws.rds.instances.has(`${REGION}:${postgresql}`)).toBe(true);
+    expect(s.aws.rds.subnetGroups.has(`${REGION}:${postgresql}`)).toBe(true);
+    expect(s.aws.rds.parameterGroups.has(`${REGION}:${postgresql}`)).toBe(true);
   });
 
   it("doesn't wait on an instance whose delete AWS refused", async () => {
@@ -2170,15 +2206,15 @@ describe("findAwsLeftovers", () => {
     expect(findings).toEqual([
       `RDS DB instance ${name} (available) in ${REGION}`,
       `RDS DB instance ${late} (available) in ${REGION}`,
-      `RDS DB instance ${services.postgres} (available) in ${REGION}`,
+      `RDS DB instance ${services.postgresql} (available) in ${REGION}`,
       `RDS DB instance ${services.sqlserver} (available) in ${REGION}`,
       `RDS DB subnet group ${name} in ${REGION}`,
       `RDS DB subnet group ${late} in ${REGION}`,
-      `RDS DB subnet group ${services.postgres} in ${REGION}`,
+      `RDS DB subnet group ${services.postgresql} in ${REGION}`,
       `RDS DB subnet group ${services.sqlserver} in ${REGION}`,
       `RDS DB parameter group ${name} in ${REGION}`,
       `RDS DB parameter group ${late} in ${REGION}`,
-      `RDS DB parameter group ${services.postgres} in ${REGION}`,
+      `RDS DB parameter group ${services.postgresql} in ${REGION}`,
       `RDS DB parameter group ${services.sqlserver} in ${REGION}`,
       `DocumentDB instance ${services.mongo} (available) in ${REGION}`,
       `DocumentDB cluster ${services.mongo} (available) in ${REGION}`,

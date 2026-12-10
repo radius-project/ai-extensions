@@ -41,6 +41,7 @@ import {
   type StartedDeletes,
   type SweepReport
 } from "./aws-cleanup-primitives.js";
+import { RECIPE_PREFIX } from "./aws-recipe-names.js";
 import {
   docdbSnapshotTargets,
   readBucketContents,
@@ -122,9 +123,9 @@ export const RADIUS_TEST_REGION = "us-west-2";
 // `mongo-` resources also show in RDS's lists; aws-recipe-services.ts owns
 // those.
 export const RDS_RECIPE_PREFIXES = [
-  "mysql-",
-  "postgres-",
-  "sqlserver-"
+  RECIPE_PREFIX.mysql,
+  RECIPE_PREFIX.postgresql,
+  RECIPE_PREFIX.sqlserver
 ] as const;
 const FINAL_SNAPSHOT_PREFIX = "rds-snapshot-";
 const CLUSTER_NAME_PATTERN = /^[0-9A-Za-z][A-Za-z0-9_-]{0,99}$/;
