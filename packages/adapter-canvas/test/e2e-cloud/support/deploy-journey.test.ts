@@ -2,15 +2,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   DELETE_APP_DISPATCHER_FILE,
+  DELETE_AWS_FILE,
   DELETE_AZURE_FILE,
+  DELETE_ENV_AWS_FILE,
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
+  DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
 import { DELETE_FAILED_STATUS } from "../../../src/server/services/delete-conflict.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
 import {
+  azureLifecycleWorkflows,
   deploymentNamespace,
   classifyDeploymentDeletion,
   classifyDeploymentPresence,
@@ -106,6 +110,18 @@ describe("required workflow and variable inventories", () => {
         DELETE_ENV_DISPATCHER_FILE,
         DELETE_ENV_AZURE_FILE
       ].map((file) => `.github/workflows/${file}`)
+    ]);
+  });
+
+  it("requires the AWS workflows too when the Azure journey runs with AWS on", () => {
+    expect(azureLifecycleWorkflows(false)).toEqual(
+      REQUIRED_LIFECYCLE_WORKFLOWS
+    );
+    expect(azureLifecycleWorkflows(true)).toEqual([
+      ...REQUIRED_LIFECYCLE_WORKFLOWS,
+      `.github/workflows/${DEPLOY_AWS_FILE}`,
+      `.github/workflows/${DELETE_AWS_FILE}`,
+      `.github/workflows/${DELETE_ENV_AWS_FILE}`
     ]);
   });
 

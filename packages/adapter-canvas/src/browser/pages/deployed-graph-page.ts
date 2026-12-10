@@ -983,12 +983,7 @@ export function initializeDeployedGraphPage(
         return;
       }
       forceConfirm.show({
-        ...forceDeletePrompt(
-          application,
-          environment,
-          result.resourceState,
-          result.forced
-        ),
+        ...forceDeletePrompt(application, environment, result),
         onConfirm: () => runDelete(application, environment, true, expected)
       });
     });

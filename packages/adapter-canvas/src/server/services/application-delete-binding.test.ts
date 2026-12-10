@@ -136,6 +136,44 @@ describe("selected application delete binding", () => {
   );
 
   it.each([
+    [
+      "the run's own result",
+      undefined,
+      "The delete run did not record a successful forced delete."
+    ],
+    [
+      "a run that is not this repo's delete",
+      { ...failedRun, path: ".github/workflows/other.yml" },
+      "does not come from a Radius application delete run"
+    ]
+  ])(
+    "reads a forced delete's result from %s through the selected executor",
+    async (_case, run, detail) => {
+      await fixture(async ({ ports, run: gh, unsubscribe }) => {
+        if (run) gh.mockResolvedValueOnce(ok(run));
+        const selected = await createApplicationDeleteBinding(ports)(login);
+
+        await expect(
+          selected.readForcedResult({
+            repo: target.repo,
+            application: target.application,
+            runUrl: approved.runUrl
+          })
+        ).resolves.toEqual({
+          state: "unknown",
+          detail: expect.stringContaining(detail)
+        });
+        expect(
+          gh.mock.calls.some(([args]) =>
+            args.includes(`/repos/${target.repo}/actions/runs/7`)
+          )
+        ).toBe(true);
+        expect(unsubscribe).toHaveBeenCalledOnce();
+      });
+    }
+  );
+
+  it.each([
     "missing template",
     "old dispatcher",
     "old provider",
