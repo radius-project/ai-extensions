@@ -64,10 +64,9 @@ export const RECIPE_NAMES = {
     expression:
       "'redis-${uniqueString('${eksClusterName}/${namespace}', context.resource.id)}'"
   },
-  // Still in radius-project/resource-types-contrib#557, at its head.
   search: {
     path: "AI/search/recipes/aws/bicep/aws-opensearch.bicep",
-    commit: "8d1666c212ab9506713bbc203f9cf64d34510248",
+    commit: "800048ff242a50cd2dc95f36548d77adb4753cf2",
     line: 41,
     expression:
       "'search-${uniqueString('${eksClusterName}/${namespace}', context.resource.id)}'"
