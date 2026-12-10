@@ -371,7 +371,7 @@ Neither region may be `us-west-2`, which Radius's own tests and their cleanup jo
 
 ### AWS one-time setup
 
-An account administrator creates the clusters, the two roles, the deploy role's boundary, and a spend alarm once, from the files in [`build/cloud-e2e/aws/`](../../build/cloud-e2e/aws/). The test role can't create or delete roles, so setup fails rather than creating a deploy role if this hasn't been done. Run each block from the repository root with `eksctl` 0.226 or later:
+An account administrator creates the clusters, the two roles, the deploy role's boundary, and a spend alarm once, from the files in [`build/cloud-e2e/aws/`](../../build/cloud-e2e/aws/). The test role can't create or delete roles, so setup fails rather than creating a deploy role if this hasn't been done. Run each block from the repository root with `eksctl` 0.226 or later. Steps 1 and 3 run in a subshell, so a failed command stops the step without closing your shell. `build/scripts/cloud-e2e-aws-runbook_test.sh` runs both against stubs on every pull request:
 
 ```bash
 export ACCOUNT=179022619019 CI_REPO=radius-project/ai-extensions
@@ -385,21 +385,58 @@ WORK=$(mktemp -d)
 for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; done
 ```
 
-1. Create the clusters. The main cluster starts with one node so eksctl's add-on wait doesn't depend on CoreDNS starting with no nodes. `--write-kubeconfig=false` leaves your kubeconfig alone.
+1. Create the clusters on EKS's default Kubernetes version, only while that version is in standard support. eksctl's own default can be past standard support, and EKS won't move a cluster on such a version to standard support. eksctl refuses `--version` with `-f`, so the block writes the version into the rendered copies, and the files in `build/cloud-e2e/aws/` stay unpinned. It then puts both clusters on standard support, and stops if either doesn't get there, so a cluster never sits on extended support unnoticed. The main cluster starts with one node so eksctl's add-on wait doesn't depend on CoreDNS starting with no nodes. `--write-kubeconfig=false` leaves your kubeconfig alone.
 
    ```bash
-   eksctl create cluster -f "$WORK/main-cluster.yaml" --write-kubeconfig=false
-   eksctl create cluster -f "$WORK/second-cluster.yaml" --without-nodegroup --write-kubeconfig=false
-   # The configs install only the add-ons they list, so eksctl doesn't add
-   # metrics-server: with no nodes its API has no endpoints, and Kubernetes
-   # then can't finish deleting a namespace. Preflight refuses a cluster that
-   # has it. On a cluster made before this, delete it:
-   #   aws eks delete-addon --cluster-name <cluster> --region <region> --addon-name metrics-server
-   aws eks create-addon --cluster-name "$SECOND_CLUSTER" --region "$SECOND_REGION" \
-     --addon-name eks-pod-identity-agent --tags ai-extensions-cloud-e2e=infrastructure
-   for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
-     aws eks update-cluster-config --name "${c%%:*}" --region "${c##*:}" --upgrade-policy supportType=STANDARD
-   done
+   (
+     set -eu
+     K8S_VERSION=$(aws eks describe-cluster-versions --region "$MAIN_REGION" --default-only \
+       --query "clusterVersions[?versionStatus=='STANDARD_SUPPORT'].clusterVersion | [0]" --output text)
+     case "$K8S_VERSION" in
+       "" | None)
+         echo "EKS's default Kubernetes version isn't in standard support. List the ones that are with: aws eks describe-cluster-versions --region $MAIN_REGION --version-status STANDARD_SUPPORT" >&2
+         exit 1 ;;
+     esac
+     for file in main-cluster second-cluster; do
+       envsubst <"build/cloud-e2e/aws/$file.yaml" \
+         | awk -v version="$K8S_VERSION" '{ print } /^metadata:$/ { print "  version: \"" version "\"" }' \
+         >"$WORK/$file.yaml"
+       grep -qx "  version: \"$K8S_VERSION\"" "$WORK/$file.yaml" || {
+         echo "Couldn't set the Kubernetes version in $WORK/$file.yaml." >&2
+         exit 1
+       }
+     done
+     eksctl create cluster -f "$WORK/main-cluster.yaml" --write-kubeconfig=false
+     eksctl create cluster -f "$WORK/second-cluster.yaml" --without-nodegroup --write-kubeconfig=false
+     # The configs install only the add-ons they list, so eksctl doesn't add
+     # metrics-server: with no nodes its API has no endpoints, and Kubernetes
+     # then can't finish deleting a namespace. Preflight refuses a cluster that
+     # has it. On a cluster made before this, delete it:
+     #   aws eks delete-addon --cluster-name <cluster> --region <region> --addon-name metrics-server
+     aws eks create-addon --cluster-name "$SECOND_CLUSTER" --region "$SECOND_REGION" \
+       --addon-name eks-pod-identity-agent --tags ai-extensions-cloud-e2e=infrastructure
+     for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
+       name=${c%%:*} region=${c##*:}
+       update=$(aws eks update-cluster-config --name "$name" --region "$region" \
+         --upgrade-policy supportType=STANDARD --query update.id --output text) || {
+         echo "EKS refused to put $name on standard support. Don't go on until it is." >&2
+         exit 1
+       }
+       # The update finishes asynchronously. Wait up to five minutes.
+       for _ in $(seq 30); do
+         update_status=$(aws eks describe-update --name "$name" --region "$region" \
+           --update-id "$update" --query update.status --output text)
+         [ "$update_status" = InProgress ] || break
+         sleep 10
+       done
+       support=$(aws eks describe-cluster --name "$name" --region "$region" \
+         --query cluster.upgradePolicy.supportType --output text)
+       if [ "$update_status" != Successful ] || [ "$support" != STANDARD ]; then
+         echo "Putting $name on standard support didn't finish: update $update is $update_status, and its support type is $support. Don't go on until it's STANDARD." >&2
+         exit 1
+       fi
+     done
+   )
    ```
 
    With no nodes, CoreDNS on the second cluster reports `DEGRADED`, which is expected.
@@ -437,23 +474,38 @@ for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; do
      --nodegroup-name default --scaling-config minSize=0,maxSize=2,desiredSize=0
    ```
 
-3. Create the test role. It trusts only this repository's `main` branch, and its sessions last six hours.
+3. Create the test role. It trusts only this repository's `main` branch, and its sessions last six hours. For a few seconds after IAM creates the role, EKS can refuse it as `invalid principal`, so the block waits for the role and retries that one error for up to a minute.
 
    ```bash
-   aws iam create-role --role-name ai-extensions-cloud-e2e --max-session-duration 21600 \
-     --description "ai-extensions Cloud E2E: runs canvas setup, checks, and cleanup" \
-     --assume-role-policy-document "file://$WORK/test-role-trust.json" \
-     --tags Key=ai-extensions-cloud-e2e,Value=infrastructure
-   aws iam put-role-policy --role-name ai-extensions-cloud-e2e --policy-name cloud-e2e \
-     --policy-document "file://$WORK/test-role-policy.json"
-   for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
-     aws eks create-access-entry --cluster-name "${c%%:*}" --region "${c##*:}" \
-       --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
-       --tags ai-extensions-cloud-e2e=infrastructure
-     aws eks associate-access-policy --cluster-name "${c%%:*}" --region "${c##*:}" \
-       --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
-       --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy --access-scope type=cluster
-   done
+   (
+     set -eu
+     aws iam create-role --role-name ai-extensions-cloud-e2e --max-session-duration 21600 \
+       --description "ai-extensions Cloud E2E: runs canvas setup, checks, and cleanup" \
+       --assume-role-policy-document "file://$WORK/test-role-trust.json" \
+       --tags Key=ai-extensions-cloud-e2e,Value=infrastructure
+     aws iam put-role-policy --role-name ai-extensions-cloud-e2e --policy-name cloud-e2e \
+       --policy-document "file://$WORK/test-role-policy.json"
+     aws iam wait role-exists --role-name ai-extensions-cloud-e2e
+     for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
+       attempt=1
+       until output=$(aws eks create-access-entry --cluster-name "${c%%:*}" --region "${c##*:}" \
+         --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
+         --tags ai-extensions-cloud-e2e=infrastructure 2>&1); do
+         case "$output" in
+           *"invalid principal"*) [ "$attempt" -lt 6 ] ;;
+           *) false ;;
+         esac || {
+           echo "$output" >&2
+           exit 1
+         }
+         attempt=$((attempt + 1))
+         sleep 10
+       done
+       aws eks associate-access-policy --cluster-name "${c%%:*}" --region "${c##*:}" \
+         --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
+         --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy --access-scope type=cluster
+     done
+   )
    ```
 
 4. Create the deploy role, with the boundary, the trust policy the product leaves when no environment uses the role, and the three tags the product puts on a role it creates, so setup reuses it.
