@@ -454,6 +454,8 @@ export function compileBrowserEntrySpec(
       treeShaking: true,
       sourcemap: false,
       metafile: true,
+      // Canvas ships React 19; only React 18 library hosts need the compiler shim.
+      alias: { "react-compiler-runtime": "react/compiler-runtime" },
       define:
         spec.name === "graph" ?
           {
