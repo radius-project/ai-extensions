@@ -51,7 +51,6 @@ import {
   REQUIRED_STATE_VARIABLES,
   repositoryListingPath,
   refuseForcedDelete,
-  requireDeploymentDeleted,
   requireDeploymentDeletion,
   requireWorkflowRunId,
   requireSingleApplication,
@@ -1019,21 +1018,22 @@ describe("withReadTimeout", () => {
   });
 });
 
-describe("requireDeploymentDeleted", () => {
+describe("requireDeploymentDeletion when the delete must succeed", () => {
   it("accepts a completed delete", () => {
     expect(() =>
-      requireDeploymentDeleted({ state: "deleted" }, "demo", "dev")
+      requireDeploymentDeletion({ state: "deleted" }, "deleted", "demo", "dev")
     ).not.toThrow();
   });
 
   it("fails a delete-failed row with its status and run url", () => {
     expect(() =>
-      requireDeploymentDeleted(
+      requireDeploymentDeletion(
         {
           state: "failed",
           status: "delete-failed",
           runUrl: "https://github.com/owner/repo/actions/runs/42"
         },
+        "deleted",
         "demo",
         "dev"
       )
@@ -1045,8 +1045,9 @@ describe("requireDeploymentDeleted", () => {
 
   it("says so when a failed row carries no run url", () => {
     expect(() =>
-      requireDeploymentDeleted(
+      requireDeploymentDeletion(
         { state: "failed", status: "delete-failed", runUrl: "" },
+        "deleted",
         "demo",
         "dev"
       )
@@ -1055,8 +1056,9 @@ describe("requireDeploymentDeleted", () => {
 
   it("refuses a delete that has not settled", () => {
     expect(() =>
-      requireDeploymentDeleted(
+      requireDeploymentDeletion(
         { state: "deleting", status: "deleting" },
+        "deleted",
         "demo",
         "dev"
       )
@@ -1067,18 +1069,25 @@ describe("requireDeploymentDeleted", () => {
 
   it("names an empty status rather than printing nothing", () => {
     expect(() =>
-      requireDeploymentDeleted({ state: "deleting", status: "" }, "demo", "dev")
+      requireDeploymentDeletion(
+        { state: "deleting", status: "" },
+        "deleted",
+        "demo",
+        "dev"
+      )
     ).toThrow(/still reports status "<empty>"/);
   });
 
   it("refuses when the listing was never read successfully", () => {
-    expect(() => requireDeploymentDeleted(undefined, "demo", "dev")).toThrow(
+    expect(() =>
+      requireDeploymentDeletion(undefined, "deleted", "demo", "dev")
+    ).toThrow(
       'The delete of deployment "demo" in environment "dev" was never observed in the deployment listing.'
     );
   });
 });
 
-describe("requireDeploymentDeletion", () => {
+describe("requireDeploymentDeletion when the delete must fail", () => {
   const failed = {
     state: "failed",
     status: "delete-failed",
@@ -1097,20 +1106,6 @@ describe("requireDeploymentDeletion", () => {
     ).toThrow(
       'The delete of deployment "demo" in environment "dev" succeeded, but it was expected to fail and leave a "delete-failed" row.'
     );
-  });
-
-  it("fails a delete that hasn't settled, or was never read, whatever is expected", () => {
-    expect(() =>
-      requireDeploymentDeletion(
-        { state: "deleting", status: "deleting" },
-        "failed",
-        "demo",
-        "dev"
-      )
-    ).toThrow(/had not settled/);
-    expect(() =>
-      requireDeploymentDeletion(undefined, "failed", "demo", "dev")
-    ).toThrow(/was never observed/);
   });
 });
 

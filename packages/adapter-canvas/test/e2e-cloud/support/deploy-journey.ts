@@ -510,18 +510,9 @@ export function isDeploymentDeletionSettled(
   return deletion.state !== "deleting";
 }
 
-/** Fails a settled wait with the status and run that explain it. */
-export function requireDeploymentDeleted(
-  deletion: DeploymentDeletion | undefined,
-  application: string,
-  environment: string
-): void {
-  requireDeploymentDeletion(deletion, "deleted", application, environment);
-}
-
 /**
- * Fails a settled wait that didn't end the way the caller expects: the row
- * gone, or a `delete-failed` row that names the failed run.
+ * Fails a settled wait that didn't end the way the caller expects, with the
+ * status and run that explain it: the row gone, or a `delete-failed` row.
  */
 export function requireDeploymentDeletion(
   deletion: DeploymentDeletion | undefined,
