@@ -272,8 +272,14 @@ it("retains partial cleanup, rejects stale owners, and archives completed cleanu
       resumed.complete();
       expect(first.readAzureDelete(target)).toBeNull();
       expect(first.reserveAzureDelete(reservation)).toEqual({
-        kind: "already-completed"
+        kind: "operation-id-consumed"
       });
+      expect(
+        first.reserveAzureDelete({
+          ...reservation,
+          workflowRevision: "b".repeat(40)
+        })
+      ).toEqual({ kind: "operation-id-consumed" });
       expect(first.resumeAzureDelete(reservation)).toEqual({ kind: "missing" });
       const other = acquired(
         first.reserveAzureDelete({
@@ -400,7 +406,16 @@ it.each([sendRejection, nonexecution])(
         owner.settleNonexecution(disposition);
         expect(second.readAzureDelete(target)).toBeNull();
         expect(second.reserveAzureDelete(reservation)).toEqual({
-          kind: "already-completed"
+          kind: "operation-id-consumed"
+        });
+        expect(
+          second.reserveAzureDelete({
+            ...reservation,
+            workflowRevision: "b".repeat(40)
+          })
+        ).toEqual({ kind: "operation-id-consumed" });
+        expect(second.resumeAzureDelete(reservation)).toEqual({
+          kind: "missing"
         });
         const audit = db
           .prepare("SELECT journal FROM azure_delete_completion")
@@ -420,6 +435,44 @@ it.each([sendRejection, nonexecution])(
     }
   }
 );
+
+it("reports active claim conflicts before checking a consumed operation ID", () => {
+  const { first, second } = fixture();
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  try {
+    owner.record(possibleSend);
+    owner.settleNonexecution(sendRejection);
+  } finally {
+    owner.close();
+  }
+
+  const replacement = { ...reservation, operationId: "replacement" };
+  acquired(first.reserveAzureDelete(replacement)).close();
+  expect(second.reserveAzureDelete(reservation)).toEqual({
+    kind: "reservation-mismatch"
+  });
+  const resumed = acquired(first.resumeAzureDelete(replacement));
+  try {
+    resumed.discardUnsent();
+  } finally {
+    resumed.close();
+  }
+
+  const prepared = first.prepareDelete(target);
+  if (!prepared) throw new Error("Missing application owner");
+  try {
+    const claim = prepared.recordSend(intent);
+    expect(second.reserveAzureDelete(reservation)).toEqual({
+      kind: "application-delete"
+    });
+    first.releaseRejected(claim);
+  } finally {
+    prepared.close();
+  }
+  expect(second.reserveAzureDelete(reservation)).toEqual({
+    kind: "operation-id-consumed"
+  });
+});
 
 it("keeps exclusion when evidence is missing, mismatched, or submitted by a stale writer", () => {
   const { first, second } = fixture();

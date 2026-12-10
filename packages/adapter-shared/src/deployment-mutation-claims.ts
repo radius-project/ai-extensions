@@ -97,7 +97,7 @@ type AzureDeleteAcquisition =
   | { kind: "application-delete" }
   | { kind: "reservation-mismatch" }
   | { kind: "already-reserved" }
-  | { kind: "already-completed" };
+  | { kind: "operation-id-consumed" };
 
 export interface DeploymentMutationClaims {
   prepareDelete(target: DeploymentMutationTarget): {
@@ -113,9 +113,15 @@ export interface DeploymentMutationClaims {
     pending: PendingDelete,
     operator: { accountId: number; login: string; at: number }
   ): boolean;
+  /**
+   * After checking active claims, refuse IDs archived for this target.
+   * Both completion and nonexecution consume an ID; discarding an unsent
+   * reservation does not. Consumption does not prove deletion succeeded.
+   */
   reserveAzureDelete(
     reservation: AzureDeleteReservation
   ): AzureDeleteAcquisition;
+  /** A missing active claim does not distinguish an archived ID from an unused one. */
   resumeAzureDelete(
     reservation: AzureDeleteReservation
   ): AzureDeleteAcquisition;
@@ -547,7 +553,7 @@ export function createDeploymentMutationClaims(
               )
               .get(reservation.operationId)
           )
-            return "already-completed";
+            return "operation-id-consumed";
           // Older deploy readers refuse any row. Older application-delete
           // readers cannot parse this as a legacy send intent or obtain its token.
           db.prepare(
