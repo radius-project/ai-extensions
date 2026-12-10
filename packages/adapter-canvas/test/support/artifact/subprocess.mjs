@@ -4,9 +4,11 @@ import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   artifactCloseCount,
   assertArtifactPublication,
+  assertArtifactRecipePublication,
   renderArtifactPage,
   runArtifactReadiness
 } from "./sdk-stub.mjs";
@@ -29,6 +31,7 @@ const originalSpawnSync = childProcess.spawnSync;
 let renderingPage = false;
 let checkingReadiness = false;
 let checkingPublication = false;
+let checkingRecipePublication = false;
 let recipeDockerConfig;
 const recipeTarget = "br:ghcr.io/fixture/app/recipe:1";
 const readinessCalls = [];
@@ -143,6 +146,7 @@ childProcess.spawn = (...args) => {
       recipeTarget
     ];
     if (
+      checkingRecipePublication &&
       JSON.stringify(args[1]) === JSON.stringify(recipeArgs) &&
       args[2]?.cwd === radius
     ) {
@@ -173,15 +177,17 @@ childProcess.spawn = (...args) => {
 childProcess.execFile = (...args) => {
   const command = String(args[0] ?? "");
   const commandArgs = args[1];
-  if (checkingPublication) {
-    const key =
-      Array.isArray(commandArgs) ? commandArgs.slice(2).join(" ") : "";
+  if (checkingRecipePublication) {
     const callback = args.at(-1);
     if (
       command === "git" &&
-      commandArgs[0] === "-C" &&
-      commandArgs[1] === process.env.RADIUS_ARTIFACT_WORKSPACE &&
-      key === "remote get-url origin" &&
+      isDeepStrictEqual(commandArgs, [
+        "-C",
+        process.env.RADIUS_ARTIFACT_WORKSPACE,
+        "remote",
+        "get-url",
+        "origin"
+      ]) &&
       typeof callback === "function"
     ) {
       queueMicrotask(() =>
@@ -190,14 +196,29 @@ childProcess.execFile = (...args) => {
       return {};
     }
     if (/(?:^|[\\/])gh(?:\.exe)?$/i.test(command)) {
-      const responses = {
-        "auth token --hostname github.com": "opaque-artifact-fixture",
-        "api --hostname github.com user --jq .login": "fixture-account"
-      };
-      const ghArgs = commandArgs.join(" ");
-      if (!Object.hasOwn(responses, ghArgs) || typeof callback !== "function")
-        return blocked("publication-command", ghArgs);
-      queueMicrotask(() => callback(null, responses[ghArgs], ""));
+      const responses = [
+        [
+          ["auth", "token", "--hostname", "github.com"],
+          "opaque-artifact-fixture"
+        ],
+        [
+          ["api", "--hostname", "github.com", "user", "--jq", ".login"],
+          "fixture-account"
+        ]
+      ];
+      const match = responses.find(([expected]) =>
+        isDeepStrictEqual(commandArgs, expected)
+      );
+      if (!match || typeof callback !== "function")
+        return blocked("publication-command", JSON.stringify(commandArgs));
+      const env = args[2]?.env;
+      if (
+        !env ||
+        Object.hasOwn(env, "GH_TOKEN") ||
+        Object.hasOwn(env, "GITHUB_TOKEN")
+      )
+        return blocked("publication-command", "GitHub token was not stripped");
+      queueMicrotask(() => callback(null, match[1], ""));
       return {};
     }
   }
@@ -302,11 +323,18 @@ await import(pathToFileURL(artifact).href);
 checkingPublication = true;
 try {
   await assertArtifactPublication(recipeTarget);
+  checkingRecipePublication = true;
+  process.env.GH_TOKEN = "ambient-artifact-fixture";
+  process.env.GITHUB_TOKEN = "ambient-artifact-fixture";
+  await assertArtifactRecipePublication(recipeTarget);
   if (!recipeDockerConfig || existsSync(recipeDockerConfig))
     throw new Error(
       "The packaged recipe publisher did not clean up its Docker config."
     );
 } finally {
+  delete process.env.GH_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  checkingRecipePublication = false;
   checkingPublication = false;
 }
 process.on("message", async (message) => {

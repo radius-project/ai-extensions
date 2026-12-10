@@ -109,12 +109,24 @@ export async function assertArtifactPublication(recipeTarget) {
   const publishRecipe = joinedDeclaration?.tools.find(
     (tool) => tool.name === "radius_publish_recipe"
   );
+  const radius = join(process.env.RADIUS_ARTIFACT_WORKSPACE, ".radius");
+  mkdirSync(radius, { recursive: true });
+  writeFileSync(join(radius, "recipe.bicep"), "// Controlled recipe fixture\n");
   const compilationRefusal = await compileExtension?.handler({
     stagingDir: ".radius/not-a-staging-directory"
   });
   const publicationRefusal = await publishRecipe?.handler({
-    target: "br:example.invalid/fixture/app/recipe:1"
+    file: ".radius/recipe.bicep",
+    target: recipeTarget
   });
+  if (
+    publicationRefusal !==
+    "Cannot determine the repository being modeled; open the repository workspace before publishing a recipe."
+  ) {
+    throw new Error(
+      `The packaged publisher did not refuse a workspace without a repository: ${publicationRefusal}`
+    );
+  }
   const staleCompletion = await completeAuthoring?.handler({
     requestToken: "expired-artifact-fixture",
     outcome: "complete"
@@ -127,17 +139,12 @@ export async function assertArtifactPublication(recipeTarget) {
     !String(staleCompilation).includes("Unknown or expired") ||
     !String(compilationRefusal).startsWith(
       "⚠️ Could not publish the custom-type extension:"
-    ) ||
-    !/Cannot determine the repository being modeled|The recipe target must be br:ghcr\.io/.test(
-      String(publicationRefusal)
     )
   ) {
     throw new Error(
       "The packaged publication tools did not refuse invalid inputs."
     );
   }
-  const radius = join(process.env.RADIUS_ARTIFACT_WORKSPACE, ".radius");
-  mkdirSync(radius, { recursive: true });
   writeFileSync(join(radius, "custom-types.yaml"), "controlled manifest");
   const output = join(radius, "custom-types.tgz");
   const compiled = await compileExtension.handler({});
@@ -151,8 +158,13 @@ export async function assertArtifactPublication(recipeTarget) {
       `The packaged standalone compiler did not publish: ${compiled}`
     );
   }
-  writeFileSync(join(radius, "recipe.bicep"), "// Controlled recipe fixture\n");
-  const published = await publishRecipe.handler({
+}
+
+export async function assertArtifactRecipePublication(recipeTarget) {
+  const publishRecipe = joinedDeclaration?.tools.find(
+    (tool) => tool.name === "radius_publish_recipe"
+  );
+  const published = await publishRecipe?.handler({
     file: ".radius/recipe.bicep",
     target: recipeTarget
   });
