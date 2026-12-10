@@ -1,7 +1,7 @@
-import "@radius-project/graph-react/styles.css";
+import "@radius-project/react-graph/styles.css";
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { RadiusGraph } from "@radius-project/graph-react";
+import { RadiusGraph } from "@radius-project/react-graph";
 import { normalizeLiveGraph } from "@radius-project/core/graph";
 
 const prefix =
@@ -28,6 +28,6 @@ const graph = normalizeLiveGraph(
 const root = createRoot(globalThis.document.getElementById("root"));
 root.render(createElement(RadiusGraph, { graph }));
 
-export { RadiusGraph, mountRadiusGraph } from "@radius-project/graph-react";
+export { RadiusGraph, mountRadiusGraph } from "@radius-project/react-graph";
 export { normalizeLiveGraph } from "@radius-project/core/graph";
 export { parseResourceId } from "@radius-project/core/domain";

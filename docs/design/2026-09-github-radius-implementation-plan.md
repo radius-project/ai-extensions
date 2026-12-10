@@ -329,7 +329,7 @@ Use targeted tests while implementing, followed by the current required typechec
 
 ## Release and rollback policy
 
-Keep each merge releasable. Mechanical refactors and this documentation layer do not need a Changeset; propose `pr:no-changeset` with the concrete behavior-preservation rationale. Evaluate corrections, new tools and shipped skills against the actual release unit. Only the adapters are ignored by the current [Changesets configuration](../../.changeset/config.json). Core's packed graph/domain exports and graph-react are library release surfaces; setup/deployment coordination stays workspace-only and bundled into Radius. Keep independently released plugin/library notes separate.
+Keep each merge releasable. Mechanical refactors and this documentation layer do not need a Changeset; propose `pr:no-changeset` with the concrete behavior-preservation rationale. Evaluate corrections, new tools and shipped skills against the actual release unit. Only the adapters are ignored by the current [Changesets configuration](../../.changeset/config.json). Core's packed graph/domain exports and react-graph are library release surfaces; setup/deployment coordination stays workspace-only and bundled into Radius. Keep independently released plugin/library notes separate.
 
 A migration slice is safe to revert only after checking downstream callers, persisted record compatibility, and in-flight operations. Reverting code never undoes GitHub/cloud mutations. Do not replay setup, deployment, or deletion merely to determine which implementation ran. If a new admission path is faulty, stop admitting new work through it while preserving observation and recovery of already-started work; prefer a focused forward fix if reverting would lose that capability.
 

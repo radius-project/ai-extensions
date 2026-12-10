@@ -51,6 +51,7 @@ This is a [pnpm](https://pnpm.io/) workspace monorepo. Packages live under the
 | Path                       | npm name                         | Responsibility                                                                  |
 |----------------------------|----------------------------------|---------------------------------------------------------------------------------|
 | `packages/core/`           | `@radius-project/core`           | Shared, UI-agnostic core: app graph, modeling, compute platforms, workflows.    |
+| `packages/react-graph/`    | `@radius-project/react-graph`    | React components and styles for displaying the Radius application graph.        |
 | `packages/adapter-shared/` | `@radius-project/adapter-shared` | Helpers shared across adapters (e.g. building the app graph via `rad`).         |
 | `packages/adapter-canvas/` | `@radius-project/adapter-canvas` | Copilot canvas adapter: SDK wiring + loopback HTTP host that backs the webview. |
 | `plugins/<name>/`          | —                                | Plugin manifest, catalog readme, and gallery assets.                            |

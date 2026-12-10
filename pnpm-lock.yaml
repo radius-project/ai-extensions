@@ -280,9 +280,9 @@ importers:
       '@radius-project/core':
         specifier: workspace:*
         version: link:../core
-      '@radius-project/graph-react':
+      '@radius-project/react-graph':
         specifier: workspace:*
-        version: link:../graph-react
+        version: link:../react-graph
       yaml:
         specifier: 'catalog:'
         version: 2.9.1
@@ -352,7 +352,7 @@ importers:
         specifier: 'catalog:'
         version: 2.9.1
 
-  packages/graph-react:
+  packages/react-graph:
     dependencies:
       '@radius-project/core':
         specifier: workspace:*

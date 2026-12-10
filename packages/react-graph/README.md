@@ -1,6 +1,6 @@
-# Radius graph React library
+# Radius React graph library
 
-`@radius-project/graph-react` renders a Radius application graph in an ordinary React tree. The Canvas adapter and external consumers use the same node builder, Dagre layout, React Flow components, details panel, and legends. Hosts may retain the default appearance or supply their own stylesheet without replacing any renderer. It does not fetch graph data, open source files over HTTP, know about Copilot or Backstage, or create a service or iframe.
+`@radius-project/react-graph` renders a Radius application graph in an ordinary React tree. The Canvas adapter and external consumers use the same node builder, Dagre layout, React Flow components, details panel, and legends. Hosts may retain the default appearance or supply their own stylesheet without replacing any renderer. It does not fetch graph data, open source files over HTTP, know about Copilot or Backstage, or create a service or iframe.
 
 This implementation is an isolated candidate, **not a qualified dashboard replacement or stable-release recommendation**. See [qualification gates](#qualification-gates).
 
@@ -9,14 +9,14 @@ This implementation is an isolated candidate, **not a qualified dashboard replac
 Install the graph package, `@radius-project/core`, and matching React/ReactDOM peers in the host. Import the stylesheet once. Keep graph and options references stable between unrelated host renders; replace the graph object when its data changes.
 
 ```bash
-npm install @radius-project/graph-react @radius-project/core react react-dom
+npm install @radius-project/react-graph @radius-project/core react react-dom
 ```
 
 Public npm packages contain compiled ESM, TypeScript declarations, and CSS. React and ReactDOM are peers; use matching supported versions in the host. The `presentation` subpath is workspace-only and is not exported by the npm package. See [npm releases](../../docs/eng/RELEASING.md#releasing-npm-graph-libraries) for the release checks and one-time trusted-publisher setup.
 
 ```tsx
-import { RadiusGraph } from "@radius-project/graph-react";
-import "@radius-project/graph-react/styles.css";
+import { RadiusGraph } from "@radius-project/react-graph";
+import "@radius-project/react-graph/styles.css";
 import { normalizeLiveGraph } from "@radius-project/core/graph";
 
 const graph = normalizeLiveGraph(ucpResponse, {
@@ -101,8 +101,8 @@ Choose one CSS entry point. Neither is imported automatically by JavaScript or d
 
 | Entry point                              | Ownership                                                                                                                                                  |
 |------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `@radius-project/graph-react/styles.css` | Required base styles plus the existing default skin. Existing consumers and Canvas need no change.                                                         |
-| `@radius-project/graph-react/base.css`   | Required graph geometry, hit testing, and the pinned React Flow vendor CSS, without the Radius skin. Use with `appearance="custom"` and a host stylesheet. |
+| `@radius-project/react-graph/styles.css` | Required base styles plus the existing default skin. Existing consumers and Canvas need no change.                                                         |
+| `@radius-project/react-graph/base.css`   | Required graph geometry, hit testing, and the pinned React Flow vendor CSS, without the Radius skin. Use with `appearance="custom"` and a host stylesheet. |
 
 The same React tree implements both appearances. `appearance="custom"` disables the default skin for that instance even if another graph imports `styles.css` in the same document. `appearance` defaults to `"default"`. Both CSS entry points use `@scope`, so both require Chromium/Edge 118 or later, Safari 17.4 or later, or Firefox 146 or later; an older browser ignores the scoped rules and leaves the graph unstyled. Radius Canvas renders in the system WebView, so its bundle appends an unscoped copy of the scoped rules with the same specificity; older macOS WebKit uses that copy, and a browser that supports `@scope` resolves as before. Radius and vendor rules are confined to graph elements; vendor keyframe names are also prefixed. This prevents the library from restyling another host renderer, including Headlamp's React Flow 12 graph. It is not Shadow DOM isolation: incoming host resets can still affect the graph.
 
@@ -111,7 +111,7 @@ The same React tree implements both appearances. `appearance="custom"` disables 
 Use `theme` for the original palette API, or set public CSS custom properties in a host stylesheet or the typed `GraphStyle` prop:
 
 ```tsx
-import type { GraphStyle } from "@radius-project/graph-react";
+import type { GraphStyle } from "@radius-project/react-graph";
 
 const style: GraphStyle = {
   "--radius-graph-accent": "var(--host-link)",
@@ -129,8 +129,8 @@ Public tokens are `--radius-graph-background`, `--radius-graph-text`, `--radius-
 ### Supply a host stylesheet
 
 ```tsx
-import { RadiusGraph } from "@radius-project/graph-react";
-import "@radius-project/graph-react/base.css";
+import { RadiusGraph } from "@radius-project/react-graph";
+import "@radius-project/react-graph/base.css";
 import "./application-graph.css";
 
 <div style={{ height: 600 }}>
@@ -181,16 +181,16 @@ This is a starting palette, not a complete design system. The host owns readable
 
 The root exposes `data-radius-kind`; cards expose `data-radius-diff`, `data-radius-deploy`, and optional `data-radius-provisioning`; details messages expose `data-radius-failure`. These are raw model states, not new status classifications. `aria-disabled` still marks unavailable source actions. CSS can select these attributes without changing graph data or callbacks. Built-in resource and deploy glyphs remain image assets: CSS can size or hide them but cannot recolor the internals of a data-URI image. Do not hide the only status indicator without supplying an accessible alternative.
 
-The supported vendor hooks are `.radius-graph__edge .react-flow__edge-path`, `.react-flow__controls`, `.react-flow__controls-button`, and `.react-flow__background` beneath your root class. These class names come from React Flow, which graph-react pins to an exact version; graph-react keeps them working across React Flow updates, and any React Flow upgrade that removes or renames one ships as a graph-react major release. Color the background dots by setting React Flow's `--xy-background-pattern-color` custom property on `.react-flow` beneath your root class; a direct `circle { fill }` rule loses to the scoped vendor rule. Keep node positioning, transforms, handles, hit testing, and the fixed 220px node width intact: Dagre owns those contracts. Arbitrarily sized/replaced nodes are not supported. Custom appearance releases automatic type-label shrinking so the host can choose typography and wrapping; default appearance retains it. Details positioning and hidden state remain inline because they are behavior, not appearance. All other node, edge, legend, and details paint comes from CSS.
+The supported vendor hooks are `.radius-graph__edge .react-flow__edge-path`, `.react-flow__controls`, `.react-flow__controls-button`, and `.react-flow__background` beneath your root class. These class names come from React Flow, which react-graph pins to an exact version; react-graph keeps them working across React Flow updates, and any React Flow upgrade that removes or renames one ships as a react-graph major release. Color the background dots by setting React Flow's `--xy-background-pattern-color` custom property on `.react-flow` beneath your root class; a direct `circle { fill }` rule loses to the scoped vendor rule. Keep node positioning, transforms, handles, hit testing, and the fixed 220px node width intact: Dagre owns those contracts. Arbitrarily sized/replaced nodes are not supported. Custom appearance releases automatic type-label shrinking so the host can choose typography and wrapping; default appearance retains it. Details positioning and hidden state remain inline because they are behavior, not appearance. All other node, edge, legend, and details paint comes from CSS.
 
 Changing `appearance`, `theme`, `className`, or a stylesheet does not rebuild graph data, reset the viewport, or replace open details. Style changes that substantially alter content height may require the user to fit the graph with the existing controls; they do not trigger an unsolicited viewport reset. The callback, keyboard, focus-restoration, status, and teardown contracts are the same in both appearances.
 
 ## Brand mark
 
-Hosts that place Radius navigation entries beside the graph need the same mark the graph's own chrome uses. `@radius-project/graph-react/brand` is a React-free, DOM-free subpath so a host can register the icon without loading the renderer:
+Hosts that place Radius navigation entries beside the graph need the same mark the graph's own chrome uses. `@radius-project/react-graph/brand` is a React-free, DOM-free subpath so a host can register the icon without loading the renderer:
 
 ```ts
-import { RADIUS_BRAND_MARK, radiusBrandMarkSvg } from "@radius-project/graph-react/brand";
+import { RADIUS_BRAND_MARK, radiusBrandMarkSvg } from "@radius-project/react-graph/brand";
 
 // Icon registries take a body plus a viewBox size.
 addIcon("radius:mark", RADIUS_BRAND_MARK);
@@ -205,7 +205,7 @@ element.innerHTML = radiusBrandMarkSvg({ size: 26, title: "Radius" });
 
 The package exports JavaScript and declarations, bundled `styles.css` and `base.css`, and a `brand` subpath for the Radius mark. React and ReactDOM remain peers. Canvas bundles shared source into its existing self-contained browser artifact, ultimately `.artifacts/radius/com.github.copilot/extensions/radius/extension.mjs`; no package source is downloaded at runtime. Library release/version handling is separate from Copilot plugin discovery and release selection. No public registry publication is part of this implementation; both libraries stay `private` until a publish workflow exists.
 
-The `presentation` subpath (graph building, layout, and details helpers used by the Canvas adapter) is workspace-only: it is not in the packed `exports` map, so those helpers can change without a semver commitment. `core/graph`, `core/domain`, and `graph-react/brand` also provide `typesVersions` mappings for classic TypeScript Node resolution. Modern NodeNext/Bundler consumers continue using the existing `exports` map. Consumers do not need path aliases to the source tree or a compiler upgrade to resolve these declarations.
+The `presentation` subpath (graph building, layout, and details helpers used by the Canvas adapter) is workspace-only: it is not in the packed `exports` map, so those helpers can change without a semver commitment. `core/graph`, `core/domain`, and `react-graph/brand` also provide `typesVersions` mappings for classic TypeScript Node resolution. Modern NodeNext/Bundler consumers continue using the existing `exports` map. Consumers do not need path aliases to the source tree or a compiler upgrade to resolve these declarations.
 
 `src/flow.css` is generated from the `@xyflow/react` stylesheet at the version pinned in `package.json`, with its MIT license retained, a graph scope, and namespaced keyframes. It is not independently maintained vendor behavior. After a vendor update, regenerate it with `node scripts/graph-vendor-styles.mjs` and review the diff; the artifact tests detect drift from the pin. The [dependency updates runbook](../../docs/eng/DEPENDENCY_UPDATES.md#react-flow-xyflowreact) describes the full React Flow update procedure. Keeping this asset in source ensures Vite consumers, the synchronous Canvas browser build, and packed libraries all use exactly the same rules.
 

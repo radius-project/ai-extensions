@@ -31,7 +31,7 @@ export function containedPath(root, path) {
 }
 
 export function withoutCandidateStyles(source) {
-  const statement = 'import "@radius-project/graph-react/styles.css";';
+  const statement = 'import "@radius-project/react-graph/styles.css";';
   assert.equal(
     source.split(statement).length,
     2,

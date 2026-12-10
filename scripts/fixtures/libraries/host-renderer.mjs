@@ -1,6 +1,6 @@
 import { createElement as h, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { RadiusGraph } from "@radius-project/graph-react";
+import { RadiusGraph } from "@radius-project/react-graph";
 
 const graph = {
   kind: "modeled",

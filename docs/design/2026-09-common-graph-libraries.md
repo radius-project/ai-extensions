@@ -58,7 +58,7 @@ Preserve incumbent Canvas appearance and interaction during migration. The host 
 
 ### High-level design
 
-`packages/core` owns identity and graph semantics. `packages/graph-react` owns presentation. Each client supplies data and capabilities through a thin adapter. Canvas consumes workspace dependencies; separately built clients consume versioned packages. Neither library depends on a client.
+`packages/core` owns identity and graph semantics. `packages/react-graph` owns presentation. Each client supplies data and capabilities through a thin adapter. Canvas consumes workspace dependencies; separately built clients consume versioned packages. Neither library depends on a client.
 
 ### Architecture diagram
 
@@ -66,7 +66,7 @@ Arrows mean build-time dependency, not network traffic.
 
 ```mermaid
 flowchart TD
-    Canvas["Canvas host adapter"] --> Graph["graph-react: shared React UI"]
+    Canvas["Canvas host adapter"] --> Graph["react-graph: shared React UI"]
     Dashboard["Dashboard or other React client"] -. npm .-> Graph
     Aspire["Aspire host adapter"] -. npm .-> Graph
     Graph --> Core["core: browser-safe domain and graph"]
@@ -80,7 +80,7 @@ The repository-level dependencies are one-directional. The Dashboard depends on 
 ```mermaid
 flowchart LR
     Dashboard["radius-project/dashboard"] --> Radius["radius-project/radius: graph API and schema"]
-    Dashboard --> AIExt["radius-project/ai-extensions: core and graph-react"]
+    Dashboard --> AIExt["radius-project/ai-extensions: core and react-graph"]
     AIExt --> Radius
 ```
 
@@ -112,6 +112,10 @@ Choose Option 1 with a hybrid split between rendering and styling. The common li
 
 ### API design (if applicable)
 
+**Package naming decision:** Use `@radius-project/react-graph` for the renderer. Like the `adapter-` prefix in `adapter-canvas` and `adapter-shared`, the `react-` prefix tells consumers which kind of package they are choosing: `RadiusGraph` is a React component, while `@radius-project/core/graph` supplies the graph model without React. The alternative, `@radius-project/graph-react`, groups packages by feature first, but the model already has its own entry point in core.
+
+The rename is a breaking change in the renderer's next release. To migrate, replace the old dependency with `@radius-project/react-graph` and change the package prefix in component, type, `/brand`, and stylesheet imports. `RadiusGraph`, its props, the subpath suffixes, and core imports stay the same. Previously published versions remain available under the old name; there is no forwarding package or parallel release line.
+
 The public surface provides `RadiusGraph`, `RadiusGraphProps`, `GraphCallbacks`, and `mountRadiusGraph`. `RadiusGraph` accepts `graph`, presentation options, theme, and optional selection/details/navigation/external/source/retry/error callbacks. `onError` reports a render failure to the host once, when the graph shows its error state. The `presentation` subpath (graph building, layout and details helpers) is workspace-only for the Canvas adapter and is not part of the packed exports. The mount helper wraps the same React component for server-rendered shells; it is not another renderer.
 
 Core contracts distinguish `live`, `modeled`, `planned`, `deployed-projection`, and `diff`. Live normalization requires full IDs and explicit connection/plane/application context, retains raw provisioning status, and does not require diff hashes. It accepts any resource type, so Azure, AWS and other non-`Radius.*` resources render as generic cards. Its warnings are objects with a stable `code`, a `severity` (`info` or `warning`), the owning `resourceId` and an English `message`, so hosts can filter or localize without parsing text. Canvas filtering, output expansion, diff provenance, and workflow status remain non-live capabilities. `@radius-project/core/domain` and `/graph` are deliberate browser-safe entry points; the core root is not this public browser contract.
@@ -122,19 +126,19 @@ Core contracts distinguish `live`, `modeled`, `planned`, `deployed-projection`, 
 
 Own resource-ID parsing, graph variants, and deterministic, non-mutating live normalization. The parser follows the Radius control plane's ID forms: UCP IDs (`/planes/<type>/<name>` plus scope pairs such as `resourceGroups` or AWS `accounts`/`regions`) and Azure Resource Manager IDs (`/subscriptions/...`). A resource whose ID cannot be parsed is dropped with a warning instead of failing the whole graph. Coalesce identical duplicates with diagnostics; reject conflicting duplicates. Report omitted malformed, dangling, and self-referential connections. Keep legacy gateway direction correction opt-in and source-specific.
 
-#### Common React package - packages/graph-react
+#### Common React package - packages/react-graph
 
 Own one Dagre implementation with per-instance state, React Flow nodes/edges, React-controlled details, legends, and styles. Accept host capabilities rather than fetching data. Preserve focus, viewport, and open details across unrelated host renders. Fill the host container; expose `.radius-graph` and `.radius-graph__viewport` as documented layout hooks. Scope custom CSS and preserve vendor control geometry.
 
 #### Styling customization and host conflicts
 
-The shared "core" is the non-visual contract in `packages/core` plus the rendering primitives and geometry in `packages/graph-react`. Layout is shared by construction: every host runs the same Dagre engine with the same fixed 220px node width. Styling is shared only as a default: the default skin can be kept, re-tokenized, or replaced per graph instance.
+The shared "core" is the non-visual contract in `packages/core` plus the rendering primitives and geometry in `packages/react-graph`. Layout is shared by construction: every host runs the same Dagre engine with the same fixed 220px node width. Styling is shared only as a default: the default skin can be kept, re-tokenized, or replaced per graph instance.
 
 Hosts customize styling at three levels, from least to most effort:
 
 1. Pass `theme` values (background, text, muted, accent, font, color scheme), for example derived from the host's MUI `useTheme()`.
 2. Keep `styles.css` and override public `--radius-graph-*` CSS custom properties on the graph root.
-3. Import only `base.css`, set `appearance="custom"`, and style the documented `data-radius-part` hooks and supported vendor hooks from a host stylesheet. The vendor hooks are React Flow class names; graph-react pins React Flow exactly, and a React Flow upgrade that removes or renames a supported hook ships as a graph-react major release.
+3. Import only `base.css`, set `appearance="custom"`, and style the documented `data-radius-part` hooks and supported vendor hooks from a host stylesheet. The vendor hooks are React Flow class names; react-graph pins React Flow exactly, and a React Flow upgrade that removes or renames a supported hook ships as a react-graph major release.
 
 Backstage (and Headlamp) use MUI with a global `CssBaseline` and their own theme. The library is designed not to conflict with them:
 
@@ -158,7 +162,7 @@ Keep the Copilot distribution separate. Bundle the shared graph into the existin
 
 #### Build & packaging
 
-Build core before graph-react; emit JavaScript, declarations, and CSS. Canvas uses workspace dependencies; external hosts install versioned npm artifacts and import `@radius-project/graph-react/styles.css`. React/ReactDOM remain peers, not bundled copies. Keep library Changesets/release selection separate from Copilot plugin discovery. When publishing begins, publish only from CI through npm trusted publishing (OIDC), never with a long-lived token; every published version carries npm provenance and has an SBOM attached to its release. Release compatible library versions together and record each client's resolved versions so a regression can be rolled back to a known-compatible set.
+Build core before react-graph; emit JavaScript, declarations, and CSS. Canvas uses workspace dependencies; external hosts install versioned npm artifacts and import `@radius-project/react-graph/styles.css`. React/ReactDOM remain peers, not bundled copies. Keep library Changesets/release selection separate from Copilot plugin discovery. When publishing begins, publish only from CI through npm trusted publishing (OIDC), never with a long-lived token; every published version carries npm provenance and has an SBOM attached to its release. Release compatible library versions together and record each client's resolved versions so a regression can be rolled back to a known-compatible set.
 
 ### Error handling
 
@@ -169,7 +173,7 @@ Hosts display fetch/authentication failures and own retry policy. Libraries reje
 Use the repository's test layers: unit, browser component, critical journey, visual, and real-host.
 
 - **Unit** tests, collocated as `*.test.ts`, cover identity parsing, live normalization, graph building, and layout.
-- **Browser component** tests (`*.browser.test.ts`, the `graph-react-component` Vitest project) cover details, focus, lifecycle, and host styling in real Chromium.
+- **Browser component** tests (`*.browser.test.ts`, the `react-graph-component` Vitest project) cover details, focus, lifecycle, and host styling in real Chromium.
 - **Critical journey** tests cover Canvas graph pages through their host boundary.
 - **Visual** checks use the canonical Canvas snapshots and thresholds, two repetitions, and no retries.
 - **Real-host** qualification is described below.
