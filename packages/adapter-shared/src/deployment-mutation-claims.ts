@@ -145,11 +145,14 @@ export interface DeploymentMutationClaims {
     reservation: AzureDeleteReservation
   ): AzureDeleteAcquisition;
   readAzureDelete(target: DeploymentMutationTarget): AzureDeleteJournal | null;
+  /** Does not create or migrate the database or modify rows. SQLite may create WAL sidecars. */
   lookupAzureDelete(input: AzureDeleteLookup): AzureDeleteStatus;
 }
 
 const azureKind = "azure-environment-delete";
 const azureGenerationPrefix = "azure:";
+const azureGenerationPattern =
+  /^azure:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const cleanupOrder = ["credential", "environment", "package"] as const;
 const azureTextFields = [
   "host",
@@ -351,8 +354,7 @@ function matchesAzureLookup(
 ): boolean {
   return (
     reservation.operationId === input.operationId &&
-    reservation.accountId === input.accountId &&
-    reservation.login.toLowerCase() === input.login.toLowerCase()
+    reservation.accountId === input.accountId
   );
 }
 
@@ -747,9 +749,10 @@ export function createDeploymentMutationClaims(
       }
     },
     lookupAzureDelete(input) {
-      const key = targetKey(input);
-      const file = filename(key);
       try {
+        if (!isId(input.accountId)) return { kind: "unavailable" };
+        const key = targetKey(input);
+        const file = filename(key);
         try {
           statSync(file);
         } catch (error) {
@@ -786,7 +789,11 @@ export function createDeploymentMutationClaims(
             )
               return { kind: "unavailable" };
             if (active.token.startsWith(azureGenerationPrefix)) {
-              if (active.receipt !== null) return { kind: "unavailable" };
+              if (
+                !azureGenerationPattern.test(active.token) ||
+                active.receipt !== null
+              )
+                return { kind: "unavailable" };
               activeJournal = readAzureJournal(JSON.parse(active.intent), key);
             } else {
               parseIntent(active.intent);
@@ -795,7 +802,7 @@ export function createDeploymentMutationClaims(
           if (archived) {
             if (
               typeof archived.generation !== "string" ||
-              !archived.generation.startsWith(azureGenerationPrefix) ||
+              !azureGenerationPattern.test(archived.generation) ||
               typeof archived.journal !== "string" ||
               activeJournal?.reservation.operationId === input.operationId
             )

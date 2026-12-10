@@ -99,6 +99,23 @@ it("looks up only the identity verified by authorization", async () => {
   });
 });
 
+it.each([{ host: "" }, { repositoryId: 0 }, { accountId: 0 }])(
+  "reports unavailable without touching storage for invalid authorized identity %j",
+  async (invalid) => {
+    const root = mkdtempSync(join(tmpdir(), "radius-offline-delete-"));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const claims = createDeploymentMutationClaims(root);
+    const handlers = createAzureEnvironmentDeleteHandlers({
+      authorize: async () => ({ ...target, ...invalid }),
+      lookup: claims.lookupAzureDelete
+    });
+    await expect(handlers.status(request)).resolves.toEqual({
+      kind: "unavailable"
+    });
+    expect(readdirSync(root)).toEqual([]);
+  }
+);
+
 it.each(["different-operation", "application-delete-claim"] as const)(
   "hides %s from exact-operation status",
   async (kind) => {

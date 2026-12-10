@@ -274,6 +274,9 @@ it("retains partial cleanup, rejects stale owners, and archives completed cleanu
       expect(first.lookupAzureDelete(reservation)).toEqual({
         kind: "completed"
       });
+      expect(
+        first.lookupAzureDelete({ ...reservation, login: "renamed-operator" })
+      ).toEqual({ kind: "completed" });
       expect(first.reserveAzureDelete(reservation)).toEqual({
         kind: "operation-id-consumed"
       });
@@ -312,6 +315,14 @@ it("retains partial cleanup, rejects stale owners, and archives completed cleanu
           ]
         })
       );
+      db.exec("UPDATE azure_delete_completion SET generation = 'azure:'");
+      expect(first.lookupAzureDelete(reservation)).toEqual({
+        kind: "unavailable"
+      });
+      expect(
+        db.prepare("SELECT generation FROM azure_delete_completion").get()
+          ?.generation
+      ).toBe("azure:");
     } finally {
       db.close();
     }
@@ -473,17 +484,13 @@ it("reports only the exact active Azure operation without mutating storage", () 
         phase
       });
     }
-    for (const mismatch of [
-      { operationId: "unknown" },
-      { accountId: 18 },
-      { login: "other" }
-    ]) {
+    for (const mismatch of [{ operationId: "unknown" }, { accountId: 18 }]) {
       expect(second.lookupAzureDelete({ ...reservation, ...mismatch })).toEqual(
         { kind: "different-operation" }
       );
     }
     expect(
-      second.lookupAzureDelete({ ...reservation, login: "OPERATOR" })
+      second.lookupAzureDelete({ ...reservation, login: "renamed-operator" })
     ).toMatchObject({ kind: "active" });
     expect(second.acquireTransient(target)).toBeNull();
   } finally {
@@ -554,7 +561,16 @@ it.each([
     "a record stored under the wrong operation ID",
     "journal = json_set(journal, '$.reservation.operationId', 'different')"
   ],
-  ["a record with an invalid owner generation", "generation = 'legacy'"]
+  ["a record with an invalid owner generation", "generation = 'legacy'"],
+  ["a record with a truncated owner generation", "generation = 'azure:'"],
+  [
+    "a record with a non-v4 owner generation",
+    "generation = 'azure:00000000-0000-1000-8000-000000000000'"
+  ],
+  [
+    "a record with an uppercase owner generation",
+    "generation = 'azure:ABCDEF01-2345-4678-89AB-CDEF01234567'"
+  ]
 ])("reports %s as unavailable and leaves it intact", (_label, assignment) => {
   const { directory, first } = fixture();
   const owner = acquired(first.reserveAzureDelete(reservation));
@@ -640,7 +656,8 @@ it("keeps its snapshot across a settlement committed by another connection", () 
 it.each([
   "legacy receipt",
   "legacy receipt without an archive",
-  "duplicate Azure claim"
+  "duplicate Azure claim",
+  "truncated active Azure generation"
 ] as const)(
   "refuses status with a corrupt %s without changing storage",
   (corruption) => {
@@ -657,7 +674,10 @@ it.each([
       acquired(first.reserveAzureDelete(reservation)).discardUnsent();
     }
     const replacement = { ...reservation, operationId: "replacement" };
-    if (corruption !== "duplicate Azure claim") {
+    if (
+      corruption === "legacy receipt" ||
+      corruption === "legacy receipt without an archive"
+    ) {
       const prepared = first.prepareDelete(target);
       if (!prepared) throw new Error("Missing application owner");
       try {
@@ -674,12 +694,14 @@ it.each([
     if (!file) throw new Error("Missing database");
     const db = new DatabaseSync(join(directory, file));
     try {
-      if (corruption !== "duplicate Azure claim") {
-        db.exec("UPDATE deployment_claims SET receipt = -1");
-      } else {
+      if (corruption === "duplicate Azure claim") {
         db.prepare(
           "UPDATE deployment_claims SET intent = json_set(intent, '$.reservation.operationId', ?)"
         ).run(reservation.operationId);
+      } else if (corruption === "truncated active Azure generation") {
+        db.exec("UPDATE deployment_claims SET token = 'azure:'");
+      } else {
+        db.exec("UPDATE deployment_claims SET receipt = -1");
       }
       const active = db.prepare("SELECT * FROM deployment_claims");
       const archive = db.prepare("SELECT * FROM azure_delete_completion");
