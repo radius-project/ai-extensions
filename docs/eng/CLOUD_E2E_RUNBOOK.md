@@ -175,26 +175,28 @@ Two boundaries worth knowing before you go looking for a gap:
 `purge-aws` runs the sweep in [`aws-cloud-cleanup.ts`](../../packages/adapter-canvas/test/e2e-cloud/support/aws-cloud-cleanup.ts). Until `AIEXT_CLOUD_E2E_AWS_ROLE_ARN` is set, the job succeeds with a notice and does nothing. For each AWS environment older than the age threshold, in order, it:
 
 1. Dispatches `delete-application.yml` with a unique `correlation_id`, finds the run titled with it, and waits for it to succeed.
-2. Deletes the MySQL recipe's leftovers: `mysql-*` DB instances (with `--skip-final-snapshot`), then their DB subnet and parameter groups, then the final `rds-snapshot-*` snapshots that carry an AWS test environment's tag. It also deletes the containers Recipe's Pod Identity associations and then its app roles, each only when its role is in the environment's folder under `/radius/apps/<fixture repository ID>/` and its `radapp.io/environment` tag names the same environment, and labelled workloads and the `default-cloud-e2e` namespace on both clusters. Labelled workloads are the kinds Radius renders, the probe Jobs, the containers Recipe's ServiceAccount, and the ReplicaSets and Pods made from them, which carry the same labels. A delete in the background, as Radius's own, removes a Deployment before its Pods, so the sweep reads and deletes the Pods too. It deletes each workload in the foreground, so the workload stays listed until its Pods are gone. It also deletes the secrets recipe's `Secret`s, those labelled `app=cloud-e2e` with a `resource` label in any namespace, but only when no other `radtest-aws-` environment is left. Like the `default-cloud-e2e` namespace, they carry no environment label, and every run's have the same names, so the sweep can't tell which environment wrote them. It never deletes a `Secret` without both labels.
+2. Deletes the `aws-eks` recipes' leftovers, owners before what they use, each step in both regions under one deadline: first the `mysql-*`, `postgresql-*`, and `sqlserver-*` RDS DB instances (with `--skip-final-snapshot`), the `mongo-*` DocumentDB instances, the `redis-*` ElastiCache Serverless caches, the `search-*` OpenSearch domains, the `rabbitmq-*` Amazon MQ brokers, and the `objectstorage-*` S3 buckets, each emptied first of every object version, delete marker, and unfinished multipart upload; then the `mongo-*` DocumentDB clusters (with `--skip-final-snapshot`); then the RDS DB subnet and parameter groups and the DocumentDB subnet groups; then the final `rds-snapshot-*` RDS snapshots and `mongo-*-final-*` DocumentDB cluster snapshots that carry an AWS test environment's tag. A step that fails keeps everything after it. The Bedrock models recipe creates no AWS resource. It also deletes the containers Recipe's Pod Identity associations and then its app roles, each only when its role is in the environment's folder under `/radius/apps/<fixture repository ID>/` and its `radapp.io/environment` tag names the same environment, and labelled workloads and the `default-cloud-e2e` namespace on both clusters. Labelled workloads are the kinds Radius renders, the probe Jobs, the containers Recipe's ServiceAccount, and the ReplicaSets and Pods made from them, which carry the same labels. A delete in the background, as Radius's own, removes a Deployment before its Pods, so the sweep reads and deletes the Pods too. It deletes each workload in the foreground, so the workload stays listed until its Pods are gone. It also deletes the secrets recipe's `Secret`s, those labelled `app=cloud-e2e` with a `resource` label in any namespace, but only when no other `radtest-aws-` environment is left. Like the `default-cloud-e2e` namespace, they carry no environment label, and every run's have the same names, so the sweep can't tell which environment wrote them. It never deletes a `Secret` without both labels.
 3. Checks that nothing of that environment is left.
 4. Deletes its deployment records and GHCR state package, then, under the deploy role's lock, removes its trust subjects, inline policy, app boundary, and access entry with the product's own removal code, and deletes its GitHub environment.
 
-If step 2 or 3 fails, the environment keeps everything step 4 removes, so the next run can retry. If step 1 fails, the job fails. If the delete's run finished without succeeding, then, as in the Azure sweep, the environment still goes on to step 4 when steps 2 and 3 pass and fresh reads of RDS, IAM, EKS, and both clusters list none of its RDS resources, app roles, Pod Identity associations, or workloads. Those reads don't take the sweep's own deletes on trust: they wait up to 2 minutes for IAM, EKS, and Kubernetes to stop listing what the sweep deleted, including a role or association a list still shows after its describe stops finding it. If anything is still listed, or can't be read, the environment keeps everything and the job names what is left. So an app delete that fails the same way every day, such as `RecipeDeletionFailed`, fails one run instead of keeping the environment's access forever. If the sweep couldn't dispatch the run, find it, read it, or see it finish within an hour, or another `delete-application.yml` run for the environment is still going, a delete may still be using the environment's access, so the environment keeps everything for the next run. That last check also holds back an environment whose own delete succeeded. The sweep also deletes deployment records, state packages, and app boundaries of AWS environments that no longer exist, scales the main cluster's `default` and `isolated` node groups to zero, and removes a lock on the deploy role once it is 10 or more minutes old, the same rule the product uses.
+If step 2 or 3 fails, the environment keeps everything step 4 removes, so the next run can retry. If step 1 fails, the job fails. If the delete's run finished without succeeding, then, as in the Azure sweep, the environment still goes on to step 4 when steps 2 and 3 pass and fresh reads of AWS and both clusters list none of its recipe resources, app roles, Pod Identity associations, or workloads. Those reads don't take the sweep's own deletes on trust: they wait up to 2 minutes for IAM, EKS, and Kubernetes to stop listing what the sweep deleted, including a role or association a list still shows after its describe stops finding it. If anything is still listed, or can't be read, the environment keeps everything and the job names what is left. So an app delete that fails the same way every day, such as `RecipeDeletionFailed`, fails one run instead of keeping the environment's access forever. If the sweep couldn't dispatch the run, find it, read it, or see it finish within an hour, or another `delete-application.yml` run for the environment is still going, a delete may still be using the environment's access, so the environment keeps everything for the next run. That last check also holds back an environment whose own delete succeeded. The sweep also deletes deployment records, state packages, and app boundaries of AWS environments that no longer exist, scales the main cluster's `default` and `isolated` node groups to zero, and removes a lock on the deploy role once it is 10 or more minutes old, the same rule the product uses.
 
-It deletes an RDS resource only when it is in one of the two test regions, named the way the recipe names it, tagged with a `radtest-aws-` environment, not tagged `RadiusCreationTimestamp`, and, for instances, subnet groups, and snapshots, in one of the clusters' VPCs. It never deletes a group that another instance uses, the deploy or test role, the identity provider, a cluster, a node group, or a VPC. A read that fails stops that sweep before it deletes anything. RDS deletes finish in the background, so after each delete the sweep waits for the resource to be gone, and a run that finds a snapshot still `deleting` waits for it instead of deleting it again. The sweep can run longer than the hour its GitHub App token lives, so it mints a new token with the same permissions every 45 minutes.
+It deletes a recipe resource only when it is in the account and one of the two test regions, named the way its recipe names it, tagged with a `radtest-aws-` environment, and not tagged `RadiusCreationTimestamp`. It must also be tied to a test cluster: RDS and DocumentDB instances, subnet groups, clusters, and snapshots and OpenSearch domains must be in one of the clusters' VPCs, and ElastiCache caches and Amazon MQ brokers must use a cluster's security group, which the recipes attach. An S3 bucket is in no VPC, so its name must be `objectstorage-<13 characters>-<account>-<region>-an` for the account and a test region, and every S3 call passes `--expected-bucket-owner`. It never deletes a group that another instance or cluster uses, the deploy or test role, the identity provider, a cluster, a node group, or a VPC. A read that fails stops that sweep before it deletes anything: it reads every recipe resource in both regions, and what each bucket holds, first. If AWS lists a recipe resource but won't give its tags or details, the sweep can't tell whose it is: it deletes nothing of it, and every environment keeps its access until a later run can read it. A cache ElastiCache is already deleting is the exception: the sweep only waits for it to go. Deletes finish in the background, so after each delete the sweep waits for the resource to be gone, and a run that finds a resource or snapshot already being deleted waits for it instead of deleting it again. The sweep can run longer than the hour its GitHub App token lives, so it mints a new token with the same permissions every 45 minutes.
 
-The job's last step checks, whatever their age, the recipe's RDS resources, the app roles and every managed policy under the fixture repository's app path (`/radius/apps/<fixture repository ID>/`) and the Pod Identity associations whose role is under it, workloads, the recipe's `Secret`s, and the namespace on both clusters, the node groups' size, the deploy role's lock, and the deploy role's trust subjects, inline policies, and access entries. Step 4 keeps an app boundary it can't read or that an app role still uses, but deletes the GitHub environment anyway, so this check is what keeps the fixture from being reset while that boundary remains.
+The job's last step checks, whatever their age, every recipe resource kind above, the app roles and every managed policy under the fixture repository's app path (`/radius/apps/<fixture repository ID>/`) and the Pod Identity associations whose role is under it, workloads, the recipe's `Secret`s, and the namespace on both clusters, the node groups' size, the deploy role's lock, and the deploy role's trust subjects, inline policies, and access entries. Step 4 keeps an app boundary it can't read or that an app role still uses, but deletes the GitHub environment anyway, so this check is what keeps the fixture from being reset while that boundary remains.
 
-| Error in the job log                                                                                                  | What to do                                                                                                                                                                                                                                                                                                                      |
-|-----------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Deleting the Radius application in <env> failed`                                                                     | Open the fixture's `delete-application.yml` run to see why Radius couldn't delete the app. If the run finished and the sweep found nothing of `<env>` left, it removed `<env>` anyway, and the next run doesn't retry. If the message ends `A delete run may still be going`, `<env>` keeps everything and the next run retries |
-| `The Radius application delete in <env> failed, and it still has ...`                                                 | The environment keeps everything, and the next run retries. If the same item stays, such as an app role in the environment's folder without its `radapp.io/environment` tag, check it with the reads below and delete it by hand if it is the suite's. The next run then finishes                                               |
-| `Removing <env> from deploy role ... failed` or `Removed <env>'s access, but kept its GitHub environment`             | The role is partly cleaned up and the app delete can no longer sign in. The next run's delete fails, but the sweep finishes step 4 if nothing of `<env>` is left. If it doesn't, finish it by hand, below                                                                                                                       |
-| `RDS DB snapshot <id> ... has no environment tag`                                                                     | A warning only. The sweep can't tie the snapshot to the suite. Check its source instance and creation time, and delete it by hand if it is the suite's: `aws rds delete-db-snapshot --region <region> --db-snapshot-identifier <id>`                                                                                            |
-| `RDS DB ... was still there after <n> minutes` or `RDS DB snapshot <id> ... was still being deleted after 20 minutes` | RDS hasn't finished the delete. The environment keeps its retry inputs, so the next sweep waits again. If it repeats, check the resource's status with the reads below                                                                                                                                                          |
-| `permissions boundary arn:aws:iam::<account>:policy/radius/apps/...` or `Kept permissions boundary ...`               | Step 4 kept an environment's app boundary. If IAM says it is in use, find the app roles that use it (`aws iam list-roles --path-prefix <the boundary's path>`), delete them, then run `aws iam delete-policy --policy-arn <arn>`                                                                                                |
-| `The lock on <role> ... is less than 10 minutes old`                                                                  | A run stopped while it held the lock. The next sweep removes it                                                                                                                                                                                                                                                                 |
-| `<env>: Kept the access entry ...`                                                                                    | The removal couldn't read the entry twice. The message ends with the exact `aws eks delete-access-entry` command; run it once you have checked nothing else uses the entry                                                                                                                                                      |
+| Error in the job log                                                                                               | What to do                                                                                                                                                                                                                                                                                                                      |
+|--------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `Deleting the Radius application in <env> failed`                                                                  | Open the fixture's `delete-application.yml` run to see why Radius couldn't delete the app. If the run finished and the sweep found nothing of `<env>` left, it removed `<env>` anyway, and the next run doesn't retry. If the message ends `A delete run may still be going`, `<env>` keeps everything and the next run retries |
+| `The Radius application delete in <env> failed, and it still has ...`                                              | The environment keeps everything, and the next run retries. If the same item stays, such as an app role in the environment's folder without its `radapp.io/environment` tag, check it with the reads below and delete it by hand if it is the suite's. The next run then finishes                                               |
+| `Removing <env> from deploy role ... failed` or `Removed <env>'s access, but kept its GitHub environment`          | The role is partly cleaned up and the app delete can no longer sign in. The next run's delete fails, but the sweep finishes step 4 if nothing of `<env>` is left. If it doesn't, finish it by hand, below                                                                                                                       |
+| `RDS DB snapshot <id> ... has no environment tag` or `DocumentDB cluster snapshot <id> ... has no environment tag` | A warning only. The sweep can't tie the snapshot to the suite. Check its source and creation time, and delete it by hand if it is the suite's: `aws rds delete-db-snapshot --region <region> --db-snapshot-identifier <id>` or `aws docdb delete-db-cluster-snapshot --region <region> --db-cluster-snapshot-identifier <id>`   |
+| `... was still there after <n> minutes` or `... snapshot <id> ... was still being deleted after 20 minutes`        | AWS hasn't finished the delete. The environment keeps its retry inputs, so the next sweep waits again. If it repeats, check the resource's status with the reads below                                                                                                                                                          |
+| `<resource> ... is listed, but AWS didn't give its tags`                                                           | AWS listed the resource but answered that it is gone, or can't give its tags in its state. Every environment keeps its access. Check the resource with the reads below; the next run retries                                                                                                                                    |
+| `Emptying S3 bucket <name> ...` or `Deleting S3 bucket <name> ...: ... (BucketNotEmpty)`                           | S3 kept an object, or something wrote to the bucket while the sweep emptied it, such as an app still running. The environment keeps everything, and the next sweep empties the bucket again                                                                                                                                     |
+| `permissions boundary arn:aws:iam::<account>:policy/radius/apps/...` or `Kept permissions boundary ...`            | Step 4 kept an environment's app boundary. If IAM says it is in use, find the app roles that use it (`aws iam list-roles --path-prefix <the boundary's path>`), delete them, then run `aws iam delete-policy --policy-arn <arn>`                                                                                                |
+| `The lock on <role> ... is less than 10 minutes old`                                                               | A run stopped while it held the lock. The next sweep removes it                                                                                                                                                                                                                                                                 |
+| `<env>: Kept the access entry ...`                                                                                 | The removal couldn't read the entry twice. The message ends with the exact `aws eks delete-access-entry` command; run it once you have checked nothing else uses the entry                                                                                                                                                      |
 
 To finish a partial step 4 by hand, first confirm that the environment has no app resources left, with the RDS and `kubectl` reads below. Then delete its inline policy (`aws iam delete-role-policy --role-name <role> --policy-name <policy>`), remove its subjects from the role's trust policy (`aws iam update-assume-role-policy`), delete its access entry if no other environment uses that cluster, and delete the GitHub environment. The next sweep reclaims its records and state package.
 
@@ -204,6 +206,14 @@ aws rds describe-db-instances --region <region> \
   --query "DBInstances[?starts_with(DBInstanceIdentifier, 'mysql-')].[DBInstanceIdentifier,DBInstanceStatus,DBSubnetGroup.VpcId]"
 aws rds describe-db-snapshots --region <region> --snapshot-type manual \
   --query "DBSnapshots[?starts_with(DBSnapshotIdentifier, 'rds-snapshot-')].[DBSnapshotIdentifier,Status,VpcId]"
+aws rds describe-db-clusters --region <region> --filters Name=engine,Values=docdb \
+  --query "DBClusters[].[DBClusterIdentifier,Status,DBSubnetGroup]"
+aws rds describe-db-cluster-snapshots --region <region> --snapshot-type manual --filters Name=engine,Values=docdb \
+  --query "DBClusterSnapshots[].[DBClusterSnapshotIdentifier,Status,VpcId]"
+aws elasticache describe-serverless-caches --region <region> --query "ServerlessCaches[].[ServerlessCacheName,Status]"
+aws opensearch list-domain-names --region <region> --engine-type OpenSearch
+aws mq list-brokers --region <region> --query "BrokerSummaries[].[BrokerName,BrokerId,BrokerState]"
+aws s3api list-buckets --region <region> --bucket-region <region> --prefix objectstorage-
 
 # What the deploy role still grants
 aws iam list-role-policies --role-name <role>
@@ -371,7 +381,7 @@ Neither region may be `us-west-2`, which Radius's own tests and their cleanup jo
 
 ### AWS one-time setup
 
-An account administrator creates the clusters, the two roles, the deploy role's boundary, and a spend alarm once, from the files in [`build/cloud-e2e/aws/`](../../build/cloud-e2e/aws/). The test role can't create or delete roles, so setup fails rather than creating a deploy role if this hasn't been done. Run each block from the repository root with `eksctl` 0.226 or later:
+An account administrator creates the clusters, the two roles, the deploy role's boundary, and a spend alarm once, from the files in [`build/cloud-e2e/aws/`](../../build/cloud-e2e/aws/). The test role can't create or delete roles, so setup fails rather than creating a deploy role if this hasn't been done. Run each block from the repository root with `eksctl` 0.226 or later. Steps 1 and 3 run in a subshell, so a failed command stops the step without closing your shell. `build/scripts/cloud-e2e-aws-runbook_test.sh` runs both against stubs on every pull request:
 
 ```bash
 export ACCOUNT=179022619019 CI_REPO=radius-project/ai-extensions
@@ -385,21 +395,58 @@ WORK=$(mktemp -d)
 for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; done
 ```
 
-1. Create the clusters. The main cluster starts with one node so eksctl's add-on wait doesn't depend on CoreDNS starting with no nodes. `--write-kubeconfig=false` leaves your kubeconfig alone.
+1. Create the clusters on EKS's default Kubernetes version, only while that version is in standard support. eksctl's own default can be past standard support, and EKS won't move a cluster on such a version to standard support. eksctl refuses `--version` with `-f`, so the block writes the version into the rendered copies, and the files in `build/cloud-e2e/aws/` stay unpinned. It then puts both clusters on standard support, and stops if either doesn't get there, so a cluster never sits on extended support unnoticed. The main cluster starts with one node so eksctl's add-on wait doesn't depend on CoreDNS starting with no nodes. `--write-kubeconfig=false` leaves your kubeconfig alone.
 
    ```bash
-   eksctl create cluster -f "$WORK/main-cluster.yaml" --write-kubeconfig=false
-   eksctl create cluster -f "$WORK/second-cluster.yaml" --without-nodegroup --write-kubeconfig=false
-   # The configs install only the add-ons they list, so eksctl doesn't add
-   # metrics-server: with no nodes its API has no endpoints, and Kubernetes
-   # then can't finish deleting a namespace. Preflight refuses a cluster that
-   # has it. On a cluster made before this, delete it:
-   #   aws eks delete-addon --cluster-name <cluster> --region <region> --addon-name metrics-server
-   aws eks create-addon --cluster-name "$SECOND_CLUSTER" --region "$SECOND_REGION" \
-     --addon-name eks-pod-identity-agent --tags ai-extensions-cloud-e2e=infrastructure
-   for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
-     aws eks update-cluster-config --name "${c%%:*}" --region "${c##*:}" --upgrade-policy supportType=STANDARD
-   done
+   (
+     set -eu
+     K8S_VERSION=$(aws eks describe-cluster-versions --region "$MAIN_REGION" --default-only \
+       --query "clusterVersions[?versionStatus=='STANDARD_SUPPORT'].clusterVersion | [0]" --output text)
+     case "$K8S_VERSION" in
+       "" | None)
+         echo "EKS's default Kubernetes version isn't in standard support. List the ones that are with: aws eks describe-cluster-versions --region $MAIN_REGION --version-status STANDARD_SUPPORT" >&2
+         exit 1 ;;
+     esac
+     for file in main-cluster second-cluster; do
+       envsubst <"build/cloud-e2e/aws/$file.yaml" \
+         | awk -v version="$K8S_VERSION" '{ print } /^metadata:$/ { print "  version: \"" version "\"" }' \
+         >"$WORK/$file.yaml"
+       grep -qx "  version: \"$K8S_VERSION\"" "$WORK/$file.yaml" || {
+         echo "Couldn't set the Kubernetes version in $WORK/$file.yaml." >&2
+         exit 1
+       }
+     done
+     eksctl create cluster -f "$WORK/main-cluster.yaml" --write-kubeconfig=false
+     eksctl create cluster -f "$WORK/second-cluster.yaml" --without-nodegroup --write-kubeconfig=false
+     # The configs install only the add-ons they list, so eksctl doesn't add
+     # metrics-server: with no nodes its API has no endpoints, and Kubernetes
+     # then can't finish deleting a namespace. Preflight refuses a cluster that
+     # has it. On a cluster made before this, delete it:
+     #   aws eks delete-addon --cluster-name <cluster> --region <region> --addon-name metrics-server
+     aws eks create-addon --cluster-name "$SECOND_CLUSTER" --region "$SECOND_REGION" \
+       --addon-name eks-pod-identity-agent --tags ai-extensions-cloud-e2e=infrastructure
+     for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
+       name=${c%%:*} region=${c##*:}
+       update=$(aws eks update-cluster-config --name "$name" --region "$region" \
+         --upgrade-policy supportType=STANDARD --query update.id --output text) || {
+         echo "EKS refused to put $name on standard support. Don't go on until it is." >&2
+         exit 1
+       }
+       # The update finishes asynchronously. Wait up to five minutes.
+       for _ in $(seq 30); do
+         update_status=$(aws eks describe-update --name "$name" --region "$region" \
+           --update-id "$update" --query update.status --output text)
+         [ "$update_status" = InProgress ] || break
+         sleep 10
+       done
+       support=$(aws eks describe-cluster --name "$name" --region "$region" \
+         --query cluster.upgradePolicy.supportType --output text)
+       if [ "$update_status" != Successful ] || [ "$support" != STANDARD ]; then
+         echo "Putting $name on standard support didn't finish: update $update is $update_status, and its support type is $support. Don't go on until it's STANDARD." >&2
+         exit 1
+       fi
+     done
+   )
    ```
 
    With no nodes, CoreDNS on the second cluster reports `DEGRADED`, which is expected.
@@ -437,23 +484,38 @@ for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; do
      --nodegroup-name default --scaling-config minSize=0,maxSize=2,desiredSize=0
    ```
 
-3. Create the test role. It trusts only this repository's `main` branch, and its sessions last six hours.
+3. Create the test role. It trusts only this repository's `main` branch, and its sessions last six hours. For a few seconds after IAM creates the role, EKS can refuse it as `invalid principal`, so the block waits for the role and retries that one error for up to a minute.
 
    ```bash
-   aws iam create-role --role-name ai-extensions-cloud-e2e --max-session-duration 21600 \
-     --description "ai-extensions Cloud E2E: runs canvas setup, checks, and cleanup" \
-     --assume-role-policy-document "file://$WORK/test-role-trust.json" \
-     --tags Key=ai-extensions-cloud-e2e,Value=infrastructure
-   aws iam put-role-policy --role-name ai-extensions-cloud-e2e --policy-name cloud-e2e \
-     --policy-document "file://$WORK/test-role-policy.json"
-   for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
-     aws eks create-access-entry --cluster-name "${c%%:*}" --region "${c##*:}" \
-       --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
-       --tags ai-extensions-cloud-e2e=infrastructure
-     aws eks associate-access-policy --cluster-name "${c%%:*}" --region "${c##*:}" \
-       --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
-       --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy --access-scope type=cluster
-   done
+   (
+     set -eu
+     aws iam create-role --role-name ai-extensions-cloud-e2e --max-session-duration 21600 \
+       --description "ai-extensions Cloud E2E: runs canvas setup, checks, and cleanup" \
+       --assume-role-policy-document "file://$WORK/test-role-trust.json" \
+       --tags Key=ai-extensions-cloud-e2e,Value=infrastructure
+     aws iam put-role-policy --role-name ai-extensions-cloud-e2e --policy-name cloud-e2e \
+       --policy-document "file://$WORK/test-role-policy.json"
+     aws iam wait role-exists --role-name ai-extensions-cloud-e2e
+     for c in "$MAIN_CLUSTER:$MAIN_REGION" "$SECOND_CLUSTER:$SECOND_REGION"; do
+       attempt=1
+       until output=$(aws eks create-access-entry --cluster-name "${c%%:*}" --region "${c##*:}" \
+         --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
+         --tags ai-extensions-cloud-e2e=infrastructure 2>&1); do
+         case "$output" in
+           *"invalid principal"*) [ "$attempt" -lt 6 ] ;;
+           *) false ;;
+         esac || {
+           echo "$output" >&2
+           exit 1
+         }
+         attempt=$((attempt + 1))
+         sleep 10
+       done
+       aws eks associate-access-policy --cluster-name "${c%%:*}" --region "${c##*:}" \
+         --principal-arn "arn:aws:iam::$ACCOUNT:role/ai-extensions-cloud-e2e" \
+         --policy-arn arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy --access-scope type=cluster
+     done
+   )
    ```
 
 4. Create the deploy role, with the boundary, the trust policy the product leaves when no environment uses the role, and the three tags the product puts on a role it creates, so setup reuses it.
@@ -470,14 +532,24 @@ for file in build/cloud-e2e/aws/*; do envsubst <"$file" >"$WORK/${file##*/}"; do
      --tags "file://$WORK/deploy-role-tags.json"
    ```
 
-5. Create the spend alarm: a $200 monthly budget for the two test regions, with one email alert when actual spend passes $200. Expected spend is about $155, near 80% of the budget, so an earlier or forecast alert would fire most months.
+5. Create the service-linked roles the recipes' services use. The deploy role's boundary denies creating them, so the first deploy of a service fails without its role. An existing role answers `InvalidInput` (`has been taken in this account`), which is fine. DocumentDB uses RDS's role.
+
+   ```bash
+   for service in rds elasticache opensearchservice mq; do
+     aws iam create-service-linked-role --aws-service-name "$service.amazonaws.com"
+   done
+   ```
+
+   They are `AWSServiceRoleForRDS`, `AWSServiceRoleForElastiCache`, `AWSServiceRoleForAmazonOpenSearchService`, and `AWSServiceRoleForAmazonMQ`.
+
+6. Create the spend alarm: a $200 monthly budget for the two test regions, with one email alert when actual spend passes $200. Expected spend is about $155, near 80% of the budget, so an earlier or forecast alert would fire most months.
 
    ```bash
    aws budgets create-budget --account-id "$ACCOUNT" --budget "file://$WORK/budget.json" \
      --notifications-with-subscribers "file://$WORK/budget-notifications.json"
    ```
 
-6. Set the [AWS variables](#aws-configuration).
+7. Set the [AWS variables](#aws-configuration).
 
 The deploy role's boundary caps only the deploy role. The app roles it creates through EKS Pod Identity are capped by the product's app boundary, and the test role can write that boundary, because IAM can't limit what a policy contains. This is an accepted risk for the shared test account, because the account already allows broader access to other CI. [#1276](https://github.com/radius-project/ai-extensions/issues/1276) is the fast follow that removes it: the deploy identity stops creating IAM roles. For further hardening, an organization administrator can add a service control policy that denies `iam:*`, `sts:AssumeRole`, `organizations:*`, `account:*`, and `s3:PutAccountPublicAccessBlock` to principals matching `arn:aws:iam::*:role/radius/apps/*` (an `ArnLike` condition on `aws:PrincipalArn`). See [How the test signs in to AWS](../design/2026-11-aws-cloud-e2e.md#how-the-test-signs-in-to-aws).
 
