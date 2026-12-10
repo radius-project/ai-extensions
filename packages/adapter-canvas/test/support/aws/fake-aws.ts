@@ -1,5 +1,12 @@
 import type { AwsCommandResult } from "../../../src/server/services/aws-cli-session.js";
 import { FakeRds, RDS_WRITES } from "./fake-rds.js";
+import {
+  FakeElastiCache,
+  FakeMq,
+  FakeOpenSearch,
+  FakeS3,
+  SERVICE_WRITES
+} from "./fake-recipe-services.js";
 import { evaluateIam } from "./iam-policy-evaluator.js";
 
 // A stateful stand-in for the AWS CLI. It keeps the IAM, STS, and EKS state
@@ -305,7 +312,8 @@ const WRITES: ReadonlySet<string> = new Set([
   "eks update-nodegroup-config",
   "eks update-nodegroup-version",
   "eks delete-pod-identity-association",
-  ...RDS_WRITES
+  ...RDS_WRITES,
+  ...SERVICE_WRITES
 ]);
 
 // `--tags Key=k,Value=v ...`, as create-role and create-policy take them.
@@ -344,6 +352,10 @@ export class FakeAws {
     Map<string, FakeLaunchTemplateVersion>
   >();
   readonly rds: FakeRds;
+  readonly elasticache: FakeElastiCache;
+  readonly opensearch: FakeOpenSearch;
+  readonly mq: FakeMq;
+  readonly s3: FakeS3;
   // Set to make every call fail the way an expired sign-in does.
   sessionExpired = false;
   // How many DescribeAccessEntry reads a created or deleted entry lags. The
@@ -394,6 +406,10 @@ export class FakeAws {
     // Each creation is a second after the last, so ages always order.
     this.now = options.now ?? (() => (tick += 1000));
     this.rds = new FakeRds(this.accountId, () => this.time());
+    this.elasticache = new FakeElastiCache(this.accountId);
+    this.opensearch = new FakeOpenSearch(this.accountId);
+    this.mq = new FakeMq(this.accountId);
+    this.s3 = new FakeS3(this.accountId);
   }
 
   addCluster(
@@ -600,6 +616,10 @@ export class FakeAws {
     this.lingeringRoles.clear();
     for (const cluster of this.clusters.values()) cluster.lingering.clear();
     this.rds.settle();
+    this.elasticache.settle();
+    this.opensearch.settle();
+    this.mq.settle();
+    this.s3.settle();
   }
 
   // The lock policies that exist, as Radius names them.
@@ -672,8 +692,16 @@ export class FakeAws {
         "The security token included in the request is expired"
       );
     }
-    const rds = this.rds.run(command, args);
-    if (rds) return rds;
+    for (const service of [
+      this.rds,
+      this.elasticache,
+      this.opensearch,
+      this.mq,
+      this.s3
+    ]) {
+      const answer = service.run(command, args);
+      if (answer) return answer;
+    }
     switch (command) {
       case "sts get-caller-identity":
         return ok({

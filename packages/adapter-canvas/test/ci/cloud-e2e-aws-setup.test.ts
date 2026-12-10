@@ -14,7 +14,11 @@ import {
   removeGitHubTrustSubject
 } from "@radius-project/core";
 import { awsAppBoundary } from "../../src/aws-deploy-role-name.js";
-import { AWS_MAIN_NODE_GROUPS } from "../e2e-cloud/support/aws-cloud-cleanup.js";
+import {
+  AWS_MAIN_NODE_GROUPS,
+  RDS_RECIPE_PREFIXES
+} from "../e2e-cloud/support/aws-cloud-cleanup.js";
+import { RECIPE_PREFIX } from "../e2e-cloud/support/aws-recipe-names.js";
 import { collectAwsPreflightFindings } from "../e2e-cloud/support/aws-cloud-fixture.js";
 import { checkAwsFootprint } from "../e2e-cloud/support/aws-footprint.js";
 import { WORKLOAD_SELECTOR } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
@@ -29,6 +33,7 @@ import {
   addAwsEnvironment,
   addOrphanedAppRole,
   createCleanupScenario,
+  docdbFinalSnapshot,
   MAIN,
   MAIN_VPC,
   recipeTags,
@@ -155,10 +160,23 @@ function cliRequest(
   known: {
     roles?: ReadonlyMap<string, string>;
     policyTags?: ReadonlyMap<string, readonly { Key: string; Value: string }[]>;
+    // Each Amazon MQ broker's name, by ID: its ARN carries both.
+    brokers?: ReadonlyMap<string, string>;
   } = {}
 ): IamRequest {
   const [service, operation] = args;
   const command = `${service} ${operation}`;
+  // DocumentDB is authorized as RDS, and OpenSearch as `es`. S3 actions
+  // don't follow the CLI's names.
+  let action = `${
+    service === "docdb" ? "rds"
+    : service === "opensearch" ? "es"
+    : service === "s3api" ? "s3"
+    : service
+  }:${operation!.replace(/-/g, "")}`;
+  const bucket = `arn:aws:s3:::${flag(args, "--bucket")}`;
+  const elasticache = `arn:aws:elasticache:${flag(args, "--region") || GLOBAL}:${VALUES.ACCOUNT}:serverlesscache:`;
+  const es = `arn:aws:es:${flag(args, "--region") || GLOBAL}:${VALUES.ACCOUNT}:domain/`;
   const region = flag(args, "--region") || GLOBAL;
   const eks = `arn:aws:eks:${region}:${VALUES.ACCOUNT}:`;
   const rds = `arn:aws:rds:${region}:${VALUES.ACCOUNT}:`;
@@ -213,6 +231,77 @@ function cliRequest(
     case "rds delete-db-snapshot":
       resource = named("snapshot", "--db-snapshot-identifier");
       break;
+    case "docdb delete-db-instance":
+      resource = named("db", "--db-instance-identifier");
+      break;
+    case "docdb delete-db-subnet-group":
+      resource = named("subgrp", "--db-subnet-group-name");
+      break;
+    case "rds describe-db-clusters":
+    case "docdb delete-db-cluster":
+      resource = named("cluster", "--db-cluster-identifier");
+      break;
+    case "rds describe-db-cluster-snapshots":
+    case "docdb delete-db-cluster-snapshot":
+      resource = named("cluster-snapshot", "--db-cluster-snapshot-identifier");
+      break;
+    case "elasticache describe-serverless-caches":
+    case "elasticache delete-serverless-cache":
+      resource =
+        flag(args, "--serverless-cache-name") ?
+          `${elasticache}${flag(args, "--serverless-cache-name")}`
+        : "*";
+      break;
+    case "elasticache list-tags-for-resource":
+      resource = flag(args, "--resource-name");
+      break;
+    case "opensearch list-domain-names":
+    case "mq list-brokers":
+      resource = "*";
+      break;
+    case "opensearch describe-domain":
+    case "opensearch delete-domain":
+      resource = `${es}${flag(args, "--domain-name")}`;
+      break;
+    case "opensearch list-tags":
+      resource = flag(args, "--arn");
+      break;
+    case "mq describe-broker":
+    case "mq delete-broker": {
+      const id = flag(args, "--broker-id");
+      const name = known.brokers?.get(id);
+      if (!name) throw new Error(`No name is known for broker ${id}.`);
+      resource = `arn:aws:mq:${region}:${VALUES.ACCOUNT}:broker:${name}:${id}`;
+      break;
+    }
+    case "s3api list-buckets":
+      action = "s3:listallmybuckets";
+      resource = "*";
+      break;
+    case "s3api head-bucket":
+      action = "s3:listbucket";
+      resource = bucket;
+      break;
+    case "s3api list-object-versions":
+      action = "s3:listbucketversions";
+      resource = bucket;
+      break;
+    case "s3api list-multipart-uploads":
+      action = "s3:listbucketmultipartuploads";
+      resource = bucket;
+      break;
+    case "s3api get-bucket-tagging":
+    case "s3api delete-bucket":
+      resource = bucket;
+      break;
+    case "s3api abort-multipart-upload": {
+      const input = JSON.parse(flag(args, "--cli-input-json")) as {
+        Bucket: string;
+        Key: string;
+      };
+      resource = `arn:aws:s3:::${input.Bucket}/${input.Key}`;
+      break;
+    }
     case "rds list-tags-for-resource":
       resource = flag(args, "--resource-name");
       break;
@@ -248,10 +337,53 @@ function cliRequest(
       throw new Error(`No IAM request is mapped for aws ${command}.`);
   }
   return {
-    action: `${service}:${operation!.replace(/-/g, "")}`,
+    action,
     resource,
     context: { "aws:RequestedRegion": region, ...context }
   };
+}
+
+// Every request IAM authorizes for one AWS CLI call. A call that names
+// several resources is authorized for each: DescribeDomains for each domain,
+// and DeleteObjects for each key, with s3:DeleteObject and, for a key with a
+// version, s3:DeleteObjectVersion too.
+function cliRequests(
+  args: readonly string[],
+  known: Parameters<typeof cliRequest>[1] = {}
+): IamRequest[] {
+  const region = flag(args, "--region") || GLOBAL;
+  const context = { "aws:RequestedRegion": region };
+  const values = (name: string) => {
+    const index = args.indexOf(name);
+    const found: string[] = [];
+    for (const value of index < 0 ? [] : args.slice(index + 1)) {
+      if (value.startsWith("--")) break;
+      found.push(value);
+    }
+    return found;
+  };
+  if (args[0] === "opensearch" && args[1] === "describe-domains")
+    return values("--domain-names").map((name) => ({
+      action: "es:describedomains",
+      resource: `arn:aws:es:${region}:${VALUES.ACCOUNT}:domain/${name}`,
+      context
+    }));
+  if (args[0] === "s3api" && args[1] === "delete-objects")
+    return (
+      JSON.parse(flag(args, "--delete")) as {
+        Objects: Array<{ Key: string; VersionId?: string }>;
+      }
+    ).Objects.flatMap((item) =>
+      [
+        "s3:deleteobject",
+        ...(item.VersionId ? ["s3:deleteobjectversion"] : [])
+      ].map((action) => ({
+        action,
+        resource: `arn:aws:s3:::${flag(args, "--bucket")}/${item.Key}`,
+        context
+      }))
+    );
+  return [cliRequest(args, known)];
 }
 
 // One request for each action and resource of each `effect` statement of a
@@ -349,6 +481,55 @@ const DEPLOY_ROLE_CASES = [
   ),
   inRegion("cloudformation:DescribeType", "*", VALUES.MAIN_REGION!, "allowed"),
   inRegion("rds:CreateDBInstance", "*", VALUES.SECOND_REGION!, "allowed"),
+  inRegion(
+    "elasticache:CreateServerlessCache",
+    `arn:aws:elasticache:${VALUES.MAIN_REGION}:${VALUES.ACCOUNT}:serverlesscache:redis-a`,
+    VALUES.MAIN_REGION!,
+    "allowed"
+  ),
+  inRegion(
+    "elasticache:CreateServerlessCache",
+    `arn:aws:elasticache:us-west-2:${VALUES.ACCOUNT}:serverlesscache:redis-a`,
+    "us-west-2",
+    "implicitDeny"
+  ),
+  inRegion(
+    "es:CreateDomain",
+    `arn:aws:es:${VALUES.SECOND_REGION}:${VALUES.ACCOUNT}:domain/search-a`,
+    VALUES.SECOND_REGION!,
+    "allowed"
+  ),
+  inRegion("mq:CreateBroker", "*", VALUES.MAIN_REGION!, "allowed"),
+  inRegion(
+    "ec2:CreateNetworkInterface",
+    `arn:aws:ec2:${VALUES.MAIN_REGION}:${VALUES.ACCOUNT}:network-interface/eni-1`,
+    VALUES.MAIN_REGION!,
+    "allowed"
+  ),
+  inRegion(
+    "ec2:CreateSecurityGroup",
+    `arn:aws:ec2:${VALUES.MAIN_REGION}:${VALUES.ACCOUNT}:security-group/sg-1`,
+    VALUES.MAIN_REGION!,
+    "implicitDeny"
+  ),
+  inRegion(
+    "s3:CreateBucket",
+    `arn:aws:s3:::objectstorage-abcdefghijklm-${VALUES.ACCOUNT}-${VALUES.MAIN_REGION}-an`,
+    VALUES.MAIN_REGION!,
+    "allowed"
+  ),
+  inRegion(
+    "s3:CreateBucket",
+    "arn:aws:s3:::other-bucket",
+    VALUES.MAIN_REGION!,
+    "implicitDeny"
+  ),
+  request(
+    "iam:CreateServiceLinkedRole",
+    `${IAM}role/aws-service-role/mq.amazonaws.com/AWSServiceRoleForAmazonMQ`,
+    "explicitDeny",
+    { "iam:AWSServiceName": "mq.amazonaws.com" }
+  ),
   request("iam:CreateRole", APP_ROLE, "explicitDeny"),
   request("iam:CreateRole", APP_ROLE, "explicitDeny", {
     "iam:PermissionsBoundary": `${IAM}policy/radius/apps/42/radtest-aws-1/b`
@@ -437,6 +618,79 @@ const RECIPE_HANDLER_PERMISSIONS: Record<string, readonly string[]> = {
     "eks:UntagResource",
     "iam:PassRole",
     "iam:GetRole"
+  ]
+};
+
+// What Cloud Control's handlers for the aws-eks recipes' other services list
+// (`aws cloudformation describe-type`), less what the recipes don't use:
+// the Amazon MQ broker's ec2:CreateSecurityGroup (the recipe passes the
+// cluster's security group), its route53, ram, and vpc-lattice actions
+// (for features the recipe doesn't set), and iam:CreateServiceLinkedRole,
+// which the boundary denies, so each service's linked role must already
+// exist. The S3 bucket's handler lists many more bucket actions; the
+// boundary allows every S3 action on the recipe's buckets only. DocumentDB
+// and RDS are `rds:*`, which earlier cases cover.
+const RECIPE_SERVICE_HANDLER_PERMISSIONS: Record<string, readonly string[]> = {
+  "AWS::ElastiCache::ServerlessCache": [
+    "elasticache:CreateServerlessCache",
+    "elasticache:DescribeServerlessCaches",
+    "elasticache:ModifyServerlessCache",
+    "elasticache:DeleteServerlessCache",
+    "elasticache:AddTagsToResource",
+    "elasticache:ListTagsForResource",
+    "elasticache:RemoveTagsFromResource",
+    "ec2:CreateTags",
+    "ec2:CreateVpcEndpoint",
+    "kms:CreateGrant",
+    "kms:DescribeKey"
+  ],
+  "AWS::OpenSearchService::Domain": [
+    "es:CreateDomain",
+    "es:DescribeDomain",
+    "es:DescribeDomainChangeProgress",
+    "es:UpdateDomain",
+    "es:UpgradeDomain",
+    "es:DeleteDomain",
+    "es:AddTags",
+    "es:ListTags",
+    "es:RemoveTags"
+  ],
+  "AWS::AmazonMQ::Broker": [
+    "mq:CreateBroker",
+    "mq:CreateTags",
+    "mq:CreateUser",
+    "mq:DeleteBroker",
+    "mq:DeleteTags",
+    "mq:DeleteUser",
+    "mq:DescribeBroker",
+    "mq:DescribeUser",
+    "mq:RebootBroker",
+    "mq:UpdateBroker",
+    "mq:UpdateUser",
+    "ec2:CreateNetworkInterface",
+    "ec2:CreateNetworkInterfacePermission",
+    "ec2:DeleteNetworkInterface",
+    "ec2:DeleteNetworkInterfacePermission",
+    "ec2:DetachNetworkInterface",
+    "ec2:ModifyNetworkInterfaceAttribute",
+    "ec2:CreateVpcEndpoint",
+    "ec2:DeleteVpcEndpoints",
+    "ec2:DescribeSubnets",
+    "ec2:DescribeSecurityGroups",
+    "ec2:DescribeVpcs",
+    "kms:CreateGrant",
+    "kms:DescribeKey"
+  ],
+  "AWS::S3::Bucket": [
+    "s3:CreateBucket",
+    "s3:PutBucketTagging",
+    "s3:PutEncryptionConfiguration",
+    "s3:PutBucketPublicAccessBlock",
+    "s3:PutBucketOwnershipControls",
+    "s3:GetBucketTagging",
+    "s3:GetEncryptionConfiguration",
+    "s3:ListBucket",
+    "s3:DeleteBucket"
   ]
 };
 
@@ -564,14 +818,62 @@ describe("build/cloud-e2e/aws", () => {
     expect(list(statement("DeployRoleLock").Resource)).toEqual([
       awsLockPolicyArn(ACCOUNT!, DEPLOY_ROLE!)
     ]);
-    for (const resource of list(
-      statement("DeleteRecipeMySqlLeftovers").Resource
-    ))
-      expect(resource).toMatch(
-        new RegExp(
-          `^arn:aws:rds:(${MAIN_REGION}|${SECOND_REGION}):${ACCOUNT}:((db|subgrp|pg):mysql-|snapshot:rds-snapshot-)\\*$`
+    // Exactly the names the recipes give what they create, in each test
+    // region, and nothing else.
+    const regions = [MAIN_REGION!, SECOND_REGION!];
+    const each = (pattern: (region: string) => string[]) =>
+      regions.flatMap(pattern).sort();
+    const rds = (region: string, types: string[], prefixes: string[]) =>
+      types.flatMap((type) =>
+        prefixes.map(
+          (prefix) => `arn:aws:rds:${region}:${ACCOUNT}:${type}:${prefix}*`
         )
       );
+    const bucket = (region: string) =>
+      `arn:aws:s3:::${RECIPE_PREFIX.objectstorage}*-${ACCOUNT}-${region}-an`;
+    for (const [sid, expected] of [
+      [
+        "DeleteRecipeRdsLeftovers",
+        each((region) => [
+          ...rds(region, ["db", "subgrp", "pg"], [...RDS_RECIPE_PREFIXES]),
+          `arn:aws:rds:${region}:${ACCOUNT}:snapshot:rds-snapshot-*`
+        ])
+      ],
+      [
+        "DeleteRecipeDocumentDbLeftovers",
+        each((region) =>
+          rds(
+            region,
+            ["db", "cluster", "subgrp", "cluster-snapshot"],
+            [RECIPE_PREFIX.mongo]
+          )
+        )
+      ],
+      [
+        "DeleteRecipeCacheLeftovers",
+        each((region) => [
+          `arn:aws:elasticache:${region}:${ACCOUNT}:serverlesscache:${RECIPE_PREFIX.redis}*`
+        ])
+      ],
+      [
+        "DeleteRecipeSearchLeftovers",
+        each((region) => [
+          `arn:aws:es:${region}:${ACCOUNT}:domain/${RECIPE_PREFIX.search}*`
+        ])
+      ],
+      [
+        "DeleteRecipeBrokerLeftovers",
+        each((region) => [
+          `arn:aws:mq:${region}:${ACCOUNT}:broker:${RECIPE_PREFIX.rabbitmq}*:*`
+        ])
+      ],
+      ["EmptyAndDeleteRecipeBuckets", each((region) => [bucket(region)])],
+      ["EmptyRecipeBucketObjects", each((region) => [`${bucket(region)}/*`])]
+    ] as const)
+      expect({ sid, resources: list(statement(sid).Resource).sort() }).toEqual({
+        sid,
+        resources: expected
+      });
     expect(
       statement("ReadInTestRegions").Condition?.StringEquals?.[
         "aws:RequestedRegion"
@@ -707,9 +1009,183 @@ describe("build/cloud-e2e/aws", () => {
     ).toBe("implicitDeny");
   });
 
+  it("lets the test role delete only recipe resources named the recipes' way, in the test regions", async () => {
+    const policy = await rendered("test-role-policy.json");
+    const { ACCOUNT, MAIN_REGION, SECOND_REGION } = VALUES;
+    const decide = (action: string, resource: string, region: string) =>
+      evaluateIam(
+        { action, resource, context: { "aws:RequestedRegion": region } },
+        [policy]
+      );
+    const rds = (region: string, type: string, name: string) =>
+      `arn:aws:rds:${region}:${ACCOUNT}:${type}:${name}`;
+    const bucket = (account: string, region: string) =>
+      `arn:aws:s3:::objectstorage-abcdefghijklm-${account}-${region}-an`;
+    // Each RDS recipe's instance, subnet group, and parameter group, named
+    // as the recipe names them, in both regions.
+    for (const prefix of RDS_RECIPE_PREFIXES)
+      for (const region of [MAIN_REGION!, SECOND_REGION!])
+        for (const [action, type, suffix] of [
+          ["rds:DeleteDBInstance", "db", ""],
+          ["rds:DeleteDBSubnetGroup", "subgrp", ""],
+          ["rds:DeleteDBParameterGroup", "pg", "-16"]
+        ] as const) {
+          const resource = rds(region, type, `${prefix}abcdefghijklm${suffix}`);
+          expect({
+            action,
+            resource,
+            decision: decide(action, resource, region)
+          }).toEqual({
+            action,
+            resource,
+            decision: "allowed"
+          });
+        }
+    // A name no recipe gives, such as an earlier guess at PostgreSQL's.
+    for (const name of ["postgres-abcdefghijklm", "aurora-abcdefghijklm"])
+      expect(
+        decide(
+          "rds:DeleteDBInstance",
+          rds(MAIN_REGION!, "db", name),
+          MAIN_REGION!
+        )
+      ).toBe("implicitDeny");
+    for (const [action, resource, region] of [
+      [
+        "rds:DeleteDBParameterGroup",
+        rds(SECOND_REGION!, "pg", "sqlserver-a-16"),
+        SECOND_REGION
+      ],
+      ["rds:DeleteDBInstance", rds(MAIN_REGION!, "db", "mongo-a"), MAIN_REGION],
+      [
+        "rds:DeleteDBCluster",
+        rds(MAIN_REGION!, "cluster", "mongo-a"),
+        MAIN_REGION
+      ],
+      [
+        "rds:DeleteDBSubnetGroup",
+        rds(MAIN_REGION!, "subgrp", "mongo-a"),
+        MAIN_REGION
+      ],
+      [
+        "rds:DeleteDBClusterSnapshot",
+        rds(MAIN_REGION!, "cluster-snapshot", "mongo-a-final-20261114-022300"),
+        MAIN_REGION
+      ],
+      [
+        "elasticache:DeleteServerlessCache",
+        `arn:aws:elasticache:${SECOND_REGION}:${ACCOUNT}:serverlesscache:redis-a`,
+        SECOND_REGION
+      ],
+      [
+        "es:DeleteDomain",
+        `arn:aws:es:${MAIN_REGION}:${ACCOUNT}:domain/search-a`,
+        MAIN_REGION
+      ],
+      [
+        "mq:DeleteBroker",
+        `arn:aws:mq:${MAIN_REGION}:${ACCOUNT}:broker:rabbitmq-a:b-1`,
+        MAIN_REGION
+      ],
+      ["s3:DeleteBucket", bucket(ACCOUNT!, MAIN_REGION!), MAIN_REGION],
+      [
+        "s3:DeleteObjectVersion",
+        `${bucket(ACCOUNT!, SECOND_REGION!)}/key`,
+        SECOND_REGION
+      ],
+      [
+        "s3:AbortMultipartUpload",
+        `${bucket(ACCOUNT!, MAIN_REGION!)}/key`,
+        MAIN_REGION
+      ]
+    ] as const)
+      expect({
+        action,
+        resource,
+        decision: decide(action, resource, region!)
+      }).toEqual({
+        action,
+        resource,
+        decision: "allowed"
+      });
+    for (const [action, resource, region] of [
+      [
+        "rds:DeleteDBCluster",
+        rds(MAIN_REGION!, "cluster", "aurora-a"),
+        MAIN_REGION
+      ],
+      [
+        "rds:DeleteDBCluster",
+        rds("us-west-2", "cluster", "mongo-a"),
+        "us-west-2"
+      ],
+      [
+        "rds:DeleteDBInstance",
+        rds(MAIN_REGION!, "db", "mariadb-a"),
+        MAIN_REGION
+      ],
+      [
+        "elasticache:DeleteServerlessCache",
+        `arn:aws:elasticache:${MAIN_REGION}:${ACCOUNT}:serverlesscache:valkey-a`,
+        MAIN_REGION
+      ],
+      [
+        "elasticache:DeleteServerlessCache",
+        `arn:aws:elasticache:us-west-2:${ACCOUNT}:serverlesscache:redis-a`,
+        "us-west-2"
+      ],
+      [
+        "elasticache:DeleteReplicationGroup",
+        `arn:aws:elasticache:${MAIN_REGION}:${ACCOUNT}:replicationgroup:redis-a`,
+        MAIN_REGION
+      ],
+      [
+        "es:DeleteDomain",
+        `arn:aws:es:${MAIN_REGION}:${ACCOUNT}:domain/logs-a`,
+        MAIN_REGION
+      ],
+      [
+        "es:DeleteDomain",
+        `arn:aws:es:us-west-2:${ACCOUNT}:domain/search-a`,
+        "us-west-2"
+      ],
+      [
+        "mq:DeleteBroker",
+        `arn:aws:mq:${MAIN_REGION}:${ACCOUNT}:broker:activemq-a:b-1`,
+        MAIN_REGION
+      ],
+      ["s3:DeleteBucket", bucket("999999999999", MAIN_REGION!), MAIN_REGION],
+      ["s3:DeleteBucket", bucket(ACCOUNT!, "us-west-2"), "us-west-2"],
+      ["s3:DeleteBucket", "arn:aws:s3:::cloud-e2e-state", MAIN_REGION],
+      ["s3:PutObject", `${bucket(ACCOUNT!, MAIN_REGION!)}/key`, MAIN_REGION],
+      ["s3:PutBucketPolicy", bucket(ACCOUNT!, MAIN_REGION!), MAIN_REGION]
+    ] as const)
+      expect({
+        action,
+        resource,
+        decision: decide(action, resource, region!)
+      }).toEqual({
+        action,
+        resource,
+        decision: "implicitDeny"
+      });
+  });
+
+  it("keeps the rendered policies within IAM's size limits", async () => {
+    // IAM counts a policy's characters without whitespace: an inline role
+    // policy may have 10,240, and a managed policy 6,144.
+    const size = async (file: string) =>
+      JSON.stringify(await rendered(file)).length;
+    expect(await size("test-role-policy.json")).toBeLessThanOrEqual(10_240);
+    expect(await size("deploy-role-boundary.json")).toBeLessThanOrEqual(6_144);
+  });
+
   it("lets the test role make every AWS call the sweep and its check make", async () => {
     const s = createCleanupScenario();
-    await addAwsEnvironment(s, "radtest-aws-aaaa11112222", { deployed: true });
+    await addAwsEnvironment(s, "radtest-aws-aaaa11112222", {
+      deployed: true,
+      bucketObjects: 2
+    });
     await addAwsEnvironment(s, "radtest-aws-bbbb33334444", {
       cluster: "second"
     });
@@ -722,7 +1198,16 @@ describe("build/cloud-e2e/aws", () => {
       vpcId: MAIN_VPC,
       tags: recipeTags("radtest-aws-aaaa11112222")
     });
+    s.aws.rds.addClusterSnapshot({
+      id: docdbFinalSnapshot("mongo-aaaa111122220"),
+      region: VALUES.MAIN_REGION!,
+      vpcId: MAIN_VPC,
+      tags: recipeTags("radtest-aws-aaaa11112222")
+    });
     addOrphanedAppRole(s, "radtest-aws-cccc55556666");
+    const brokers = new Map(
+      [...s.aws.mq.brokers.values()].map((item) => [item.id, item.name])
+    );
     const roleArns = new Map(
       [...s.aws.roles.values()].map((role) => [role.RoleName, role.Arn])
     );
@@ -739,11 +1224,38 @@ describe("build/cloud-e2e/aws", () => {
     const policy = await rendered("test-role-policy.json");
     const requests = s.outside.calls
       .filter((call) => call.service === "aws" && call.command !== "--version")
-      .map((call) => cliRequest(call.args, { roles: roleArns, policyTags }));
+      .flatMap((call) =>
+        cliRequests(call.args, { roles: roleArns, policyTags, brokers })
+      );
     expect(requests.map((item) => item.action)).toEqual(
       expect.arrayContaining([
         "rds:deletedbinstance",
         "rds:deletedbsnapshot",
+        "rds:describedbclusters",
+        "rds:describedbclustersnapshots",
+        "rds:deletedbcluster",
+        "rds:deletedbsubnetgroup",
+        "rds:deletedbclustersnapshot",
+        "elasticache:describeserverlesscaches",
+        "elasticache:listtagsforresource",
+        "elasticache:deleteserverlesscache",
+        "es:listdomainnames",
+        "es:describedomains",
+        "es:describedomain",
+        "es:listtags",
+        "es:deletedomain",
+        "mq:listbrokers",
+        "mq:describebroker",
+        "mq:deletebroker",
+        "s3:listallmybuckets",
+        "s3:getbuckettagging",
+        "s3:listbucketmultipartuploads",
+        "s3:abortmultipartupload",
+        "s3:listbucketversions",
+        "s3:deleteobject",
+        "s3:deleteobjectversion",
+        "s3:deletebucket",
+        "s3:listbucket",
         "eks:updatenodegroupconfig",
         "eks:deleteaccessentry",
         "iam:updateassumerolepolicy",
@@ -925,7 +1437,7 @@ describe("build/cloud-e2e/aws", () => {
         "rds:deletedbsnapshot"
       ])
     );
-    const requests = world.calls.map((args) => cliRequest(args));
+    const requests = world.calls.flatMap((args) => cliRequests(args));
     expect(
       requests.find((item) => item.action === "iam:simulateprincipalpolicy")
     ).toMatchObject({
@@ -986,6 +1498,82 @@ describe("build/cloud-e2e/aws", () => {
       ).toBe(decision);
     }
   );
+
+  it("allows the deploy role what Cloud Control needs for the aws-eks recipes' services, only in the test regions", async () => {
+    const boundary = await rendered("deploy-role-boundary.json");
+    const decide = (
+      action: string,
+      resource: string,
+      region: string,
+      context: Record<string, string> = {}
+    ) =>
+      evaluateIam(
+        {
+          action,
+          resource,
+          context: { "aws:RequestedRegion": region, ...context }
+        },
+        deployRoleIdentity(),
+        boundary
+      );
+    const requests = (region: string) =>
+      Object.entries(RECIPE_SERVICE_HANDLER_PERMISSIONS).flatMap(
+        ([type, actions]) =>
+          actions.map((action) => ({
+            type,
+            action,
+            resource:
+              action.startsWith("s3:") ?
+                `arn:aws:s3:::objectstorage-abcdefghijklm-${VALUES.ACCOUNT}-${region}-an`
+              : "*",
+            context:
+              action.startsWith("kms:") ?
+                {
+                  "kms:ViaService": `${type === "AWS::AmazonMQ::Broker" ? "mq" : "elasticache"}.${region}.amazonaws.com`
+                }
+              : ({} as Record<string, string>)
+          }))
+      );
+    for (const [region] of CLUSTERS)
+      for (const request of requests(region))
+        expect({
+          ...request,
+          decision: decide(
+            request.action,
+            request.resource,
+            region,
+            request.context
+          )
+        }).toEqual({ ...request, decision: "allowed" });
+    for (const request of requests("us-west-2"))
+      expect(
+        decide(request.action, request.resource, "us-west-2", request.context)
+      ).not.toBe("allowed");
+    // A bucket the recipe didn't name, or in another account.
+    for (const resource of [
+      "arn:aws:s3:::cloud-e2e-state",
+      `arn:aws:s3:::objectstorage-abcdefghijklm-999999999999-${VALUES.MAIN_REGION}-an`
+    ])
+      expect(decide("s3:DeleteBucket", resource, VALUES.MAIN_REGION!)).toBe(
+        "implicitDeny"
+      );
+    // The services' linked roles must already exist: the boundary denies
+    // creating them.
+    for (const service of [
+      "elasticache.amazonaws.com",
+      "opensearchservice.amazonaws.com",
+      "mq.amazonaws.com",
+      "rds.amazonaws.com"
+    ])
+      expect(
+        decide(
+          "iam:CreateServiceLinkedRole",
+          `${IAM}role/aws-service-role/${service}/AWSServiceRole`,
+          GLOBAL,
+          { "iam:AWSServiceName": service }
+        )
+      ).toBe("explicitDeny");
+  });
 
   it("limits the deploy role's recipe services to the two test regions", async () => {
     const boundary = await rendered("deploy-role-boundary.json");
