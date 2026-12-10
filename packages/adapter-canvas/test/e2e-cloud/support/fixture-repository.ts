@@ -40,12 +40,16 @@ export const FIXTURE_AWS_BASELINE_SHA =
 export const FIXTURE_AWS_BASELINES_BRANCH = "baselines/aws";
 /**
  * The AWS recipe stage's baseline: the AWS baseline plus every other aws-eks
- * recipe service and a container connected to them. All zeros until the
- * commit is pushed to the fixture's `baselines/aws-recipes` branch; a run of
- * the recipe stage refuses to start until then.
+ * recipe service and a container connected to them, compiled against the
+ * Radius edge types.
  */
 export const FIXTURE_AWS_RECIPES_BASELINE_SHA =
-  "0000000000000000000000000000000000000000";
+  "e6e4232346513419b013f665d6a838b2e93ebd3d";
+/**
+ * Keeps the AWS recipes baseline reachable, as `baselines/aws` does the AWS
+ * baseline.
+ */
+export const FIXTURE_AWS_RECIPES_BASELINES_BRANCH = "baselines/aws-recipes";
 /**
  * The Kubernetes Secrets the AWS baseline's `Radius.Security/secrets`
  * resources render: the client's database password and the late write.

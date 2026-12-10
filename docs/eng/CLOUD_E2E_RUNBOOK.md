@@ -265,14 +265,14 @@ The cloud workflow pins remote templates and actions to its own source commit, s
 
 A local run uses your own Azure subscription and your own copy of the fixture repository. Never point it at `radius-project/ai-extensions-fixture`: a local run and a CI run on one repository would share the product's app registration and delete each other's state.
 
-1. Copy the fixture. Create a private repository, keep GitHub Actions enabled on it, and push the shared fixture's `main` and `baselines/aws` branches to it. The copy then has the pinned commits under the same SHAs:
+1. Copy the fixture. Create a private repository, keep GitHub Actions enabled on it, and push the shared fixture's `main`, `baselines/aws`, and `baselines/aws-recipes` branches to it. The copy then has the pinned commits under the same SHAs:
 
    ```bash
    gh repo create <you>/ai-extensions-fixture --private
    git clone https://github.com/radius-project/ai-extensions-fixture.git
    cd ai-extensions-fixture
-   git fetch origin baselines/aws:baselines/aws
-   git push https://github.com/<you>/ai-extensions-fixture.git main baselines/aws
+   git fetch origin baselines/aws:baselines/aws baselines/aws-recipes:baselines/aws-recipes
+   git push https://github.com/<you>/ai-extensions-fixture.git main baselines/aws baselines/aws-recipes
    ```
 
 2. Sign in with your own GitHub CLI session. Then add the scopes a fresh login doesn't have: `workflow` to commit the generated workflows, and the package scopes to push, check, and remove the state package:
@@ -363,7 +363,7 @@ The workflow reads these repository Actions variables:
 | `AIEXT_CLOUD_E2E_FOREIGN_APP_NAME`   | Not set                                | Optional. Names the seeded foreign app            |
 | `AIEXT_CLOUD_E2E_ORPHAN_APP_NAME`    | Not set                                | Optional. Names the seeded orphan app             |
 
-The fixture repository is pinned by [`FIXTURE_BASELINE_SHA`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts). The AWS baseline is pinned next to it, and the fixture's `baselines/aws` branch keeps it reachable, along with the commits for the failed-deploy stage that is on hold until #1301. A run starts only when the fixture branch is at either baseline, and moves it to its own baseline after the rest of the clean-slate check passes. If the fixture repository doesn't have the pinned commit, the run stops right after cloning, before it changes anything, and names the branch to push it to: `main` for the Azure baseline, `baselines/aws` for the AWS one. Cleanup resets the branch to the Azure baseline. CI requires both cluster variables, verifies the cluster through `az aks show`, and fails before the product journey if either value is absent, malformed, inaccessible, in a different location, not fully provisioned, or stopped. Local runs may omit both variables to provision disposable infrastructure in the developer's own subscription.
+The fixture repository is pinned by [`FIXTURE_BASELINE_SHA`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts). The AWS baseline is pinned next to it, and the fixture's `baselines/aws` branch keeps it reachable, along with the commits for the failed-deploy stage that is on hold until #1301. The AWS recipe stage's baseline is pinned there too, and the fixture's `baselines/aws-recipes` branch keeps it reachable. A run starts only when the fixture branch is at one of the pinned baselines, and moves it to its own baseline after the rest of the clean-slate check passes. If the fixture repository doesn't have the pinned commit, the run stops right after cloning, before it changes anything, and names the branch to push it to: `main` for the Azure baseline, `baselines/aws` for the AWS one, and `baselines/aws-recipes` for the AWS recipes one. Cleanup resets the branch to the Azure baseline. CI requires both cluster variables, verifies the cluster through `az aks show`, and fails before the product journey if either value is absent, malformed, inaccessible, in a different location, not fully provisioned, or stopped. Local runs may omit both variables to provision disposable infrastructure in the developer's own subscription.
 
 ### AWS configuration
 

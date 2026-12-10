@@ -24,6 +24,7 @@ import {
 } from "./support/cloud-command-port.js";
 import {
   describeUnprovisionedFixtureRepository,
+  FIXTURE_AWS_RECIPES_BASELINE_SHA,
   FIXTURE_RADIUS_DIRECTORY,
   isFixtureRepositoryProvisioned
 } from "./support/fixture-repository.js";
@@ -36,10 +37,15 @@ const ENABLED =
 // call reads the token.
 const cloudRun = prepareCloudRun(runGhSync);
 const FIXTURE = cloudRun.fixture;
-const PINNED_COMMITS = [
+// A developer's copy serves every AWS profile from its own AWS baseline, so
+// only the shared fixture has a recipes baseline to check.
+const PINNED_COMMITS: ReadonlyArray<readonly [string, string]> = [
   ["Azure baseline", FIXTURE.baselineSha],
-  ["AWS baseline", FIXTURE.awsBaselineSha]
-] as const;
+  ["AWS baseline", FIXTURE.awsBaselineSha],
+  ...(FIXTURE.overridden ?
+    []
+  : [["AWS recipes baseline", FIXTURE_AWS_RECIPES_BASELINE_SHA] as const])
+];
 
 async function listBaselineFiles(
   commands: CloudCommandPort,

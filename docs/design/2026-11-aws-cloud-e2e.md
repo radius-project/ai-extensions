@@ -64,12 +64,12 @@ The AWS app gets its own baseline commit in that repository, with a `.radius/` d
 
 Each database's password is a fixed test value in the private fixture model, with its own secure parameter. The instances are private to the cluster's VPC and live for less than an hour.
 
-The AWS baseline is pinned in `fixture-repository.ts` next to `FIXTURE_BASELINE_SHA`, so a change to it shows up in a code review. A branch, `baselines/aws`, keeps it reachable, because cleanup force-resets `main` and would otherwise leave it unreferenced. The branch also keeps the commits for a failed deploy, whose stage is on hold (see below).
+The AWS baseline is pinned in `fixture-repository.ts` next to `FIXTURE_BASELINE_SHA`, so a change to it shows up in a code review. A branch, `baselines/aws`, keeps it reachable, because cleanup force-resets `main` and would otherwise leave it unreferenced. The branch also keeps the commits for a failed deploy, whose stage is on hold (see below). The recipe stage's baseline is pinned the same way, and `baselines/aws-recipes` keeps it reachable.
 
-Today a run requires `main` to be at the Azure baseline before it starts. With two baselines, a run starts in this order:
+Today a run requires `main` to be at the Azure baseline before it starts. With more than one baseline, a run starts in this order:
 
 1. Takes the fixture's lease, as today.
-2. Checks `main` and everything else the clean-slate check covers. `main` is clean at either pinned baseline; anything else fails the run and leaves `main` as it is, so the dirty state and any workflows a retry needs stay in place.
+2. Checks `main` and everything else the clean-slate check covers. `main` is clean at any pinned baseline; anything else fails the run and leaves `main` as it is, so the dirty state and any workflows a retry needs stay in place.
 3. Only then moves `main` to its own baseline.
 
 Its teardown leaves `main` at its own baseline. Cleanup resets a dirty `main` to the Azure baseline, so its reset doesn't depend on which cloud runs next.

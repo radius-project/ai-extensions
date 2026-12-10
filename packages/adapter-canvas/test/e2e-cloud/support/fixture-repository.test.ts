@@ -37,10 +37,14 @@ import {
 } from "./fixture-repository.js";
 
 describe("pinned baseline constants", () => {
-  it("pins two different 40-character commits", () => {
-    const pins = [FIXTURE_BASELINE_SHA, FIXTURE_AWS_BASELINE_SHA];
+  it("pins three different 40-character commits", () => {
+    const pins = [
+      FIXTURE_BASELINE_SHA,
+      FIXTURE_AWS_BASELINE_SHA,
+      FIXTURE_AWS_RECIPES_BASELINE_SHA
+    ];
     for (const sha of pins) expect(sha).toMatch(/^[0-9a-f]{40}$/);
-    expect(new Set(pins).size).toBe(2);
+    expect(new Set(pins).size).toBe(3);
   });
 
   it("selects the pinned commits in the shared repository by default", () => {
@@ -388,9 +392,14 @@ describe("selectAwsBaselineSha", () => {
     overridden: true
   };
 
-  it("lands the recipes baseline unpinned", () => {
-    expect(FIXTURE_AWS_RECIPES_BASELINE_SHA).toBe(UNSET);
-  });
+  it.each(["recipes", "s3-case"] as const)(
+    "resets the %s profile to the pinned recipes baseline by default",
+    (profile) => {
+      expect(selectAwsBaselineSha(PINNED_FIXTURE, profile)).toBe(
+        FIXTURE_AWS_RECIPES_BASELINE_SHA
+      );
+    }
+  );
 
   it("resets the baseline profile to the AWS baseline", () => {
     expect(selectAwsBaselineSha(PINNED_FIXTURE, "baseline", RECIPES)).toBe(
@@ -410,7 +419,9 @@ describe("selectAwsBaselineSha", () => {
   it.each(["recipes", "s3-case"] as const)(
     "refuses the %s profile while the recipes baseline is all zeros",
     (profile) => {
-      expect(() => selectAwsBaselineSha(PINNED_FIXTURE, profile)).toThrow(
+      expect(() =>
+        selectAwsBaselineSha(PINNED_FIXTURE, profile, UNSET)
+      ).toThrow(
         `The AWS recipes baseline isn't pinned yet: FIXTURE_AWS_RECIPES_BASELINE_SHA in test/e2e-cloud/support/fixture-repository.ts is all zeros, so the ${profile} profile can't run.`
       );
     }
@@ -430,8 +441,18 @@ describe("otherFixtureBaselines", () => {
   const RECIPES = "C".repeat(40);
 
   it("leaves out an unpinned recipes baseline", () => {
+    expect(
+      otherFixtureBaselines(
+        PINNED_FIXTURE,
+        FIXTURE_BASELINE_SHA,
+        "0".repeat(40)
+      )
+    ).toEqual([FIXTURE_AWS_BASELINE_SHA]);
+  });
+
+  it("accepts the pinned recipes baseline by default", () => {
     expect(otherFixtureBaselines(PINNED_FIXTURE, FIXTURE_BASELINE_SHA)).toEqual(
-      [FIXTURE_AWS_BASELINE_SHA]
+      [FIXTURE_AWS_BASELINE_SHA, FIXTURE_AWS_RECIPES_BASELINE_SHA]
     );
   });
 
