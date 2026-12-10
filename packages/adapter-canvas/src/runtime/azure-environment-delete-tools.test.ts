@@ -83,7 +83,7 @@ it("looks up only the identity verified by authorization", async () => {
   const lookup = vi.fn(
     (): ReturnType<
       ReturnType<typeof createDeploymentMutationClaims>["lookupAzureDelete"]
-    > => ({ kind: "unavailable" })
+    > => ({ kind: "unavailable", reason: "storage-busy" })
   );
   const handlers = createAzureEnvironmentDeleteHandlers({
     authorize: async () => target,

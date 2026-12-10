@@ -4,7 +4,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import {
   createDeploymentMutationClaims,
   type AzureDeleteEvent,
@@ -582,6 +582,139 @@ it.each([
   } finally {
     db.close();
   }
+});
+
+it("keeps its snapshot across a settlement committed by another connection", () => {
+  const { directory, first, second } = fixture();
+  acquired(first.reserveAzureDelete(reservation)).discardUnsent();
+  const file = readdirSync(directory).find((entry) =>
+    entry.endsWith(".sqlite")
+  );
+  if (!file) throw new Error("Missing database");
+  const db = new DatabaseSync(join(directory, file));
+  try {
+    expect(db.prepare("PRAGMA journal_mode = WAL").get()).toEqual({
+      journal_mode: "wal"
+    });
+  } finally {
+    db.close();
+  }
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  const prepare = DatabaseSync.prototype.prepare;
+  const seam = vi.spyOn(DatabaseSync.prototype, "prepare");
+  let settlement: "not reached" | "committed" = "not reached";
+  let settlementError: unknown;
+  try {
+    owner.record(possibleSend);
+    seam.mockImplementation(function (this: DatabaseSync, sql: string) {
+      if (
+        sql.startsWith("SELECT token, intent, receipt FROM deployment_claims")
+      ) {
+        seam.mockRestore();
+        try {
+          owner.settleNonexecution(sendRejection);
+          settlement = "committed";
+        } catch (error) {
+          settlementError = error;
+          throw error;
+        }
+      }
+      return prepare.call(this, sql);
+    });
+    const observed = second.lookupAzureDelete(reservation);
+    expect(settlementError).toBeUndefined();
+    expect(settlement).toBe("committed");
+    expect(observed).toEqual({
+      kind: "active",
+      phase: "send-unconfirmed"
+    });
+    expect(second.lookupAzureDelete(reservation)).toEqual({
+      kind: "settled-nonexecution"
+    });
+  } finally {
+    seam.mockRestore();
+    owner.close();
+  }
+});
+
+it.each([
+  "legacy receipt",
+  "legacy receipt without an archive",
+  "duplicate Azure claim"
+] as const)(
+  "refuses status with a corrupt %s without changing storage",
+  (corruption) => {
+    const { directory, first, second } = fixture();
+    if (corruption !== "legacy receipt without an archive") {
+      const owner = acquired(first.reserveAzureDelete(reservation));
+      try {
+        owner.record(possibleSend);
+        owner.settleNonexecution(sendRejection);
+      } finally {
+        owner.close();
+      }
+    } else {
+      acquired(first.reserveAzureDelete(reservation)).discardUnsent();
+    }
+    const replacement = { ...reservation, operationId: "replacement" };
+    if (corruption !== "duplicate Azure claim") {
+      const prepared = first.prepareDelete(target);
+      if (!prepared) throw new Error("Missing application owner");
+      try {
+        prepared.recordSend(intent);
+      } finally {
+        prepared.close();
+      }
+    } else {
+      acquired(first.reserveAzureDelete(replacement)).close();
+    }
+    const file = readdirSync(directory).find((entry) =>
+      entry.endsWith(".sqlite")
+    );
+    if (!file) throw new Error("Missing database");
+    const db = new DatabaseSync(join(directory, file));
+    try {
+      if (corruption !== "duplicate Azure claim") {
+        db.exec("UPDATE deployment_claims SET receipt = -1");
+      } else {
+        db.prepare(
+          "UPDATE deployment_claims SET intent = json_set(intent, '$.reservation.operationId', ?)"
+        ).run(reservation.operationId);
+      }
+      const active = db.prepare("SELECT * FROM deployment_claims");
+      const archive = db.prepare("SELECT * FROM azure_delete_completion");
+      const before = [active.all(), archive.all()];
+      expect(second.lookupAzureDelete(reservation)).toEqual({
+        kind: "unavailable"
+      });
+      expect([active.all(), archive.all()]).toEqual(before);
+    } finally {
+      db.close();
+    }
+  }
+);
+
+it("reports a bounded storage contention diagnostic without clearing the claim", () => {
+  const { directory, first, second } = fixture();
+  acquired(first.reserveAzureDelete(reservation)).close();
+  const file = readdirSync(directory).find((entry) =>
+    entry.endsWith(".sqlite")
+  );
+  if (!file) throw new Error("Missing database");
+  const db = new DatabaseSync(join(directory, file));
+  try {
+    db.exec("BEGIN EXCLUSIVE");
+    expect(second.lookupAzureDelete(reservation)).toEqual({
+      kind: "unavailable",
+      reason: "storage-busy"
+    });
+  } finally {
+    db.close();
+  }
+  expect(second.lookupAzureDelete(reservation)).toEqual({
+    kind: "active",
+    phase: "reserved"
+  });
 });
 
 it("reports active claim conflicts before checking a consumed operation ID", () => {

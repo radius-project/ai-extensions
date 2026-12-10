@@ -43,6 +43,8 @@ export function createAzureEnvironmentDeleteHandlers(
         result.kind === "application-delete-claim"
       )
         return { kind: "not-found" } as const;
+      if (result.kind === "unavailable")
+        return { kind: "unavailable" } as const;
       return result;
     }
   };

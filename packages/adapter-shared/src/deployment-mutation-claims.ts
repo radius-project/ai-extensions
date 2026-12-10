@@ -97,7 +97,7 @@ type AzureDeleteStatus =
     }
   | { kind: "completed" | "settled-nonexecution" }
   | { kind: "not-found" | "different-operation" | "application-delete-claim" }
-  | { kind: "unavailable" };
+  | { kind: "unavailable"; reason?: "storage-busy" };
 
 interface AzureDeleteOwner {
   record(event: AzureDeleteEvent): void;
@@ -781,7 +781,8 @@ export function createDeploymentMutationClaims(
           if (active) {
             if (
               typeof active.token !== "string" ||
-              typeof active.intent !== "string"
+              typeof active.intent !== "string" ||
+              (active.receipt !== null && !isId(active.receipt))
             )
               return { kind: "unavailable" };
             if (active.token.startsWith(azureGenerationPrefix)) {
@@ -837,8 +838,10 @@ export function createDeploymentMutationClaims(
         } finally {
           db.close();
         }
-      } catch {
-        return { kind: "unavailable" };
+      } catch (error) {
+        return isBusy(error) ?
+            { kind: "unavailable", reason: "storage-busy" }
+          : { kind: "unavailable" };
       }
     },
     prepareDelete(target) {
