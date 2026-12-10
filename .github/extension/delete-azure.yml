@@ -39,7 +39,7 @@ on:
         type: string
         required: false
       force:
-        description: 'Force the delete even if resources are stuck in a non-terminal state (may orphan external resources)'
+        description: 'Force the delete past a resource stuck in a non-terminal state or a failed recipe deployment Radius cannot inventory (may orphan external resources)'
         type: boolean
         required: false
         default: false

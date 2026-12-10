@@ -4,7 +4,7 @@ import { clearGraphProgress, createGraphProgress } from "../graph/progress.js";
 import {
   githubRepositoryUrl,
   parseGraphResources
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import {
   isRecord,
@@ -26,7 +26,7 @@ import type { BrowserTeardown, ScopeTimer } from "../lifecycle.js";
 import type {
   GraphOptions,
   GraphResource
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import type { GraphController } from "../graph/surface.js";
 import type { AbortHandle, BrowserContext } from "../ports.js";
 import { readPageState } from "./state.js";

@@ -4,6 +4,7 @@ import {
   isAwsRegion,
   isAwsRoleName,
   isAwsSetupNetworkInput,
+  isEksClusterName,
   parseAwsRoleArn
 } from "@radius-project/core";
 import type {
@@ -114,7 +115,8 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
     } else if (
       !isAwsAccountId(String(data.accountId || "")) ||
       !isAwsRegion(String(data.region || "")) ||
-      !String(data.cluster || "").trim() ||
+      typeof data.cluster !== "string" ||
+      !isEksClusterName(data.cluster) ||
       !String(data.vpcId || "").trim() ||
       !String(data.subnetIds || "").trim() ||
       (!isAwsRoleName(String(data.roleName || "")) &&

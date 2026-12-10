@@ -1,4 +1,3 @@
-import { isAbsolute, join } from "node:path";
 import { redactCredentials } from "@radius-project/core";
 import { appModelTargetKey } from "../app-model-authoring-failure.js";
 import type { CanvasState } from "../shared.js";
@@ -8,30 +7,16 @@ import {
   type AuthoringEvents
 } from "./model-authoring-owner.js";
 import { errorMessage } from "./util.js";
+import {
+  beginManagedModel,
+  readCanvasAuthoringBootstrap
+} from "./managed-model-validator.js";
 import type {
   CommittedModelIdentity,
   ObservedModelFile
 } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 
-export function readCanvasAuthoringBootstrap(skillHandoff: string) {
-  const handoff: unknown = JSON.parse(skillHandoff);
-  if (typeof handoff !== "object" || !handoff) {
-    throw new Error("The Radius authoring skill did not provide a bootstrap.");
-  }
-  const node = Reflect.get(handoff, "nodeCommand");
-  const skillBase = Reflect.get(handoff, "skillBase");
-  return {
-    handoff,
-    node:
-      node === null ? null
-      : typeof node === "string" && isAbsolute(node) ? node
-      : undefined,
-    skillBase:
-      typeof skillBase === "string" && isAbsolute(skillBase) ?
-        skillBase
-      : undefined
-  };
-}
+export { readCanvasAuthoringBootstrap } from "./managed-model-validator.js";
 
 export function createCanvasModelAuthoring(
   deps: Pick<
@@ -130,19 +115,21 @@ export function createCanvasModelAuthoring(
         state.workspacePath === workspace &&
         selectionIsCurrent() &&
         state.appModelAttemptTokens?.[key] === token;
-      const { handoff, node, skillBase } =
-        readCanvasAuthoringBootstrap(skillHandoff);
+      const bootstrap = readCanvasAuthoringBootstrap(skillHandoff);
       // The packaged bootstrap carries a specific stop instruction for this case.
-      if (node === null) {
+      if (bootstrap.node === null) {
         settled?.(false);
         return skillHandoff;
       }
-      if (!active || !workspace || !revision || !node || !skillBase) {
+      if (!active || !workspace || !revision) {
         throw new Error(
           "Cannot establish the managed Radius authoring source or validator."
         );
       }
-      const stagingDir = owner.begin(
+      const stagingDir = beginManagedModel(
+        owner,
+        bootstrap,
+        (...args) => deps.process.runValidator(...args),
         token,
         {
           repo: state.workspaceRepo || repo,
@@ -151,35 +138,6 @@ export function createCanvasModelAuthoring(
           sourceRevision: revision
         },
         current,
-        async (appFile, signal) => {
-          try {
-            await deps.process.runValidator(
-              node,
-              [
-                join(skillBase, "scripts", "validate-bicep.mjs"),
-                appFile,
-                "--require-staged"
-              ],
-              {
-                cwd: workspace,
-                timeout: 120_000,
-                signal,
-                label: "Radius model validator"
-              }
-            );
-          } catch (error) {
-            const stderr =
-              error instanceof Error ? Reflect.get(error, "stderr") : undefined;
-            const diagnostic =
-              typeof stderr === "string" && stderr.trim() ?
-                stderr.trim()
-              : errorMessage(error);
-            throw new Error(
-              `Radius model validation failed: ${redactCredentials(diagnostic).slice(0, 4000)}`,
-              { cause: error }
-            );
-          }
-        },
         (promoted, identity) => {
           active.delete(token);
           if (identity) settled?.(promoted, identity);
@@ -191,7 +149,7 @@ export function createCanvasModelAuthoring(
       );
       active.add(token);
       return JSON.stringify({
-        ...handoff,
+        ...bootstrap.handoff,
         repoPath: workspace,
         managedAuthoring: { requestToken: token, stagingDir }
       });

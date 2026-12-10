@@ -817,7 +817,10 @@ function trackDeletions(): {
   };
 }
 
-function delayedDeleteWorkflow(outcome: "success" | "failure" | "missing") {
+function delayedDeleteWorkflow(
+  outcome: "success" | "failure" | "missing",
+  deleteResult?: string
+) {
   let clock = 0;
   let lookups = 0;
   let correlation = "";
@@ -868,6 +871,20 @@ function delayedDeleteWorkflow(outcome: "success" | "failure" | "missing") {
     processEnv: {},
     findWorkflowRun: findRun,
     getRunDetail: readRun,
+    listWorkflowArtifacts: async (_repo, runId) =>
+      deleteResult === undefined ?
+        []
+      : [
+          {
+            id: 8,
+            name: "rad-delete-result",
+            workflow_run: { id: Number(runId) }
+          }
+        ],
+    downloadWorkflowArtifact: async () =>
+      deleteResult === undefined ? null : (
+        { "rad-delete-result.json": deleteResult }
+      ),
     sleep: async (milliseconds) => {
       clock += milliseconds;
     },
@@ -886,10 +903,25 @@ describe("the async delete route through its background runner", () => {
       args[1] === `/repos/${REPO}` ? "42" : variables
     );
 
-  it.each(["failure", "missing"] as const)(
-    "keeps credentials and the environment when delayed workflow discovery ends in %s",
-    async (outcome) => {
-      const workflow = delayedDeleteWorkflow(outcome);
+  const unrecoverable =
+    "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+  it.each([
+    ["failure", undefined, 'finished with conclusion "failure"'],
+    ["missing", undefined, "its run could not be found"],
+    [
+      "failure",
+      JSON.stringify({
+        resourceType: "environment",
+        name: "dev",
+        outcome: "failed",
+        output: `Code: RecipeCleanupInventoryUnavailable\ncannot confirm which resources failed deployment "${unrecoverable}" of recipe "default" created, so they may still exist.`
+      }),
+      `These recipe deployments are affected: ${unrecoverable}.`
+    ]
+  ] as const)(
+    "keeps credentials and the environment when delayed workflow discovery ends in %s (%#)",
+    async (outcome, deleteResult, message) => {
+      const workflow = delayedDeleteWorkflow(outcome, deleteResult);
       const unexpectedCleanup = vi.fn(async () => {
         throw new Error("cleanup must not run before confirmed deletion");
       });
@@ -941,7 +973,10 @@ describe("the async delete route through its background runner", () => {
 
       expect(operation).toMatchObject({
         state: "failed_partial",
-        failure: { code: "radius-env-delete-failed" }
+        failure: {
+          code: "radius-env-delete-failed",
+          message: expect.stringContaining(message)
+        }
       });
       expect(unexpectedCleanup).not.toHaveBeenCalled();
       expect(workflow.dispatch).toHaveBeenCalledTimes(1);

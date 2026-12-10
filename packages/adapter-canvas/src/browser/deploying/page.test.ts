@@ -31,7 +31,11 @@ import {
   ENVIRONMENTS_PATH,
   WORKTREE_SHA
 } from "../repositories.js";
-import { DELETE_CONFLICT_PATH, deleteConflictUrl } from "../force-delete.js";
+import {
+  DELETE_CONFLICT_PATH,
+  FORCED_DELETE_RESULT_PATH,
+  deleteConflictUrl
+} from "../force-delete.js";
 import {
   DELETE_DEPLOYMENT_PATH,
   DELETE_POLL_MAX_MS,
@@ -1684,7 +1688,130 @@ describe("delete flow", () => {
       await flushPromises();
       const done = inlineMessage(page.inlineStatus);
       expect(done).toContain("successfully deleted");
-      expect(done).toContain("orphaned external resources");
+      expect(done).toContain("may remain in your cloud provider");
+    });
+
+    describe("when Radius can't inventory a failed recipe deployment", () => {
+      const deployment =
+        "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+      const forcedRun = "https://github.com/octo/app/actions/runs/77";
+      const resultUrl = `${FORCED_DELETE_RESULT_PATH}?repo=octo%2Fapp&application=app&runUrl=${encodeURIComponent(forcedRun)}&deleteLogin=${deleteLogin}`;
+
+      async function forceThroughInventoryConflict() {
+        const ready = await readyWithFailedRow();
+        const { page, button } = ready;
+        handleConflict(page, {
+          conflict: true,
+          resourceState: "",
+          cleanupInventoryUnavailable: true,
+          unrecoverableDeployments: [deployment, HOSTILE],
+          forced: false,
+          detail: ""
+        });
+        page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+          jsonResponse({ success: true, runUrl: forcedRun, forced: true })
+        );
+        button.dispatch("click");
+        await flushPromises();
+        return ready;
+      }
+
+      async function finishDelete(
+        page: Awaited<ReturnType<typeof readyWithFailedRow>>["page"]
+      ) {
+        page.browser.net.handle(
+          `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
+          () => jsonResponse({ deployments: [], deleteLogin })
+        );
+        page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
+        await flushPromises();
+      }
+
+      it("names the deployments in the force question as plain text", async () => {
+        const { page } = await forceThroughInventoryConflict();
+
+        expect(page.confirm["env-confirm-message"].textContent).toContain(
+          "Radius can't confirm which resources a failed recipe deployment created"
+        );
+        expect(page.confirm["env-confirm-usage-label"].textContent).toBe(
+          "Radius can't confirm what these recipe deployments created:"
+        );
+        const items = page.confirm["env-confirm-usage-list"].children;
+        expect(items.map((item) => item.textContent)).toEqual([
+          deployment,
+          HOSTILE
+        ]);
+        expect(items.every((item) => item.innerHTML === "")).toBe(true);
+      });
+
+      it("lists the deployments the forced delete skipped once it finishes", async () => {
+        const { page } = await forceThroughInventoryConflict();
+        page.browser.net.handle(resultUrl, () =>
+          jsonResponse({
+            read: true,
+            skippedDeployments: [deployment, HOSTILE],
+            skippedListIncomplete: false
+          })
+        );
+        page.confirm["env-confirm-ok"].dispatch("click");
+        await flushPromises();
+
+        await finishDelete(page);
+        const done = inlineMessage(page.inlineStatus);
+        expect(done).toContain("successfully deleted");
+        expect(done).toContain(
+          `Radius skipped, or may have skipped, cleanup for these failed recipe deployments, so resources they created may remain: ${deployment}, &lt;img`
+        );
+        expect(done).not.toContain(HOSTILE);
+        expect(done).toContain(`href="${forcedRun}"`);
+      });
+
+      it.each(["a newer message", "a dismissal"])(
+        "keeps %s when the skipped list arrives late",
+        async (replacement) => {
+          const { page, button } = await forceThroughInventoryConflict();
+          let answer: (response: HttpResponse) => void = () => {};
+          page.browser.net.handle(
+            resultUrl,
+            () =>
+              new Promise<HttpResponse>((resolve) => {
+                answer = resolve;
+              })
+          );
+          page.confirm["env-confirm-ok"].dispatch("click");
+          await flushPromises();
+          await finishDelete(page);
+          expect(inlineMessage(page.inlineStatus)).toContain(
+            "Checking which recipe deployments Radius skipped"
+          );
+
+          if (replacement === "a dismissal") {
+            page.inlineStatus.children
+              .find((child) => child.className === "rad-inline__close")
+              ?.dispatch("click");
+          } else {
+            // The deleted row is gone, so deleting it again reports an error.
+            button.dispatch("click");
+            await flushPromises();
+            expect(inlineMessage(page.inlineStatus)).toContain(
+              "could not be verified"
+            );
+          }
+          const display = page.inlineStatus.style.display;
+          const newer = inlineMessage(page.inlineStatus);
+
+          answer(
+            jsonResponse({
+              read: true,
+              skippedDeployments: [deployment],
+              skippedListIncomplete: false
+            })
+          );
+          await flushPromises();
+          expect(inlineMessage(page.inlineStatus)).toBe(newer);
+          expect(page.inlineStatus.style.display).toBe(display);
+        }
+      );
     });
 
     it("shows an unconfirmed delete warning without starting deletion polling", async () => {
@@ -4306,7 +4433,7 @@ describe("resuming a redirected forced delete", () => {
     await flushPromises();
     const done = inlineMessage(page.inlineStatus);
     expect(done).toContain("successfully deleted");
-    expect(done).toContain("orphaned external resources");
+    expect(done).toContain("may remain in your cloud provider");
     expect(done).toContain(
       'href="https://github.com/octo/app/actions/runs/42"'
     );

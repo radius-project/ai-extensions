@@ -45,6 +45,7 @@ describe("application delete preflight in the provider workflow", () => {
     "approved run queued",
     "approved run rerun",
     "valid force",
+    "valid cleanup inventory force",
     "expired artifact",
     "missing artifact",
     "duplicate artifact",
@@ -61,6 +62,7 @@ describe("application delete preflight in the provider workflow", () => {
     let statusReads = 0;
     const forced = [
       "valid force",
+      "valid cleanup inventory force",
       "expired artifact",
       "missing artifact",
       "duplicate artifact",
@@ -79,9 +81,10 @@ describe("application delete preflight in the provider workflow", () => {
           name: "todo",
           outcome: "failed",
           output:
-            scenario === "non-conflict proof" ? "Another failure" : (
-              'in progress state: "Updating"'
-            )
+            scenario === "non-conflict proof" ? "Another failure"
+            : scenario === "valid cleanup inventory force" ?
+              'Code: RecipeCleanupInventoryUnavailable\ncannot confirm which resources failed deployment "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1" of recipe "default" created'
+            : 'in progress state: "Updating"'
         })
       );
     const read = async (path: string) => {
@@ -199,7 +202,11 @@ describe("application delete preflight in the provider workflow", () => {
         return scenario === "changed bytes" ? `${source} ` : source;
       }
     );
-    if (scenario === "unchanged" || scenario === "valid force") {
+    if (
+      scenario === "unchanged" ||
+      scenario === "valid force" ||
+      scenario === "valid cleanup inventory force"
+    ) {
       await expect(result).resolves.toBeUndefined();
       expect(historyReads).toBe(2);
     } else {

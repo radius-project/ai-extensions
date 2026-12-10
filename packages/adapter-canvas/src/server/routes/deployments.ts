@@ -14,7 +14,9 @@ import {
 } from "@radius-project/core/inspection";
 import type {
   DeleteConflictProbe,
-  DeleteConflictRequest
+  DeleteConflictRequest,
+  ForcedDeleteResult,
+  ForcedDeleteResultRequest
 } from "../services/delete-conflict.js";
 import type { DeletedDeploymentIdentity } from "../services/deployed-view-state.js";
 import { redactGhCredentials } from "../../gh.js";
@@ -98,6 +100,9 @@ export interface DeploymentsDependencies {
       target: DeleteConflictRequest,
       admitted?: AdmittedApplicationDelete
     ): Promise<DeleteConflictProbe>;
+    readForcedResult(
+      target: ForcedDeleteResultRequest
+    ): Promise<ForcedDeleteResult>;
     execute(
       target: DeleteConflictRequest,
       identity: AdmittedApplicationDelete,
@@ -938,10 +943,19 @@ export async function handleApplicationDeleteRecovery(
   }
 }
 
-// Reports whether the last delete of an application failed with the stranded
-// non-terminal-state conflict, so the page can offer the force-delete
-// confirmation instead of the ordinary one. Read-only: it dispatches nothing
-// and is safe to call on every delete click.
+const NO_DELETE_CONFLICT = {
+  conflict: false,
+  resourceState: "",
+  cleanupInventoryUnavailable: false,
+  unrecoverableDeployments: [],
+  forced: false
+};
+
+// Reports whether the last delete of an application failed with a conflict
+// only force gets past (a resource stranded in a non-terminal state, or a
+// failed recipe deployment Radius can't inventory), so the page can offer the
+// force-delete confirmation instead of the ordinary one. Read-only: it
+// dispatches nothing and is safe to call on every delete click.
 export async function handleDeleteConflict(
   context: CanvasRequestContext,
   dependencies: DeploymentsDependencies
@@ -978,24 +992,71 @@ export async function handleDeleteConflict(
     // delete path in place.
     context.json(
       200,
-      {
-        conflict: false,
-        resourceState: "",
-        forced: false,
-        detail: errorMessage(error)
-      },
+      { ...NO_DELETE_CONFLICT, detail: errorMessage(error) },
       { "Cache-Control": "no-store" }
     );
     return;
   }
   context.json(
     200,
-    {
-      conflict: probe.state === "conflict",
-      resourceState: probe.state === "conflict" ? probe.resourceState : "",
-      forced: probe.state === "conflict" ? probe.forced : false,
-      detail: probe.state === "unknown" ? probe.detail : ""
-    },
+    probe.state === "conflict" ?
+      {
+        conflict: true,
+        resourceState: probe.resourceState,
+        cleanupInventoryUnavailable: probe.cleanupInventoryUnavailable,
+        unrecoverableDeployments: probe.unrecoverableDeployments,
+        forced: probe.forced,
+        detail: ""
+      }
+    : {
+        ...NO_DELETE_CONFLICT,
+        detail: probe.state === "unknown" ? probe.detail : ""
+      },
+    { "Cache-Control": "no-store" }
+  );
+}
+
+// Reports the recipe deployments a successful forced delete skipped, read from
+// that delete's own run, so the page can tell the user what to check by hand.
+// Read-only and informational: anything it can't read is reported as such.
+export async function handleForcedDeleteResult(
+  context: CanvasRequestContext,
+  dependencies: DeploymentsDependencies
+): Promise<void> {
+  const repo = context.url.searchParams.get("repo") || "";
+  const application = context.url.searchParams.get("application") || "";
+  const runUrl = context.url.searchParams.get("runUrl") || "";
+  if (!repo || !application || !runUrl || !dependencies.isValidRepoSlug(repo)) {
+    context.json(400, {
+      error: "A valid repo, application, and run URL are required."
+    });
+    return;
+  }
+  let result: ForcedDeleteResult;
+  try {
+    const login =
+      context.url.searchParams.get("deleteLogin") ||
+      (await dependencies.readDeleteLogin());
+    const selected = await dependencies.bindDelete(login);
+    result = await selected.readForcedResult({ repo, application, runUrl });
+  } catch (error) {
+    result = { state: "unknown", detail: errorMessage(error) };
+  }
+  context.json(
+    200,
+    result.state === "read" ?
+      {
+        read: true,
+        skippedDeployments: result.skippedDeployments,
+        skippedListIncomplete: result.skippedListIncomplete,
+        detail: ""
+      }
+    : {
+        read: false,
+        skippedDeployments: [],
+        skippedListIncomplete: false,
+        detail: result.detail
+      },
     { "Cache-Control": "no-store" }
   );
 }
@@ -1129,6 +1190,8 @@ export function createDeploymentsRoutes(
       handleCleanupDetails(context, dependencies),
     "GET /api/delete-conflict": (context) =>
       handleDeleteConflict(context, dependencies),
+    "GET /api/forced-delete-result": (context) =>
+      handleForcedDeleteResult(context, dependencies),
     "POST /api/deploy": (context) => handleDeploy(context, dependencies),
     "POST /api/deploy-reset": (context) =>
       handleDeployReset(context, dependencies),
