@@ -568,7 +568,8 @@ export async function deleteDeploymentThroughCanvas(
         now: () => Date.now(),
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
       },
-      { application, environment, timeoutMs: input.timeoutMs }
+      // A retry starts on the earlier delete's failed row.
+      { application, environment, timeoutMs: input.timeoutMs, runId }
     );
     requireDeploymentDeletion(
       deletion,

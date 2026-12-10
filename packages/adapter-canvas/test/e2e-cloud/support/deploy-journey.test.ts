@@ -847,6 +847,49 @@ describe("waitForDeploymentDeletion", () => {
     timeoutMs: 20 * 60_000
   };
 
+  it("keeps waiting on an earlier run's failed row until this run's own result shows", async () => {
+    const failedBy = (runId: string) => ({
+      deployments: [
+        {
+          ...row("delete-failed"),
+          runUrl: `https://github.com/owner/repo/actions/runs/${runId}`
+        }
+      ]
+    });
+    const retried = world([
+      failedBy("41"),
+      failedBy("41"),
+      { deployments: [] }
+    ]);
+    await expect(
+      waitForDeploymentDeletion(retried.port, { ...input, runId: "42" })
+    ).resolves.toEqual({ state: "deleted" });
+    expect(retried.reads).toHaveLength(4);
+
+    const failedAgain = world([failedBy("41"), failedBy("42")]);
+    await expect(
+      waitForDeploymentDeletion(failedAgain.port, { ...input, runId: "42" })
+    ).resolves.toEqual({
+      state: "failed",
+      status: "delete-failed",
+      runUrl: "https://github.com/owner/repo/actions/runs/42"
+    });
+
+    const stale = world([failedBy("41")]);
+    await expect(
+      waitForDeploymentDeletion(stale.port, { ...input, runId: "42" })
+    ).rejects.toThrow(
+      'The listing last reported status "delete-failed (from an earlier run, not 42)".'
+    );
+  });
+
+  it("settles on any failed row when it doesn't know the run", async () => {
+    const { port } = world([{ deployments: [row("delete-failed")] }]);
+    await expect(waitForDeploymentDeletion(port, input)).resolves.toMatchObject(
+      { state: "failed" }
+    );
+  });
+
   it("reads the listing at most 8 times in any minute of a 12-minute delete", async () => {
     const deleting = Array.from({ length: 48 }, () => ({
       deployments: [row("deleting")]

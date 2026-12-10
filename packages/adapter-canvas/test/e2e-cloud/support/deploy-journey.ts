@@ -486,6 +486,24 @@ export function classifyDeploymentDeletion(
   return { state: "deleting", status: presence.status };
 }
 
+/**
+ * A `delete-failed` row stays from an earlier delete until GitHub records
+ * the run of this one, so with `runId`, only a failure of that run settles
+ * the wait. Any other is still deleting.
+ */
+export function classifyDeleteRunDeletion(
+  deletion: DeploymentDeletion,
+  runId: string | undefined
+): DeploymentDeletion {
+  if (deletion.state !== "failed" || runId === undefined) return deletion;
+  return /\/actions\/runs\/(\d+)(?:\/|$)/.exec(deletion.runUrl)?.[1] === runId ?
+      deletion
+    : {
+        state: "deleting",
+        status: `${deletion.status} (from an earlier run, not ${runId})`
+      };
+}
+
 export function isDeploymentDeletionSettled(
   deletion: DeploymentDeletion
 ): boolean {
@@ -628,19 +646,24 @@ export async function waitForDeploymentDeletion(
     readonly environment: string;
     readonly timeoutMs: number;
     readonly intervalMs?: number;
+    // The delete's workflow run, when the row may show an earlier failure.
+    readonly runId?: string;
   }
 ): Promise<DeploymentDeletion> {
   const intervalMs = input.intervalMs ?? DELETION_POLL_INTERVAL_MS;
   const deadline = port.now() + input.timeoutMs;
   const read = async (fresh: boolean) =>
-    classifyDeploymentDeletion(
-      classifyDeploymentPresence(
-        readDeploymentRows(
-          await port.readListing(fresh, Math.max(1, deadline - port.now()))
-        ),
-        input.application,
-        input.environment
-      )
+    classifyDeleteRunDeletion(
+      classifyDeploymentDeletion(
+        classifyDeploymentPresence(
+          readDeploymentRows(
+            await port.readListing(fresh, Math.max(1, deadline - port.now()))
+          ),
+          input.application,
+          input.environment
+        )
+      ),
+      input.runId
     );
   let last: DeploymentDeletion | undefined;
   for (;;) {
