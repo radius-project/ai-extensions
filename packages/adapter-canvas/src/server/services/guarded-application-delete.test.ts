@@ -6,6 +6,7 @@ import {
   createApplicationDeleteRecovery,
   createDeploymentMutationClaims
 } from "@radius-project/adapter-shared";
+import { stripAwsDispatcherJob } from "@radius-project/core";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
 import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
@@ -663,5 +664,147 @@ describe("guarded application delete dispatch", () => {
       expect(writes).toEqual(["delete-azure.yml", dispatcher]);
       expect(sleep).toHaveBeenCalledExactlyOnceWith(3000);
     }
+  });
+});
+
+describe("guarded application delete with workflows committed before AWS", () => {
+  const awsPath = ".github/workflows/delete-aws.yml";
+  const packaged = {
+    [dispatcher]: `${workflows[dispatcher]}  aws:\n    uses: ./.github/workflows/delete-aws.yml\n`,
+    "delete-azure.yml": workflows["delete-azure.yml"],
+    "delete-aws.yml": "jobs:\n  delete:\n    steps: []\n"
+  };
+  // A protected default branch, or an immutable release, holding only the
+  // Azure workflows an earlier release committed.
+  function harness(provider: "azure" | "aws", release: boolean) {
+    const writes: string[] = [];
+    const post = vi.fn(async () => ({
+      code: 0,
+      stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+      stderr: ""
+    }));
+    const committed = (ref: string) =>
+      new Map<string, unknown>([
+        [
+          `/repos/${repo}/contents/${workflowPath}?ref=${ref}`,
+          encode(workflowPath, stripAwsDispatcherJob(packaged[dispatcher]))
+        ],
+        [
+          `/repos/${repo}/contents/${providerPath}?ref=${ref}`,
+          encode(providerPath, workflows["delete-azure.yml"])
+        ]
+      ]);
+    const reads = new Map<string, unknown>([
+      ...committed("main"),
+      ...committed(sha),
+      [`/repos/${repo}`, { id: 5, full_name: repo, default_branch: "main" }],
+      [
+        `/repos/${repo}/actions/runs/8`,
+        {
+          id: 8,
+          run_attempt: 1,
+          workflow_id: 21,
+          display_title: "Radius - Delete dev [radius:v1 app=todo] dep-test",
+          repository: { id: 5 },
+          event: "workflow_dispatch",
+          path: workflowPath,
+          head_sha: sha,
+          status: "in_progress"
+        }
+      ],
+      [
+        `/repos/${repo}/releases?per_page=100&page=1`,
+        release ? [{ tag_name: tag, draft: false, immutable: true }] : []
+      ],
+      [
+        `/repos/${repo}/git/ref/tags/${tag}`,
+        { ref: `refs/tags/${tag}`, object: { type: "commit", sha } }
+      ],
+      [
+        `/repos/${repo}/git/ref/heads/main`,
+        { object: { sha, type: "commit" } }
+      ],
+      [
+        `/repos/${repo}/actions/workflows/${dispatcher}`,
+        { id: 21, state: "active", path: workflowPath }
+      ],
+      [
+        `/repos/${repo}/contents/${workflowPath}`,
+        { type: "file", path: workflowPath }
+      ],
+      [
+        `/repos/${repo}/deployments?environment=dev&per_page=1`,
+        [{ id: 42, environment: "dev" }]
+      ]
+    ]);
+    const run: SelectedGhExecutor["run"] = async (args, options) => {
+      options?.beforeExecute?.();
+      const route = args.find((arg) => arg.startsWith("/repos/"));
+      if (args[1] === "/user")
+        return { code: 0, stdout: '{"id":17,"login":"octocat"}', stderr: "" };
+      if (args.includes("PUT")) {
+        writes.push(route ?? "");
+        return { code: 1, stdout: "", stderr: "Protected branch" };
+      }
+      if (args.includes("POST")) return post();
+      if (route?.startsWith(`/repos/${repo}/contents/${awsPath}`))
+        return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+      if (!route || !reads.has(route))
+        throw new Error(`Unexpected read: ${route}`);
+      return { code: 0, stdout: JSON.stringify(reads.get(route)), stderr: "" };
+    };
+    const input = {
+      recovery: createTestMutationClaims().applicationDeleteRecovery,
+      target: { repo, application: "todo", environment: "dev" },
+      identity: {
+        deploymentId: "42",
+        runId: 7,
+        runAttempt: 1,
+        runUrl: `https://github.com/${repo}/actions/runs/7`,
+        provider
+      },
+      force: false,
+      executor: selectedExecutor(run),
+      workflows: packaged,
+      id: () => "test",
+      now: () => 1800000000000,
+      sleep: vi.fn(async () => {}),
+      assertCurrent: () => {},
+      verifyApproval: async () => {}
+    };
+    return { input, writes, post };
+  }
+
+  it.each([
+    ["the default branch", false],
+    ["an immutable release", true]
+  ])(
+    "deletes an Azure application from %s without updating them",
+    async (_label, release) => {
+      const h = harness("azure", release);
+      await expect(
+        executeGuardedApplicationDelete(h.input)
+      ).resolves.toMatchObject({ kind: "accepted", runId: 8 });
+      expect(h.writes).toEqual([]);
+      expect(h.post).toHaveBeenCalledOnce();
+    }
+  );
+
+  it("refuses an AWS application on the default branch, because it needs the AWS workflows", async () => {
+    const h = harness("aws", false);
+    await expect(executeGuardedApplicationDelete(h.input)).rejects.toThrow(
+      "Could not synchronize"
+    );
+    expect(h.writes).toEqual([`/repos/${repo}/contents/${awsPath}`]);
+    expect(h.post).not.toHaveBeenCalled();
+  });
+
+  it("refuses an AWS application from an immutable release without the AWS workflows", async () => {
+    const h = harness("aws", true);
+    await expect(executeGuardedApplicationDelete(h.input)).rejects.toThrow(
+      `The immutable release does not contain the expected ${dispatcher}.`
+    );
+    expect(h.writes).toEqual([]);
+    expect(h.post).not.toHaveBeenCalled();
   });
 });

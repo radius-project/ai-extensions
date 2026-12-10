@@ -13,6 +13,7 @@ import {
   type RadiusEnvDeletionOutcome,
   type WorkflowRunDetail
 } from "@radius-project/core";
+import { azureOnlyDeleteWorkflows } from "./delete-workflow-templates.js";
 import { createWorkflowReadSession } from "./workflow-read-budget.js";
 import type { WorkflowReadRequest } from "./workflow-reads.js";
 
@@ -76,11 +77,11 @@ export interface RadiusEnvironmentWorkflowDeletionDependencies {
 export function createRadiusEnvironmentWorkflowDeletion(
   dependencies: RadiusEnvironmentWorkflowDeletionDependencies
 ): (
-  input: { repo: string; environment: string },
+  input: { repo: string; environment: string; provider?: string },
   onHeartbeat?: () => void | Promise<void>
 ) => Promise<RadiusEnvDeletionOutcome> {
   return async (
-    { repo, environment },
+    { repo, environment, provider },
     onHeartbeat
   ): Promise<RadiusEnvDeletionOutcome> => {
     const workflowFiles = [...dependencies.workflowFiles];
@@ -113,20 +114,39 @@ export function createRadiusEnvironmentWorkflowDeletion(
         )}`
       };
     }
-    const workflowVerification = await verifyWorkflowFilesMatchSource(
-      workflowFiles.map((file) => ({
-        file,
-        path: `.github/workflows/${file}`,
-        expected: expectedDeleteWorkflows[file] || ""
-      })),
-      {
-        defaultBranch: async () =>
-          (await dependencies.getDefaultBranch(repo)) || "",
-        readFile: (path, branch) =>
-          dependencies.fetchFileFromRepo(repo, path, branch),
-        errorMessage: dependencies.errorMessage
-      }
+    const verify = (
+      files: readonly string[],
+      expected: Readonly<Record<string, string>>
+    ) =>
+      verifyWorkflowFilesMatchSource(
+        files.map((file) => ({
+          file,
+          path: `.github/workflows/${file}`,
+          expected: expected[file] || ""
+        })),
+        {
+          defaultBranch: async () =>
+            (await dependencies.getDefaultBranch(repo)) || "",
+          readFile: (path, branch) =>
+            dependencies.fetchFileFromRepo(repo, path, branch),
+          errorMessage: dependencies.errorMessage
+        }
+      );
+    let workflowVerification = await verify(
+      workflowFiles,
+      expectedDeleteWorkflows
     );
+    // An Azure environment can still be deleted by the workflows a release
+    // before AWS committed, so a protected branch needs no update for it.
+    if (!workflowVerification.ok && provider === "azure") {
+      const azureOnly = azureOnlyDeleteWorkflows(expectedDeleteWorkflows);
+      const azureOnlyVerification = await verify(
+        workflowFiles.filter((file) => Object.hasOwn(azureOnly, file)),
+        azureOnly
+      );
+      if (azureOnlyVerification.ok)
+        workflowVerification = azureOnlyVerification;
+    }
     if (!workflowVerification.ok) {
       return {
         outcome: "failed",
@@ -177,6 +197,10 @@ export function createRadiusEnvironmentWorkflowDeletion(
       "environment=" + environment,
       "-f",
       "correlation_id=" + correlationId,
+      // Binds an Azure delete to Azure: if the GitHub environment no longer
+      // names Azure when the run starts, the dispatcher fails instead of
+      // skipping the Azure job and reporting success.
+      ...(provider === "azure" ? ["-f", "expected_provider=azure"] : []),
       "--repo",
       repo
     ];

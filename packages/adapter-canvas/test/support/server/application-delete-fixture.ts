@@ -91,11 +91,13 @@ export async function fixture(
     executor: SelectedGhExecutor;
     stop: () => void;
     unsubscribe: ReturnType<typeof vi.fn>;
-  }) => Promise<void>
+    workflows: Readonly<Record<string, string>>;
+  }) => Promise<void>,
+  { awsEnabled = false }: { awsEnabled?: boolean } = {}
 ) {
   const generated = await generateDeleteWorkflow(
     target.environment,
-    { fetchTemplate: readTemplate },
+    { includeAws: awsEnabled, fetchTemplate: readTemplate },
     sha
   );
   let stop = () => {};
@@ -169,10 +171,17 @@ export async function fixture(
       return unsubscribe;
     },
     resolveDeploymentWith: () => async () => row,
-    awsEnabled: false,
+    awsEnabled,
     now: () => 1800000000000,
     id: () => "fixture",
     sleep: async () => {}
   };
-  await test({ ports, run, executor, stop: () => stop(), unsubscribe });
+  await test({
+    ports,
+    run,
+    executor,
+    stop: () => stop(),
+    unsubscribe,
+    workflows: generated
+  });
 }
