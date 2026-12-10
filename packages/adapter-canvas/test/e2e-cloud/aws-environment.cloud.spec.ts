@@ -462,8 +462,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       await page
         .locator("#aws-namespace-select")
         .selectOption(FIXTURE_KUBERNETES_NAMESPACE, { timeout: 120_000 });
-      // The form preselects the VPC's private subnets, which RDS needs in two
-      // zones, and keeps Create off while there are fewer.
+      // The form preselects one private subnet in each zone. RDS needs two
+      // zones, and Create stays off while there are fewer.
       await expect(page.locator("#aws-subnets-error")).toBeHidden();
     });
   }
@@ -841,17 +841,19 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         // removes the Secret.
         const [runId] = stageRunIds;
         try {
+          if (runId === undefined)
+            throw new Error("The deploy reported no workflow run.");
           tokenGap = measureTokenRefreshGap(
             expectSuccess(
               await ports.commands.runGh([
                 "run",
                 "view",
-                runId ?? "",
+                runId,
                 "--repo",
                 cloud.repository,
                 "--log"
               ]),
-              `gh run view ${runId ?? ""} --log`
+              `gh run view ${runId} --log`
             ).stdout,
             readKubernetesCreation(
               await kubernetes.listSecrets(

@@ -491,6 +491,27 @@ describe("collectAwsPreflightFindings", () => {
       ]
     ],
     [
+      "an earlier run's serverless cache, and one being deleted whose tags AWS won't give",
+      (w) => {
+        const name = "radtest-aws-old-main";
+        for (const [cache, status] of [
+          ["redis-oldmain000000", "available"],
+          ["redis-deleting00000", "deleting"]
+        ] as const)
+          w.aws.elasticache.addCache({
+            name: cache,
+            region: MAIN.region,
+            securityGroupIds: [`sg-cluster-${MAIN.name}`],
+            tags: recipeTags(name),
+            status
+          });
+      },
+      [
+        `ElastiCache serverless cache redis-oldmain000000 (available) in ${MAIN.region} is left from an earlier run. ${CLEANUP}`,
+        `ElastiCache serverless cache redis-deleting00000 (deleting) in ${MAIN.region} is listed, but AWS didn't give its tags is left from an earlier run. ${CLEANUP}`
+      ]
+    ],
+    [
       "an earlier run's environment on the deploy role",
       (w) => {
         addLiveEnvironment(

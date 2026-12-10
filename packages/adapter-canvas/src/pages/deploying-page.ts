@@ -152,7 +152,7 @@ ${confirmDialogMarkup()}
   /* Inline status banner (Figma: green success / red error with dismiss). */
   .rad-inline { align-items:center; gap:12px; }
   .rad-inline__icon { flex:0 0 auto; font-size:16px; line-height:1; }
-  .rad-inline__msg { flex:1 1 auto; min-width:0; line-height:1.4; }
+  .rad-inline__msg { flex:1 1 auto; min-width:0; line-height:1.4; overflow-wrap:anywhere; }
   .rad-inline__close { flex:0 0 auto; background:none; border:none; cursor:pointer; font-size:14px; line-height:1; padding:2px 4px; color:inherit; opacity:0.65; }
   .rad-inline__close:hover { opacity:1; }
   .rad-inline--success { background:var(--rad-success-bg); border:1px solid var(--rad-success); color:var(--rad-text); }

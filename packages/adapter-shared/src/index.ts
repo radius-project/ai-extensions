@@ -135,7 +135,8 @@ export {
 export {
   deleteApplicationWorkflowFiles,
   deleteEnvironmentWorkflowFiles,
-  renderDeleteWorkflowBundle
+  renderDeleteWorkflowBundle,
+  azureOnlyDeleteWorkflows
 } from "./delete-workflow-templates.js";
 export {
   applicationDeleteRunTitle,

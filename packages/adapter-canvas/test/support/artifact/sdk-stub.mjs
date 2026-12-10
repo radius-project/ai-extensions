@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 let joinCount = 0;
@@ -99,7 +99,7 @@ export async function joinSession(declaration) {
   return session();
 }
 
-export async function assertArtifactPublicationRefusals() {
+export async function assertArtifactPublication() {
   const completeAuthoring = joinedDeclaration?.tools.find(
     (tool) => tool.name === "radius_complete_app_authoring"
   );
@@ -134,6 +134,21 @@ export async function assertArtifactPublicationRefusals() {
   ) {
     throw new Error(
       "The packaged publication tools did not refuse invalid inputs."
+    );
+  }
+  const radius = join(process.env.RADIUS_ARTIFACT_WORKSPACE, ".radius");
+  mkdirSync(radius, { recursive: true });
+  writeFileSync(join(radius, "custom-types.yaml"), "controlled manifest");
+  const output = join(radius, "custom-types.tgz");
+  const compiled = await compileExtension.handler({});
+  if (
+    !String(compiled).startsWith(
+      `Published custom-type extension to ${output}.`
+    ) ||
+    readFileSync(output, "utf8") !== "controlled extension output"
+  ) {
+    throw new Error(
+      `The packaged standalone compiler did not publish: ${compiled}`
     );
   }
 }

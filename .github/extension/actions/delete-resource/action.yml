@@ -6,8 +6,10 @@
 # state all exist and recipe deletes can run. Deletes a single application or
 # environment with the Radius.Core preview surface, then writes a rad-delete-result
 # artifact (JSON: schemaVersion, outcome, exitCode, resourceType, name, forced, output).
-# The canvas reads that artifact to tell a 409 non-terminal-state conflict apart from
-# any other delete failure, so the `output` field must keep the raw `rad` output.
+# The canvas reads that artifact to tell the failures only force gets past (a 409
+# non-terminal-state conflict, or Radius's RecipeCleanupInventoryUnavailable) apart
+# from any other delete failure, and to list the recipe deployments a forced delete
+# skipped, so the `output` field must keep the raw `rad` output.
 # State is persisted again by the separate `teardown` action (rad shutdown),
 # which runs unconditionally after this step.
 name: Radius - Delete resource
@@ -41,8 +43,10 @@ inputs:
   force:
     description: >-
       Pass --force so the delete proceeds even when a resource is stranded in a non-terminal
-      provisioning state (the 409 "target resource is in progress state" conflict). External
-      resources those records created may be left orphaned and need manual cleanup.
+      provisioning state (the 409 "target resource is in progress state" conflict), or when
+      Radius can't recover what a failed recipe deployment created
+      (RecipeCleanupInventoryUnavailable). External resources those records or deployments
+      created may be left orphaned and need manual cleanup.
     required: false
     default: "false"
 
@@ -168,12 +172,13 @@ runs:
 
         # --force is added only when the caller explicitly asked for it: it makes
         # the control plane delete records stranded in a non-terminal provisioning
-        # state, which is the only escape from the 409 "target resource is in
-        # progress state" loop, at the cost of possibly orphaning the external
-        # resources they own.
+        # state, and skip failed recipe deployments it can't inventory. It is the
+        # only escape from the 409 "target resource is in progress state" loop and
+        # from RecipeCleanupInventoryUnavailable, at the cost of possibly orphaning
+        # the external resources they own. rad lists the skipped deployments.
         if [ "$FORCED" = "true" ]; then
           RAD_FLAGS+=(--force)
-          echo "Forcing the delete: resources stuck in a non-terminal state will be removed from Radius, and the external resources they created may be orphaned."
+          echo "Forcing the delete: resources stuck in a non-terminal state will be removed from Radius, failed recipe deployments Radius can't inventory will be skipped, and the external resources they created may be orphaned."
         fi
         # Keep the group label constant: RESOURCE_NAME is untrusted and a newline
         # or workflow-command-like text in it could corrupt log rendering or inject

@@ -75,7 +75,7 @@ jobs:
       # Include build dependencies because Dagre, graphlib and lodash are bundled.
       - name: Generate per-library SPDX inventories
         run: |
-          pnpm --filter @radius-project/core --filter @radius-project/graph-react \
+          pnpm --filter @radius-project/core --filter @radius-project/react-graph \
             sbom --sbom-format spdx --split --out .artifacts/libraries/%s.spdx.json
 
       - name: Upload the qualified release candidate

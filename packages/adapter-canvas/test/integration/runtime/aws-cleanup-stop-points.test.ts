@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACCOUNT,
   addAwsEnvironment,
+  clusterSecurityGroup,
+  docdbFinalSnapshot,
   addOrphanedAppRole,
   APP_ROLES_POLICY,
   appBoundary,
@@ -61,7 +64,8 @@ const LOOK_ALIKE_SECRETS = [
 
 async function world(): Promise<CleanupScenario> {
   const s = createCleanupScenario();
-  await addAwsEnvironment(s, OLD, { deployed: true });
+  // The app wrote to its bucket, so the sweep has to empty it.
+  await addAwsEnvironment(s, OLD, { deployed: true, bucketObjects: 2 });
   await addAwsEnvironment(s, SECOND_ENV, { cluster: "second" });
   // Radius lost track of the database, so the sweep deletes it.
   s.appDelete.set(OLD, "leave");
@@ -72,6 +76,14 @@ async function world(): Promise<CleanupScenario> {
     vpcId: MAIN_VPC,
     tags: recipeTags(OLD)
   });
+  // A final DocumentDB snapshot from an earlier app delete.
+  s.aws.rds.addClusterSnapshot({
+    id: docdbFinalSnapshot("mongo-earlier"),
+    region: MAIN.region,
+    vpcId: MAIN_VPC,
+    tags: recipeTags(OLD)
+  });
+  addServiceLookAlikes(s);
   // State of an environment that is already gone.
   s.deployments.push({
     id: 7,
@@ -156,6 +168,85 @@ async function world(): Promise<CleanupScenario> {
   return s;
 }
 
+// Recipe resources that look like the suite's but aren't its to delete:
+// Radius's own, ones outside the test clusters' VPCs or security groups,
+// an Azure environment's, and buckets not named or tagged the recipe's way.
+// Those outside the clusters carry the tag of an environment that is gone,
+// so only the scope checks keep the sweep from deleting them.
+const LOOK_ALIKE_SERVICES = [
+  "mongo-radius",
+  "redis-radius",
+  "redis-othersg",
+  "search-othervpc",
+  "rabbitmq-azure",
+  `objectstorage-ours-${ACCOUNT}-${MAIN.region}`,
+  `objectstorage-untagged00000-${ACCOUNT}-${MAIN.region}-an`
+];
+
+function addServiceLookAlikes(s: CleanupScenario): void {
+  const tags = recipeTags(OLD);
+  const orphan = recipeTags(ORPHAN);
+  const securityGroup = clusterSecurityGroup(MAIN);
+  s.aws.rds.addDocDbDatabase({
+    name: "mongo-radius",
+    region: MAIN.region,
+    vpcId: MAIN_VPC,
+    tags: [...tags, { Key: "RadiusCreationTimestamp", Value: "1" }]
+  });
+  s.aws.elasticache.addCache({
+    name: "redis-radius",
+    region: MAIN.region,
+    securityGroupIds: [securityGroup],
+    tags: [...tags, { Key: "RadiusCreationTimestamp", Value: "1" }]
+  });
+  s.aws.elasticache.addCache({
+    name: "redis-othersg",
+    region: MAIN.region,
+    securityGroupIds: ["sg-radius"],
+    tags: orphan
+  });
+  s.aws.opensearch.addDomain({
+    name: "search-othervpc",
+    region: MAIN.region,
+    vpcId: "vpc-radius",
+    tags: orphan
+  });
+  s.aws.mq.addBroker({
+    name: "rabbitmq-azure",
+    region: MAIN.region,
+    securityGroups: [securityGroup],
+    tags: Object.fromEntries(
+      recipeTags("radtest-abc123def456").map((tag) => [tag.Key, tag.Value])
+    )
+  });
+  s.aws.s3.addBucket({
+    name: LOOK_ALIKE_SERVICES[5]!,
+    region: MAIN.region,
+    tags: orphan,
+    objects: 1
+  });
+  s.aws.s3.addBucket({
+    name: LOOK_ALIKE_SERVICES[6]!,
+    region: MAIN.region,
+    tags: [],
+    objects: 1
+  });
+}
+
+// The look-alike recipe resources still there.
+function serviceLookAlikes(s: CleanupScenario): string[] {
+  const { rds, elasticache, opensearch, mq, s3 } = s.aws;
+  return [
+    ...[...rds.clusters.values()].map((item) => item.id),
+    ...[...elasticache.caches.values()].map((item) => item.name),
+    ...[...opensearch.domains.values()].map((item) => item.name),
+    ...[...mq.brokers.values()].map((item) => item.name),
+    ...[...s3.buckets.values()]
+      .filter((item) => item.versions.length > 0)
+      .map((item) => item.name)
+  ].filter((name) => LOOK_ALIKE_SERVICES.includes(name));
+}
+
 interface Point {
   at: number;
   command: string;
@@ -227,6 +318,7 @@ function lookAlikes(s: CleanupScenario): string[] {
     ...(s.aws.rds.instances.has(`${MAIN.region}:mysql-radius`) ?
       ["mysql-radius"]
     : []),
+    ...serviceLookAlikes(s),
     ...LOOK_ALIKE_ROLES.filter((name) => s.aws.role(name)),
     ...[...s.aws.clusters.values()].flatMap((cluster) =>
       [...cluster.podIdentity.values()]
@@ -240,6 +332,7 @@ function lookAlikes(s: CleanupScenario): string[] {
 const LOOK_ALIKES = [
   ...LOOK_ALIKE_SECRETS.map(([name]) => `Secret ${name}`),
   "mysql-radius",
+  ...LOOK_ALIKE_SERVICES,
   ...LOOK_ALIKE_ROLES,
   `${MAIN.name} radius-app-api`,
   `${SECOND.name} radius-app-web`
@@ -311,9 +404,14 @@ describe("AWS cleanup sweep, stopped at each outside call", () => {
         `DELETE package ${statePackageName(REPO, ORPHAN)}`,
         `dispatch delete-application ${OLD}`,
         `dispatch delete-application ${SECOND_ENV}`,
+        "docdb delete-db-cluster",
+        "docdb delete-db-cluster-snapshot",
+        "docdb delete-db-instance",
+        "docdb delete-db-subnet-group",
         "eks delete-access-entry",
         "eks delete-pod-identity-association",
         "eks update-nodegroup-config",
+        "elasticache delete-serverless-cache",
         "iam create-policy",
         "iam delete-policy",
         "iam delete-role",
@@ -328,10 +426,15 @@ describe("AWS cleanup sweep, stopped at each outside call", () => {
         `kubectl delete Secret cloud-e2e-mysql-client ${MAIN.name}`,
         `kubectl delete namespace ${MAIN.name}`,
         `kubectl delete namespace ${SECOND.name}`,
+        "mq delete-broker",
+        "opensearch delete-domain",
         "rds delete-db-instance",
         "rds delete-db-parameter-group",
         "rds delete-db-snapshot",
-        "rds delete-db-subnet-group"
+        "rds delete-db-subnet-group",
+        "s3api abort-multipart-upload",
+        "s3api delete-bucket",
+        "s3api delete-objects"
       ].sort()
     );
   });

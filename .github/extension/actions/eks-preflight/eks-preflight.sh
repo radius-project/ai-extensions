@@ -9,8 +9,8 @@
 #
 # Canvas classifies a failed verify run from this step's name and the words in
 # the job log, so the messages keep that contract: a connection failure says
-# "could not connect", a refused role says "401" or "403 Forbidden", and other
-# problems use neither.
+# "could not connect", a refused role says "401" or "403 Forbidden" and never
+# "could not connect", and other problems use neither.
 #
 # Environment: AWS_REGION, AWS_EKS_CLUSTER_NAME (validated by
 # validate-aws-inputs first).
@@ -23,6 +23,8 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../../scripts/workflow-annotation.sh"
 
 readonly SETUP_FIX="Rerun environment setup to grant the deploy role access."
+readonly RBAC_FIX="Rerun environment setup. It associates \
+AmazonEKSClusterAdminPolicy with the role's access entry."
 readonly ENDPOINT_FIX="Check the cluster's endpoint access settings and \
 security groups, then rerun the workflow."
 # What a deploy creates on the target: Radius and the recipes create
@@ -215,16 +217,36 @@ write_kubeconfig() {
         }' >"${WORK}/kubeconfig"
 }
 
+# kubectl's own error line, without the API discovery noise before it.
+kubectl_error() {
+    grep -m 1 -E '^(Error from server|error:)' "${WORK}/err" | head -c 300 |
+        sed 's/\.$//'
+}
+
+# Stops when the API server refused the request rather than being out of
+# reach: 401 rejects the role's token, and 403 means the role signed in but
+# may not make the request. Run it before reporting a connection failure.
+stop_if_refused() {
+    local request="$1"
+    if grep -qiE 'Unauthorized|must be logged in|provide credentials' \
+        "${WORK}/err"; then
+        stop EKS_UNAUTHORIZED "EKS rejected the deploy role" \
+            "The API server of '${CLUSTER}' answered 401 Unauthorized to the \
+deploy role's token when it ${request}. The usual cause is that the role has \
+no EKS access entry on this cluster. ${SETUP_FIX}"
+    fi
+    if grep -qE '\(Forbidden\)' "${WORK}/err"; then
+        stop EKS_RBAC_MISSING "Missing Kubernetes permissions" \
+            "Kubernetes on '${CLUSTER}' refused the deploy role with 403 \
+Forbidden when it ${request}: $(kubectl_error). ${RBAC_FIX}"
+    fi
+}
+
 check_authentication() {
     if kc version -o json >/dev/null 2>"${WORK}/err"; then
         return 0
     fi
-    if grep -qiE 'Unauthorized|must be logged in' "${WORK}/err"; then
-        stop EKS_UNAUTHORIZED "EKS rejected the deploy role" \
-            "The API server of '${CLUSTER}' answered 401 Unauthorized to the \
-deploy role's token. The usual cause is that the role has no EKS access \
-entry on this cluster. ${SETUP_FIX}"
-    fi
+    stop_if_refused "asked for the server version"
     stop EKS_ENDPOINT_UNREACHABLE "EKS API server unreachable" \
         "kubectl could not connect to '${CLUSTER}': $(error_text) \
 ${ENDPOINT_FIX}"
@@ -241,6 +263,7 @@ check_permissions() {
             missing+="; ${permission}"
             continue
         fi
+        stop_if_refused "checked its permissions"
         stop EKS_ENDPOINT_UNREACHABLE "EKS API server unreachable" \
             "kubectl could not connect to '${CLUSTER}' while checking \
 permissions: $(error_text) ${ENDPOINT_FIX}"
@@ -248,8 +271,7 @@ permissions: $(error_text) ${ENDPOINT_FIX}"
     if [[ -n "${missing}" ]]; then
         stop EKS_RBAC_MISSING "Missing Kubernetes permissions" \
             "Kubernetes on '${CLUSTER}' would refuse these requests from the \
-deploy role with 403 Forbidden: ${missing#; }. Rerun environment setup. It \
-associates AmazonEKSClusterAdminPolicy with the role's access entry."
+deploy role with 403 Forbidden: ${missing#; }. ${RBAC_FIX}"
     fi
 }
 

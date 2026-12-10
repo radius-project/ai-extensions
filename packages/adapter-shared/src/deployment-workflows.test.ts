@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import { parse, parseDocument } from "yaml";
-import { DEPLOY_AWS_FILE, DEPLOY_DISPATCHER_FILE } from "@radius-project/core";
+import {
+  DEPLOY_AWS_FILE,
+  DEPLOY_DISPATCHER_FILE,
+  stripAwsDispatcherJob
+} from "@radius-project/core";
 import {
   createDeploymentWorkflows,
   type DeploymentWorkflowPorts
@@ -200,7 +204,7 @@ describe("deployment workflow production bindings", () => {
       else document.setIn(path, value);
       h.files.set(key, document.toString());
       await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic")
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
       ).rejects.toThrow(error);
     }
   );
@@ -278,7 +282,7 @@ describe("deployment workflow production bindings", () => {
       else document.setIn(path, value);
       h.files.set(key, document.toString());
       await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic")
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
       ).rejects.toThrow(new RegExp(`${input}.*Update the Radius workflows`));
     }
   );
@@ -313,7 +317,7 @@ describe("deployment workflow production bindings", () => {
           else document.setIn(path, value);
           h.files.set(key, document.toString());
           await expect(
-            h.workflows.verifyAppFileInput("owner/app", "topic")
+            h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
           ).rejects.toThrow(`${file} must accept the string app_file input`);
         }
       }
@@ -342,7 +346,7 @@ describe("deployment workflow production bindings", () => {
         )
       );
       await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic")
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
       ).resolves.toBeUndefined();
       for (const file of h.workflows.files) {
         const source = h.files.get(`topic:.github/workflows/${file}`);
@@ -399,11 +403,78 @@ describe("deployment workflow production bindings", () => {
         h.workflows.files,
         "topic"
       );
-      const verified = h.workflows.verifyAppFileInput("owner/app", "topic");
+      const verified = h.workflows.verifyAppFileInput(
+        "owner/app",
+        "topic",
+        "dev"
+      );
       if (capable) await expect(verified).resolves.toBeUndefined();
       else await expect(verified).rejects.toThrow();
     }
   );
+
+  // A branch that declined the update keeps the workflows committed before
+  // AWS: a dispatcher without its AWS job, and no AWS provider.
+  async function azureOnlyBranch() {
+    const h = fixture(true);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    h.files.set(
+      dispatcher,
+      stripAwsDispatcherJob(h.files.get(dispatcher) ?? "")
+    );
+    h.files.delete(`topic:.github/workflows/${DEPLOY_AWS_FILE}`);
+    return h;
+  }
+
+  it("keeps deploying Azure from a dispatcher committed before AWS", async () => {
+    const h = await azureOnlyBranch();
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).resolves.toBeUndefined();
+    expect(h.ports.environmentProvider).toHaveBeenLastCalledWith(
+      "owner/app",
+      "dev"
+    );
+  });
+
+  it("refuses an AWS environment whose dispatcher has no AWS job", async () => {
+    const h = await azureOnlyBranch();
+    h.ports.environmentProvider.mockResolvedValue("aws");
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).rejects.toThrow(
+      `The dispatcher must forward app_file to ${DEPLOY_AWS_FILE}.`
+    );
+  });
+
+  it("stops when it can't read the provider for a dispatcher without an AWS job", async () => {
+    const h = await azureOnlyBranch();
+    h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).rejects.toThrow("HTTP 502");
+  });
+
+  it("checks the AWS route without reading the provider when the dispatcher has one", async () => {
+    const h = fixture(true);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    h.ports.environmentProvider.mockClear();
+    await h.workflows.verifyAppFileInput("owner/app", "topic", "dev");
+    expect(h.ports.environmentProvider).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])(
     "verifies every enabled provider on the selected branch (AWS %s)",
@@ -417,10 +488,10 @@ describe("deployment workflow production bindings", () => {
         "topic"
       );
       await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic")
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
       ).resolves.toBeUndefined();
       h.ports.commitFile.mockClear();
-      await h.workflows.verifyAppFileInput("owner/app", "topic");
+      await h.workflows.verifyAppFileInput("owner/app", "topic", "dev");
       expect(h.ports.commitFile).not.toHaveBeenCalled();
     }
   );
@@ -495,7 +566,7 @@ describe("deployment workflow production bindings", () => {
     };
     h.files.set(key, replacements[failure]);
     await expect(
-      h.workflows.verifyAppFileInput("owner/app", "topic")
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
     ).rejects.toThrow();
   });
 
@@ -503,7 +574,7 @@ describe("deployment workflow production bindings", () => {
     const h = fixture();
     h.ports.readFile.mockRejectedValue(new Error("unreadable"));
     await expect(
-      h.workflows.verifyAppFileInput("owner/app", "topic")
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
     ).rejects.toThrow("unreadable");
   });
 
@@ -564,6 +635,24 @@ describe("deployment workflow production bindings", () => {
       written
     );
     expect(written).not.toHaveBeenCalled();
+  });
+
+  it("commits no dispatcher when a provider commit fails on a branch without workflows", async () => {
+    const { files, ports, workflows } = fixture(true);
+    ports.ghOrThrow.mockResolvedValue("");
+    ports.commitFile.mockImplementation(
+      async (_repo, path, content, branch) => {
+        if (path.endsWith(DEPLOY_AWS_FILE)) throw new Error("protected path");
+        files.set(`${branch}:${path}`, content);
+        return true;
+      }
+    );
+    await expect(
+      workflows.ensureOnBranch("owner/app", "topic", "dev", vi.fn(), vi.fn())
+    ).rejects.toThrow("protected path");
+    expect(files.has(`topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`)).toBe(
+      false
+    );
   });
 
   it("propagates publication refusal before dispatch can proceed", async () => {

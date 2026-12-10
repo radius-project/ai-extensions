@@ -123,8 +123,24 @@ if (tool === "aws") {
       process.stderr.write("Unable to connect to the server: dial tcp 192.0.2.10:443: i/o timeout\\n");
       process.exit(1);
     }
+    if (env.KUBECTL === "version-forbidden") {
+      process.stderr.write('Error from server (Forbidden): forbidden: User "arn:aws:sts::111122223333:assumed-role/deploy/run" cannot get path "/version"\\n');
+      process.exit(1);
+    }
     console.log("{}");
   } else if (command[0] === "auth") {
+    // kubectl runs API discovery before the review, so its error line follows
+    // discovery noise, as kubectl 1.32 prints it.
+    if (env.KUBECTL === "can-i-unauthorized") {
+      process.stderr.write('E1210 09:11:33.358607 94733 memcache.go:265] "Unhandled Error" err="couldn\\'t get current server API group list: the server has asked for the client to provide credentials"\\n');
+      process.stderr.write("error: You must be logged in to the server (Unauthorized)\\n");
+      process.exit(1);
+    }
+    if (env.KUBECTL === "can-i-forbidden") {
+      process.stderr.write('E1210 09:11:08.330569 94553 memcache.go:265] "Unhandled Error" err="couldn\\'t get current server API group list: unknown"\\n');
+      process.stderr.write('Error from server (Forbidden): forbidden: User "arn:aws:sts::111122223333:assumed-role/deploy/run" cannot create resource "selfsubjectaccessreviews" in API group "authorization.k8s.io" at the cluster scope\\n');
+      process.exit(1);
+    }
     const denied = env.KUBECTL === "rbac" && command[3] === "namespaces";
     console.log(denied ? "no" : "yes");
     process.exit(denied ? 1 : 0);
@@ -357,6 +373,24 @@ describe.skipIf(process.platform === "win32")(
       [
         "missing Kubernetes permissions",
         { KUBECTL: "rbac" },
+        "Verify EKS Access",
+        "permissions"
+      ],
+      [
+        "a refused version request",
+        { KUBECTL: "version-forbidden" },
+        "Verify EKS Access",
+        "permissions"
+      ],
+      [
+        "a rejected token on a permission check",
+        { KUBECTL: "can-i-unauthorized" },
+        "Verify EKS Access",
+        "permissions"
+      ],
+      [
+        "a refused permission check",
+        { KUBECTL: "can-i-forbidden" },
         "Verify EKS Access",
         "permissions"
       ]

@@ -152,9 +152,14 @@ export function matchesApplicationDeleteWorkflow(
   return normalizeWorkflow(name, actual) === normalizeWorkflow(name, expected);
 }
 
+// `expected` lists the workflow sets the release may hold, in order of
+// preference. The release's dispatcher decides which set is verified.
 export async function resolveApplicationDeleteRevision(
   repo: string,
-  expected: Readonly<Record<string, string>>,
+  expected: readonly [
+    Readonly<Record<string, string>>,
+    ...Readonly<Record<string, string>>[]
+  ],
   ports: RevisionPorts
 ): Promise<
   | { kind: "rollout" }
@@ -195,10 +200,29 @@ export async function resolveApplicationDeleteRevision(
     DELETE_APP_DISPATCHER_FILE,
     ports
   );
+  const dispatcher =
+    expected.length > 1 ?
+      await ports.file(
+        repo,
+        `${workflowDir}/${DELETE_APP_DISPATCHER_FILE}`,
+        commit
+      )
+    : null;
+  const selected =
+    expected.find(
+      (set) =>
+        dispatcher !== null &&
+        typeof set[DELETE_APP_DISPATCHER_FILE] === "string" &&
+        matchesApplicationDeleteWorkflow(
+          DELETE_APP_DISPATCHER_FILE,
+          dispatcher,
+          set[DELETE_APP_DISPATCHER_FILE]
+        )
+    ) ?? expected[0];
   await verifyWorkflows(
     repo,
     commit,
-    expected,
+    selected,
     [DELETE_APP_DISPATCHER_FILE],
     ports,
     matchesApplicationDeleteWorkflow

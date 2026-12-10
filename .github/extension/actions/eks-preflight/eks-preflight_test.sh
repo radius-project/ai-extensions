@@ -125,15 +125,45 @@ case "$1 $2" in
 192.0.2.10:443: i/o timeout" >&2
                 exit 1
                 ;;
+            forbidden)
+                echo "Error from server (Forbidden): forbidden: User \
+\"arn:aws:sts::111122223333:assumed-role/deploy/run\" cannot get path \
+\"/version\"" >&2
+                exit 1
+                ;;
         esac
         ;;
     "auth can-i")
         shift 2
-        if [[ "${CAN_I}" == error ]]; then
-            echo "Unable to connect to the server: net/http: TLS handshake \
-timeout" >&2
-            exit 1
-        fi
+        # kubectl 1.32 runs API discovery first, so its own error line
+        # follows discovery noise.
+        case "${CAN_I}" in
+            error)
+                echo "Unable to connect to the server: net/http: TLS \
+handshake timeout" >&2
+                exit 1
+                ;;
+            unauthorized)
+                echo "E1210 09:11:33.358607 94733 memcache.go:265] \
+\"Unhandled Error\" err=\"couldn't get current server API group list: the \
+server has asked for the client to provide credentials\"" >&2
+                echo "error: You must be logged in to the server \
+(Unauthorized)" >&2
+                exit 1
+                ;;
+            forbidden)
+                echo "E1210 09:11:08.330569 94553 memcache.go:265] \
+\"Unhandled Error\" err=\"couldn't get current server API group list: \
+unknown\"" >&2
+                echo "Warning: the server doesn't have a resource type \
+'namespaces'" >&2
+                echo "Error from server (Forbidden): forbidden: User \
+\"arn:aws:sts::111122223333:assumed-role/deploy/run\" cannot create \
+resource \"selfsubjectaccessreviews\" in API group \
+\"authorization.k8s.io\" at the cluster scope" >&2
+                exit 1
+                ;;
+        esac
         if [[ ",${CAN_I}," == *",$*,"* ]]; then
             echo no
             exit 1
@@ -289,8 +319,31 @@ cluster
 expect_error AWS_API_ERROR "eks get-token for 'radius-cluster' failed: \
 Unable to locate credentials\." GET_TOKEN=fail
 expect_error EKS_UNAUTHORIZED "The API server of 'radius-cluster' answered \
-401 Unauthorized to the deploy role's token\. The usual cause is that the role \
-has no EKS access entry" KUBECTL_VERSION=unauthorized
+401 Unauthorized to the deploy role's token when it asked for the server \
+version\. The usual cause is that the role has no EKS access entry" \
+    KUBECTL_VERSION=unauthorized
+expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' refused the \
+deploy role with 403 Forbidden when it asked for the server version: Error \
+from server \(Forbidden\): forbidden: User .* cannot get path \"/version\"\. \
+Rerun environment setup\." KUBECTL_VERSION=forbidden
+expect_error EKS_UNAUTHORIZED "The API server of 'radius-cluster' answered \
+401 Unauthorized to the deploy role's token when it checked its permissions\." \
+    CAN_I=unauthorized
+expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' refused the \
+deploy role with 403 Forbidden when it checked its permissions: Error from \
+server \(Forbidden\): .* cannot create resource \"selfsubjectaccessreviews\"" \
+    CAN_I=forbidden
+if grep -q 'memcache' "${OUTPUT}"; then
+    fail "the refusal message kept kubectl's discovery noise"
+fi
+# A refusal is not a connection failure, which Canvas would let the user skip.
+for scenario in KUBECTL_VERSION=unauthorized KUBECTL_VERSION=forbidden \
+    CAN_I=unauthorized CAN_I=forbidden; do
+    run "${scenario}" >/dev/null
+    if grep -qiE 'could not connect|unreachable' "${OUTPUT}"; then
+        fail "${scenario} was reported as a connection failure"
+    fi
+done
 expect_error EKS_ENDPOINT_UNREACHABLE "kubectl could not connect to \
 'radius-cluster': Unable to connect to the server: dial tcp" \
     KUBECTL_VERSION=unreachable

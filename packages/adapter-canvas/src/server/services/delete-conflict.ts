@@ -17,6 +17,12 @@
 // run, an expired or missing artifact, an unreadable or malformed payload, a
 // refused download — is reported as `unknown` and never unlocks the force path.
 // This probe fails closed: it is the gate in front of a destructive operation.
+//
+// The same proof covers a second failure that only force gets past: Radius
+// can't recover what a failed recipe deployment created, so it refuses the
+// delete with `RecipeCleanupInventoryUnavailable` and names the deployment
+// (radius-project/radius#13841). A forced delete then skips those deployments
+// and `rad` lists them, which `readForcedDeleteResult` reads back for the user.
 
 import { createHash } from "node:crypto";
 import type {
@@ -28,15 +34,17 @@ import type {
 import type { DeploymentRow } from "./deployment-resolver.js";
 import {
   DELETE_FAILED_STATUS,
+  DELETE_RESULT_ARTIFACT,
+  DELETE_RESULT_FILE,
+  findDeleteResultArtifact,
   type AdmittedApplicationDelete,
   deploymentIdentityRefusal,
   deploymentRunId,
-  evaluateDeleteConflictEvidence
+  evaluateDeleteConflictEvidence,
+  evaluateForcedDeleteResult
 } from "@radius-project/core";
 
-/** Artifact the `delete-resource` composite action uploads, and its file. */
-export const DELETE_RESULT_ARTIFACT = "rad-delete-result";
-export const DELETE_RESULT_FILE = "rad-delete-result.json";
+export { DELETE_RESULT_ARTIFACT, DELETE_RESULT_FILE };
 
 /** The deployment status a failed delete run is reported under. */
 export { DELETE_FAILED_STATUS };
@@ -44,7 +52,10 @@ export { DELETE_FAILED_STATUS };
 export type DeleteConflictProbe =
   | {
       state: "conflict";
+      /** The non-terminal state a resource is stuck in, or "" when none is. */
       resourceState: string;
+      cleanupInventoryUnavailable: boolean;
+      unrecoverableDeployments: string[];
       forced: boolean;
       forceProof?: AdmittedApplicationDelete["forceProof"];
     }
@@ -74,27 +85,10 @@ function errorDetail(error: unknown): string {
   return text.trim() || "the request was refused";
 }
 
-function findResultArtifact(
-  artifacts: readonly WorkflowArtifact[],
-  runId: number
-): WorkflowArtifact | null {
-  const results = artifacts.filter(
-    (artifact) => artifact.name === DELETE_RESULT_ARTIFACT
-  );
-  const result = results[0];
-  if (
-    results.length !== 1 ||
-    result.expired === true ||
-    (result.workflow_run && result.workflow_run.id !== runId)
-  )
-    return null;
-  return result;
-}
-
 /**
  * Decide whether the most recent delete of `application` in `environment`
- * failed with the stranded-resource conflict, and may therefore be retried with
- * `--force`.
+ * failed with a conflict only force gets past, and may therefore be retried
+ * with `--force`.
  *
  * Reports `clear` only when the deployment state itself says there is nothing
  * to force — no tracked deployment, a deployment that is not in the failed
@@ -144,54 +138,72 @@ export async function probeDeleteConflict(
   return readDeleteConflict(request, runId, dependencies);
 }
 
-async function readDeleteConflict(
-  request: DeleteConflictRequest,
+type ArtifactReads = Pick<
+  DeleteConflictDependencies,
+  "listArtifacts" | "downloadArtifact"
+>;
+
+type DeleteResultFile =
+  | { state: "read"; artifact: WorkflowArtifact; source: string }
+  | { state: "unknown"; detail: string };
+
+async function readDeleteResultFile(
+  repo: string,
   runId: number,
-  dependencies: Pick<
-    DeleteConflictDependencies,
-    "listArtifacts" | "downloadArtifact"
-  >
-): Promise<DeleteConflictProbe> {
+  dependencies: ArtifactReads
+): Promise<DeleteResultFile> {
   let artifacts: readonly WorkflowArtifact[];
   try {
-    artifacts = await dependencies.listArtifacts(request.repo, runId);
+    artifacts = await dependencies.listArtifacts(repo, runId);
   } catch (error) {
     return {
       state: "unknown",
-      detail: `The failed delete run's artifacts could not be listed: ${errorDetail(error)}.`
+      detail: `The delete run's artifacts could not be listed: ${errorDetail(error)}.`
     };
   }
-  const artifact = findResultArtifact(artifacts, runId);
+  const artifact = findDeleteResultArtifact(artifacts, runId);
   if (!artifact) {
     return {
       state: "unknown",
-      detail: `The failed delete run no longer has a ${DELETE_RESULT_ARTIFACT} artifact, so why it failed cannot be established.`
+      detail: `The delete run no longer has a ${DELETE_RESULT_ARTIFACT} artifact, so its result cannot be read.`
     };
   }
 
   let files: ArtifactFiles | null;
   try {
-    files = await dependencies.downloadArtifact(request.repo, {
+    files = await dependencies.downloadArtifact(repo, {
       ...artifact,
       workflow_run: { id: runId }
     });
   } catch (error) {
     return {
       state: "unknown",
-      detail: `The failed delete run's result could not be downloaded: ${errorDetail(error)}.`
+      detail: `The delete run's result could not be downloaded: ${errorDetail(error)}.`
     };
   }
   if (!files) {
     return {
       state: "unknown",
-      detail: `The ${DELETE_RESULT_ARTIFACT} artifact could not be downloaded from the failed delete run.`
+      detail: `The ${DELETE_RESULT_ARTIFACT} artifact could not be downloaded from the delete run.`
     };
   }
+  return {
+    state: "read",
+    artifact,
+    source: files[DELETE_RESULT_FILE] ?? ""
+  };
+}
 
-  const evidence = evaluateDeleteConflictEvidence(
-    files[DELETE_RESULT_FILE],
-    request.application
-  );
+async function readDeleteConflict(
+  request: DeleteConflictRequest,
+  runId: number,
+  dependencies: ArtifactReads
+): Promise<DeleteConflictProbe> {
+  const file = await readDeleteResultFile(request.repo, runId, dependencies);
+  if (file.state === "unknown") return file;
+  const { artifact, source } = file;
+
+  const evidence = evaluateDeleteConflictEvidence(source, request.application);
   if (evidence.state === "unreadable") {
     return {
       state: "unknown",
@@ -213,10 +225,60 @@ async function readDeleteConflict(
         ...evidence,
         forceProof: {
           artifactId: artifact.id,
-          digest: createHash("sha256")
-            .update(files[DELETE_RESULT_FILE])
-            .digest("hex")
+          digest: createHash("sha256").update(source).digest("hex")
         }
       }
     : evidence;
+}
+
+export type ForcedDeleteResult =
+  | {
+      state: "read";
+      /** Recipe deployments the forced delete skipped, or may have skipped. */
+      skippedDeployments: string[];
+      /** `rad` couldn't list some deployments the delete may have skipped. */
+      skippedListIncomplete: boolean;
+    }
+  | { state: "unknown"; detail: string };
+
+export interface ForcedDeleteResultRequest {
+  repo: string;
+  application: string;
+  runUrl: string;
+}
+
+/**
+ * Read which recipe deployments a successful forced delete of `application`
+ * skipped, from the result its own run uploaded. Informational only: anything
+ * it can't establish is `unknown`, and the user is pointed to the run.
+ */
+export async function readForcedDeleteResult(
+  request: ForcedDeleteResultRequest,
+  dependencies: ArtifactReads
+): Promise<ForcedDeleteResult> {
+  const runId = deploymentRunId(request.repo, request.runUrl);
+  if (!runId)
+    return {
+      state: "unknown",
+      detail: "The forced delete has no workflow run to read its result from."
+    };
+  const file = await readDeleteResultFile(request.repo, runId, dependencies);
+  if (file.state === "unknown") return file;
+  const result = evaluateForcedDeleteResult(file.source, request.application);
+  if (result.state === "forced-success") {
+    return {
+      state: "read",
+      skippedDeployments: result.skippedDeployments,
+      skippedListIncomplete: result.skippedListIncomplete
+    };
+  }
+  return {
+    state: "unknown",
+    detail:
+      result.state === "not-forced-success" ?
+        "The delete run did not record a successful forced delete."
+      : result.state === "wrong-application" ?
+        "The delete result does not identify the requested application."
+      : `The ${DELETE_RESULT_FILE} written by the delete run could not be read.`
+  };
 }

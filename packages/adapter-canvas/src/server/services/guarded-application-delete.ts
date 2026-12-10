@@ -1,4 +1,5 @@
 import {
+  azureOnlyDeleteWorkflows,
   deleteWorkflowDigest,
   dispatchApprovedApplicationDelete,
   matchesApplicationDeleteWorkflow,
@@ -59,20 +60,45 @@ export async function readDeleteRepository(
   return { id, branch: default_branch };
 }
 
+async function readDeleteApplicationRun(
+  repo: string,
+  runId: number,
+  read: (path: string) => Promise<unknown>
+): Promise<Record<string, unknown> | null> {
+  const run = data(await read(`/repos/${repo}/actions/runs/${runId}`));
+  const repository = data(run.repository);
+  return (
+      run.id === runId &&
+        typeof repository.full_name === "string" &&
+        repository.full_name.toLowerCase() === repo.toLowerCase() &&
+        run.event === "workflow_dispatch" &&
+        run.path === workflowPath
+    ) ?
+      run
+    : null;
+}
+
+/** The run is a dispatched Radius application delete in `repo`. */
+export async function assertDeleteApplicationRun(
+  repo: string,
+  runId: number,
+  read: (path: string) => Promise<unknown>
+): Promise<void> {
+  if (!(await readDeleteApplicationRun(repo, runId, read)))
+    throw new Error(
+      "The delete result does not come from a Radius application delete run."
+    );
+}
+
 export async function assertOriginalFailedDeleteRun(
   repo: string,
   runId: number,
   read: (path: string) => Promise<unknown>
 ): Promise<void> {
-  const run = data(await read(`/repos/${repo}/actions/runs/${runId}`));
-  const repository = data(run.repository);
+  const run = await readDeleteApplicationRun(repo, runId, read);
   if (
-    run.id !== runId ||
-    typeof repository.full_name !== "string" ||
-    repository.full_name.toLowerCase() !== repo.toLowerCase() ||
+    !run ||
     run.run_attempt !== 1 ||
-    run.event !== "workflow_dispatch" ||
-    run.path !== workflowPath ||
     typeof run.status !== "string" ||
     run.conclusion !== "failure" ||
     !confirmedWorkflowConclusion({
@@ -295,11 +321,19 @@ async function executePreparedDelete(
     );
   if (!Object.hasOwn(workflows, `delete-${identity.provider}.yml`))
     throw new Error("The approved deployment provider is not enabled.");
-  const revision = await resolveApplicationDeleteRevision(repo, workflows, {
-    read: github.read,
-    file: async (owner, path, sha) =>
-      (await github.file(owner, path, sha))?.content ?? null
-  });
+  // An Azure deployment can still be deleted by the workflows a release
+  // before AWS committed, so a protected branch needs no update for it.
+  const azureOnly =
+    identity.provider === "azure" ? azureOnlyDeleteWorkflows(workflows) : null;
+  const revision = await resolveApplicationDeleteRevision(
+    repo,
+    azureOnly ? [workflows, azureOnly] : [workflows],
+    {
+      read: github.read,
+      file: async (owner, path, sha) =>
+        (await github.file(owner, path, sha))?.content ?? null
+    }
+  );
   let ref: string;
   let registration: number;
   let commit: string;
@@ -309,16 +343,29 @@ async function executePreparedDelete(
     registration = revision.workflowId;
     commit = revision.commit;
   } else {
+    let selected = workflows;
+    if (azureOnly) {
+      const dispatcher = await github.file(repo, workflowPath, branch);
+      if (
+        dispatcher &&
+        matchesApplicationDeleteWorkflow(
+          workflowFile,
+          dispatcher.content,
+          azureOnly[workflowFile]
+        )
+      )
+        selected = azureOnly;
+    }
     // Commit providers before the dispatcher so registration never points at
     // an incomplete reusable workflow set.
-    const files = Object.keys(workflows).sort(
+    const files = Object.keys(selected).sort(
       (a, b) => Number(a === workflowFile) - Number(b === workflowFile)
     );
     let updatedDispatcher = false;
     for (const name of files) {
       const path = `.github/workflows/${name}`;
       const current = await github.file(repo, path, branch);
-      const expected = workflows[name];
+      const expected = selected[name];
       if (
         current &&
         matchesApplicationDeleteWorkflow(name, current.content, expected)
@@ -364,11 +411,7 @@ async function executePreparedDelete(
       );
       if (
         !current ||
-        !matchesApplicationDeleteWorkflow(
-          name,
-          current.content,
-          workflows[name]
-        )
+        !matchesApplicationDeleteWorkflow(name, current.content, selected[name])
       )
         throw new Error(`Could not verify the synchronized ${name}.`);
       workflowDigests[name] = deleteWorkflowDigest(current.content);
