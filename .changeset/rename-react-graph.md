@@ -1,5 +1,5 @@
 ---
-"@radius-project/react-graph": major
+"@radius-project/react-graph": minor
 ---
 
-**Changed:** Install `@radius-project/react-graph` instead of `@radius-project/graph-react` and update component, type, brand, and CSS imports to use the new package name. The exports are unchanged; there is no compatibility alias.
+**Changed:** Publish the React graph renderer as `@radius-project/react-graph`; its component, type, brand, and CSS exports remain unchanged.
