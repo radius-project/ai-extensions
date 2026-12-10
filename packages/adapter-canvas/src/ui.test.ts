@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { radiusBrandMarkSvg } from "@radius-project/graph-react/brand";
+import { radiusBrandMarkSvg } from "@radius-project/react-graph/brand";
 import { radiusMark, subTabs } from "./ui.js";
 
 describe("radiusMark", () => {

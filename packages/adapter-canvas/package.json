@@ -33,7 +33,7 @@
   "dependencies": {
     "@radius-project/adapter-shared": "workspace:*",
     "@radius-project/core": "workspace:*",
-    "@radius-project/graph-react": "workspace:*",
+    "@radius-project/react-graph": "workspace:*",
     "yaml": "catalog:"
   },
   "devDependencies": {

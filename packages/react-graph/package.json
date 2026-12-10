@@ -1,11 +1,11 @@
 {
-  "name": "@radius-project/graph-react",
+  "name": "@radius-project/react-graph",
   "version": "0.1.0",
   "private": false,
   "repository": {
     "type": "git",
     "url": "git+https://github.com/radius-project/ai-extensions.git",
-    "directory": "packages/graph-react"
+    "directory": "packages/react-graph"
   },
   "description": "Browser-safe Radius graph visualization for React applications.",
   "license": "Apache-2.0",

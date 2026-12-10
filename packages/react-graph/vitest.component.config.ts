@@ -3,7 +3,7 @@ import { playwright } from "@vitest/browser-playwright";
 
 export default defineConfig({
   test: {
-    name: "graph-react-component",
+    name: "react-graph-component",
     include: ["src/**/*.browser.test.ts"],
     testTimeout: 10_000,
     setupFiles: ["./test/browser-setup.ts"],

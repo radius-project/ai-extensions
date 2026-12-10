@@ -2,12 +2,12 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { createElement, version } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { RadiusGraph, mountRadiusGraph } from "@radius-project/graph-react";
+import { RadiusGraph, mountRadiusGraph } from "@radius-project/react-graph";
 
 import {
   RADIUS_BRAND_MARK,
   radiusBrandMarkSvg
-} from "@radius-project/graph-react/brand";
+} from "@radius-project/react-graph/brand";
 import {
   normalizeLiveGraph,
   graphContextKey
@@ -50,9 +50,9 @@ for (const hidden of [
   "@radius-project/core",
   "@radius-project/core/modeling",
   "@radius-project/core/src/graph/index.ts",
-  "@radius-project/graph-react/presentation",
-  "@radius-project/graph-react/theme.css",
-  "@radius-project/graph-react/src/index.ts"
+  "@radius-project/react-graph/presentation",
+  "@radius-project/react-graph/theme.css",
+  "@radius-project/react-graph/src/index.ts"
 ]) {
   assert.throws(() => require.resolve(hidden), {
     code: "ERR_PACKAGE_PATH_NOT_EXPORTED"

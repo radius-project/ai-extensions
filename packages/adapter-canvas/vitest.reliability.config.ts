@@ -165,8 +165,8 @@ export default defineConfig({
           name: "canvas-reliability"
         }
       },
-      "../graph-react/vitest.config.ts",
-      "../graph-react/vitest.component.config.ts"
+      "../react-graph/vitest.config.ts",
+      "../react-graph/vitest.component.config.ts"
     ]
   }
 });

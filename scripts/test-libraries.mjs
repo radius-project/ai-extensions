@@ -39,7 +39,7 @@ const require = createRequire(import.meta.url);
 const artifacts = join(repoRoot, ".artifacts", "libraries");
 mkdirSync(artifacts, { recursive: true });
 const runDirectory = mkdtempSync(join(artifacts, "consumer-"));
-const graphRoot = join(repoRoot, "packages", "graph-react");
+const graphRoot = join(repoRoot, "packages", "react-graph");
 const coreRoot = join(repoRoot, "packages", "core");
 const candidates = join(artifacts, "packages");
 const dependencyTarballs = join(runDirectory, "dependencies");
@@ -366,15 +366,15 @@ try {
   const coreManifest = readJson(join(coreRoot, "package.json"));
   const graphManifest = readJson(join(graphRoot, "package.json"));
   validateStylesheetBoundary(
-    readJson(join(artifacts, "graph-react-css-build.json"))
+    readJson(join(artifacts, "react-graph-css-build.json"))
   );
   validateStylesheetBoundary(
-    readJson(join(artifacts, "graph-react-base-css-build.json")),
+    readJson(join(artifacts, "react-graph-base-css-build.json")),
     "base.css"
   );
   for (const [directory, root] of [
     ["core", coreRoot],
-    ["graph-react", graphRoot]
+    ["react-graph", graphRoot]
   ]) {
     validateBuildBoundary(
       readJson(join(artifacts, `${directory}-build.json`)),
@@ -464,7 +464,7 @@ try {
     );
     const installedGraph = assertInstalledLibrary(
       consumer,
-      "graph-react",
+      "react-graph",
       graphTarball,
       coreManifest.version
     );
@@ -508,7 +508,7 @@ try {
     for (const stylesheet of ["base.css", "styles.css"]) {
       assert.deepEqual(
         readFileSync(
-          consumerRequire.resolve(`@radius-project/graph-react/${stylesheet}`)
+          consumerRequire.resolve(`@radius-project/react-graph/${stylesheet}`)
         ),
         readFileSync(join(graphRoot, "dist", stylesheet)),
         `Installed ${stylesheet} must match the built candidate byte-for-byte`
@@ -616,12 +616,12 @@ try {
       if (entry === "base-only") {
         assert.ok(
           inputs.some((input) =>
-            input.replaceAll("\\", "/").endsWith("/graph-react/dist/base.css")
+            input.replaceAll("\\", "/").endsWith("/react-graph/dist/base.css")
           )
         );
         assert.equal(
           inputs.some((input) =>
-            /\/graph-react\/dist\/(?:styles|theme)\.css$/.test(
+            /\/react-graph\/dist\/(?:styles|theme)\.css$/.test(
               input.replaceAll("\\", "/")
             )
           ),
@@ -635,7 +635,7 @@ try {
     writeJson(join(artifacts, `react-${major}-smoke.json`), {
       react: overrides.get("react").manifest.version,
       core: coreManifest.version,
-      graphReact: graphManifest.version,
+      reactGraph: graphManifest.version,
       runtime: "passed",
       declarations: "passed",
       browserBundle: "passed",
