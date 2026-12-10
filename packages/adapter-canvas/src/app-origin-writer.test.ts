@@ -184,6 +184,48 @@ describe("write-app-origin", () => {
     );
   });
 
+  it("records the stage and provider of a stage skill only when they are given", () => {
+    const repo = checkout();
+
+    const result = run(
+      [repo.appPath, "--stage", "complete", "--provider", "aws"],
+      repo.root
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(fs.readFileSync(repo.originPath, "utf8"))).toMatchObject({
+      stage: "complete",
+      provider: "aws"
+    });
+    run([repo.appPath], repo.root);
+    expect(
+      Object.keys(JSON.parse(fs.readFileSync(repo.originPath, "utf8")))
+    ).toEqual([
+      "generatedAt",
+      "sourceCommit",
+      "skillVersion",
+      "radiusVersion",
+      "appBicepHash"
+    ]);
+  });
+
+  it.each([
+    [["--stage", "deploy"], "--stage must be one of model, plan, complete"],
+    [
+      ["--stage", "plan", "--provider", "gcp"],
+      "--provider must be one of azure, aws"
+    ],
+    [["--provider", "azure"], "--provider needs --stage."]
+  ])("refuses %j without writing a record", (args, message) => {
+    const repo = checkout();
+
+    const result = run([repo.appPath, ...args], repo.root);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(message);
+    expect(fs.existsSync(repo.originPath)).toBe(false);
+  });
+
   it("hashes a CRLF checkout the same as its LF original", () => {
     const repo = checkout(MODEL.replace(/\n/gu, "\r\n"));
 

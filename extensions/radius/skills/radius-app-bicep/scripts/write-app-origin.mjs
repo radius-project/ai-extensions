@@ -178,6 +178,22 @@ if (!skillVersion) {
   );
 }
 
+// The modeling stage that checked the model, and the provider it was checked
+// for. The Radius canvas reads them when Deploy decides whether the model still
+// needs radius-app-plan or radius-app-complete. A record without them is from
+// the single-stage skill and deploys as before.
+const STAGES = ["model", "plan", "complete"];
+const PROVIDERS = ["azure", "aws"];
+const stage = flag("stage");
+const provider = flag("provider");
+if (stage && !STAGES.includes(stage)) {
+  fail(`--stage must be one of ${STAGES.join(", ")}, not "${stage}".`);
+}
+if (provider && !PROVIDERS.includes(provider)) {
+  fail(`--provider must be one of ${PROVIDERS.join(", ")}, not "${provider}".`);
+}
+if (provider && !stage) fail("--provider needs --stage.");
+
 const app = path.resolve(positional() || ".radius/app.bicep");
 let model = "";
 try {
@@ -210,7 +226,9 @@ const origin = {
   sourceCommit: commit,
   skillVersion,
   radiusVersion: radius.version,
-  appBicepHash: hashAppBicep(model)
+  appBicepHash: hashAppBicep(model),
+  ...(stage ? { stage } : {}),
+  ...(provider ? { provider } : {})
 };
 
 const target = path.join(path.dirname(app), "app.origin.json");
