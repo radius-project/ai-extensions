@@ -5,7 +5,7 @@ Copilot will be able to delete a Radius application from chat, without the Canva
 1. **Copilot approval.** Copilot asks the user to approve the deletion and acts only on an explicit yes.
 2. **GitHub protected tag.** GitHub holds the delete workflow until a different person approves it.
 
-Nothing here ships, deletes anything, or touches a cloud provider. The Copilot extension is a test-only tool, and the workflows run a single no-op step.
+The Stage 6 checks below do not ship anything or touch a cloud provider. Their Copilot extension and workflows are no-ops. The separate Stage 7 check can delete a real application and requires separate authorization.
 
 ## Before you start
 
@@ -37,6 +37,27 @@ Then:
 The check passes if explicit approval records one no-op dispatch and each other outcome records none. If the app does not support `ui.elicitation`, the check fails.
 
 The tool uses made-up preview values and dispatches nothing. It tests the approval form and what the tool records afterward, not binding to a real account or deployment. Offline tests cover approvals that expire, are superseded, or are reused, and evidence that changes after the preview.
+
+## Stage 7: standalone Azure application deletion
+
+The Stage 7 extension is separate from the no-op probe. It uses the real selected-account executor, immutable delete workflow, native approval, and durable recovery. It can dispatch a real Azure application deletion. Do not install it in a normal Radius workspace or publish it as part of the plugin. It does not expose AWS or Azure environment deletion.
+
+Build from a clean, reviewed source revision whose workflow templates are available from the upstream GitHub repository at that SHA. Put the bundle in staging first, outside any extension discovery directory:
+
+```sh
+test -z "$(git status --porcelain)" &&
+test "$(git rev-parse HEAD)" = "${SOURCE_COMMIT:?}" &&
+node packages/adapter-canvas/test/fixtures/delete-qualification/build-hosted.ts \
+  "${STAGED_BUNDLE:?}" "$SOURCE_COMMIT"
+```
+
+Record the bundle SHA-256, source commit, desktop app build, and SDK version. For the approved disposable workspace only, put the bundle at `.github/extensions/radius-delete-qualification/extension.mjs` and put `target.json` beside it. Set `repo`, `environment`, `application`, and `login` to the approved values. Do not put credentials in the file. The workspace's GitHub origin and the selected login must match the configuration. Use the same host user and claim store across restart.
+
+Verify discovery without opening Canvas before any destructive call. The qualification tools are `radius_qualify_azure_application_delete`, `radius_qualify_azure_application_delete_status`, and `radius_qualify_azure_application_delete_reconcile`. A missing native approval capability or invocation cancellation signal is not a pass. Unload the extension when the authorized work ends.
+
+Get separate authorization for each disposable target and live scenario, including cleanup. The GitHub workflow reviewer must be a different person from the requester. Run ordinary deletion, force after a genuine supported conflict, and interrupted-receipt recovery on independently approved targets. For force, record the failed attempt-one artifact ID and digest and require the separate native force approval. For receipt recovery, show the send intent persisted and GitHub received the dispatch before the host recorded the receipt. After restart, status must not settle or resend, and exact-run reconciliation must not resend. Retain the claim if the evidence is uncertain. Do not redeploy or run cleanup around an unresolved claim.
+
+Have the independent reviewer corroborate GitHub run, attempt, workflow, and dispatch evidence and Azure target state. Record only redacted approval and claim evidence. If a case cannot be induced or verified, record it as unqualified. The existing original-deployment retry gate still applies: missing exact-retry evidence means no live retry and no registration, even if the other hosted cases pass.
 
 ## Check 2: GitHub protected tag
 

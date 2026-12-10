@@ -12,6 +12,7 @@ import {
   target
 } from "../../test/support/server/application-delete-fixture.js";
 import { createApplicationDeleteTools } from "./application-delete-tools.js";
+import { createApplicationDeleteConfirmation } from "./application-delete-confirmation.js";
 import { createSelectedDeleteRecoveryGitHub } from "../server/services/guarded-application-delete.js";
 
 type Ports = Parameters<typeof createApplicationDeleteTools>[0];
@@ -167,6 +168,50 @@ it("binds ordinary and separate force approvals to the exact failed run, proof, 
     );
   });
 });
+
+it.each([true, false])(
+  "dispatches through native confirmation only when the separate force prompt is approved (%s)",
+  async (approveForce) => {
+    await setup(async ({ ports, context, setRow, send }) => {
+      setRow({ ...row, status: "delete-failed" });
+      const elicit = vi
+        .fn<
+          Parameters<typeof createApplicationDeleteConfirmation>[0]["elicit"]
+        >()
+        .mockResolvedValueOnce({ action: "accept", content: { approve: true } })
+        .mockResolvedValueOnce(
+          approveForce ?
+            { action: "accept", content: { approve: true } }
+          : { action: "decline" }
+        );
+      const tools = createApplicationDeleteTools({
+        ...ports,
+        confirm: createApplicationDeleteConfirmation({
+          supportsElicitation: () => true,
+          elicit
+        })
+      });
+      const result = tools.delete({ ...request, force: true }, context);
+      if (approveForce) {
+        await expect(result).resolves.toMatchObject({
+          kind: "accepted",
+          runId: 99
+        });
+        expect(send).toHaveBeenCalledOnce();
+      } else {
+        await expect(result).rejects.toThrow("not separately approved");
+        expect(send).not.toHaveBeenCalled();
+      }
+      const prompts = elicit.mock.calls.map(([params]) => params.message);
+      expect(prompts).toEqual([
+        expect.stringContaining("Approve application deletion?"),
+        expect.stringContaining(
+          `Conflict artifact: ${proof.artifactId}; digest: ${proof.digest}`
+        )
+      ]);
+    });
+  }
+);
 
 it.each([
   "decline",

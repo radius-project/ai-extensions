@@ -1,5 +1,7 @@
-import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { parse } from "yaml";
@@ -9,6 +11,7 @@ import {
   executeNoopDispatch,
   type Preview
 } from "../fixtures/delete-qualification/approval.js";
+import { buildHostedDeleteQualification } from "../fixtures/delete-qualification/build-hosted.js";
 
 const preview: Preview = {
   accountId: 12,
@@ -31,6 +34,81 @@ const preview: Preview = {
 const accept = { action: "accept", content: { approve: true } } as const;
 const evidence = { ...preview, correlationId: "dep-one" };
 type Execute = Parameters<typeof createApprovalProbe>[0]["execute"];
+
+it("loads only the qualification tools in a disposable workspace and rejects invalid requests", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "radius-delete-hosted-"));
+  try {
+    const extension = join(
+      workspace,
+      ".github",
+      "extensions",
+      "radius-delete-qualification"
+    );
+    await mkdir(extension, { recursive: true });
+    execFileSync("git", ["init", "--quiet"], { cwd: workspace });
+    execFileSync(
+      "git",
+      ["remote", "add", "origin", "https://github.com/fixture/demo.git"],
+      { cwd: workspace }
+    );
+    await writeFile(
+      join(extension, "target.json"),
+      JSON.stringify({
+        ...preview.target,
+        login: preview.login
+      })
+    );
+    const outfile = join(extension, "extension.mjs");
+    await buildHostedDeleteQualification(outfile, "a".repeat(40), [
+      {
+        name: "host-sdk",
+        setup(builder) {
+          builder.onResolve(
+            { filter: /^@github\/copilot-sdk\/extension$/ },
+            (args) => ({
+              path: args.path,
+              namespace: "mock-sdk"
+            })
+          );
+          builder.onLoad({ filter: /.*/, namespace: "mock-sdk" }, () => ({
+            contents: `
+              import assert from "node:assert/strict";
+              export async function joinSession({ tools, canvases }) {
+                assert.equal(canvases, undefined);
+                assert.deepEqual(tools.map(({ name }) => name), [
+                  "radius_qualify_azure_application_delete",
+                  "radius_qualify_azure_application_delete_status",
+                  "radius_qualify_azure_application_delete_reconcile"
+                ]);
+                const invocation = { toolCallId: "test", signal: new AbortController().signal };
+                assert.throws(() => tools[0].handler({ force: "true" }, invocation), /explicit force flag/);
+                assert.throws(() => tools[2].handler({ runId: "4" }, invocation), /exact GitHub run ID/);
+                assert.throws(() => tools[1].handler({}, { toolCallId: "test" }), /cancellation signal/);
+                return { capabilities: { ui: { elicitation: false } } };
+              }
+            `
+          }));
+        }
+      }
+    ]);
+    execFileSync(process.execPath, [outfile], { cwd: workspace });
+    execFileSync(
+      "git",
+      ["remote", "set-url", "origin", "https://github.com/fixture/other.git"],
+      { cwd: workspace }
+    );
+    const result = spawnSync(process.execPath, [outfile], {
+      cwd: workspace,
+      encoding: "utf8"
+    });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "origin does not match the qualification repository"
+    );
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+}, 15_000);
 
 it("shows the binding fields and records the real dispatch boundary with no GitHub I/O", async () => {
   const elicit = vi.fn(async () => accept);

@@ -14,16 +14,14 @@ import {
 
 import { graphSourceOptions } from "./graph-source-options.js";
 import {
-  createDeploymentLookup,
   createDeploymentRepository,
-  createDeploymentIdentityReader,
-  createDeploymentObservationBindings,
   createGraphSourceBindings,
   createRadiusEnvironmentWorkflowDeletion,
   readWorkspaceFile,
   type DeploymentRuntime
 } from "@radius-project/adapter-shared";
 import { createDeploymentViews } from "./server/services/deployment-views.js";
+import { deploymentLookupFor } from "./server/services/deployment-lookup-wiring.js";
 import { createCanvasGraphSources } from "./server/graph-sources.js";
 import { createDeploymentAbandonmentViewService } from "./server/services/deployment-abandonment-view.js";
 import {
@@ -1308,8 +1306,6 @@ export function triggerDeployFailureNotice(
 // only surfaces deployment records produced by this workflow — records created
 // by other environment-bound workflows (verify-credentials, delete-application)
 // are not real application deployments and are filtered out.
-const DEPLOY_WORKFLOW_FILE = "run-rad-commands.yml";
-const DELETE_WORKFLOW_FILE = "delete-application.yml";
 
 export { DEPLOY_RAD_COMMANDS_STEP } from "@radius-project/core";
 
@@ -1366,7 +1362,6 @@ export {
 // How many of an environment's newest deployment records to resolve
 // concurrently before falling back to a serial walk. The relevant deploy/delete
 // record is almost always in the newest handful.
-const DEPLOY_MAX_PARALLEL_RECORDS = 10;
 
 // Resolve the CURRENT application deployment for a single environment, or null
 // when no application is deployed (no deploy/delete record, or the latest delete
@@ -1388,27 +1383,6 @@ async function resolveEnvDeployment(
     environment,
     appName
   );
-}
-
-function deploymentLookupFor(
-  execute: Parameters<typeof createDeploymentRepository>[0]["execute"],
-  redactDiagnostic = redactGhCredentials
-) {
-  const repository = createDeploymentRepository({ execute, redactDiagnostic });
-  return createDeploymentLookup({
-    repository,
-    readApplicationIdentity: createDeploymentIdentityReader({
-      ...createDeploymentObservationBindings({
-        execute,
-        redactDiagnostic
-      }),
-      redactDiagnostic
-    }),
-    ghOrThrow: (args) => repository.ghOrThrow(args, 12000),
-    deployWorkflowFile: DEPLOY_WORKFLOW_FILE,
-    deleteWorkflowFile: DELETE_WORKFLOW_FILE,
-    maxParallelRecords: DEPLOY_MAX_PARALLEL_RECORDS
-  });
 }
 
 /**
