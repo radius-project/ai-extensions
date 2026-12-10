@@ -4029,7 +4029,11 @@ function startDeploy(
       throw error;
     },
     errorMessage: (error) =>
-      error instanceof Error ? error.message : String(error)
+      error instanceof Error ? error.message : String(error),
+    readModelOnGitHub: async () => ({ status: "missing" }),
+    queuePreparation: async () => {
+      throw new Error("Unexpected preparation prompt");
+    }
   });
 
   const routes = createTestRouteTable(
@@ -4501,13 +4505,17 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
           const path =
             args[1].includes("/contents/.radius/app.bicep?") ?
               ".radius/app.bicep"
+            : args[1].includes("/contents/.radius/app.origin.json?") ?
+              ".radius/app.origin.json"
             : "app.bicep";
           expect(args[1]).toBe(
             `/repos/acme/widgets/contents/${path}?ref=feature/root`
           );
           reads.push(path);
+          // The branch has no stage record.
           const content =
-            path === ".radius/app.bicep" ?
+            path === ".radius/app.origin.json" ? null
+            : path === ".radius/app.bicep" ?
               managed === "model" ?
                 model
               : managed

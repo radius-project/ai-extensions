@@ -147,12 +147,19 @@ export function readJourneyConfig(
   return { enabled: true, config };
 }
 
-/** The prompt that starts the radius-app-bicep skill in the new session. */
+/**
+ * The prompt that runs the three modeling stages in the new session. The
+ * journey deploys from the default branch, not the session branch, so the
+ * Deploy button cannot prepare the model there: the session must finish it.
+ */
 export function modelingPrompt(): string {
   return (
-    "Use the radius-app-bicep skill to generate the Radius application model " +
-    "(.radius/app.bicep) for this repository. Do not commit or push. " +
-    "Do not deploy. Stop when the model is staged."
+    "Use the radius-app-model, radius-app-plan, and radius-app-complete " +
+    "skills, in that order, to generate the Radius application model " +
+    "(.radius/app.bicep) for this repository, ready to deploy to Azure. " +
+    "Run radius-app-plan and radius-app-complete with --provider azure. " +
+    "Do not commit or push. Do not deploy. " +
+    "Stop when radius-app-complete has published and staged the model."
   );
 }
 
@@ -215,28 +222,70 @@ export interface ModelProgress {
   ready: boolean;
   missingFiles: string[];
   unstagedFiles: string[];
+  /** Why `app.origin.json` does not yet show the Azure Stage 3 check. */
+  originProblem?: string;
 }
 
-/**
- * The skill is done when it published every model file and staged them with
- * `git add`. Staging is the skill's last step, so this is the ready signal.
- */
-export function classifyModelProgress(
-  existingFiles: ReadonlySet<string>,
-  stagedOutput: string
-): ModelProgress {
-  const staged = new Set(
-    stagedOutput
+export interface ModelGitStatus {
+  /** `git diff --cached --name-only` output. */
+  staged: string;
+  /** `git diff --name-only` output: changes after the last `git add`. */
+  unstaged: string;
+}
+
+function gitPaths(output: string): Set<string> {
+  return new Set(
+    output
       .split(/\r?\n/)
       .map((line) => line.trim().replaceAll("\\", "/"))
       .filter(Boolean)
   );
+}
+
+function azureCompletionProblem(
+  origin: string | undefined
+): string | undefined {
+  if (origin === undefined) return "app.origin.json is missing";
+  let record: unknown;
+  try {
+    record = JSON.parse(origin);
+  } catch {
+    return "app.origin.json is not valid JSON";
+  }
+  const fields = asRecord(record);
+  if (!fields) return "app.origin.json is not a JSON object";
+  if (fields.stage === "complete" && fields.provider === "azure")
+    return undefined;
+  return `app.origin.json records stage ${JSON.stringify(fields.stage ?? null)} for provider ${JSON.stringify(fields.provider ?? null)}, not "complete" for "azure"`;
+}
+
+/**
+ * The skills are done when radius-app-complete, the last stage, checked the
+ * model for Azure, and every model file is published and staged with
+ * `git add`. Each stage stages its files as its last step, so the files of an
+ * earlier stage are already staged while a later stage publishes. A file that
+ * changed after its last `git add` is not ready.
+ */
+export function classifyModelProgress(
+  existingFiles: ReadonlySet<string>,
+  git: ModelGitStatus,
+  origin: string | undefined
+): ModelProgress {
+  const staged = gitPaths(git.staged);
+  const unstaged = gitPaths(git.unstaged);
   const missingFiles = MODEL_FILES.filter((file) => !existingFiles.has(file));
-  const unstagedFiles = MODEL_FILES.filter((file) => !staged.has(file));
+  const unstagedFiles = MODEL_FILES.filter(
+    (file) => !staged.has(file) || unstaged.has(file)
+  );
+  const originProblem = azureCompletionProblem(origin);
   return {
-    ready: missingFiles.length === 0 && unstagedFiles.length === 0,
+    ready:
+      missingFiles.length === 0 &&
+      unstagedFiles.length === 0 &&
+      originProblem === undefined,
     missingFiles,
-    unstagedFiles
+    unstagedFiles,
+    ...(originProblem === undefined ? {} : { originProblem })
   };
 }
 

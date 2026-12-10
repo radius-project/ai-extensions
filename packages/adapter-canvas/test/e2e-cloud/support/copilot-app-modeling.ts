@@ -26,9 +26,11 @@ export function cloudModelingPrompt(applicationName: string): string {
     );
   return [
     "The test has removed the old .radius folder. Do not restore it from Git.",
-    "Use the radius-app-bicep skill to generate a new Radius application model in .radius/app.bicep.",
+    "Use the radius-app-model, radius-app-plan, and radius-app-complete skills, in that order, to generate a new Radius application model in .radius/app.bicep that is ready to deploy to Azure.",
+    "Run radius-app-plan and radius-app-complete with --provider azure.",
+    "Call radius_generate_app first, and run every skill script with the nodeCommand that it returns.",
     `Name the Radius application "${applicationName}".`,
-    "Do not commit, push, or deploy. Stop when the model files are written."
+    "Do not commit, push, or deploy. Stop after the radius-app-complete skill publishes the model."
   ].join(" ");
 }
 
@@ -132,7 +134,9 @@ export interface ModelReadiness {
  * The model is ready when every model file exists, every file was written
  * after baseline removal, no file changed since the previous poll, and the session
  * explicitly reports idle. The origin must record this generation, source
- * commit, and normalized model hash; checkout timestamps alone are not evidence.
+ * commit, and normalized model hash, and that radius-app-complete checked the
+ * model for Azure, the last stage that the prompt asks for; checkout
+ * timestamps alone are not evidence.
  */
 export function classifyModelReadiness(
   input: ModelReadinessInput
@@ -159,6 +163,8 @@ export function classifyModelReadiness(
       !input.model?.trim() || origin.appBicepHash !== hashAppBicep(input.model)
     ) ?
       "origin does not match the model"
+    : origin.stage !== "complete" || origin.provider !== "azure" ?
+      "origin does not record the complete stage for Azure"
     : undefined;
   return {
     ready:

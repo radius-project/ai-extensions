@@ -1,6 +1,6 @@
 # Azure provider value rules
 
-Use these rules for a predefined type when its `show-radius-type.mjs` result has an available managed-default Azure Recipe: `recipe.status` is `available`, `recipe.provenance` is `managed-release-default`, and `recipe.recipePack` is `azure-aks` (or `azure` on Radius releases before the `azure-aks` rename). In that case, `recipe.definition` is the exact matching registration, and `recipe.repository`, `recipe.commit`, and `recipe.path` identify its pinned pack source. Inspect `recipe.packDefinition` and the available `recipe.implementation.template` for implementation behavior; `implementation.resolvedSource` identifies the observed OCI digest, while a tagged registration remains mutable.
+Use these rules for a predefined type when its type card from `show-radius-type.mjs` shows an available Recipe in the `azure-aks` pack (or `azure` on Radius releases before the `azure-aks` rename). The card's registration is the exact matching Recipe.
 
 Check these values before writing `app.bicep`. Write each one as a string literal or a parameter with a literal default. If the application requires a value that the Recipe cannot deploy, stop and report the conflict. Do not silently rename a required database, container, topic, or model.
 
@@ -21,6 +21,6 @@ Check these values before writing `app.bicep`. Write each one as a string litera
 
 ## Defaults
 
-When the source does not set an optional property, use the exact default from the resolved schema and check that value against the selected Recipe.
+When the source does not set an optional property, use the default that its type card states, and check that value against the selected Recipe.
 
 Administrator usernames are required and have no schema default. Stage 1 sets them, and Stage 3 checks them against these rules.

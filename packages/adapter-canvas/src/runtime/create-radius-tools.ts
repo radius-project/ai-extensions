@@ -390,7 +390,7 @@ export function createRadiusTools(
             args
           );
           if (result.kind === "missing") {
-            return `Resource-type manifest not found at ${result.path}. Author it first (see the radius-app-bicep custom-resource-types reference), then re-run this tool.`;
+            return `Resource-type manifest not found at ${result.path}. Author it first (see the radius-app-model custom-types reference), then re-run this tool.`;
           }
           return `Published custom-type extension to ${result.target}. Reference it from .radius/bicepconfig.json and recompile the app graph through the Radius canvas.`;
         } catch (err) {
@@ -421,7 +421,7 @@ export function createRadiusTools(
               );
           if (result.kind === "refused") return result.error;
           if (result.kind === "missing") {
-            return `Recipe file not found at ${result.path}. Author it first (see the radius-app-bicep custom-resource-types reference), then re-run this tool.`;
+            return `Recipe file not found at ${result.path}. Author it first (see the radius-app-plan custom-recipes reference), then re-run this tool.`;
           }
           return `Published recipe to ${result.reference}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type.`;
         } catch (err) {

@@ -1,6 +1,6 @@
 # Wiring patterns for Stage 3
 
-Each pattern shows one shape. Check the facts for your model with `show-radius-type.mjs`: its `schema` gives the properties, read-only outputs, and secret keys, and, for Azure, its `recipe` gives the module that the provider's Recipe deploys and how its outputs map.
+Each pattern shows one shape. Check the facts for your model with the type cards that `show-radius-type.mjs` prints: the properties, read-only outputs, and secret keys, and, for Azure, the module that the Recipe deploys and the values and secrets that it returns.
 
 ## Contents
 

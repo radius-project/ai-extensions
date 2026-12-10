@@ -149,9 +149,12 @@ test.describe("generateEnvironmentName", () => {
   });
 });
 
-test("modelingPrompt names the skill and forbids commit, push, and deploy", () => {
+test("modelingPrompt names the stages for Azure and forbids commit, push, and deploy", () => {
   const prompt = modelingPrompt();
-  expect(prompt).toContain("radius-app-bicep");
+  expect(prompt).toContain(
+    "radius-app-model, radius-app-plan, and radius-app-complete skills, in that order"
+  );
+  expect(prompt).toContain("--provider azure");
   expect(prompt).toContain("Do not commit or push");
   expect(prompt).toContain("Do not deploy");
 });
@@ -209,13 +212,13 @@ test.describe("classifyModelProgress", () => {
     ".radius/bicepconfig.json",
     ".radius/app.origin.json"
   ]);
+  const staged =
+    ".radius/app.bicep\r\n.radius/bicepconfig.json\n.radius/app.origin.json\n.radius/.gitignore\n";
+  const complete = JSON.stringify({ stage: "complete", provider: "azure" });
 
-  test("is ready when all files exist and are staged", () => {
+  test("is ready when Stage 3 checked the model for Azure and all files are staged", () => {
     expect(
-      classifyModelProgress(
-        all,
-        ".radius/app.bicep\r\n.radius/bicepconfig.json\n.radius/app.origin.json\n.radius/.gitignore\n"
-      )
+      classifyModelProgress(all, { staged, unstaged: "" }, complete)
     ).toEqual({ ready: true, missingFiles: [], unstagedFiles: [] });
   });
 
@@ -223,21 +226,73 @@ test.describe("classifyModelProgress", () => {
     expect(
       classifyModelProgress(
         all,
-        ".radius\\app.bicep\n.radius\\bicepconfig.json\n.radius\\app.origin.json"
-      ).ready
-    ).toBe(true);
+        {
+          staged:
+            ".radius\\app.bicep\n.radius\\bicepconfig.json\n.radius\\app.origin.json",
+          unstaged: ".radius\\app.bicep"
+        },
+        complete
+      ).unstagedFiles
+    ).toEqual([".radius/app.bicep"]);
   });
 
   test("is not ready while files exist but are not staged", () => {
-    expect(classifyModelProgress(all, "")).toEqual({
+    expect(
+      classifyModelProgress(all, { staged: "", unstaged: "" }, complete)
+    ).toEqual({
       ready: false,
       missingFiles: [],
       unstagedFiles: [...all]
     });
   });
 
+  test("is not ready while a later stage has published files it has not staged", () => {
+    const progress = classifyModelProgress(
+      all,
+      { staged, unstaged: ".radius/app.bicep\n.radius/app.origin.json\n" },
+      complete
+    );
+    expect(progress.ready).toBe(false);
+    expect(progress.unstagedFiles).toEqual([
+      ".radius/app.bicep",
+      ".radius/app.origin.json"
+    ]);
+  });
+
+  const originCases: Array<[string, string | undefined, string]> = [
+    [
+      "an earlier stage",
+      JSON.stringify({ stage: "model" }),
+      'app.origin.json records stage "model" for provider null, not "complete" for "azure"'
+    ],
+    [
+      "another provider",
+      JSON.stringify({ stage: "complete", provider: "aws" }),
+      'app.origin.json records stage "complete" for provider "aws", not "complete" for "azure"'
+    ],
+    ["invalid JSON", "{", "app.origin.json is not valid JSON"],
+    ["a JSON array", "[]", "app.origin.json is not a JSON object"],
+    ["no record", undefined, "app.origin.json is missing"]
+  ];
+  for (const [name, origin, problem] of originCases) {
+    test(`is not ready when the origin has ${name}`, () => {
+      expect(
+        classifyModelProgress(all, { staged, unstaged: "" }, origin)
+      ).toEqual({
+        ready: false,
+        missingFiles: [],
+        unstagedFiles: [],
+        originProblem: problem
+      });
+    });
+  }
+
   test("is not ready before any file exists", () => {
-    const progress = classifyModelProgress(new Set(), "");
+    const progress = classifyModelProgress(
+      new Set(),
+      { staged: "", unstaged: "" },
+      undefined
+    );
     expect(progress.ready).toBe(false);
     expect(progress.missingFiles).toHaveLength(3);
   });

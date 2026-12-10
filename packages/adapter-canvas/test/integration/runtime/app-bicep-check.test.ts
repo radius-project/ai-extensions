@@ -4070,7 +4070,10 @@ describe("provisioned username copies", () => {
       /error username-copy: web\.properties\.containers\.web\.env\.ORDER_QUEUE_USERNAME: this value repeats the username set at rabbitmq\.properties\.username, so nothing keeps the two equal\./u
     );
     assert.match(result.stderr, /<resource>\.properties\.username/u);
-    assert.match(result.stderr, /Provisioned service usernames/u);
+    assert.match(
+      result.stderr,
+      /references\/wiring\.md of the radius-app-complete skill/u
+    );
     assert.doesNotMatch(result.stderr, /\u2014/u);
   });
 
