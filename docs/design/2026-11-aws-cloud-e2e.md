@@ -146,7 +146,9 @@ Why some steps work the way they do:
 - **Radius build:** the AWS workflows use Radius `edge` on purpose, because no Radius release has the fixes AWS needs yet. A planned change moves AWS to that release before AWS ships. Each run records the Radius versions it used.
 - **Probe pods:** Kubernetes Jobs in the app's namespace with the app's Radius labels, so the lifecycle design's cleanup rule covers them. A probe that can't start, or can't try the connect because its image lacks a tool or the node can't resolve the name, fails the test instead of passing as a timeout. The probe image needs `getent`, `nc`, and `date`, so BusyBox doesn't work and Alpine does.
 
-Each managed service in the pack gets a row in the connection check and a resource in the fixture app, added by the recipe that adds the service.
+Each managed service in the pack gets a row in the connection check and a resource in the fixture app.
+
+**Recipe stage.** The pack's other services join behind one switch, off by default: `AWS_RECIPE_STAGE_DEFAULT` in `support/aws-recipe-stage.ts`. It stays off until the canvas pins an `aws-eks` pack with their recipes (#1374), and Radius edge has the released types their connections need (#1373). A run can turn it on or off with `RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE`. With it on, the fixture app adds PostgreSQL, SQL Server, Redis, MongoDB, RabbitMQ, Search, object storage, and models to the main environment, each connected to one container, and the connection check also signs requests to Search, S3, and Bedrock with that container's Pod Identity role. Before the app delete, a new stage deletes the app while its bucket has an object. The delete must fail and keep the bucket and the object. The test then empties the bucket, and the app delete is retried and removes everything (radius-project/radius#14106). DocumentDB isn't offered in `us-west-1`, which is fine, because the app deploys only to the main environment.
 
 ### Cleanup
 
@@ -175,16 +177,18 @@ Radius's daily cleanup job in the same account deletes RDS, S3, and log resource
 
 ### Time budget
 
-Each test stage has a time limit, and the suite's limits must add up to less than the job's timeout, so Playwright stops first and saves its trace. A test in the repo checks this. GitHub allows at most 360 minutes per job, and Azure's limits add up to 274 minutes today (329 on the app host), so they come down to fit both clouds:
+Each test stage has a time limit, and the suite's limits must add up to less than the job's timeout, so Playwright stops first and saves its trace. A test in the repo checks this. GitHub allows at most 360 minutes per job, so Azure's limits come down to fit both clouds, and again to fit AWS's recipe stage:
 
 | Host     | Azure limits | AWS limits | Setup, teardown, and diagnostics | Job timeout |
 | -------- | ------------ | ---------- | -------------------------------- | ----------- |
-| Harness  | 150          | 180        | 25                               | 360         |
-| App host | 130          | 150        | 40                               | 360         |
+| Harness  | 120          | 200        | 40                               | 360         |
+| App host | 173          | Not run    | 47                               | 360         |
 
-Azure's 150 minutes is still twice its longest recent run.
+Azure's 118 minutes give each stage about twice its longest time in the eight nightly runs from December 4 to 10, 2026.
 
-The worst case counts every step, not only the suites. Every step but the two suites has its own time limit, each a few times what it takes today, and each suite counts as Playwright's global timeout plus 2 minutes to start and write its report. On the harness that is 5 minutes for the runner, 38 for the other steps, Azure's 142 plus 2, and AWS's 167 plus 2: 356 of 360 minutes. A test sums the workflow's own limits and fails when they don't fit. The app host's limits are lower because it adds the app start once and a modeling stage per cloud. The local run sets AWS's limits from measured times.
+AWS has two sets of limits. Without the recipe stage they add up to 167 minutes. With it they add up to 196: Radius retries a bucket delete for about 41 minutes before it fails, and deletes the app's other resources in parallel meanwhile, so the blocked delete gets 52 minutes. The retried delete, which only removes the emptied bucket, gets 12 instead of 28. The deploy gets 42 instead of 45, because the new services deploy beside the two databases, which stay the longest chain. The recipe stage's limits come from each recipe's own measured create and delete until a run with the stage measures them.
+
+The worst case counts every step, not only the suites. Every step but the two suites has its own time limit, each a few times what it takes today, and each suite counts as Playwright's global timeout plus 2 minutes to start and write its report. On the harness that is 5 minutes for the runner, 35 for the other steps, Azure's 118 plus 2, and AWS's 196 plus 2 with the recipe stage: 358 of 360 minutes. A test sums the workflow's own limits, with AWS's longer set, and fails when they don't fit. The app host runs only Azure, with the app start and a modeling stage added: 5 minutes for the runner, 42 for the other steps, and Azure's 173 plus 2, so 222 of 360 minutes. The local run sets AWS's limits from measured times.
 
 ### Rollout
 

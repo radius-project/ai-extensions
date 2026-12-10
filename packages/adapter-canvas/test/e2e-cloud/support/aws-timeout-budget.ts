@@ -1,11 +1,16 @@
 // The AWS Cloud E2E suite's time limits, in one place so the local run's
 // measurements change only this file. The comments give the local run's
 // measured time; each limit leaves room for AWS being slower, within the
-// suite's 180 minutes.
+// suite's 200 minutes.
+//
+// The journey has two profiles. Without the recipe stage
+// (support/aws-recipe-stage.ts) it deploys the two MySQL databases. With it,
+// it also deploys every other aws-eks recipe service and runs the app delete
+// that a bucket with objects fails.
 
 const MINUTE_MS = 60_000;
 
-/** The AWS journey's stages, in the order they run. */
+/** The AWS journey's stages without the recipe stage, in the order they run. */
 export const AWS_STAGE_TIMEOUTS_MS = {
   // 1.7 to 2.0 minutes with no version update. Holds the whole node group
   // start (AWS_NODE_GROUP_START_TIMEOUT_MS) and the preflight's settle wait;
@@ -33,12 +38,59 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   tokenRefresh: 1 * MINUTE_MS
 } as const;
 
-export const AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS = Object.values(
-  AWS_STAGE_TIMEOUTS_MS
-).reduce((total, limit) => total + limit, 0);
+/**
+ * The stages with the recipe stage, in the order they run. Until a run with
+ * the recipe stage measures them, the new limits come from each recipe's
+ * own measured create and delete.
+ */
+export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
+  preflight: AWS_STAGE_TIMEOUTS_MS.preflight,
+  createMainEnvironment: AWS_STAGE_TIMEOUTS_MS.createMainEnvironment,
+  createSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment,
+  // 28.5 to 28.9 minutes with the two databases, which stay the longest
+  // chain: database, client, second database. The new services deploy beside
+  // it, the slowest being SQL Server and OpenSearch at 21 minutes, then the
+  // container connected to all of them.
+  deploy: 42 * MINUTE_MS,
+  // The probes run at the same time rather than one after another.
+  connectionCheck: 6 * MINUTE_MS,
+  // Radius tries to delete a bucket with objects 21 times, 60 seconds apart,
+  // and fails after about 41 minutes (radius-project/radius#14106). It
+  // deletes the app's other resources in parallel in that time.
+  deleteBlockedByBucket: 52 * MINUTE_MS,
+  // The retried delete removes only the emptied bucket, then the stage
+  // checks each database's final snapshot.
+  deleteApplication: 12 * MINUTE_MS,
+  deleteSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
+  // 4.7 and 5.7 minutes.
+  deleteMainEnvironment: 10 * MINUTE_MS,
+  leftovers: AWS_STAGE_TIMEOUTS_MS.leftovers,
+  tokenRefresh: AWS_STAGE_TIMEOUTS_MS.tokenRefresh
+} as const;
+
+/** The stage limits of one profile. */
+export function awsStageTimeouts(
+  recipeStage: boolean
+): typeof AWS_STAGE_TIMEOUTS_MS | typeof AWS_RECIPE_STAGE_TIMEOUTS_MS {
+  return recipeStage ? AWS_RECIPE_STAGE_TIMEOUTS_MS : AWS_STAGE_TIMEOUTS_MS;
+}
+
+/** The sum of one profile's stage limits. */
+export function awsSerialTestTimeoutBudgetMs(recipeStage: boolean): number {
+  return Object.values(awsStageTimeouts(recipeStage)).reduce(
+    (total, limit) => total + limit,
+    0
+  );
+}
 
 // The app delete workflow took 11.2 and 11.3 minutes with one database.
 export const AWS_APP_DELETE_TIMEOUT_MS = 20 * MINUTE_MS;
+// With the recipe stage, the delete that fails: Radius's 41 minutes of
+// retries and the workflow's 4 minutes to start and save its state.
+export const AWS_BLOCKED_APP_DELETE_TIMEOUT_MS = 48 * MINUTE_MS;
+// With the recipe stage, the retry: a minute for the bucket, plus the
+// workflow's 4 minutes.
+export const AWS_RETRIED_APP_DELETE_TIMEOUT_MS = 8 * MINUTE_MS;
 
 // The fixture's managed services the connection check probes: its two
 // databases.
@@ -53,13 +105,14 @@ export const AWS_HOOK_TIMEOUT_MS = 20 * MINUTE_MS;
 // cancelled part way leaves its resource "Updating" in the saved state, and
 // every later change to it gets a 409. A whole app delete took 11 to 12.2
 // minutes, so this lets one that just started finish, and leaves the rest of
-// the hook for the release. A deploy takes 28 minutes, so one still running
-// is left to the cleanup workflow.
+// the hook for the release. A deploy takes 28 minutes, and a delete that a
+// bucket blocks 46, so one still running is left to the cleanup workflow.
 export const AWS_TEARDOWN_RUN_WAIT_MS = 15 * MINUTE_MS;
 
 /** The AWS suite's share of the Cloud E2E job on the default harness. */
-export const AWS_SUITE_TIMEOUT_MS =
-  AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS + AWS_HOOK_TIMEOUT_MS;
+export function awsSuiteTimeoutMs(recipeStage: boolean): number {
+  return awsSerialTestTimeoutBudgetMs(recipeStage) + AWS_HOOK_TIMEOUT_MS;
+}
 
 // Node groups: an update at zero nodes, then the scale-up until the pool's
 // nodes are Ready.

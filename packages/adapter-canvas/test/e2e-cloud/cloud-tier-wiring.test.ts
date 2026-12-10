@@ -13,10 +13,14 @@ import chromiumConfig from "../../playwright.config.js";
 import reliabilityConfig from "../../vitest.reliability.config.js";
 import vitestConfig from "../../vitest.config.js";
 import {
+  AWS_RECIPE_STAGE_DEFAULT,
+  AWS_RECIPE_STAGE_ENV
+} from "./support/aws-recipe-stage.js";
+import {
   AWS_HOOK_TIMEOUT_MS,
-  AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS,
-  AWS_STAGE_TIMEOUTS_MS,
-  AWS_SUITE_TIMEOUT_MS
+  awsSerialTestTimeoutBudgetMs,
+  awsStageTimeouts,
+  awsSuiteTimeoutMs
 } from "./support/aws-timeout-budget.js";
 import {
   CLOUD_HOOK_TEARDOWN_HEADROOM_MS,
@@ -76,7 +80,10 @@ describe("the cloud Playwright config", () => {
   it("allows far longer than the Chromium tier for a real cloud round trip", () => {
     const chromiumTimeout = chromiumConfig.timeout ?? 0;
     expect(cloudConfig.timeout).toBeGreaterThan(chromiumTimeout);
-    expect(cloudConfig.timeout).toBeGreaterThanOrEqual(30 * 60 * 1000);
+    // The per-test default also bounds the hooks, so it covers teardown.
+    expect(cloudConfig.timeout).toBeGreaterThanOrEqual(
+      CLOUD_HOOK_TEARDOWN_HEADROOM_MS
+    );
     expect(cloudConfig.expect?.timeout).toBeGreaterThan(0);
   });
 
@@ -205,8 +212,12 @@ describe("the cloud Playwright config for AWS", () => {
     vi.resetModules();
   });
 
-  async function loadConfig(cloud: string): Promise<typeof cloudConfig> {
+  async function loadConfig(
+    cloud: string,
+    recipeStage = ""
+  ): Promise<typeof cloudConfig> {
     vi.stubEnv(CLOUD_E2E_CLOUD_ENV, cloud);
+    vi.stubEnv(AWS_RECIPE_STAGE_ENV, recipeStage);
     vi.resetModules();
     return (await import("../../playwright.cloud.config.js")).default;
   }
@@ -214,7 +225,9 @@ describe("the cloud Playwright config for AWS", () => {
   it("collects only the AWS journey, with its own budget and output", async () => {
     const config = await loadConfig("aws");
     expect(config.testMatch).toBe("**/aws-environment.cloud.spec.ts");
-    expect(config.globalTimeout).toBe(AWS_SUITE_TIMEOUT_MS);
+    expect(config.globalTimeout).toBe(
+      awsSuiteTimeoutMs(AWS_RECIPE_STAGE_DEFAULT)
+    );
     expect(config.outputDir).toBe("test-results/cloud-aws");
     expect(
       (config.reporter as [string, unknown][]).find(
@@ -228,16 +241,38 @@ describe("the cloud Playwright config for AWS", () => {
     expect(config.globalSetup).toBe(chromiumConfig.globalSetup);
   });
 
-  it("keeps every AWS stage and its teardown inside one renewed token", async () => {
-    const config = await loadConfig("aws");
-    expect(config.timeout).toBe(
-      Math.max(...Object.values(AWS_STAGE_TIMEOUTS_MS), AWS_HOOK_TIMEOUT_MS)
-    );
-    expect(config.timeout).toBeLessThan(
-      CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
-    );
-    expect(AWS_SUITE_TIMEOUT_MS - AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS).toBe(
-      AWS_HOOK_TIMEOUT_MS
+  it.each([
+    ["on", true],
+    ["off", false]
+  ])(
+    "takes the AWS budget of the recipe stage the run asks for (%s)",
+    async (value, recipeStage) => {
+      const config = await loadConfig("aws", value);
+      expect(config.globalTimeout).toBe(awsSuiteTimeoutMs(recipeStage));
+      expect(config.timeout).toBe(
+        Math.max(
+          ...Object.values(awsStageTimeouts(recipeStage)),
+          AWS_HOOK_TIMEOUT_MS
+        )
+      );
+      expect(config.timeout).toBeLessThan(
+        CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
+      );
+      expect(
+        awsSuiteTimeoutMs(recipeStage) -
+          awsSerialTestTimeoutBudgetMs(recipeStage)
+      ).toBe(AWS_HOOK_TIMEOUT_MS);
+    }
+  );
+
+  it("keeps the Azure budget when the AWS recipe stage is on", async () => {
+    const config = await loadConfig("azure", "on");
+    expect(config.globalTimeout).toBe(CLOUD_SUITE_TIMEOUT_MS);
+  });
+
+  it("fails to load for an unknown recipe stage value instead of running the other profile", async () => {
+    await expect(loadConfig("aws", "true")).rejects.toThrow(
+      AWS_RECIPE_STAGE_ENV
     );
   });
 

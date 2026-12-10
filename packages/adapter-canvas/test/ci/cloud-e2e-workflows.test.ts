@@ -319,17 +319,22 @@ describe("cloud-e2e.yml", () => {
     // honest instead of silently invalidating a hardcoded pair.
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const jobMinutes = workflow.jobs?.["cloud-e2e"]?.["timeout-minutes"] ?? 0;
-    const minutes = (cloud: CloudE2ECloud, host: CloudCanvasHost) => {
-      const suite = selectCloudSuite(cloud, host);
-      expect(suite.timeout).toBeGreaterThan(0);
-      expect(suite.globalTimeout).toBeGreaterThan(suite.timeout);
-      return suite.globalTimeout / 60_000;
-    };
+    // The AWS suite's longer profile, so the job fits whether or not a run
+    // has the recipe stage.
+    const minutes = (cloud: CloudE2ECloud, host: CloudCanvasHost) =>
+      Math.max(
+        ...[false, true].map((recipeStage) => {
+          const suite = selectCloudSuite(cloud, host, recipeStage);
+          expect(suite.timeout).toBeGreaterThan(0);
+          expect(suite.globalTimeout).toBeGreaterThan(suite.timeout);
+          return suite.globalTimeout / 60_000;
+        })
+      );
     // GitHub's limit for a job.
     expect(jobMinutes).toBe(360);
-    // The design's shares: Azure 150 and AWS 180 on the harness.
-    expect(minutes("azure", "harness")).toBeLessThanOrEqual(150);
-    expect(minutes("aws", "harness")).toBeLessThanOrEqual(180);
+    // The design's shares: Azure 120 and AWS 200 on the harness.
+    expect(minutes("azure", "harness")).toBeLessThanOrEqual(120);
+    expect(minutes("aws", "harness")).toBeLessThanOrEqual(200);
 
     // The worst case: every step at its own limit, each suite at Playwright's
     // global timeout plus a margin to start and write its report, and the
@@ -371,7 +376,7 @@ describe("cloud-e2e.yml", () => {
     expect(worstCase("harness")).toBeLessThanOrEqual(jobMinutes);
     expect(worstCase("copilot-app")).toBeLessThanOrEqual(jobMinutes);
     expect(cloudConfig.globalTimeout).toBe(
-      selectCloudSuite("azure", "harness").globalTimeout
+      selectCloudSuite("azure", "harness", false).globalTimeout
     );
   });
 
@@ -723,7 +728,8 @@ ${remove}
     );
     expect(
       ["azure", "aws"].map(
-        (cloud) => selectCloudSuite(cloud as CloudE2ECloud, "harness").outputDir
+        (cloud) =>
+          selectCloudSuite(cloud as CloudE2ECloud, "harness", false).outputDir
       )
     ).toEqual(["test-results/cloud", "test-results/cloud-aws"]);
     expect(upload?.if).toBe("always()");
@@ -1120,7 +1126,7 @@ describe("cloud-e2e.yml AWS steps", () => {
       "role-duration-seconds": 21600
     });
     expect(21600 / 60).toBeGreaterThan(
-      selectCloudSuite("aws", "harness").globalTimeout / 60_000 + 25
+      selectCloudSuite("aws", "harness", true).globalTimeout / 60_000 + 25
     );
   });
 

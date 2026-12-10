@@ -205,7 +205,7 @@ jobs:
 
       - name: Install dependencies
         if: steps.fixture.outputs.configured == 'true'
-        timeout-minutes: 4
+        timeout-minutes: 3
         run: pnpm install --frozen-lockfile
 
       - name: Select the Radius release
@@ -536,7 +536,7 @@ jobs:
       # the fresh token above. Failures here never change the journey result.
       - name: Collect gh diagnostics
         if: always() && steps.fixture.outputs.configured == 'true'
-        timeout-minutes: 3
+        timeout-minutes: 2
         continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.diagnostics-token.outputs.token }}
@@ -636,7 +636,7 @@ jobs:
 
       - name: Upload traces, reports, and cloud diagnostics
         if: always()
-        timeout-minutes: 3
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cloud-e2e-diagnostics

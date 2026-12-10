@@ -85,6 +85,10 @@ import {
 import { createKubectlJourneyKubernetes } from "./support/aws-journey-ports.js";
 import type { AwsJourneyPorts } from "./support/aws-journey-support.js";
 import { readAwsRunVersions } from "./support/aws-node-groups.js";
+import {
+  AWS_RECIPE_STAGE_ENV,
+  resolveAwsRecipeStage
+} from "./support/aws-recipe-stage.js";
 import { checkAwsPodIdentity } from "./support/aws-pod-identity.js";
 import { checkDeployRoleRegionScope } from "./support/aws-policy-simulator-check.js";
 import { runConnectionCheck } from "./support/aws-connection-probe.js";
@@ -671,6 +675,12 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test.beforeAll(async () => {
     if (!gate.enabled) throw new Error(gate.reason);
     if (!awsConfig) throw new Error(awsFailure);
+    // Its stages aren't in this spec yet, so a run that asks for them fails
+    // rather than passing without them.
+    if (resolveAwsRecipeStage(process.env[AWS_RECIPE_STAGE_ENV]))
+      throw new Error(
+        `${AWS_RECIPE_STAGE_ENV} is on, but the AWS journey doesn't have the recipe stage yet. Unset it to run the journey.`
+      );
     if (!githubPackagesToken)
       throw new Error("GH_PACKAGES_TOKEN is required for the AWS journey.");
     if (!githubPackagesUser)
