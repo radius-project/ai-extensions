@@ -475,7 +475,6 @@ it("reports only the exact active Azure operation without mutating storage", () 
     }
     for (const mismatch of [
       { operationId: "unknown" },
-      { environmentId: 10 },
       { accountId: 18 },
       { login: "other" }
     ]) {

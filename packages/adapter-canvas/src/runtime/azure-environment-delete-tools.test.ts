@@ -1,7 +1,10 @@
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDeploymentMutationClaims } from "@radius-project/adapter-shared";
+import {
+  createDeploymentMutationClaims,
+  type AzureDeleteReservation
+} from "@radius-project/adapter-shared";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { createAzureEnvironmentDeleteHandlers } from "./azure-environment-delete-tools.js";
 
@@ -13,10 +16,26 @@ const request = {
 const target = {
   host: "github.com",
   repositoryId: 7,
-  environment: "preview",
-  environmentId: 9,
   accountId: 17,
   login: "operator"
+};
+
+const reservation: AzureDeleteReservation = {
+  ...target,
+  environment: request.environment,
+  environmentId: 9,
+  operationId: request.operationId,
+  repository: request.repo,
+  tenantId: "tenant",
+  clientId: "client",
+  subscriptionId: "subscription",
+  resourceGroup: "group",
+  cluster: "cluster",
+  registry: "ghcr.io",
+  archive: "octo/todo/preview",
+  workflowId: 11,
+  workflowRevision: "a".repeat(40),
+  workflowChainDigest: "b".repeat(64)
 };
 
 it("blocks start and retry before authorization or journal access", () => {
@@ -73,34 +92,38 @@ it("looks up only the identity verified by authorization", async () => {
   await expect(handlers.status(request)).resolves.toEqual({
     kind: "unavailable"
   });
-  expect(lookup).toHaveBeenCalledWith({ ...target, operationId: "op" });
+  expect(lookup).toHaveBeenCalledWith({
+    ...target,
+    environment: request.environment,
+    operationId: request.operationId
+  });
 });
+
+it.each(["different-operation", "application-delete-claim"] as const)(
+  "hides %s from exact-operation status",
+  async (kind) => {
+    const handlers = createAzureEnvironmentDeleteHandlers({
+      authorize: async () => target,
+      lookup: () => ({ kind })
+    });
+    await expect(handlers.status(request)).resolves.toEqual({
+      kind: "not-found"
+    });
+  }
+);
 
 it("reports unresolved and settled evidence from the real journal without exposing it", async () => {
   const root = mkdtempSync(join(tmpdir(), "radius-offline-delete-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const claims = createDeploymentMutationClaims(root);
-  const result = claims.reserveAzureDelete({
-    ...target,
-    operationId: request.operationId,
-    repository: request.repo,
-    tenantId: "tenant",
-    clientId: "client",
-    subscriptionId: "subscription",
-    resourceGroup: "group",
-    cluster: "cluster",
-    registry: "ghcr.io",
-    archive: "octo/todo/preview",
-    workflowId: 11,
-    workflowRevision: "a".repeat(40),
-    workflowChainDigest: "b".repeat(64)
-  });
+  const result = claims.reserveAzureDelete(reservation);
   if (result.kind !== "acquired") throw new Error("Expected owner");
   const { owner } = result;
   const handlers = createAzureEnvironmentDeleteHandlers({
     authorize: async () => target,
     lookup: claims.lookupAzureDelete
   });
+
   try {
     owner.record({ kind: "possible-send", correlationId: "test" });
     await expect(handlers.status(request)).resolves.toEqual({
@@ -115,6 +138,58 @@ it("reports unresolved and settled evidence from the real journal without exposi
     await expect(handlers.status(request)).resolves.toEqual({
       kind: "settled-nonexecution"
     });
+  } finally {
+    owner.close();
+  }
+});
+
+it("reports unfinished and completed cleanup without a live environment identity", async () => {
+  const root = mkdtempSync(join(tmpdir(), "radius-offline-delete-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const claims = createDeploymentMutationClaims(root);
+  const result = claims.reserveAzureDelete(reservation);
+  if (result.kind !== "acquired") throw new Error("Expected owner");
+  const { owner } = result;
+  const handlers = createAzureEnvironmentDeleteHandlers({
+    authorize: async () => target,
+    lookup: claims.lookupAzureDelete
+  });
+  try {
+    owner.record({ kind: "possible-send", correlationId: "test" });
+    owner.record({ kind: "receipt", runId: 42, attempt: 1 });
+    owner.record({ kind: "state-saved", manifestDigest: "c".repeat(64) });
+    for (const stage of ["credential", "environment"] as const) {
+      owner.record({ kind: "cleanup-intent", stage });
+      owner.record({
+        kind: "cleanup-settled",
+        stage,
+        evidenceDigest: "d".repeat(64)
+      });
+    }
+    await expect(handlers.status(request)).resolves.toEqual({
+      kind: "active",
+      phase: "cleanup-unfinished"
+    });
+    owner.record({ kind: "cleanup-intent", stage: "package" });
+    owner.record({
+      kind: "cleanup-settled",
+      stage: "package",
+      evidenceDigest: "e".repeat(64)
+    });
+    owner.complete();
+    const replacement = claims.reserveAzureDelete({
+      ...reservation,
+      environmentId: 10,
+      operationId: "replacement"
+    });
+    if (replacement.kind !== "acquired") throw new Error("Expected new owner");
+    try {
+      await expect(handlers.status(request)).resolves.toEqual({
+        kind: "completed"
+      });
+    } finally {
+      replacement.owner.discardUnsent();
+    }
   } finally {
     owner.close();
   }

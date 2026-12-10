@@ -13,7 +13,7 @@ interface StatusRequest {
 interface AzureDeleteStatusPorts {
   authorize(
     target: Omit<StatusRequest, "operationId">
-  ): Promise<Omit<Parameters<Lookup>[0], "operationId"> | null>;
+  ): Promise<Omit<Parameters<Lookup>[0], "environment" | "operationId"> | null>;
   lookup: Lookup;
 }
 
@@ -36,7 +36,14 @@ export function createAzureEnvironmentDeleteHandlers(
         return { kind: "invalid-target" } as const;
       const target = await ports.authorize({ repo, environment });
       if (!target) return { kind: "unauthorized" } as const;
-      return ports.lookup({ ...target, operationId });
+      // The saved operation identifies the environment even after its removal.
+      const result = ports.lookup({ ...target, environment, operationId });
+      if (
+        result.kind === "different-operation" ||
+        result.kind === "application-delete-claim"
+      )
+        return { kind: "not-found" } as const;
+      return result;
     }
   };
 }

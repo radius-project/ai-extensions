@@ -81,7 +81,6 @@ type AzureDeleteNonexecution =
     };
 
 interface AzureDeleteLookup extends DeploymentMutationTarget {
-  environmentId: number;
   operationId: string;
   accountId: number;
   login: string;
@@ -352,7 +351,6 @@ function matchesAzureLookup(
 ): boolean {
   return (
     reservation.operationId === input.operationId &&
-    reservation.environmentId === input.environmentId &&
     reservation.accountId === input.accountId &&
     reservation.login.toLowerCase() === input.login.toLowerCase()
   );
