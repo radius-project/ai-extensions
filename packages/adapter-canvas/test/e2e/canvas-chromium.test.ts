@@ -10652,6 +10652,147 @@ test.describe("Radius Canvas in Chromium", () => {
     });
   });
 
+  // Radius refuses the delete because it can't confirm what a failed recipe
+  // deployment created (#1302). The force question names the deployment, and
+  // once the forced delete finishes the Deployments page lists what it skipped.
+  test("forces past an unrecoverable recipe cleanup inventory and lists what Radius skipped @safety", async ({
+    page,
+    canvas
+  }) => {
+    const deployment = `/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe${"1795135835408970296".repeat(4)}`;
+    const hostile = '<img src=x onerror="window.__forcedXss=1">';
+    const forcedRun = `https://github.com/${REPOSITORY}/actions/runs/77`;
+    const deletes: unknown[] = [];
+    const results: string[] = [];
+    const listings: { fresh: boolean }[] = [];
+    let deleted = false;
+    await page.clock.install();
+    await routeDeployedPage(page, () => "delete-failed");
+    await page.route("**/api/list-deployments**", async (route) => {
+      listings.push({
+        fresh: new URL(route.request().url()).searchParams.get("fresh") === "1"
+      });
+      await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          deleteLogin: "fixture-user",
+          deployments:
+            deleted ?
+              []
+            : [
+                {
+                  app: "radius-app",
+                  environment: "fixture-environment",
+                  status: "delete-failed",
+                  deploymentId: "7",
+                  provider: "azure",
+                  runAttempt: 1,
+                  runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+                  identity: { state: "known", application: "radius-app" }
+                }
+              ]
+        })
+      });
+    });
+    await page.route("**/api/delete-conflict**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conflict: true,
+          resourceState: "",
+          cleanupInventoryUnavailable: true,
+          unrecoverableDeployments: [deployment, hostile],
+          forced: false,
+          detail: ""
+        })
+      });
+    });
+    await page.route("**/api/delete-deployment", async (route) => {
+      deletes.push(route.request().postDataJSON());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ success: true, runUrl: forcedRun, forced: true })
+      });
+    });
+    await page.route("**/api/forced-delete-result**", async (route) => {
+      results.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          read: true,
+          skippedDeployments: [deployment, hostile],
+          skippedListIncomplete: false,
+          detail: ""
+        })
+      });
+    });
+
+    await gotoCanvas(page, canvas, "deployed");
+    await page.getByRole("button", { name: "Retry Delete" }).click();
+    const confirmModal = page.locator("#env-confirm-modal");
+    await expect(confirmModal).toContainText("Force delete this deployment?");
+    await expect(confirmModal).toContainText(
+      "Radius can't confirm which resources a failed recipe deployment created"
+    );
+    await expect(page.locator("#env-confirm-usage-label")).toHaveText(
+      "Radius can't confirm what these recipe deployments created:"
+    );
+    await expect(page.locator("#env-confirm-usage-list li")).toHaveText([
+      deployment,
+      hostile
+    ]);
+    await expect(page.locator("#env-confirm-usage-list img")).toHaveCount(0);
+    // A long deployment ID wraps inside the dialog instead of widening it.
+    const usage = page.locator("#env-confirm-usage-list");
+    expect(
+      await usage.evaluate((list) => list.scrollWidth <= list.clientWidth)
+    ).toBe(true);
+    await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await expectNoWcagViolations(page);
+
+    await page.getByRole("button", { name: "Force delete" }).click();
+    await page.waitForURL(/[?&]page=deploying&/);
+    expect(deletes).toEqual([
+      expect.objectContaining({
+        force: true,
+        application: "radius-app",
+        deploymentId: "7",
+        provider: "azure"
+      })
+    ]);
+
+    const status = page.locator("#deploy-inline-status");
+    await expect(status).toContainText("Force deleting deployment");
+    await expect.poll(() => listings.length).toBeGreaterThan(0);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    deleted = true;
+    await nextDeleteCheck(page, listings);
+
+    await expect(status).toContainText("has been successfully deleted.");
+    await expect(status).toContainText(
+      `Radius skipped, or may have skipped, cleanup for these failed recipe deployments, so resources they created may remain: ${deployment}, ${hostile}.`
+    );
+    await expect(status.locator("img")).toHaveCount(0);
+    expect(await page.evaluate(() => "__forcedXss" in window)).toBe(false);
+    await expect(
+      status.getByRole("link", { name: /View delete workflow run/ })
+    ).toHaveAttribute("href", forcedRun);
+    expect(
+      await status.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth
+      )
+    ).toBe(true);
+    expect(results).toHaveLength(1);
+    const query = new URL(results[0]).searchParams;
+    expect(query.get("application")).toBe("radius-app");
+    expect(query.get("runUrl")).toBe(forcedRun);
+  });
+
   // The forced delete starts on the Deployed graph page and is followed on the
   // Deployments page. Without a run URL, only the deleted record's ID tells
   // this delete's failure apart from the one that made the user force it.

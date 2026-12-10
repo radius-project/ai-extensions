@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   DELETE_RESULT_ARTIFACT,
   DELETE_RESULT_FILE,
-  probeDeleteConflict
+  probeDeleteConflict,
+  readForcedDeleteResult
 } from "./delete-conflict.js";
 import type {
   DeleteConflictDependencies,
@@ -130,6 +131,8 @@ describe("probeDeleteConflict", () => {
     await expect(run()).resolves.toEqual({
       state: "conflict",
       resourceState: "Updating",
+      cleanupInventoryUnavailable: false,
+      unrecoverableDeployments: [],
       forced: false,
       forceProof: {
         artifactId: 9,
@@ -151,7 +154,33 @@ describe("probeDeleteConflict", () => {
     await expect(run()).resolves.toEqual({
       state: "conflict",
       resourceState: "Updating",
+      cleanupInventoryUnavailable: false,
+      unrecoverableDeployments: [],
       forced: true,
+      forceProof: {
+        artifactId: 9,
+        digest: expect.stringMatching(/^[a-f0-9]{64}$/u)
+      }
+    });
+  });
+
+  it("proves force when Radius can't recover a failed recipe deployment's cleanup inventory", async () => {
+    const deployment =
+      "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1795135835408970296";
+    const { run } = probe({
+      downloadArtifact: async () =>
+        resultFiles({
+          ...FAILED_CONFLICT_RESULT,
+          output: `Code: RecipeCleanupInventoryUnavailable\ncannot confirm which resources failed deployment "${deployment}" of recipe "default" created, so they may still exist.`
+        })
+    });
+
+    await expect(run()).resolves.toEqual({
+      state: "conflict",
+      resourceState: "",
+      cleanupInventoryUnavailable: true,
+      unrecoverableDeployments: [deployment],
+      forced: false,
       forceProof: {
         artifactId: 9,
         digest: expect.stringMatching(/^[a-f0-9]{64}$/u)
@@ -280,7 +309,7 @@ describe("probeDeleteConflict", () => {
     await expect(run()).resolves.toEqual({
       state: "unknown",
       detail:
-        "The failed delete run's artifacts could not be listed: HTTP 403: Forbidden."
+        "The delete run's artifacts could not be listed: HTTP 403: Forbidden."
     });
   });
 
@@ -296,7 +325,7 @@ describe("probeDeleteConflict", () => {
 
     await expect(run()).resolves.toEqual({
       state: "unknown",
-      detail: `The failed delete run no longer has a ${DELETE_RESULT_ARTIFACT} artifact, so why it failed cannot be established.`
+      detail: `The delete run no longer has a ${DELETE_RESULT_ARTIFACT} artifact, so its result cannot be read.`
     });
     expect(calls.downloaded).toEqual([]);
   });
@@ -311,7 +340,7 @@ describe("probeDeleteConflict", () => {
     await expect(run()).resolves.toEqual({
       state: "unknown",
       detail:
-        "The failed delete run's result could not be downloaded: HTTP 403: Forbidden."
+        "The delete run's result could not be downloaded: HTTP 403: Forbidden."
     });
   });
 
@@ -320,7 +349,7 @@ describe("probeDeleteConflict", () => {
 
     await expect(run()).resolves.toEqual({
       state: "unknown",
-      detail: `The ${DELETE_RESULT_ARTIFACT} artifact could not be downloaded from the failed delete run.`
+      detail: `The ${DELETE_RESULT_ARTIFACT} artifact could not be downloaded from the delete run.`
     });
   });
 
@@ -338,4 +367,115 @@ describe("probeDeleteConflict", () => {
       detail: `The ${DELETE_RESULT_FILE} written by the failed delete run could not be read.`
     });
   });
+});
+
+describe("readForcedDeleteResult", () => {
+  const skipped =
+    "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+  const FORCED_SUCCESS = {
+    schemaVersion: "1.0",
+    outcome: "succeeded",
+    exitCode: 0,
+    resourceType: "application",
+    name: "demo",
+    forced: true,
+    output: `  Warning: /planes/radius/local/resourceGroups/default/providers/Radius.Security/secrets/rejected was deleted, but Radius could not confirm which resources its failed recipe deployments created, so the forced delete skipped them: ${skipped}. Check for leftover resources and remove them by hand.`
+  };
+  const target = { repo: "octo/app", application: "demo", runUrl: RUN_URL };
+
+  function reads(
+    files: ArtifactFiles | null = resultFiles(FORCED_SUCCESS),
+    artifacts: WorkflowArtifact[] = [resultArtifact()]
+  ) {
+    const calls: ProbeCalls = { listed: [], downloaded: [] };
+    return {
+      calls,
+      dependencies: {
+        listArtifacts: async (repo: string, runId?: number | string | null) => {
+          calls.listed.push({ repo, runId });
+          return artifacts;
+        },
+        downloadArtifact: async (repo: string, artifact: WorkflowArtifact) => {
+          calls.downloaded.push({ repo, artifact });
+          return files;
+        }
+      }
+    };
+  }
+
+  it("lists the deployments the forced delete's own run skipped", async () => {
+    const { calls, dependencies } = reads();
+
+    await expect(readForcedDeleteResult(target, dependencies)).resolves.toEqual(
+      {
+        state: "read",
+        skippedDeployments: [skipped],
+        skippedListIncomplete: false
+      }
+    );
+    expect(calls.listed).toEqual([{ repo: "octo/app", runId: 4242 }]);
+    expect(calls.downloaded).toEqual([
+      { repo: "octo/app", artifact: resultArtifact() }
+    ]);
+  });
+
+  it.each([
+    ["an empty run URL", ""],
+    ["another repository's run", "https://github.com/other/app/actions/runs/1"]
+  ])("reads nothing for %s", async (_case, runUrl) => {
+    const { calls, dependencies } = reads();
+
+    await expect(
+      readForcedDeleteResult({ ...target, runUrl }, dependencies)
+    ).resolves.toEqual({
+      state: "unknown",
+      detail: "The forced delete has no workflow run to read its result from."
+    });
+    expect(calls.listed).toEqual([]);
+  });
+
+  it("passes on an artifact read failure", async () => {
+    const { dependencies } = reads(null);
+
+    await expect(readForcedDeleteResult(target, dependencies)).resolves.toEqual(
+      {
+        state: "unknown",
+        detail: `The ${DELETE_RESULT_ARTIFACT} artifact could not be downloaded from the delete run.`
+      }
+    );
+  });
+
+  it.each([
+    [
+      "a delete that was not forced",
+      { ...FORCED_SUCCESS, forced: false },
+      "The delete run did not record a successful forced delete."
+    ],
+    [
+      "a failed delete",
+      { ...FORCED_SUCCESS, outcome: "failed" },
+      "The delete run did not record a successful forced delete."
+    ],
+    [
+      "another application's result",
+      { ...FORCED_SUCCESS, name: "other" },
+      "The delete result does not identify the requested application."
+    ],
+    [
+      "an unreadable result",
+      null,
+      `The ${DELETE_RESULT_FILE} written by the delete run could not be read.`
+    ]
+  ])(
+    "reports nothing it can't trust for %s",
+    async (_case, payload, detail) => {
+      const { dependencies } = reads(
+        payload ? resultFiles(payload) : { [DELETE_RESULT_FILE]: "{oops" }
+      );
+
+      await expect(
+        readForcedDeleteResult(target, dependencies)
+      ).resolves.toEqual({ state: "unknown", detail });
+    }
+  );
 });
