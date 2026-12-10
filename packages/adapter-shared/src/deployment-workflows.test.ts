@@ -231,7 +231,7 @@ describe("deployment workflow production bindings", () => {
     });
     h.files.set(key, document.toString());
     await expect(
-      h.workflows.verifyAppFileInput("owner/app", "topic")
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
     ).resolves.toBeUndefined();
   });
 
