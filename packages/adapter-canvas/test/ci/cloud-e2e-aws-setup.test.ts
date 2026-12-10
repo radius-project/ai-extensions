@@ -1007,6 +1007,9 @@ describe("build/cloud-e2e/aws", () => {
       [second, VALUES.SECOND_CLUSTER, VALUES.SECOND_REGION]
     ]) {
       expect(config.metadata).toMatchObject({ name, region });
+      // The runbook adds a version in standard support at setup time, so a
+      // pinned one here would go out of support and give a duplicate key.
+      expect(config.metadata.version).toBeUndefined();
       expect(config.accessConfig.authenticationMode).toBe("API");
       expect(config.vpc.clusterEndpoints).toEqual({
         publicAccess: true,
@@ -1030,6 +1033,22 @@ describe("build/cloud-e2e/aws", () => {
       main.managedNodeGroups.map((group: { name: string }) => group.name)
     ).toEqual(AWS_MAIN_NODE_GROUPS.filter((name) => name !== "isolated"));
     expect(second.managedNodeGroups).toBeUndefined();
+  });
+
+  it("runs the setup runbook's behavior suite in CI", async () => {
+    // Steps 1 and 3 of the runbook are executed against stubs in
+    // build/scripts/cloud-e2e-aws-runbook_test.sh. If it stops being wired
+    // into a workflow it stops running, and nothing else would notice.
+    const selftests = await readFile(
+      path.resolve(
+        DIRECTORY,
+        "../../../.github/workflows/extension-selftests.yml"
+      ),
+      "utf8"
+    );
+
+    expect(selftests).toContain("build/scripts/cloud-e2e-aws-runbook_test.sh");
+    expect(selftests).toContain("build/scripts/cloud-e2e-aws-runbook*.sh");
   });
 
   it("budgets $200 for the two test regions with one alert", async () => {

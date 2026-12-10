@@ -57,6 +57,7 @@ jobs:
               'build/scripts/verify-contrib-consumers*.sh' \
               'build/scripts/update-radius-installer*.sh' \
               'build/scripts/cloud-e2e-lease*.sh' \
+              'build/scripts/cloud-e2e-aws-runbook*.sh' \
               'build/scripts/cloud-e2e-cleanup-lib*.sh'
           )
           if [ "${#scripts[@]}" -eq 0 ]; then
@@ -76,6 +77,7 @@ jobs:
               '.github/extension/**/*_test.sh' \
               'build/scripts/update-radius-installer_test.sh' \
               'build/scripts/cloud-e2e-lease_test.sh' \
+              'build/scripts/cloud-e2e-aws-runbook_test.sh' \
               'build/scripts/cloud-e2e-cleanup-lib_test.sh'
           )
           if [ "${#tests[@]}" -eq 0 ]; then
