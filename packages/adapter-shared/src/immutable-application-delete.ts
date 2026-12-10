@@ -31,6 +31,21 @@ type SelectedGitHub = Parameters<typeof resolveImmutableDeleteBundle>[1] &
     resolveDeployment(target: Target): Promise<DeploymentRow | null>;
   };
 
+interface DeleteApprovalContext {
+  accountId: number;
+  repositoryId: number;
+  correlationId: string;
+  target: Target;
+  identity: AdmittedApplicationDelete;
+  login: string;
+  workflow: { ref: string; commit: string; id: number };
+}
+
+type ForceAuthorization = {
+  probeConflict: Parameters<typeof admitApplicationDelete>[3]["probeConflict"];
+  verifyApproval(context: DeleteApprovalContext): Promise<boolean>;
+};
+
 function refuseForce(): never {
   throw new Error("Force deletion is not supported by this entry point.");
 }
@@ -42,14 +57,8 @@ export async function executeImmutableApplicationDelete(input: {
   force: boolean;
   awsEnabled: boolean;
   github: SelectedGitHub;
-  verifyApproval(context: {
-    accountId: number;
-    correlationId: string;
-    target: Target;
-    identity: AdmittedApplicationDelete;
-    login: string;
-    workflow: { ref: string; commit: string; id: number };
-  }): Promise<boolean>;
+  verifyApproval(context: DeleteApprovalContext): Promise<boolean>;
+  forceAuthorization?: ForceAuthorization;
   now: Dispatch["now"];
   id: Dispatch["id"];
   assertCurrent: Dispatch["assertCurrent"];
@@ -62,13 +71,14 @@ export async function executeImmutableApplicationDelete(input: {
     force,
     awsEnabled,
     verifyApproval,
+    forceAuthorization,
     now,
     id,
     assertCurrent
   } = input;
   const target = { ...input.target };
   const selection = { ...input.selection };
-  if (force) refuseForce();
+  if (force && !forceAuthorization) refuseForce();
   if (!approvedLogin || approvedLogin !== github.login)
     return {
       kind: "refused",
@@ -91,13 +101,17 @@ export async function executeImmutableApplicationDelete(input: {
   assertCurrent();
   await github.verifyIdentity();
   const admit = () =>
-    admitApplicationDelete(target, selection, false, {
+    admitApplicationDelete(target, selection, force, {
       async resolveDeployment() {
         const row = await github.resolveDeployment({ ...target });
         return row?.environment === target.environment ? row : null;
       },
-      probeConflict: refuseForce
+      probeConflict: forceAuthorization?.probeConflict ?? refuseForce
     });
+  const repository = await readDeploymentMutationRepository(
+    target.repo,
+    (path) => github.read(path)
+  );
   const dispatch = async (
     journal: PrepareDeleteJournal,
     accountId: number
@@ -105,15 +119,41 @@ export async function executeImmutableApplicationDelete(input: {
     const sourceRevision = await resolveDeleteTemplateCommit((path) =>
       github.read(path)
     );
-    const bundle = await resolveImmutableDeleteBundle(
-      {
-        repo: target.repo,
-        sourceRevision,
-        variant: selection.provider === "aws" ? "azure-aws" : "azure"
-      },
-      github
-    );
+    const resolveBundle = async () => {
+      const bundle = await resolveImmutableDeleteBundle(
+        {
+          repo: target.repo,
+          sourceRevision,
+          variant: selection.provider === "aws" ? "azure-aws" : "azure"
+        },
+        github
+      );
+      if (force) {
+        const [dispatcher, provider] = await Promise.all([
+          github.file(
+            target.repo,
+            ".github/workflows/delete-application.yml",
+            bundle.commit
+          ),
+          github.file(
+            target.repo,
+            `.github/workflows/delete-${selection.provider}.yml`,
+            bundle.commit
+          )
+        ]);
+        if (
+          !dispatcher?.includes("approved_force_proof:") ||
+          !provider?.includes("approved-force-proof:")
+        )
+          throw new Error(
+            "The approved immutable workflow does not support guarded force deletion."
+          );
+      }
+      return bundle;
+    };
+    const bundle = await resolveBundle();
     const admitted = await admit();
+    assertCurrent();
     if (admitted.kind !== "admitted")
       return {
         kind: "refused",
@@ -122,10 +162,28 @@ export async function executeImmutableApplicationDelete(input: {
             admitted.error
           : `Deletion admission refused: ${admitted.kind}.`
       };
+    const proof = admitted.identity.forceProof && {
+      ...admitted.identity.forceProof
+    };
+    if (
+      force &&
+      (admitted.identity.runAttempt !== 1 ||
+        !proof ||
+        !Number.isSafeInteger(proof.artifactId) ||
+        proof.artifactId < 1 ||
+        !/^[a-f0-9]{64}$/u.test(proof.digest))
+    )
+      return {
+        kind: "refused",
+        error: "Force deletion requires a verifiable conflict artifact."
+      };
     return dispatchApprovedApplicationDelete({
       target,
-      identity: admitted.identity,
-      force: false,
+      identity: {
+        ...admitted.identity,
+        ...(proof ? { forceProof: proof } : {})
+      },
+      force,
       ref: bundle.ref,
       workflowId: bundle.workflowIds.application,
       read: (path) => github.read(path),
@@ -146,11 +204,15 @@ export async function executeImmutableApplicationDelete(input: {
         commit: bundle.commit
       }),
       async verifyApproval({ correlationId }) {
-        const approved = await verifyApproval({
+        const approvalContext = (): DeleteApprovalContext => ({
           accountId,
+          repositoryId: repository.id,
           correlationId,
           target: { ...target },
-          identity: { ...admitted.identity },
+          identity: {
+            ...admitted.identity,
+            ...(proof ? { forceProof: { ...proof } } : {})
+          },
           login: approvedLogin,
           workflow: {
             ref: bundle.ref,
@@ -158,26 +220,53 @@ export async function executeImmutableApplicationDelete(input: {
             id: bundle.workflowIds.application
           }
         });
-        if (approved !== true)
+        if ((await verifyApproval(approvalContext())) !== true)
           throw new Error(
             "The current delete request was not explicitly approved."
           );
+        assertCurrent();
+        if (
+          force &&
+          (await forceAuthorization?.verifyApproval(approvalContext())) !== true
+        )
+          throw new Error(
+            "The current force delete was not separately approved."
+          );
+        assertCurrent();
         if (github.login !== approvedLogin)
           throw new Error(
             "The selected GitHub account does not match the approval."
           );
         await github.verifyIdentity();
-        if ((await admit()).kind !== "admitted")
+        const currentRepository = await readDeploymentMutationRepository(
+          target.repo,
+          (path) => github.read(path)
+        );
+        if (currentRepository.id !== repository.id)
+          throw new Error("The approved GitHub repository changed.");
+        const currentBundle = await resolveBundle();
+        if (
+          currentBundle.ref !== bundle.ref ||
+          currentBundle.commit !== bundle.commit ||
+          currentBundle.workflowIds.application !==
+            bundle.workflowIds.application
+        )
+          throw new Error("The approved immutable workflow changed.");
+        const refreshed = await admit();
+        if (
+          refreshed.kind !== "admitted" ||
+          (force &&
+            (refreshed.identity.forceProof?.artifactId !== proof?.artifactId ||
+              refreshed.identity.forceProof?.digest !== proof?.digest))
+        )
           throw new Error(
-            "The approved deployment changed or could not be revalidated."
+            "The approved deployment changed or could not be revalidated, or its force evidence changed."
           );
-      }
+      },
+      staleTargetMessage:
+        "The approved deployment is not the newest GitHub deployment record. No delete was dispatched. Inspect the newer record in GitHub before deciding how to proceed. Do not redeploy while a delete claim is unresolved."
     });
   };
-  const repository = await readDeploymentMutationRepository(
-    target.repo,
-    (path) => github.read(path)
-  );
   return input.recovery.execute(
     { ...target, host: "github.com", repositoryId: repository.id },
     {
