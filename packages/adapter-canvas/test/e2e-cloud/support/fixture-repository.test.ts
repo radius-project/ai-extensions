@@ -11,6 +11,7 @@ import {
   findUnprovisionedFixtureFields,
   FIXTURE_APPLICATION_NAME,
   FIXTURE_AWS_BASELINE_SHA,
+  FIXTURE_AWS_RECIPES_BASELINE_SHA,
   FIXTURE_BASELINE_SHA,
   FIXTURE_KUBERNETES_NAMESPACE,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
@@ -21,6 +22,7 @@ import {
   fixtureProjectName,
   isContinuousIntegration,
   isFixtureRepositoryProvisioned,
+  otherFixtureBaselines,
   parseCloudE2ELeaseOwnerRunId,
   PINNED_FIXTURE,
   RESOURCE_GROUP_PREFIX,
@@ -28,6 +30,7 @@ import {
   resolveFixtureClusterTarget,
   resolveFixtureLocation,
   resourceGroupName,
+  selectAwsBaselineSha,
   resourceGroupScope,
   shortenUniqueId,
   WORKFLOW_FALLBACK_BRANCH_PREFIX
@@ -373,6 +376,86 @@ describe("resolveFixtureClusterTarget", () => {
       );
     }
   );
+});
+
+describe("selectAwsBaselineSha", () => {
+  const RECIPES = "c".repeat(40);
+  const UNSET = "0".repeat(40);
+  const OVERRIDDEN = {
+    repository: "octo-cat/copy",
+    baselineSha: "a".repeat(40),
+    awsBaselineSha: "b".repeat(40),
+    overridden: true
+  };
+
+  it("lands the recipes baseline unpinned", () => {
+    expect(FIXTURE_AWS_RECIPES_BASELINE_SHA).toBe(UNSET);
+  });
+
+  it("resets the baseline profile to the AWS baseline", () => {
+    expect(selectAwsBaselineSha(PINNED_FIXTURE, "baseline", RECIPES)).toBe(
+      FIXTURE_AWS_BASELINE_SHA
+    );
+  });
+
+  it.each(["recipes", "s3-case"] as const)(
+    "resets the %s profile to the pinned recipes baseline",
+    (profile) => {
+      expect(selectAwsBaselineSha(PINNED_FIXTURE, profile, RECIPES)).toBe(
+        RECIPES
+      );
+    }
+  );
+
+  it.each(["recipes", "s3-case"] as const)(
+    "refuses the %s profile while the recipes baseline is all zeros",
+    (profile) => {
+      expect(() => selectAwsBaselineSha(PINNED_FIXTURE, profile)).toThrow(
+        `The AWS recipes baseline isn't pinned yet: FIXTURE_AWS_RECIPES_BASELINE_SHA in test/e2e-cloud/support/fixture-repository.ts is all zeros, so the ${profile} profile can't run.`
+      );
+    }
+  );
+
+  it.each(["baseline", "recipes", "s3-case"] as const)(
+    "uses a developer's own AWS baseline for the %s profile, pinned or not",
+    (profile) => {
+      expect(selectAwsBaselineSha(OVERRIDDEN, profile, UNSET)).toBe(
+        OVERRIDDEN.awsBaselineSha
+      );
+    }
+  );
+});
+
+describe("otherFixtureBaselines", () => {
+  const RECIPES = "C".repeat(40);
+
+  it("leaves out an unpinned recipes baseline", () => {
+    expect(otherFixtureBaselines(PINNED_FIXTURE, FIXTURE_BASELINE_SHA)).toEqual(
+      [FIXTURE_AWS_BASELINE_SHA]
+    );
+  });
+
+  it("accepts a pinned recipes baseline for both clouds' clean-slate checks", () => {
+    expect(
+      otherFixtureBaselines(PINNED_FIXTURE, FIXTURE_BASELINE_SHA, RECIPES)
+    ).toEqual([FIXTURE_AWS_BASELINE_SHA, "c".repeat(40)]);
+    expect(otherFixtureBaselines(PINNED_FIXTURE, RECIPES, RECIPES)).toEqual([
+      FIXTURE_BASELINE_SHA,
+      FIXTURE_AWS_BASELINE_SHA
+    ]);
+  });
+
+  it("uses only a developer's own two commits", () => {
+    const copy = {
+      repository: "octo-cat/copy",
+      baselineSha: "a".repeat(40),
+      awsBaselineSha: "b".repeat(40),
+      overridden: true
+    };
+    expect(otherFixtureBaselines(copy, "B".repeat(40), RECIPES)).toEqual([
+      "a".repeat(40)
+    ]);
+  });
 });
 
 describe("resolveFixtureSelection", () => {

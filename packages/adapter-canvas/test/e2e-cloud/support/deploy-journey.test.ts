@@ -50,7 +50,9 @@ import {
   REQUIRED_LIFECYCLE_WORKFLOWS,
   REQUIRED_STATE_VARIABLES,
   repositoryListingPath,
+  refuseForcedDelete,
   requireDeploymentDeleted,
+  requireDeploymentDeletion,
   requireWorkflowRunId,
   requireSingleApplication,
   SUCCESSFUL_DEPLOY_STATE,
@@ -1029,6 +1031,73 @@ describe("requireDeploymentDeleted", () => {
   it("refuses when the listing was never read successfully", () => {
     expect(() => requireDeploymentDeleted(undefined, "demo", "dev")).toThrow(
       'The delete of deployment "demo" in environment "dev" was never observed in the deployment listing.'
+    );
+  });
+});
+
+describe("requireDeploymentDeletion", () => {
+  const failed = {
+    state: "failed",
+    status: "delete-failed",
+    runUrl: "https://github.com/owner/repo/actions/runs/42"
+  } as const;
+
+  it("accepts a delete-failed row when the delete is expected to fail", () => {
+    expect(() =>
+      requireDeploymentDeletion(failed, "failed", "demo", "dev")
+    ).not.toThrow();
+  });
+
+  it("fails a delete that succeeded when it was expected to fail", () => {
+    expect(() =>
+      requireDeploymentDeletion({ state: "deleted" }, "failed", "demo", "dev")
+    ).toThrow(
+      'The delete of deployment "demo" in environment "dev" succeeded, but it was expected to fail and leave a "delete-failed" row.'
+    );
+  });
+
+  it("fails a delete that hasn't settled, or was never read, whatever is expected", () => {
+    expect(() =>
+      requireDeploymentDeletion(
+        { state: "deleting", status: "deleting" },
+        "failed",
+        "demo",
+        "dev"
+      )
+    ).toThrow(/had not settled/);
+    expect(() =>
+      requireDeploymentDeletion(undefined, "failed", "demo", "dev")
+    ).toThrow(/was never observed/);
+  });
+});
+
+describe("refuseForcedDelete", () => {
+  const ordinary = {
+    forcePromptShown: false,
+    requestBodies: [{ force: false }, "not an object"],
+    forcedResultReads: 0
+  };
+
+  it("accepts an ordinary delete", () => {
+    expect(() => refuseForcedDelete(ordinary, "demo", "dev")).not.toThrow();
+  });
+
+  it.each([
+    [
+      { ...ordinary, forcePromptShown: true },
+      'The canvas offered to force the delete of deployment "demo" in environment "dev" instead of confirming an ordinary delete.'
+    ],
+    [
+      { ...ordinary, requestBodies: [{ force: true }] },
+      'The canvas sent the delete of deployment "demo" in environment "dev" as a forced delete.'
+    ],
+    [
+      { ...ordinary, forcedResultReads: 1 },
+      `The canvas read a forced delete's result for the delete of deployment "demo" in environment "dev".`
+    ]
+  ])("refuses a forced delete (%#)", (evidence, message) => {
+    expect(() => refuseForcedDelete(evidence, "demo", "dev")).toThrow(
+      `${message} The journey never forces a delete; the Cloud E2E cleanup workflow removes what is left.`
     );
   });
 });

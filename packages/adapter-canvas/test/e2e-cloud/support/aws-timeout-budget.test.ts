@@ -18,6 +18,7 @@ import {
   AWS_SETTLE_MS,
   AWS_STAGE_TIMEOUTS_MS,
   AWS_TEARDOWN_RUN_WAIT_MS,
+  awsAppDeleteTimeoutMs,
   awsSerialTestTimeoutBudgetMs,
   awsStageTimeouts,
   awsSuiteTimeoutMs
@@ -81,7 +82,8 @@ describe("AWS Cloud E2E time budget", () => {
     ["s3-case", AWS_RETRIED_APP_DELETE_TIMEOUT_MS, AWS_S3_CASE_TIMEOUTS_MS]
   ] as const)(
     "fits the %s app delete workflow and the snapshot checks in the app delete stage",
-    (_profile, workflow, stages) => {
+    (profile, workflow, stages) => {
+      expect(awsAppDeleteTimeoutMs(profile)).toBe(workflow);
       expect(workflow).toBeLessThan(stages.deleteApplication);
     }
   );

@@ -139,6 +139,7 @@ export default defineConfig({
       "test/e2e-cloud/support/cloud-discovery-diagnostics.test.ts",
       "test/e2e-cloud/support/aws-cloud-cleanup{,-ports}.test.ts",
       "test/e2e-cloud/support/aws-connection-probe.test.ts",
+      "test/e2e-cloud/support/{aws-snapshot-check,aws-recipe-stage}.test.ts",
       "test/e2e-cloud/support/{aws-run-teardown,cloud-canvas-steps,github-fixture}.test.ts",
       "test/integration/runtime/aws-cleanup-stop-points.test.ts",
       "test/ci/cloud-e2e-azure-cluster-sweep.test.ts",

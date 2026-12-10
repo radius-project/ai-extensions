@@ -13,6 +13,8 @@
 //    probe looks for precisely what the product would create. Names the
 //    *fixture* chooses are run-scoped so two runs never collide.
 
+import type { AwsJourneyProfile } from "./aws-journey-profile.js";
+
 /** The private, machine-owned repository used by Cloud E2E. */
 export const FIXTURE_REPO_OWNER = "radius-project";
 export const FIXTURE_REPO_NAME = "ai-extensions-fixture";
@@ -36,6 +38,14 @@ export const FIXTURE_AWS_BASELINE_SHA =
  * branch also keeps the failed-deploy commits for the stage #1301 put on hold.
  */
 export const FIXTURE_AWS_BASELINES_BRANCH = "baselines/aws";
+/**
+ * The AWS recipe stage's baseline: the AWS baseline plus every other aws-eks
+ * recipe service and a container connected to them. All zeros until the
+ * commit is pushed to the fixture's `baselines/aws-recipes` branch; a run of
+ * the recipe stage refuses to start until then.
+ */
+export const FIXTURE_AWS_RECIPES_BASELINE_SHA =
+  "0000000000000000000000000000000000000000";
 /**
  * The Kubernetes Secrets the AWS baseline's `Radius.Security/secrets`
  * resources render: the client's database password and the late write.
@@ -266,6 +276,46 @@ export function resolveFixtureSelection(
     awsBaselineSha: normalized[1],
     overridden: true
   };
+}
+
+/**
+ * The commit the AWS journey's profile resets the fixture to. A developer's
+ * own AWS baseline serves every profile. With the shared fixture, the recipe
+ * stage and the S3 case need the recipes baseline pinned, and refuse to start
+ * while it is all zeros.
+ */
+export function selectAwsBaselineSha(
+  fixture: FixtureSelection,
+  profile: AwsJourneyProfile,
+  recipesSha: string = FIXTURE_AWS_RECIPES_BASELINE_SHA
+): string {
+  if (fixture.overridden || profile === "baseline")
+    return fixture.awsBaselineSha;
+  if (UNSET_SHA_PATTERN.test(recipesSha))
+    throw new Error(
+      `The AWS recipes baseline isn't pinned yet: FIXTURE_AWS_RECIPES_BASELINE_SHA in test/e2e-cloud/support/fixture-repository.ts is all zeros, so the ${profile} profile can't run. Pin the fixture's baselines/aws-recipes commit, or run the baseline profile.`
+    );
+  return recipesSha;
+}
+
+/**
+ * Every baseline but `own` that a run may find the shared default branch at,
+ * because another cloud or profile left it there. The recipes baseline counts
+ * once it is pinned.
+ */
+export function otherFixtureBaselines(
+  fixture: FixtureSelection,
+  own: string,
+  recipesSha: string = FIXTURE_AWS_RECIPES_BASELINE_SHA
+): string[] {
+  const all = [
+    fixture.baselineSha,
+    fixture.awsBaselineSha,
+    ...(fixture.overridden || UNSET_SHA_PATTERN.test(recipesSha) ?
+      []
+    : [recipesSha])
+  ].map((sha) => sha.toLowerCase());
+  return [...new Set(all)].filter((sha) => sha !== own.toLowerCase());
 }
 
 /**

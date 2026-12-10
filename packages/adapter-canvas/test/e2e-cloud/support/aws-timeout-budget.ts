@@ -121,6 +121,23 @@ export const AWS_BLOCKED_APP_DELETE_TIMEOUT_MS = 48 * MINUTE_MS;
 // workflow's 4 minutes.
 export const AWS_RETRIED_APP_DELETE_TIMEOUT_MS = 8 * MINUTE_MS;
 
+// The SQL Server and RabbitMQ recipes each run a Pod that Radius doesn't wait
+// for. Both start well before the deploy ends, so they get a short wait.
+export const AWS_RECIPE_POD_WAIT_MS = 2 * MINUTE_MS;
+export const AWS_RECIPE_POD_POLL_MS = 10_000;
+
+/**
+ * How long the app delete stage waits for the delete itself: the baseline's,
+ * the recipe stage's, or in the S3 case, the retry after the bucket is
+ * emptied.
+ */
+export function awsAppDeleteTimeoutMs(profile: AwsJourneyProfile): number {
+  if (profile === "s3-case") return AWS_RETRIED_APP_DELETE_TIMEOUT_MS;
+  return profile === "recipes" ?
+      AWS_RECIPE_APP_DELETE_TIMEOUT_MS
+    : AWS_APP_DELETE_TIMEOUT_MS;
+}
+
 // The fixture's managed services the connection check probes: its two
 // databases.
 export const AWS_CONNECTION_CHECK_SERVICES = 2;
