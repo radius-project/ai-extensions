@@ -130,6 +130,28 @@ function readRadiusVersion(configPath) {
   return { version: tag, problem: "" };
 }
 
+// radius-app-plan and radius-app-complete change a model that radius-app-model
+// made from the source, without reading the source again. They pass
+// --keep-source with the model's published record, so the new record keeps the
+// commit and generator version that the model describes. Recording HEAD instead
+// would tell the canvas that a graph made from older source is current. Without
+// a record that names a commit, the script records HEAD as usual.
+function keptSource(file) {
+  if (!file) return null;
+  let record;
+  try {
+    record = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+  const sourceCommit = text(record?.sourceCommit);
+  return sourceCommit ?
+      { sourceCommit, skillVersion: text(record.skillVersion) }
+    : null;
+}
+const kept = keptSource(flag("keep-source"));
+
 const PLACEHOLDER = "<loaded-skill-version>";
 
 // The version is RECEIVED, never worked out here, and that is the whole point.
@@ -161,8 +183,11 @@ const PLACEHOLDER = "<loaded-skill-version>";
 // worse still: the model would then read as unverified on every graph open.
 const requested = flag("skill-version");
 const placeholderPassed = requested === PLACEHOLDER;
-const skillVersion = placeholderPassed ? "" : requested;
-if (!skillVersion) {
+const skillVersion =
+  kept ? kept.skillVersion
+  : placeholderPassed ? ""
+  : requested;
+if (!kept && !skillVersion) {
   // Not a failure, so the record is still written and the run still succeeds.
   // But a blank version silently switches the generator-drift check off for
   // this model, so say which of the two causes produced it. They need
@@ -178,6 +203,27 @@ if (!skillVersion) {
   );
 }
 
+// The modeling stage that checked the model, and the provider it was checked
+// for. The Radius canvas reads them when Deploy decides whether the model still
+// needs radius-app-plan or radius-app-complete. A record without them is from
+// the single-stage skill and deploys as before.
+const STAGES = ["model", "plan", "complete"];
+const PROVIDERS = ["azure", "aws"];
+const stage = flag("stage");
+const provider = flag("provider");
+for (const name of ["stage", "provider"]) {
+  if (process.argv.includes(`--${name}`) && !flag(name)) {
+    fail(`--${name} needs a value.`);
+  }
+}
+if (stage && !STAGES.includes(stage)) {
+  fail(`--stage must be one of ${STAGES.join(", ")}, not "${stage}".`);
+}
+if (provider && !PROVIDERS.includes(provider)) {
+  fail(`--provider must be one of ${PROVIDERS.join(", ")}, not "${provider}".`);
+}
+if (provider && !stage) fail("--provider needs --stage.");
+
 const app = path.resolve(positional() || ".radius/app.bicep");
 let model = "";
 try {
@@ -186,7 +232,7 @@ try {
   fail(`Cannot read the application model at ${app}: ${error.message}`);
 }
 
-const commit = headCommit(path.dirname(app));
+const commit = kept?.sourceCommit || headCommit(path.dirname(app));
 if (!commit) {
   fail(
     `Cannot resolve the source commit for ${app}. The origin record holds the commit the model was generated from, so it is not written without one. Run this inside the repository's git checkout.`
@@ -210,7 +256,9 @@ const origin = {
   sourceCommit: commit,
   skillVersion,
   radiusVersion: radius.version,
-  appBicepHash: hashAppBicep(model)
+  appBicepHash: hashAppBicep(model),
+  ...(stage ? { stage } : {}),
+  ...(provider ? { provider } : {})
 };
 
 const target = path.join(path.dirname(app), "app.origin.json");

@@ -651,6 +651,23 @@ describe("P0-C built Radius extension artifact", () => {
     }
   });
 
+  it("ships the radius-app-bicep scripts in each modeling stage skill", () => {
+    const scripts = join(DIST, "skills", "radius-app-bicep", "scripts");
+    const shipped = relativeFilesUnder(scripts);
+    expect(shipped).toContain("validate-bicep.mjs");
+    expect(shipped).toContain("write-app-origin.mjs");
+    for (const skill of [
+      "radius-app-model",
+      "radius-app-plan",
+      "radius-app-complete"
+    ]) {
+      const copy = join(DIST, "skills", skill, "scripts");
+      expect(relativeFilesUnder(copy), skill).toEqual(shipped);
+      for (const file of shipped)
+        expectMatchingFile(join(scripts, file), join(copy, file));
+    }
+  });
+
   it("keeps the SDK external and packages production modules and skill assets only", () => {
     assertCurrentArtifact();
     const bundle = readFileSync(ARTIFACT, "utf8");
