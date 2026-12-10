@@ -189,6 +189,10 @@ export function createRadiusEnvironmentWorkflowDeletion(
       "environment=" + environment,
       "-f",
       "correlation_id=" + correlationId,
+      // Binds an Azure delete to Azure: if the GitHub environment no longer
+      // names Azure when the run starts, the dispatcher fails instead of
+      // skipping the Azure job and reporting success.
+      ...(provider === "azure" ? ["-f", "expected_provider=azure"] : []),
       "--repo",
       repo
     ];

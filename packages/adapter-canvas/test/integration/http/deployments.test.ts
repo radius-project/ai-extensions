@@ -90,6 +90,7 @@ import { createWorkflowObservationScope } from "../../../src/server/services/wor
 import { createApplicationDeleteBinding } from "../../../src/server/services/application-delete-binding.js";
 import {
   approved as deleteFixtureApproval,
+  file as deleteFixtureFile,
   fixture as withDeleteFixture,
   login as deleteFixtureLogin,
   ok as deleteFixtureResponse,
@@ -100,6 +101,7 @@ import {
 import { createProductionDeploymentRuntime } from "../../../src/runtime/production-deployment.js";
 import { createRuntimeSdkHarness } from "../../support/runtime/sdk-harness.js";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
+import { azureOnlyDeleteWorkflows } from "@radius-project/adapter-shared";
 import { deploymentTemplates } from "../../../../adapter-shared/test/fixtures/deployment-workflows.js";
 import {
   appParams,
@@ -611,6 +613,94 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     }
     expect(harness.dispatches).toEqual([]);
   });
+
+  // A protected default branch that keeps the delete workflows a release
+  // before AWS committed, with the AWS switch on.
+  it.each(["azure", "aws"] as const)(
+    "deletes only an Azure deployment from pre-AWS workflows through the real loopback binding with AWS on (%s)",
+    async (provider) => {
+      await withDeleteFixture(
+        async ({ ports, run, workflows }) => {
+          ports.resolveDeploymentWith = () => async () => ({
+            ...deleteFixtureRow,
+            provider
+          });
+          const committed = azureOnlyDeleteWorkflows(workflows);
+          const read = run.getMockImplementation();
+          if (!read) throw new Error("Missing GitHub fixture");
+          const puts: string[] = [];
+          const sent = vi.fn();
+          run.mockImplementation(async (args, options) => {
+            if (args.includes("PUT")) {
+              puts.push(args[3] ?? "");
+              return { code: 1, stdout: "", stderr: "Protected branch" };
+            }
+            if (args.includes("POST")) {
+              sent(JSON.parse(options?.stdin ?? ""));
+              return {
+                code: 0,
+                stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}',
+                stderr: ""
+              };
+            }
+            const location = args[1]?.split("/contents/")[1]?.split("?")[0];
+            if (location?.startsWith(".github/workflows/")) {
+              const content = committed[location.split("/").pop() ?? ""];
+              return content === undefined ?
+                  { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" }
+                : deleteFixtureResponse(deleteFixtureFile(location, content));
+            }
+            if (args[1]?.includes("/runs?"))
+              return deleteFixtureResponse({
+                total_count: 0,
+                workflow_runs: []
+              });
+            return read(args, options);
+          });
+          start({
+            bindDelete: createApplicationDeleteBinding(ports),
+            readDeleteLogin: ports.readDeleteLogin
+          });
+          const entry = await container!.getOrCreate("panel-a");
+          const response = await post(
+            entry.baseUrl,
+            "/api/delete-deployment",
+            deleteBody({
+              ...deleteFixtureTarget,
+              runUrl: deleteFixtureApproval.runUrl,
+              deleteLogin: deleteFixtureLogin,
+              provider
+            })
+          );
+          if (provider === "azure") {
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual({
+              success: true,
+              forced: false,
+              runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
+            });
+            expect(puts).toEqual([]);
+            expect(sent).toHaveBeenCalledExactlyOnceWith(
+              expect.objectContaining({
+                ref: "refs/heads/main",
+                inputs: expect.objectContaining({ approved_provider: "azure" })
+              })
+            );
+          } else {
+            expect(response.status).not.toBe(200);
+            expect(await response.text()).toContain(
+              "Could not synchronize delete-aws.yml"
+            );
+            expect(puts).toEqual([
+              `/repos/${deleteFixtureTarget.repo}/contents/.github/workflows/delete-aws.yml`
+            ]);
+            expect(sent).not.toHaveBeenCalled();
+          }
+        },
+        { awsEnabled: true }
+      );
+    }
+  );
 
   it.each(["accepted", "unconfirmed"] as const)(
     "forwards fresh force proof through the real loopback binding when dispatch is %s",

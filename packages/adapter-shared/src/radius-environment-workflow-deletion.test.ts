@@ -173,6 +173,31 @@ describe("deleting a Radius environment through its workflow", () => {
     }
   );
 
+  it.each([
+    ["azure", ["-f", "expected_provider=azure"]],
+    ["aws", []],
+    [undefined, []]
+  ] as const)(
+    "binds the dispatch to the %j provider it deletes",
+    async (provider, binding) => {
+      const h = harness();
+      expect(await h.run(undefined, provider)).toEqual({ outcome: "deleted" });
+      expect(h.calls).toHaveLength(1);
+      const [args] = h.calls;
+      expect(args.slice(0, -2)).toEqual([
+        "workflow",
+        "run",
+        DELETE_ENV_DISPATCHER_FILE,
+        "-f",
+        "environment=dev",
+        "-f",
+        expect.stringMatching(/^correlation_id=del-/u),
+        ...binding
+      ]);
+      expect(args.slice(-2)).toEqual(["--repo", REPO]);
+    }
+  );
+
   describe("with the workflows a release before AWS committed", () => {
     const dispatcher = [
       "jobs:",
@@ -200,6 +225,7 @@ describe("deleting a Radius environment through its workflow", () => {
       const h = onBranch(azureOnlyBranch);
       expect(await h.run(undefined, "azure")).toEqual({ outcome: "deleted" });
       expect(h.calls).toHaveLength(1);
+      expect(h.calls[0]).toContain("expected_provider=azure");
     });
 
     it.each(["aws", "", undefined])(
