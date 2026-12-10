@@ -269,6 +269,9 @@ describe("npm tarball publication", () => {
 });
 
 describe("npm publish command startup", () => {
+  const publishToken = "synthetic-publish-token";
+  const readToken = "synthetic-read-only-token";
+
   function candidate() {
     const root = fixture();
     const scripts = join(root, "scripts");
@@ -317,6 +320,12 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   const args = process.argv.slice(1);
   args[0] = basename(args[0]);
   appendFileSync(join(root, "npm-calls.jsonl"), JSON.stringify(args) + "\\n");
+  const token = process.env.NODE_AUTH_TOKEN;
+  if (token !== "${publishToken}" && token !== "${readToken}") {
+    console.log(JSON.stringify({ error: { code: "E401" } }));
+    console.error("npm error code E401 Unable to authenticate");
+    process.exit(1);
+  }
   const statePath = join(root, "npm-state.json");
   const state = existsSync(statePath) ?
     JSON.parse(readFileSync(statePath, "utf8")) : {};
@@ -337,6 +346,10 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   assert.deepEqual(args.slice(2), [
     "--access", "public", "--ignore-scripts", "--registry", "${registry}"
   ]);
+  if (token !== "${publishToken}") {
+    console.error("npm error code E403 permission_denied: write_package");
+    process.exit(1);
+  }
   const release = plan.find((release) => basename(args[1]) === release.tarball);
   assert.ok(release);
   state[release.name + "@" + release.version] =
@@ -350,7 +363,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
       root,
       directory,
       plan,
-      run() {
+      run({ token = publishToken } = {}) {
         return spawnSync(
           process.execPath,
           [join(scripts, "publish-libraries.mjs"), directory],
@@ -362,6 +375,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
               ...(process.platform === "win32" ?
                 { SystemRoot: process.env.SystemRoot }
               : {}),
+              ...(token ? { NODE_AUTH_TOKEN: token } : {}),
               PATH: bin,
               NODE_OPTIONS: `--import=${pathToFileURL(fake).href}`
             }
@@ -446,6 +460,44 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
       );
     }
   });
+
+  it("stops before publishing when the registry rejects missing credentials", () => {
+    const context = candidate();
+    const [first] = context.plan;
+    const result = context.run({ token: null });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      `Cannot check ${first.name}@${first.version}`
+    );
+    expect(result.stderr).toContain("E401");
+    expect(context.calls()).toEqual([
+      [
+        "view",
+        `${first.name}@${first.version}`,
+        "dist.integrity",
+        "--json",
+        "--registry",
+        registry
+      ]
+    ]);
+  });
+
+  it("stops at the first package when the token cannot write packages", () => {
+    const context = candidate();
+    const [first] = context.plan;
+    const result = context.run({ token: readToken });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      `Cannot publish ${first.name}@${first.version}`
+    );
+    expect(result.stderr).toContain("E403");
+    expect(context.calls().map(([command]) => command)).toEqual([
+      "view",
+      "publish"
+    ]);
+  });
 });
 
 describe("npm release workflow boundary", () => {
@@ -516,10 +568,21 @@ describe("npm release workflow boundary", () => {
     expect(text).not.toMatch(
       /NPM_TOKEN|secrets\.|pnpm install|npm install|registry\.npmjs\.org|--provenance/
     );
-    const tokenSteps = publish.steps.filter((step) => step.env);
-    expect(
-      tokenSteps.map((step) => step.env.NODE_AUTH_TOKEN).filter(Boolean)
-    ).toEqual(["${{ github.token }}"]);
+    const tokenScopes = [
+      ["workflow", workflow.env],
+      ...Object.entries(workflow.jobs).flatMap(([name, job]) => [
+        [name, job.env],
+        ...(job.steps ?? []).map((step) => [`${name}: ${step.name}`, step.env])
+      ])
+    ]
+      .filter(([, env]) => env && "NODE_AUTH_TOKEN" in env)
+      .map(([scope, env]) => [scope, env.NODE_AUTH_TOKEN]);
+    expect(tokenScopes).toEqual([
+      [
+        "publish: Publish the qualified tarballs to GitHub Packages",
+        "${{ github.token }}"
+      ]
+    ]);
     const setup = publish.steps.find((step) =>
       step.uses?.startsWith("actions/setup-node@")
     );
