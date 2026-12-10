@@ -99,7 +99,7 @@ export async function joinSession(declaration) {
   return session();
 }
 
-export async function assertArtifactPublication() {
+export async function assertArtifactPublication(recipeTarget) {
   const completeAuthoring = joinedDeclaration?.tools.find(
     (tool) => tool.name === "radius_complete_app_authoring"
   );
@@ -150,6 +150,14 @@ export async function assertArtifactPublication() {
     throw new Error(
       `The packaged standalone compiler did not publish: ${compiled}`
     );
+  }
+  writeFileSync(join(radius, "recipe.bicep"), "// Controlled recipe fixture\n");
+  const published = await publishRecipe.handler({
+    file: ".radius/recipe.bicep",
+    target: recipeTarget
+  });
+  if (!String(published).startsWith(`Published recipe to ${recipeTarget}.`)) {
+    throw new Error(`The packaged standalone publisher failed: ${published}`);
   }
 }
 
