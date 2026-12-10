@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AWS_JOURNEY_PROFILES } from "./aws-journey-profile.js";
 import {
   AWS_HOOK_TIMEOUT_MS,
   awsStageTimeouts,
@@ -34,8 +35,8 @@ describe("resolveCloudE2ECloud", () => {
 
 describe("selectCloudSuite", () => {
   it("gives each cloud its own spec and output folders", () => {
-    const azure = selectCloudSuite("azure", "harness", false);
-    const aws = selectCloudSuite("aws", "harness", false);
+    const azure = selectCloudSuite("azure", "harness", "baseline");
+    const aws = selectCloudSuite("aws", "harness", "baseline");
     expect([azure.testMatch, aws.testMatch]).toEqual([
       "**/create-environment.cloud.spec.ts",
       "**/aws-environment.cloud.spec.ts"
@@ -44,34 +45,29 @@ describe("selectCloudSuite", () => {
     expect(azure.reportFolder).not.toBe(aws.reportFolder);
   });
 
-  it("uses the host's budget for Azure, whether or not AWS has its recipe stage", () => {
-    for (const recipeStage of [false, true]) {
+  it.each(AWS_JOURNEY_PROFILES)(
+    "uses the host's budget for Azure, whatever the AWS profile (%s)",
+    (profile) => {
+      expect(selectCloudSuite("azure", "harness", profile).globalTimeout).toBe(
+        CLOUD_SUITE_TIMEOUT_MS
+      );
       expect(
-        selectCloudSuite("azure", "harness", recipeStage).globalTimeout
-      ).toBe(CLOUD_SUITE_TIMEOUT_MS);
-      expect(
-        selectCloudSuite("azure", "copilot-app", recipeStage).globalTimeout
+        selectCloudSuite("azure", "copilot-app", profile).globalTimeout
       ).toBe(COPILOT_APP_SUITE_TIMEOUT_MS);
     }
-  });
+  );
 
-  it.each([false, true])(
-    "uses the AWS profile's budget with the recipe stage %s",
-    (recipeStage) => {
-      const aws = selectCloudSuite("aws", "harness", recipeStage);
-      expect(aws.globalTimeout).toBe(awsSuiteTimeoutMs(recipeStage));
+  it.each(AWS_JOURNEY_PROFILES)(
+    "uses the AWS budget of the %s profile",
+    (profile) => {
+      const aws = selectCloudSuite("aws", "harness", profile);
+      expect(aws.globalTimeout).toBe(awsSuiteTimeoutMs(profile));
       expect(aws.timeout).toBe(
         Math.max(
-          ...Object.values(awsStageTimeouts(recipeStage)),
+          ...Object.values(awsStageTimeouts(profile)),
           AWS_HOOK_TIMEOUT_MS
         )
       );
     }
   );
-
-  it("gives the recipe stage more time than the nightly without it", () => {
-    expect(
-      selectCloudSuite("aws", "harness", true).globalTimeout
-    ).toBeGreaterThan(selectCloudSuite("aws", "harness", false).globalTimeout);
-  });
 });

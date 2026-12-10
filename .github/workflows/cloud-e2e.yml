@@ -55,6 +55,27 @@ on:
           - harness
           - copilot-app
         default: harness
+      # The AWS journey's recipe stage for this run: every aws-eks recipe
+      # service and a probe that reaches each one. "default" keeps
+      # AWS_RECIPE_STAGE_DEFAULT in
+      # packages/adapter-canvas/test/e2e-cloud/support/aws-journey-profile.ts,
+      # which a scheduled run always uses.
+      aws-recipe-stage:
+        description: AWS recipe stage for this run
+        type: choice
+        options:
+          - default
+          - "on"
+          - "off"
+        default: default
+      # The S3 case deletes the app while its bucket has an object, which
+      # Radius retries for about 41 minutes before it fails
+      # (radius-project/radius#14106). So it runs only in a dispatched run,
+      # never on the schedule. It needs the recipe stage on.
+      aws-s3-case:
+        description: Run the AWS S3 non-empty bucket case (needs the recipe stage on)
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -461,6 +482,9 @@ jobs:
         working-directory: packages/adapter-canvas
         env:
           RADIUS_CLOUD_E2E_CLOUD: aws
+          # Empty on a scheduled run, so the journey uses its source defaults.
+          RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE: ${{ inputs.aws-recipe-stage != 'default' && inputs.aws-recipe-stage || '' }}
+          RADIUS_CLOUD_E2E_AWS_S3_CASE: ${{ inputs.aws-s3-case && 'on' || '' }}
           AIEXT_CLOUD_E2E_AWS_ROLE_ARN: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
           AIEXT_CLOUD_E2E_AWS_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
           AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME }}

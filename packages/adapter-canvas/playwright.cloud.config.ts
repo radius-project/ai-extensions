@@ -5,10 +5,7 @@ import {
   CLOUD_CANVAS_HOST_ENV,
   resolveCloudCanvasHost
 } from "./test/e2e-cloud/support/cloud-canvas-host.js";
-import {
-  AWS_RECIPE_STAGE_ENV,
-  resolveAwsRecipeStage
-} from "./test/e2e-cloud/support/aws-recipe-stage.js";
+import { resolveAwsJourneyProfile } from "./test/e2e-cloud/support/aws-journey-profile.js";
 import {
   CLOUD_E2E_CLOUD_ENV,
   resolveCloudE2ECloud,
@@ -21,7 +18,7 @@ const copilotAppHost = host === "copilot-app";
 const suite = selectCloudSuite(
   resolveCloudE2ECloud(process.env[CLOUD_E2E_CLOUD_ENV]),
   host,
-  resolveAwsRecipeStage(process.env[AWS_RECIPE_STAGE_ENV])
+  resolveAwsJourneyProfile(process.env)
 );
 
 // The cloud tier, kept as its own config rather than a project inside
@@ -43,8 +40,8 @@ const suite = selectCloudSuite(
 // `RADIUS_CLOUD_E2E_CLOUD` picks the cloud: Azure by default, or AWS. Each
 // has its own spec, time limits, and output folders, because one job runs
 // both and the second must not erase the first one's traces. The AWS limits
-// also depend on `RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE`, which turns the AWS
-// journey's recipe stage on or off for the run.
+// also depend on `RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE` and
+// `RADIUS_CLOUD_E2E_AWS_S3_CASE`, which pick the AWS journey's profile.
 //
 // `RADIUS_CLOUD_E2E_CANVAS_HOST=copilot-app` opts in to the GitHub Copilot app
 // host. The product then runs inside the app, not in this process, so that

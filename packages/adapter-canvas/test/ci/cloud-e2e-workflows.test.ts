@@ -41,6 +41,11 @@ import { resolveAwsCleanupConfig } from "../e2e-cloud/support/aws-cloud-cleanup.
 import { AWS_CLEANUP_APP_TOKEN_PERMISSIONS } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import { AWS_JOURNEY_VARIABLES } from "../e2e-cloud/support/aws-environment-journey.js";
 import {
+  AWS_JOURNEY_PROFILES,
+  AWS_RECIPE_STAGE_ENV,
+  AWS_S3_CASE_ENV
+} from "../e2e-cloud/support/aws-journey-profile.js";
+import {
   AWS_ENVIRONMENT_NAME_PREFIX,
   ENVIRONMENT_NAME_PREFIX,
   RESOURCE_GROUP_PREFIX
@@ -319,12 +324,12 @@ describe("cloud-e2e.yml", () => {
     // honest instead of silently invalidating a hardcoded pair.
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const jobMinutes = workflow.jobs?.["cloud-e2e"]?.["timeout-minutes"] ?? 0;
-    // The AWS suite's longer profile, so the job fits whether or not a run
-    // has the recipe stage.
+    // The AWS suite's longest profile, so the job fits whichever one a run
+    // asks for.
     const minutes = (cloud: CloudE2ECloud, host: CloudCanvasHost) =>
       Math.max(
-        ...[false, true].map((recipeStage) => {
-          const suite = selectCloudSuite(cloud, host, recipeStage);
+        ...AWS_JOURNEY_PROFILES.map((profile) => {
+          const suite = selectCloudSuite(cloud, host, profile);
           expect(suite.timeout).toBeGreaterThan(0);
           expect(suite.globalTimeout).toBeGreaterThan(suite.timeout);
           return suite.globalTimeout / 60_000;
@@ -376,7 +381,7 @@ describe("cloud-e2e.yml", () => {
     expect(worstCase("harness")).toBeLessThanOrEqual(jobMinutes);
     expect(worstCase("copilot-app")).toBeLessThanOrEqual(jobMinutes);
     expect(cloudConfig.globalTimeout).toBe(
-      selectCloudSuite("azure", "harness", false).globalTimeout
+      selectCloudSuite("azure", "harness", "baseline").globalTimeout
     );
   });
 
@@ -404,6 +409,45 @@ describe("cloud-e2e.yml", () => {
     expect(job?.env?.RADIUS_CLOUD_E2E_CANVAS_HOST).toBe("${{ " + host + " }}");
     expect(job?.["runs-on"]).toBe(
       "${{ " + host + " == 'copilot-app' && 'windows-2025' || 'ubuntu-24.04' }}"
+    );
+  });
+
+  it("lets only a dispatched run pick the AWS journey's profile, and only for the AWS step", async () => {
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    const dispatch = workflow.on?.workflow_dispatch as {
+      inputs?: Record<
+        string,
+        { type?: string; options?: string[]; default?: unknown }
+      >;
+    };
+    expect(dispatch.inputs?.["aws-recipe-stage"]).toMatchObject({
+      type: "choice",
+      options: ["default", "on", "off"],
+      default: "default"
+    });
+    expect(dispatch.inputs?.["aws-s3-case"]).toMatchObject({
+      type: "boolean",
+      default: false
+    });
+
+    const all = steps(workflow.jobs?.["cloud-e2e"]);
+    const aws = all.find((step) => step.name === "Run AWS Cloud E2E");
+    // A scheduled run has no inputs, so both are empty and the source
+    // defaults apply.
+    expect(aws?.env?.[AWS_RECIPE_STAGE_ENV]).toBe(
+      "${{ inputs.aws-recipe-stage != 'default' && inputs.aws-recipe-stage || '' }}"
+    );
+    expect(aws?.env?.[AWS_S3_CASE_ENV]).toBe(
+      "${{ inputs.aws-s3-case && 'on' || '' }}"
+    );
+    for (const step of all.filter((item) => item !== aws)) {
+      expect(step.env ?? {}, step.name).not.toHaveProperty(
+        AWS_RECIPE_STAGE_ENV
+      );
+      expect(step.env ?? {}, step.name).not.toHaveProperty(AWS_S3_CASE_ENV);
+    }
+    expect(workflow.jobs?.["cloud-e2e"]?.env).not.toHaveProperty(
+      AWS_RECIPE_STAGE_ENV
     );
   });
 
@@ -729,7 +773,8 @@ ${remove}
     expect(
       ["azure", "aws"].map(
         (cloud) =>
-          selectCloudSuite(cloud as CloudE2ECloud, "harness", false).outputDir
+          selectCloudSuite(cloud as CloudE2ECloud, "harness", "baseline")
+            .outputDir
       )
     ).toEqual(["test-results/cloud", "test-results/cloud-aws"]);
     expect(upload?.if).toBe("always()");
@@ -1126,7 +1171,7 @@ describe("cloud-e2e.yml AWS steps", () => {
       "role-duration-seconds": 21600
     });
     expect(21600 / 60).toBeGreaterThan(
-      selectCloudSuite("aws", "harness", true).globalTimeout / 60_000 + 25
+      selectCloudSuite("aws", "harness", "s3-case").globalTimeout / 60_000 + 25
     );
   });
 

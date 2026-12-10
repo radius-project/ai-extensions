@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { AWS_JOURNEY_PROFILES } from "./aws-journey-profile.js";
 import {
   AWS_APP_DELETE_TIMEOUT_MS,
   AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
@@ -8,8 +9,10 @@ import {
   AWS_PROBE_CONNECT_TIMEOUT_SECONDS,
   AWS_PROBE_RUN_TIMEOUT_MS,
   AWS_PROBE_START_TIMEOUT_MS,
+  AWS_RECIPE_APP_DELETE_TIMEOUT_MS,
   AWS_RECIPE_STAGE_TIMEOUTS_MS,
   AWS_RETRIED_APP_DELETE_TIMEOUT_MS,
+  AWS_S3_CASE_TIMEOUTS_MS,
   AWS_SETTLE_MS,
   AWS_STAGE_TIMEOUTS_MS,
   AWS_TEARDOWN_RUN_WAIT_MS,
@@ -23,41 +26,34 @@ const MINUTE_MS = 60_000;
 
 describe("AWS Cloud E2E time budget", () => {
   it("selects each profile's stage limits", () => {
-    expect(awsStageTimeouts(false)).toBe(AWS_STAGE_TIMEOUTS_MS);
-    expect(awsStageTimeouts(true)).toBe(AWS_RECIPE_STAGE_TIMEOUTS_MS);
+    expect(awsStageTimeouts("baseline")).toBe(AWS_STAGE_TIMEOUTS_MS);
+    expect(awsStageTimeouts("recipes")).toBe(AWS_RECIPE_STAGE_TIMEOUTS_MS);
+    expect(awsStageTimeouts("s3-case")).toBe(AWS_S3_CASE_TIMEOUTS_MS);
   });
 
-  it("has a limit for the nine stages and the token check, plus the blocked delete with the recipe stage", () => {
-    expect(Object.keys(AWS_STAGE_TIMEOUTS_MS)).toHaveLength(10);
-    expect(Object.keys(AWS_RECIPE_STAGE_TIMEOUTS_MS)).toEqual([
-      "preflight",
-      "createMainEnvironment",
-      "createSecondEnvironment",
-      "deploy",
-      "connectionCheck",
+  it("has the same stages with and without the recipe stage, and adds the blocked delete only for the S3 case", () => {
+    const stages = Object.keys(AWS_STAGE_TIMEOUTS_MS);
+    expect(stages).toHaveLength(10);
+    expect(Object.keys(AWS_RECIPE_STAGE_TIMEOUTS_MS)).toEqual(stages);
+    expect(Object.keys(AWS_S3_CASE_TIMEOUTS_MS)).toEqual([
+      ...stages.slice(0, stages.indexOf("deleteApplication")),
       "deleteBlockedByBucket",
-      "deleteApplication",
-      "deleteSecondEnvironment",
-      "deleteMainEnvironment",
-      "leftovers",
-      "tokenRefresh"
+      ...stages.slice(stages.indexOf("deleteApplication"))
     ]);
   });
 
-  it.each([false, true])(
-    "sums the stages and the teardown into the suite with the recipe stage %s, within the design's AWS share",
-    (recipeStage) => {
-      const stages = Object.values(awsStageTimeouts(recipeStage));
-      expect(awsSerialTestTimeoutBudgetMs(recipeStage)).toBe(
+  it.each(AWS_JOURNEY_PROFILES)(
+    "sums the %s stages and the teardown into the suite, within the design's AWS share",
+    (profile) => {
+      const stages = Object.values(awsStageTimeouts(profile));
+      expect(awsSerialTestTimeoutBudgetMs(profile)).toBe(
         stages.reduce((sum, item) => sum + item, 0)
       );
-      expect(awsSuiteTimeoutMs(recipeStage)).toBe(
-        awsSerialTestTimeoutBudgetMs(recipeStage) + AWS_HOOK_TIMEOUT_MS
+      expect(awsSuiteTimeoutMs(profile)).toBe(
+        awsSerialTestTimeoutBudgetMs(profile) + AWS_HOOK_TIMEOUT_MS
       );
       // The design's AWS share of the 360-minute job on the harness.
-      expect(awsSuiteTimeoutMs(recipeStage)).toBeLessThanOrEqual(
-        200 * MINUTE_MS
-      );
+      expect(awsSuiteTimeoutMs(profile)).toBeLessThanOrEqual(200 * MINUTE_MS);
     }
   );
 
@@ -69,39 +65,47 @@ describe("AWS Cloud E2E time budget", () => {
     );
   });
 
-  it.each([false, true])(
-    "keeps each stage inside one GitHub App token's lifetime with the recipe stage %s",
-    (recipeStage) => {
-      for (const limit of Object.values(awsStageTimeouts(recipeStage)))
+  it.each(AWS_JOURNEY_PROFILES)(
+    "keeps each %s stage inside one GitHub App token's lifetime",
+    (profile) => {
+      for (const limit of Object.values(awsStageTimeouts(profile)))
         expect(limit).toBeLessThanOrEqual(CLOUD_INSTALLATION_TOKEN_LIFETIME_MS);
     }
   );
 
-  it("fits the app delete workflow and the snapshot checks in the app delete stage", () => {
-    expect(AWS_APP_DELETE_TIMEOUT_MS).toBeLessThan(
-      AWS_STAGE_TIMEOUTS_MS.deleteApplication
-    );
-    expect(AWS_RETRIED_APP_DELETE_TIMEOUT_MS).toBeLessThan(
-      AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteApplication
+  it.each([
+    ["baseline", AWS_APP_DELETE_TIMEOUT_MS, AWS_STAGE_TIMEOUTS_MS],
+    ["recipes", AWS_RECIPE_APP_DELETE_TIMEOUT_MS, AWS_RECIPE_STAGE_TIMEOUTS_MS],
+    ["s3-case", AWS_RETRIED_APP_DELETE_TIMEOUT_MS, AWS_S3_CASE_TIMEOUTS_MS]
+  ] as const)(
+    "fits the %s app delete workflow and the snapshot checks in the app delete stage",
+    (_profile, workflow, stages) => {
+      expect(workflow).toBeLessThan(stages.deleteApplication);
+    }
+  );
+
+  it("waits out OpenSearch's 16-minute delete and the workflow's start in the recipe stage's app delete", () => {
+    expect(AWS_RECIPE_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
+      20 * MINUTE_MS
     );
   });
 
-  it("lets the blocked delete outlast Radius's retries and still check and empty the bucket", () => {
+  it("lets the S3 case's blocked delete outlast Radius's retries and still check and empty the bucket", () => {
     // 21 attempts took 41 minutes, and the workflow needs about 4 to start
     // and save its state.
     expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
       45 * MINUTE_MS
     );
     expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeLessThan(
-      AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteBlockedByBucket
+      AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket
     );
   });
 
-  it.each([false, true])(
-    "fits the node group start and the preflight's settle wait in the preflight stage with the recipe stage %s",
-    (recipeStage) => {
+  it.each(AWS_JOURNEY_PROFILES)(
+    "fits the node group start and the preflight's settle wait in the %s preflight stage",
+    (profile) => {
       expect(AWS_NODE_GROUP_START_TIMEOUT_MS + AWS_SETTLE_MS).toBeLessThan(
-        awsStageTimeouts(recipeStage).preflight
+        awsStageTimeouts(profile).preflight
       );
     }
   );
