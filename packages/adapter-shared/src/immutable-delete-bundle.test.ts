@@ -353,6 +353,48 @@ describe("unregistered immutable application deletion", () => {
     }
   );
 
+  it.each([
+    ["artifact ID", { artifactId: 8 }],
+    ["digest", { digest: "b".repeat(64) }]
+  ] as const)(
+    "refuses force when only the conflict %s changes after approval",
+    async (_field, change) => {
+      const { request, send } = await execution();
+      const failed = { ...deployment, status: "delete-failed" };
+      request.github.resolveDeployment.mockResolvedValue(failed);
+      const originalProof = { artifactId: 7, digest: "a".repeat(64) };
+      const probeConflict = vi
+        .fn(async () => ({
+          state: "conflict" as const,
+          forceProof: { ...originalProof, ...change }
+        }))
+        .mockResolvedValueOnce({
+          state: "conflict",
+          forceProof: originalProof
+        });
+      const verifyApproval = vi.fn(async () => true);
+
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          selection: failed,
+          force: true,
+          forceAuthorization: { probeConflict, verifyApproval }
+        })
+      ).rejects.toThrow("or its force evidence changed");
+      const approved = expect.objectContaining({
+        identity: expect.objectContaining({ forceProof: originalProof })
+      });
+      expect(request.verifyApproval).toHaveBeenCalledExactlyOnceWith(approved);
+      expect(verifyApproval).toHaveBeenCalledExactlyOnceWith(approved);
+      expect(probeConflict).toHaveBeenCalledTimes(2);
+      expect(probeConflict.mock.invocationCallOrder[1]).toBeGreaterThan(
+        verifyApproval.mock.invocationCallOrder[0]
+      );
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
   it.each(["approved_force_proof", "approved-force-proof"])(
     "does not ask for force approval when the verified bundle lacks %s",
     async (missingInput) => {
