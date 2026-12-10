@@ -4,7 +4,7 @@
 // process-spawning surface besides the deploy monitor and infra modules.
 
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createDeploymentRepository } from "@radius-project/adapter-shared";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -14,11 +14,33 @@ import type {
   ExecFileOptionsWithStringEncoding
 } from "node:child_process";
 import { redactCredentials } from "./credential-redaction.js";
+import { CommandFailure } from "./command-failure.js";
 import {
   isGitHubAppBotLogin,
   isGitHubAppUserEndpointFailure
 } from "./github-app-installation.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
+
+const repository = createDeploymentRepository({
+  execute: cliExec,
+  redactDiagnostic: redactGhCredentials
+});
+export const ghApiGetContent = repository.readContent;
+export const ghApiJson = repository.readJson;
+export const ghApiGetContentResult = repository.readContentResult;
+export const getDefaultBranch = repository.defaultBranch;
+export const getBranchHeadSha = repository.branchHead;
+export const commitFileToRepo = repository.commitFile;
+export function fetchFileFromRepo(repo: string, path: string, branch = "main") {
+  return repository.readFile(repo, path, branch);
+}
+export function fetchFileFromRepoResult(
+  repo: string,
+  path: string,
+  branch = "main"
+) {
+  return repository.readFileResult(repo, path, branch);
+}
 
 export interface GhAccount {
   login: string;
@@ -33,6 +55,7 @@ interface GhSnapshot {
   keyringAccts: GhAccount[];
   tokenAcct: GhAccount | null;
   keyringActive: GhAccount | null;
+  strategy: GhTokenStrategy;
 }
 
 export interface GhTokenStrategyInput {
@@ -101,6 +124,10 @@ export interface CommandOptions extends CliOptions {
   stdin?: string;
 }
 
+export interface SelectedGhCommandOptions extends CommandOptions {
+  beforeExecute?(): void;
+}
+
 export interface SelectedGhCommandResult {
   code: string | number;
   stdout: string;
@@ -117,12 +144,12 @@ export interface SelectedGhExecutor {
   readonly scopes: readonly string[];
   run(
     args: string[],
-    options?: CommandOptions
+    options?: SelectedGhCommandOptions
   ): Promise<SelectedGhCommandResult>;
   runOrThrow(
     args: string[],
     message: string,
-    options?: CommandOptions
+    options?: SelectedGhCommandOptions
   ): Promise<SelectedGhCommandResult>;
   verifyIdentity(): Promise<void>;
   packageCredentials(): GhPackageCredentials;
@@ -183,15 +210,23 @@ export function supportsWorkflowDispatchRunDetails(
 
 // This module is the gh process boundary, so every diagnostic leaving it must
 // redact both recognizable GitHub credentials and opaque injected tokens.
+export function processCredentials(
+  env: NodeJS.ProcessEnv = process.env
+): (string | undefined)[] {
+  return [
+    env.GH_TOKEN,
+    env.GITHUB_TOKEN,
+    env.GH_PACKAGES_TOKEN,
+    env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+    env.AZURE_CLIENT_SECRET
+  ];
+}
+
 export function redactGhCredentials(
   value: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  return redactCredentials(value, [
-    env.GH_TOKEN,
-    env.GITHUB_TOKEN,
-    env.GH_PACKAGES_TOKEN
-  ]);
+  return redactCredentials(value, processCredentials(env));
 }
 
 function errorMessage(error: unknown): string {
@@ -260,13 +295,10 @@ function execGhFile(
 }
 
 // Memoized snapshot of `gh auth status` (default env + token-stripped env) and
-// the derived token strategy. `_ghSnapshotPromise` is the in-flight/settled
-// single-flight probe; `_ghSnapshot` is its resolved value, readable
-// synchronously by the hot path once primed. Reset by resetGhIdentityCache()
-// after a switch.
+// the derived token strategy. Keep the last complete pair available to
+// synchronous spawns while a refresh probes the accounts.
 let _ghSnapshot: GhSnapshot | null = null;
 let _ghSnapshotPromise: Promise<GhSnapshot> | null = null;
-let _ghStrategy: GhTokenStrategy | null = null;
 
 // Single-flight resolution of the credential GHCR/GitHub Packages calls use.
 // Memoized alongside the snapshot (and cleared by the same reset) so identity
@@ -374,13 +406,14 @@ export function isInjectedTokenSource(source: string): boolean {
 }
 
 // Snapshot the accounts gh sees with the injected token present vs stripped.
-// Single-flight and memoized: the FIRST caller starts one probe; every caller
-// (including ones that arrive while it is still in flight) awaits that same
-// Promise, so concurrent gh work never spawns duplicate `gh auth status` runs.
-// The resolved value is also cached in _ghSnapshot for the synchronous hot path.
-function ensureGhSnapshot(): Promise<GhSnapshot> {
+// Fresh reads share an in-flight probe; only an explicit reset supersedes it.
+// An explicit account switch discards the old pair and fences off any probe
+// that started before the switch.
+function ensureGhSnapshot(fresh = false): Promise<GhSnapshot> {
   if (_ghSnapshotPromise) return _ghSnapshotPromise;
-  _ghSnapshotPromise = (async () => {
+  if (!fresh && _ghSnapshot) return Promise.resolve(_ghSnapshot);
+  if (fresh) _ghPackageCredentialPromise = null;
+  const probe = (async (): Promise<GhSnapshot> => {
     const base = process.env;
     const hasToken = !!getInjectedGhToken(base);
     const stripped = { ...base };
@@ -398,33 +431,31 @@ function ensureGhSnapshot(): Promise<GhSnapshot> {
       : null;
     const keyringActive =
       keyringAccts.find((a) => a.active) || keyringAccts[0] || null;
-    _ghSnapshot = {
+    return {
       hasToken,
       withTokenAccts,
       keyringAccts,
       tokenAcct,
-      keyringActive
+      keyringActive,
+      strategy: decideGhTokenStrategy({
+        hasToken,
+        tokenHasWorkflow: tokenAcct?.scopes.includes("workflow"),
+        keyringLogin: keyringActive?.login,
+        keyringHasWorkflow: keyringActive?.scopes.includes("workflow")
+      })
     };
-    return _ghSnapshot;
   })();
-  return _ghSnapshotPromise;
-}
-
-// Resolve (memoized) the token strategy from the current snapshot + preference.
-async function ensureGhStrategy(): Promise<GhTokenStrategy> {
-  if (_ghStrategy) return _ghStrategy;
-  const s = await ensureGhSnapshot();
-  _ghStrategy = decideGhTokenStrategy({
-    hasToken: s.hasToken,
-    tokenHasWorkflow: !!(
-      s.tokenAcct && s.tokenAcct.scopes.includes("workflow")
-    ),
-    keyringLogin: s.keyringActive ? s.keyringActive.login : "",
-    keyringHasWorkflow: !!(
-      s.keyringActive && s.keyringActive.scopes.includes("workflow")
-    )
-  });
-  return _ghStrategy;
+  const pending: Promise<GhSnapshot> = probe
+    .then((snapshot) => {
+      if (_ghSnapshotPromise !== pending) return ensureGhSnapshot();
+      _ghSnapshot = snapshot;
+      return snapshot;
+    })
+    .finally(() => {
+      if (_ghSnapshotPromise === pending) _ghSnapshotPromise = null;
+    });
+  _ghSnapshotPromise = pending;
+  return pending;
 }
 
 // Synchronous read of the resolved strategy for the hot path (ghChildEnv, called
@@ -435,7 +466,10 @@ async function ensureGhStrategy(): Promise<GhTokenStrategy> {
 // flow (that flow resolves the identity up front).
 function ghStrategyCached(): GhTokenStrategy {
   return (
-    _ghStrategy || { useKeyring: false, reason: "identity-not-yet-resolved" }
+    _ghSnapshot?.strategy ?? {
+      useKeyring: false,
+      reason: "identity-not-yet-resolved"
+    }
   );
 }
 
@@ -443,8 +477,8 @@ function ghStrategyCached(): GhTokenStrategy {
 // strategy. Callers that need the token-stripping decision in effect for the gh
 // calls that follow (the deploy flow, the identity endpoints, server startup)
 // await this first. Single-flight/memoized, so calling it repeatedly is cheap.
-export function primeGhIdentity(): Promise<GhTokenStrategy> {
-  return ensureGhStrategy();
+export async function primeGhIdentity(): Promise<GhTokenStrategy> {
+  return (await ensureGhSnapshot()).strategy;
 }
 
 // Drop the memoized snapshot/strategy so the next gh call re-reads `gh auth
@@ -452,7 +486,6 @@ export function primeGhIdentity(): Promise<GhTokenStrategy> {
 export function resetGhIdentityCache(): void {
   _ghSnapshot = null;
   _ghSnapshotPromise = null;
-  _ghStrategy = null;
   _ghPackageCredentialPromise = null;
 }
 
@@ -513,7 +546,10 @@ function resolveActingLogin(
 //      surfaces with refresh guidance.
 // The resolved `source` is what the dialog and the GHCR preflight report, so a
 // failed keyring lookup is never presented as a keyring credential.
-function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
+function ensurePackageCredential(
+  fresh = false
+): Promise<GhPackageCredentialResolution> {
+  if (fresh) _ghPackageCredentialPromise = null;
   if (_ghPackageCredentialPromise) return _ghPackageCredentialPromise;
   _ghPackageCredentialPromise = (async () => {
     const packageToken = process.env.GH_PACKAGES_TOKEN?.trim();
@@ -539,9 +575,8 @@ function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
         }
       };
     }
-    const snapshot = await ensureGhSnapshot();
-    const strategy = await ensureGhStrategy();
-    const login = resolveActingLogin(snapshot, strategy);
+    const snapshot = await ensureGhSnapshot(fresh);
+    const login = resolveActingLogin(snapshot, snapshot.strategy);
     if (!login) {
       return {
         ok: false,
@@ -589,9 +624,11 @@ function ensurePackageCredential(): Promise<GhPackageCredentialResolution> {
 // list. `actingLogin` is who gh mutates as (after the strategy decision);
 // `displayLogin` is who the injected token represents (what the host UI shows).
 // A mismatch means setup would act as a different account than the user thinks.
-export async function getGitHubIdentity(): Promise<GitHubIdentity> {
-  const s = await ensureGhSnapshot();
-  const strat = await ensureGhStrategy();
+export async function getGitHubIdentity({
+  fresh = false
+}: { fresh?: boolean } = {}): Promise<GitHubIdentity> {
+  const s = await ensureGhSnapshot(fresh);
+  const strat = s.strategy;
   const displayLogin =
     s.hasToken && s.tokenAcct ? s.tokenAcct.login
     : s.keyringActive ? s.keyringActive.login
@@ -944,16 +981,18 @@ export async function createSelectedGhExecutor(
   };
   const run = async (
     args: string[],
-    options: CommandOptions = {}
+    options: SelectedGhCommandOptions = {}
   ): Promise<SelectedGhCommandResult> => {
     await verifyIdentity();
-    return await runRaw(args, options);
+    const { beforeExecute, ...commandOptions } = options;
+    beforeExecute?.();
+    return await runRaw(args, commandOptions);
   };
 
   const runOrThrow = async (
     args: string[],
     message: string,
-    options: CommandOptions = {}
+    options: SelectedGhCommandOptions = {}
   ): Promise<SelectedGhCommandResult> => {
     const result = await run(args, options);
     if (result.code !== 0) {
@@ -994,9 +1033,19 @@ export async function createSelectedGhExecutor(
 
 export async function selectedGhApiJson(
   executor: SelectedGhExecutor,
-  apiPath: string
+  apiPath: string,
+  assertActive?: () => void
 ): Promise<GhApiResult> {
-  const result = await executor.run(["api", apiPath], { timeout: 15000 });
+  assertActive?.();
+  let result: SelectedGhCommandResult;
+  try {
+    result = await executor.run(["api", apiPath], {
+      timeout: 15000,
+      ...(assertActive ? { beforeExecute: assertActive } : {})
+    });
+  } finally {
+    assertActive?.();
+  }
   let json: unknown = null;
   if (result.stdout.trim()) {
     try {
@@ -1172,8 +1221,7 @@ export async function selectedCreatePullRequest(
 }
 
 export async function getActiveKeyringLogin(): Promise<string> {
-  resetGhIdentityCache();
-  const snapshot = await ensureGhSnapshot();
+  const snapshot = await ensureGhSnapshot(true);
   return snapshot.keyringActive?.login || "";
 }
 
@@ -1229,8 +1277,7 @@ export async function getGhPackageCredentials({
 }: {
   fresh?: boolean;
 } = {}): Promise<GhPackageCredentials> {
-  if (fresh) resetGhIdentityCache();
-  const resolution = await ensurePackageCredential();
+  const resolution = await ensurePackageCredential(fresh);
   if (!resolution.ok) throw new Error(resolution.error);
   return resolution.credentials;
 }
@@ -1383,7 +1430,15 @@ export function runCommand(
   const { stdin, ...execOpts } = opts;
   return new Promise((resolve, reject) => {
     const child = cliExec(cmd, args, execOpts, (err, stdout, stderr) => {
-      if (err) reject(new Error(redactGhCredentials(stderr || err.message)));
+      if (err)
+        reject(
+          new CommandFailure(
+            err,
+            stderr,
+            execOpts.timeout,
+            processCredentials()
+          )
+        );
       else resolve(stdout.trim());
     });
     if (stdin !== undefined) child.stdin?.end(stdin);
@@ -1405,30 +1460,6 @@ export function runGhKeyringCommand(
   delete env.GITHUB_TOKEN;
   delete env.GH_HOST;
   return runCommand("gh", args, { ...opts, env });
-}
-
-export function ghApiGetContent(
-  apiPath: string,
-  timeout = 15000
-): Promise<string | null> {
-  return new Promise((resolve) => {
-    cliExec(
-      "gh",
-      ["api", apiPath, "--jq", ".content"],
-      { timeout },
-      (err, stdout) => {
-        if (err || !stdout || !stdout.trim()) {
-          resolve(null);
-          return;
-        }
-        try {
-          resolve(Buffer.from(stdout.trim(), "base64").toString("utf8"));
-        } catch (e) {
-          resolve(null);
-        }
-      }
-    );
-  });
 }
 
 // Fetch a file's raw bytes from the GitHub contents API. Resolves a Buffer on
@@ -1493,78 +1524,6 @@ export function ghApiListNames(
   });
 }
 
-export function fetchFileFromRepo(
-  repo: string,
-  path: string,
-  branch = "main"
-): Promise<string | null> {
-  return ghApiGetContent(`/repos/${repo}/contents/${path}?ref=${branch}`);
-}
-
-/**
- * Like ghApiGetContent, but surfaces the underlying failure instead of
- * collapsing everything to null. Resolves `{ content, error }`: on success
- * `content` is the decoded file body and `error` is null; on failure `content`
- * is null and `error` is a human-readable cause (gh stderr, a decode error, or
- * an empty-response note). Never rejects.
- */
-export function ghApiGetContentResult(
-  apiPath: string,
-  timeout = 15000
-): Promise<ContentResult> {
-  return new Promise((resolve) => {
-    cliExec(
-      "gh",
-      ["api", apiPath, "--jq", ".content"],
-      { timeout },
-      (err, stdout, stderr) => {
-        if (err) {
-          const detail = redactGhCredentials(
-            (stderr && stderr.trim()) || err.message || String(err)
-          );
-          const statusMatch = detail.match(/\bHTTP\s+(\d{3})\b/i);
-          resolve({
-            content: null,
-            error: detail.trim(),
-            status: statusMatch ? Number(statusMatch[1]) : null
-          });
-          return;
-        }
-        if (!stdout || !stdout.trim()) {
-          resolve({
-            content: null,
-            error: "empty response from gh api",
-            status: 200
-          });
-          return;
-        }
-        try {
-          resolve({
-            content: Buffer.from(stdout.trim(), "base64").toString("utf8"),
-            error: null,
-            status: 200
-          });
-        } catch (e) {
-          resolve({
-            content: null,
-            error: `failed to decode response: ${errorMessage(e)}`,
-            status: 200
-          });
-        }
-      }
-    );
-  });
-}
-
-/** Repo-file variant of ghApiGetContentResult. */
-export function fetchFileFromRepoResult(
-  repo: string,
-  path: string,
-  branch = "main"
-): Promise<ContentResult> {
-  return ghApiGetContentResult(`/repos/${repo}/contents/${path}?ref=${branch}`);
-}
-
 // Repo-relative paths of the FILES on a branch.
 //
 // Resolves an empty array for every failure, and callers must therefore treat an
@@ -1619,123 +1578,6 @@ export const github = {
   treePaths: (repo: string, branch = "main") => fetchRepoTree(repo, branch),
   getDefaultBranch: (repo: string) => getDefaultBranch(repo)
 };
-
-// Look up a file's blob SHA on a branch; resolves "" when the file is absent.
-function getRepoFileSha(
-  repo: string,
-  path: string,
-  branch: string,
-  timeout = 10000
-): Promise<string> {
-  return new Promise((resolve) => {
-    cliExec(
-      "gh",
-      ["api", `/repos/${repo}/contents/${path}?ref=${branch}`, "--jq", ".sha"],
-      { timeout },
-      (err, stdout) => {
-        resolve(err ? "" : (stdout || "").trim());
-      }
-    );
-  });
-}
-
-function gitBlobSha(content: string): string {
-  const bytes = Buffer.from(content, "utf8");
-  return createHash("sha1")
-    .update(`blob ${bytes.length}\0`)
-    .update(bytes)
-    .digest("hex");
-}
-
-// Create or update a single UTF-8 text file on a repo branch via the GitHub
-// contents API. Identical content is a no-op; drift reuses the existing blob SHA
-// so the write is an update rather than a rejected create. The commit body is
-// fed over stdin (never argv) so the base64 payload cannot collide with parsing.
-export async function commitFileToRepo(
-  repo: string,
-  path: string,
-  content: string,
-  branch: string,
-  message: string,
-  timeout = 30000
-): Promise<boolean> {
-  const sha = await getRepoFileSha(repo, path, branch);
-  if (sha && sha === gitBlobSha(content)) return false;
-  const body = JSON.stringify({
-    message,
-    content: Buffer.from(content, "utf8").toString("base64"),
-    branch,
-    ...(sha ? { sha } : {})
-  });
-  return new Promise((resolve, reject) => {
-    const child = cliExec(
-      "gh",
-      [
-        "api",
-        "--method",
-        "PUT",
-        `/repos/${repo}/contents/${path}`,
-        "--input",
-        "-"
-      ],
-      { timeout },
-      (err, _stdout, stderr) => {
-        if (err)
-          reject(
-            new Error(
-              redactGhCredentials((stderr && stderr.trim()) || err.message)
-            )
-          );
-        else resolve(true);
-      }
-    );
-    try {
-      child.stdin?.end(body);
-    } catch {
-      /* best-effort */
-    }
-  });
-}
-
-// Resolve a repo's default branch name (e.g. "main"). Resolves '' on failure.
-export function getDefaultBranch(
-  repo: string,
-  timeout = 15000
-): Promise<string> {
-  return new Promise((resolve) => {
-    cliExec(
-      "gh",
-      ["api", `/repos/${repo}`, "--jq", ".default_branch"],
-      { timeout },
-      (err, stdout) => {
-        resolve(err ? "" : (stdout || "").trim());
-      }
-    );
-  });
-}
-
-// Get the head commit SHA of a branch. Resolves '' when the branch is absent.
-export function getBranchHeadSha(
-  repo: string,
-  branch: string,
-  timeout = 15000
-): Promise<string> {
-  return new Promise((resolve) => {
-    cliExec(
-      "gh",
-      [
-        "api",
-        `/repos/${repo}/git/ref/heads/${encodeURIComponent(branch)}`,
-        "--jq",
-        ".object.sha"
-      ],
-      { timeout },
-      (err, stdout) => {
-        resolve(err ? "" : (stdout || "").trim());
-      }
-    );
-  });
-}
 
 // Create a new branch ref (refs/heads/<newBranch>) pointing at fromSha.
 // Resolves { ok, stderr }; never rejects.
@@ -1816,61 +1658,6 @@ export function createPullRequestApi(
     );
     try {
       child.stdin?.end(body);
-    } catch {
-      /* best-effort */
-    }
-  });
-}
-
-// GET a GitHub JSON resource, surfacing the HTTP status so callers can
-// distinguish "not found" (404) from access/other failures. `gh api` exits
-// non-zero on HTTP errors and prints e.g. "gh: Not Found (HTTP 404)" to stderr;
-// we parse that status out. Optional `headers` are passed as `-H k: v` (used to
-// pin X-GitHub-Api-Version). Resolves `{ ok, status, json, stderr }`; never
-// rejects. stdin is closed so gh can never block on an interactive prompt.
-export function ghApiJson(
-  apiPath: string,
-  {
-    headers = {},
-    timeout = 15000
-  }: { headers?: Record<string, string>; timeout?: number } = {}
-): Promise<GhApiResult> {
-  const args = ["api", apiPath];
-  for (const [k, v] of Object.entries(headers)) args.push("-H", `${k}: ${v}`);
-  return new Promise((resolve) => {
-    const child = cliExec("gh", args, { timeout }, (err, stdout, stderr) => {
-      if (!err) {
-        try {
-          resolve({
-            ok: true,
-            status: 200,
-            json: JSON.parse(stdout || "null"),
-            stderr: ""
-          });
-        } catch (e) {
-          resolve({
-            ok: false,
-            status: 200,
-            json: null,
-            stderr: `failed to parse response: ${errorMessage(e)}`
-          });
-        }
-        return;
-      }
-      const detail = redactGhCredentials(
-        ((stderr && stderr.trim()) || err.message || "").trim()
-      );
-      const m =
-        detail.match(/\(HTTP (\d{3})\)/) || detail.match(/\bHTTP (\d{3})\b/);
-      resolve({
-        ok: false,
-        status: m ? Number(m[1]) : null,
-        json: null,
-        stderr: detail
-      });
-    });
-    try {
-      child.stdin?.end();
     } catch {
       /* best-effort */
     }

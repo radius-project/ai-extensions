@@ -11,7 +11,133 @@
 // exported from their own module and out of this file.
 
 export { redactCredentials } from "./credential-redaction.js";
+export {
+  classifyProvider,
+  parseGitHubEnvironmentVariables,
+  type ClassifiedProvider
+} from "./provider-classification.js";
+export {
+  requireCurrentAwsWorkflows,
+  type WorkflowEnvironmentProvider
+} from "./aws-workflow-compatibility.js";
+export {
+  verifyWorkflowFilesMatchSource,
+  type ExpectedWorkflowFile,
+  type WorkflowReadbackPorts,
+  type WorkflowReadbackResult
+} from "./workflow-readback.js";
+export * from "./deployment-command-result.js";
+export * from "./deployment-lookup-policy.js";
+export {
+  admitApplicationDelete,
+  type AdmittedApplicationDelete
+} from "./application-delete-admission.js";
+export {
+  DELETE_RESULT_ARTIFACT,
+  DELETE_RESULT_FILE,
+  findDeleteResultArtifact,
+  evaluateDeleteConflictEvidence,
+  evaluateEnvironmentDeleteFailure,
+  evaluateForcedDeleteResult
+} from "./delete-conflict-evidence.js";
+export * from "./workflow-application-identity.js";
+export {
+  selectLatestWorkflowRunId,
+  selectDeploymentWorkflowRunId
+} from "./deployment-observation-policy.js";
+export {
+  assertTrustedGeneratedWorkflow,
+  deployWorkflowFiles,
+  stripAwsDispatcherJob,
+  stripWorkflowRunTrigger,
+  type GeneratedWorkflowArtifact
+} from "./workflows/generated-policy.js";
+export {
+  resolveDeploymentTarget,
+  type DeploymentTarget,
+  type DeploymentWorkspace,
+  type DeploymentStartInput
+} from "./deploy-admission.js";
+export {
+  synchronizeWorkflowCandidates,
+  type WorkflowCandidate,
+  type WorkflowCommitFailure,
+  type WorkflowSynchronizationResult,
+  type WorkflowSynchronizationRequest,
+  type WorkflowSynchronizationPorts
+} from "./workflow-synchronization.js";
+
+export {
+  DEPLOY_CANCELLED_MESSAGE,
+  DEPLOY_TIMED_OUT_MESSAGE,
+  DEPLOY_MONITOR_TIMED_OUT_MESSAGE,
+  DEPLOY_FAILED_MESSAGE,
+  MAX_DEPLOY_MESSAGE_LENGTH,
+  unfinishedDeployMessage,
+  settleDeployStatuses,
+  type SettleableResource
+} from "./deployment-resource-status.js";
+
+export type {
+  DeploymentErrorKind,
+  DeploymentResource,
+  DeploymentParameters,
+  DeploymentAttempt,
+  DeploymentExecutionReference,
+  DeploymentState,
+  DeploymentBicepParameter
+} from "./deployment.js";
+export {
+  DEPLOY_COMPLETED_UNCONFIRMED_MESSAGE,
+  DEPLOY_HANDOFF_MAX_ATTEMPTS,
+  DEPLOY_HANDOFF_RETRY_DELAY_MS,
+  DEPLOY_REPAIR_ATTEMPT_CAP,
+  DEPLOYMENT_MONITOR_LIMITS,
+  nextDeployRunPollDelay,
+  shouldRetryWithKeyringCredential,
+  classifyDeployDispatchFailure,
+  deploymentHandoffEligible,
+  deploymentNoticeEligible,
+  resolveDeployRepairLoop,
+  type DeploymentRepairDecision
+} from "./deployment-policy.js";
+export {
+  BARE_GH_COMMAND_PRESENTATION,
+  displayGhCommand,
+  type GhCommandPresentation
+} from "./deployment-command-display.js";
+export {
+  selectGitHubAccount,
+  type GitHubAccountSelection,
+  type GitHubAccountSelectionPorts,
+  type GitHubAccountSelectionTarget
+} from "./github-account-selection.js";
 export { runSetupCoordinator } from "./setup-coordinator.js";
+export { monitorSetupVerification } from "./setup-verification-monitor.js";
+export {
+  readSetupVerificationStatus,
+  isAzureRbacVerificationFailure,
+  type SetupVerificationStatusInput,
+  type SetupVerificationRunDetail,
+  type SetupVerificationReadRequest,
+  type SetupVerificationStatusOperation,
+  type SetupVerificationStatus,
+  type SetupVerificationStatusPorts
+} from "./setup-verification-status.js";
+export {
+  classifyVerifyFailure,
+  extractMissingPermissions,
+  type VerifyFailureCategory,
+  type VerifyUnreachableComponent,
+  type VerifyFailureStep,
+  type VerifyFailureInput,
+  type VerifyFailureClassification
+} from "./verify-failure-classification.js";
+export type {
+  SetupVerificationObservation,
+  SetupVerificationMonitorOperation,
+  SetupVerificationMonitorPorts
+} from "./setup-verification-monitor.js";
 export type {
   SetupCoordinatorTarget,
   SetupCoordinatorOperation,
@@ -44,6 +170,8 @@ export {
 } from "./setup-github-environment-provenance.js";
 
 export {
+  AWS_APP_BOUNDARY_ARN_VARIABLE,
+  AWS_TRUST_SUBJECTS_VARIABLE,
   applySetupProviderConfiguration,
   azureRoleScope,
   cloudCredentialsComplete,
@@ -156,11 +284,23 @@ export {
   STAGING_DIR_PREFIX,
   isStagingDirName,
   fetchBicepFromRepo,
+  fetchBicepSelectionFromRepo,
   fetchRecipePack,
   resolveRecipeOutputs
 } from "./modeling/index.js";
 export type { ConcreteResource, RecipePackEntry } from "./modeling/index.js";
 export type { AppSourceEvaluation, AppSourceStatus } from "./modeling/index.js";
+export {
+  appAuthoringRequired,
+  findAppModelRefresh,
+  hasModelableSource,
+  inspectAppModelFailure,
+  observeAppModel,
+  prepareAppAuthoring,
+  readAppModelEvidence
+} from "./modeling/app-authoring.js";
+export type { AppModelObservation } from "./modeling/app-authoring.js";
+export { createAppPublication } from "./modeling/app-publication.js";
 export type {
   AppModelFreshness,
   AppModelFreshnessInput,
@@ -195,6 +335,9 @@ export {
   KUBERNETES_NAMESPACE_PATTERN,
   isKubernetesNamespace
 } from "./platforms/index.js";
+export * from "./platforms/aws-cli-error.js";
+export * from "./platforms/aws-identity.js";
+export * from "./platforms/aws-network.js";
 export type {
   ComputePlatform,
   PortalContext,
@@ -219,6 +362,7 @@ export {
   DELETE_APP_DISPATCHER_FILE,
   DELETE_ENV_DISPATCHER_FILE,
   DELETE_ENV_AZURE_FILE,
+  DELETE_ENV_AWS_FILE,
   DELETE_ENV_GUARD_STEP_NAME,
   DELETE_AZURE_FILE,
   DELETE_AWS_FILE
@@ -313,3 +457,26 @@ export * from "./setup-environment-contracts.js";
 
 export * from "./setup-verification-policy.js";
 export * from "./setup-verification-plan.js";
+export * from "./setup-command-admission.js";
+export * from "./setup-input-resume.js";
+export * from "./deployment-parameters.js";
+export {
+  normalizeProvisioningState,
+  resolveResourceStatus,
+  buildDeployStatusMap,
+  buildDeployMessageMap,
+  applyDeployMessages,
+  applyDeployStatusToResources
+} from "./deployment-progress.js";
+export {
+  deploymentGraphResources,
+  projectDeploymentGraph
+} from "./deployment-graph.js";
+export { deploymentStatusBlocksMutation } from "./deploy-admission.js";
+export * from "./environment-delete-admission.js";
+export {
+  classifyCompletedDeleteEnvRun,
+  type RadiusEnvDeletionOutcome
+} from "./delete-env-run-classifier.js";
+export * from "./graph-source.js";
+export * from "./graph-orchestration.js";

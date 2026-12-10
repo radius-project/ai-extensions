@@ -1,7 +1,7 @@
 import { requireBrowserFunction } from "../globals.js";
 import { asGraphController } from "../graph/surface.js";
 import { clearGraphProgress, createGraphProgress } from "../graph/progress.js";
-import { githubRepositoryUrl } from "@radius-project/graph-react/presentation";
+import { githubRepositoryUrl } from "@radius-project/react-graph/presentation";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { readArray, readBoolean, readNumber, readString } from "../json.js";
 import {
@@ -150,6 +150,12 @@ export function initializePlannedGraphPage(
       : page.provider;
     const refresh = nextRequestRefresh;
     nextRequestRefresh = false;
+    const retainGraph =
+      refresh &&
+      selectedBranch === page.branch &&
+      selectedEnvironment === page.environment &&
+      selectedProvider === page.provider &&
+      controller !== null;
     const restartExpiredWait = restartWait;
     restartWait = false;
     const retryModeling = userRetry;
@@ -261,6 +267,7 @@ export function initializePlannedGraphPage(
       .then((response) => response.json())
       .then((payload) => {
         if (!current()) return;
+        if (readBoolean(payload, "stale")) return;
         const resolvedBranch = readString(payload, "resolvedBranch");
         if (resolvedBranch && resolvedBranch !== selectedBranch) {
           context.nav.reload();
@@ -270,10 +277,14 @@ export function initializePlannedGraphPage(
           context.nav.reload();
           return;
         }
+        const stopped = readString(payload, "authoringStopped");
         if (readBoolean(payload, "refreshed")) {
           plan.requestFailed = false;
-          plan.retryRecommended = false;
-          if (plan.envsStale) {
+          plan.retryRecommended = Boolean(stopped);
+          if (stopped) {
+            nextRequestRefresh = retainGraph;
+            status(context, stopped, "info");
+          } else if (plan.envsStale) {
             status(
               context,
               "Environments could not be loaded. The last planned graph is retained.",
@@ -291,6 +302,12 @@ export function initializePlannedGraphPage(
           return;
         }
         plan.requestFailed = true;
+        if (stopped && retainGraph) {
+          nextRequestRefresh = true;
+          plan.retryRecommended = true;
+          status(context, stopped, "info");
+          return;
+        }
         const unsupported = unsupportedGraphModelMessage(payload);
         if (unsupported) {
           showModelingFailure(unsupported);
@@ -398,7 +415,6 @@ export function initializePlannedGraphPage(
       if (button.dataset.mode === "retry") {
         if (button.disabled) return;
         restartWait = true;
-        nextRequestRefresh = false;
         focusAfterRetry = true;
         queue(true, true);
         return;

@@ -32,6 +32,11 @@ on:
         description: 'Name of the application or environment to delete'
         type: string
         required: true
+      expected_provider:
+        description: 'Expected provider for a guarded Azure delete (leave empty for Canvas)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   id-token: write
@@ -72,6 +77,19 @@ jobs:
       RADIUS_STATE_REGISTRY: ${{ vars.RADIUS_STATE_REGISTRY }}
       RADIUS_STATE_ARCHIVE: ${{ vars.RADIUS_STATE_ARCHIVE }}
     steps:
+      - name: Recheck approved Azure provider
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
+        run: |
+          if [ -n "$EXPECTED_PROVIDER" ]; then
+            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+              echo "The GitHub Environment does not match the approved Azure provider." >&2
+              exit 1
+            fi
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
@@ -257,6 +275,16 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Found ${app_count} application(s) in environment '${RESOURCE_NAME}'."
 
+      - name: Validate application inventory
+        if: ${{ inputs.resource_type == 'environment' }}
+        env:
+          APP_COUNT: ${{ steps.list_apps.outputs.app_count }}
+        run: |
+          if [[ ! "${APP_COUNT:-}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::No valid application count was produced. Refusing to delete the environment."
+            exit 1
+          fi
+
       # The restored state is per-environment, so any application listed above is
       # deployed to the environment being deleted. Deleting the environment out
       # from under a live application would orphan its resources, so refuse and
@@ -277,9 +305,8 @@ jobs:
           APP_NAMES: ${{ steps.list_apps.outputs.app_names }}
         run: |
           set -euo pipefail
-          app_count="${APP_COUNT:-0}"
-          if [ "${app_count}" -gt 0 ]; then
-            echo "::error::Environment '${RESOURCE_NAME}' still has ${app_count} deployed application(s): ${APP_NAMES}. Delete the application(s) first, then delete the environment."
+          if [[ "${APP_COUNT:-}" != 0 ]]; then
+            echo "::error::Environment '${RESOURCE_NAME}' still has ${APP_COUNT} deployed application(s): ${APP_NAMES}. Delete the application(s) first, then delete the environment."
             exit 1
           fi
           echo "✅ No applications are deployed to environment '${RESOURCE_NAME}'; safe to delete."

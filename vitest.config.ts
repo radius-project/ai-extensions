@@ -6,7 +6,7 @@ export default defineConfig({
     projects: [
       "packages/*/vitest.config.ts",
       "packages/adapter-canvas/vitest.toolchain.config.ts",
-      "packages/graph-react/vitest.component.config.ts"
+      "packages/react-graph/vitest.component.config.ts"
     ],
     coverage: {
       provider: "v8",
@@ -48,7 +48,7 @@ export default defineConfig({
           functions: 100,
           lines: 100
         },
-        "packages/adapter-canvas/src/server/routes/create-environment-refusals.ts":
+        "packages/adapter-canvas/src/server/services/create-environment-refusals.ts":
           {
             statements: 100,
             branches: 100,
@@ -140,7 +140,7 @@ export default defineConfig({
           coverageBaseline.newlyExtracted.runtime,
         "packages/adapter-canvas/src/browser/**":
           coverageBaseline.newlyExtracted.browser,
-        "packages/graph-react/src/**": coverageBaseline.packages["graph-react"]
+        "packages/react-graph/src/**": coverageBaseline.packages["react-graph"]
       }
     }
   }

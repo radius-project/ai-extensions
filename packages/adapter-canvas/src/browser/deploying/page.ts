@@ -8,23 +8,26 @@
 import { remediationView } from "@radius-project/core/remediations";
 import { createCommandAction } from "../command-action.js";
 import { createDeleteDeploymentDialog } from "../delete-dialog.js";
+import { loadCleanupDetails } from "../deployment-cleanup.js";
 import { deletionInventoryResources } from "../deletion-inventory.js";
 import { createEnvironmentConfirmDialog } from "../environment/confirm-dialog.js";
 import {
   DELETE_FAILED_STATUS,
   FORCE_DELETE_ORPHAN_NOTICE,
   forceDeletePrompt,
-  probeDeleteConflict
+  forcedDeleteSkipNotice,
+  probeDeleteConflict,
+  readForcedDeleteResult
 } from "../force-delete.js";
-import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
-import { isRecord, readBoolean, readRecord, readString } from "../json.js";
+import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
+import { readBoolean, readNumber, readRecord, readString } from "../json.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { queryValue } from "../query.js";
 import { DEPLOYING_PAGE_STATE_ID } from "../../pages/browser-state-ids.js";
+import { initializeDeleteRecovery } from "./delete-recovery.js";
 import {
   APPLICATIONS_PATH,
   BRANCHES_PATH,
-  DEFAULT_APP_FILE,
   DEPLOYMENTS_PATH,
   DEPLOY_PATH,
   ENVIRONMENTS_PATH,
@@ -37,6 +40,8 @@ import {
   parseApplicationListing,
   parseBranchListing,
   parseDeploymentListing,
+  parseDeploymentListingWithDiagnostics,
+  parseRequiredDeploymentListing,
   parseEnvironmentListing
 } from "../repositories.js";
 import type { CommandActionHandle } from "../command-action.js";
@@ -62,18 +67,32 @@ export { DEPLOYING_PAGE_STATE_ID };
 export const LIST_DEPLOYMENTS_PATH = DEPLOYMENTS_PATH;
 export const DELETE_DEPLOYMENT_PATH = "/api/delete-deployment";
 export const DEPLOY_STATUS_PATH = "/api/deploy-status";
+export const AWS_REPAIR_PATH = "/api/deploy/repair-aws-trust";
+export const AWS_REPAIR_BUTTON_ID = "deploy-repair-aws-trust";
+export const AWS_REPAIR_HELP_ID = "deploy-repair-aws-trust-help";
+export const AWS_REPAIR_STATUS_ID = "deploy-repair-aws-trust-status";
 
-// Safety caps mirror the legacy script exactly: a deploy-status poll that
-// never reaches a terminal state falls back to whatever the deployments
-// listing already shows, rather than polling forever.
+// Safety caps: a deploy-status poll that goes this many ticks without the
+// server confirming the same deploy is still running falls back to whatever
+// the deployments listing already shows, rather than polling forever. While
+// the server confirms it, the page keeps polling: the server's own watch
+// window ends every deploy with an outcome.
 export const DEPLOY_WORKFLOW_POLL_MS = 2500;
 export const DEPLOY_WORKFLOW_POLL_LIMIT = 720; // ~30 min at 2.5s/tick
 export const DEPLOY_FAILED_HANDOFF_POLL_LIMIT = 20;
 export const DEPLOY_AUTO_HIDE_MS = 2500;
 export const RESUME_POLL_MS = 2500;
 export const RESUME_POLL_LIMIT = 720; // ~30 min at 2.5s/tick
-export const DELETE_POLL_MS = 4000;
-export const DELETE_POLL_LIMIT = 45; // ~3 min at 4s/tick
+// A fresh listing runs a full GitHub lookup per environment, so an in-flight
+// deploy refreshes it on a slower cadence than its status poll.
+export const IN_FLIGHT_LIST_REFRESH_MS = 15_000;
+export const IN_FLIGHT_LIST_SLOW_REFRESH_MS = 60_000;
+export const IN_FLIGHT_LIST_FAST_WINDOW_MS = 120_000;
+// How long the page follows an app delete. The app delete workflows set no job
+// limit; an AWS delete that removes an RDS database can take far longer than
+// the old 3 minutes (see docs/eng/CLOUD_E2E_RUNBOOK.md). After this, the row
+// shows its real status from GitHub without a completion message.
+export const DELETE_POLL_MAX_MS = 30 * 60 * 1000;
 
 const ARROW_SVG =
   '<svg class="rad-applink-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 17L17 7M17 7H8M17 7V16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -112,6 +131,34 @@ interface DeploymentRow extends DeploymentRecord {
   synthetic: boolean;
 }
 
+type DeploymentListingResult = { ok: boolean; payload: unknown } | null;
+
+interface DeleteTarget {
+  app: string;
+  environment: string;
+  forced: boolean;
+  runUrl: string;
+  previousDeploymentId?: string;
+}
+
+// A row can still show the previous delete's failure until GitHub records this
+// run, and a forced delete is only offered on such a row. Only a failure tied
+// to this delete stops the poll: its run, or failing that, a record newer than
+// the one the user deleted. Without either, keep polling.
+function isThisDeleteFailure(
+  row: DeploymentRecord,
+  target: DeleteTarget
+): boolean {
+  if (row.status !== DELETE_FAILED_STATUS) return false;
+  if (target.runUrl.startsWith("https://"))
+    return row.runUrl.toLowerCase() === target.runUrl.toLowerCase();
+  return (
+    !!target.previousDeploymentId &&
+    !!row.deploymentId &&
+    row.deploymentId !== target.previousDeploymentId
+  );
+}
+
 interface DeploymentOverride {
   app: string;
   environment: string;
@@ -134,11 +181,14 @@ interface DeployStatusPayload {
   handoff: DeployHandoff;
   active: boolean;
   attempt: { targetRepo: string; environment: string };
+  generation: number;
 }
 
 interface DeployFailureDetails {
   app: string;
   environment: string;
+  // Which deploy failed, so an action on this panel names it.
+  generation: number;
   errorText: string;
   runUrl: string;
   errorKind: string;
@@ -185,18 +235,15 @@ export function deploymentStatusMarkup(status: string): string {
     success: "Success",
     failed: "Failed",
     pending: "Pending",
+    unverified: "History not verified",
     deleting: "Deleting…",
     "delete-failed": "Delete failed"
   };
   return labels[status] ?? labels.pending;
 }
 
-function hasDeploymentsArray(payload: unknown): boolean {
-  return isRecord(payload) && Array.isArray(payload.deployments);
-}
-
 export function parseDeploymentRecords(payload: unknown): DeploymentRecord[] {
-  return parseDeploymentListing(payload);
+  return parseDeploymentListingWithDiagnostics(payload);
 }
 
 function parseHandoff(payload: unknown): DeployHandoff {
@@ -222,7 +269,8 @@ function parseDeployStatus(payload: unknown): DeployStatusPayload {
     attempt: {
       targetRepo: readString(attempt, "targetRepo"),
       environment: readString(attempt, "environment")
-    }
+    },
+    generation: readNumber(payload, "generation") ?? 0
   };
 }
 
@@ -284,10 +332,13 @@ export function buildDeployBranchOptions(
 function buildDeploymentRows(
   deployments: readonly DeploymentRecord[],
   overrides: ReadonlyMap<string, DeploymentOverride>
-): { rows: DeploymentRow[]; present: Set<string> } {
+): DeploymentRow[] {
   const present = new Set<string>();
   for (const deployment of deployments) {
     present.add(opKey(deployment.app, deployment.environment));
+    for (const override of overrides.values())
+      if (override.environment === deployment.environment)
+        present.add(opKey(override.app, override.environment));
   }
   // Surface just-started operations GitHub hasn't recorded yet as synthetic
   // rows. "deleting" is excluded: a delete always acts on an existing row, so
@@ -308,7 +359,7 @@ function buildDeploymentRows(
     ...synthetic,
     ...deployments.map((deployment) => ({ ...deployment, synthetic: false }))
   ];
-  return { rows, present };
+  return rows;
 }
 
 function computeBlockedEnvironments(
@@ -317,7 +368,9 @@ function computeBlockedEnvironments(
 ): Map<string, string> {
   const blocked = new Map<string, string>();
   for (const row of rows) {
-    const forced = overrides.get(opKey(row.app, row.environment))?.status;
+    const forced = [...overrides.values()].find(
+      (override) => override.environment === row.environment
+    )?.status;
     const status = forced ?? row.status;
     if (deploymentStatusBlocksMutation(status)) {
       blocked.set(row.environment, status);
@@ -330,29 +383,53 @@ function renderDeploymentRow(
   row: DeploymentRow,
   overrides: ReadonlyMap<string, DeploymentOverride>
 ): string {
-  const forced = overrides.get(opKey(row.app, row.environment))?.status;
+  const forced = [...overrides.values()].find(
+    (override) => override.environment === row.environment
+  )?.status;
   const status = forced ?? row.status;
   const statusHtml = deploymentStatusMarkup(status);
   const deployedHref = `/?page=deployed&environment=${encodeURIComponent(row.environment)}&application=${encodeURIComponent(row.app)}`;
-  const monitorCell = `<a class="rad-monitor-link" href="${escapeBrowserHtml(deployedHref)}" title="Monitor the deployed application graph">Monitor Graph</a>`;
+  const known = row.identity?.state === "known";
+  const monitorCell =
+    row.diagnostic ? `<span>${escapeBrowserHtml(row.diagnostic)}</span>`
+    : known ?
+      `<a class="rad-monitor-link" href="${escapeBrowserHtml(deployedHref)}" title="Monitor the deployed application graph">Monitor Graph</a>`
+    : row.synthetic ? "<span>Waiting for workflow evidence.</span>"
+    : `<span>${escapeBrowserHtml(row.identity?.state === "unavailable" ? row.identity.reason : "Application identity is unavailable.")}</span>`;
   const workflowCell =
-    row.runUrl ?
+    /^https:\/\/github\.com\//.test(row.runUrl) ?
       `<a class="rad-deploy-applink" href="${escapeBrowserHtml(row.runUrl)}" target="_blank" rel="noopener noreferrer" title="View workflow run on GitHub">${ARROW_SVG}View Run</a>`
     : '<span class="rad-cell-empty">—</span>';
   const deleteDisabled =
-    status === "pending" || status === "deleting" || row.synthetic ?
+    !known || deploymentStatusBlocksMutation(status) || row.synthetic ?
       " disabled"
     : "";
   const appName = escapeBrowserHtml(row.app);
   const envName = escapeBrowserHtml(row.environment);
   return (
     "<tr>" +
-    `<td class="rad-table__env"><a class="rad-deploy-applink" href="${escapeBrowserHtml(deployedHref)}" title="View deployed application graph">${ARROW_SVG}${appName}</a></td>` +
+    `<td class="rad-table__env">${
+      known ?
+        `<a class="rad-deploy-applink" href="${escapeBrowserHtml(deployedHref)}" title="View deployed application graph">${ARROW_SVG}${appName}</a>`
+      : row.synthetic ? appName
+      : "Application identity unavailable"
+    }</td>` +
     `<td>${envName}</td>` +
     `<td>${statusHtml}</td>` +
     `<td>${monitorCell}</td>` +
     `<td>${workflowCell}</td>` +
-    `<td class="rad-table__actions"><button class="rad-btn rad-btn--danger-outline js-del-dep"${deleteDisabled} data-env="${envName}" data-app="${appName}" style="margin:0;">Delete Deployment</button></td>` +
+    `<td class="rad-table__actions"><button class="rad-btn rad-btn--danger-outline js-del-dep"${deleteDisabled} data-env="${envName}" data-app="${appName}" style="margin:0;">Delete Deployment</button>${
+      (
+        (row.cleanupSelection ||
+          row.recovery?.canMarkCleanupComplete ||
+          row.diagnostic) &&
+        !row.synthetic &&
+        (!known || status !== "success") &&
+        (!deploymentStatusBlocksMutation(status) || status === "unverified")
+      ) ?
+        `<button type="button" class="rad-btn rad-btn--secondary js-cleanup-dep" data-env="${envName}" style="margin:0;">Load cleanup details</button>`
+      : ""
+    }</td>` +
     "</tr>"
   );
 }
@@ -383,13 +460,20 @@ export function initializeDeployingPage(
 
   const entry = beginEntry(context, ENTRY_KEY);
   if (!entry) return NOOP_TEARDOWN;
+  entry.onTeardown(
+    initializeDeleteRecovery(context, options.repo, options.mutationNonce)
+  );
 
   let providers: Record<string, string> = {};
   let environmentStatuses: Record<string, string> = {};
   let hasApplications = false;
   let hasEnvironments = false;
   const overrides = new Map<string, DeploymentOverride>();
-  let deployRecordsPresent = new Set<string>();
+  // Environments whose own deployment record is in lastRecords, kept in step
+  // with every change to it. A row added only for an environment's diagnostic
+  // is not that record: it carries no run link, so an in-flight deploy keeps
+  // refreshing past it.
+  let listedEnvironments = new Set<string>();
   let deployedEnvs = new Map<string, string>();
   let lastRecords: readonly DeploymentRecord[] = [];
 
@@ -399,24 +483,35 @@ export function initializeDeployingPage(
 
   let deploymentsAbort: AbortHandle | null = null;
   let deploymentsRequest = 0;
+  let deploymentsLoading = false;
+  // The fresh listing still loading, so the delete poll can wait for its
+  // answer instead of aborting it and starting another GitHub lookup.
+  let freshListing: Promise<DeploymentListingResult> | null = null;
 
-  // Renders the dismissible success/error banner (green check / red warning).
+  // Renders the dismissible status banner.
   // The message uses textContent by default so server-provided strings can
   // never inject markup; isHtml is only for intentionally-built, escaped
   // markup produced below.
+  // Counts messages shown or dismissed, so a late follow-up can tell whether
+  // the message it means to extend is still the one on screen.
+  let inlineShown = 0;
   const showInline = (
-    kind: "success" | "error",
+    kind: "success" | "error" | "info",
     message: string,
     isHtml = false
   ): void => {
+    inlineShown++;
     inlineStatus.style.display = "flex";
-    inlineStatus.className = `rad-inline rad-inline--${kind === "error" ? "error" : "success"}`;
+    inlineStatus.className = `rad-inline rad-inline--${kind}`;
     release(inlineBindings);
     inlineStatus.replaceChildren();
     const icon = context.dom.createElement("span");
     icon.className = "rad-inline__icon";
     icon.setAttribute("aria-hidden", "true");
-    icon.textContent = kind === "error" ? "⚠" : "✓";
+    icon.textContent =
+      kind === "error" ? "⚠"
+      : kind === "success" ? "✓"
+      : "i";
     const body = context.dom.createElement("span");
     body.className = "rad-inline__msg";
     if (isHtml) body.innerHTML = message;
@@ -427,6 +522,7 @@ export function initializeDeployingPage(
     close.setAttribute("aria-label", "Dismiss");
     close.textContent = "✕";
     bind(inlineBindings, close, "click", () => {
+      inlineShown++;
       inlineStatus.style.display = "none";
     });
     inlineStatus.appendChild(icon);
@@ -551,8 +647,15 @@ export function initializeDeployingPage(
           nextProviders[environment.name] = environment.provider;
           nextStatuses[environment.name] = environment.status;
         }
+        const repairable = (failure: DeployFailureDetails | null) =>
+          failure?.errorKind === "cloud-auth-drift" &&
+          providerFor(providers, failure.environment) !== "aws" &&
+          nextProviders[failure.environment] === "aws";
+        const redraw = repairable(shownFailure) ? shownFailure : null;
         providers = nextProviders;
         environmentStatuses = nextStatuses;
+        // A failure drawn before the listing could not offer Repair.
+        if (redraw) showDeployFailed(redraw);
         context.dom.setOptions(
           envSelect,
           buildEnvironmentOptions(
@@ -616,7 +719,89 @@ export function initializeDeployingPage(
         );
       });
     }
+    for (const button of context.dom.all(
+      context.dom.document,
+      ".js-cleanup-dep"
+    )) {
+      bind(rowBindings, button, "click", () => {
+        const selected = lastRecords.find(
+          (row) => row.environment === button.getAttribute("data-env")
+        );
+        if (
+          !selected ||
+          preparingCleanup.has(selected.environment) ||
+          (!selected.cleanupSelection &&
+            !selected.diagnostic &&
+            !selected.recovery?.canMarkCleanupComplete) ||
+          (deploymentStatusBlocksMutation(
+            rowStatus(selected.app, selected.environment)
+          ) &&
+            selected.status !== "unverified")
+        )
+          return;
+        preparingCleanup.add(selected.environment);
+        button.setAttribute("disabled", "");
+        button.setAttribute("aria-busy", "true");
+        showInline("info", "Loading cleanup details…");
+        void loadCleanupDetails(
+          context,
+          options.repo,
+          selected.environment,
+          options.mutationNonce,
+          selected.diagnostic ? undefined : selected
+        )
+          .then(({ deployment, prepared }) => {
+            if (!entry.active || !lastRecords.includes(selected)) return;
+            lastRecords = [
+              ...lastRecords.filter(
+                (row) => row.environment !== selected.environment
+              ),
+              ...(deployment ? [deployment] : [])
+            ];
+            if (deployment) listedEnvironments.add(selected.environment);
+            else listedEnvironments.delete(selected.environment);
+            if (!prepared || !deployment?.recovery) {
+              renderDeployments();
+              showInline(
+                "info",
+                deployment ?
+                  "History verified. Select Load cleanup details for the displayed run to confirm external cleanup."
+                : "History verified. No deployment remains tracked."
+              );
+              return;
+            }
+            cleanupTarget = deployment;
+            const label =
+              deployment.app ||
+              `${options.repo}/run-${deployment.recovery.runId}@${deployment.recovery.runAttempt}`;
+            showInline(
+              "info",
+              "Cleanup details verified. Confirm external cleanup for this run."
+            );
+            button.removeAttribute("disabled");
+            context.focus.focus(button);
+            cleanupDialog?.open(label, deployment.environment);
+          })
+          .catch((error: unknown) => {
+            if (!entry.active || !lastRecords.includes(selected)) return;
+            showInline(
+              "error",
+              error instanceof Error ?
+                error.message
+              : "Cleanup details could not load."
+            );
+          })
+          .finally(() => {
+            preparingCleanup.delete(selected.environment);
+            if (entry.active) {
+              button.removeAttribute("disabled");
+              button.removeAttribute("aria-busy");
+            }
+          });
+      });
+    }
   };
+  const preparingCleanup = new Set<string>();
 
   // Repaints the table from the newest records already held plus the local
   // overrides, so an optimistic row never waits on a round trip. A `fresh=1`
@@ -624,12 +809,22 @@ export function initializeDeployingPage(
   // deploy that shows no row for that long reads as a deploy that never
   // registered.
   const renderDeployments = (): void => {
-    const { rows, present } = buildDeploymentRows(lastRecords, overrides);
-    deployRecordsPresent = present;
+    const focused = context.focus.active();
+    const focusedCleanupEnvironment =
+      (
+        focused &&
+        context.dom
+          .all(context.dom.document, ".js-cleanup-dep")
+          .includes(focused)
+      ) ?
+        focused.getAttribute("data-env")
+      : null;
+    const rows = buildDeploymentRows(lastRecords, overrides);
     if (rows.length === 0) {
       deployedEnvs = new Map();
       refreshDeployBtn();
       tableBody.innerHTML = NO_DEPLOYMENTS_ROW;
+      if (focusedCleanupEnvironment) context.focus.focus(deployBtn);
       return;
     }
     deployedEnvs = computeBlockedEnvironments(rows, overrides);
@@ -638,6 +833,15 @@ export function initializeDeployingPage(
       .map((row) => renderDeploymentRow(row, overrides))
       .join("");
     wireDeleteButtons();
+    if (focusedCleanupEnvironment)
+      context.focus.focus(
+        context.dom
+          .all(context.dom.document, ".js-cleanup-dep")
+          .find(
+            (button) =>
+              button.getAttribute("data-env") === focusedCleanupEnvironment
+          ) ?? deployBtn
+      );
   };
 
   // True once there is something real to show. A placeholder — loading, retry
@@ -646,15 +850,19 @@ export function initializeDeployingPage(
   const hasRenderableRows = (): boolean =>
     overrides.size > 0 || lastRecords.length > 0;
 
+  let deleteLogin: string | undefined;
   // A background refresh (quiet) keeps the current rows on screen until the
   // new data arrives, so periodic in-flight polling doesn't flash the table
   // back to a loading placeholder on every tick. Requests are aborted and
   // superseded by identity so a slow, out-of-order response can never
   // overwrite a table already repainted by a newer request.
-  const loadDeployments = (fresh = false, quiet = false): Promise<void> => {
+  const loadDeployments = (
+    fresh = false,
+    quiet = false
+  ): Promise<DeploymentListingResult> => {
     if (!options.repo) {
       tableBody.innerHTML = NO_DEPLOYMENTS_ROW;
-      return Promise.resolve();
+      return Promise.resolve(null);
     }
     if (!quiet) {
       if (hasRenderableRows()) renderDeployments();
@@ -663,32 +871,75 @@ export function initializeDeployingPage(
     deploymentsAbort?.abort();
     deploymentsAbort = context.net.createAbort();
     const request = ++deploymentsRequest;
+    deploymentsLoading = true;
     const url = `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(options.repo)}${fresh ? "&fresh=1" : ""}`;
-    return context.net
+    const loading: Promise<DeploymentListingResult> = context.net
       .fetch(
         url,
         deploymentsAbort ? { signal: deploymentsAbort.signal } : undefined
       )
-      .then((response) => response.json())
-      .then((payload) => {
-        if (!entry.active || request !== deploymentsRequest) return;
+      .then((response) =>
+        response.json().then((payload: unknown) => ({
+          ok: response.ok,
+          payload
+        }))
+      )
+      .then((result) => {
+        if (!entry.active || request !== deploymentsRequest) return null;
         // A transient failure returns { deployments: [], error }. Don't
         // render that as "no deployments" (which would hide real rows).
-        if (readString(payload, "error")) {
+        if (readString(result.payload, "error")) {
           if (!quiet && !hasRenderableRows()) tableBody.innerHTML = RETRY_ROW;
-          return;
+          return result;
         }
-        lastRecords = parseDeploymentRecords(payload);
+        deleteLogin = readString(result.payload, "deleteLogin") || undefined;
+        lastRecords = parseDeploymentListingWithDiagnostics(
+          result.payload,
+          lastRecords
+        );
+        listedEnvironments = new Set(
+          parseDeploymentListing(result.payload).map(
+            (record) => record.environment
+          )
+        );
         renderDeployments();
+        return result;
       })
       .catch((error: unknown) => {
-        if (!entry.active || request !== deploymentsRequest) return;
-        if (error instanceof Error && error.name === "AbortError") return;
+        if (!entry.active || request !== deploymentsRequest) return null;
+        if (error instanceof Error && error.name === "AbortError") return null;
         context.logger.error("Radius deployments could not load.", error);
         if (!quiet && !hasRenderableRows()) {
           tableBody.innerHTML = LOAD_FAILURE_ROW;
         }
+        return null;
+      })
+      .finally(() => {
+        if (request === deploymentsRequest) {
+          deploymentsLoading = false;
+          freshListing = null;
+        }
       });
+    freshListing = fresh ? loading : null;
+    return loading;
+  };
+
+  // While a deploy is in flight, quietly refresh the listing until the real
+  // record replaces the optimistic row. Each fresh listing outlasts several
+  // status ticks, so a refresh never starts while another listing is loading:
+  // aborting it would discard its answer while the server keeps working. The
+  // caller's initial load counts as the first refresh.
+  const createInFlightListRefresh = (): ((elapsedMs: number) => void) => {
+    let lastRefreshAt = 0;
+    return (elapsedMs) => {
+      const interval =
+        elapsedMs < IN_FLIGHT_LIST_FAST_WINDOW_MS ?
+          IN_FLIGHT_LIST_REFRESH_MS
+        : IN_FLIGHT_LIST_SLOW_REFRESH_MS;
+      if (deploymentsLoading || elapsedMs - lastRefreshAt < interval) return;
+      lastRefreshAt = elapsedMs;
+      void loadDeployments(true, true);
+    };
   };
 
   // The status the table is showing for this row, including an optimistic
@@ -707,6 +958,16 @@ export function initializeDeployingPage(
   // for that whole wait: without it the click looks ignored, and a second click
   // would start a second probe and open a second dialog behind the first.
   const probing = new Set<string>();
+  const deletionTargets = new Map<
+    string,
+    {
+      deploymentId: string;
+      runUrl: string;
+      runAttempt: number;
+      provider: string;
+      deleteLogin: string;
+    }
+  >();
 
   const setDeleteBusy = (
     app: string,
@@ -764,13 +1025,38 @@ export function initializeDeployingPage(
   ): void => {
     if (!dialog) return;
     const key = opKey(app, environment);
+    const selected = lastRecords.find(
+      (row) => row.app === app && row.environment === environment
+    );
+    if (
+      selected?.identity?.state !== "known" ||
+      !selected.deploymentId ||
+      !selected.runUrl ||
+      !selected.runAttempt ||
+      !selected.provider ||
+      !deleteLogin
+    ) {
+      showInline(
+        "error",
+        "The deployment or GitHub account could not be verified. Refresh the deployment listing."
+      );
+      return;
+    }
     if (probing.has(key)) return;
+    const expected = {
+      deploymentId: selected.deploymentId,
+      runUrl: selected.runUrl,
+      runAttempt: selected.runAttempt,
+      provider: selected.provider,
+      deleteLogin
+    };
     probing.add(key);
     setDeleteBusy(app, environment, true);
     // Disabling the row's button while the inventory loads drops focus to the
     // document, and the dialog captures what to restore on close as it opens.
     // Hand focus back to the invoking button first so Escape returns there.
     const openDialog = (resources: readonly unknown[]): void => {
+      deletionTargets.set(key, expected);
       context.focus.focus(invoker);
       dialog.open(app, environment, resources);
     };
@@ -785,7 +1071,8 @@ export function initializeDeployingPage(
       void probeDeleteConflict(context, {
         repo: options.repo,
         environment,
-        application: app
+        application: app,
+        ...expected
       }).then((result) => {
         probing.delete(key);
         setDeleteBusy(app, environment, false);
@@ -797,13 +1084,11 @@ export function initializeDeployingPage(
           return;
         }
         forceConfirm.show({
-          ...forceDeletePrompt(
-            app,
-            environment,
-            result.resourceState,
-            result.forced
-          ),
-          onConfirm: () => runDelete(app, environment, true)
+          ...forceDeletePrompt(app, environment, result),
+          onConfirm: () => {
+            deletionTargets.set(key, expected);
+            runDelete(app, environment, true);
+          }
         });
       });
     });
@@ -815,6 +1100,32 @@ export function initializeDeployingPage(
   const runDelete = (app: string, environment: string, force = false): void => {
     if (!options.repo || app === "" || environment === "") return;
     const key = opKey(app, environment);
+    const selected = lastRecords.find(
+      (row) => row.app === app && row.environment === environment
+    );
+    if (selected?.identity?.state !== "known") {
+      showInline(
+        "error",
+        "Application identity is unavailable. Refresh the deployment listing."
+      );
+      return;
+    }
+    const expected = deletionTargets.get(key);
+    deletionTargets.delete(key);
+    if (
+      !expected ||
+      expected.deploymentId !== selected.deploymentId ||
+      expected.runUrl !== selected.runUrl ||
+      expected.runAttempt !== selected.runAttempt ||
+      expected.provider !== selected.provider ||
+      expected.deleteLogin !== deleteLogin
+    ) {
+      showInline(
+        "error",
+        "The deployment or GitHub account changed. Select it and confirm again."
+      );
+      return;
+    }
     overrides.set(key, { app, environment, status: "deleting" });
     void loadDeployments(true, true);
     const started = `${force ? "Force deleting" : "Deleting"} deployment of application <strong>${escapeBrowserHtml(app)}</strong> in environment <strong>${escapeBrowserHtml(environment)}</strong> has started.`;
@@ -827,7 +1138,8 @@ export function initializeDeployingPage(
           repo: options.repo,
           environment,
           application: app,
-          force
+          force,
+          ...expected
         })
       })
       .then((response) =>
@@ -848,9 +1160,16 @@ export function initializeDeployingPage(
         // The dispatched run is the only place the user can watch a delete,
         // and the deleting row carries no run URL of its own, so surface the
         // one the server just resolved.
-        const runUrl = workflowRunLink(readString(result.payload, "runUrl"));
-        if (runUrl) showInline("success", `${started}${runUrl}`, true);
-        pollDeleteCompletion(app, environment, 0, force, runUrl);
+        const runUrl = readString(result.payload, "runUrl");
+        const runLink = workflowRunLink(runUrl);
+        if (runLink) showInline("success", `${started}${runLink}`, true);
+        pollDeleteCompletion({
+          app,
+          environment,
+          forced: force,
+          runUrl,
+          previousDeploymentId: expected?.deploymentId
+        });
       })
       .catch(() => {
         if (!entry.active) return;
@@ -864,74 +1183,153 @@ export function initializeDeployingPage(
   };
 
   // Poll the deployments listing until the target app/env is gone (a
-  // successful delete removes it). Bounded so a stuck or failed delete never
-  // polls forever; on timeout the override is cleared and the row reverts to
-  // its real status.
-  const pollDeleteCompletion = (
-    app: string,
-    environment: string,
-    tries: number,
-    forced = false,
-    runLink = ""
-  ): void => {
-    if (tries > DELETE_POLL_LIMIT) {
+  // successful delete removes it) or this delete's own run is recorded as
+  // failed. Each check uses one fresh listing, which also repaints the table,
+  // and waits for a listing already loading rather than starting another. A
+  // stuck delete stops polling after the workflows' time limit, even while a
+  // listing is still loading; the override is then cleared and the row reverts
+  // to its real status.
+  const pollDeleteCompletion = (target: DeleteTarget): void => {
+    const { app, environment } = target;
+    const startedAt = context.clock.now();
+    let finished = false;
+    let nextCheck: ScopeTimer | null = null;
+    const finish = (): void => {
+      finished = true;
+      entry.cancel(deadline);
+      if (nextCheck) entry.cancel(nextCheck);
       overrides.delete(opKey(app, environment));
+    };
+    const deadline = entry.after(DELETE_POLL_MAX_MS, () => {
+      finish();
+      renderDeployments();
       void loadDeployments(true, true);
-      return;
-    }
-    entry.after(DELETE_POLL_MS, () => {
-      void context.net
-        .fetch(
-          `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(options.repo)}&fresh=1`
-        )
-        .then((response) =>
-          response.json().then((payload) => ({ ok: response.ok, payload }))
-        )
-        .then((result) => {
-          if (!entry.active) return;
-          // Only trust a complete, successful listing. A transient failure
-          // or a malformed deployments field must not be read as "row gone".
-          if (
-            !result.ok ||
-            readString(result.payload, "error") ||
-            !hasDeploymentsArray(result.payload)
-          ) {
-            pollDeleteCompletion(app, environment, tries + 1, forced, runLink);
+    });
+    const scheduleCheck = (): void => {
+      const delay =
+        context.clock.now() - startedAt < IN_FLIGHT_LIST_FAST_WINDOW_MS ?
+          IN_FLIGHT_LIST_REFRESH_MS
+        : IN_FLIGHT_LIST_SLOW_REFRESH_MS;
+      nextCheck = entry.after(delay, check);
+    };
+    const check = (): void => {
+      nextCheck = null;
+      void (freshListing ?? loadDeployments(true, true)).then((result) => {
+        if (!entry.active || finished) return;
+        // Only trust a complete, successful listing. A transient failure
+        // or a malformed deployments field must not be read as "row gone".
+        const listing =
+          result ? parseRequiredDeploymentListing(result.payload) : null;
+        if (!result?.ok || !listing || listing.error !== "") {
+          scheduleCheck();
+          return;
+        }
+        const row = listing.deployments.find(
+          (deployment) => deployment.environment === environment
+        );
+        const runLink = workflowRunLink(target.runUrl);
+        const names = `application <strong>${escapeBrowserHtml(app)}</strong> in environment <strong>${escapeBrowserHtml(environment)}</strong>`;
+        if (!row) {
+          finish();
+          renderDeployments();
+          const deleted = `Deployment of ${names} has been successfully deleted.`;
+          if (!target.forced) {
+            showInline("success", deleted + runLink, true);
             return;
           }
-          const deployments = parseDeploymentRecords(result.payload);
-          const stillThere = deployments.some(
-            (deployment) =>
-              deployment.app === app && deployment.environment === environment
+          const forcedDeleted = (followUp: string): string =>
+            `${deleted} ${escapeBrowserHtml([FORCE_DELETE_ORPHAN_NOTICE, followUp].filter(Boolean).join(" "))}${runLink}`;
+          showInline(
+            "success",
+            forcedDeleted("Checking which recipe deployments Radius skipped…"),
+            true
           );
-          if (!stillThere) {
-            overrides.delete(opKey(app, environment));
-            void loadDeployments(true, true);
+          const shown = inlineShown;
+          // A forced delete may have skipped recipe deployments whose
+          // resources remain, and only its own run can say which.
+          void readForcedDeleteResult(context, {
+            repo: options.repo,
+            application: app,
+            runUrl: target.runUrl,
+            deleteLogin
+          }).then((result) => {
+            if (!entry.active || inlineShown !== shown) return;
             showInline(
               "success",
-              `Deployment of application <strong>${escapeBrowserHtml(app)}</strong> in environment <strong>${escapeBrowserHtml(environment)}</strong> has been successfully deleted.` +
-                (forced ?
-                  ` ${escapeBrowserHtml(FORCE_DELETE_ORPHAN_NOTICE)}`
-                : "") +
-                runLink,
+              forcedDeleted(forcedDeleteSkipNotice(result)),
               true
             );
-            return;
-          }
-          void loadDeployments(true, true);
-          pollDeleteCompletion(app, environment, tries + 1, forced, runLink);
-        })
-        .catch(() => {
-          if (!entry.active) return;
-          pollDeleteCompletion(app, environment, tries + 1, forced, runLink);
-        });
-    });
+          });
+          return;
+        }
+        if (isThisDeleteFailure(row, target)) {
+          finish();
+          renderDeployments();
+          showInline(
+            "error",
+            `${target.forced ? "Force deleting" : "Deleting"} deployment of ${names} failed. Check the delete workflow run for details.${runLink}`,
+            true
+          );
+          return;
+        }
+        scheduleCheck();
+      });
+    };
+    scheduleCheck();
   };
 
   const dialog = createDeleteDeploymentDialog(context, {
     onConfirm: (app, environment) => runDelete(app, environment)
   });
   if (dialog) entry.onTeardown(() => dialog.teardown());
+  let cleanupTarget: DeploymentRecord | undefined;
+  const cleanupDialog = createDeleteDeploymentDialog(context, {
+    modalId: "deploy-abandon-modal",
+    bodyId: "deploy-abandon-body",
+    appId: "deploy-abandon-app",
+    envId: "deploy-abandon-env",
+    closeId: "deploy-abandon-close",
+    variant: "abandon",
+    onConfirm: (label, environment) => {
+      const selected = cleanupTarget;
+      if (!selected?.recovery) return;
+      void context.net
+        .fetch("/api/abandon-deployment", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Radius-Mutation-Nonce": options.mutationNonce
+          },
+          body: JSON.stringify({
+            repo: options.repo,
+            environment,
+            application: selected.app,
+            deploymentId: selected.deploymentId,
+            runUrl: selected.runUrl,
+            ...selected.recovery,
+            confirmation: `${label}/${environment}`
+          })
+        })
+        .then(async (response) => {
+          const payload: unknown = await response.json();
+          if (!entry.active) return;
+          showInline(
+            response.ok ? "success" : "error",
+            response.ok ?
+              "Recorded external cleanup for this run only. Canvas did not verify or perform cleanup. Older deployments may still be tracked; environment deletion still checks for live applications."
+            : readString(payload, "error") ||
+                "Could not record cleanup. Refresh and retry."
+          );
+          void loadDeployments(true, true);
+        })
+        .catch((error: unknown) => {
+          if (!entry.active) return;
+          context.logger.error("Radius cleanup attestation failed.", error);
+          showInline("error", "Could not record cleanup. Refresh and retry.");
+        });
+    }
+  });
+  if (cleanupDialog) entry.onTeardown(() => cleanupDialog.teardown());
 
   // The lighter shared confirmation carries the forced-delete question, so it
   // reads like every other confirm in the product rather than repeating the
@@ -942,6 +1340,7 @@ export function initializeDeployingPage(
   // Restores the deploy modal to its default "in progress" (spinner) layout;
   // the modal is mutated in place on failure, so this runs before each attempt.
   const resetDeployModal = (): void => {
+    shownFailure = null;
     if (progressSpinner) progressSpinner.style.display = "";
     if (progressFailIcon) progressFailIcon.style.display = "none";
     if (progressSubtitle) {
@@ -960,9 +1359,10 @@ export function initializeDeployingPage(
   const mountPushAction = (branch: string, paths: string): void => {
     pushAction?.dispose();
     pushAction = null;
-    if (branch === "") return;
     const host = context.dom.byId("deploy-push-action");
     if (!host) return;
+    host.textContent = "";
+    if (branch === "" || options.branch === "") return;
     // `paths` names the generated files the server found uncommitted. Passing
     // it through turns the offer into commit-then-push, because pushing alone
     // would publish the branch without the model the deploy reads.
@@ -983,12 +1383,75 @@ export function initializeDeployingPage(
     });
   };
 
+  // Repair for an AWS deploy that could not sign in. Kept outside the markup
+  // so a re-render of the same failure keeps the result on screen.
+  let awsRepair: {
+    key: string;
+    generation: number;
+    running: boolean;
+    text: string;
+  } = { key: "", generation: 0, running: false, text: "" };
+
+  const showAwsRepair = (): void => {
+    const status = context.dom.byId(AWS_REPAIR_STATUS_ID);
+    if (status) status.textContent = awsRepair.text;
+    const button = context.dom.inputById(AWS_REPAIR_BUTTON_ID);
+    if (button) button.disabled = awsRepair.running;
+  };
+
+  const repairAwsTrust = (): void => {
+    if (awsRepair.running) return;
+    const repair = awsRepair;
+    repair.running = true;
+    repair.text = "Repairing the AWS deploy role…";
+    showAwsRepair();
+    const finish = (text: string): void => {
+      repair.running = false;
+      repair.text = text;
+      // The page was left, or a newer failure replaced this one, while the
+      // request was out. A page opened since has its own controls.
+      if (entry.active && awsRepair === repair) showAwsRepair();
+    };
+    void context.net
+      .fetch(AWS_REPAIR_PATH, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Radius-Mutation-Nonce": options.mutationNonce
+        },
+        body: JSON.stringify({ generation: repair.generation })
+      })
+      .then((response) =>
+        response
+          .json()
+          .catch(() => ({}))
+          .then((payload) => {
+            finish(
+              response.ok ?
+                readString(payload, "message") ||
+                  "Radius repaired the AWS deploy role. Deploy again."
+              : readString(payload, "error") ||
+                  "Radius could not repair the AWS deploy role."
+            );
+          })
+      )
+      .catch(() => {
+        finish(
+          "Radius could not reach the canvas server, so nothing was repaired. Try again."
+        );
+      });
+  };
+
   // Switches the deploy modal into a "failed" state. errorKind lets a
   // well-known failure (an unpushed branch, a missing OIDC credential) render a
   // tailored panel instead of raw workflow error text.
   let failureMarkup = "";
   let failureHtml = "";
+  // The failure on screen, so it can be drawn again when the environment
+  // listing arrives after it and names its provider.
+  let shownFailure: DeployFailureDetails | null = null;
   const showDeployFailed = (details: DeployFailureDetails): void => {
+    shownFailure = details;
     if (progressSpinner) progressSpinner.style.display = "none";
     if (progressFailIcon) progressFailIcon.style.display = "";
     if (details.errorKind === "branch-not-pushed") {
@@ -1040,6 +1503,20 @@ export function initializeDeployingPage(
       // now fails before any resource is touched, so the fix is to re-verify
       // the credentials (Part 4) and redeploy — not a model repair. Send the
       // user to the Environments list where each environment can be re-verified.
+      // On AWS the usual cause is a trust subject removed from the shared
+      // deploy role, which Repair puts back.
+      const aws = providerFor(providers, details.environment) === "aws";
+      // One Repair state per failed deploy, so a new failure that reads the
+      // same never shows the last one's result.
+      const repairKey = `${details.generation}\u0000${details.app}\u0000${details.environment}`;
+      if (awsRepair.key !== repairKey) {
+        awsRepair = {
+          key: repairKey,
+          generation: details.generation,
+          running: false,
+          text: ""
+        };
+      }
       if (progressTitle) {
         progressTitle.innerHTML = "Cloud credentials need re-verifying";
       }
@@ -1050,7 +1527,17 @@ export function initializeDeployingPage(
           (details.errorText ?
             `<div style="margin-top:10px; color:var(--rad-text-secondary);">${escapeBrowserHtml(details.errorText)}</div>`
           : "") +
-          `<div style="margin-top:12px;"><button type="button" id="deploy-reverify-credentials" class="rad-btn rad-btn--primary" style="margin:0;">Re-verify credentials</button></div>`;
+          (aws ?
+            `<div id="${AWS_REPAIR_HELP_ID}" style="margin-top:10px; color:var(--rad-text-secondary);">Repair adds this environment back to its AWS deploy role's trust policy if it was removed. It changes nothing else.</div>`
+          : "") +
+          `<div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap;">` +
+          (aws ?
+            `<button type="button" id="${AWS_REPAIR_BUTTON_ID}" class="rad-btn rad-btn--primary" style="margin:0;" aria-describedby="${AWS_REPAIR_HELP_ID}"${awsRepair.running ? " disabled" : ""}>Repair</button>`
+          : "") +
+          `<button type="button" id="deploy-reverify-credentials" class="rad-btn ${aws ? "rad-btn--secondary" : "rad-btn--primary"}" style="margin:0;">Re-verify credentials</button></div>` +
+          (aws ?
+            `<div id="${AWS_REPAIR_STATUS_ID}" role="status" style="margin-top:10px; color:var(--rad-text);">${escapeBrowserHtml(awsRepair.text)}</div>`
+          : "");
       }
     } else {
       if (progressTitle) {
@@ -1117,6 +1604,12 @@ export function initializeDeployingPage(
         context.nav.assign("/?page=environment");
       });
     }
+    const repairButton = context.dom.byId(AWS_REPAIR_BUTTON_ID);
+    if (repairButton) {
+      bind(copyBindings, repairButton, "click", () => {
+        repairAwsTrust();
+      });
+    }
     deployBtn.disabled = false;
     refreshDeployBtn();
   };
@@ -1137,14 +1630,22 @@ export function initializeDeployingPage(
       environment,
       status: "deleting"
     });
-    const runLink = workflowRunLink(queryValue(context.nav.search, "run"));
+    const runUrl = queryValue(context.nav.search, "run");
+    const deployment = queryValue(context.nav.search, "deployment");
+    const runLink = workflowRunLink(runUrl);
     showInline(
       "success",
       `Force deleting deployment of application <strong>${escapeBrowserHtml(app)}</strong> in environment <strong>${escapeBrowserHtml(environment)}</strong> has started.${runLink}`,
       true
     );
     void loadDeployments(true, true);
-    pollDeleteCompletion(app, environment, 0, true, runLink);
+    pollDeleteCompletion({
+      app,
+      environment,
+      forced: true,
+      runUrl,
+      previousDeploymentId: /^\d+$/.test(deployment) ? deployment : undefined
+    });
     return true;
   };
 
@@ -1163,10 +1664,13 @@ export function initializeDeployingPage(
     void loadDeployments(true);
 
     let ticks = 0;
+    let unconfirmedTicks = 0;
     let recordSeen = false;
+    const refreshList = createInFlightListRefresh();
     const poll = entry.every(RESUME_POLL_MS, () => {
       ticks++;
-      if (ticks > RESUME_POLL_LIMIT) {
+      unconfirmedTicks++;
+      if (unconfirmedTicks > RESUME_POLL_LIMIT) {
         entry.cancel(poll);
         overrides.delete(key);
         void loadDeployments(true);
@@ -1184,13 +1688,14 @@ export function initializeDeployingPage(
             (status.attempt.environment === "" ||
               status.attempt.environment === environment);
           if (status.active && sameAttempt) {
+            unconfirmedTicks = 0;
             // Once the real record replaces the synthetic row, keep polling
             // for the terminal transition but stop fanning out fresh=1 list
             // fetches every tick.
-            if (!recordSeen && deployRecordsPresent.has(key)) {
+            if (!recordSeen && listedEnvironments.has(environment)) {
               recordSeen = true;
             }
-            if (!recordSeen) void loadDeployments(true, true);
+            if (!recordSeen) refreshList(ticks * RESUME_POLL_MS);
             return;
           }
           entry.cancel(poll);
@@ -1199,6 +1704,7 @@ export function initializeDeployingPage(
             showDeployFailed({
               app,
               environment,
+              generation: status.generation,
               errorText: status.error,
               runUrl: status.deployRunUrl,
               errorKind: status.errorKind,
@@ -1284,7 +1790,9 @@ export function initializeDeployingPage(
 
     let failedPolls = 0;
     let wfTicks = 0;
+    let unconfirmedTicks = 0;
     let recordSeen = false;
+    const refreshList = createInFlightListRefresh();
     // The deploy-status slot is per-canvas, not per-run: it keeps the previous
     // attempt's terminal result until `POST /api/deploy` reaches
     // `beginDeployAttempt`, which resets the status and mints a fresh attempt
@@ -1303,7 +1811,8 @@ export function initializeDeployingPage(
     let startNotified = false;
     const wfPoll = entry.every(DEPLOY_WORKFLOW_POLL_MS, () => {
       wfTicks++;
-      if (wfTicks > DEPLOY_WORKFLOW_POLL_LIMIT) {
+      unconfirmedTicks++;
+      if (unconfirmedTicks > DEPLOY_WORKFLOW_POLL_LIMIT) {
         entry.cancel(wfPoll);
         cancelAutoHide();
         overrides.delete(key);
@@ -1339,6 +1848,7 @@ export function initializeDeployingPage(
             void loadDeployments(true);
             return;
           }
+          if (status.status === "in_progress") unconfirmedTicks = 0;
           // The server only supplies a run URL after workflow discovery has
           // resolved a real GitHub Actions run for this attempt.
           if (
@@ -1367,6 +1877,7 @@ export function initializeDeployingPage(
               showDeployFailed({
                 app,
                 environment,
+                generation: status.generation,
                 errorText: status.error,
                 runUrl: status.deployRunUrl,
                 errorKind: status.errorKind,
@@ -1382,6 +1893,7 @@ export function initializeDeployingPage(
             showDeployFailed({
               app,
               environment,
+              generation: status.generation,
               errorText: status.error,
               runUrl: status.deployRunUrl,
               errorKind: status.errorKind,
@@ -1404,11 +1916,11 @@ export function initializeDeployingPage(
           // (with its "View Run" link) replaces the optimistic synthetic
           // row; after that, further fresh=1 fetches are wasted.
           if (recordSeen) return;
-          if (deployRecordsPresent.has(key)) {
+          if (listedEnvironments.has(environment)) {
             recordSeen = true;
             return;
           }
-          void loadDeployments(true, true);
+          refreshList(wfTicks * DEPLOY_WORKFLOW_POLL_MS);
         })
         .catch(() => {});
     });
@@ -1425,8 +1937,7 @@ export function initializeDeployingPage(
           environment,
           provider,
           targetRepo: options.repo,
-          branch: deployBranch,
-          appFile: DEFAULT_APP_FILE
+          branch: deployBranch
         })
       })
       .then((response) =>

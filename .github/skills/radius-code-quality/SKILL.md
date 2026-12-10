@@ -35,8 +35,8 @@ Both documents track their own delivery status; the test plan's phase table is t
 ### Package boundaries
 
 - `packages/core` owns UI-agnostic product logic. It must not depend on adapters, the Copilot SDK, HTTP implementations, the DOM, or browser globals. Outside behavior is represented by typed ports.
-- `packages/graph-react` owns browser-safe graph presentation: Dagre layout, React Flow nodes and edges, details, legend, and the `base.css`/`styles.css` stylesheets. It may depend only on core's browser-safe `/graph` and `/domain` subpaths, React and ReactDOM as peers, the exactly pinned `@xyflow/react`, and bundled Dagre. It must not depend on an adapter, the Copilot SDK, Node built-ins, the core root barrel, or host data fetching; hosts supply data and callbacks. Its packed `exports` are a public contract, while `./presentation` stays workspace-only for the Canvas adapter.
-- Test `packages/graph-react` with collocated unit tests (`*.test.ts`) and browser component tests (`*.browser.test.ts`, the `graph-react-component` Vitest project) for rendering, focus, lifecycle, and styling. A change to its exports, manifest, build, or stylesheets also runs `pnpm run test:integration:libraries`; a change to Canvas graph rendering also runs the owning critical journey and visual checks. Headlamp compatibility is real-host qualification: a scheduled release gate, not pull-request evidence.
+- `packages/react-graph` owns browser-safe graph presentation: Dagre layout, React Flow nodes and edges, details, legend, and the `base.css`/`styles.css` stylesheets. It may depend only on core's browser-safe `/graph` and `/domain` subpaths, React and ReactDOM as peers, the exactly pinned `@xyflow/react`, and bundled Dagre. It must not depend on an adapter, the Copilot SDK, Node built-ins, the core root barrel, or host data fetching; hosts supply data and callbacks. Its packed `exports` are a public contract, while `./presentation` stays workspace-only for the Canvas adapter.
+- Test `packages/react-graph` with collocated unit tests (`*.test.ts`) and browser component tests (`*.browser.test.ts`, the `react-graph-component` Vitest project) for rendering, focus, lifecycle, and styling. A change to its exports, manifest, build, or stylesheets also runs `pnpm run test:integration:libraries`; a change to Canvas graph rendering also runs the owning critical journey and visual checks. Headlamp compatibility is real-host qualification: a scheduled release gate, not pull-request evidence.
 - `packages/adapter-shared` owns reusable Node adapter behavior such as managed `rad` and Bicep execution.
 - `packages/adapter-canvas` owns Copilot SDK wiring, loopback HTTP, server-rendered pages, browser behavior, and concrete external adapters.
 - Adapters may depend on core; core never depends on an adapter. Shared product behavior moves into core instead of being copied between adapters.
@@ -139,6 +139,10 @@ Every pull request must apply the following matrix using the test plan's current
 | Real-host installation, discovery, or panel lifecycle                                    | Real-host qualification is a scheduled release gate, not a pull-request test. Never claim loopback HTTP, browser emulation, or built-extension smoke as real-host coverage                                                                                                                                              |
 
 Documentation-only changes do not require product tests unless they change executable examples, generated inputs, test configuration, or claimed behavior. For all other pull requests, omitting required pull-request evidence from a matching row requires a written explanation that the evidence is structurally inapplicable to the change; inconvenience, implementation size, coverage at another layer, or a scheduled row is not sufficient.
+
+Required evidence must be in the same pull request as the change it covers. A test in another pull request, stacked or not, does not count, even when that pull request exercises the same code. When you split, move, or rebase changes between pull requests, apply this matrix again to each resulting pull request.
+
+List the evidence in the pull request description's **Test evidence** section: one line per matching row, naming the checked-in test or giving the written explanation for its omission.
 
 ## Coverage policy
 

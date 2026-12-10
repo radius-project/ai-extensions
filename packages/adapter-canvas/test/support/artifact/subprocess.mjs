@@ -1,7 +1,15 @@
 import childProcess from "node:child_process";
+import { writeFileSync } from "node:fs";
 import net from "node:net";
+import { syncBuiltinESMExports } from "node:module";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { renderArtifactPage } from "./sdk-stub.mjs";
+import {
+  artifactCloseCount,
+  assertArtifactPublication,
+  renderArtifactPage,
+  runArtifactReadiness
+} from "./sdk-stub.mjs";
 
 function blocked(kind, detail) {
   const boundedDetail = String(detail).slice(0, 500);
@@ -16,7 +24,25 @@ const originalFetch = globalThis.fetch;
 const originalListen = net.Server.prototype.listen;
 const originalConnect = net.Socket.prototype.connect;
 const originalExecFile = childProcess.execFile;
+const originalSpawn = childProcess.spawn;
+const originalSpawnSync = childProcess.spawnSync;
 let renderingPage = false;
+let checkingReadiness = false;
+let checkingPublication = false;
+const readinessCalls = [];
+const readinessMode =
+  process.env.RADIUS_ARTIFACT_SHUTDOWN?.startsWith("readiness");
+let activeLogin = "fixture-account";
+
+if (readinessMode) {
+  for (const key of [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_PACKAGES_TOKEN",
+    "GH_HOST"
+  ])
+    delete process.env[key];
+}
 
 function loopbackUrl(input) {
   try {
@@ -37,6 +63,25 @@ function loopbackConnect(args) {
 }
 
 globalThis.fetch = async (input, init) => {
+  if (
+    checkingReadiness &&
+    String(input).startsWith("https://ghcr.io/token?") &&
+    !init?.method &&
+    readinessCalls.length === 0
+  ) {
+    readinessCalls.push("GET");
+    if (process.env.RADIUS_ARTIFACT_SHUTDOWN === "readiness-external-change")
+      activeLogin = "external-account";
+    process.emit("SIGTERM");
+    await new Promise((resolve) => setImmediate(resolve));
+    if (artifactCloseCount() !== 0)
+      return blocked("early-sdk-teardown", "readiness still pending");
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({ token: "opaque-registry-fixture" })
+    };
+  }
   if (renderingPage && loopbackUrl(input)) {
     return originalFetch(input, init);
   }
@@ -57,19 +102,99 @@ net.Socket.prototype.connect = function (...args) {
   }
   return blocked("network-socket", JSON.stringify(args));
 };
-childProcess.spawn = (...args) =>
-  blocked("subprocess-spawn", String(args[0] ?? ""));
+childProcess.spawn = (...args) => {
+  const workspace = process.env.RADIUS_ARTIFACT_WORKSPACE;
+  if (
+    checkingPublication &&
+    workspace &&
+    args[0] === process.env.RADIUS_RAD_BINARY
+  ) {
+    const radius = join(workspace, ".radius");
+    const output = join(radius, "custom-types.tgz");
+    const expected = [
+      "bicep",
+      "publish-extension",
+      "--from-file",
+      join(radius, "custom-types.yaml"),
+      "--target",
+      output,
+      "--force"
+    ];
+    if (
+      JSON.stringify(args[1]) === JSON.stringify(expected) &&
+      args[2]?.cwd === radius
+    ) {
+      writeFileSync(output, "controlled extension output");
+      return originalSpawn(
+        process.execPath,
+        ["-e", "process.exit(0)"],
+        args[2]
+      );
+    }
+  }
+  return blocked("subprocess-spawn", String(args[0] ?? ""));
+};
 childProcess.execFile = (...args) => {
   const command = String(args[0] ?? "");
   const commandArgs = args[1];
   if (
-    renderingPage &&
+    (renderingPage || checkingReadiness || checkingPublication) &&
     command === "git" &&
     Array.isArray(commandArgs) &&
     commandArgs[0] === "-C" &&
     commandArgs[1] === process.env.RADIUS_ARTIFACT_WORKSPACE
   ) {
     return originalExecFile(...args);
+  }
+  if (
+    checkingReadiness &&
+    command === "git" &&
+    JSON.stringify(commandArgs) ===
+      '["check-ref-format","--branch","feature/setup"]'
+  )
+    return originalExecFile(...args);
+  if (checkingReadiness && /(?:^|[\\/])gh(?:\.exe)?$/i.test(command)) {
+    const responses = {
+      "--version": "gh version 2.87.0",
+      "auth status --hostname github.com": `Logged in to github.com account ${activeLogin} (keyring)\n  - Active account: true\n  - Token scopes: 'repo', 'workflow', 'write:packages'`,
+      "auth token --hostname github.com --user fixture-account":
+        "opaque-artifact-fixture",
+      "api user --jq .login": "fixture-account",
+      "api repos/fixture/app": '{"permissions":{"admin":true}}'
+    };
+    const key = Array.isArray(commandArgs) ? commandArgs.join(" ") : "";
+    const callback = args.at(-1);
+    if (
+      typeof callback === "function" &&
+      key === "auth switch --hostname github.com --user fixture-account"
+    ) {
+      activeLogin = "fixture-account";
+      queueMicrotask(() => callback(null, "", ""));
+      return {};
+    }
+    if (
+      typeof callback === "function" &&
+      key === "auth switch --hostname github.com --user original-account" &&
+      process.env.RADIUS_ARTIFACT_SHUTDOWN === "readiness-restoration-failed"
+    ) {
+      queueMicrotask(() =>
+        callback(
+          new Error("controlled restoration failure"),
+          "",
+          "Restore unavailable client_secret=fixture-value"
+        )
+      );
+      return {};
+    }
+    if (!Object.hasOwn(responses, key) || typeof callback !== "function")
+      return blocked("readiness-command", key);
+    if (
+      key === "auth token --hostname github.com --user fixture-account" &&
+      process.env.RADIUS_ARTIFACT_SHUTDOWN !== "readiness"
+    )
+      activeLogin = "original-account";
+    queueMicrotask(() => callback(null, responses[key], ""));
+    return {};
   }
   if (renderingPage && /(?:^|[\\/])gh(?:\.exe)?$/i.test(command)) {
     const callback = args.at(-1);
@@ -91,19 +216,54 @@ childProcess.execFile = (...args) => {
 // fail-closed claim to hold.
 childProcess.fork = (...args) =>
   blocked("subprocess-fork", String(args[0] ?? ""));
-childProcess.spawnSync = (...args) =>
-  blocked("subprocess-spawn-sync", String(args[0] ?? ""));
+childProcess.spawnSync = (...args) => {
+  if (
+    args[0] === process.execPath &&
+    ['["-e","process.exit(0)"]', '["--version"]'].includes(
+      JSON.stringify(args[1])
+    )
+  )
+    return originalSpawnSync(...args);
+  return blocked("subprocess-spawn-sync", String(args[0] ?? ""));
+};
 childProcess.execSync = (...args) =>
   blocked("subprocess-exec-sync", String(args[0] ?? ""));
 childProcess.execFileSync = (...args) =>
   blocked("subprocess-exec-file-sync", String(args[0] ?? ""));
+syncBuiltinESMExports();
 const artifact = process.env.RADIUS_ARTIFACT_PATH;
 if (!artifact) throw new Error("RADIUS_ARTIFACT_PATH is required");
 
 await import(pathToFileURL(artifact).href);
+checkingPublication = true;
+try {
+  await assertArtifactPublication();
+} finally {
+  checkingPublication = false;
+}
 process.on("message", async (message) => {
   if (message?.type === "shutdown") {
+    if (readinessMode) {
+      checkingReadiness = true;
+      try {
+        const result = await runArtifactReadiness();
+        if (
+          result.code !== "github-account-stopped" ||
+          readinessCalls.length !== 1
+        )
+          return blocked("readiness-result", JSON.stringify(result));
+        process.send?.({
+          type: "readiness",
+          code: result.code,
+          calls: readinessCalls
+        });
+      } catch (error) {
+        blocked("readiness-error", String(error));
+      }
+      return;
+    }
     process.emit("SIGTERM");
+    process.emit("SIGINT");
     return;
   }
   if (message?.type !== "render-page") return;

@@ -16,19 +16,38 @@ import {
   resumeAfterInput,
   hasWarnings,
   setCloudContext,
-  setContext
+  setContext,
+  toPersistedOperation
 } from "../../../src/operations.js";
-import { ensureServicePrincipal } from "../../../src/server.js";
-import type { CreateEnvironmentDependencies } from "../../../src/server/routes/create-environment.js";
-import type { CreateEnvironmentRequestData } from "../../../src/server/routes/create-environment-refusals.js";
-import type { CreateEnvironmentOperation } from "../../../src/server/routes/create-environment-types.js";
-import type { AzureAutoSetupOperation } from "../../../src/server/routes/azure-auto-setup-types.js";
+import { ensureServicePrincipal } from "../../../src/runtime/environment-setup-effects.js";
+import type { ConfigureEnvironmentDependencies } from "../../../src/server/services/configure-environment.js";
+import type { CreateEnvironmentRequestData } from "../../../src/server/services/create-environment-refusals.js";
+import type { CreateEnvironmentOperation } from "../../../src/server/services/create-environment-types.js";
+import type { AzureAutoSetupOperation } from "../../../src/server/services/azure-auto-setup-types.js";
 import {
   createAzureSetupService,
   type AzureSetupRequest
 } from "../../../src/server/services/azure-setup.js";
 import { createConfigureEnvironmentService } from "../../../src/server/services/configure-environment.js";
 import { createAzureAutoSetupTestDependencies } from "./azure-auto-setup.js";
+import type { OperationRecord } from "../../../src/server/services/setup-operation-contracts.js";
+
+export function captureSetupCheckpoint(operation: OperationRecord) {
+  const saved: OperationRecord = toPersistedOperation(operation);
+  return {
+    operationId: saved.operationId,
+    repo: saved.repo,
+    environment: saved.environment,
+    state: saved.state,
+    context: saved.context,
+    inputRequired: saved.inputRequired,
+    resumeRequest: saved.resumeRequest,
+    verification: saved.verification,
+    provenance: saved.setupArtifacts,
+    providerRecovery: saved.providerRecovery,
+    control: saved.control
+  };
+}
 
 export const parityAzureRequest = {
   subscriptionId: "22222222-2222-2222-2222-222222222222",
@@ -47,7 +66,7 @@ export function unexpectedParityCall(...args: unknown[]): never {
 
 export function createParityAzureFixture(
   operation: AzureAutoSetupOperation,
-  environment: CreateEnvironmentDependencies,
+  environment: ConfigureEnvironmentDependencies,
   trace: (entry: unknown) => void
 ) {
   const provenance = new Map<string, unknown>();
@@ -275,7 +294,7 @@ export function createParityAzureFixture(
 
 export async function runDirectParityConfiguration(
   data: CreateEnvironmentRequestData,
-  dependencies: CreateEnvironmentDependencies,
+  dependencies: ConfigureEnvironmentDependencies,
   instanceId = "panel-a"
 ) {
   return createConfigureEnvironmentService(dependencies)({ data }, instanceId);

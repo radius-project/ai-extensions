@@ -6,7 +6,10 @@ import { radiusMark } from "../ui.js";
 import { browserScriptTag } from "../browser/scripts.js";
 import { DEPLOYING_PAGE_STATE_ID } from "./browser-state-ids.js";
 import { pageShell } from "./shell.js";
-import { DELETE_DEPLOYMENT_DIALOG_HTML } from "./fragments.js";
+import {
+  ABANDON_DEPLOYMENT_DIALOG_HTML,
+  DELETE_DEPLOYMENT_DIALOG_HTML
+} from "./fragments.js";
 import { confirmDialogMarkup } from "./environment/confirm-dialog.js";
 import { renderPageState } from "./page-state.js";
 
@@ -57,7 +60,7 @@ function deployLandingView(state: CanvasState): string {
   <button id="deploy-now-btn" class="rad-btn rad-btn--primary" style="margin:0;" disabled>Deploy</button>
 </div>
 
-<div id="deploy-inline-status" class="rad-inline" style="display:none; margin:0 0 14px; padding:10px 14px; border-radius:8px; font-size:14px;"></div>
+<div id="deploy-inline-status" class="rad-inline" role="status" aria-live="polite" style="display:none; margin:0 0 14px; padding:10px 14px; border-radius:8px; font-size:14px;"></div>
 
 <div class="rad-table-wrap">
   <table class="rad-table">
@@ -67,6 +70,33 @@ function deployLandingView(state: CanvasState): string {
     </tbody>
   </table>
 </div>
+
+<details class="rad-card" id="delete-recovery">
+  <summary>Recover a blocked application delete</summary>
+  <p>Use this only when a previous delete is blocking operations. These controls do not send a delete.</p>
+  <div class="rad-field">
+    <label for="delete-recovery-application">Application name</label>
+    <input id="delete-recovery-application" type="text" autocomplete="off">
+    <label for="delete-recovery-environment">Environment name</label>
+    <input id="delete-recovery-environment" type="text" autocomplete="off">
+    <label for="delete-recovery-login">Verified GitHub login</label>
+    <input id="delete-recovery-login" type="text" autocomplete="off">
+    <label for="delete-recovery-run">Original GitHub Actions run ID (if known)</label>
+    <input id="delete-recovery-run" type="text" inputmode="numeric" autocomplete="off">
+  </div>
+  <button id="delete-recovery-verify" type="button" class="rad-btn rad-btn--neutral" disabled>Verify original run</button>
+  <button id="delete-recovery-inspect" type="button" class="rad-btn rad-btn--neutral" disabled>Inspect unconfirmed delete</button>
+  <p id="delete-recovery-status" role="status" aria-live="polite" tabindex="-1"></p>
+  <div id="delete-recovery-confirmation" hidden>
+    <p>A missing run does not prove that the original delete was never sent. It could still start later, including after a new operation.</p>
+    <div class="rad-field">
+      <label for="delete-recovery-correlation">Retype the displayed correlation</label>
+      <input id="delete-recovery-correlation" type="text" autocomplete="off">
+      <label><input id="delete-recovery-risk" type="checkbox"> I accept that the original delete could still start later.</label>
+    </div>
+    <button id="delete-recovery-abandon" type="button" class="rad-btn rad-btn--danger-outline" disabled>Abandon unconfirmed delete</button>
+  </div>
+</details>
 
 <!-- Deploying (transition) modal -->
 <div id="deploy-progress-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:60; align-items:center; justify-content:center;">
@@ -88,6 +118,7 @@ function deployLandingView(state: CanvasState): string {
      "deleting" transition is shown inline on the row (status → Deleting…),
      not as a blocking modal. -->
 ${DELETE_DEPLOYMENT_DIALOG_HTML}
+${ABANDON_DEPLOYMENT_DIALOG_HTML}
 
 <!-- The lighter shared confirmation, used to ask whether a delete the control
      plane refused should be forced. Forcing follows a delete the user already
@@ -95,6 +126,8 @@ ${DELETE_DEPLOYMENT_DIALOG_HTML}
 ${confirmDialogMarkup()}
 
 <style>
+  #delete-recovery p:not(:empty) { margin-block:8px; }
+  #delete-recovery-status { overflow-wrap:anywhere; }
   .rad-deploy-controls { display:flex; align-items:flex-end; gap:20px; flex-wrap:wrap; margin:0 0 20px; }
   .rad-field { display:flex; flex-direction:column; gap:8px; }
   .rad-field label { font-size:15px; font-weight:600; color:var(--rad-text); }
@@ -119,13 +152,15 @@ ${confirmDialogMarkup()}
   /* Inline status banner (Figma: green success / red error with dismiss). */
   .rad-inline { align-items:center; gap:12px; }
   .rad-inline__icon { flex:0 0 auto; font-size:16px; line-height:1; }
-  .rad-inline__msg { flex:1 1 auto; min-width:0; line-height:1.4; }
+  .rad-inline__msg { flex:1 1 auto; min-width:0; line-height:1.4; overflow-wrap:anywhere; }
   .rad-inline__close { flex:0 0 auto; background:none; border:none; cursor:pointer; font-size:14px; line-height:1; padding:2px 4px; color:inherit; opacity:0.65; }
   .rad-inline__close:hover { opacity:1; }
   .rad-inline--success { background:var(--rad-success-bg); border:1px solid var(--rad-success); color:var(--rad-text); }
   .rad-inline--success .rad-inline__icon { color:var(--rad-success); font-weight:700; }
   .rad-inline--error { background:var(--rad-danger-bg); border:1px solid var(--rad-danger); color:var(--rad-text); }
   .rad-inline--error .rad-inline__icon { color:var(--rad-danger); }
+  .rad-inline--info { background:var(--rad-info-bg); border:1px solid var(--rad-info); color:var(--rad-text); }
+  .rad-inline--info .rad-inline__icon { color:var(--rad-info); }
   /* Delete confirmation dialog styling now lives in the global pageShell CSS
      so the Deployed graph page shares this exact dialog. */
   .rad-spinner-lg { flex:0 0 auto; width:34px; height:34px; border:4px solid var(--rad-stroke); border-top-color:var(--rad-info); border-radius:50%; animation:spin 0.8s linear infinite; }

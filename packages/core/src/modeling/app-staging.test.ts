@@ -10,6 +10,9 @@ import {
   STAGING_DIR_PREFIX,
   STAGING_IGNORE_PATTERN,
   STAGING_RUN_RECORD,
+  STAGING_SELF_IGNORE_FILE,
+  discardedFilesMessage,
+  discardedStagedFiles,
   evaluateRepairAttempt,
   evaluateStagedRun,
   fingerprintCompilerOutput,
@@ -122,6 +125,19 @@ describe("requiredStagedFiles", () => {
 });
 
 describe("publishableFiles", () => {
+  it.each([
+    "emailCommunicationServices-recipe.bicep",
+    "email-communication-services-recipe.bicep",
+    "azureServiceBusNamespaces2-recipe.bicep",
+    "a-recipe.bicep",
+    "123-recipe.bicep"
+  ])("publishes the authored recipe %s", (name) => {
+    expect(publishableFiles([...REQUIRED_STAGED_FILES, name, name])).toEqual([
+      ...REQUIRED_STAGED_FILES,
+      name
+    ]);
+  });
+
   it("publishes the known supporting artifacts after the required set", () => {
     expect(
       publishableFiles([
@@ -147,7 +163,15 @@ describe("publishableFiles", () => {
     ".env",
     "scratch.bicep",
     "app.bicep.published-backup",
-    "Widget-Recipe.bicep"
+    "Widget-Recipe.bicep",
+    "EmailCommunicationServices-recipe.bicep",
+    "email_communication_services-recipe.bicep",
+    "emailCommunicationServices-recipe.bicep.bak",
+    "emailCommunicationServices-recipe.bicep\n",
+    "../emailCommunicationServices-recipe.bicep",
+    "nested/emailCommunicationServices-recipe.bicep",
+    "nested\\emailCommunicationServices-recipe.bicep",
+    "-recipe.bicep"
   ])("does not publish %s", (name) => {
     expect(publishableFiles([...REQUIRED_STAGED_FILES, name])).toEqual([
       ...REQUIRED_STAGED_FILES
@@ -156,6 +180,65 @@ describe("publishableFiles", () => {
 
   it("returns the required set for a missing listing", () => {
     expect(publishableFiles(undefined)).toEqual([...REQUIRED_STAGED_FILES]);
+  });
+});
+
+describe("discardedStagedFiles", () => {
+  it("lists every staged file the publish leaves behind, once and in order", () => {
+    expect(
+      discardedStagedFiles([
+        ...REQUIRED_STAGED_FILES,
+        "postgres_recipe.bicep",
+        "notes.md",
+        "custom-types.yml",
+        ".env",
+        "notes.md"
+      ])
+    ).toEqual([
+      ".env",
+      "custom-types.yml",
+      "notes.md",
+      "postgres_recipe.bicep"
+    ]);
+  });
+
+  it("leaves out published files and the run's own bookkeeping", () => {
+    expect(
+      discardedStagedFiles([
+        ...REQUIRED_STAGED_FILES,
+        ...CUSTOM_TYPE_STAGED_FILES,
+        "custom-recipe-pack.bicep",
+        "emailCommunicationServices-recipe.bicep",
+        STAGING_SELF_IGNORE_FILE,
+        STAGING_RUN_RECORD,
+        "resolved-types.json"
+      ])
+    ).toEqual([]);
+  });
+
+  it("ignores a missing or non-string listing", () => {
+    expect(discardedStagedFiles(undefined)).toEqual([]);
+    expect(discardedStagedFiles([42, null, "notes.md"])).toEqual(["notes.md"]);
+  });
+});
+
+describe("discardedFilesMessage", () => {
+  it("says nothing when nothing was discarded", () => {
+    expect(discardedFilesMessage([])).toBe("");
+  });
+
+  it("names every discarded file and how to recover one the model needed", () => {
+    const message = discardedFilesMessage([
+      "notes.md",
+      "postgres_recipe.bicep"
+    ]);
+
+    expect(message).toMatch(
+      /^Not published: notes\.md, postgres_recipe\.bicep\. /u
+    );
+    expect(message).toContain(
+      "the published model is missing it: rename it to a listed name and re-run modeling."
+    );
   });
 });
 

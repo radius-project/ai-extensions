@@ -1,4 +1,6 @@
 import {
+  assertSetupExecutionActive,
+  isSetupExecutionInterrupted,
   ensureGitHubEnvironment as ensureCoreGitHubEnvironment,
   type EnsureGitHubEnvironmentInput,
   type GitHubEnvironmentCommandResult
@@ -56,6 +58,7 @@ export interface GitHubEnvironmentDeletionPorts {
     code: number | string;
     stdout?: string;
     stderr?: string;
+    timedOut?: boolean;
   }>;
   // Drop the cached environment list for the repo so the next listing reflects
   // the deletion. Called on every path that converges the environment to "gone"
@@ -105,14 +108,19 @@ function looksLikeNotFound(stderr: string | undefined): boolean {
 // non-zero exit) or one that still names the environment is treated as "not
 // confirmed absent", so a permission-masked 404 can never be recorded as a
 // successful idempotent deletion.
-async function confirmGitHubEnvironmentAbsent(
+export async function confirmGitHubEnvironmentAbsent(
   repo: string,
   environment: string,
   ports: GitHubEnvironmentDeletionPorts
 ): Promise<{ absent: boolean; detail?: string }> {
   const listing = await ports.runGh(buildGitHubEnvironmentListArgs(repo));
   const code = Number(listing.code);
-  if (!Number.isFinite(code) || code !== 0) {
+  if (
+    listing.timedOut ||
+    !Number.isFinite(code) ||
+    code !== 0 ||
+    typeof listing.stdout !== "string"
+  ) {
     return {
       absent: false,
       detail:
@@ -121,7 +129,7 @@ async function confirmGitHubEnvironmentAbsent(
     };
   }
   const target = environment.trim().toLowerCase();
-  const stillListed = (listing.stdout || "")
+  const stillListed = listing.stdout
     .split(/\r?\n/)
     .map((name) => name.trim())
     .filter(Boolean)
@@ -221,6 +229,7 @@ export function selectedEnvironmentReader(executor: {
 export async function ensureGitHubEnvironment(
   input: Omit<EnsureGitHubEnvironmentInput, "recovery" | "now" | "sleep"> & {
     mutationRecovery?: {
+      isStopped(): boolean;
       operation: object & { operationId: string };
       persist(): Promise<void>;
     };
@@ -229,6 +238,29 @@ export async function ensureGitHubEnvironment(
   }
 ) {
   const { mutationRecovery, ...request } = input;
+  let recovery: EnsureGitHubEnvironmentInput["recovery"];
+  if (mutationRecovery) {
+    const assertActive = () =>
+      assertSetupExecutionActive(mutationRecovery.isStopped);
+    recovery = {
+      assertActive,
+      find: (kind, target) =>
+        providerMutationRecord(mutationRecovery.operation, kind, target),
+      willWrite: (kind, target) =>
+        providerMutationWillWrite(mutationRecovery.operation, kind, target),
+      execute: (mutation) =>
+        executeRecoverableMutation({
+          ...mutation,
+          operation: mutationRecovery.operation,
+          persist: mutationRecovery.persist,
+          rethrowReconciliationError: isSetupExecutionInterrupted,
+          assertActive: () => {
+            assertActive();
+            mutation.assertActive?.();
+          }
+        })
+    };
+  }
   return ensureCoreGitHubEnvironment({
     ...request,
     now: input.now ?? Date.now,
@@ -236,20 +268,6 @@ export async function ensureGitHubEnvironment(
       input.sleep ??
       ((milliseconds) =>
         new Promise((resolve) => setTimeout(resolve, milliseconds))),
-    recovery:
-      mutationRecovery ?
-        {
-          find: (kind, target) =>
-            providerMutationRecord(mutationRecovery.operation, kind, target),
-          willWrite: (kind, target) =>
-            providerMutationWillWrite(mutationRecovery.operation, kind, target),
-          execute: (mutation) =>
-            executeRecoverableMutation({
-              ...mutation,
-              operation: mutationRecovery.operation,
-              persist: mutationRecovery.persist
-            })
-        }
-      : undefined
+    recovery
   });
 }

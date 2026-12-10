@@ -37,6 +37,8 @@ export {
   UNRECORDED_RUN_MESSAGE,
   changedManagedFiles,
   concurrentEditMessage,
+  discardedFilesMessage,
+  discardedStagedFiles,
   evaluateRepairAttempt,
   evaluateStagedRun,
   fingerprintCompilerOutput,
@@ -75,5 +77,5 @@ export {
 } from "./app-source.js";
 export type { AppSourceEvaluation, AppSourceStatus } from "./app-source.js";
 
-export { fetchBicepFromRepo } from "./repo.js";
+export { fetchBicepFromRepo, fetchBicepSelectionFromRepo } from "./repo.js";
 export { fetchRecipePack, resolveRecipeOutputs } from "./recipe-resolver.js";

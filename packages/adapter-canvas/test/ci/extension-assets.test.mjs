@@ -45,6 +45,55 @@ function runScripts(value, scripts = []) {
 }
 
 describe(".github/extension release assets", () => {
+  it("keeps the packaged report template aligned with every bug-report form field", () => {
+    const template = parseYaml(
+      readFileSync(
+        join(REPO_ROOT, ".github", "ISSUE_TEMPLATE", "bug-report.yml"),
+        "utf8"
+      )
+    );
+    const fallback = readFileSync(
+      join(
+        REPO_ROOT,
+        "extensions",
+        "radius",
+        "skills",
+        "radius-report-issue",
+        "references",
+        "bug-report.md"
+      ),
+      "utf8"
+    );
+    expect(
+      [...fallback.matchAll(/^### (.+)$/gm)].map((match) => match[1])
+    ).toEqual(template.body.map((field) => field.attributes.label));
+    expect(template.labels).toEqual(["bug"]);
+    for (const option of template.body.find((field) => field.id === "area")
+      .attributes.options) {
+      expect(fallback).toContain(option);
+    }
+  });
+
+  it("routes all owning skills to the same reviewed failure-report flow", () => {
+    const skills = [
+      "radius-app-bicep",
+      "radius-app-graph",
+      "radius-deploy",
+      "radius-environment",
+      "radius-delete"
+    ];
+    for (const skill of skills) {
+      const guidance = readFileSync(
+        join(REPO_ROOT, "extensions", "radius", "skills", skill, "SKILL.md"),
+        "utf8"
+      );
+      expect(guidance, skill).toContain("`radius-report-issue` skill");
+      expect(guidance, skill).toContain(
+        "require separate explicit permission to submit the reviewed draft"
+      );
+    }
+  });
+
   it("pins every remote action to a commit or the source-build placeholder", () => {
     const workflows = filesUnder(EXTENSION_ROOT).filter((path) =>
       /\.ya?ml$/u.test(path)
@@ -113,7 +162,29 @@ describe(".github/extension release assets", () => {
     expect(installStep.env.RADIUS_RELEASE_OVERRIDE).toBe(
       "${{ inputs.release-override }}"
     );
+    // Edge is opt-in so an Azure environment's override cannot select it.
+    expect(action.inputs["allow-edge"]).toMatchObject({
+      required: false,
+      default: "false"
+    });
+    expect(installStep.env.RADIUS_ALLOW_EDGE).toBe("${{ inputs.allow-edge }}");
     expect(installStep.env.RADIUS_INSTALL_REF).toMatch(/^v\d+\.\d+\.\d+$/u);
+    // The shared default stays the release the rest of the extension pins. Only
+    // the AWS workflows pass their own edge default.
+    const release = JSON.parse(
+      readFileSync(
+        join(
+          REPO_ROOT,
+          "packages",
+          "adapter-shared",
+          "src",
+          "radius-release.json"
+        ),
+        "utf8"
+      )
+    );
+    expect(installStep.env.RADIUS_INSTALL_REF).toBe(release.tag);
+    expect(installStep.env.RADIUS_INSTALL_COMMIT).toBe(release.commit);
   });
 
   it("passes the selected environment's release override to every control-plane action", () => {
@@ -135,15 +206,132 @@ describe(".github/extension release assets", () => {
     expect(callers.map(({ file }) => file).sort()).toEqual([
       "delete-aws.yml",
       "delete-azure.yml",
+      "delete-environment-aws.yml",
       "delete-environment-azure.yml",
       "run-rad-commands-aws.yml",
       "run-rad-commands-azure.yml"
     ]);
     for (const { file, job, step } of callers) {
       expect(job.environment, file).toBe("${{ inputs.environment }}");
+      // AWS workflows fall back to the AWS-only edge default the extension
+      // fills in; Azure workflows use the shared release default.
       expect(step.with?.["release-override"], file).toBe(
-        "${{ vars.RADIUS_RELEASE_OVERRIDE }}"
+        file.includes("aws") ?
+          "${{ vars.RADIUS_RELEASE_OVERRIDE || '{{AWS_RADIUS_RELEASE_OVERRIDE}}' }}"
+        : "${{ vars.RADIUS_RELEASE_OVERRIDE }}"
       );
+      // Only AWS workflows may install edge; Azure leaves the input unset.
+      expect(step.with?.["allow-edge"], file).toBe(
+        file.includes("aws") ? "true" : undefined
+      );
+    }
+  });
+
+  // The chart generates a new AWS fingerprint key unless the Secret exists
+  // before `rad install`, and the restored fingerprints can only be checked
+  // after `rad startup`, so the order of these steps is the fix.
+  it("restores the AWS fingerprint key before Radius installs and saves it before a deploy", () => {
+    const readAction = (name) =>
+      parseYaml(
+        readFileSync(
+          join(EXTENSION_ROOT, "actions", name, "action.yml"),
+          "utf8"
+        )
+      );
+    const stepNames = (steps) => steps.map((step) => step.name);
+    const setup = readAction("setup-control-plane");
+    const setupSteps = stepNames(setup.runs.steps);
+    const restoreKey = setup.runs.steps.find(
+      (step) => step.name === "Restore the AWS fingerprint key"
+    );
+    expect(setup.inputs["aws-fingerprint-key"]).toMatchObject({
+      required: false,
+      default: "false"
+    });
+    expect(restoreKey).toMatchObject({
+      if: "${{ inputs.aws-fingerprint-key == 'true' }}",
+      run: 'bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" restore'
+    });
+    expect(setupSteps.indexOf("Install oras")).toBeLessThan(
+      setupSteps.indexOf(restoreKey.name)
+    );
+    expect(setupSteps.indexOf(restoreKey.name)).toBeLessThan(
+      setupSteps.indexOf("Install Radius on control plane")
+    );
+
+    const restoreState = readAction("restore-state");
+    const restoreSteps = stepNames(restoreState.runs.steps);
+    const saveKey = restoreState.runs.steps.find(
+      (step) => step.name === "Check and save the AWS fingerprint key"
+    );
+    expect(restoreState.inputs["aws-fingerprint-key"]).toMatchObject({
+      required: false,
+      default: "false"
+    });
+    expect(saveKey).toMatchObject({
+      if: "${{ inputs.aws-fingerprint-key == 'true' }}",
+      run: 'bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" save'
+    });
+    expect(
+      restoreSteps.indexOf("Restore Radius state (rad startup)")
+    ).toBeLessThan(restoreSteps.indexOf(saveKey.name));
+
+    const workflows = readdirSync(EXTENSION_ROOT).filter((file) =>
+      /\.ya?ml$/u.test(file)
+    );
+    const callers = workflows.flatMap((file) => {
+      const workflow = parseYaml(
+        readFileSync(join(EXTENSION_ROOT, file), "utf8")
+      );
+      return Object.values(workflow.jobs ?? {}).flatMap((job) => {
+        const steps = job.steps ?? [];
+        const index = (action) =>
+          steps.findIndex((step) =>
+            step.uses?.startsWith(`${INTERNAL_PREFIX}${action}@`)
+          );
+        const setupIndex = index("setup-control-plane");
+        if (setupIndex < 0) return [];
+        return [
+          {
+            file,
+            loginIndex: steps.findIndex((step) =>
+              step.uses?.startsWith("docker/login-action@")
+            ),
+            setupIndex,
+            saveIndex: index("restore-state"),
+            // The first step that can create or update cloud resources.
+            deployIndex: steps.findIndex(
+              (step) =>
+                /\brad deploy\b/u.test(step.run ?? "") ||
+                /\/actions\/(?:run-rad-commands|attach-recipe-pack|apply-custom-recipe-packs)@/u.test(
+                  step.uses ?? ""
+                )
+            ),
+            restoreKey: steps[setupIndex].with?.["aws-fingerprint-key"],
+            saveKey:
+              steps[index("restore-state")]?.with?.["aws-fingerprint-key"]
+          }
+        ];
+      });
+    });
+
+    expect(callers).toHaveLength(6);
+    for (const caller of callers) {
+      const aws = caller.file.includes("aws");
+      // Only the AWS deploy sends write-only values. A delete must not need
+      // the key, so a broken saved key can't block deleting the applications
+      // whose fingerprints it made.
+      const deploy = caller.file === "run-rad-commands-aws.yml";
+      expect(caller.restoreKey, caller.file).toBe(deploy ? "true" : undefined);
+      expect(caller.saveKey, caller.file).toBe(deploy ? "true" : undefined);
+      if (deploy) {
+        expect(caller.setupIndex).toBeLessThan(caller.saveIndex);
+        expect(caller.deployIndex).toBeGreaterThan(caller.saveIndex);
+      }
+      if (aws) {
+        expect(caller.loginIndex, caller.file).toBeGreaterThanOrEqual(0);
+        expect(caller.loginIndex, caller.file).toBeLessThan(caller.setupIndex);
+      }
     }
   });
 

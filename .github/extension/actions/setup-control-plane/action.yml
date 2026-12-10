@@ -4,7 +4,8 @@
 # run-rad-commands-azure.yml. Installs the runner tooling, stands up the ephemeral
 # k3d control-plane cluster, stores the target-cluster kubeconfig as a Secret, and
 # installs Radius. Reads RADIUS_TARGET_KUBECONFIG from the job environment (exported
-# via $GITHUB_ENV by the caller). The optional release override is an input.
+# via $GITHUB_ENV by the caller). The optional release override is an input;
+# it may select edge only when the caller also sets allow-edge.
 name: Radius - Set up control plane
 description: Install tooling, create the ephemeral k3d control plane, and install Radius.
 
@@ -13,6 +14,19 @@ inputs:
     description: Optional JSON object with the Radius release tag, source commit, and installer checksum.
     required: false
     default: ""
+  allow-edge:
+    description: Set to "true" to let release-override select the edge tag. Only the AWS templates set it.
+    required: false
+    default: "false"
+  aws-fingerprint-key:
+    description: >-
+      Set to "true" to restore the environment's AWS fingerprint key from the
+      state package before Radius is installed, or to create a new one when none
+      is saved. Only the AWS deploy template sets it, and its restore-state
+      step then checks and saves the key. Deletes send no write-only values, so
+      they don't need the key. Needs a registry login and RADIUS_STATE_REGISTRY.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -42,7 +56,7 @@ runs:
           --volume "${GITHUB_WORKSPACE_SAFE}/:/app/demo" \
           --k3s-arg "--disable=traefik@server:*" \
           --wait
-        kubectl wait --for=condition=Ready node --all --timeout=120s
+        timeout 120s bash "${GITHUB_ACTION_PATH}/wait-for-control-plane.sh"
 
     # install.sh only needs the oras CLI for edge builds. Kept so switching back
     # to edge stays a one-line change.
@@ -55,12 +69,20 @@ runs:
         # Install the CLI from a pinned stable Radius release; `rad install kubernetes`
         # then installs the control plane for the CLI's release. Verify the install
         # script's checksum before running it, rather than piping from main.
-        RADIUS_INSTALL_REF: v0.62.0
+        #
+        # AWS workflows don't use this default. In this release the AWS create
+        # and update controller copies request properties, including an RDS
+        # MasterUserPassword, into its response (radius-project/radius#13457),
+        # and its catalog has no aws-eks pack. No release has the fix yet, so the
+        # AWS templates pass their own edge default (AWS_RADIUS_RELEASE in the
+        # core package). #1130 moves AWS to the first release with both.
+        RADIUS_INSTALL_REF: v0.63.0
         # Immutable commit of RADIUS_INSTALL_REF; load-contrib-catalog fetches the
         # recipe catalog at this commit so a moved tag cannot change recipes.
-        RADIUS_INSTALL_COMMIT: 37a8cbd33e990886460f4fd1987d6a4fefd901c5
+        RADIUS_INSTALL_COMMIT: 91005505acd359dc30de897ab18b80150e9954f7
         RADIUS_INSTALL_SHA256: 483ed038411c8550ef20a0ad06edfe79b41ae73f321d59f88fb06c67dbdb730f
         RADIUS_RELEASE_OVERRIDE: ${{ inputs.release-override }}
+        RADIUS_ALLOW_EDGE: ${{ inputs.allow-edge }}
       run: |
         bash "${GITHUB_ACTION_PATH}/install-radius.sh"
 
@@ -84,6 +106,15 @@ runs:
           --namespace radius-system \
           --from-file=kubeconfig="$RADIUS_TARGET_KUBECONFIG" \
           --dry-run=client -o yaml | kubectl apply -f -
+
+    - name: Restore the AWS fingerprint key
+      # UCP fingerprints write-only AWS values, such as passwords, with this key
+      # so an unchanged value isn't sent again. `rad startup` doesn't restore it
+      # (radius-project/radius#14109), and the chart only generates a new key
+      # when the Secret is missing, so it must exist before `rad install`.
+      if: ${{ inputs.aws-fingerprint-key == 'true' }}
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" restore
 
     - name: Install Radius on control plane
       shell: bash

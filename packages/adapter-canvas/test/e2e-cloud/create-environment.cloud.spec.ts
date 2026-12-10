@@ -61,6 +61,18 @@ import {
   type CloudCanvasSession
 } from "./support/cloud-canvas-test.js";
 import {
+  createWorkflowRunLedger,
+  deleteDeploymentThroughCanvas,
+  deleteEnvironmentThroughCanvas,
+  deployThroughCanvas,
+  readCanvasJson,
+  runGhJson,
+  submitEnvironmentForm,
+  waitForDeploymentListed,
+  waitForOwnedWorkflowRuns,
+  waitForTerminalOperation
+} from "./support/cloud-canvas-steps.js";
+import {
   createNodeCloudFixturePorts,
   expectSuccess,
   type CloudCommandPort,
@@ -80,6 +92,8 @@ import {
   DELETE_OPERATION_TIMEOUT_MS,
   DELETE_POSTCONDITION_TIMEOUT_MS,
   DELETE_TEST_TIMEOUT_MS,
+  DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS,
+  DEPLOYMENT_DELETE_TEST_TIMEOUT_MS,
   DEPLOYMENT_OPERATION_TIMEOUT_MS,
   DEPLOYMENT_TEST_TIMEOUT_MS,
   MODEL_GENERATION_TIMEOUT_MS,
@@ -109,15 +123,15 @@ import {
   readSessionInfo,
   sendSessionPrompt,
   startSessionFromNewPage,
-  waitForIdleSession,
-  type CanvasTarget
+  waitForIdleSession
 } from "./support/copilot-app-ui.js";
+import { readPlaywrightGitHubAppTokenConfig } from "./support/github-app-token.js";
 import {
-  readPlaywrightGitHubAppTokenConfig,
-  refreshProcessGitHubToken
-} from "./support/github-app-token.js";
+  createGitHubTokenRefresh,
+  prepareCloudRun,
+  runGhSync
+} from "./support/github-sign-in.js";
 import {
-  awaitRequestOrRefusal,
   classifyWorkflowPublication,
   describeWorkflowPublication,
   environmentVariablesApiPath,
@@ -143,41 +157,26 @@ import {
 import {
   assertEnvironmentDeletionIdentityOutcome,
   DELETE_ENVIRONMENT_PATH,
-  describeProblems,
-  findDeleteEnvironmentSuccessProblems
+  describeProblems
 } from "./support/delete-environment-journey.js";
 import {
   deploymentNamespace,
-  classifyDeploymentDeletion,
-  classifyDeploymentPresence,
-  createTolerantProbe,
-  DELETE_DEPLOYMENT_WORKFLOW,
-  DELETE_ENVIRONMENT_WORKFLOW,
   describeDeployFailure,
   describeProblems as describeDeploymentProblems,
   findDeleteEnvironmentRefusalProblems,
   findDeployedApplicationProblems,
   findSurvivingArtifactProblems,
-  isDeploymentDeletionSettled,
-  REQUIRED_LIFECYCLE_WORKFLOWS,
+  azureLifecycleWorkflows,
   readApplicationNames,
-  readDeploymentRows,
-  readDeployStatusSnapshot,
-  readOptionalDispatchedWorkflowRunId,
-  readWorkflowRunStatus,
-  quiesceOwnedWorkflowRuns,
   repositoryListingPath,
-  requireDeploymentDeleted,
-  requireWorkflowRunId,
-  requireSingleApplication,
-  type DeploymentDeletion
+  requireSingleApplication
 } from "./support/deploy-journey.js";
 import {
   describeUnprovisionedFixtureRepository,
   FIXTURE_APPLICATION_NAME,
   FIXTURE_KUBERNETES_NAMESPACE,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
-  FIXTURE_REPO_NAME,
+  fixtureProjectName,
   isFixtureRepositoryProvisioned,
   resolveFixtureClusterTarget,
   resolveFixtureLocation
@@ -205,10 +204,7 @@ import {
   type SeededAppSnapshot,
   withEnvironmentOverride
 } from "./support/environment-edge-cases.js";
-import {
-  findNewWorkflowRunId,
-  readWorkflowRunIds
-} from "./support/workflow-run-discovery.js";
+import { createWorkflowRunObserver } from "./support/workflow-run-observer.js";
 
 const PROFILE_NAME = "cloud-e2e";
 // The main create selects its profile by matching PROFILE_NAME, so these names
@@ -226,6 +222,13 @@ const orphanAppGate = evaluateSeededAppGate(
   process.env[ORPHAN_APP_NAME_VARIABLE]
 );
 const WORKFLOW_DIRECTORY = ".github/workflows";
+// The Azure journey runs with the AWS developer switch on, so it covers what
+// AWS adds to every repository. The Copilot app reads the switch from its own
+// environment, which its host doesn't set yet, so that host keeps AWS off.
+const AWS_ON = cloudCanvasHost === "harness";
+// Runs first: a local run against the developer's own fixture copy signs in
+// here, before the token variables below are read.
+const cloudRun = prepareCloudRun(runGhSync);
 const subscriptionId = process.env.AZURE_SUBSCRIPTION_ID?.trim() ?? "";
 const githubToken = process.env.GH_TOKEN?.trim() ?? "";
 const githubPackagesToken = process.env.GH_PACKAGES_TOKEN?.trim() ?? "";
@@ -233,10 +236,10 @@ const githubPackagesUser = process.env.GH_PACKAGES_USER?.trim() ?? "";
 const githubAppTokenConfig = readPlaywrightGitHubAppTokenConfig();
 
 const DELETE_TIMEOUT_MS = 5 * 60 * 1000;
-const WORKFLOW_QUIESCENCE_TIMEOUT_MS = 10 * 60 * 1000;
-const WORKFLOW_DISCOVERY_TIMEOUT_MS = 2 * 60 * 1000;
 const gate = evaluateCreateEnvironmentGate({
   cloudE2eFlag: process.env.RADIUS_CLOUD_E2E,
+  preparationFailure: cloudRun.failure,
+  githubSignIn: cloudRun.signIn,
   fixtureProvisioned: isFixtureRepositoryProvisioned(),
   unprovisionedReason: describeUnprovisionedFixtureRepository(),
   subscriptionId,
@@ -251,17 +254,6 @@ const ports: CloudFixturePorts = createNodeCloudFixturePorts({
   packageToken: githubPackagesToken
 });
 
-async function runGh(
-  commands: CloudCommandPort,
-  args: readonly string[],
-  context: string
-): Promise<unknown> {
-  return parseJsonPayload(
-    expectSuccess(await commands.runGh(args), context).stdout,
-    context
-  );
-}
-
 async function runAz(
   commands: CloudCommandPort,
   args: readonly string[],
@@ -271,101 +263,6 @@ async function runAz(
     expectSuccess(await commands.runAz(args), context).stdout,
     context
   );
-}
-
-async function waitForOwnedWorkflowRuns(
-  commands: CloudCommandPort,
-  repository: string,
-  runIds: ReadonlySet<string>
-): Promise<void> {
-  const deadline = Date.now() + WORKFLOW_QUIESCENCE_TIMEOUT_MS;
-  const status = async (runId: string) =>
-    readWorkflowRunStatus(
-      await runGh(
-        commands,
-        ["run", "view", runId, "--repo", repository, "--json", "status"],
-        `gh run view ${runId}`
-      )
-    );
-
-  await quiesceOwnedWorkflowRuns(runIds, {
-    readStatus: status,
-    cancel: async (runId) => {
-      expectSuccess(
-        await commands.runGh([
-          "api",
-          "--method",
-          "POST",
-          `repos/${repository}/actions/runs/${runId}/cancel`
-        ]),
-        `gh api cancel workflow run ${runId}`
-      );
-    },
-    waitUntilCompleted: async (runId) => {
-      await expect
-        .poll(() => status(runId), {
-          timeout: Math.max(1, deadline - Date.now()),
-          intervals: [5_000]
-        })
-        .toBe("completed");
-    }
-  });
-}
-
-async function listWorkflowRunIds(
-  commands: CloudCommandPort,
-  repository: string,
-  workflow: string
-): Promise<ReadonlySet<string>> {
-  return readWorkflowRunIds(
-    await runGh(
-      commands,
-      [
-        "run",
-        "list",
-        "--repo",
-        repository,
-        "--workflow",
-        workflow,
-        "--event",
-        "workflow_dispatch",
-        "--limit",
-        "100",
-        "--json",
-        "databaseId"
-      ],
-      `gh run list ${workflow}`
-    )
-  );
-}
-
-async function discoverNewWorkflowRunId(
-  commands: CloudCommandPort,
-  repository: string,
-  workflow: string,
-  before: ReadonlySet<string>
-): Promise<string> {
-  let runId: string | undefined;
-  await expect
-    .poll(
-      async () => {
-        runId = findNewWorkflowRunId(
-          before,
-          await listWorkflowRunIds(commands, repository, workflow)
-        );
-        return runId;
-      },
-      {
-        timeout: WORKFLOW_DISCOVERY_TIMEOUT_MS,
-        intervals: [2_000]
-      }
-    )
-    .not.toBeUndefined();
-  if (!runId)
-    throw new Error(
-      `The ${workflow} dispatch did not produce a discoverable workflow run.`
-    );
-  return runId;
 }
 
 /**
@@ -413,6 +310,16 @@ async function fillCreateEnvironmentForm(
   cloud: CloudFixture,
   options: { profileName: string; environmentName: string; appName?: string }
 ): Promise<() => Promise<OperationHttpResponse>> {
+  return canvas.guardDiscovery(() =>
+    fillDiscoveredEnvironmentForm(canvas, cloud, options)
+  );
+}
+
+async function fillDiscoveredEnvironmentForm(
+  canvas: CloudCanvasSession,
+  cloud: CloudFixture,
+  options: { profileName: string; environmentName: string; appName?: string }
+): Promise<() => Promise<OperationHttpResponse>> {
   const page = canvas.target;
   await canvas.goto("environment");
   await page.locator("#new-env-btn").click();
@@ -441,34 +348,10 @@ async function fillCreateEnvironmentForm(
   if (options.appName !== undefined)
     await page.locator("#az-app-name-input").fill(options.appName);
 
-  const createEnvironment = page.locator("#deploy-btn:not([disabled])");
-  await expect(createEnvironment).toHaveText("Create Environment");
-  return async () => {
-    const operationResponse = pageOf(page).waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === "/api/operations" &&
-        response.request().method() === "POST"
-    );
-    // A form refusal (for example, a leaked environment that already owns
-    // the namespace) sends no request. Fail on it at once rather than wait
-    // for the whole test timeout.
-    const formError = page.locator("#deploy-status.error");
-    const refusal = formError
-      .waitFor({ state: "visible", timeout: CREATE_TEST_TIMEOUT_MS })
-      .then(() => formError.innerText());
-    await createEnvironment.click();
-    const response = await awaitRequestOrRefusal(
-      operationResponse,
-      refusal,
-      "Create Environment"
-    );
-    return {
-      ok: response.ok(),
-      status: response.status(),
-      statusText: response.statusText(),
-      body: await response.text()
-    };
-  };
+  await expect(page.locator("#deploy-btn:not([disabled])")).toHaveText(
+    "Create Environment"
+  );
+  return () => submitEnvironmentForm(page, CREATE_TEST_TIMEOUT_MS);
 }
 
 /**
@@ -481,33 +364,6 @@ function readSubmittedOperationId(response: OperationHttpResponse): string {
   return readOperationId(
     parseJsonPayload(response.body, "the create operation response")
   );
-}
-
-/** Polls `/api/operations/:id` until it is terminal and returns that payload. */
-async function waitForTerminalOperation(
-  page: CanvasTarget,
-  operationId: string,
-  timeoutMs: number
-): Promise<unknown> {
-  const read = async (): Promise<unknown> =>
-    readOperationHttpResponse(
-      await page.evaluate(async (id) => {
-        const response = await fetch(`/api/operations/${id}`);
-        return {
-          ok: response.ok,
-          status: response.status,
-          statusText: response.statusText,
-          body: await response.text()
-        };
-      }, operationId)
-    );
-  await expect
-    .poll(async () => readOperationSnapshot(await read()).terminal, {
-      timeout: timeoutMs,
-      intervals: [5_000]
-    })
-    .toBe(true);
-  return read();
 }
 
 async function readGitHubEnvironmentPresence(
@@ -587,16 +443,6 @@ async function readSeededAppSnapshot(
       credentialsContext
     )
   };
-}
-
-async function readCanvasJson(
-  target: CanvasTarget,
-  requestPath: string
-): Promise<unknown> {
-  return target.evaluate(async (path) => {
-    const response = await fetch(path);
-    return (await response.json()) as unknown;
-  }, requestPath);
 }
 
 async function readSignedInAccount(
@@ -688,16 +534,26 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
   let createdVariables: ReadonlyMap<string, string> = new Map();
   let deployedApplication = "";
   let deployedNamespace = "";
-  const ownedWorkflowRunIds = new Set<string>();
-  let untrackedWorkflowDispatch = false;
-
-  const refreshGitHubToken = async (): Promise<void> => {
-    if (!githubAppTokenConfig)
-      throw new Error(
-        "GitHub App refresh credentials are required for the cloud lifecycle journey."
-      );
-    await refreshProcessGitHubToken(githubAppTokenConfig);
+  const runs = createWorkflowRunLedger();
+  const workflowObserver = () => {
+    if (!fixture) throw new Error("The cloud fixture was not created.");
+    return createWorkflowRunObserver(fixture.repository, {
+      commands: ports.commands,
+      now: ports.now,
+      wait: ports.wait,
+      credentials: [
+        githubToken,
+        process.env.GH_TOKEN,
+        githubPackagesToken,
+        githubAppTokenConfig?.privateKey
+      ]
+    });
   };
+
+  const refreshGitHubToken = createGitHubTokenRefresh(
+    cloudRun.signIn,
+    githubAppTokenConfig
+  );
 
   test.beforeAll(async () => {
     if (cloudCanvasHost === "copilot-app")
@@ -727,6 +583,9 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       resourceGroup: clusterTarget?.resourceGroup,
       clusterName: clusterTarget?.clusterName,
       githubRunId: process.env.GITHUB_RUN_ID,
+      repository: cloudRun.fixture.repository,
+      baselineSha: cloudRun.fixture.baselineSha,
+      otherBaselineShas: [cloudRun.fixture.awsBaselineSha],
       ports
     });
     fixture.registerNamespaceCleanupTarget(
@@ -748,27 +607,50 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
     );
     await refreshGitHubToken();
     // Turns every assertion below from an observation into a proof: none of the
-    // artifacts asserted on existed before the product ran.
-    await fixture.assertCleanSlate();
+    // artifacts asserted on existed before the product ran. Only a clean
+    // repository has its default branch moved to this run's baseline.
+    await fixture.prepareCleanSlate();
   });
 
   test.beforeEach(refreshGitHubToken);
 
   test.afterAll(async () => {
+    const testInfo = test.info();
     const current = fixture;
-    fixture = undefined;
     if (!current) return;
+    const observer = workflowObserver();
+    fixture = undefined;
     await refreshGitHubToken();
-    if (untrackedWorkflowDispatch)
+    if (runs.untracked)
       throw new Error(
         "A lifecycle workflow was dispatched without a trustworthy run id; leaving fixture state and its lease intact."
       );
-    await waitForOwnedWorkflowRuns(
-      ports.commands,
-      current.repository,
-      ownedWorkflowRunIds
-    );
+    const diagnosticSteps = [
+      ...[...runs.owned].map((runId) => ({
+        label: `read final workflow timing for ${runId}`,
+        run: () => observer.readRunTiming(runId)
+      })),
+      {
+        label: "attach final workflow timing",
+        run: () =>
+          testInfo.attach("workflow-cleanup-timing.json", {
+            body: observer.serialize(),
+            contentType: "application/json"
+          })
+      }
+    ];
+    try {
+      await waitForOwnedWorkflowRuns(
+        ports.commands,
+        current.repository,
+        runs.owned
+      );
+    } catch (error) {
+      await runCleanupSteps(diagnosticSteps, error);
+      throw error;
+    }
     await runCleanupSteps([
+      ...diagnosticSteps,
       {
         label: "reclaim product-created artifacts",
         run: async () => {
@@ -801,9 +683,10 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       if (!cloud) throw new Error("The cloud fixture was not created.");
       const { appPage } = cloudCanvas.app;
 
-      await ensureFixtureProject(appPage, cloud.repository, FIXTURE_REPO_NAME);
+      const projectName = fixtureProjectName(cloud.repository);
+      await ensureFixtureProject(appPage, cloud.repository, projectName);
       const sessionId = await startSessionFromNewPage(appPage, {
-        projectName: FIXTURE_REPO_NAME,
+        projectName,
         prompt:
           "Reply Ready and stop. Do not read, change, commit, push, model, or deploy anything. The test will prepare this workspace first."
       });
@@ -908,7 +791,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         initialPage: "graph",
         repository: cloud.repository,
         branch: cloud.defaultBranch,
-        workspacePath: session.path
+        workspacePath: session.path,
+        aws: AWS_ON
       });
       await expect(
         canvas.target.locator(".react-flow__node").first()
@@ -943,7 +827,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "credentials",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
 
@@ -977,14 +862,14 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       appRegistration = app;
 
       const identity = readRepositoryIdentity(
-        await runGh(
+        await runGhJson(
           ports.commands,
           ["api", `repos/${cloud.repository}`],
           `gh api repos/${cloud.repository}`
         )
       );
       const customization = readOidcSubjectCustomization(
-        await runGh(
+        await runGhJson(
           ports.commands,
           ["api", `repos/${cloud.repository}/actions/oidc/customization/sub`],
           "gh api the repository's OIDC subject customization"
@@ -1023,7 +908,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         process.env.RADIUS_CLOUD_E2E_RELEASE
       );
       const variables = readEnvironmentVariables(
-        await runGh(
+        await runGhJson(
           ports.commands,
           [
             "api",
@@ -1061,7 +946,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
           "gh api the default branch's workflow directory"
         ),
         fallbackBranches: selectFallbackBranches(
-          await runGh(
+          await runGhJson(
             ports.commands,
             [
               "api",
@@ -1072,7 +957,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
           cloud.environmentName
         ),
         openPullRequests: selectFallbackPullRequests(
-          await runGh(
+          await runGhJson(
             ports.commands,
             [
               "api",
@@ -1084,7 +969,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
           ),
           cloud.environmentName
         ),
-        requiredPaths: REQUIRED_LIFECYCLE_WORKFLOWS
+        requiredPaths: azureLifecycleWorkflows(AWS_ON)
       });
       expect(
         publication.outcome,
@@ -1116,9 +1001,12 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "deploying",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
+    const observer = workflowObserver();
+    const stageRunIds = new Set<string>();
     let primaryError: unknown;
 
     try {
@@ -1129,10 +1017,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         cloud.repository
       );
       const applications = readApplicationNames(
-        await page.evaluate(async (path) => {
-          const response = await fetch(path);
-          return (await response.json()) as unknown;
-        }, applicationListingPath)
+        await readCanvasJson(page, applicationListingPath)
       );
       deployedApplication = requireSingleApplication(applications);
       deployedNamespace = deploymentNamespace(FIXTURE_KUBERNETES_NAMESPACE);
@@ -1141,76 +1026,19 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         deployedNamespace
       );
 
-      await page
-        .locator("#deploy-app-select")
-        .selectOption(deployedApplication);
-      await page
-        .locator("#deploy-env-select")
-        .selectOption(cloud.environmentName);
       // The app session runs on its own worktree branch. Deploy the default
       // branch, which holds the published model.
-      if (cloudCanvas.host === "copilot-app")
-        await page
-          .locator("#deploy-branch-select")
-          .selectOption(cloud.defaultBranch);
-      await expect(page.locator("#deploy-branch-select")).toHaveValue(
-        cloud.defaultBranch
-      );
-
-      const deployResponse = pageOf(page).waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === "/api/deploy" &&
-          response.request().method() === "POST"
-      );
-      const deployButton = page.locator("#deploy-now-btn:not([disabled])");
-      await expect(deployButton).toHaveText("Deploy");
-      untrackedWorkflowDispatch = true;
-      await deployButton.click();
-      expect((await deployResponse).ok()).toBe(true);
-
-      const snapshot = async (): Promise<
-        ReturnType<typeof readDeployStatusSnapshot>
-      > =>
-        readDeployStatusSnapshot(
-          await page.evaluate(async () => {
-            const response = await fetch("/api/deploy-status");
-            return (await response.json()) as unknown;
-          })
-        );
-      const trackedSnapshot = async (): Promise<
-        ReturnType<typeof readDeployStatusSnapshot>
-      > => {
-        const current = await snapshot();
-        if (current.runUrl) {
-          try {
-            ownedWorkflowRunIds.add(
-              requireWorkflowRunId(current.runUrl, cloud.repository)
-            );
-            untrackedWorkflowDispatch = false;
-          } catch (error) {
-            untrackedWorkflowDispatch = true;
-            throw error;
-          }
-        }
-        return current;
-      };
-
-      await expect
-        .poll(async () => (await trackedSnapshot()).terminal, {
-          timeout: DEPLOYMENT_OPERATION_TIMEOUT_MS,
-          intervals: [5_000]
-        })
-        .toBe(true);
-      const finished = await trackedSnapshot();
-      try {
-        ownedWorkflowRunIds.add(
-          requireWorkflowRunId(finished.runUrl, cloud.repository)
-        );
-        untrackedWorkflowDispatch = false;
-      } catch (error) {
-        untrackedWorkflowDispatch = true;
-        throw error;
-      }
+      const finished = await deployThroughCanvas(page, {
+        repository: cloud.repository,
+        application: deployedApplication,
+        environment: cloud.environmentName,
+        branch: cloud.defaultBranch,
+        selectBranch: cloudCanvas.host === "copilot-app",
+        runs,
+        stageRunIds,
+        observer,
+        timeoutMs: DEPLOYMENT_OPERATION_TIMEOUT_MS
+      });
       expect(
         finished.succeeded,
         describeDeployFailure(finished, finished.logs)
@@ -1234,43 +1062,33 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         )
       ).toEqual([]);
 
-      const deploymentListingPath = repositoryListingPath(
-        "/api/list-deployments",
-        cloud.repository,
-        true
-      );
-      // Read the same way stage three waits: a listing answered while GitHub
-      // has not yet attached a status to the deploy's own deployment record is
-      // a transient the canvas client absorbs, not a failed deploy.
-      const deployPresence = createTolerantProbe(async () => {
-        const rows = readDeploymentRows(
-          await page.evaluate(async (path) => {
-            const response = await fetch(path);
-            return (await response.json()) as unknown;
-          }, deploymentListingPath)
-        );
-        return classifyDeploymentPresence(
-          rows,
-          deployedApplication,
-          cloud.environmentName
-        ).present;
+      await waitForDeploymentListed(page, {
+        repository: cloud.repository,
+        application: deployedApplication,
+        environment: cloud.environmentName,
+        timeoutMs: DEPLOYMENT_OPERATION_TIMEOUT_MS
       });
-      try {
-        await expect
-          .poll(deployPresence.read, {
-            timeout: DEPLOYMENT_OPERATION_TIMEOUT_MS,
-            intervals: [5_000]
-          })
-          .toBe(true);
-      } catch (error) {
-        throw deployPresence.explain(error);
-      }
     } catch (error) {
       primaryError = error;
+      observer.record("failure", { message: String(error) });
       throw error;
     } finally {
       await runCleanupSteps(
-        [{ label: "clean up the Radius canvas", run: () => canvas.cleanup() }],
+        [
+          ...[...stageRunIds].map((runId) => ({
+            label: `read deployment workflow timing for ${runId}`,
+            run: () => observer.readRunTiming(runId)
+          })),
+          {
+            label: "attach deployment workflow observations",
+            run: () =>
+              testInfo.attach("deploy-workflow-observations.json", {
+                body: observer.serialize(),
+                contentType: "application/json"
+              })
+          },
+          { label: "clean up the Radius canvas", run: () => canvas.cleanup() }
+        ],
         primaryError
       );
     }
@@ -1288,7 +1106,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "environment",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
     let primaryError: unknown;
@@ -1341,7 +1160,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
   test("deletes the deployment while preserving its environment and identity", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(DEPLOYMENT_TEST_TIMEOUT_MS);
+    testInfo.setTimeout(DEPLOYMENT_DELETE_TEST_TIMEOUT_MS);
     const cloud = fixture;
     const appBefore = appRegistration;
     if (!cloud) throw new Error("The cloud fixture was not created.");
@@ -1353,7 +1172,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "deploying",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
     let primaryError: unknown;
@@ -1361,103 +1181,21 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
     try {
       await canvas.goto("deploying");
 
-      const deleteButton = page.locator(
-        `.js-del-dep[data-app="${deployedApplication}"][data-env="${cloud.environmentName}"]`
-      );
-      await expect(deleteButton).toBeVisible({ timeout: DELETE_TIMEOUT_MS });
-      await deleteButton.click();
-      await page
-        .getByRole("button", { name: "I want to delete this deployment" })
-        .click();
-      await page
-        .getByRole("button", { name: /have read and understand/i })
-        .click();
-      await page
-        .locator("#del-confirm-input")
-        .fill(`${deployedApplication}/${cloud.environmentName}`);
-      const runsBefore = await listWorkflowRunIds(
-        ports.commands,
-        cloud.repository,
-        DELETE_DEPLOYMENT_WORKFLOW
-      );
-
-      const deleteResponse = pageOf(page).waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === "/api/delete-deployment" &&
-          response.request().method() === "POST"
-      );
-      untrackedWorkflowDispatch = true;
-      await page.locator("#del-confirm-btn").click();
-      const response = await deleteResponse;
-      const payload = (await response.json()) as unknown;
-      expect(response.ok()).toBe(true);
-      try {
-        const reportedRunId = readOptionalDispatchedWorkflowRunId(
-          payload,
-          cloud.repository
-        );
-        ownedWorkflowRunIds.add(
-          reportedRunId ??
-            (await discoverNewWorkflowRunId(
-              ports.commands,
-              cloud.repository,
-              DELETE_DEPLOYMENT_WORKFLOW,
-              runsBefore
-            ))
-        );
-        untrackedWorkflowDispatch = false;
-      } catch (error) {
-        untrackedWorkflowDispatch = true;
-        throw error;
-      }
-
-      // A `delete-failed` row never disappears, so the wait settles on it
-      // instead of running out the clock, and the failure names the run.
-      let deletion: DeploymentDeletion | undefined;
-      const deletionProgress = createTolerantProbe(async () => {
-        const rows = readDeploymentRows(
-          await page.evaluate(
-            async (path) => {
-              const response = await fetch(path);
-              return (await response.json()) as unknown;
-            },
-            repositoryListingPath(
-              "/api/list-deployments",
-              cloud.repository,
-              true
-            )
-          )
-        );
-        deletion = classifyDeploymentDeletion(
-          classifyDeploymentPresence(
-            rows,
-            deployedApplication,
-            cloud.environmentName
-          )
-        );
-        return isDeploymentDeletionSettled(deletion);
+      await deleteDeploymentThroughCanvas(page, {
+        commands: ports.commands,
+        repository: cloud.repository,
+        application: deployedApplication,
+        environment: cloud.environmentName,
+        runs,
+        buttonTimeoutMs: DELETE_TIMEOUT_MS,
+        timeoutMs: DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS
       });
-      try {
-        await expect
-          .poll(deletionProgress.read, {
-            timeout: DEPLOYMENT_OPERATION_TIMEOUT_MS,
-            intervals: [5_000]
-          })
-          .toBe(true);
-      } catch (error) {
-        throw deletionProgress.explain(error);
-      }
-      requireDeploymentDeleted(
-        deletion,
-        deployedApplication,
-        cloud.environmentName
-      );
 
-      cloud.recordApplicationDeletionSucceeded(
+      await cloud.assertApplicationWorkloadsAbsent(
         deployedApplication,
         deployedNamespace
       );
-      await cloud.assertApplicationWorkloadsAbsent(
+      cloud.recordApplicationDeletionSucceeded(
         deployedApplication,
         deployedNamespace
       );
@@ -1479,7 +1217,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       expect(principalAfter).toBe(servicePrincipalId);
       const appAfter = await cloud.assertAppRegistrationExists();
       const variables = readEnvironmentVariables(
-        await runGh(
+        await runGhJson(
           ports.commands,
           [
             "api",
@@ -1513,7 +1251,11 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         )
       ).toEqual([]);
       await canvas.reload();
-      await expect(deleteButton).toHaveCount(0);
+      await expect(
+        page.locator(
+          `.js-del-dep[data-app="${deployedApplication}"][data-env="${cloud.environmentName}"]`
+        )
+      ).toHaveCount(0);
     } catch (error) {
       primaryError = error;
       throw error;
@@ -1545,131 +1287,26 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "environment",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
+    const observer = workflowObserver();
+    const stageRunIds = new Set<string>();
 
     let primaryError: unknown;
     try {
       await canvas.goto("environment");
 
-      // The row has to come from the product's own `/api/list-environments`.
-      // Posting the delete directly would prove the route works while leaving
-      // an environment the page cannot even see undeleted.
-      const deleteButton = page.locator(
-        `.js-delete-env[data-env="${cloud.environmentName}"]`
-      );
-      await expect(deleteButton).toBeVisible({
-        timeout: DELETE_POSTCONDITION_TIMEOUT_MS
-      });
-      await deleteButton.click();
-
-      await expect(page.locator("#env-confirm-title")).toHaveText(
-        "Delete environment?"
-      );
-      await expect(page.locator("#env-confirm-message")).toContainText(
-        cloud.environmentName
-      );
-
-      const deleteResponse = pageOf(page).waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === DELETE_ENVIRONMENT_PATH &&
-          response.request().method() === "POST"
-      );
-      const runsBefore = await listWorkflowRunIds(
-        ports.commands,
-        cloud.repository,
-        DELETE_ENVIRONMENT_WORKFLOW
-      );
-      untrackedWorkflowDispatch = true;
-      await page.locator("#env-confirm-ok").click();
-      const response = await deleteResponse;
-      const payload = (await response.json()) as unknown;
-      const problems = findDeleteEnvironmentSuccessProblems({
-        status: response.status(),
-        payload,
-        environmentName: cloud.environmentName
-      });
-      expect(
-        problems,
-        describeProblems(
-          problems,
-          "The product refused to delete a free environment:"
-        )
-      ).toEqual([]);
-
-      const operationId = readOperationId(payload);
-      const snapshot = async (): Promise<
-        ReturnType<typeof readOperationSnapshot>
-      > =>
-        readOperationSnapshot(
-          readOperationHttpResponse(
-            await page.evaluate(async (id) => {
-              const operationResponse = await fetch(`/api/operations/${id}`);
-              return {
-                ok: operationResponse.ok,
-                status: operationResponse.status,
-                statusText: operationResponse.statusText,
-                body: await operationResponse.text()
-              };
-            }, operationId)
-          )
-        );
-
-      await expect
-        .poll(async () => (await snapshot()).terminal, {
-          timeout: DELETE_OPERATION_TIMEOUT_MS,
-          intervals: [5_000]
-        })
-        .toBe(true);
-      const finished = await snapshot();
-      try {
-        const runId =
-          finished.state === "succeeded" ?
-            await discoverNewWorkflowRunId(
-              ports.commands,
-              cloud.repository,
-              DELETE_ENVIRONMENT_WORKFLOW,
-              runsBefore
-            )
-          : findNewWorkflowRunId(
-              runsBefore,
-              await listWorkflowRunIds(
-                ports.commands,
-                cloud.repository,
-                DELETE_ENVIRONMENT_WORKFLOW
-              )
-            );
-        if (runId) ownedWorkflowRunIds.add(runId);
-        untrackedWorkflowDispatch = false;
-      } catch (error) {
-        untrackedWorkflowDispatch = true;
-        throw error;
-      }
-      expect(
-        finished.state,
-        `The delete-environment operation ended ${finished.state}: ${finished.error || "no error was reported."}`
-      ).toBe("succeeded");
-
-      // The browser must also observe the terminal operation and complete the
-      // user-visible lifecycle rather than merely accepting the request.
-      await expect(page.locator("#env-confirm-title")).toHaveText(
-        "Environment deleted",
-        { timeout: DELETE_POSTCONDITION_TIMEOUT_MS }
-      );
-      await expect(page.locator("#env-confirm-message")).toContainText(
-        `The environment "${cloud.environmentName}" was deleted.`
-      );
-      const environmentTable = page.locator("#env-table-body");
-      await expect(environmentTable).not.toContainText(
-        "Loading environments…",
-        { timeout: DELETE_POSTCONDITION_TIMEOUT_MS }
-      );
-      await expect(environmentTable).not.toContainText(
-        "Could not load environments."
-      );
-      await expect(deleteButton).toHaveCount(0, {
-        timeout: DELETE_POSTCONDITION_TIMEOUT_MS
+      await deleteEnvironmentThroughCanvas(page, {
+        commands: ports.commands,
+        repository: cloud.repository,
+        environment: cloud.environmentName,
+        runs,
+        stageRunIds,
+        observer,
+        operationTimeoutMs: DELETE_OPERATION_TIMEOUT_MS,
+        postconditionTimeoutMs: DELETE_POSTCONDITION_TIMEOUT_MS
       });
 
       // The proof. GitHub is asked directly, and the fixture refuses to answer
@@ -1693,10 +1330,25 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       });
     } catch (error) {
       primaryError = error;
+      observer.record("failure", { message: String(error) });
       throw error;
     } finally {
       await runCleanupSteps(
-        [{ label: "clean up the Radius canvas", run: () => canvas.cleanup() }],
+        [
+          ...[...stageRunIds].map((runId) => ({
+            label: `read environment-delete workflow timing for ${runId}`,
+            run: () => observer.readRunTiming(runId)
+          })),
+          {
+            label: "attach environment-delete workflow observations",
+            run: () =>
+              testInfo.attach("delete-environment-workflow-observations.json", {
+                body: observer.serialize(),
+                contentType: "application/json"
+              })
+          },
+          { label: "clean up the Radius canvas", run: () => canvas.cleanup() }
+        ],
         primaryError
       );
     }
@@ -1719,7 +1371,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "credentials",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     // An empty configuration directory is a CLI with no sign-in. The profile
     // and the form are completed first, while the CLI is still signed in.
@@ -1822,7 +1475,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         initialPage: "credentials",
         repository: cloud.repository,
         branch: cloud.defaultBranch,
-        workspacePath: cloud.workspacePath
+        workspacePath: cloud.workspacePath,
+        aws: AWS_ON
       });
       let primaryError: unknown;
       try {
@@ -1881,7 +1535,8 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       initialPage: "credentials",
       repository: cloud.repository,
       branch: cloud.defaultBranch,
-      workspacePath: cloud.workspacePath
+      workspacePath: cloud.workspacePath,
+      aws: AWS_ON
     });
     const page = canvas.target;
 
@@ -1932,7 +1587,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         process.env.RADIUS_CLOUD_E2E_RELEASE
       );
       const variables = readEnvironmentVariables(
-        await runGh(
+        await runGhJson(
           ports.commands,
           [
             "api",

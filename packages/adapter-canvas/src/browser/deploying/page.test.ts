@@ -18,7 +18,8 @@ import {
   fakeInputById,
   fakeTree,
   flushPromises,
-  jsonResponse
+  jsonResponse,
+  textResponse
 } from "../../../test/support/browser/fakes.js";
 import type { FakeElement } from "../../../test/support/browser/fakes.js";
 import { NOOP_TEARDOWN } from "../lifecycle.js";
@@ -30,16 +31,25 @@ import {
   ENVIRONMENTS_PATH,
   WORKTREE_SHA
 } from "../repositories.js";
-import { DELETE_CONFLICT_PATH, deleteConflictUrl } from "../force-delete.js";
+import {
+  DELETE_CONFLICT_PATH,
+  FORCED_DELETE_RESULT_PATH,
+  deleteConflictUrl
+} from "../force-delete.js";
 import {
   DELETE_DEPLOYMENT_PATH,
-  DELETE_POLL_LIMIT,
-  DELETE_POLL_MS,
+  DELETE_POLL_MAX_MS,
   DEPLOY_AUTO_HIDE_MS,
   DEPLOY_FAILED_HANDOFF_POLL_LIMIT,
+  AWS_REPAIR_BUTTON_ID,
+  AWS_REPAIR_HELP_ID,
+  AWS_REPAIR_PATH,
+  AWS_REPAIR_STATUS_ID,
   DEPLOY_STATUS_PATH,
   DEPLOY_WORKFLOW_POLL_LIMIT,
   DEPLOY_WORKFLOW_POLL_MS,
+  IN_FLIGHT_LIST_REFRESH_MS,
+  IN_FLIGHT_LIST_SLOW_REFRESH_MS,
   LIST_DEPLOYMENTS_PATH,
   RESUME_POLL_LIMIT,
   RESUME_POLL_MS,
@@ -53,6 +63,21 @@ import {
 } from "./page.js";
 
 const HOSTILE = '<img src=x onerror="alert(1)">';
+const deleteLogin = "fixture-user";
+const deleteRun = {
+  deploymentId: "42",
+  runAttempt: 1,
+  provider: "azure",
+  runUrl: "https://github.com/octo/app/actions/runs/42"
+};
+const deleteApproval = { ...deleteRun, deleteLogin };
+const ABANDON_DIALOG_IDS = {
+  modal: "deploy-abandon-modal",
+  body: "deploy-abandon-body",
+  app: "deploy-abandon-app",
+  environment: "deploy-abandon-env",
+  close: "deploy-abandon-close"
+};
 
 interface FixtureOptions {
   repo?: string;
@@ -66,11 +91,22 @@ interface FixtureOptions {
   // withProgressModal says.
   withProgressModalElement?: boolean;
   withDeleteDialog?: boolean;
+  withCleanupDialog?: boolean;
   withForceConfirm?: boolean;
   appPayload?: unknown;
   envPayload?: unknown;
   branchPayload?: unknown;
   deploymentsPayload?: unknown;
+}
+
+function knownDeployment(app: string, environment: string, status: string) {
+  return {
+    app,
+    environment,
+    status,
+    ...deleteRun,
+    identity: { state: "known", application: app }
+  };
 }
 
 function fixture(options: FixtureOptions = {}) {
@@ -82,6 +118,7 @@ function fixture(options: FixtureOptions = {}) {
     withProgressModal = true,
     withProgressModalElement = withProgressModal,
     withDeleteDialog = true,
+    withCleanupDialog = true,
     withForceConfirm = true,
     appPayload = { applications: [{ name: "app" }] },
     envPayload = {
@@ -159,6 +196,12 @@ function fixture(options: FixtureOptions = {}) {
   if (withDeleteDialog) {
     elements.push(deleteModal, deleteBody, deleteApp, deleteEnv, deleteClose);
   }
+  const cleanupBody = createFakeElement(ABANDON_DIALOG_IDS.body);
+  for (const id of Object.values(ABANDON_DIALOG_IDS))
+    if (withCleanupDialog)
+      elements.push(
+        id === ABANDON_DIALOG_IDS.body ? cleanupBody : createFakeElement(id)
+      );
 
   // The lighter shared confirmation the page renders for the forced delete.
   const confirmElements: Record<string, FakeElement> = {};
@@ -180,13 +223,17 @@ function fixture(options: FixtureOptions = {}) {
     () => jsonResponse(envPayload)
   );
   browser.net.handle(BRANCHES_PATH, () => jsonResponse(branchPayload));
+  const listing =
+    deploymentsPayload && typeof deploymentsPayload === "object" ?
+      { deleteLogin, ...deploymentsPayload }
+    : deploymentsPayload;
   browser.net.handle(
     `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(repo)}`,
-    () => jsonResponse(deploymentsPayload)
+    () => jsonResponse(listing)
   );
   browser.net.handle(
     `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(repo)}&fresh=1`,
-    () => jsonResponse(deploymentsPayload)
+    () => jsonResponse(listing)
   );
 
   return {
@@ -216,7 +263,8 @@ function fixture(options: FixtureOptions = {}) {
     deleteBody,
     deleteApp,
     deleteEnv,
-    deleteClose
+    deleteClose,
+    cleanupBody
   };
 }
 
@@ -274,6 +322,281 @@ async function confirmDeleteDialog(
 }
 
 describe("initializeDeployingPage guards and lifecycle", () => {
+  it.each(["missing", "in-progress", "disabled"])(
+    "refuses stale cleanup controls when current evidence is %s",
+    async (state) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments:
+            state === "missing" ?
+              []
+            : [
+                {
+                  app: "",
+                  environment: "dev",
+                  status: state === "in-progress" ? "pending" : "failed",
+                  recovery: {
+                    runId: 42,
+                    runAttempt: 1,
+                    revision: "a".repeat(64),
+                    confirmation: "octo/app/run-42@1/dev",
+                    canMarkCleanupComplete: state !== "disabled"
+                  }
+                }
+              ]
+        }
+      });
+      const button = createFakeInput("stale-cleanup");
+      button.setAttribute("data-env", "dev");
+      page.browser.document.addSelectorAll(".js-cleanup-dep", [button]);
+      const stop = init(page);
+      await flushPromises();
+      button.dispatch("click");
+      expect(page.cleanupBody.children).toEqual([]);
+      expect(
+        page.browser.net.calls.some(
+          (call) => call.url === "/api/abandon-deployment"
+        )
+      ).toBe(false);
+      stop();
+    }
+  );
+  it("initializes and tears down without optional cleanup markup", async () => {
+    const page = fixture({ withCleanupDialog: false });
+    const stop = init(page);
+    await flushPromises();
+    expect(page.deployBtn.disabled).toBe(false);
+    stop();
+  });
+  it.each([
+    "error",
+    "network",
+    "non-error",
+    "detached",
+    "detached-success"
+  ] as const)(
+    "keeps confirmation disabled during preparation and after %s",
+    async (outcome) => {
+      const selected = {
+        environment: "dev",
+        app: "",
+        status: "failed",
+        deploymentId: "7",
+        runUrl: "https://github.com/octo/app/actions/runs/42",
+        cleanupSelection: {
+          runId: 42,
+          runAttempt: 1,
+          deploymentId: "7",
+          runUrl: "https://github.com/octo/app/actions/runs/42"
+        }
+      };
+      const page = fixture({ deploymentsPayload: { deployments: [selected] } });
+      const pending = createDeferred<HttpResponse>();
+      page.browser.net.handle(
+        "/api/deployment-cleanup-details",
+        () => pending.promise
+      );
+      const button = createFakeInput("cleanup-details");
+      button.setAttribute("data-env", "dev");
+      page.browser.document.addSelectorAll(".js-cleanup-dep", [button]);
+      const stop = init(page);
+      await flushPromises();
+      button.dispatch("click");
+      button.dispatch("click");
+      expect(button.getAttribute("aria-busy")).toBe("true");
+      expect(page.cleanupBody.children).toEqual([]);
+      expect(
+        page.browser.net.calls.filter(
+          (call) => call.url === "/api/deployment-cleanup-details"
+        )
+      ).toHaveLength(1);
+      if (outcome.startsWith("detached")) stop();
+      if (outcome === "detached-success")
+        pending.resolve(
+          jsonResponse({ deployment: selected, prepared: false })
+        );
+      else if (outcome === "network") pending.reject(new Error("offline"));
+      else if (outcome === "non-error") pending.reject("offline");
+      else pending.resolve(jsonResponse({ error: "Run changed" }, false, 409));
+      await flushPromises();
+      expect(page.cleanupBody.children).toEqual([]);
+      expect(inlineMessage(page.inlineStatus)).toBe(
+        outcome.startsWith("detached") ? "Loading cleanup details…"
+        : outcome === "error" ? "Run changed"
+        : outcome === "network" ? "offline"
+        : "Cleanup details could not load."
+      );
+      stop();
+    }
+  );
+  it.each([false, true])(
+    "discovers unresolved history without enabling confirmation; absent: %s",
+    async (absent) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [],
+          environmentDiagnostics: [
+            {
+              environment: "dev",
+              message: "Only the first 100 records were checked."
+            }
+          ]
+        }
+      });
+      const button = createFakeInput("cleanup-details");
+      button.setAttribute("data-env", "dev");
+      page.browser.document.addSelectorAll(".js-cleanup-dep", [button]);
+      page.browser.net.handle("/api/deployment-cleanup-details", () =>
+        jsonResponse({
+          prepared: false,
+          selection:
+            absent ? undefined : (
+              {
+                runId: 42,
+                runAttempt: 1,
+                deploymentId: "7",
+                runUrl: "https://github.com/octo/app/actions/runs/42"
+              }
+            ),
+          deployment:
+            absent ? null : (
+              {
+                environment: "dev",
+                status: "failed",
+                app: "",
+                deploymentId: "7",
+                runUrl: "https://github.com/octo/app/actions/runs/42"
+              }
+            )
+        })
+      );
+      const stop = init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain("History not verified");
+      expect(page.deployBtn.disabled).toBe(true);
+      page.browser.document.activeElement = button;
+      button.dispatch("click");
+      await flushPromises();
+      expect(page.cleanupBody.children).toEqual([]);
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        absent ? "No deployment remains tracked" : "for the displayed run"
+      );
+      expect(absent ? page.deployBtn.focusCount : button.focusCount).toBe(1);
+      stop();
+    }
+  );
+  it.each([
+    "success",
+    "refusal",
+    "refusal-empty",
+    "network",
+    "known",
+    "detached",
+    "detached-error"
+  ] as const)(
+    "requires exact-run cleanup confirmation and surfaces %s without dispatching Delete",
+    async (result) => {
+      const success = result === "success" || result === "known";
+      const pending = createDeferred<HttpResponse>();
+      const selection = {
+        runId: 42,
+        runAttempt: 1,
+        deploymentId: "7",
+        runUrl: "https://github.com/octo/app/actions/runs/42"
+      };
+      const recovery = {
+        runId: 42,
+        runAttempt: 1,
+        revision: "a".repeat(64),
+        confirmation: "octo/app/run-42@1/dev",
+        canMarkCleanupComplete: true
+      };
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              app: result === "known" ? "app" : "",
+              environment: "dev",
+              status: "failed",
+              deploymentId: "7",
+              runUrl: "https://github.com/octo/app/actions/runs/42",
+              identity:
+                result === "known" ?
+                  { state: "known", application: "app" }
+                : { state: "unavailable", reason: "Artifacts expired" },
+              cleanupSelection: selection
+            }
+          ]
+        }
+      });
+      const button = createFakeInput("cleanup");
+      button.className = "js-cleanup-dep";
+      button.setAttribute("data-env", "dev");
+      page.browser.document.addSelectorAll(".js-cleanup-dep", [button]);
+      page.browser.net.handle("/api/abandon-deployment", () => {
+        if (result === "network") throw new Error("offline");
+        if (result.startsWith("detached")) return pending.promise;
+        return jsonResponse(
+          success ? { outcome: "abandoned" }
+          : result === "refusal-empty" ? {}
+          : { error: "Run changed" },
+          success,
+          success ? 200 : 409
+        );
+      });
+      page.browser.net.handle("/api/deployment-cleanup-details", () =>
+        jsonResponse({
+          prepared: true,
+          selection,
+          deployment: {
+            app: result === "known" ? "app" : "",
+            environment: "dev",
+            status: "failed",
+            deploymentId: "7",
+            runUrl: "https://github.com/octo/app/actions/runs/42",
+            identity:
+              result === "known" ?
+                { state: "known", application: "app" }
+              : { state: "unavailable", reason: "Artifacts expired" },
+            recovery
+          }
+        })
+      );
+      const stop = init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain("Load cleanup details");
+      button.dispatch("click");
+      const body = page.cleanupBody;
+      await confirmDeleteDialog(
+        body,
+        result === "known" ? "app" : "octo/app/run-42@1",
+        "dev"
+      );
+      if (result.startsWith("detached")) {
+        stop();
+        if (result === "detached-error")
+          pending.reject(new Error("late failure"));
+        else pending.resolve(jsonResponse({ outcome: "abandoned" }));
+        await flushPromises();
+        expect(inlineMessage(page.inlineStatus)).toBe(
+          "Cleanup details verified. Confirm external cleanup for this run."
+        );
+        return;
+      }
+      await flushPromises();
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        success ? "Canvas did not verify or perform cleanup"
+        : result === "refusal" ? "Run changed"
+        : "Could not record cleanup"
+      );
+      expect(
+        page.browser.net.calls.some(
+          (call) => call.url === DELETE_DEPLOYMENT_PATH
+        )
+      ).toBe(false);
+      stop();
+    }
+  );
   it("returns NOOP_TEARDOWN when any required element is missing", () => {
     const required = [
       "deploy-now-btn",
@@ -659,6 +982,69 @@ describe("deploy button state", () => {
 });
 
 describe("deployments table", () => {
+  it.each([true, false])(
+    "does not offer healthy known deployments for cleanup: known %s",
+    async (known) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              app: known ? "app" : "",
+              environment: "dev",
+              status: "success",
+              deploymentId: "7",
+              runUrl: "https://github.com/octo/app/actions/runs/42",
+              identity:
+                known ?
+                  { state: "known", application: "app" }
+                : { state: "unavailable", reason: "Artifact expired" },
+              cleanupSelection: {
+                runId: 42,
+                runAttempt: 1,
+                deploymentId: "7",
+                runUrl: "https://github.com/octo/app/actions/runs/42"
+              }
+            }
+          ]
+        }
+      });
+      const stop = init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML.includes("js-cleanup-dep")).toBe(!known);
+      stop();
+    }
+  );
+
+  it.each([
+    undefined,
+    { state: "unavailable", reason: "Identity artifact expired." }
+  ])(
+    "keeps unavailable rows visible without enabling graph or destructive actions %j",
+    async (identity) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              app: "",
+              environment: "dev",
+              status: "success",
+              runUrl: "https://github.com/octo/app/actions/runs/8",
+              identity
+            }
+          ]
+        }
+      });
+      init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain(
+        "Application identity unavailable"
+      );
+      expect(page.tableBody.innerHTML).toContain("View Run");
+      expect(page.tableBody.innerHTML).not.toContain("Monitor Graph");
+      expect(page.tableBody.innerHTML).toContain('js-del-dep" disabled');
+    }
+  );
+
   it("shows a placeholder row when there is no repository", async () => {
     const page = fixture({ repo: "" });
     initializeDeployingPage(page.browser.context, {
@@ -683,9 +1069,10 @@ describe("deployments table", () => {
         deployments: [
           {
             app: HOSTILE,
+            identity: { state: "known", application: HOSTILE },
             environment: HOSTILE,
             status: "success",
-            runUrl: "https://example.test/run/1"
+            runUrl: "https://github.com/octo/app/actions/runs/1"
           }
         ]
       }
@@ -697,7 +1084,9 @@ describe("deployments table", () => {
     expect(page.tableBody.innerHTML).toContain("<td>Success</td>");
     expect(page.tableBody.innerHTML).not.toContain("rad-dot");
     expect(page.tableBody.innerHTML).toContain("View Run");
-    expect(page.tableBody.innerHTML).toContain("https://example.test/run/1");
+    expect(page.tableBody.innerHTML).toContain(
+      "https://github.com/octo/app/actions/runs/1"
+    );
   });
 
   it("renders an em dash cell when there is no run URL", async () => {
@@ -715,8 +1104,8 @@ describe("deployments table", () => {
     const page = fixture({
       deploymentsPayload: {
         deployments: [
-          { app: "app", environment: "dev", status: "failed" },
-          { app: "app2", environment: "dev2", status: "pending" }
+          knownDeployment("app", "dev", "failed"),
+          knownDeployment("app2", "dev2", "pending")
         ]
       }
     });
@@ -786,13 +1175,13 @@ describe("deployments table", () => {
 
     second.resolve(
       jsonResponse({
-        deployments: [{ app: "current", environment: "dev", status: "success" }]
+        deployments: [knownDeployment("current", "dev", "success")]
       })
     );
     await flushPromises();
     first.resolve(
       jsonResponse({
-        deployments: [{ app: "stale", environment: "dev", status: "success" }]
+        deployments: [knownDeployment("stale", "dev", "success")]
       })
     );
     await flushPromises();
@@ -813,7 +1202,7 @@ describe("delete flow", () => {
   async function readyWithRow(app = "app", environment = "dev") {
     const page = fixture({
       deploymentsPayload: {
-        deployments: [{ app, environment, status: "success" }]
+        deployments: [knownDeployment(app, environment, "success")]
       }
     });
     const button = deployRowButton(app, environment);
@@ -829,7 +1218,7 @@ describe("delete flow", () => {
     const bare = fixture({
       withDeleteDialog: false,
       deploymentsPayload: {
-        deployments: [{ app: "app", environment: "dev", status: "success" }]
+        deployments: [knownDeployment("app", "dev", "success")]
       }
     });
     const bareButton = deployRowButton("app", "dev");
@@ -849,6 +1238,97 @@ describe("delete flow", () => {
     expect(page.deleteModal.style.display).toBe("flex");
     expect(page.deleteApp.textContent).toBe("app");
     expect(page.deleteEnv.textContent).toBe("dev");
+  });
+
+  it.each([
+    ["deployment ID", { deploymentId: "" }, deleteLogin],
+    ["run URL", { runUrl: "" }, deleteLogin],
+    ["provider", { provider: "" }, deleteLogin],
+    ["GitHub account", {}, ""]
+  ] as const)(
+    "does not ask for confirmation without a verifiable %s",
+    async (_label, overrides, login) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deleteLogin: login,
+          deployments: [
+            { ...knownDeployment("app", "dev", "success"), ...overrides }
+          ]
+        }
+      });
+      const button = deployRowButton("app", "dev");
+      page.browser.document.addSelectorAll(".js-del-dep", [button]);
+      init(page);
+      await flushPromises();
+      button.dispatch("click");
+      expect(page.deleteModal.style.display).not.toBe("flex");
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        "could not be verified"
+      );
+    }
+  );
+
+  it.each([
+    [
+      "deployment and run",
+      {
+        deploymentId: "new",
+        runUrl: "https://github.com/octo/app/actions/runs/43"
+      }
+    ],
+    ["provider alone", { provider: "aws" }]
+  ])(
+    "refuses confirmation when the %s changes during confirmation",
+    async (_label, change) => {
+      const displayed = {
+        ...knownDeployment("app", "dev", "success"),
+        deploymentId: "old",
+        runUrl: "https://github.com/octo/app/actions/runs/42"
+      };
+      const page = fixture({
+        deploymentsPayload: { deployments: [displayed] }
+      });
+      const button = deployRowButton("app", "dev");
+      page.browser.document.addSelectorAll(".js-del-dep", [button]);
+      init(page);
+      await flushPromises();
+      button.dispatch("click");
+      await flushPromises();
+      Object.assign(displayed, change);
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      await confirmDeleteDialog(page.deleteBody, "app", "dev");
+      await flushPromises();
+      expect(
+        page.browser.net.calls.some(({ url }) => url === DELETE_DEPLOYMENT_PATH)
+      ).toBe(false);
+      expect(inlineMessage(page.inlineStatus)).toContain("changed");
+    }
+  );
+
+  it("refuses confirmation if row identity becomes unavailable while the dialog is open", async () => {
+    const { page, button } = await readyWithRow();
+    button.dispatch("click");
+    await flushPromises();
+    page.browser.net.handle(
+      `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}`,
+      () =>
+        jsonResponse({
+          deployments: [{ app: "", environment: "dev", status: "success" }]
+        })
+    );
+    page.backBtn.dispatch("click");
+    await flushPromises();
+    await confirmDeleteDialog(page.deleteBody, "app", "dev");
+    await flushPromises();
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "Application identity is unavailable"
+    );
+    expect(
+      page.browser.net.calls.some(
+        (request) => request.url === DELETE_DEPLOYMENT_PATH
+      )
+    ).toBe(false);
   });
 
   describe("deletion inventory on the deployments list", () => {
@@ -936,9 +1416,7 @@ describe("delete flow", () => {
     it("names the resources on the delete-failed conflict path", async () => {
       const page = fixture({
         deploymentsPayload: {
-          deployments: [
-            { app: "app", environment: "dev", status: "delete-failed" }
-          ]
+          deployments: [knownDeployment("app", "dev", "delete-failed")]
         }
       });
       const button = deployRowButton("app", "dev");
@@ -959,7 +1437,8 @@ describe("delete flow", () => {
         deleteConflictUrl({
           repo: page.repo,
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...deleteApproval
         }),
         () => jsonResponse({ conflict: false })
       );
@@ -1045,7 +1524,8 @@ describe("delete flow", () => {
       force: false,
       repo: "octo/app",
       environment: "dev",
-      application: "app"
+      application: "app",
+      ...deleteApproval
     });
     expect(inlineMessage(page.inlineStatus)).toContain("started");
 
@@ -1053,7 +1533,7 @@ describe("delete flow", () => {
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
       () => jsonResponse({ deployments: [] })
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     await flushPromises();
     expect(inlineMessage(page.inlineStatus)).toContain("successfully deleted");
   });
@@ -1097,7 +1577,7 @@ describe("delete flow", () => {
         `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
         () => jsonResponse({ deployments: [] })
       );
-      page.browser.clock.tick(DELETE_POLL_MS);
+      page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
       await flushPromises();
       const done = inlineMessage(page.inlineStatus);
       expect(done).toContain("successfully deleted");
@@ -1126,7 +1606,7 @@ describe("delete flow", () => {
     async function readyWithFailedRow(app = "app", environment = "dev") {
       const page = fixture({
         deploymentsPayload: {
-          deployments: [{ app, environment, status: "delete-failed" }]
+          deployments: [knownDeployment(app, environment, "delete-failed")]
         }
       });
       const button = deployRowButton(app, environment);
@@ -1145,7 +1625,8 @@ describe("delete flow", () => {
         deleteConflictUrl({
           repo: page.repo,
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...deleteApproval
         }),
         () => {
           asked.push("probe");
@@ -1194,7 +1675,8 @@ describe("delete flow", () => {
         force: true,
         repo: "octo/app",
         environment: "dev",
-        application: "app"
+        application: "app",
+        ...deleteApproval
       });
       expect(inlineMessage(page.inlineStatus)).toContain("Force deleting");
 
@@ -1202,11 +1684,158 @@ describe("delete flow", () => {
         `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
         () => jsonResponse({ deployments: [] })
       );
-      page.browser.clock.tick(DELETE_POLL_MS);
+      page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
       await flushPromises();
       const done = inlineMessage(page.inlineStatus);
       expect(done).toContain("successfully deleted");
-      expect(done).toContain("orphaned external resources");
+      expect(done).toContain("may remain in your cloud provider");
+    });
+
+    describe("when Radius can't inventory a failed recipe deployment", () => {
+      const deployment =
+        "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+      const forcedRun = "https://github.com/octo/app/actions/runs/77";
+      const resultUrl = `${FORCED_DELETE_RESULT_PATH}?repo=octo%2Fapp&application=app&runUrl=${encodeURIComponent(forcedRun)}&deleteLogin=${deleteLogin}`;
+
+      async function forceThroughInventoryConflict() {
+        const ready = await readyWithFailedRow();
+        const { page, button } = ready;
+        handleConflict(page, {
+          conflict: true,
+          resourceState: "",
+          cleanupInventoryUnavailable: true,
+          unrecoverableDeployments: [deployment, HOSTILE],
+          forced: false,
+          detail: ""
+        });
+        page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+          jsonResponse({ success: true, runUrl: forcedRun, forced: true })
+        );
+        button.dispatch("click");
+        await flushPromises();
+        return ready;
+      }
+
+      async function finishDelete(
+        page: Awaited<ReturnType<typeof readyWithFailedRow>>["page"]
+      ) {
+        page.browser.net.handle(
+          `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
+          () => jsonResponse({ deployments: [], deleteLogin })
+        );
+        page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
+        await flushPromises();
+      }
+
+      it("names the deployments in the force question as plain text", async () => {
+        const { page } = await forceThroughInventoryConflict();
+
+        expect(page.confirm["env-confirm-message"].textContent).toContain(
+          "Radius can't confirm which resources a failed recipe deployment created"
+        );
+        expect(page.confirm["env-confirm-usage-label"].textContent).toBe(
+          "Radius can't confirm what these recipe deployments created:"
+        );
+        const items = page.confirm["env-confirm-usage-list"].children;
+        expect(items.map((item) => item.textContent)).toEqual([
+          deployment,
+          HOSTILE
+        ]);
+        expect(items.every((item) => item.innerHTML === "")).toBe(true);
+      });
+
+      it("lists the deployments the forced delete skipped once it finishes", async () => {
+        const { page } = await forceThroughInventoryConflict();
+        page.browser.net.handle(resultUrl, () =>
+          jsonResponse({
+            read: true,
+            skippedDeployments: [deployment, HOSTILE],
+            skippedListIncomplete: false
+          })
+        );
+        page.confirm["env-confirm-ok"].dispatch("click");
+        await flushPromises();
+
+        await finishDelete(page);
+        const done = inlineMessage(page.inlineStatus);
+        expect(done).toContain("successfully deleted");
+        expect(done).toContain(
+          `Radius skipped, or may have skipped, cleanup for these failed recipe deployments, so resources they created may remain: ${deployment}, &lt;img`
+        );
+        expect(done).not.toContain(HOSTILE);
+        expect(done).toContain(`href="${forcedRun}"`);
+      });
+
+      it.each(["a newer message", "a dismissal"])(
+        "keeps %s when the skipped list arrives late",
+        async (replacement) => {
+          const { page, button } = await forceThroughInventoryConflict();
+          let answer: (response: HttpResponse) => void = () => {};
+          page.browser.net.handle(
+            resultUrl,
+            () =>
+              new Promise<HttpResponse>((resolve) => {
+                answer = resolve;
+              })
+          );
+          page.confirm["env-confirm-ok"].dispatch("click");
+          await flushPromises();
+          await finishDelete(page);
+          expect(inlineMessage(page.inlineStatus)).toContain(
+            "Checking which recipe deployments Radius skipped"
+          );
+
+          if (replacement === "a dismissal") {
+            page.inlineStatus.children
+              .find((child) => child.className === "rad-inline__close")
+              ?.dispatch("click");
+          } else {
+            // The deleted row is gone, so deleting it again reports an error.
+            button.dispatch("click");
+            await flushPromises();
+            expect(inlineMessage(page.inlineStatus)).toContain(
+              "could not be verified"
+            );
+          }
+          const display = page.inlineStatus.style.display;
+          const newer = inlineMessage(page.inlineStatus);
+
+          answer(
+            jsonResponse({
+              read: true,
+              skippedDeployments: [deployment],
+              skippedListIncomplete: false
+            })
+          );
+          await flushPromises();
+          expect(inlineMessage(page.inlineStatus)).toBe(newer);
+          expect(page.inlineStatus.style.display).toBe(display);
+        }
+      );
+    });
+
+    it("shows an unconfirmed delete warning without starting deletion polling", async () => {
+      const { page, button, teardown } = await readyWithFailedRow();
+      handleConflict(page, { conflict: true, resourceState: "Updating" });
+      const error =
+        "The delete may have started. Check the repository's Actions page.";
+      page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+        jsonResponse({ dispatch: "unconfirmed", error }, false, 504)
+      );
+      try {
+        button.dispatch("click");
+        await flushPromises();
+        page.confirm["env-confirm-ok"].dispatch("click");
+        await flushPromises();
+        expect(inlineMessage(page.inlineStatus)).toContain(error);
+        const requestCount = page.browser.net.calls.length;
+        page.browser.clock.tick(DELETE_POLL_MAX_MS);
+        await flushPromises();
+        expect(page.browser.net.calls).toHaveLength(requestCount);
+        expect(inlineMessage(page.inlineStatus)).toContain(error);
+      } finally {
+        teardown();
+      }
     });
 
     // The probe is a server-side artifact download, so the click has to say
@@ -1223,7 +1852,8 @@ describe("delete flow", () => {
         deleteConflictUrl({
           repo: page.repo,
           environment: "dev",
-          application: "app"
+          application: "app",
+          ...deleteApproval
         }),
         () => {
           probes++;
@@ -1302,9 +1932,7 @@ describe("delete flow", () => {
       const page = fixture({
         withForceConfirm: false,
         deploymentsPayload: {
-          deployments: [
-            { app: "app", environment: "dev", status: "delete-failed" }
-          ]
+          deployments: [knownDeployment("app", "dev", "delete-failed")]
         }
       });
       const button = deployRowButton("app", "dev");
@@ -1351,7 +1979,8 @@ describe("delete flow", () => {
         force: false,
         repo: "octo/app",
         environment: "dev",
-        application: "app"
+        application: "app",
+        ...deleteApproval
       });
     });
 
@@ -1413,7 +2042,7 @@ describe("delete flow", () => {
   it("fails closed and never dispatches when the application identity is missing", async () => {
     const page = fixture({
       deploymentsPayload: {
-        deployments: [{ app: "app", environment: "dev", status: "success" }]
+        deployments: [knownDeployment("app", "dev", "success")]
       }
     });
     const button = createFakeInput("row-no-app");
@@ -1427,15 +2056,15 @@ describe("delete flow", () => {
       return jsonResponse({ ok: true });
     });
     button.dispatch("click");
-    await confirmDeleteDialog(page.deleteBody, "", "dev");
     await flushPromises();
+    expect(page.deleteModal.style.display).not.toBe("flex");
     expect(dispatched).toBe(false);
   });
 
   it("fails closed and never dispatches when the environment identity is missing", async () => {
     const page = fixture({
       deploymentsPayload: {
-        deployments: [{ app: "app", environment: "dev", status: "success" }]
+        deployments: [knownDeployment("app", "dev", "success")]
       }
     });
     const button = createFakeInput("row-no-env");
@@ -1449,8 +2078,8 @@ describe("delete flow", () => {
       return jsonResponse({ ok: true });
     });
     button.dispatch("click");
-    await confirmDeleteDialog(page.deleteBody, "app", "");
     await flushPromises();
+    expect(page.deleteModal.style.display).not.toBe("flex");
     expect(dispatched).toBe(false);
   });
 
@@ -1491,41 +2120,76 @@ describe("delete flow", () => {
     );
   });
 
-  it("keeps polling on a malformed or error poll response instead of concluding success", async () => {
-    const { page, button } = await readyWithRow("app", "dev");
+  it.each([
+    { deployments: [], error: "still busy" },
+    { deployments: [{ app: "app", status: "success" }] },
+    { deployments: [null] }
+  ])(
+    "keeps polling on malformed or failed evidence %j instead of concluding success",
+    async (payload) => {
+      const { page, button } = await readyWithRow("app", "dev");
+      page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+        jsonResponse({ ok: true })
+      );
+      button.dispatch("click");
+      await confirmDeleteDialog(page.deleteBody, "app", "dev");
+      await flushPromises();
+
+      let pollCount = 0;
+      page.browser.net.handle(
+        `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
+        () => {
+          pollCount++;
+          return pollCount === 1 ?
+              jsonResponse(payload)
+            : jsonResponse({
+                deployments: [
+                  { app: "app", environment: "dev", status: "success" }
+                ]
+              });
+        }
+      );
+      page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
+      await flushPromises();
+      expect(inlineMessage(page.inlineStatus)).not.toContain(
+        "successfully deleted"
+      );
+
+      page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain("Deleting");
+    }
+  );
+
+  it("ignores a delete-completion response that arrives after teardown", async () => {
+    const { page, button, teardown } = await readyWithRow("app", "dev");
     page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
       jsonResponse({ ok: true })
     );
     button.dispatch("click");
     await confirmDeleteDialog(page.deleteBody, "app", "dev");
     await flushPromises();
-
-    let pollCount = 0;
+    const pending = createDeferred<HttpResponse>();
     page.browser.net.handle(
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
-      () => {
-        pollCount++;
-        return pollCount === 1 ?
-            jsonResponse({ deployments: [], error: "still busy" })
-          : jsonResponse({
-              deployments: [
-                { app: "app", environment: "dev", status: "success" }
-              ]
-            });
-      }
+      () => pending.promise
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
+    await flushPromises();
+    teardown();
+    pending.resolve(jsonResponse({ deployments: [] }));
     await flushPromises();
     expect(inlineMessage(page.inlineStatus)).not.toContain(
       "successfully deleted"
     );
-
-    page.browser.clock.tick(DELETE_POLL_MS);
-    await flushPromises();
-    expect(page.tableBody.innerHTML).toContain("Deleting");
   });
 
-  it("keeps polling while the deployment is still present", async () => {
+  it.each([
+    { app: "app", environment: "dev", deleted: false },
+    { app: "", environment: "dev", deleted: false },
+    { app: "replacement", environment: "dev", deleted: false },
+    { app: "app", environment: "other", deleted: true }
+  ])("checks environment presence after delete: %j", async (row) => {
     const { page, button } = await readyWithRow("app", "dev");
     page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
       jsonResponse({ ok: true })
@@ -1538,15 +2202,20 @@ describe("delete flow", () => {
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
       () =>
         jsonResponse({
-          deployments: [{ app: "app", environment: "dev", status: "success" }]
+          deployments: [
+            {
+              ...knownDeployment(row.app, row.environment, "success"),
+              runUrl: ""
+            }
+          ]
         })
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     await flushPromises();
-    expect(page.tableBody.innerHTML).toContain("Deleting");
-    expect(inlineMessage(page.inlineStatus)).not.toContain(
-      "successfully deleted"
-    );
+    expect(
+      inlineMessage(page.inlineStatus).includes("successfully deleted")
+    ).toBe(row.deleted);
+    if (!row.deleted) expect(page.tableBody.innerHTML).toContain("Deleting");
   });
 
   it("recovers on a poll network failure by retrying", async () => {
@@ -1568,14 +2237,14 @@ describe("delete flow", () => {
           : jsonResponse({ deployments: [] });
       }
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     await flushPromises();
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     await flushPromises();
     expect(inlineMessage(page.inlineStatus)).toContain("successfully deleted");
   });
 
-  it("gives up after the poll cap and reverts the optimistic status", async () => {
+  it("gives up 30 minutes after dispatch and reverts the optimistic status", async () => {
     const { page, button } = await readyWithRow("app", "dev");
     page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
       jsonResponse({ ok: true })
@@ -1584,18 +2253,35 @@ describe("delete flow", () => {
     await confirmDeleteDialog(page.deleteBody, "app", "dev");
     await flushPromises();
 
+    let polls = 0;
     page.browser.net.handle(
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
-      () =>
-        jsonResponse({
-          deployments: [{ app: "app", environment: "dev", status: "success" }]
-        })
+      () => {
+        polls++;
+        return jsonResponse({
+          deployments: [
+            { ...knownDeployment("app", "dev", "success"), runUrl: "" }
+          ]
+        });
+      }
     );
-    for (let tick = 0; tick <= DELETE_POLL_LIMIT + 1; tick++) {
-      page.browser.clock.tick(DELETE_POLL_MS);
+    for (
+      let elapsed = 0;
+      elapsed < DELETE_POLL_MAX_MS - IN_FLIGHT_LIST_SLOW_REFRESH_MS;
+      elapsed += IN_FLIGHT_LIST_REFRESH_MS
+    ) {
+      page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
+      await flushPromises();
+    }
+    expect(page.browser.clock.pending).toBeGreaterThan(0);
+    expect(page.tableBody.innerHTML).toContain("Deleting");
+    for (let tick = 0; tick < 3; tick++) {
+      page.browser.clock.tick(IN_FLIGHT_LIST_SLOW_REFRESH_MS);
       await flushPromises();
     }
     expect(page.browser.clock.pending).toBe(0);
+    expect(page.tableBody.innerHTML).not.toContain("Deleting");
+    expect(polls).toBeLessThanOrEqual(8 + 28 + 1);
   });
 
   it("ignores a delete dispatch success that resolves after teardown", async () => {
@@ -1636,7 +2322,7 @@ describe("delete flow", () => {
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
       () => pollDef.promise
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     teardown();
     pollDef.resolve(jsonResponse({ deployments: [] }));
     await flushPromises();
@@ -1657,7 +2343,7 @@ describe("delete flow", () => {
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
       () => pollDef.promise
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     teardown();
     pollDef.reject(new Error("offline"));
     await flushPromises();
@@ -1807,8 +2493,7 @@ describe("deploy flow", () => {
       environment: "dev",
       provider: "azure",
       targetRepo: "octo/app",
-      branch: "feature",
-      appFile: ".radius/app.bicep"
+      branch: "feature"
     });
     expect(inlineMessage(page.inlineStatus)).toBe("");
     page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
@@ -2026,9 +2711,12 @@ describe("deploy flow", () => {
     page.deployBtn.dispatch("click");
     await flushPromises();
     const before = freshCalls;
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
-    await flushPromises();
-    expect(freshCalls).toBeGreaterThan(before);
+    for (let elapsed = 0; elapsed < IN_FLIGHT_LIST_REFRESH_MS;) {
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      elapsed += DEPLOY_WORKFLOW_POLL_MS;
+      await flushPromises();
+    }
+    expect(freshCalls).toBe(before + 1);
 
     page.browser.net.handle(
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
@@ -2037,7 +2725,7 @@ describe("deploy flow", () => {
           deployments: [{ app: "app", environment: "dev", status: "pending" }]
         })
     );
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     await flushPromises();
     const seen = freshCalls;
     page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
@@ -2170,6 +2858,33 @@ describe("deploy flow", () => {
     expect(fakeText(page.pushActionHost)).toContain("Run with Copilot");
   });
 
+  it("removes a previously mounted push action when a later status cannot authorize it", async () => {
+    const page = fixture();
+    init(page);
+    await flushPromises();
+    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+    let branch = "feature";
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        status: "failed",
+        errorKind: "branch-not-pushed",
+        errorBranch: branch,
+        handoff: { pending: true, state: "pending" }
+      })
+    );
+    page.deployBtn.dispatch("click");
+    await flushPromises();
+    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+    await flushPromises();
+    expect(fakeText(page.pushActionHost)).toContain("Run with Copilot");
+
+    branch = "";
+    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+    await flushPromises();
+
+    expect(fakeText(page.pushActionHost)).toBe("");
+  });
+
   it("offers commit-then-push when the server reports uncommitted generated files", async () => {
     const page = fixture({ branch: "feature" });
     init(page);
@@ -2199,31 +2914,36 @@ describe("deploy flow", () => {
     expect(offered).toContain("git push -u origin feature");
   });
 
-  it("does not mount commit-then-push for a branch other than the worktree branch", async () => {
-    const page = fixture({ branch: "feature/worktree" });
-    init(page);
-    await flushPromises();
-    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
-    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
-      jsonResponse({
-        status: "failed",
-        errorKind: "branch-not-pushed",
-        errorBranch: "feature/selected",
-        errorPaths: ".radius",
-        handoff: { pending: false, state: "idle" }
-      })
-    );
+  it.each(["", "feature/worktree"])(
+    "does not mount commit-then-push with absent or mismatched workspace branch %s",
+    async (branch) => {
+      const page = fixture({ branch });
+      init(page);
+      await flushPromises();
+      page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "branch-not-pushed",
+          errorBranch: "feature/selected",
+          errorPaths: ".radius",
+          handoff: { pending: false, state: "idle" }
+        })
+      );
 
-    page.deployBtn.dispatch("click");
-    await flushPromises();
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
-    await flushPromises();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
 
-    expect(fakeText(page.pushActionHost)).toContain(
-      "checked-out branch feature/worktree, not the selected branch feature/selected"
-    );
-    expect(fakeText(page.pushActionHost)).not.toContain("Run with Copilot");
-  });
+      if (branch)
+        expect(fakeText(page.pushActionHost)).toContain(
+          "checked-out branch feature/worktree, not the selected branch feature/selected"
+        );
+      else expect(fakeText(page.pushActionHost)).toBe("");
+      expect(fakeText(page.pushActionHost)).not.toContain("Run with Copilot");
+    }
+  );
 
   it("ignores uncommitted paths reported for a failure that is not a missing push", async () => {
     const page = fixture();
@@ -2420,6 +3140,326 @@ describe("deploy flow", () => {
     page.reverifyCredentialsBtn.dispatch("click");
     await flushPromises();
     expect(page.browser.nav.assigned).toContain("/?page=environment");
+  });
+
+  describe("Repair on an AWS deploy that could not sign in", () => {
+    const awsEnvironments = {
+      environments: [{ name: "dev", provider: "aws", status: "success" }]
+    };
+    async function failSignIn(
+      envPayload: unknown = awsEnvironments,
+      error = "AWS sign-in failed."
+    ) {
+      const page = fixture({ envPayload });
+      // The panel's markup is a string in the fake DOM, so the controls it
+      // renders are registered by id the way a real browser exposes them.
+      const repairButton = createFakeInput(AWS_REPAIR_BUTTON_ID);
+      const repairStatus = createFakeElement(AWS_REPAIR_STATUS_ID);
+      page.browser.document.add(repairButton);
+      page.browser.document.add(repairStatus);
+      const teardown = init(page);
+      await flushPromises();
+      page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "cloud-auth-drift",
+          error,
+          generation: 1,
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+      const repairCalls = () =>
+        page.browser.net.calls.filter((call) => call.url === AWS_REPAIR_PATH);
+      return { page, repairButton, repairStatus, repairCalls, teardown };
+    }
+
+    it("offers Repair before Re-verify and explains what it changes", async () => {
+      const { page } = await failSignIn();
+      const markup = page.progressSubtitle.innerHTML;
+      expect(markup).toContain(
+        `<button type="button" id="${AWS_REPAIR_BUTTON_ID}" class="rad-btn rad-btn--primary" style="margin:0;" aria-describedby="${AWS_REPAIR_HELP_ID}">Repair</button>`
+      );
+      expect(markup.indexOf(AWS_REPAIR_BUTTON_ID)).toBeLessThan(
+        markup.indexOf("deploy-reverify-credentials")
+      );
+      expect(markup).toContain('class="rad-btn rad-btn--secondary"');
+      expect(markup).toContain(
+        "Repair adds this environment back to its AWS deploy role's trust policy if it was removed. It changes nothing else."
+      );
+      expect(markup).toContain(`id="${AWS_REPAIR_STATUS_ID}" role="status"`);
+    });
+
+    it("does not offer Repair for an Azure environment", async () => {
+      const { page } = await failSignIn({
+        environments: [{ name: "dev", provider: "azure", status: "success" }]
+      });
+      const markup = page.progressSubtitle.innerHTML;
+      expect(markup).not.toContain(AWS_REPAIR_BUTTON_ID);
+      expect(markup).toContain(
+        'id="deploy-reverify-credentials" class="rad-btn rad-btn--primary"'
+      );
+    });
+
+    it("asks the server once, with the nonce, and shows its answer", async () => {
+      const { page, repairButton, repairStatus, repairCalls } =
+        await failSignIn();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(AWS_REPAIR_PATH, () => response.promise);
+
+      repairButton.dispatch("click");
+      repairButton.dispatch("click");
+      await flushPromises();
+
+      expect(repairStatus.textContent).toBe("Repairing the AWS deploy role…");
+      expect(repairButton.disabled).toBe(true);
+      expect(repairCalls()).toHaveLength(1);
+      // The same failure shown again while Repair runs keeps it disabled.
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+      expect(page.progressSubtitle.innerHTML).toContain(
+        `aria-describedby="${AWS_REPAIR_HELP_ID}" disabled>Repair</button>`
+      );
+      expect(repairCalls()[0]?.init).toMatchObject({
+        method: "POST",
+        headers: { "X-Radius-Mutation-Nonce": "test-nonce" },
+        // Names the deploy the panel shows, so the server refuses a stale one.
+        body: '{"generation":1}'
+      });
+
+      response.resolve(
+        jsonResponse({
+          code: "aws-trust-repaired",
+          message: "IAM role r trusts environment dev again. Deploy again."
+        })
+      );
+      await flushPromises();
+
+      expect(repairStatus.textContent).toBe(
+        "IAM role r trusts environment dev again. Deploy again."
+      );
+      expect(repairButton.disabled).toBe(false);
+    });
+
+    it.each([
+      [
+        "the server's refusal",
+        () =>
+          jsonResponse(
+            { code: "aws-lock-busy", error: "Another run is changing it." },
+            false,
+            409
+          ),
+        "Another run is changing it."
+      ],
+      [
+        "a refusal with no text",
+        () => textResponse("bad gateway", false, 502),
+        "Radius could not repair the AWS deploy role."
+      ],
+      [
+        "a success with no text",
+        () => jsonResponse({}),
+        "Radius repaired the AWS deploy role. Deploy again."
+      ],
+      [
+        "an unreachable server",
+        () => Promise.reject(new Error("offline")),
+        "Radius could not reach the canvas server, so nothing was repaired. Try again."
+      ]
+    ])("shows %s", async (_label, answer, text) => {
+      const { page, repairButton, repairStatus } = await failSignIn();
+      page.browser.net.handle(AWS_REPAIR_PATH, answer);
+
+      repairButton.dispatch("click");
+      await flushPromises();
+
+      expect(repairStatus.textContent).toBe(text);
+      expect(repairButton.disabled).toBe(false);
+    });
+
+    it("keeps the result when the same failure is shown again", async () => {
+      const { page, repairButton } = await failSignIn();
+      page.browser.net.handle(AWS_REPAIR_PATH, () =>
+        jsonResponse({ message: "Repaired." })
+      );
+      repairButton.dispatch("click");
+      await flushPromises();
+
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressSubtitle.innerHTML).toContain(
+        `role="status" style="margin-top:10px; color:var(--rad-text);">Repaired.</div>`
+      );
+    });
+
+    it("finishes quietly when the panel's controls are gone", async () => {
+      const { page, repairButton } = await failSignIn();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(AWS_REPAIR_PATH, () => response.promise);
+      repairButton.dispatch("click");
+      await flushPromises();
+      // A failure of another kind replaced the markup.
+      page.browser.document.remove(AWS_REPAIR_STATUS_ID);
+      page.browser.document.remove(AWS_REPAIR_BUTTON_ID);
+
+      response.resolve(jsonResponse({ message: "Repaired." }));
+      await flushPromises();
+
+      expect(repairButton.disabled).toBe(true);
+    });
+
+    it("starts a new Repair for a new deploy that failed the same way", async () => {
+      const { page, repairButton, repairCalls } = await failSignIn();
+      page.browser.net.handle(AWS_REPAIR_PATH, () =>
+        jsonResponse({ message: "Repaired." })
+      );
+      repairButton.dispatch("click");
+      await flushPromises();
+
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "cloud-auth-drift",
+          error: "AWS sign-in failed.",
+          generation: 2,
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressSubtitle.innerHTML).not.toContain("Repaired.");
+      repairButton.dispatch("click");
+      await flushPromises();
+      expect(repairCalls().at(-1)?.init).toMatchObject({
+        body: '{"generation":2}'
+      });
+    });
+
+    it("leaves a page opened since alone when an answer arrives after teardown", async () => {
+      const { page, repairButton, repairStatus, teardown } = await failSignIn();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(AWS_REPAIR_PATH, () => response.promise);
+      repairButton.dispatch("click");
+      await flushPromises();
+
+      teardown();
+      // The controls of the page opened since have the same ids.
+      repairStatus.textContent = "Repairing the AWS deploy role…";
+      repairButton.disabled = true;
+      response.resolve(jsonResponse({ message: "Old answer." }));
+      await flushPromises();
+
+      expect(repairStatus.textContent).toBe("Repairing the AWS deploy role…");
+      expect(repairButton.disabled).toBe(true);
+    });
+
+    it("offers Repair once a listing that arrives after the failure says the environment is AWS", async () => {
+      const page = fixture({ search: "?application=app&environment=dev" });
+      const listing = createDeferred<HttpResponse>();
+      page.browser.net.handle(
+        `${ENVIRONMENTS_PATH}?repo=${encodeURIComponent(page.repo)}`,
+        () => listing.promise
+      );
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "cloud-auth-drift",
+          error: "AWS sign-in failed.",
+          generation: 3,
+          attempt: { targetRepo: page.repo, environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      init(page);
+      await flushPromises();
+      page.browser.clock.tick(RESUME_POLL_MS);
+      await flushPromises();
+      expect(page.progressTitle.innerHTML).toContain(
+        "Cloud credentials need re-verifying"
+      );
+      expect(page.progressSubtitle.innerHTML).not.toContain(
+        AWS_REPAIR_BUTTON_ID
+      );
+
+      listing.resolve(jsonResponse(awsEnvironments));
+      await flushPromises();
+
+      expect(page.progressSubtitle.innerHTML).toContain(AWS_REPAIR_BUTTON_ID);
+    });
+
+    it("does not redraw a failure the listing confirms is not AWS", async () => {
+      const page = fixture({ search: "?application=app&environment=dev" });
+      const listing = createDeferred<HttpResponse>();
+      page.browser.net.handle(
+        `${ENVIRONMENTS_PATH}?repo=${encodeURIComponent(page.repo)}`,
+        () => listing.promise
+      );
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "cloud-auth-drift",
+          error: "Azure sign-in failed.",
+          attempt: { targetRepo: page.repo, environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      init(page);
+      await flushPromises();
+      page.browser.clock.tick(RESUME_POLL_MS);
+      await flushPromises();
+      page.progressSubtitle.innerHTML = "unchanged";
+
+      listing.resolve(
+        jsonResponse({
+          environments: [{ name: "dev", provider: "azure", status: "success" }]
+        })
+      );
+      await flushPromises();
+
+      expect(page.progressSubtitle.innerHTML).toBe("unchanged");
+    });
+
+    it("drops an answer that arrives after a different failure replaced the panel", async () => {
+      const { page, repairButton, repairStatus } = await failSignIn();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(AWS_REPAIR_PATH, () => response.promise);
+      repairButton.dispatch("click");
+      await flushPromises();
+
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "cloud-auth-drift",
+          error: "A later sign-in failure.",
+          generation: 2,
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+      repairStatus.textContent = "";
+
+      response.resolve(jsonResponse({ message: "Old answer." }));
+      await flushPromises();
+
+      expect(repairStatus.textContent).toBe("");
+      expect(page.progressSubtitle.innerHTML).not.toContain("Old answer.");
+    });
   });
 
   it("omits the preflight detail from the cloud-auth-drift panel when the failure carries no text", async () => {
@@ -3037,10 +4077,7 @@ describe("deploy flow", () => {
       await flushPromises();
       page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
       page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
-        jsonResponse({
-          status: "in_progress",
-          deployRunUrl: "https://example.test/run/1"
-        })
+        Promise.reject(new Error("canvas server unavailable"))
       );
       page.deployBtn.dispatch("click");
       await flushPromises();
@@ -3311,7 +4348,7 @@ describe("optimistic deployment rows", () => {
     const page = fixture({
       deploymentsPayload: {
         deployments: [
-          { app: "shop", environment: "prod", status: "success", runUrl: "" }
+          { ...knownDeployment("shop", "prod", "success"), runUrl: "" }
         ]
       }
     });
@@ -3338,7 +4375,7 @@ describe("optimistic deployment rows", () => {
     listing.resolve(
       jsonResponse({
         deployments: [
-          { app: "shop", environment: "prod", status: "success", runUrl: "" }
+          { ...knownDeployment("shop", "prod", "success"), runUrl: "" }
         ]
       })
     );
@@ -3392,11 +4429,11 @@ describe("resuming a redirected forced delete", () => {
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
       () => jsonResponse({ deployments: [] })
     );
-    page.browser.clock.tick(DELETE_POLL_MS);
+    page.browser.clock.tick(IN_FLIGHT_LIST_REFRESH_MS);
     await flushPromises();
     const done = inlineMessage(page.inlineStatus);
     expect(done).toContain("successfully deleted");
-    expect(done).toContain("orphaned external resources");
+    expect(done).toContain("may remain in your cloud provider");
     expect(done).toContain(
       'href="https://github.com/octo/app/actions/runs/42"'
     );
@@ -3411,6 +4448,948 @@ describe("resuming a redirected forced delete", () => {
     init(page);
     await flushPromises();
     expect(inlineMessage(page.inlineStatus)).not.toContain("Force deleting");
+  });
+});
+
+// Measured against real GitHub: one fresh listing for a repository with two
+// environments makes 23 API requests.
+const LISTING_GITHUB_CALLS = 23;
+const LISTING_LATENCY_MS = 5000;
+
+describe("in-flight listing refresh", () => {
+  const freshListing = (repo: string) =>
+    `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(repo)}&fresh=1`;
+
+  // Every request reaches the server, which runs the full lookup even when the
+  // page later aborts it, so each call is a lookup's worth of GitHub requests.
+  const slowListing = (
+    page: ReturnType<typeof fixture>,
+    deployments: () => unknown[]
+  ): number[] => {
+    const startedAt: number[] = [];
+    page.browser.net.handle(freshListing(page.repo), () => {
+      startedAt.push(page.browser.clock.now());
+      return new Promise<HttpResponse>((resolve) => {
+        page.browser.clock.setTimeout(
+          () => resolve(jsonResponse({ deployments: deployments() })),
+          LISTING_LATENCY_MS
+        );
+      });
+    });
+    return startedAt;
+  };
+
+  const advance = async (
+    page: ReturnType<typeof fixture>,
+    milliseconds: number,
+    step: number
+  ): Promise<void> => {
+    for (let elapsed = 0; elapsed < milliseconds; elapsed += step) {
+      page.browser.clock.tick(step);
+      await flushPromises();
+    }
+  };
+
+  const startDeploy = async (): Promise<ReturnType<typeof fixture>> => {
+    const page = fixture();
+    init(page);
+    await flushPromises();
+    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        status: "in_progress",
+        attempt: { targetRepo: "octo/app", environment: "dev" }
+      })
+    );
+    return page;
+  };
+
+  const resumeDeploy = (): ReturnType<typeof fixture> => {
+    const page = fixture({ search: "?application=app&environment=dev" });
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        active: true,
+        attempt: { targetRepo: "octo/app", environment: "dev" }
+      })
+    );
+    return page;
+  };
+
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "keeps GitHub calls for %s within budget for a 60-minute deploy",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      const startedAt = slowListing(page, () => []);
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      const begin = page.browser.clock.now();
+      await advance(page, 60 * 60 * 1000, step);
+
+      const perMinute = Array.from(
+        { length: 60 },
+        (_unused, minute) =>
+          startedAt.filter((at) => Math.floor((at - begin) / 60_000) === minute)
+            .length * LISTING_GITHUB_CALLS
+      );
+      expect(Math.max(...perMinute.slice(0, 2))).toBeLessThanOrEqual(
+        5 * LISTING_GITHUB_CALLS
+      );
+      expect(Math.max(...perMinute.slice(2))).toBeLessThanOrEqual(
+        LISTING_GITHUB_CALLS
+      );
+      // With the deploy monitor's own reads this stays well under GitHub's
+      // 5,000 requests an hour.
+      expect(startedAt.length * LISTING_GITHUB_CALLS).toBeLessThanOrEqual(1600);
+    }
+  );
+
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "shows the real record for %s when a listing outlasts several status ticks",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      let recorded = false;
+      const startedAt = slowListing(page, () =>
+        recorded ?
+          [
+            {
+              ...knownDeployment("app", "dev", "in_progress"),
+              runUrl: "https://github.com/octo/app/actions/runs/7"
+            }
+          ]
+        : []
+      );
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      recorded = true;
+      await advance(page, 2 * 60 * 1000, step);
+
+      expect(page.tableBody.innerHTML).toContain(
+        "https://github.com/octo/app/actions/runs/7"
+      );
+      const settled = startedAt.length;
+      await advance(page, 10 * 60 * 1000, step);
+      expect(startedAt.length).toBe(settled);
+    }
+  );
+
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "keeps refreshing %s every 60 seconds until a late record appears",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      let begin = 0;
+      const startedAt = slowListing(page, () =>
+        page.browser.clock.now() - begin > 3 * 60 * 1000 ?
+          [
+            {
+              ...knownDeployment("app", "dev", "in_progress"),
+              runUrl: "https://github.com/octo/app/actions/runs/7"
+            }
+          ]
+        : []
+      );
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      begin = page.browser.clock.now();
+      await flushPromises();
+      await advance(page, 4 * 60 * 1000, step);
+
+      expect(startedAt.map((at) => at - begin)).toEqual([
+        0, 15_000, 30_000, 45_000, 60_000, 75_000, 90_000, 105_000, 165_000,
+        225_000
+      ]);
+      expect(page.tableBody.innerHTML).toContain(
+        "https://github.com/octo/app/actions/runs/7"
+      );
+      await advance(page, 10 * 60 * 1000, step);
+      expect(startedAt).toHaveLength(10);
+    }
+  );
+
+  it("waits for a newer listing that replaced an aborted one before refreshing", async () => {
+    const page = await startDeploy();
+    const listings: ReturnType<typeof createDeferred<HttpResponse>>[] = [];
+    page.browser.net.handle(freshListing(page.repo), () => {
+      const listing = createDeferred<HttpResponse>();
+      listings.push(listing);
+      return listing.promise;
+    });
+    page.deployBtn.dispatch("click");
+    await flushPromises();
+    page.progressModal.dispatch("click", { target: page.progressModal });
+    await flushPromises();
+    expect(listings).toHaveLength(2);
+
+    await advance(page, 5 * 60 * 1000, DEPLOY_WORKFLOW_POLL_MS);
+    expect(listings).toHaveLength(2);
+
+    listings[1].resolve(jsonResponse({ deployments: [] }));
+    await flushPromises();
+    await advance(
+      page,
+      IN_FLIGHT_LIST_SLOW_REFRESH_MS,
+      DEPLOY_WORKFLOW_POLL_MS
+    );
+    expect(listings).toHaveLength(3);
+  });
+
+  // While GitHub has created a deployment record but not yet its first status,
+  // the server reports the environment as a diagnostic instead of a row.
+  const diagnosticOnly = (environment: string) => ({
+    deployments: [],
+    environmentDiagnostics: [
+      {
+        environment,
+        kind: "error",
+        message: `Could not identify GitHub deployment 5 for environment ${environment}.`
+      }
+    ]
+  });
+  const recordedDeploy = {
+    deployments: [
+      {
+        ...knownDeployment("app", "dev", "in_progress"),
+        runUrl: "https://github.com/octo/app/actions/runs/7"
+      }
+    ]
+  };
+
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "shows View Run for %s when the first listing only has a diagnostic",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      let recorded = false;
+      let calls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        calls++;
+        return jsonResponse(recorded ? recordedDeploy : diagnosticOnly("dev"));
+      });
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain("Could not identify");
+
+      recorded = true;
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS, step);
+      expect(page.tableBody.innerHTML).toContain(
+        "https://github.com/octo/app/actions/runs/7"
+      );
+      const settled = calls;
+      await advance(page, 5 * 60 * 1000, step);
+      expect(calls).toBe(settled);
+    }
+  );
+
+  it("keeps refreshing a deploy after cleanup details removed the environment's record", async () => {
+    const page = fixture({
+      deploymentsPayload: {
+        deployments: [
+          {
+            app: "",
+            environment: "dev",
+            status: "failed",
+            deploymentId: "4",
+            runUrl: "https://github.com/octo/app/actions/runs/4"
+          }
+        ],
+        environmentDiagnostics: [
+          {
+            environment: "dev",
+            message: "Only the first 100 records were checked."
+          }
+        ]
+      }
+    });
+    const cleanup = createFakeInput("cleanup-details");
+    cleanup.setAttribute("data-env", "dev");
+    page.browser.document.addSelectorAll(".js-cleanup-dep", [cleanup]);
+    page.browser.net.handle("/api/deployment-cleanup-details", () =>
+      jsonResponse({ prepared: false, deployment: null })
+    );
+    init(page);
+    await flushPromises();
+    cleanup.dispatch("click");
+    await flushPromises();
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "No deployment remains tracked"
+    );
+
+    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        status: "in_progress",
+        attempt: { targetRepo: "octo/app", environment: "dev" }
+      })
+    );
+    let recorded = false;
+    slowListing(page, () => (recorded ? recordedDeploy.deployments : []));
+    page.deployBtn.dispatch("click");
+    await flushPromises();
+    await advance(page, 6000, DEPLOY_WORKFLOW_POLL_MS);
+    recorded = true;
+    await advance(page, 60_000, DEPLOY_WORKFLOW_POLL_MS);
+
+    expect(page.tableBody.innerHTML).toContain(
+      "https://github.com/octo/app/actions/runs/7"
+    );
+  });
+
+  it("keeps refreshing every 60 seconds while the diagnostic lasts", async () => {
+    const page = await startDeploy();
+    const startedAt: number[] = [];
+    page.browser.net.handle(freshListing(page.repo), () => {
+      startedAt.push(page.browser.clock.now());
+      return jsonResponse(diagnosticOnly("dev"));
+    });
+    page.deployBtn.dispatch("click");
+    const begin = page.browser.clock.now();
+    await flushPromises();
+    await advance(page, 6 * 60 * 1000, DEPLOY_WORKFLOW_POLL_MS);
+
+    expect(startedAt.map((at) => at - begin)).toEqual([
+      0, 15_000, 30_000, 45_000, 60_000, 75_000, 90_000, 105_000, 165_000,
+      225_000, 285_000, 345_000
+    ]);
+  });
+
+  it("stops refreshing once the record arrives even with a diagnostic attached", async () => {
+    const page = await startDeploy();
+    let calls = 0;
+    page.browser.net.handle(freshListing(page.repo), () => {
+      calls++;
+      return jsonResponse({
+        ...recordedDeploy,
+        environmentDiagnostics: [
+          {
+            environment: "dev",
+            kind: "incomplete",
+            message: "Only the first 100 deployment records were checked."
+          }
+        ]
+      });
+    });
+    page.deployBtn.dispatch("click");
+    await flushPromises();
+    await advance(page, 5 * 60 * 1000, DEPLOY_WORKFLOW_POLL_MS);
+    expect(calls).toBe(1);
+  });
+
+  it("keeps a deploy refresh and a delete poll going through a diagnostic window", async () => {
+    const page = fixture({
+      search: "?application=app&environment=dev",
+      deploymentsPayload: {
+        deleteLogin,
+        deployments: [knownDeployment("old", "prod", "success")]
+      }
+    });
+    const button = deployRowButton("old", "prod");
+    page.browser.document.addSelectorAll(".js-del-dep", [button]);
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        active: true,
+        attempt: { targetRepo: "octo/app", environment: "dev" }
+      })
+    );
+    page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+      jsonResponse({ success: true })
+    );
+    const prodRow = knownDeployment("old", "prod", "success");
+    let phase: "before" | "window" | "deleted" | "recorded" = "before";
+    let calls = 0;
+    page.browser.net.handle(freshListing(page.repo), () => {
+      calls++;
+      return jsonResponse(
+        phase === "before" ?
+          {
+            deleteLogin,
+            deployments: [prodRow],
+            environmentDiagnostics: diagnosticOnly("dev").environmentDiagnostics
+          }
+        : phase === "deleted" ? diagnosticOnly("dev")
+        : phase === "window" ?
+          {
+            deployments: [],
+            environmentDiagnostics: [
+              ...diagnosticOnly("dev").environmentDiagnostics,
+              ...diagnosticOnly("prod").environmentDiagnostics
+            ]
+          }
+        : recordedDeploy
+      );
+    });
+    init(page);
+    await flushPromises();
+    button.dispatch("click");
+    await confirmDeleteDialog(page.deleteBody, "old", "prod");
+    await flushPromises();
+    phase = "window";
+    const windowStart = calls;
+    await advance(page, 60_000, RESUME_POLL_MS);
+    expect(inlineMessage(page.inlineStatus)).not.toContain(
+      "successfully deleted"
+    );
+    expect(page.tableBody.innerHTML).not.toContain("runs/7");
+    // Each keeps its own 15 second cadence, with no extra listing per tick.
+    expect(calls - windowStart).toBeLessThanOrEqual(8);
+
+    // The delete finishes while the deploy's record is still missing, so
+    // only the deploy refresh is left to find it.
+    phase = "deleted";
+    await advance(page, 30_000, RESUME_POLL_MS);
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "has been successfully deleted"
+    );
+    expect(page.tableBody.innerHTML).not.toContain("runs/7");
+
+    phase = "recorded";
+    await advance(page, 60_000, RESUME_POLL_MS);
+    expect(page.tableBody.innerHTML).toContain(
+      "https://github.com/octo/app/actions/runs/7"
+    );
+    const settled = calls;
+    await advance(page, 5 * 60 * 1000, RESUME_POLL_MS);
+    expect(calls).toBe(settled);
+  });
+
+  it("does not start a refresh while another listing is still loading", async () => {
+    const page = await startDeploy();
+    const pending = createDeferred<HttpResponse>();
+    let calls = 0;
+    page.browser.net.handle(freshListing(page.repo), () => {
+      calls++;
+      return pending.promise;
+    });
+    page.deployBtn.dispatch("click");
+    await flushPromises();
+    const aborted = page.browser.net.aborted;
+    await advance(page, 5 * 60 * 1000, DEPLOY_WORKFLOW_POLL_MS);
+    expect(calls).toBe(1);
+    expect(page.browser.net.aborted).toBe(aborted);
+  });
+
+  // The server's watch window counts only waits between GitHub reads, so a
+  // deploy with slow reads can stay in progress well past 70 minutes.
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "keeps polling %s for as long as the server reports it running",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      slowListing(page, () => []);
+      let finished = false;
+      const running = {
+        status: "in_progress",
+        active: true,
+        attempt: { targetRepo: "octo/app", environment: "dev" }
+      };
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse(
+          finished ? { ...running, status: "success", active: false } : running
+        )
+      );
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      await advance(page, 80 * 60 * 1000, 60_000);
+      expect(inlineMessage(page.inlineStatus)).not.toContain(
+        "taking longer than expected"
+      );
+      expect(page.browser.clock.intervals).toBe(1);
+
+      finished = true;
+      await advance(page, step, step);
+      expect(page.browser.clock.intervals).toBe(0);
+    }
+  );
+
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "restarts the cap for %s each time the server confirms it is running",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      slowListing(page, () => []);
+      let available = false;
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        available ?
+          jsonResponse({
+            status: "in_progress",
+            active: true,
+            attempt: { targetRepo: "octo/app", environment: "dev" }
+          })
+        : Promise.reject(new Error("canvas server unavailable"))
+      );
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      const limit =
+        entry === "click" ? DEPLOY_WORKFLOW_POLL_LIMIT : RESUME_POLL_LIMIT;
+      await advance(page, (limit - 1) * step, step);
+      available = true;
+      await advance(page, step, step);
+      available = false;
+      await advance(page, (limit - 1) * step, step);
+      expect(page.browser.clock.intervals).toBe(1);
+
+      await advance(page, 2 * step, step);
+      expect(page.browser.clock.intervals).toBe(0);
+    }
+  );
+});
+
+describe("delete completion poll", () => {
+  const freshListing = (repo: string) =>
+    `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(repo)}&fresh=1`;
+  // The strict listing the poll trusts needs a runUrl on every row.
+  const listed = (app: string, environment: string, status: string) => ({
+    ...knownDeployment(app, environment, status),
+    runUrl: ""
+  });
+  const DELETE_RUN = "https://github.com/octo/app/actions/runs/9";
+  const PREVIOUS_RUN = "https://github.com/octo/app/actions/runs/8";
+
+  const advance = async (
+    page: ReturnType<typeof fixture>,
+    milliseconds: number,
+    step = 1000
+  ): Promise<void> => {
+    for (let elapsed = 0; elapsed < milliseconds; elapsed += step) {
+      page.browser.clock.tick(step);
+      await flushPromises();
+    }
+  };
+
+  // Each fresh listing takes LISTING_LATENCY_MS to answer, as a real GitHub
+  // lookup does, and every request reaches the server even if later aborted.
+  const slowListing = (
+    page: ReturnType<typeof fixture>,
+    deployments: () => unknown[],
+    latency = LISTING_LATENCY_MS
+  ): number[] => {
+    const startedAt: number[] = [];
+    page.browser.net.handle(freshListing(page.repo), () => {
+      startedAt.push(page.browser.clock.now());
+      return new Promise<HttpResponse>((resolve) => {
+        page.browser.clock.setTimeout(
+          () => resolve(jsonResponse({ deployments: deployments() })),
+          latency
+        );
+      });
+    });
+    return startedAt;
+  };
+
+  // A listing started while another was still loading means one of them
+  // was thrown away after the server had already run its GitHub lookup.
+  const overlapping = (
+    startedAt: readonly number[],
+    latency = LISTING_LATENCY_MS
+  ): number[] =>
+    startedAt.filter(
+      (at, index) => index > 0 && at - startedAt[index - 1] < latency
+    );
+
+  const startDelete = async (
+    options: {
+      search?: string;
+      row?: Record<string, unknown>;
+      dispatch?: Record<string, unknown>;
+    } = {}
+  ) => {
+    const row = options.row ?? knownDeployment("app", "dev", "success");
+    const page = fixture({
+      search: options.search,
+      deploymentsPayload: { deleteLogin, deployments: [row] }
+    });
+    const button = deployRowButton("app", "dev");
+    page.browser.document.addSelectorAll(".js-del-dep", [button]);
+    page.browser.net.handle(freshListing(page.repo), () =>
+      jsonResponse({ deleteLogin, deployments: [row] })
+    );
+    const teardown = init(page);
+    await flushPromises();
+    page.browser.net.handle(DELETE_DEPLOYMENT_PATH, () =>
+      jsonResponse(options.dispatch ?? { success: true, runUrl: DELETE_RUN })
+    );
+    return { page, button, teardown, row };
+  };
+
+  const confirm = async (
+    page: ReturnType<typeof fixture>,
+    button: FakeElement
+  ): Promise<number> => {
+    button.dispatch("click");
+    await confirmDeleteDialog(page.deleteBody, "app", "dev");
+    await flushPromises();
+    return page.browser.clock.now();
+  };
+
+  it("keeps GitHub calls within budget while a slow delete runs", async () => {
+    const { page, button } = await startDelete();
+    const startedAt = slowListing(page, () => [
+      listed("app", "dev", "deleting")
+    ]);
+    const begin = await confirm(page, button);
+    await advance(page, 10 * 60 * 1000);
+
+    const perMinute = Array.from(
+      { length: 10 },
+      (_unused, minute) =>
+        startedAt.filter((at) => Math.floor((at - begin) / 60_000) === minute)
+          .length * LISTING_GITHUB_CALLS
+    );
+    expect(Math.max(...perMinute.slice(0, 2))).toBeLessThanOrEqual(
+      4 * LISTING_GITHUB_CALLS
+    );
+    expect(Math.max(...perMinute.slice(2))).toBeLessThanOrEqual(
+      LISTING_GITHUB_CALLS
+    );
+    expect(overlapping(startedAt)).toEqual([]);
+  });
+
+  it("shows success for a delete that finishes after 4 minutes", async () => {
+    const { page, button } = await startDelete();
+    let begin = 0;
+    page.browser.net.handle(freshListing(page.repo), () =>
+      jsonResponse({
+        deployments:
+          page.browser.clock.now() - begin > 4 * 60 * 1000 ?
+            []
+          : [listed("app", "dev", "deleting")]
+      })
+    );
+    begin = await confirm(page, button);
+    await advance(page, 6 * 60 * 1000);
+
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "has been successfully deleted"
+    );
+    expect(page.browser.clock.pending).toBe(0);
+  });
+
+  it.each([
+    ["its run", { success: true, runUrl: DELETE_RUN }, DELETE_RUN, "1"],
+    ["a newer record when no run was resolved", { success: true }, "", "2"]
+  ])(
+    "stops and shows the failure when the delete fails, matched by %s",
+    async (_, dispatch, runUrl, deploymentId) => {
+      const { page, button } = await startDelete({
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1"
+        },
+        dispatch
+      });
+      let polls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        polls++;
+        return jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "delete-failed"),
+              runUrl,
+              deploymentId
+            }
+          ]
+        });
+      });
+      await confirm(page, button);
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS);
+      const seen = polls;
+
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        "Deleting deployment of application <strong>app</strong> in environment <strong>dev</strong> failed."
+      );
+      expect(page.tableBody.innerHTML).toContain("Delete failed");
+      expect(page.tableBody.innerHTML).not.toContain("Deleting");
+      await advance(page, 5 * 60 * 1000, 15_000);
+      expect(polls).toBe(seen);
+      expect(page.browser.clock.pending).toBe(0);
+    }
+  );
+
+  it("ends a delete at the time limit while a listing never answers", async () => {
+    const { page, button } = await startDelete();
+    page.browser.net.handle(freshListing(page.repo), () =>
+      jsonResponse({ deployments: [listed("app", "dev", "success")] })
+    );
+    const begin = await confirm(page, button);
+    const stalled = createDeferred<HttpResponse>();
+    page.browser.net.handle(freshListing(page.repo), () => stalled.promise);
+    await advance(page, DELETE_POLL_MAX_MS - 60_000, 15_000);
+    expect(page.tableBody.innerHTML).toContain("Deleting");
+
+    await advance(page, 75_000, 15_000);
+    expect(page.browser.clock.now() - begin).toBeGreaterThan(
+      DELETE_POLL_MAX_MS
+    );
+    expect(page.tableBody.innerHTML).not.toContain("Deleting");
+    expect(page.browser.clock.pending).toBe(0);
+
+    stalled.resolve(jsonResponse({ deployments: [] }));
+    await flushPromises();
+    expect(inlineMessage(page.inlineStatus)).not.toContain(
+      "successfully deleted"
+    );
+  });
+
+  it("cancels the next check when the time limit passes between checks", async () => {
+    const { page, button } = await startDelete();
+    // Slow listings shift the checks so one is queued past the time limit.
+    const startedAt = slowListing(page, () => [
+      listed("app", "dev", "success")
+    ]);
+    const begin = await confirm(page, button);
+    await advance(page, DELETE_POLL_MAX_MS - 1000, 1000);
+    expect(page.tableBody.innerHTML).toContain("Deleting");
+
+    // The reload at the time limit answers at once, so a check left queued
+    // would have to start a listing of its own.
+    let instant = 0;
+    page.browser.net.handle(freshListing(page.repo), () => {
+      instant++;
+      return jsonResponse({ deployments: [listed("app", "dev", "success")] });
+    });
+    await advance(page, 1000, 1000);
+    expect(page.browser.clock.now() - begin).toBe(DELETE_POLL_MAX_MS);
+    expect(page.tableBody.innerHTML).not.toContain("Deleting");
+    expect(page.browser.clock.pending).toBe(0);
+    await advance(page, 5 * 60 * 1000, 1000);
+    expect(instant).toBe(1);
+    expect(startedAt.length).toBeGreaterThan(0);
+  });
+
+  it("does not read a failed listing response as a finished delete", async () => {
+    const { page, button } = await startDelete();
+    let failing = true;
+    page.browser.net.handle(freshListing(page.repo), () =>
+      failing ?
+        jsonResponse({ deployments: [] }, false, 503)
+      : jsonResponse({ deployments: [] })
+    );
+    await confirm(page, button);
+    await advance(page, 2 * IN_FLIGHT_LIST_REFRESH_MS);
+    expect(inlineMessage(page.inlineStatus)).not.toContain(
+      "successfully deleted"
+    );
+    expect(page.browser.clock.pending).toBeGreaterThan(0);
+
+    failing = false;
+    await advance(page, IN_FLIGHT_LIST_REFRESH_MS);
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "has been successfully deleted"
+    );
+  });
+
+  // Guard: passes on the code that introduced it. The strict listing turns an
+  // environment reported only as a diagnostic into an unverified row, so the
+  // poll must never read the missing deployment row as a finished delete.
+  it("never reads a listing with only a diagnostic for the environment as deleted", async () => {
+    const { page, button } = await startDelete();
+    let polls = 0;
+    page.browser.net.handle(freshListing(page.repo), () => {
+      polls++;
+      return jsonResponse({
+        deployments: [],
+        environmentDiagnostics: [
+          {
+            environment: "dev",
+            kind: "error",
+            message:
+              "Could not identify GitHub deployment 5 for environment dev."
+          }
+        ]
+      });
+    });
+    await confirm(page, button);
+    const before = polls;
+    await advance(page, 2 * 60 * 1000, 15_000);
+
+    expect(polls).toBeGreaterThan(before + 3);
+    expect(inlineMessage(page.inlineStatus)).not.toContain(
+      "successfully deleted"
+    );
+    expect(inlineMessage(page.inlineStatus)).not.toContain("failed.");
+    expect(page.tableBody.innerHTML).toContain("Deleting");
+  });
+
+  it.each([
+    ["the deleted record's ID", "&deployment=1", true],
+    ["no deleted record ID", "", false],
+    ["a malformed deleted record ID", "&deployment=1%26x", false]
+  ])(
+    "matches a redirected forced delete's failure without a run by %s",
+    async (_, param, stops) => {
+      const page = fixture({
+        search: `?delete=forced&application=app&environment=dev&run=${param}`
+      });
+      let polls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        polls++;
+        return jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "delete-failed"),
+              deploymentId: "2"
+            }
+          ]
+        });
+      });
+      init(page);
+      await flushPromises();
+      await advance(page, 2 * 60 * 1000, 15_000);
+
+      expect(inlineMessage(page.inlineStatus).includes("failed.")).toBe(stops);
+      if (stops) expect(page.browser.clock.pending).toBe(0);
+      else expect(polls).toBeGreaterThan(4);
+    }
+  );
+
+  it("names a failed forced delete handed over from another page", async () => {
+    const page = fixture({
+      search:
+        "?delete=forced&application=app&environment=dev&run=" +
+        encodeURIComponent(DELETE_RUN)
+    });
+    page.browser.net.handle(freshListing(page.repo), () =>
+      jsonResponse({
+        deployments: [
+          {
+            ...listed("app", "dev", "delete-failed"),
+            runUrl: DELETE_RUN
+          }
+        ]
+      })
+    );
+    init(page);
+    await flushPromises();
+    await advance(page, IN_FLIGHT_LIST_REFRESH_MS);
+
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "Force deleting deployment of application <strong>app</strong> in environment <strong>dev</strong> failed."
+    );
+    expect(inlineMessage(page.inlineStatus)).toContain(DELETE_RUN);
+    expect(page.browser.clock.pending).toBe(0);
+  });
+
+  it.each([
+    ["a previous run's failure", DELETE_RUN, PREVIOUS_RUN, "2"],
+    ["the record that was deleted", "", "", "1"],
+    ["a record with no deployment ID", "", "", ""]
+  ])(
+    "keeps polling past %s",
+    async (_, dispatchedRun, rowRun, deploymentId) => {
+      const { page, button } = await startDelete({
+        row: {
+          ...listed("app", "dev", "delete-failed"),
+          deploymentId: "1",
+          runUrl: PREVIOUS_RUN
+        },
+        dispatch: { success: true, runUrl: dispatchedRun }
+      });
+      let polls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        polls++;
+        return jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "delete-failed"),
+              runUrl: rowRun,
+              deploymentId
+            }
+          ]
+        });
+      });
+      await confirm(page, button);
+      const before = polls;
+      await advance(page, 2 * 60 * 1000, 15_000);
+
+      expect(polls).toBeGreaterThan(before + 3);
+      expect(inlineMessage(page.inlineStatus)).not.toContain("failed.");
+      expect(page.tableBody.innerHTML).toContain("Deleting");
+    }
+  );
+
+  it("waits for a deploy refresh already loading instead of starting another listing", async () => {
+    const { page, button } = await startDelete({
+      search: "?application=web&environment=prod"
+    });
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        active: true,
+        attempt: { targetRepo: "octo/app", environment: "prod" }
+      })
+    );
+    const listings: ReturnType<typeof createDeferred<HttpResponse>>[] = [];
+    page.browser.net.handle(freshListing(page.repo), () => {
+      const listing = createDeferred<HttpResponse>();
+      listings.push(listing);
+      return listing.promise;
+    });
+    await advance(page, 5000);
+    await confirm(page, button);
+    expect(listings).toHaveLength(1);
+    listings[0].resolve(
+      jsonResponse({ deployments: [listed("app", "dev", "deleting")] })
+    );
+    await flushPromises();
+
+    // The deploy refresh starts a listing at 15 seconds, and the delete's
+    // first check comes due at 20 seconds while it is still loading.
+    await advance(page, 11_000);
+    expect(listings).toHaveLength(2);
+    await advance(page, 5000);
+    expect(listings).toHaveLength(2);
+
+    listings[1].resolve(jsonResponse({ deployments: [] }));
+    await flushPromises();
+    expect(inlineMessage(page.inlineStatus)).toContain(
+      "has been successfully deleted"
+    );
+    expect(listings).toHaveLength(2);
+  });
+
+  it.each([
+    ["between checks", 1000],
+    ["while waiting on a deploy refresh's listing", IN_FLIGHT_LIST_REFRESH_MS]
+  ])("stops when the page closes mid-delete %s", async (_, closeAfter) => {
+    const { page, button, teardown } = await startDelete({
+      search: "?application=web&environment=prod"
+    });
+    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+      jsonResponse({
+        active: true,
+        attempt: { targetRepo: "octo/app", environment: "prod" }
+      })
+    );
+    const startedAt = slowListing(page, () => []);
+    await confirm(page, button);
+    await advance(page, closeAfter);
+    teardown();
+    const requests = page.browser.net.calls.length;
+    await advance(page, 10 * 60 * 1000);
+
+    expect(page.browser.net.calls.length).toBe(requests);
+    expect(startedAt.length).toBeGreaterThan(0);
+    expect(inlineMessage(page.inlineStatus)).not.toContain(
+      "successfully deleted"
+    );
+    expect(page.browser.clock.pending).toBe(0);
   });
 });
 
@@ -3431,7 +5410,7 @@ describe("resuming a redirected deployment", () => {
       `${LIST_DEPLOYMENTS_PATH}?repo=${encodeURIComponent(page.repo)}&fresh=1`,
       () =>
         jsonResponse({
-          deployments: [{ app: "app", environment: "dev", status: "success" }]
+          deployments: [knownDeployment("app", "dev", "success")]
         })
     );
     page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
@@ -3521,10 +5500,7 @@ describe("resuming a redirected deployment", () => {
   it("gives up after the resume poll cap", async () => {
     const page = fixture({ search: "?application=app&environment=dev" });
     page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
-      jsonResponse({
-        active: true,
-        attempt: { targetRepo: "octo/app", environment: "dev" }
-      })
+      Promise.reject(new Error("canvas server unavailable"))
     );
     init(page);
     await flushPromises();
@@ -3606,18 +5582,40 @@ describe("pure helpers", () => {
     expect(deploymentStatusMarkup(status)).toBe(label);
   });
 
-  it("parses deployments defensively, dropping incomplete entries", () => {
+  it("retains unknown-identity rows but drops entries without an environment", () => {
     expect(parseDeploymentRecords(null)).toEqual([]);
     expect(
       parseDeploymentRecords({
         deployments: [
-          { app: "a", environment: "b", status: "success", runUrl: "u" },
+          { ...knownDeployment("a", "b", "success"), runUrl: "u" },
           { app: "", environment: "b" },
           { app: "a" },
           "not-an-object"
         ]
       })
-    ).toEqual([{ app: "a", environment: "b", status: "success", runUrl: "u" }]);
+    ).toEqual([
+      {
+        app: "a",
+        environment: "b",
+        status: "success",
+        runUrl: "u",
+        deploymentId: deleteRun.deploymentId,
+        runAttempt: deleteRun.runAttempt,
+        provider: deleteRun.provider,
+        identity: { state: "known" }
+      },
+      {
+        app: "",
+        environment: "b",
+        status: "",
+        runUrl: "",
+        deploymentId: "",
+        identity: {
+          state: "unavailable",
+          reason: "Application identity is unavailable."
+        }
+      }
+    ]);
   });
 
   it("builds application options, inserting a redirected app not in the list", () => {
@@ -3667,7 +5665,7 @@ describe("stale response identity across independent operations", () => {
   it("does not let a superseded delete-poll response clear a fresher override", async () => {
     const page = fixture({
       deploymentsPayload: {
-        deployments: [{ app: "app", environment: "dev", status: "success" }]
+        deployments: [knownDeployment("app", "dev", "success")]
       }
     });
     const button = deployRowButton("app", "dev");

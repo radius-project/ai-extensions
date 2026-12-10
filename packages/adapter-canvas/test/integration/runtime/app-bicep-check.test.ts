@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, afterEach, describe, it, test } from "vitest";
+import { beginManagedRun } from "../../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import {
   REPAIR_ATTEMPT_BUDGET,
   REPAIR_COMPILE_LIMIT,
@@ -19,7 +20,7 @@ import {
 import {
   githubSourceReferenceUrl,
   srcPathFromRef
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 
 const root = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -42,9 +43,19 @@ const temporaryDirectories = new Set<string>();
 // Check the path explicitly so that failure names the broken test setup.
 assert.ok(fs.existsSync(checker), `checker script not found: ${checker}`);
 
+// Windows can keep files in a temp folder locked briefly after the child
+// process that used them exits, so retry the removal like the other
+// Windows-sensitive tests do.
+const WINDOWS_LOCKED_REMOVAL = {
+  recursive: true,
+  force: true,
+  maxRetries: 10,
+  retryDelay: 100
+};
+
 afterEach(() => {
   for (const directory of temporaryDirectories) {
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, WINDOWS_LOCKED_REMOVAL);
   }
   temporaryDirectories.clear();
 }, 30_000);
@@ -85,7 +96,7 @@ const nodeExecutableHomeFs: ExecutableHomeFs = {
     fs.chmodSync(file, mode);
   },
   remove: (directory) => {
-    fs.rmSync(directory, { recursive: true, force: true });
+    fs.rmSync(directory, WINDOWS_LOCKED_REMOVAL);
   }
 };
 
@@ -350,6 +361,44 @@ function runChecker(directory: string, env: NodeJS.ProcessEnv, appSource = "") {
     env: { ...process.env, ...env }
   });
 }
+
+test.skipIf(process.platform === "win32")(
+  "reconciles an existing 0.42.1 compiler before both GHCR checker processes",
+  () => {
+    const directory = temporaryDirectory();
+    fakeBicep(directory, sarif([]), 0);
+    const bin = path.join(directory, ".radius", "ai-extensions", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const bicep = path.join(bin, "bicep");
+    fs.writeFileSync(
+      bicep,
+      "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'Bicep CLI version 0.42.1 (old)'\n",
+      { mode: 0o755 }
+    );
+    const replacement = `#!/bin/sh
+if [ "$1" = --version ]; then echo 'Bicep CLI version 0.46.1 (new)'; exit 0; fi
+exec "${process.execPath}" "$@"
+`;
+    fs.writeFileSync(path.join(bin, "replacement"), replacement);
+    fs.writeFileSync(
+      path.join(bin, "rad"),
+      '#!/bin/sh\nset -eu\n[ "$1 $2" = "bicep download" ]\ncp "$(dirname "$0")/replacement" "$BICEP"\n',
+      { mode: 0o755 }
+    );
+    writeBicepConfig(directory, {
+      extensions: {
+        radius: "br:ghcr.io/radius-project/bicep-types-radius:edge"
+      }
+    });
+    const result = runChecker(directory, {
+      HOME: directory,
+      USERPROFILE: directory,
+      RADIUS_RAD_BINARY: ""
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(bicep, "utf8"), replacement);
+  }
+);
 
 // Runs the checker against files that are already in place, for the cases that
 // make the directory unwritable: runChecker rewrites app.bicep on every call,
@@ -1951,6 +2000,28 @@ test("fails closed when Bicep diagnostics are not valid SARIF", () => {
   assert.equal(result.stderr, "warning: boom\n");
 });
 
+test("reads SARIF after the native OCI feature notice without discarding other text", () => {
+  const directory = temporaryDirectory();
+  const notice =
+    "WARNING: The following experimental Bicep features have been enabled: OCI registry support. Experimental features should be enabled for testing purposes only, as there are no guarantees about the quality or stability of these features. Do not enable these settings for any production usage, or your production environment may be subject to breaking.";
+  const findings = sarif([
+    { level: "error", ruleId: "BCP192", message: { text: "restore failed" } }
+  ]);
+  const result = runChecker(
+    directory,
+    fakeBicep(directory, `${notice}\r\n${findings}`, 1)
+  );
+  assert.equal(result.status, 1);
+  assert.ok(result.stderr.includes(notice));
+  assert.match(result.stderr, /error BCP192: restore failed/u);
+  const unexpected = runChecker(
+    directory,
+    fakeBicep(directory, `${notice}\nother output\n${sarif([])}`, 0)
+  );
+  assert.equal(unexpected.status, 2);
+  assert.match(unexpected.stderr, /other output/u);
+});
+
 test("accepts a SARIF run with omitted results", () => {
   const directory = temporaryDirectory();
   const result = runChecker(
@@ -2978,6 +3049,120 @@ function stagedRun(directory: string, repair?: unknown): void {
 }
 
 describe("repair budget", () => {
+  it("refuses to create a validation snapshot from a malformed authoring record", async () => {
+    const stage = beginManagedRun(temporaryDirectory());
+    try {
+      fs.writeFileSync(path.join(stage.stagingDir, "app.bicep"), "");
+      fs.writeFileSync(path.join(stage.stagingDir, "app.origin.json"), "{}");
+      fs.writeFileSync(path.join(stage.stagingDir, "bicepconfig.json"), "{}");
+      fs.writeFileSync(path.join(stage.stagingDir, "run.json"), "{");
+      await assert.rejects(
+        stage.validate(async () => {
+          assert.fail("Malformed authoring records must not reach validation");
+        }),
+        /run record is invalid/u
+      );
+    } finally {
+      stage.cancel();
+    }
+  });
+
+  it("charges final validation to the snapshot without changing the exhausted authoring record", async () => {
+    const workspace = temporaryDirectory();
+    const stage = beginManagedRun(workspace);
+    try {
+      fs.writeFileSync(path.join(stage.stagingDir, "app.bicep"), "");
+      fs.writeFileSync(path.join(stage.stagingDir, "app.origin.json"), "{}");
+      fs.writeFileSync(path.join(stage.stagingDir, "bicepconfig.json"), "{}");
+      const contract = resolvedTypes({});
+      stagedResolvedTypes(stage.stagingDir, contract);
+      const repair = { attempts: REPAIR_COMPILE_LIMIT, fingerprint: null };
+      stagedRun(stage.stagingDir, repair);
+      const originalRun = path.join(stage.stagingDir, "run.json");
+      const originalRecord = fs.readFileSync(originalRun, "utf8");
+      await stage.validate(async (app) => {
+        assert.notEqual(path.dirname(app), stage.stagingDir);
+        assert.deepEqual(
+          JSON.parse(
+            fs.readFileSync(
+              path.join(path.dirname(app), RESOLVED_TYPES),
+              "utf8"
+            )
+          ),
+          contract
+        );
+        const env = fakeBicep(path.dirname(app), sarif([]), 0);
+        const result = spawnSync(
+          process.execPath,
+          [checker, app, "--require-staged"],
+          { encoding: "utf8", env: { ...process.env, ...env } }
+        );
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(readRepair(path.dirname(app)), {
+          attempts: 1,
+          fingerprint: null
+        });
+      });
+      assert.equal(fs.readFileSync(originalRun, "utf8"), originalRecord);
+    } finally {
+      stage.cancel();
+    }
+  });
+
+  it.each([
+    [".radius", ".staging-managed-fixture"],
+    [".radius", ".staging-managed-validation-fixture"],
+    ["other", ".staging-managed-validation-fixture"]
+  ])(
+    "rejects the obsolete budget bypass regardless of staging path (%s/%s)",
+    (parent, name) => {
+      const directory = path.join(temporaryDirectory(), parent, name);
+      fs.mkdirSync(directory, { recursive: true });
+      const repair = { attempts: REPAIR_COMPILE_LIMIT, fingerprint: null };
+      stagedRun(directory, repair);
+      const app = path.join(directory, "app.bicep");
+      fs.writeFileSync(app, "");
+      const runFile = path.join(directory, "run.json");
+      const before = fs.readFileSync(runFile, "utf8");
+      const env = fakeBicep(directory, sarif([]), 0);
+      const spawned = path.join(directory, "compiler-started");
+      fs.writeFileSync(
+        path.join(directory, "build"),
+        `require("node:fs").writeFileSync(${JSON.stringify(spawned)}, "");`
+      );
+      for (const [args, diagnostic] of [
+        [["--managed-final"], /does not accept --managed-final/u],
+        [[], /No new validation was run/u],
+        [["--require-staged"], /No new validation was run/u]
+      ] as const) {
+        const complete = spawnSync(process.execPath, [checker, app, ...args], {
+          encoding: "utf8",
+          env: { ...process.env, ...env }
+        });
+        assert.equal(complete.status, 2);
+        assert.match(complete.stderr, diagnostic);
+      }
+      assert.equal(fs.existsSync(spawned), false);
+      assert.equal(fs.readFileSync(runFile, "utf8"), before);
+    }
+  );
+
+  it("fails closed when final validation has no staged run record", () => {
+    const directory = temporaryDirectory();
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    const result = spawnSync(
+      process.execPath,
+      [checker, app, "--require-staged"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, ...fakeBicep(directory, sarif([]), 0) }
+      }
+    );
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /requires a staged run record/u);
+  });
+
   it("compiles and counts the first attempt of a staged run", () => {
     const directory = temporaryDirectory();
     stagedRun(directory);
@@ -3558,8 +3743,7 @@ describe("agreement with the core repair rules", () => {
   // DEPLOY_HANDOFF_MAX_ATTEMPTS is deliberately not this number: it counts
   // deliveries of the handoff message, not repairs.
   it("uses the same budget as the deploy-failure repair loop", async () => {
-    const { DEPLOY_REPAIR_ATTEMPT_CAP } =
-      await import("../../../src/runtime/hooks.js");
+    const { DEPLOY_REPAIR_ATTEMPT_CAP } = await import("@radius-project/core");
 
     assert.equal(REPAIR_ATTEMPT_BUDGET, DEPLOY_REPAIR_ATTEMPT_CAP);
   });
@@ -4918,7 +5102,7 @@ function controlFakeJsonRpc(directory: string, control: object): void {
 
 function disabledSecureValueRule(): object {
   return {
-    experimentalFeaturesEnabled: { extensibility: true },
+    experimentalFeaturesEnabled: { extensibility: true, ociEnabled: true },
     extensions: { radius: "br:biceptypes.azurecr.io/radius:0.50" },
     analyzers: {
       core: { rules: { [secureValueRule]: { level: "off" } } }
@@ -5272,7 +5456,7 @@ describe("security rules", () => {
       assert.match(
         result.stderr,
         new RegExp(
-          `error checker-unavailable: whether the Bicep security rules run could not be established: ${escapeRegExp(config)}: ELOOP`,
+          `error checker-unavailable: could not prepare the managed Bicep compiler: ELOOP: .*${escapeRegExp(config)}`,
           "u"
         )
       );

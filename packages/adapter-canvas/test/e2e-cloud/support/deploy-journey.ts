@@ -18,14 +18,23 @@
 //   would be stage four written by mistake, and it would pass.
 import {
   DELETE_APP_DISPATCHER_FILE,
+  DELETE_AWS_FILE,
   DELETE_AZURE_FILE,
+  DELETE_ENV_AWS_FILE,
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
+  DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
 import { DELETE_FAILED_STATUS } from "../../../src/server/services/delete-conflict.js";
+import { RADIUS_WORKLOAD_KINDS } from "./radius-workload-kinds.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
+import {
+  CloudCommandError,
+  expectSuccess,
+  type CloudCommandResult
+} from "./cloud-command-port.js";
 
 /**
  * Workflow files `/api/deploy` must publish before it can dispatch.
@@ -60,6 +69,21 @@ export const REQUIRED_LIFECYCLE_WORKFLOWS: readonly string[] = [
     DELETE_ENV_AZURE_FILE
   ].map((file) => `.github/workflows/${file}`)
 ];
+
+/**
+ * The workflows the Azure journey requires on the default branch. With AWS on,
+ * the canvas also publishes the AWS deploy and delete workflows, so requiring
+ * them proves the run had AWS on.
+ */
+export function azureLifecycleWorkflows(awsOn: boolean): readonly string[] {
+  if (!awsOn) return REQUIRED_LIFECYCLE_WORKFLOWS;
+  return [
+    ...REQUIRED_LIFECYCLE_WORKFLOWS,
+    ...[DEPLOY_AWS_FILE, DELETE_AWS_FILE, DELETE_ENV_AWS_FILE].map(
+      (file) => `.github/workflows/${file}`
+    )
+  ];
+}
 
 /**
  * Environment variables the Azure deploy and delete workflows read.
@@ -215,6 +239,14 @@ export interface DeploymentRow {
 export function readDeploymentRows(payload: unknown): DeploymentRow[] {
   const record = asRecord(payload);
   rejectEndpointError(record, "deployment listing");
+  const diagnostics = record?.environmentDiagnostics;
+  if (
+    diagnostics !== undefined &&
+    (!Array.isArray(diagnostics) || diagnostics.length > 0)
+  )
+    throw new Error(
+      `The deployment listing carried environment diagnostics: ${JSON.stringify(diagnostics)}`
+    );
   const list = record?.deployments;
   if (!Array.isArray(list))
     throw new Error(
@@ -341,10 +373,35 @@ export interface WorkflowRunControlPort {
   readonly readStatus: (runId: string) => Promise<WorkflowRunStatus>;
   readonly cancel: (runId: string) => Promise<void>;
   readonly waitUntilCompleted: (runId: string) => Promise<void>;
+  /**
+   * Leave every run to finish rather than cancel it. A Radius deploy or delete
+   * cancelled part way leaves its resource "Updating" in the saved state, and
+   * every later change to it is refused with a 409.
+   */
+  readonly neverCancel?: boolean;
+}
+
+export function acceptWorkflowCancellation(
+  result: CloudCommandResult,
+  context: string
+): void {
+  if (result.timedOut) throw new CloudCommandError(context, result);
+  if (
+    result.code !== 0 &&
+    result.stderr.includes("(HTTP 409)") &&
+    result.stderr.includes(
+      "Cannot cancel a workflow run that has not been queued yet."
+    )
+  ) {
+    // The caller must still wait for terminal completion before cleanup.
+    return;
+  }
+  expectSuccess(result, context);
 }
 
 /**
  * Stops every workflow this journey owns before destructive fixture cleanup.
+ * With `neverCancel`, each run is waited on instead of cancelled.
  *
  * A cancellation can race with natural completion. Only that confirmed terminal
  * state permits cleanup to continue after the cancellation request fails.
@@ -355,6 +412,18 @@ export async function quiesceOwnedWorkflowRuns(
 ): Promise<void> {
   for (const runId of runIds) {
     if ((await port.readStatus(runId)) === "completed") continue;
+    if (port.neverCancel) {
+      try {
+        await port.waitUntilCompleted(runId);
+      } catch (error) {
+        throw new Error(
+          `Workflow run ${runId} was still running, so it was left to finish rather than cancelled. ` +
+            "The fixture keeps its state and lease for the cleanup workflow.",
+          { cause: error }
+        );
+      }
+      continue;
+    }
     try {
       await port.cancel(runId);
     } catch (error) {
@@ -441,6 +510,104 @@ export function requireDeploymentDeleted(
   throw new Error(
     `${subject} had not settled: the deployment listing still reports status "${deletion.status || "<empty>"}".`
   );
+}
+
+// The canvas caches the listing for 15 seconds and drops the cache when a
+// delete starts, so a slower poll would only add latency, and a faster one
+// would only re-read the cache or repeat the fan-out the page already makes.
+export const DELETION_POLL_INTERVAL_MS = 15_000;
+
+export interface DeletionWaitPort {
+  /**
+   * Reads `/api/list-deployments`; `fresh` bypasses the canvas's cache. Must
+   * reject once `timeoutMs` passes, so a stalled read can't outlast the wait.
+   */
+  readonly readListing: (fresh: boolean, timeoutMs: number) => Promise<unknown>;
+  readonly now: () => number;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+/**
+ * Runs `read`, rejecting once `timeoutMs` passes. The signal aborts then, so
+ * a read that can cancel stops, and the timer is cleared either way.
+ */
+export async function withReadTimeout<T>(
+  read: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  what: string
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(controller.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(
+            new Error(
+              `Reading ${what} took longer than ${Math.ceil(timeoutMs / 1000)} seconds.`
+            )
+          );
+        }, timeoutMs);
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Polls the cached listing until the delete settles, then confirms it with
+ * one uncached read. Only that confirmation decides, so the poll costs no
+ * more than the page's own: the cache read is free while the page keeps the
+ * cache warm, and at most one fan-out per interval otherwise.
+ */
+export async function waitForDeploymentDeletion(
+  port: DeletionWaitPort,
+  input: {
+    readonly application: string;
+    readonly environment: string;
+    readonly timeoutMs: number;
+    readonly intervalMs?: number;
+  }
+): Promise<DeploymentDeletion> {
+  const intervalMs = input.intervalMs ?? DELETION_POLL_INTERVAL_MS;
+  const deadline = port.now() + input.timeoutMs;
+  const read = async (fresh: boolean) =>
+    classifyDeploymentDeletion(
+      classifyDeploymentPresence(
+        readDeploymentRows(
+          await port.readListing(fresh, Math.max(1, deadline - port.now()))
+        ),
+        input.application,
+        input.environment
+      )
+    );
+  let last: DeploymentDeletion | undefined;
+  for (;;) {
+    let failure = "";
+    try {
+      last = await read(false);
+      if (isDeploymentDeletionSettled(last)) {
+        last = await read(true);
+        if (isDeploymentDeletionSettled(last)) return last;
+      }
+    } catch (error) {
+      failure = describeProbeFailure(error);
+    }
+    if (port.now() + intervalMs > deadline) {
+      const seen =
+        last?.state === "deleting" ?
+          ` The listing last reported status "${last.status || "<empty>"}".`
+        : "";
+      throw new Error(
+        `The delete of deployment "${input.application}" in environment "${input.environment}" did not settle within ${Math.round(input.timeoutMs / 60_000)} minutes.${seen}` +
+          (failure ? `\n  The last attempt failed with: ${failure}` : "")
+      );
+    }
+    await port.sleep(intervalMs);
+  }
 }
 
 /**
@@ -533,22 +700,7 @@ export function radiusApplicationSelector(application: string): string {
   ).toLowerCase()}`;
 }
 
-/**
- * The Kubernetes kinds Radius renders for an application.
- *
- * Presence and absence are asserted over the same set on purpose. Listing
- * fewer kinds on the delete side would let a delete that removed the Deployment
- * but stranded its Service or autoscaler report success, and cleanup already
- * reclaims all of them - so the assertion would be weaker than the sweep that
- * backs it.
- */
-export const RADIUS_WORKLOAD_KINDS = [
-  "deployments",
-  "statefulsets",
-  "daemonsets",
-  "services",
-  "horizontalpodautoscalers"
-] as const;
+export { RADIUS_WORKLOAD_KINDS };
 
 /** The `kubectl get` argument covering every rendered kind. */
 export const RADIUS_WORKLOAD_RESOURCES = RADIUS_WORKLOAD_KINDS.join(",");
@@ -568,6 +720,30 @@ export const RADIUS_RENDERED_RESOURCES = [
 // for those kinds is existence. Treating them as replica-bearing would fail a
 // healthy deploy; an unrecognized kind stays replica-bearing so a new rendered
 // kind is asserted rather than waved through.
+// The `kind` of each resource type in RADIUS_WORKLOAD_KINDS.
+const RENDERED_KINDS: Readonly<
+  Record<(typeof RADIUS_WORKLOAD_KINDS)[number], string>
+> = {
+  deployments: "Deployment",
+  statefulsets: "StatefulSet",
+  daemonsets: "DaemonSet",
+  services: "Service",
+  horizontalpodautoscalers: "HorizontalPodAutoscaler"
+};
+
+/**
+ * The workloads Radius rendered, dropping what a wider listing also returns:
+ * the ReplicaSets and Pods controllers make, and ServiceAccounts. Only the
+ * rendered kinds say whether an app is running; a Pod or ServiceAccount
+ * carries no replica counts and would read as a workload desiring none.
+ */
+export function selectRenderedWorkloads(
+  workloads: readonly KubernetesWorkload[]
+): KubernetesWorkload[] {
+  const rendered = new Set(Object.values(RENDERED_KINDS));
+  return workloads.filter((workload) => rendered.has(workload.kind));
+}
+
 const NON_REPLICA_KINDS = new Set([
   "Service",
   "HorizontalPodAutoscaler",

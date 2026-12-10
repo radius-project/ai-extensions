@@ -46,7 +46,11 @@ export type {
   RunRadBicepPublishExtensionOptions,
   RunRadBicepPublishOptions
 } from "./rad.js";
-export { RadProcessError } from "./rad.js";
+export {
+  isRadProcessExitUnconfirmed,
+  RadProcessError,
+  RadProcessExitUnconfirmedError
+} from "./rad.js";
 export {
   readWorkflowRun,
   readWorkflowRunWithMetadata,
@@ -84,3 +88,66 @@ export {
 export * as ghcrBootstrap from "./ghcr-bootstrap.js";
 
 export * from "./setup-workflow-content.js";
+export * from "./deployment-command-bindings.js";
+export * from "./deployment-repository.js";
+export * from "./deployment-workspace.js";
+export * from "./deployment-observation-bindings.js";
+export * from "./deployment-templates.js";
+export * from "./deployment-parameters.js";
+export * from "./deployment-dispatch.js";
+export * from "./deployment-monitor.js";
+export * from "./deployment-outcome.js";
+export * from "./deployment-service-dependencies.js";
+export * from "./workflow-observation-scope.js";
+export * from "./deployment-bindings.js";
+export * from "./deployment-workflows.js";
+export * from "./deployment-lookup.js";
+export * from "./deployment-cleanup-marker.js";
+export * from "./deployment-identity.js";
+export * from "./deployment-owner.js";
+export {
+  createDeploymentRuntime,
+  type DeploymentRuntime,
+  type DeploymentRuntimePorts,
+  type DeploymentStartResult,
+  type DeploymentStartContext,
+  type DeploymentStartInput,
+  type DeploymentWorkspace
+} from "./runtime-deployment.js";
+export * from "./deployment-repair.js";
+export * from "./production-deployment.js";
+export * from "./graph-source-bindings.js";
+export * from "./graph-artifacts.js";
+export {
+  inspectEnvironments,
+  type EnvironmentInspectionRead
+} from "./environment-inspection.js";
+export {
+  matchesApplicationDeleteWorkflow,
+  resolveApplicationDeleteRevision,
+  resolveDeleteTemplateCommit,
+  renderImmutableDeleteBundle,
+  resolveImmutableDeleteBundle,
+  immutableDeleteBundleTag,
+  ImmutableDeleteBundleError,
+  verifyDeleteBundleCommit
+} from "./application-delete-revision.js";
+export {
+  deleteApplicationWorkflowFiles,
+  deleteEnvironmentWorkflowFiles,
+  renderDeleteWorkflowBundle,
+  azureOnlyDeleteWorkflows
+} from "./delete-workflow-templates.js";
+export {
+  applicationDeleteRunTitle,
+  dispatchApprovedApplicationDelete,
+  dispatchWasRejected,
+  readDispatchResponse,
+  type ApplicationDeleteDispatchResult
+} from "./application-delete-dispatch.js";
+export { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
+export * from "./deployment-mutation-claims.js";
+export * from "./application-delete-recovery.js";
+export { createRadiusEnvironmentWorkflowDeletion } from "./radius-environment-workflow-deletion.js";
+export * from "./azure-environment-delete-dispatch.js";
+export * from "./azure-environment-delete-binding.js";

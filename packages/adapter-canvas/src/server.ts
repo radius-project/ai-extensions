@@ -1,6 +1,46 @@
-import { workflowTempFile } from "@radius-project/adapter-shared";
-import { ensureAzureServicePrincipal } from "@radius-project/core";
-import { createAzureRecoveryPort } from "./server/services/azure-setup-recovery.js";
+import { optionalString } from "./runtime/util.js";
+import type { ProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
+import {
+  type CommandResult,
+  runCliCommand,
+  runAwsCli,
+  runGitHubJsonRequest,
+  VERIFY_WORKFLOW_FILE,
+  type EnvironmentOperationRunner,
+  sleepMs,
+  preflightRepoAdmin,
+  ghOrThrow
+} from "./runtime/environment-setup-effects.js";
+
+import { graphSourceOptions } from "./graph-source-options.js";
+import {
+  createDeploymentLookup,
+  createDeploymentRepository,
+  createDeploymentIdentityReader,
+  createDeploymentObservationBindings,
+  createGraphSourceBindings,
+  createRadiusEnvironmentWorkflowDeletion,
+  readWorkspaceFile,
+  type DeploymentRuntime
+} from "@radius-project/adapter-shared";
+import { createDeploymentViews } from "./server/services/deployment-views.js";
+import { createCanvasGraphSources } from "./server/graph-sources.js";
+import { createDeploymentAbandonmentViewService } from "./server/services/deployment-abandonment-view.js";
+import {
+  classifyDeployDispatchFailure,
+  resolveDeployRepairLoop,
+  deploymentHandoffEligible,
+  deploymentNoticeEligible,
+  DEPLOY_HANDOFF_MAX_ATTEMPTS,
+  DEPLOY_HANDOFF_RETRY_DELAY_MS
+} from "@radius-project/core";
+export {
+  classifyDeployDispatchFailure,
+  resolveDeployRepairLoop,
+  DEPLOY_HANDOFF_MAX_ATTEMPTS,
+  DEPLOY_HANDOFF_RETRY_DELAY_MS
+};
+
 // Canvas adapter — HTTP server host for the webview.
 //
 // Owns the local loopback server that backs each canvas instance: the declared
@@ -12,58 +52,34 @@ import { createAzureRecoveryPort } from "./server/services/azure-setup-recovery.
 // extension.ts.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { rmSync } from "node:fs";
+
 import {
   buildRemediation,
   computeGraphDiff,
-  DEPLOY_RAD_COMMANDS_STEP,
   deployStatusKeys,
-  fetchBicepFromRepo,
   fetchRecipePack,
-  isKubernetesNamespace,
   mergeDeployedGraphDisplayMetadata,
   mergeDeployedGraphMetadata,
   projectDeployedGraph,
-  projectSafeApplicationGraph,
   resolveRecipeOutputs,
-  DEFAULT_STATE_ARCHIVE,
-  OCI_STATE_BACKEND,
   remediationSessionMessage,
   remediationView,
   stateRegistryForEnvironment
 } from "@radius-project/core";
-import { WORKFLOW_READ_LIMITS } from "@radius-project/core";
 import type { Remediation, RemediationView } from "@radius-project/core";
-import {
-  buildGraphViaRad,
-  createWorkflowReadSession,
-  type WorkflowReadRequest
-} from "@radius-project/adapter-shared";
-import {
-  BARE_GH_COMMAND_PRESENTATION,
-  displayGhCommand,
-  presentedRemediationView,
-  presentRemediation
-} from "./gh-command-display.js";
+import { buildGraphViaRad } from "@radius-project/adapter-shared";
+import { presentRemediation } from "./gh-command-display.js";
 import { resolveGhCommandPresentation } from "./gh-command-resolution.js";
+
 import {
-  describeMissingGitHubAppAccess,
-  GITHUB_APP_ACCESS_PROBES,
-  isGitHubAppBotLogin
-} from "./github-app-installation.js";
-import {
-  sharedCredentials,
-  cloudCredential,
   listCredentialProfiles,
   saveCredentialProfile,
   deleteCredentialProfile,
   recordGraphBuildEvent
 } from "./shared.js";
 import type {
-  CanvasGraphResource,
   CanvasState,
   DeployErrorKind,
   GraphBuildEvent,
@@ -74,194 +90,79 @@ import type {
 const GH_COMMAND_PRESENTATION = resolveGhCommandPresentation();
 import {
   fetchFileFromRepo,
-  fetchFileFromRepoResult,
   github,
   cliExec,
   runCommand,
-  commitFileToRepo,
   getDefaultBranch,
   getBranchHeadSha,
-  createBranchRef,
-  createPullRequestApi,
-  ghApiJson,
   getGitHubIdentity,
   getGhPackageCredentials,
-  ghCommandCredentialSource,
   resetGhIdentityCache,
-  createSelectedGhExecutor,
-  selectedGhApiJson,
-  selectedGetDefaultBranch,
-  selectedGetBranchHeadSha,
-  selectedCreateBranchRef,
-  selectedCreatePullRequest,
-  selectedFetchFileFromRepo,
-  selectedFetchFileFromRepoResult,
   redactGhCredentials
 } from "./gh.js";
-import type {
-  CliOptions,
-  GitHubIdentityAccount,
-  SelectedGhExecutor
-} from "./gh.js";
+
 import {
-  buildAppDeleteArgs,
-  buildFederatedCredentialDeleteArgs,
-  isAzResourceNotFound,
   parseServedReposFromSubjects,
   isUuid,
-  isValidRepoSlug,
-  isAksClusterName,
-  isResourceGroupName,
-  GITHUB_API_VERSION
+  isValidRepoSlug
 } from "./azure-oidc.js";
-import type { GitHubJsonResponse } from "./azure-oidc.js";
-import { bootstrapGHCRStatePackage, deleteGHCRStatePackage } from "./ghcr.js";
+import { type AwsEnvironmentAccess } from "./server/services/aws-environment-access.js";
+import { removeAwsDeployIdentityLock } from "./server/services/aws-deploy-identity-lock.js";
+
+import { deleteGHCRStatePackage } from "./ghcr.js";
 import { resolveGeneratorVersion } from "./generator-version.js";
 import {
-  classifyProvider,
-  parseGitHubEnvironmentVariables
-} from "./provider-classification.js";
-import {
-  appParams,
-  resolveDeployParams,
-  partitionParams,
-  buildDeployRadCommand,
-  buildAppGraphRadCommand,
-  extractAppName
-} from "./bicep.js";
+  createEnvironmentProviderReader,
+  createEnvironmentTargetReader
+} from "./server/services/environment-target.js";
+import { createAwsTrustRepairService } from "./server/services/aws-trust-repair.js";
+import { requireCurrentAwsWorkflows } from "./server/services/aws-workflow-compatibility.js";
+import { appParams } from "./bicep.js";
 import {
   commitWorkspaceBranchResolution,
   createWorkspaceGitHub,
   currentWorkspaceBranch,
   defaultBranchForState,
   resolveWorkspaceBicep,
-  fetchWorkspaceFile,
   isWorkspaceSelection,
   resolveGraphBranchForRequest,
   modelingRunLastActivityAtMs,
   resolveSessionId,
   toSafeRepoRelPath,
-  uncommittedGeneratedPaths,
   workspaceGraphJsonPath,
   workspaceSourceRevision
 } from "./workspace.js";
 import { readSelectedSourceRevision } from "./app-model-authoring-failure.js";
-import {
-  DEFAULT_CANVAS_PAGE,
-  DEPLOY_REPAIR_ATTEMPT_CAP
-} from "./runtime/hooks.js";
+import { DEFAULT_CANVAS_PAGE } from "./runtime/hooks.js";
 import { observeWorkspaceModelingRun } from "./runtime/modeling-activity.js";
-import {
-  buildVerifyWorkflowDispatchArgs,
-  planCredentialVerification
-} from "./verification-plan.js";
+
 import {
   operations,
   isTerminalState,
-  isStale,
-  hasCompleteVerificationIdentity,
   toClientView,
   createOperation,
-  buildStages,
   buildDeleteStages,
   OPERATION_KIND_DELETE,
   matchDeleteOperationEnvironment,
-  enterStage,
-  setStageState,
-  hasWarnings,
-  addLegacyStep,
-  setContext,
-  setCanonicalEnvironment,
-  setCloudContext,
-  getSetupArtifactLedger,
-  recordAzureApp,
-  recordServicePrincipal,
-  recordCreatedFederatedCredential,
-  recordCreatedRoleAssignment,
-  recordGitHubEnvironment,
-  recordGitHubEnvironmentVariable,
-  promoteCreatedGitHubEnvironment,
-  recordCommitState,
-  recordCommittedWorkflowFile,
-  recordCleanupState,
-  recordCleanupDeletion,
-  reconcileRestoredOperation,
-  cleanupArtifactIdentity,
-  cleanupTargetKey,
-  formatGitHubEnvironmentLabel,
-  hasReachedSetupCommitPoint,
-  projectCleanupSummary,
-  finish,
-  finishSucceeded,
-  canDismissOperation,
-  dismissOperation,
-  canResumeInput,
-  requireInput,
-  resumeAfterInput,
-  getAzureAppCreateContinuation,
-  setAzureAppCreateContinuation,
-  setExecutionActive,
-  announceOperationTerminal,
-  shouldStop,
-  stopAtBoundary,
-  setCommandState,
-  providerMutationId,
   providerMutationRecord,
-  provenOwnedCleanupTargets,
-  providerRecoveryManualGuidance,
-  settleProviderMutation,
-  unresolvedProviderMutations,
-  githubEnvironmentVariableRollbackTargets,
-  workflowRollbackCommitState,
-  workflowRollbackTargets,
-  INPUT_REQUIRED_STATE,
-  STAGE_AUTHORIZE_IDENTITY,
-  STAGE_CONFIGURE_ENVIRONMENT,
-  STAGE_VERIFY
+  settleProviderMutation
 } from "./operations.js";
-import type {
-  SetupCleanupArtifactType,
-  SetupCleanupOutcome,
-  SetupCleanupResult
-} from "./operations.js";
-import {
-  radArtifactsDirForSelection,
-  radArtifactsFingerprint
-} from "./remote-rad-artifacts.js";
+
 import {
   prepareSourceRefResources,
   setSourceRefResources
 } from "./source-refs.js";
+import type { SourceRefContextInput, SourceRefEntry } from "./source-refs.js";
+import type { HostCallbackDependencies } from "./runtime/dependencies.js";
 import {
-  generateVerifyWorkflow,
-  generateDeployWorkflow,
-  generateDeleteWorkflow,
-  generatePortalUrl,
   syncRepoWorkflows,
-  DEPLOY_DISPATCHER_FILE,
-  DEPLOY_AZURE_FILE,
-  DELETE_ENV_DISPATCHER_FILE,
-  DELETE_ENV_AZURE_FILE,
-  LEGACY_DEPLOY_WORKFLOW_FILE
+  deleteEnvironmentWorkflowFiles,
+  workflowTemplates
 } from "./infra.js";
 import type { WorkflowCommitFailure } from "./infra.js";
-import {
-  findWorkflowRun,
-  latestWorkflowRunId,
-  getRunDetail,
-  fetchRunLog,
-  extractErrorLines,
-  extractGitHubActionsStepLog,
-  explainOidcEnterpriseClaim,
-  explainNoSubscriptions,
-  explainRepoAccessForEnvSetup,
-  isGitHubRateLimitError,
-  isSelectedGhAuthorizationError,
-  selectedCommandAuthorizationError
-} from "./deploy.js";
+import { findWorkflowRun, getRunDetail } from "./deploy.js";
 import {
   applyDeployMessages,
-  applyDeployStatusToResources,
   buildDeployMessageMap,
   buildDeployStatusMap,
   createDeployStatusReader,
@@ -286,48 +187,20 @@ import { createProductionCanvasServerDependencies } from "./server/dependencies.
 import { createServerRouteTable } from "./server/route-table.js";
 import { createLivenessSourceRoutes } from "./server/routes/liveness-source.js";
 import { createDeploymentsRoutes } from "./server/routes/deployments.js";
-import { probeDeleteConflict } from "./server/services/delete-conflict.js";
+import { createApplicationDeleteBinding } from "./server/services/application-delete-binding.js";
 import { createOperationsStatusRoutes } from "./server/routes/operations-status.js";
+import { type OperationResumeService } from "./server/services/operation-resume.js";
+
+import { type OperationControlService } from "./server/services/operation-control.js";
 import { createOperationsControlRoutes } from "./server/routes/operations-control.js";
-import { checkSetupPullRequestMergeForOperation } from "./server/services/setup-pull-request.js";
-import {
-  cancelVerificationWorkflow,
-  requireVerificationWorkflowIdentity,
-  readVerificationWorkflowState
-} from "./server/services/verification-workflow-cancellation.js";
-import { honorStopBoundary } from "./server/services/operation-stop-boundary.js";
-import {
-  persistBestEffort,
-  persistMutationCheckpoint
-} from "./server/services/setup-checkpoint.js";
-import {
-  CLEANUP_COMMANDS,
-  cleanupRemovedGitHubEnvironment
-} from "./server/services/cleanup-commands.js";
+
 import { createEnvironmentListingCache } from "./server/services/environment-listing-cache.js";
-import type { CleanupCommandKind } from "./server/services/cleanup-commands.js";
-import { runWorkflowRollback } from "./server/services/workflow-rollback.js";
-import type { WorkflowRollbackPorts } from "./server/services/workflow-rollback.js";
-import {
-  createWorkflowRollbackPorts,
-  createSelectedWorkflowRollbackCommand
-} from "./server/services/workflow-rollback-ports.js";
-import type { WorkflowRollbackCommand } from "./server/services/workflow-rollback-ports.js";
-import {
-  rollbackGitHubEnvironmentVariables,
-  type GitHubVariableCommand
-} from "./server/services/github-environment-variable-rollback.js";
+
 import { createRepositoriesRoutes } from "./server/routes/repositories.js";
 import { createAzureDiscoveryRoutes } from "./server/routes/azure-discovery.js";
+import { createAwsDiscoveryRoutes } from "./server/routes/aws-discovery.js";
 import { createTemporaryKubeconfig } from "./server/temporary-kubeconfig.js";
-import { createAzureAutoSetupRoutes } from "./server/routes/azure-auto-setup.js";
-import { createAzureSetupService } from "./server/services/azure-setup.js";
-import {
-  createConfigureEnvironmentService,
-  type ConfigureEnvironmentDependencies
-} from "./server/services/configure-environment.js";
-import type { SetupServices } from "./server/services/setup-outcome.js";
-import { composeAzureAutoSetupDependencies } from "./server/azure-auto-setup-dependencies.js";
+
 import { createIdentityProfilesRoutes } from "./server/routes/identity-profiles.js";
 import { createIdentityAuthRoutes } from "./server/routes/identity-auth.js";
 import {
@@ -347,8 +220,7 @@ import {
   graphRepairHandoffMessage,
   type GraphRepairRequest
 } from "./graph-model-repair.js";
-import { createCreateEnvironmentRoutes } from "./server/routes/create-environment.js";
-import { createSelectedNamespaceClaimsPorts } from "./server/routes/create-environment-namespace-claims.js";
+
 import { validateBrowserMutationRequest } from "./server/browser-mutation.js";
 import type { EnvironmentAccountContext } from "./runtime/environment-account-context.js";
 import {
@@ -356,62 +228,24 @@ import {
   createGitHubSelectionHandleStore
 } from "./server/services/github-account-readiness.js";
 import { createEnvironmentsRoutes } from "./server/routes/environments.js";
+import type { EnvironmentsDependencies } from "./server/routes/environments-types.js";
 import { createDeployRequestService } from "./server/services/deploy-request.js";
-import { createDeployMonitorService } from "./server/services/deploy-monitor.js";
-import { createDeployDispatchService } from "./server/services/deploy-dispatch.js";
+import { createDeployModelSource } from "./server/services/deploy-model-source.js";
+import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
-import { shouldRetryWithKeyringCredential } from "./server/services/workflow-credential-fallback.js";
-import { verifyWorkflowFilesMatchSource } from "./server/services/delete-environment-workflow-verification.js";
 import {
-  ProviderMutationRecoveryError,
-  recordProviderReconciliationFailure
-} from "./server/services/provider-mutation-recovery.js";
-import {
-  pendingBranchDelete,
-  reconcileRecoveredBranchDelete
-} from "./server/services/recovered-branch-delete.js";
-import {
-  branchRefListingArgs,
-  branchRefReadArgs,
-  isNotFoundResponse
-} from "./server/services/branch-absence.js";
-import {
-  buildGitHubEnvironmentDeleteArgs,
   deleteGitHubEnvironmentIdempotent as deleteGitHubEnvironmentPrimitive,
-  parseEnvironmentProviderId,
   selectedEnvironmentReader
 } from "./server/services/github-environment.js";
 
 export { selectedEnvironmentReader };
-import {
-  CleanupJournalPersistenceError,
-  type CleanupIdentityVerdict,
-  cleanupDeletionKind,
-  executeJournaledCleanupDeletion,
-  isCleanupDeletionKind,
-  type CleanupDeletionCommandResult,
-  type CleanupDeletionOutcome,
-  type ExactIdentityRead
-} from "./server/services/cleanup-deletion-journal.js";
-import type { ResourceAbsenceProof } from "./server/services/resource-absence.js";
+
 import {
   ENVIRONMENT_PAGE_SIZE,
-  environmentListingArgs,
   environmentNameFromApiPath,
-  environmentsApiPath,
-  proveEnvironmentAbsent
+  environmentsApiPath
 } from "./server/services/environment-absence.js";
-import {
-  readRecoveredVerificationIdentity,
-  recoverVerificationRun,
-  verificationActionsUrl
-} from "./server/services/recovered-verification-run.js";
-import {
-  planRecoveredCleanup,
-  planRecoveredSchedule
-} from "./server/services/recovered-cleanup-command.js";
-import { createDeployOutcomeService } from "./server/services/deploy-outcome.js";
-import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
+
 import {
   runEnvironmentDeletion,
   statePackageDeletionFailureMessage,
@@ -419,120 +253,34 @@ import {
 } from "./server/services/environment-deletion.js";
 import { createStatePackageDeletion } from "./server/services/state-package-deletion.js";
 import {
-  recordCredentialProvenance,
   listCredentialProvenanceForClient,
   removeCredentialProvenance,
   clearEnvironmentCredentialProvenance,
   withCredentialProvenanceLock
 } from "./credential-provenance.js";
-import { classifyCompletedDeleteEnvRun } from "./server/services/delete-env-run-classifier.js";
-import type {
-  RadiusEnvDeletionOutcome,
-  GitHubEnvDeletionOutcome
-} from "./server/services/environment-deletion.js";
+import type { GitHubEnvDeletionOutcome } from "./server/services/environment-deletion.js";
 import { createDeploymentAbandonmentService } from "./server/services/deployment-abandonment.js";
-import { resolveEnvironmentDeployment } from "./server/services/deployment-resolver.js";
 import type { DeploymentRow } from "./server/services/deployment-resolver.js";
-import { runEnvironmentOperationWorkflow } from "./server/services/environment-operation.js";
-import type { RemediationReference } from "./server/services/environment-operation.js";
-import {
-  monitorVerificationWithSelectedAccount,
-  verificationAcquisitionExpiredCopy,
-  verificationTrackingDeadline
-} from "./server/services/verification-retry.js";
-import { runVerificationRetry as runSelectedVerificationRetry } from "./server/services/verification-retry-runner.js";
+
+import type { EnvironmentOperationRecord } from "./server/services/environment-operation.js";
+
 import type { CanvasServerEntry } from "./server/types.js";
 import type { CanvasServerDependencyOverrides } from "./server/dependencies.js";
 import type { EnvironmentExecutionOwner } from "./runtime/environment-execution-owner.js";
 
+export { reopenProviderReconciliation } from "./runtime/setup-execution.js";
+
 export type { CanvasServerEntry } from "./server/types.js";
 export { resolveDeployStatus } from "./server/services/deployment-resolver.js";
-
-interface CommandResult {
-  code: string | number;
-  stdout: string;
-  stderr: string;
-  // Set when the runner's timeout killed the child. The command's outcome is
-  // then unknown, so no credential fallback may re-run it.
-  timedOut?: boolean;
-}
 
 export {
   persistBestEffort,
   persistMutationCheckpoint
 } from "./server/services/setup-checkpoint.js";
 
-/**
- * Honor a recorded stop at a named safe boundary between remote mutations.
- *
- * Called before a mutation begins and again once its provenance is saved, never
- * while an Azure CLI, GitHub CLI, or HTTP call is in flight. Radius does not
- * kill a running process: it lets the current write finish, records what it did,
- * and stops before the next one. Returns true when the caller may continue.
- */
-export async function guardStopBoundary({
-  operation,
-  boundary,
-  persist,
-  report,
-  respond
-}: {
-  operation: any;
-  boundary: string;
-  persist: () => Promise<void>;
-  report?: (diagnostic: { code: string; message: string }) => void;
-  respond: (status: number, body: Record<string, unknown>) => void;
-}): Promise<boolean> {
-  const proceed = await honorStopBoundary({
-    operation,
-    boundary,
-    persist,
-    report
-  });
-  if (proceed) return true;
-  respond(200, {
-    cancelled: true,
-    code: "operation-stopped",
-    boundary,
-    operationId: operation.operationId,
-    operation: toClientView(operation)
-  });
-  return false;
-}
-
-interface ChildProcessInput {
-  stdin: { end(): unknown } | null;
-}
-
-export function endChildInput(child: ChildProcessInput): void {
-  try {
-    child.stdin?.end();
-  } catch (_error: unknown) {
-    // Closing stdin is best-effort; the command callback remains authoritative.
-  }
-}
-
-function runCliCommand(
-  cmd: string,
-  args: string[],
-  timeout = 60000
-): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    const child = cliExec(cmd, args, { timeout }, (err, stdout, stderr) => {
-      resolve(toGhCommandResult(err, stdout, stderr));
-    });
-    endChildInput(child);
-  });
-}
-
 interface ManagedEnvironment {
   name: string;
   provider?: string;
-}
-
-interface CachedPayload {
-  at: number;
-  payload: unknown;
 }
 
 interface AppBicepHandoffInput {
@@ -548,9 +296,11 @@ interface AppBicepHandoffInput {
   // by the runtime just before it mints attempt tokens and speaks.
   isCurrent?: () => boolean;
   environmentKey?: string;
+  userRequested?: boolean;
 }
 
 export interface DeployRepairHandoffInput {
+  appFile?: string;
   repo: string;
   branch: string;
   error: string;
@@ -625,103 +375,6 @@ function record(value: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value));
 }
 
-// The one adapter from `ghApiJson` to the `GitHubJsonRunner` port. Both the
-// auto-setup routes and the deploy preflight read GitHub variables and OIDC
-// customization through it, so status, body shape, and API version cannot drift
-// between them. `executor` routes the read through a specific signed-in account
-// when the caller has one; the deploy path has no operation context, so it uses
-// the default `gh` credentials, the same identity the rest of the deploy uses.
-async function runGitHubJsonRequest(
-  apiPath: string,
-  executor?: SelectedGhExecutor
-): Promise<GitHubJsonResponse> {
-  const result =
-    executor ?
-      await selectedGhApiJson(executor, apiPath)
-    : await ghApiJson(apiPath, {
-        headers: { "X-GitHub-Api-Version": GITHUB_API_VERSION }
-      });
-  return {
-    ok: result.ok,
-    status: result.status,
-    json:
-      (
-        result.json !== null &&
-        typeof result.json === "object" &&
-        !Array.isArray(result.json)
-      ) ?
-        record(result.json)
-      : null,
-    stderr: result.stderr
-  };
-}
-
-function optionalString(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
-
-function canvasGraphResources(values: unknown[]): CanvasGraphResource[] {
-  return values.map((value) => {
-    const item = record(value);
-    const connections =
-      Array.isArray(item.connections) ?
-        item.connections.map((connection) => {
-          const fields = record(connection);
-          return {
-            ...fields,
-            id: optionalString(fields.id),
-            name: optionalString(fields.name),
-            direction: optionalString(fields.direction)
-          };
-        })
-      : undefined;
-    return {
-      ...item,
-      id: optionalString(item.id),
-      name: optionalString(item.name),
-      type: optionalString(item.type),
-      ...(connections ? { connections } : {})
-    };
-  });
-}
-
-// Composition root for the cooperative controls in the same `operations-status`
-// family: stop, continue, rollback, and the setup, verification, and cleanup
-// retries.
-//
-// Eligibility, command identity, and the retry snapshot are imported directly by
-// the route module from `operations.ts`, which is independently tested; the
-// merge proof stays in its own service with a single GitHub port. What is
-// injected here is the genuine I/O the routes cannot decide alone.
-function requiredVerificationWorkflowContext(op: {
-  operationId: string;
-  repo?: unknown;
-  verification?: unknown;
-  context?: unknown;
-  [key: string]: unknown;
-}): {
-  identity: ReturnType<typeof requireVerificationWorkflowIdentity>;
-  login: string;
-} {
-  const identity = requireVerificationWorkflowIdentity(op);
-  const operationContext =
-    op.context && typeof op.context === "object" ? op.context : null;
-  const login =
-    (
-      operationContext &&
-      "githubLogin" in operationContext &&
-      typeof operationContext.githubLogin === "string"
-    ) ?
-      operationContext.githubLogin.trim()
-    : "";
-  if (!login) {
-    throw new Error(
-      "The interrupted setup does not record the GitHub account that started it."
-    );
-  }
-  return { identity, login };
-}
-
 // Composition root for the `azure-discovery` routes. Four seams:
 // `az` runner (which carries the agent-session-stripped `cliExec` environment
 // the Azure setup routes run under), the general trimmed-stdout CLI runner the
@@ -735,6 +388,10 @@ const azureDiscoveryRoutes = createAzureDiscoveryRoutes({
   parseServedReposFromSubjects: (subjects) =>
     parseServedReposFromSubjects(subjects as Iterable<unknown>)
 });
+
+// Composition root for the `aws-discovery` routes: the same trimmed-stdout CLI
+// runner the discovery enumeration uses.
+const awsDiscoveryRoutes = createAwsDiscoveryRoutes({ runCli: runCommand });
 
 // Composition root for the auth/verify half of the `identity-credentials`
 // family. Eight narrow function seams: the CLI runner from `gh.ts`, and the
@@ -750,6 +407,7 @@ const identityAuthRoutes = createIdentityAuthRoutes({
   runSessionPrompt: (prompt) =>
     invokeSessionPrompt(sessionPromptHandler, prompt),
   runCommand: (command, args, options) => runCommand(command, args, options),
+  runAws: (args) => runCliCommand("aws", args, 15000),
   errorMessage
 });
 
@@ -777,22 +435,6 @@ const remediationRoutes = createRemediationRoutes(
 // route modules free of it. The pure helpers (`computeGraphDiff`, `record`, …)
 // are injected rather than imported by the workflows, matching how the sibling
 // families inject `repoMatchesWorkspace`.
-const observeServerWorkspaceModelingRun = (
-  state: CanvasState,
-  repo: string,
-  branches: string[]
-): Promise<number | null> =>
-  observeWorkspaceModelingRun(
-    repo,
-    branches,
-    {
-      repo: state.workspaceRepo ?? "",
-      branch: state.workspaceBranch ?? "",
-      path: state.workspacePath
-    },
-    modelingRunLastActivityAtMs
-  );
-
 function triggerGraphRepairHandoff(
   entry: CanvasServerEntry,
   request: GraphRepairRequest
@@ -814,107 +456,7 @@ function triggerGraphRepairHandoff(
   return attempt;
 }
 
-// The listing TTL and verify-workflow filename are declared here, before the
-// environments composition root reads them eagerly. Their canonical uses stay
-// below with the rest of the cache and verify constants; hoisting only the
-// declaration keeps the module-init read out of the temporal dead zone.
 const ENV_LIST_TTL_MS = 15000;
-const VERIFY_WORKFLOW_FILE = "radius-verify-credentials.yml";
-
-// Reads the environment's stored GitHub variables to determine its provider and
-// the app registration id the delete cleanup targets. Kept beside the
-// `environments` composition root because it is only used by that route's
-// delete flow. Throws on an API/permission failure so the route fails closed.
-async function discoverEnvironmentTarget(
-  repo: string,
-  environment: string
-): Promise<{
-  provider: string;
-  clientId: string;
-  tenantId: string;
-  repoId: number;
-}> {
-  const out = await runCommand(
-    "gh",
-    [
-      "api",
-      `/repos/${repo}/environments/${encodeURIComponent(
-        environment
-      )}/variables?per_page=100`,
-      "--jq",
-      '.variables[] | .name + "\\t" + (.value // "")'
-    ],
-    { timeout: 15000 }
-  );
-  const vars = parseGitHubEnvironmentVariables(out);
-  // Classify the provider by the presence of a canonical, exact-named
-  // configuration variable (see classifyProvider) rather than a regex over
-  // every variable name, and share that logic with the environment listing so
-  // the two paths never disagree about the same environment.
-  const provider = classifyProvider(vars);
-  let repoId = 0;
-  if (provider === "azure") {
-    const repoIdOutput = await runCommand(
-      "gh",
-      ["api", `/repos/${repo}`, "--jq", ".id"],
-      { timeout: 15000 }
-    );
-    repoId = Number(repoIdOutput.trim());
-    if (!Number.isFinite(repoId) || repoId <= 0) {
-      throw new Error("GitHub returned an invalid repository id.");
-    }
-  }
-  return {
-    provider,
-    clientId: vars.AZURE_CLIENT_ID || "",
-    tenantId: vars.AZURE_TENANT_ID || "",
-    repoId
-  };
-}
-
-// Reads what the repository's environments already claim, for the create
-// route's namespace rung. The read runs as the GitHub account pinned to that
-// operation, the same account every other step of the setup uses, so a customer
-// who passed readiness with the selected account is never refused because the
-// ambient `gh` account cannot see the repository. No pinned account means the
-// claims cannot be established, and the rung fails closed on null.
-const namespaceClaimsFor = (
-  accountContext: Pick<EnvironmentAccountContext, "getExecutor">,
-  operationId: string
-) => {
-  const executor = accountContext.getExecutor(operationId);
-  return executor ? createSelectedNamespaceClaimsPorts(executor) : null;
-};
-
-export type EnvironmentOperationRunner = (
-  operationId: string,
-  commandId?: string
-) => Promise<void>;
-
-export function reopenProviderReconciliation(operation: any): boolean {
-  if (!operation || unresolvedProviderMutations(operation).length === 0) {
-    return false;
-  }
-
-  reconcileRestoredOperation(operation);
-  setExecutionActive(operation, false);
-  return true;
-}
-
-export function cleanupProviderRecoveryDisposition(operation: any): {
-  blockers: ReturnType<typeof unresolvedProviderMutations>;
-  mayStartDestructiveCleanup: boolean;
-  mayCompleteCleanup: boolean;
-} {
-  const blockers = unresolvedProviderMutations(operation);
-  return {
-    blockers,
-    mayStartDestructiveCleanup: blockers.every(
-      (mutation) => mutation.kind === "github_branch.delete"
-    ),
-    mayCompleteCleanup: blockers.length === 0
-  };
-}
 
 export function graphDefinitionHash(
   content: string,
@@ -976,15 +518,18 @@ const envListCache = createEnvironmentListingCache();
 // Short-lived cache for the /api/list-deployments listing. The listing fans out
 // into many per-record `gh api` calls, so caching keeps the deploy page snappy
 // across re-opens and the workflow poll. Invalidated when a deploy or delete is
-// dispatched: the deployments route family is handed this same map and evicts
-// from there, while the deploy dispatch service evicts through the
-// `invalidateDeployListCache` seam bound below.
+// dispatched: the deployments route family is handed this same cache and
+// invalidates it there, while the deploy dispatch service invalidates through
+// the `invalidateDeployListCache` seam bound below. Like the environment
+// listing, a listing already in flight when that happens cannot cache what it
+// read.
 const DEPLOY_LIST_TTL_MS = 15000;
-const deployListCache = new Map<string, CachedPayload>();
+const deployListCache = createEnvironmentListingCache();
 
 // Both listing caches are module-scoped, so they outlive any single canvas
 // server instance. Callers that must not observe a listing captured under
-// different external state clear them wholesale through this seam.
+// different external state clear them wholesale through this seam. A clear also
+// stops a listing that is still in flight from caching what it read.
 export function resetListingCaches(
   environments: { clear(): void } = envListCache,
   deployments: { clear(): void } = deployListCache
@@ -1045,12 +590,6 @@ export function releaseDeploymentMutation(
   reservation: DeploymentDispatchReservation
 ): void {
   if (state.deploymentMutation === reservation) delete state.deploymentMutation;
-}
-
-export function deploymentStatusBlocksMutation(status: unknown): boolean {
-  return (
-    status === "pending" || status === "in_progress" || status === "deleting"
-  );
 }
 
 export function localDeploymentBlocksMutation(
@@ -1130,6 +669,7 @@ const workflowSyncState = new Map<string, number>();
 // the session worktree branch (when it matches the repo) so the sync updates
 // both the default branch and the branch a worktree-consistent deploy runs.
 function kickoffWorkflowSync(
+  includeAws: boolean,
   repo: string,
   managedEnvironments: ManagedEnvironment[],
   workingBranch: string
@@ -1143,6 +683,7 @@ function kickoffWorkflowSync(
   workflowSyncState.set(key, Date.now());
   syncRepoWorkflows(repo, managedEnvironments, {
     workingBranch: workingBranch || "",
+    includeAws,
     log: (m) => console.error(`[radius workflow-sync] ${repo}: ${m}`)
   })
     .then((r) => {
@@ -1161,11 +702,6 @@ function kickoffWorkflowSync(
     );
 }
 
-// Bare filename of the shared verify-credentials workflow (matches
-// infra.ts's VERIFY_WORKFLOW_PATH). Used to target a pre-dispatch sync.
-// Declared alongside the other verify constants; see the composition-root copy
-// above for the eagerly-read value.
-
 // Awaited, best-effort pre-dispatch workflow sync. Before the extension runs a
 // committed workflow (deploy / delete / verify), ensure that workflow's files
 // are present on the branch it runs from AND in sync with the upstream Radius
@@ -1173,12 +709,15 @@ function kickoffWorkflowSync(
 // copy. Unlike the throttled background pass (kickoffWorkflowSync), this is
 // scoped to just the workflow about to run (`only`), authors a missing file
 // (`create`), and is awaited so any create/update lands before the dispatch —
-// but a sync failure never blocks the dispatch (we log and proceed). `provider`
+// but Azure keeps its best-effort behavior. AWS provider workflows must pass
+// read-back verification before dispatch because older copies administer EKS
+// access that the deployment role no longer grants. `provider`
 // may be "" when unknown; deploy and delete workflow content is
 // provider-agnostic, so it only matters for verify. `workingBranch` (when it
 // matches the repo) is synced alongside the default branch so a
 // worktree-consistent run uses current files on both.
 async function ensureWorkflowsCurrent(
+  includeAws: boolean,
   repo: string,
   environment: string,
   provider: string,
@@ -1191,6 +730,11 @@ async function ensureWorkflowsCurrent(
 }> {
   if (!repo || !environment || !only || only.length === 0)
     return { created: [], updated: [], failed: [] };
+  let result: Awaited<ReturnType<typeof ensureWorkflowsCurrent>> = {
+    created: [],
+    updated: [],
+    failed: []
+  };
   try {
     const r = await syncRepoWorkflows(
       repo,
@@ -1203,6 +747,7 @@ async function ensureWorkflowsCurrent(
         // the default branch, so a never-committed (or wrongly-refed) file 404s;
         // creating it here makes the dispatch self-healing.
         create: true,
+        includeAws,
         log: (m) => console.error(`[radius workflow-presync] ${repo}: ${m}`)
       }
     );
@@ -1215,7 +760,7 @@ async function ensureWorkflowsCurrent(
         `[radius workflow-presync] ${repo}: ${changed.join(", ")} before dispatch`
       );
     }
-    return {
+    result = {
       // Downstream dispatchers use this list only to decide whether GitHub may
       // still be registering a workflow, including one created concurrently.
       created: [
@@ -1226,8 +771,27 @@ async function ensureWorkflowsCurrent(
     };
   } catch (e) {
     console.error(`[radius workflow-presync] ${repo}: ${errorMessage(e)}`);
-    return { created: [], updated: [], failed: [] };
   }
+  if (includeAws) {
+    await requireCurrentAwsWorkflows(
+      { provider, files: only, workingBranch },
+      {
+        environmentProvider: () =>
+          createEnvironmentProviderReader(runCommand)(repo, environment),
+        defaultBranch: () => getDefaultBranch(repo),
+        templates: async () => ({
+          ...(await workflowTemplates(true).deploy(
+            environment,
+            ".radius/app.bicep"
+          )),
+          ...(await workflowTemplates(true).delete(environment))
+        }),
+        readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
+        errorMessage
+      }
+    );
+  }
+  return result;
 }
 
 // no access to the SDK `session`, so when a graph/generate route finds no
@@ -1406,28 +970,35 @@ function triggerAppBicepHandoff(
   page: string,
   progressView: GraphProgressView = page === "graph-diff" ? "diff" : "graph",
   isCurrent?: () => boolean,
-  environmentKey?: string
+  environmentKey?: string,
+  onFailure?: (message: string) => void,
+  userRequested?: boolean
 ): void {
-  try {
-    if (typeof appBicepHandoff !== "function") return;
-    if (!repo) return;
-    const list = (Array.isArray(branches) ? branches : [branches]).filter(
-      (branch): branch is string => Boolean(branch)
-    );
-    Promise.resolve(
-      appBicepHandoff({
+  const handoff = appBicepHandoff;
+  if (!handoff || !repo) return;
+  const list = (Array.isArray(branches) ? branches : [branches]).filter(
+    (branch): branch is string => Boolean(branch)
+  );
+  void Promise.resolve()
+    .then(() =>
+      handoff({
         repo,
         branches: list,
         page,
         progressView,
         state: entry?.state,
         isCurrent,
-        environmentKey
+        environmentKey,
+        ...(userRequested === undefined ? {} : { userRequested })
       })
-    ).catch(() => {});
-  } catch {
-    /* never let a handoff failure break the response */
-  }
+    )
+    .catch((error: unknown) => {
+      const message = redactGhCredentials(errorMessage(error));
+      console.error(
+        `[radius graph] Application model handoff failed: ${message}`
+      );
+      if (isCurrent?.() !== false) onFailure?.(message);
+    });
 }
 
 // Hand a failed deploy to the agent to repair and redeploy. Fires at most once
@@ -1491,25 +1062,11 @@ export const DEPLOY_OIDC_SUBJECT_CASE_MISMATCH_KIND: DeployErrorKind =
 // never opens an automatic repair loop.
 export const DEPLOY_CLOUD_AUTH_DRIFT_KIND: DeployErrorKind = "cloud-auth-drift";
 
-// Ceiling for the preflight's `az` call. The check is advisory — it can only
-// block on a definitive answer — so a slow or hung `az` must not hold up a
-// deploy that authenticates in Actions rather than locally.
-const AZURE_PREFLIGHT_TIMEOUT_MS = 15000;
-
 // Split a failed `gh workflow run` by whether it proves no run was created.
 // GitHub naming the branch as unresolvable is proof: it rejected the request.
 // Anything else is not — the request can be accepted and the answer lost (the
 // CLI timing out, for one), and the token-scope retry can dispatch twice — so
 // it has to be treated as a run that may exist.
-export function classifyDeployDispatchFailure(stderr: string): DeployErrorKind {
-  if (
-    /no ref found|could not resolve|no commit found for the ref/i.test(
-      stderr || ""
-    )
-  )
-    return DEPLOY_BRANCH_NOT_PUSHED_KIND;
-  return DEPLOY_RUN_UNCONFIRMED_KIND;
-}
 
 // Decide, server-side, whether an incoming deploy continues an existing repair
 // loop, and whether that loop still has budget. The tool validates the attempt
@@ -1518,79 +1075,6 @@ export function classifyDeployDispatchFailure(stderr: string): DeployErrorKind {
 // overwrite the newer deploy or mark it as already owned (which would suppress
 // its own failure handoff). An unbound request is an ordinary deploy and always
 // proceeds.
-export function resolveDeployRepairLoop(
-  state: CanvasState,
-  requestedAttemptId: unknown
-): {
-  repairLoop: boolean;
-  attemptId: string;
-  repairAttempt: number;
-  error?: string;
-} {
-  const requested =
-    typeof requestedAttemptId === "string" ? requestedAttemptId : "";
-  if (!requested) return { repairLoop: false, attemptId: "", repairAttempt: 0 };
-  const current = state?.deployAttempt?.id || "";
-  if (current !== requested) {
-    return {
-      repairLoop: false,
-      attemptId: "",
-      repairAttempt: 0,
-      error: `Deploy attempt "${requested}" is no longer the current attempt for this canvas session, so nothing was deployed. A newer deploy has replaced it; ask the user which deploy to repair.`
-    };
-  }
-  // A repair redeploy only makes sense against a deploy that actually failed.
-  // The attempt stays current after it settles, and the agent was told to keep
-  // passing its id, so without this an attempt-bound call could land on a
-  // deploy that is still running (starting a second workflow run and a second
-  // monitor over the same state) or on one that already succeeded (spending
-  // repair budget on a finished loop, and — because a loop redeploy is marked
-  // agent-owned — silently suppressing the handoff if it fails).
-  const deployStatus = state?.deployStatus || "";
-  if (deployStatus !== "failed") {
-    return {
-      repairLoop: false,
-      attemptId: "",
-      repairAttempt: 0,
-      error:
-        deployStatus === "in_progress" ?
-          `Deploy attempt "${requested}" is still running, so nothing was deployed. Poll the radius_deploy_status tool until it reports success or failed before redeploying.`
-        : `Deploy attempt "${requested}" is not in a failed state, so there is nothing to repair and nothing was deployed. Its repair loop is over. To deploy again, call radius_deploy without an attemptId to start a new deploy.`
-    };
-  }
-  // "failed" covers two different things, and only one is safe to redeploy.
-  // A confirmed failure — GitHub refused the dispatch, or the run finished and
-  // reported failure — leaves nothing in flight. The rest do not: the dispatch
-  // may have been accepted without us learning of it, or monitoring may have
-  // stopped before the run reported, in which case a redeploy would race a
-  // second run against the same target — exactly what the in_progress check
-  // above prevents, arriving by a different route. Deciding this from stored
-  // state keeps the resolver synchronous; re-querying the run would put an
-  // await in front of beginDeployAttempt, which must not happen.
-  if ((state?.deployErrorKind || "") === DEPLOY_RUN_UNCONFIRMED_KIND) {
-    const runUrl = state?.deployRunUrl || "";
-    return {
-      repairLoop: false,
-      attemptId: "",
-      repairAttempt: 0,
-      error: `Deploy attempt "${requested}" never confirmed what happened to its workflow, so a run may still be in flight and nothing was deployed. Redeploying now could start a second run against the same target.${runUrl ? ` Check the run at ${runUrl}` : " Check the repository's Actions tab"} and tell the user what it shows. To deploy again afterwards, call radius_deploy without an attemptId — this attempt cannot be repaired, because its outcome will never be confirmed.`
-    };
-  }
-  // The cap the handoff prompt states is also enforced here, because prompt
-  // text alone is an instruction the agent can lose track of across a long
-  // repair loop. Refusing before anything is dispatched keeps a runaway loop
-  // from burning CI runs.
-  const repairAttempt = (state.deployRepairAttempts || 0) + 1;
-  if (repairAttempt > DEPLOY_REPAIR_ATTEMPT_CAP) {
-    return {
-      repairLoop: false,
-      attemptId: "",
-      repairAttempt: 0,
-      error: `This repair loop has already used its ${DEPLOY_REPAIR_ATTEMPT_CAP} automatic repair attempts, so nothing was deployed. Stop retrying: report the remaining failure and what you tried to the user, and let them decide whether to deploy again from the canvas.`
-    };
-  }
-  return { repairLoop: true, attemptId: requested, repairAttempt };
-}
 
 // Open a new deploy attempt on a reused canvas state. Deliberately
 // synchronous: the reset and the new attempt id must land together, because
@@ -1663,10 +1147,6 @@ export function beginDeployAttempt(
   };
 }
 
-export const DEPLOY_HANDOFF_MAX_ATTEMPTS = 3;
-// Backoff before re-sending a handoff whose delivery was rejected.
-export const DEPLOY_HANDOFF_RETRY_DELAY_MS = 2000;
-
 export function triggerDeployRepairHandoff(
   entry: { state: CanvasState } | undefined,
   instanceId = ""
@@ -1674,28 +1154,7 @@ export function triggerDeployRepairHandoff(
   try {
     if (typeof deployRepairHandoff !== "function") return false;
     const state = entry?.state;
-    if (!state || state.deployStatus !== "failed") return false;
-    if (
-      state.deployErrorKind === DEPLOY_BRANCH_NOT_PUSHED_KIND ||
-      // Refused before dispatch because no federated credential can match the
-      // token GitHub would mint. Repairing the model cannot change that.
-      state.deployErrorKind === DEPLOY_OIDC_SUBJECT_MISSING_KIND ||
-      state.deployErrorKind === DEPLOY_OIDC_SUBJECT_CASE_MISMATCH_KIND ||
-      // Cloud auth drifted since the environment verified: only re-verifying
-      // (not a model repair + redeploy) can fix it, so keep it out of the loop.
-      state.deployErrorKind === DEPLOY_CLOUD_AUTH_DRIFT_KIND ||
-      // An attempt whose run may still be in flight can never be repaired: the
-      // resolver refuses its redeploy. Opening a loop only to refuse its first
-      // call would spend a cycle and tell the agent two different things.
-      state.deployErrorKind === DEPLOY_RUN_UNCONFIRMED_KIND
-    )
-      return false;
-    if (state.deployRepairing) return false;
-    if (
-      state.deployHandoffState === "pending" ||
-      state.deployHandoffState === "failed"
-    )
-      return false;
+    if (!state || !deploymentHandoffEligible(state)) return false;
     const repo =
       state.deployingRepo || state.plannedRepo || state.contextRepo || "";
     const branch = state.deployingBranch || "";
@@ -1793,14 +1252,7 @@ export function triggerDeployFailureNotice(
   try {
     if (typeof deployFailureNotice !== "function") return false;
     const state = entry?.state;
-    if (!state || state.deployStatus !== "failed") return false;
-    if (state.deployErrorKind !== DEPLOY_RUN_UNCONFIRMED_KIND) return false;
-    if (
-      state.deployNoticeState === "pending" ||
-      state.deployNoticeState === "delivered" ||
-      state.deployNoticeState === "failed"
-    )
-      return false;
+    if (!state || !deploymentNoticeEligible(state)) return false;
     const repo =
       state.deployingRepo || state.plannedRepo || state.contextRepo || "";
     const branch = state.deployingBranch || "";
@@ -1887,199 +1339,6 @@ function runGhForDeploy(
   });
 }
 
-// Like runGhForDeploy but feeds a value (e.g. a secret JSON) over stdin so it
-// never lands on the argv/process list.
-function runGhWithStdinForDeploy(
-  args: string[],
-  stdin: string,
-  options: { env?: NodeJS.ProcessEnv } = {}
-): Promise<CommandResult> {
-  return new Promise((resolve) => {
-    const child = cliExec(
-      "gh",
-      args,
-      { timeout: 30000, ...(options.env ? { env: options.env } : {}) },
-      (err, stdout, stderr) => {
-        resolve(toGhCommandResult(err, stdout, stderr));
-      }
-    );
-    if (stdin !== undefined) child.stdin?.end(stdin);
-  });
-}
-
-// Dispatch the just-committed delete-environment workflow and wait for its run
-// to finish. Tearing down the Radius environment needs cluster access, so it
-// runs on the ephemeral control plane the workflow spins up (authenticating with
-// the environment's still-present federated credential — hence this must run
-// before the credential is removed). Best-effort: a dispatch or run failure is
-// reported as a `failed` outcome the runner records as a warning, never a throw.
-async function deleteRadiusEnvironmentViaWorkflow(
-  repo: string,
-  environment: string,
-  onHeartbeat?: () => void | Promise<void>
-): Promise<RadiusEnvDeletionOutcome> {
-  const sync = await ensureWorkflowsCurrent(repo, environment, "", [
-    DELETE_ENV_DISPATCHER_FILE,
-    DELETE_ENV_AZURE_FILE
-  ]);
-  // Committing the workflows is best-effort and can silently no-op (a protected
-  // branch, or an exception `ensureWorkflowsCurrent` swallows), and the delete
-  // dispatcher `uses:` the reusable provider file that carries the "no deployed
-  // applications" safety guard. `gh workflow run` resolves BOTH files from the
-  // default branch, so before dispatching we read BOTH back from that branch and
-  // confirm they match the packaged source. Any file that is missing, stale, or
-  // unreadable stops the deletion here — a stale provider means a stale guard,
-  // and dispatching against it could tear down an environment that still has
-  // deployed applications. (The narrow `sync.failed` list only names files whose
-  // commit definitely failed; the read-back is the authoritative gate because it
-  // also catches a swallowed sync exception that reports no failure at all.)
-  let expectedDeleteWorkflows: Record<string, string>;
-  try {
-    expectedDeleteWorkflows = await generateDeleteWorkflow(environment);
-  } catch (error) {
-    return {
-      outcome: "failed",
-      detail: `Could not build the delete-environment workflow templates to verify them: ${errorMessage(
-        error
-      )}`
-    };
-  }
-  const workflowVerification = await verifyWorkflowFilesMatchSource(
-    [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE].map((file) => ({
-      file,
-      path: `.github/workflows/${file}`,
-      expected: expectedDeleteWorkflows[file] || ""
-    })),
-    {
-      defaultBranch: async () => (await getDefaultBranch(repo)) || "",
-      readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
-      errorMessage
-    }
-  );
-  if (!workflowVerification.ok) {
-    return {
-      outcome: "failed",
-      detail: `${workflowVerification.detail} Radius did not start the deletion of "${environment}" in ${repo}.`
-    };
-  }
-  const ghWorkflow = async (args: string[]): Promise<CommandResult> => {
-    const first = await runGhForDeploy(args);
-    if (first.code === 0) return first;
-    const env = process.env;
-    // Dispatching a workflow requires the `workflow` scope, which an injected
-    // GH_TOKEN often lacks. Retry with it stripped ONLY when that fallback is
-    // safe: the failure positively names the missing scope, and the dispatch did
-    // not time out. A timed-out (or otherwise killed) dispatch may already have
-    // been accepted by GitHub, so re-running it would start the destructive
-    // delete workflow a SECOND time; and the retry runs as whichever account the
-    // keyring holds, so it must never be entered on an unknown failure.
-    const retryAllowed = shouldRetryWithKeyringCredential({
-      stderr: first.stderr,
-      timedOut: first.timedOut === true,
-      hasInjectedToken: Boolean(
-        env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim()
-      )
-    });
-    if (!retryAllowed) return first;
-    const fallbackEnv = { ...env };
-    delete fallbackEnv.GH_TOKEN;
-    delete fallbackEnv.GITHUB_TOKEN;
-    const retry = await runGhForDeploy(args, { env: fallbackEnv });
-    return retry.code === 0 ? retry : first;
-  };
-  const justCreated = sync.created.some(
-    (p) => p.split("/").pop() === DELETE_ENV_DISPATCHER_FILE
-  );
-  const dispatchedAt = Date.now();
-  // A unique id echoed into the run's display name (via the dispatcher's
-  // `run-name:`) so the specific run this call started can be matched exactly —
-  // never a concurrent or manual deletion of a different environment.
-  const correlationId = `del-${dispatchedAt.toString(36)}-${Math.random()
-    .toString(36)
-    .slice(2, 10)}`;
-  const dispatchArgs = [
-    "workflow",
-    "run",
-    DELETE_ENV_DISPATCHER_FILE,
-    "-f",
-    "environment=" + environment,
-    "-f",
-    "correlation_id=" + correlationId,
-    "--repo",
-    repo
-  ];
-  let dispatch: CommandResult = { code: 1, stdout: "", stderr: "" };
-  const dispatchDelays = justCreated ? [0, 2000, 5000] : [0];
-  if (justCreated) await sleepMs(3000);
-  for (const delay of dispatchDelays) {
-    if (delay > 0) await sleepMs(delay);
-    dispatch = await ghWorkflow(dispatchArgs);
-    if (dispatch.code === 0) break;
-    if (!/not found|HTTP 404/i.test(dispatch.stderr || "")) break;
-  }
-  if (dispatch.code !== 0) {
-    return {
-      outcome: "failed",
-      detail:
-        (dispatch.stderr || "").trim() ||
-        `Failed to start ${DELETE_ENV_DISPATCHER_FILE} on ${repo}.`
-    };
-  }
-  // Resolve and monitor the dispatched run so credential removal only starts
-  // after the Radius environment is actually gone.
-  let runId: number | string | null = null;
-  for (const delay of [0, 2000, 4000]) {
-    if (delay > 0) await sleepMs(delay);
-    runId = await findWorkflowRun(
-      repo,
-      DELETE_ENV_DISPATCHER_FILE,
-      dispatchedAt,
-      null,
-      undefined,
-      undefined,
-      correlationId
-    );
-    if (runId) break;
-  }
-  if (!runId) {
-    return {
-      outcome: "failed",
-      detail:
-        "The delete-environment workflow was dispatched but its run could not be found to confirm completion."
-    };
-  }
-  const deadline = Date.now() + 30 * 60 * 1000;
-  const reads = createWorkflowReadSession();
-  let delayMs = 5000;
-  while (Date.now() < deadline) {
-    const detail = await getRunDetail(repo, runId, undefined, {
-      identity: "ambient",
-      context: reads.observe(WORKFLOW_READ_LIMITS.runMs)
-    });
-    if (detail && detail.status === "completed") {
-      const classified = classifyCompletedDeleteEnvRun(
-        detail.conclusion,
-        detail.steps || []
-      );
-      return classified;
-    }
-    if (onHeartbeat) {
-      try {
-        await onHeartbeat();
-      } catch {
-        // A heartbeat failure must never abort an in-flight deletion.
-      }
-    }
-    await sleepMs(Math.min(delayMs, 15000));
-    delayMs = Math.min(Math.ceil(delayMs * 1.5), 15000);
-  }
-  return {
-    outcome: "failed",
-    detail:
-      "The delete-environment workflow did not complete within 30 minutes."
-  };
-}
-
 // Delete the GitHub Environment. Idempotent: a 404 (already gone) is reported as
 // `not_found`, not a failure, so a re-run after a partial deletion converges.
 // The classification and cache-invalidation logic is the shared cleanup
@@ -2098,1750 +1357,16 @@ async function deleteGitHubEnvironmentIdempotent(
   });
 }
 
-function sleepMs(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
-}
-
-const deployPlannedGraphService = createPlannedGraphRecoveryService({
-  prepareSourceRefResources: (entry, view, context) =>
-    prepareSourceRefResources(entry, view, context),
-  setSourceRefResources: (entry, view, resources, context, expectedToken) =>
-    setSourceRefResources(entry, view, resources, context, expectedToken),
-  fetchBicepSelection: (entry, repo, branch) =>
-    fetchBicepSelection(entry as CanvasServerEntry, repo, branch),
-  radArtifactsDirForSelection: ({
-    isLocal,
-    state,
-    repo,
-    branch,
-    bicepRepoPath,
-    log
-  }) =>
-    radArtifactsDirForSelection({
-      isLocal,
-      state,
-      github,
-      repo,
-      branch,
-      bicepRepoPath,
-      log
-    }),
-  buildGraphViaRad: (content, bicepPath, options) =>
-    buildGraphViaRad(content, bicepPath, options),
-  fetchRecipePack: (provider) => fetchRecipePack(github, provider),
-  resolveRecipeOutputs: (parsed, recipes, provider) =>
-    resolveRecipeOutputs(github, parsed, recipes, provider),
-  canvasGraphResources,
-  errorMessage
-});
-
-const deployDispatchService = createDeployDispatchService({
-  ghCommandPresentation: GH_COMMAND_PRESENTATION,
-  deployWorkflowFile: DEPLOY_WORKFLOW_FILE,
-  deployWorkflowFiles: [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE],
-  branchNotPushedKind: DEPLOY_BRANCH_NOT_PUSHED_KIND,
-  oidcSubjectMissingKind: DEPLOY_OIDC_SUBJECT_MISSING_KIND,
-  oidcSubjectCaseMismatchKind: DEPLOY_OIDC_SUBJECT_CASE_MISMATCH_KIND,
-  getBranchHeadSha,
-  getDefaultBranch,
-  runGh: runGhForDeploy,
-  runGhWithStdin: runGhWithStdinForDeploy,
-  runAz: async (args) => {
-    // Short timeout on purpose: this runs before every Azure deploy, including
-    // redeploys and repair attempts, and an unusable check is only ever a
-    // warning. Waiting out the default 60s would add a minute of dead time to a
-    // deploy that was always going to succeed.
-    const result = await runCliCommand("az", args, AZURE_PREFLIGHT_TIMEOUT_MS);
-    return {
-      code: result.code ?? 1,
-      stdout: result.stdout ?? "",
-      stderr: result.stderr ?? ""
-    };
-  },
-  runGitHubJson: (apiPath) => runGitHubJsonRequest(apiPath),
-  readProcessEnv: () => process.env,
-  ghCredentialSource: ghCommandCredentialSource,
-  fetchFileForSelection: (entry, repo, branch, repoPath) =>
-    fetchFileForSelection(entry as CanvasServerEntry, repo, branch, repoPath),
-  appParams,
-  resolveDeployParams: (params) => resolveDeployParams(params),
-  partitionParams,
-  extractAppName,
-  buildDeployRadCommand,
-  buildAppGraphRadCommand,
-  ensureDeployWorkflowsOnBranch,
-  ensureWorkflowsCurrent,
-  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-  latestWorkflowRunId,
-  classifyDeployDispatchFailure,
-  uncommittedGeneratedPaths: (entry) =>
-    uncommittedGeneratedPaths(
-      (entry as CanvasServerEntry).state?.workspacePath
-    ),
-  invalidateDeployListCache: (repo) => {
-    deployListCache.delete(repo);
-  },
-  errorMessage,
-  now: () => Date.now()
-});
-
-const deployOutcomeService = createDeployOutcomeService({
-  projectSafeGraphResources: (graph) =>
-    canvasGraphResources(projectSafeApplicationGraph(graph).resources),
-  settleDeployStatuses,
-  fetchRunLog: (repo, runId, request) =>
-    fetchRunLog(repo, runId, undefined, request),
-  redactDiagnostic: redactGhCredentials,
-  cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
-  sleep: (milliseconds) =>
-    new Promise((resolve) => setTimeout(resolve, milliseconds)),
-  now: () => Date.now()
-});
-
-// gh runner that REJECTS on failure, so callers can fail closed instead of
-// silently treating a GitHub outage or timeout as "no data". Used by the
-// deployment-resolution paths where an empty result must not be mistaken for a
-// definitive answer (e.g. "no app is deployed" → allow environment deletion).
-function ghOrThrow(args: string[], timeout = 12000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    cliExec("gh", args, { timeout }, (err, stdout) => {
-      if (err) reject(err);
-      else resolve((stdout || "").trim());
-    });
-  });
-}
-
-export interface CleanupGitHubContext {
-  rollbackCommand: WorkflowRollbackCommand;
-  deleteEnvironment(args: string[]): Promise<void>;
-  /** Reads an exact resource back through the same selected account. */
-  readEnvironment(args: string[]): Promise<CommandResult>;
-}
-
-export async function resolveCleanupGitHubContext({
-  targets,
-  selectedLogin,
-  createExecutor = createSelectedGhExecutor,
-  formatError = errorMessage
-}: {
-  targets: readonly { artifactType: string }[];
-  selectedLogin: string;
-  createExecutor?: (login: string) => Promise<SelectedGhExecutor>;
-  formatError?: (error: unknown) => string;
-}): Promise<CleanupGitHubContext> {
-  const needsGitHub = targets.some(
-    (entry) =>
-      entry.artifactType === "workflow_file" ||
-      entry.artifactType === "github_environment_variable" ||
-      entry.artifactType === "github_environment"
-  );
-  let executor: SelectedGhExecutor | null = null;
-  let unavailable = "";
-  if (needsGitHub) {
-    if (!selectedLogin) {
-      unavailable =
-        "The operation record does not name the GitHub account that created these artifacts.";
-    } else {
-      try {
-        executor = await createExecutor(selectedLogin);
-        await executor.verifyIdentity();
-      } catch (error) {
-        unavailable = formatError(error);
-      }
-    }
-  }
-  const failure = unavailable || "The selected GitHub account is unavailable.";
-  return {
-    rollbackCommand:
-      executor ?
-        createSelectedWorkflowRollbackCommand(executor)
-      : async () => ({
-          ok: false,
-          status: null,
-          stdout: "",
-          stderr: failure
-        }),
-    readEnvironment:
-      executor ?
-        (args) => executor.run(args, { timeout: 12000 })
-      : async () => ({ code: 1, stdout: "", stderr: failure }),
-    deleteEnvironment:
-      executor ?
-        async (args) => {
-          const deleted = await executor.run(args, { timeout: 20000 });
-          if (deleted.code === 0 || deleted.code === "0") return;
-          const detail = (deleted.stderr || deleted.stdout || "").trim();
-          if (!deleted.timedOut) {
-            throw new Error(
-              detail || "Could not delete the GitHub environment."
-            );
-          }
-          const path = args.at(-1) || "";
-          const reread = await executor.run(["api", path], { timeout: 12000 });
-          if (reread.code === 0 || reread.code === "0") {
-            throw new Error(
-              "Outcome unknown after provider timeout; Radius will not repeat this delete blindly. The GitHub environment identity is still present, and deleting it by name again could remove a replacement resource."
-            );
-          }
-          if (
-            /(?:HTTP\s+404|\bNot Found\b)/i.test(
-              `${reread.stderr}\n${reread.stdout}`
-            )
-          ) {
-            // GitHub answers 404 both for an environment that is gone and for
-            // one this token is not allowed to see, and it decides that per
-            // resource: reading the repository proves nothing about the Actions
-            // environments API. So the corroborating read is the environments
-            // listing itself, read to its end by the same executor, and absence
-            // only means absence when the whole listing came back without it.
-            const proof = await proveEnvironmentAbsentAt(path, (args) =>
-              executor.run(args, { timeout: 12000 })
-            );
-            if (proof.state === "absent") return;
-            throw new Error(
-              "Outcome unknown after provider timeout; Radius will not repeat this delete blindly. " +
-                proof.detail
-            );
-          }
-          throw new Error(
-            "Outcome unknown after provider timeout; Radius will not repeat this delete blindly. GitHub environment state could not be read safely."
-          );
-        }
-      : async () => {
-          throw new Error(failure);
-        }
-  };
-}
 export {
   ENVIRONMENT_PAGE_SIZE,
   environmentsApiPath,
   environmentNameFromApiPath
 };
 
-/**
- * Prove the environment an API path names absent, through the same account.
- *
- * Shared by the timed-out delete and the journal's reconcile so the two cannot
- * disagree: neither may read a bare 404 from the environment endpoint as
- * absence, because GitHub returns that for a hidden environment too.
- */
-async function proveEnvironmentAbsentAt(
-  environmentApiPath: string,
-  run: (args: string[]) => Promise<CommandResult>,
-  recordedProviderId?: string | null
-): Promise<ResourceAbsenceProof> {
-  const name = environmentNameFromApiPath(environmentApiPath);
-  const listingPath = environmentsApiPath(environmentApiPath);
-  if (!name || !listingPath) {
-    return {
-      state: "unknown",
-      detail:
-        "Radius could not derive the environments listing for the path it deleted through."
-    };
-  }
-  return proveEnvironmentAbsent({
-    repo: listingPath.replace(/^\/repos\//, "").replace(/\/environments$/, ""),
-    name,
-    recordedProviderId,
-    ports: {
-      listEnvironments: (page) =>
-        run(environmentListingArgs(listingPath, page)),
-      readEnvironment: () => run(["api", environmentApiPath])
-    }
-  });
-}
-
-export async function deleteNewlyCreatedGitHubEnvironment(
-  artifact:
-    | { state?: string | null; repo?: string | null; name?: string | null }
-    | null
-    | undefined,
-  runDelete: (args: string[]) => Promise<unknown> = (args) =>
-    ghOrThrow(args, 20000)
-): Promise<boolean> {
-  if (!artifact || artifact.state !== "created") return false;
-  const repo = optionalString(artifact.repo);
-  const name = optionalString(artifact.name);
-  if (!repo || !name) return false;
-  await runDelete([
-    "api",
-    "--method",
-    "DELETE",
-    `/repos/${repo}/environments/${encodeURIComponent(name)}`
-  ]);
-  return true;
-}
-
-function buildRoleAssignmentDeleteArgs({
-  assignmentId,
-  objectId,
-  role,
-  scope
-}: {
-  assignmentId?: string;
-  objectId: string;
-  role: string;
-  scope: string;
-}): string[] {
-  if (assignmentId) {
-    const assignmentResourceId = `${scope.replace(
-      /\/+$/,
-      ""
-    )}/providers/Microsoft.Authorization/roleAssignments/${assignmentId}`;
-    return [
-      "role",
-      "assignment",
-      "delete",
-      "--ids",
-      assignmentResourceId,
-      "--output",
-      "none"
-    ];
-  }
-  return [
-    "role",
-    "assignment",
-    "delete",
-    "--assignee-object-id",
-    objectId,
-    "--role",
-    role,
-    "--scope",
-    scope,
-    "--output",
-    "none"
-  ];
-}
-
-function buildServicePrincipalDeleteArgs({ id }: { id: string }): string[] {
-  return ["ad", "sp", "delete", "--id", id];
-}
-
-function isAzureCleanupNotFound(
-  artifactType: string,
-  result: Partial<CommandResult> | null | undefined
-): boolean {
-  const detail = `${result?.stderr || ""}\n${result?.stdout || ""}`;
-  if (artifactType === "role_assignment") {
-    if (result?.code === 0 || result?.code === "0") {
-      try {
-        const matches = JSON.parse(String(result.stdout || ""));
-        if (Array.isArray(matches) && matches.length === 0) return true;
-      } catch {
-        // Fall through to the provider's diagnostic text.
-      }
-    }
-    return /No matched assignments were found to delete|No matching role assignments were found|The role assignment does not exist/i.test(
-      detail
-    );
-  }
-  return (
-    isAzResourceNotFound(detail) ||
-    /FederatedIdentityCredential.*not found|service principal.*not found|application.*not found|does not exist/i.test(
-      detail
-    )
-  );
-}
-
-function cleanupTargetLabel(
-  artifactType: string,
-  artifact: Record<string, unknown>
-): string {
-  if (artifactType === "role_assignment") {
-    return `${String(artifact.role || "")} @ ${String(artifact.scope || "")}`;
-  }
-  if (artifactType === "federated_credential") {
-    return `${String(artifact.name || "")} @ ${String(artifact.subject || "")}`;
-  }
-  if (artifactType === "service_principal") {
-    return String(artifact.appId || artifact.objectId || "");
-  }
-  return String(artifact.appId || "");
-}
-
-/**
- * Find or create the Service Principal for an App Registration, and say which
- * of the two actually happened.
- *
- * Three outcomes, deliberately not two:
- *
- *   reused            — the lookup that runs *before* any create found it, so
- *                       it existed independently of this attempt.
- *   created           — the lookup found nothing and `az ad sp create`
- *                       succeeded, so this attempt made it and may remove it.
- *   created_candidate — the lookup found nothing, the create's outcome could
- *                       not be established, and a later lookup found a
- *                       principal anyway. Radius very likely created it, but
- *                       "very likely" is not a licence to delete, and calling
- *                       it `reused` would claim something provably false: it
- *                       was absent moments ago.
- *
- * Collapsing the third case into `reused` is what put a Service Principal this
- * setup created under "Radius will keep — reused" and out of every rollback.
- *
- * The create itself is journaled when a recovery port is supplied. Without one,
- * a restart between the request and its answer left no record that a create had
- * been issued at all, so the next attempt reran it — the one replay the
- * journal exists to prevent.
- */
-export async function ensureServicePrincipal(
-  clientId: string,
-  runAz: (args: string[]) => Promise<Partial<CommandResult>>,
-  mutationRecovery?: {
-    operation: object & { operationId: string };
-    persist(): Promise<void>;
-  },
-  beforeCreate: () => Promise<boolean> = async () => true,
-  sleep: (milliseconds: number) => Promise<void> = sleepMs
-) {
-  return ensureAzureServicePrincipal(
-    clientId,
-    runAz,
-    mutationRecovery ?
-      createAzureRecoveryPort(
-        mutationRecovery.operation,
-        mutationRecovery.persist
-      )
-    : undefined,
-    beforeCreate,
-    sleep
-  );
-}
-
-/**
- * Hand every deletion this pass could not settle to the customer.
- *
- * Reconciliation only ever runs against a live record, so an unresolved cleanup
- * delete on a record that is about to become terminal would stay unresolved for
- * the life of the extension — blocking the destructive commands, blocking a
- * forward retry, and holding the repository lock with nothing able to release
- * it. Naming the resource converts that into a refusal the panel can show and
- * the customer can act on, and releases the lock so a fresh setup is possible.
- */
-export function quarantineUnsettledCleanupDeletions(op: any): number {
-  const unsettled = unresolvedProviderMutations(op).filter((mutation) =>
-    isCleanupDeletionKind(mutation.kind)
-  );
-  for (const mutation of unsettled) {
-    settleProviderMutation(
-      op,
-      mutation.mutationId,
-      "manual_required",
-      `Radius issued one delete for ${mutation.kind.replace(".cleanup_delete", "")} ${mutation.target} and could not establish whether it took effect. ` +
-        "It will not repeat that delete. Check that resource and remove it yourself if it is unwanted, then start a new setup."
-    );
-  }
-  return unsettled.length;
-}
-
-export async function cleanupAzureSetupArtifacts(
-  op: any,
-  {
-    runAz,
-    steps,
-    only,
-    onResultRecorded,
-    persistJournal
-  }: {
-    runAz: (args: string[]) => Promise<Partial<CommandResult>>;
-    steps?: string[];
-    // The stable keys a retry is allowed to touch. Rebuilding the full deletion
-    // set instead would re-issue deletes for artifacts an earlier attempt
-    // already removed and, worse, silently drop the ones it could not.
-    only?: ReadonlySet<string> | null;
-    // Called after each result is written into the ledger, so a caller that
-    // owns durable storage can save one deletion before the next one starts.
-    onResultRecorded?: () => Promise<void> | void;
-    // Writes the mutation journal to disk. Supplied wherever durable storage
-    // exists, because a delete that is not written down before it is issued is
-    // one a later attempt cannot tell from a delete that never happened.
-    persistJournal?: () => Promise<void>;
-  }
-): Promise<{
-  attempt: number;
-  state: "not_needed" | "succeeded" | "succeeded_with_warnings";
-  results: SetupCleanupResult[];
-  warnings: string[];
-  attemptedKeys: Set<string>;
-}> {
-  const ledger = getSetupArtifactLedger(op);
-  const attempt = Number(ledger?.cleanup?.attempts || 0) + 1;
-  const priorResults =
-    Array.isArray(ledger?.cleanup?.results) ? ledger.cleanup.results : [];
-  if (!ledger) {
-    return {
-      attempt,
-      state: "not_needed",
-      results: [],
-      warnings: [],
-      attemptedKeys: new Set()
-    };
-  }
-
-  const deletions: Array<{
-    artifactType: SetupCleanupArtifactType;
-    artifact: Record<string, unknown>;
-    args?: string[];
-    readArgs?: string[];
-    // Reads the resource's own immutable id, for kinds addressed by a name the
-    // customer may reuse. Present together with the id the ledger recorded.
-    identityArgs?: string[];
-    recordedProviderId?: string | null;
-    missingDetail?: string;
-  }> = [];
-
-  for (const roleAssignment of [...ledger.roleAssignments].reverse()) {
-    const objectId = String(roleAssignment.principalObjectId || "").trim();
-    deletions.push({
-      artifactType: "role_assignment",
-      artifact: roleAssignment as Record<string, unknown>,
-      ...(objectId ?
-        {
-          args: buildRoleAssignmentDeleteArgs({
-            assignmentId: String(roleAssignment.assignmentId || ""),
-            objectId,
-            role: String(roleAssignment.role || ""),
-            scope: String(roleAssignment.scope || "")
-          }),
-          ...(roleAssignment.assignmentId ?
-            {
-              readArgs: [
-                "role",
-                "assignment",
-                "list",
-                "--scope",
-                String(roleAssignment.scope || ""),
-                "--query",
-                `[?name=='${String(roleAssignment.assignmentId)}'].id`,
-                "-o",
-                "json"
-              ]
-            }
-          : {})
-        }
-      : {
-          missingDetail:
-            "Missing the Service Principal object id needed to target this role assignment precisely."
-        })
-    });
-  }
-
-  const cleanupAppId = String(
-    ledger.azureApp.appId || ledger.servicePrincipal.appId || ""
-  ).trim();
-  for (const credential of [...ledger.federatedCredentials].reverse()) {
-    deletions.push({
-      artifactType: "federated_credential",
-      artifact: credential as Record<string, unknown>,
-      ...(cleanupAppId ?
-        {
-          args: buildFederatedCredentialDeleteArgs({
-            appId: cleanupAppId,
-            credentialId: String(credential.name || "")
-          }),
-          readArgs: [
-            "ad",
-            "app",
-            "federated-credential",
-            "show",
-            "--id",
-            cleanupAppId,
-            "--federated-credential-id",
-            String(credential.name || ""),
-            "-o",
-            "none"
-          ],
-          // A credential name is the customer's to reuse inside their own
-          // application, so the id decides whether this is still Radius's.
-          identityArgs: [
-            "ad",
-            "app",
-            "federated-credential",
-            "show",
-            "--id",
-            cleanupAppId,
-            "--federated-credential-id",
-            String(credential.name || ""),
-            "--query",
-            "id",
-            "-o",
-            "tsv"
-          ],
-          recordedProviderId: optionalString(credential.providerId)
-        }
-      : {
-          missingDetail:
-            "Missing the App Registration id needed to target this federated credential."
-        })
-    });
-  }
-
-  if (ledger.servicePrincipal.state === "created") {
-    // Only the object id will do. `az ad sp delete --id <appId>` removes
-    // whichever principal that application has now, which is the replacement
-    // if the customer made one.
-    const spObjectId = optionalString(ledger.servicePrincipal.objectId);
-    deletions.push({
-      artifactType: "service_principal",
-      artifact: ledger.servicePrincipal as Record<string, unknown>,
-      ...(spObjectId ?
-        {
-          args: buildServicePrincipalDeleteArgs({ id: spObjectId }),
-          readArgs: ["ad", "sp", "show", "--id", spObjectId, "-o", "none"],
-          identityArgs: [
-            "ad",
-            "sp",
-            "show",
-            "--id",
-            spObjectId,
-            "--query",
-            "id",
-            "-o",
-            "tsv"
-          ],
-          recordedProviderId: spObjectId
-        }
-      : {
-          missingDetail:
-            "The Service Principal was recorded without Microsoft Entra's own object id for it, so Radius cannot tell it from a principal recreated for the same application. Review it and remove it yourself if it is unwanted."
-        })
-    });
-  }
-
-  if (ledger.azureApp.state === "created") {
-    const appId = String(ledger.azureApp.appId || "").trim();
-    deletions.push({
-      artifactType: "azure_app",
-      artifact: ledger.azureApp as Record<string, unknown>,
-      ...(appId ?
-        {
-          args: buildAppDeleteArgs({ appId }),
-          readArgs: ["ad", "app", "show", "--id", appId, "-o", "none"]
-        }
-      : {
-          missingDetail:
-            "Missing the App Registration id needed to delete the created application."
-        })
-    });
-  }
-
-  const selected =
-    only ?
-      deletions.filter((deletion) => {
-        const label = cleanupTargetLabel(
-          deletion.artifactType,
-          deletion.artifact
-        );
-        // Matched on the label as well as the identity, because a result an
-        // earlier version wrote was keyed before the provider's own id led the
-        // identity. Without this a retry would find nothing to do and leave
-        // the target it was named for outstanding forever.
-        return (
-          only.has(
-            cleanupTargetKey({
-              artifactType: deletion.artifactType,
-              identity: cleanupArtifactIdentity(
-                deletion.artifactType,
-                deletion.artifact
-              ),
-              target: label
-            })
-          ) ||
-          only.has(
-            cleanupTargetKey({
-              artifactType: deletion.artifactType,
-              identity: "",
-              target: label
-            })
-          )
-        );
-      })
-    : deletions;
-  const attemptedKeys = new Set<string>();
-
-  if (selected.length === 0) {
-    recordCleanupState(op, { attempts: attempt, state: "not_needed" });
-    return {
-      attempt,
-      state: "not_needed",
-      results: [],
-      warnings: [],
-      attemptedKeys
-    };
-  }
-
-  recordCleanupState(op, { attempts: attempt, state: "running" });
-  steps?.push(
-    "Cleaning up Azure artifacts created during this setup attempt..."
-  );
-
-  const warnings: string[] = [];
-  const attemptResults: SetupCleanupResult[] = [];
-  // Results this pass did not produce survive it. A caller that already
-  // recorded part of the same attempt — the rollback runner's GitHub pass runs
-  // before this one — must not lose its row to the replace rule below.
-  const mergedResults = (): SetupCleanupResult[] => [
-    ...priorResults.filter(
-      (entry: SetupCleanupResult) =>
-        entry.attempt < attempt || !attemptedKeys.has(cleanupTargetKey(entry))
-    ),
-    ...attemptResults
-  ];
-  const pushResult = async (
-    artifactType: SetupCleanupArtifactType,
-    artifact: Record<string, unknown>,
-    outcome: SetupCleanupOutcome,
-    detail: string | null
-  ) => {
-    const identity = cleanupArtifactIdentity(artifactType, artifact);
-    attemptResults.push({
-      attempt,
-      artifactType,
-      target: cleanupTargetLabel(artifactType, artifact),
-      identity,
-      outcome,
-      detail
-    });
-    attemptedKeys.add(cleanupTargetKey({ artifactType, identity }));
-    // Ownership moves only on proof. A warning leaves the ledger claiming the
-    // resource, which is what keeps it retryable and keeps it listed.
-    if (outcome === "deleted" || outcome === "not_found") {
-      recordCleanupDeletion(op, { artifactType, identity });
-    }
-    // Each outcome lands in the ledger before the next deletion starts, so an
-    // interrupted rollback never loses the record of a resource it removed.
-    // The attempt stays `running` until the pass ends, which is how a later
-    // read tells an interrupted attempt from a finished one.
-    recordCleanupState(op, {
-      attempts: attempt,
-      state: "running",
-      results: mergedResults()
-    });
-    await onResultRecorded?.();
-  };
-
-  for (const deletion of selected) {
-    const label = cleanupTargetLabel(deletion.artifactType, deletion.artifact);
-    const identity = cleanupArtifactIdentity(
-      deletion.artifactType,
-      deletion.artifact
-    );
-    // Every delete below is addressed by an exact immutable provider identity
-    // and read back by the same one. An artifact that cannot supply both is one
-    // Radius could only delete by name, and a name after a rebuild belongs to
-    // the customer's replacement rather than to this attempt's leftover.
-    const unidentifiable =
-      deletion.missingDetail ||
-      (!deletion.readArgs ?
-        `${label} has no stable provider identity Radius can verify before and after a delete, so it will not remove it. Review it and delete it yourself if it is unwanted.`
-      : !identity ?
-        `${label} was recorded without the provider identity a safe delete needs.`
-      : null);
-    if (unidentifiable) {
-      warnings.push(unidentifiable);
-      steps?.push(`⚠ ${unidentifiable}`);
-      await pushResult(
-        deletion.artifactType,
-        deletion.artifact,
-        "skipped",
-        unidentifiable
-      );
-      continue;
-    }
-
-    const readArgs = deletion.readArgs as string[];
-    const readExactIdentity = async (): Promise<ExactIdentityRead> => {
-      let reread: Partial<CommandResult>;
-      try {
-        reread = await runAz(readArgs);
-      } catch {
-        return "unreadable";
-      }
-      if (isAzureCleanupNotFound(deletion.artifactType, reread))
-        return "absent";
-      return reread.code === 0 || reread.code === "0" ?
-          "present"
-        : "unreadable";
-    };
-
-    async function confirmRecordedIdentity(): Promise<CleanupIdentityVerdict> {
-      const recorded = deletion.recordedProviderId;
-      if (!recorded) {
-        return {
-          decision: "refuse",
-          detail: `${label} was recorded without the provider id that tells it from a resource recreated under the same name, so Radius will not delete it. Review it and remove it yourself if it is unwanted.`
-        };
-      }
-      let current: Partial<CommandResult>;
-      try {
-        current = await runAz(deletion.identityArgs as string[]);
-      } catch (error) {
-        return {
-          decision: "refuse",
-          detail: `Radius could not read ${label} to confirm its identity: ${errorMessage(error)}. It removed nothing.`
-        };
-      }
-      if (current.code !== 0 && current.code !== "0") {
-        // Already gone. There is nothing under the name to delete, so the
-        // artifact settles without a request that could only ever reach
-        // whichever resource takes the name next.
-        if (isAzureCleanupNotFound(deletion.artifactType, current)) {
-          return { decision: "absent" };
-        }
-        return {
-          decision: "refuse",
-          detail: `Radius could not read ${label} to confirm its identity, so it removed nothing.`
-        };
-      }
-      const live = String(current.stdout || "").trim();
-      if (!live) {
-        return {
-          decision: "refuse",
-          detail: `The provider did not report an id for ${label}, so Radius cannot confirm it is the resource it created. It removed nothing.`
-        };
-      }
-      if (live === recorded) return { decision: "delete" };
-      return {
-        decision: "refuse",
-        detail: `${label} now has a different provider id than the one Radius created, so the name belongs to a replacement. Radius removed nothing.`
-      };
-    }
-
-    let settled: CleanupDeletionOutcome;
-    try {
-      settled = await executeJournaledCleanupDeletion({
-        operation: op,
-        artifactType: deletion.artifactType,
-        identity,
-        label,
-        ...(deletion.identityArgs ? { confirmRecordedIdentity } : {}),
-        persist: persistJournal ?? (async () => {}),
-        runDelete: async () => {
-          const result = await runAz(deletion.args || []);
-          return {
-            code: result.code ?? 1,
-            stdout: String(result.stdout || ""),
-            stderr: String(result.stderr || ""),
-            ...(result.timedOut === true ? { timedOut: true } : {})
-          };
-        },
-        isAlreadyAbsent: (result: CleanupDeletionCommandResult) =>
-          isAzureCleanupNotFound(deletion.artifactType, result),
-        readExactIdentity
-      });
-    } catch (error) {
-      if (!(error instanceof CleanupJournalPersistenceError)) throw error;
-      // The journal did not reach disk. Radius stops here rather than deleting
-      // anything else it could not account for afterwards.
-      const detail = `Radius stopped this deletion because it could not save the record of what it was deleting: ${error.message}`;
-      warnings.push(detail);
-      steps?.push(`⚠ ${detail}`);
-      await pushResult(
-        deletion.artifactType,
-        deletion.artifact,
-        "warning",
-        detail
-      );
-      break;
-    }
-
-    if (settled.outcome === "deleted") {
-      steps?.push(`✅ Deleted ${label}`);
-    } else if (settled.outcome === "not_found") {
-      steps?.push(`✅ ${label} was already absent`);
-    } else {
-      const warning = `Failed to delete ${label}: ${settled.detail}`;
-      warnings.push(warning);
-      steps?.push(`⚠ ${warning}`);
-    }
-    await pushResult(
-      deletion.artifactType,
-      deletion.artifact,
-      settled.outcome,
-      settled.detail
-    );
-  }
-
-  const finalState = warnings.length ? "succeeded_with_warnings" : "succeeded";
-  // Results from this attempt replace the ones it re-tried; anything an earlier
-  // attempt recorded and this one did not touch survives untouched.
-  const results = mergedResults();
-  recordCleanupState(op, {
-    state: finalState,
-    attempts: attempt,
-    results
-  });
-  return {
-    attempt,
-    state: finalState,
-    results: attemptResults,
-    warnings,
-    attemptedKeys
-  };
-}
-
-function sanitizeFailureExtra(extra: Record<string, unknown> = {}) {
-  const safe = { ...(extra || {}) };
-  delete safe.azError;
-  delete safe.ghError;
-  return safe;
-}
-
-export async function rollbackGitHubEnvironmentVariableArtifacts(
-  op: any,
-  {
-    attempt,
-    run,
-    persist,
-    only,
-    steps
-  }: {
-    attempt: number;
-    run: GitHubVariableCommand;
-    persist(): Promise<void>;
-    only?: Set<string> | null;
-    steps?: string[];
-  }
-): Promise<{
-  results: SetupCleanupResult[];
-  warnings: string[];
-  blocked: boolean;
-  attempted: boolean;
-}> {
-  const variables = githubEnvironmentVariableRollbackTargets(op, only ?? null);
-  if (variables.length === 0) {
-    return { results: [], warnings: [], blocked: false, attempted: false };
-  }
-  const outcome = await rollbackGitHubEnvironmentVariables({
-    attempt,
-    operation: op,
-    persist,
-    variables,
-    run
-  });
-  for (const entry of outcome.results) {
-    if (
-      entry.outcome === "deleted" ||
-      entry.outcome === "restored" ||
-      entry.outcome === "not_found"
-    ) {
-      recordCleanupDeletion(op, {
-        artifactType: "github_environment_variable",
-        identity: entry.identity ?? undefined
-      });
-    }
-  }
-  steps?.push(...outcome.steps);
-  return {
-    results: outcome.results,
-    warnings: outcome.warnings,
-    blocked: outcome.blocked,
-    attempted: true
-  };
-}
-
-/**
- * Remove the GitHub environment this attempt created, or explain why it stays.
- *
- * Shared by the failure path and the cleanup retry. A retry that skipped this
- * would offer to remove a proven-owned environment and then quietly delete only
- * the Azure artifacts, reporting a clean rollback while the environment survived.
- */
-/**
- * Revert the workflow files this operation committed, and say whether anything
- * else may be removed.
- *
- * Extracted alongside `cleanupGitHubEnvironmentArtifact` for the same reason:
- * the pass that decides whether a rollback may proceed is the one that most
- * needs to be exercised directly, without a live instance or a real `gh`. The
- * selection, the provenance proof, and the removal itself live in the workflow
- * rollback service; this function is the ledger's half of the transaction —
- * choosing the targets, recording what came back, and reporting the block.
- */
-export async function rollbackCommittedWorkflowFiles(
-  op: any,
-  {
-    attempt,
-    ports,
-    only,
-    steps
-  }: {
-    attempt: number;
-    ports: WorkflowRollbackPorts;
-    only?: Set<string> | null;
-    steps?: string[];
-  }
-): Promise<{
-  results: SetupCleanupResult[];
-  warnings: string[];
-  blocked: boolean;
-  attempted: boolean;
-}> {
-  const files = workflowRollbackTargets(op, only ?? null);
-  if (files.length === 0) {
-    return { results: [], warnings: [], blocked: false, attempted: false };
-  }
-  const outcome = await runWorkflowRollback(
-    {
-      repo: String(op?.repo || ""),
-      attempt,
-      commit: workflowRollbackCommitState(op),
-      files
-    },
-    ports
-  );
-  for (const entry of outcome.results) {
-    if (
-      entry.outcome === "deleted" ||
-      entry.outcome === "restored" ||
-      entry.outcome === "not_found"
-    ) {
-      recordCleanupDeletion(op, {
-        artifactType: "workflow_file",
-        identity: entry.identity ?? undefined
-      });
-    }
-  }
-  steps?.push(...outcome.steps);
-  return {
-    results: outcome.results,
-    warnings: outcome.warnings,
-    blocked: outcome.blocked,
-    attempted: true
-  };
-}
-
-export async function cleanupGitHubEnvironmentArtifact(
-  op: any,
-  {
-    attempt,
-    runDeleteEnvironment,
-    readEnvironment,
-    persistJournal,
-    invalidateEnvironmentListing,
-    steps
-  }: {
-    attempt: number;
-    runDeleteEnvironment?: ((args: string[]) => Promise<unknown>) | null;
-    // Reads the exact environment back after an interrupted delete, and writes
-    // the mutation journal. Supplied wherever durable storage exists.
-    readEnvironment?: ((args: string[]) => Promise<CommandResult>) | null;
-    persistJournal?: () => Promise<void>;
-    // Called with the repository whose environment was proven removed, so the
-    // listing the picker reads stops answering from a cache that still holds
-    // it. The server owns this: the browser cannot invalidate a server cache,
-    // and a reload that hits the cached payload would redisplay the
-    // rolled-back environment under its last known status.
-    invalidateEnvironmentListing?: ((repo: string) => void) | null;
-    steps?: string[];
-  }
-): Promise<{
-  results: SetupCleanupResult[];
-  warnings: string[];
-  attempted: boolean;
-}> {
-  const ledger = getSetupArtifactLedger(op);
-  const results: SetupCleanupResult[] = [];
-  const warnings: string[] = [];
-  if (!ledger) return { results, warnings, attempted: false };
-  const artifact = ledger.githubEnvironment;
-  if (artifact.state !== "created" && artifact.state !== "created_candidate") {
-    return { results, warnings, attempted: false };
-  }
-  const envRepo = optionalString(artifact.repo);
-  const envName = optionalString(artifact.name);
-  const target = formatGitHubEnvironmentLabel(artifact);
-  const identity = cleanupArtifactIdentity("github_environment", artifact);
-  const recordOutcome = (
-    outcome: SetupCleanupOutcome,
-    detail: string | null
-  ) => {
-    results.push({
-      attempt,
-      artifactType: "github_environment",
-      target,
-      identity,
-      outcome,
-      detail
-    });
-    if (outcome === "deleted" || outcome === "not_found") {
-      recordCleanupDeletion(op, {
-        artifactType: "github_environment",
-        identity
-      });
-    }
-  };
-
-  if (artifact.state === "created_candidate") {
-    const detail = `Radius left GitHub environment "${target}" in place because a pre-create 404 followed by GitHub's idempotent PUT could not verify that this setup created it. To finish deleting the setup, review the GitHub environment and delete it manually if it belongs to this setup.`;
-    warnings.push(detail);
-    steps?.push(`⚠️ ${detail}`);
-    recordOutcome("skipped", detail);
-    return { results, warnings, attempted: true };
-  }
-
-  if (!runDeleteEnvironment) {
-    const detail =
-      "Missing the GitHub delete helper needed to remove the newly created environment.";
-    warnings.push(detail);
-    steps?.push(`⚠️ ${detail}`);
-    recordOutcome("warning", detail);
-    return { results, warnings, attempted: true };
-  }
-
-  if (!envRepo || !envName) {
-    const detail =
-      "Missing the GitHub environment name or repository needed to target the newly created environment precisely.";
-    warnings.push(detail);
-    steps?.push(`⚠️ ${detail}`);
-    recordOutcome("warning", detail);
-    return { results, warnings, attempted: true };
-  }
-
-  const environmentPath = `/repos/${envRepo}/environments/${encodeURIComponent(envName)}`;
-  const deleteArgs = buildGitHubEnvironmentDeleteArgs(envRepo, envName);
-  let settled: CleanupDeletionOutcome;
-  try {
-    settled = await executeJournaledCleanupDeletion({
-      operation: op,
-      artifactType: "github_environment",
-      identity: identity || `${envRepo}:${envName}`,
-      label: `GitHub environment "${target}"`,
-      persist: persistJournal ?? (async () => {}),
-      runDelete: async () => {
-        try {
-          await runDeleteEnvironment(deleteArgs);
-          return { code: 0, stdout: "", stderr: "" };
-        } catch (cleanupError) {
-          const detail = errorMessage(cleanupError);
-          // The delete helper throws its own "outcome unknown" sentence when a
-          // timeout left the answer in doubt. That is not a rejection, so it is
-          // carried through as one rather than settled as "nothing happened".
-          return {
-            code: 1,
-            stdout: "",
-            stderr: detail,
-            ...(/Outcome unknown after provider timeout/i.test(detail) ?
-              { timedOut: true }
-            : {})
-          };
-        }
-      },
-      // GitHub answers 404 to the DELETE itself both for an environment that
-      // is already gone and for one this token is not allowed to see. Neither
-      // reading is safe to record, so the answer is deferred to the
-      // reconciliation below, which proves absence through the listing.
-      // Names are reused. Before the one delete goes out, the environment
-      // answering to this name has to still be the one the ledger recorded.
-      confirmRecordedIdentity: async (): Promise<CleanupIdentityVerdict> => {
-        const recorded = optionalString(artifact.providerId);
-        if (!recorded) {
-          return {
-            decision: "refuse",
-            detail: `GitHub environment "${target}" was recorded without GitHub's own id for it, so Radius cannot tell it from an environment recreated under the same name. Review it and delete it yourself if it is unwanted.`
-          };
-        }
-        if (!readEnvironment) {
-          return {
-            decision: "refuse",
-            detail: `Radius has no way to read GitHub environment "${target}" back, so it cannot confirm the environment under that name is still the one it created.`
-          };
-        }
-        let current: CommandResult;
-        try {
-          current = await readEnvironment(["api", environmentPath]);
-        } catch (error) {
-          return {
-            decision: "refuse",
-            detail: `Radius could not read GitHub environment "${target}" to confirm its identity: ${errorMessage(error)}. It removed nothing.`
-          };
-        }
-        if (current.code !== 0 && current.code !== "0") {
-          // A bare 404 here is what GitHub answers for an environment this
-          // token may not see, so it authorizes nothing on its own. Absence has
-          // to come from a listing the same account can actually read, and a
-          // resource that is gone settles without a delete being issued at all.
-          if (!isNotFoundResponse(current)) {
-            return {
-              decision: "refuse",
-              detail: `Radius could not read GitHub environment "${target}" to confirm its identity, so it removed nothing.`
-            };
-          }
-          let proof: Awaited<ReturnType<typeof proveEnvironmentAbsentAt>>;
-          try {
-            proof = await proveEnvironmentAbsentAt(
-              environmentPath,
-              readEnvironment,
-              recorded
-            );
-          } catch (error) {
-            return {
-              decision: "refuse",
-              detail: `Radius could not confirm whether GitHub environment "${target}" is gone: ${errorMessage(error)}. It removed nothing.`
-            };
-          }
-          if (proof.state === "absent") return { decision: "absent" };
-          return {
-            decision: "refuse",
-            detail: `GitHub answered 404 for environment "${target}", but Radius could not prove from a listing the selected account can read that it is actually gone, so it removed nothing.`
-          };
-        }
-        let live: string | null;
-        try {
-          live = parseEnvironmentProviderId(JSON.parse(current.stdout));
-        } catch {
-          live = null;
-        }
-        if (!live) {
-          return {
-            decision: "refuse",
-            detail: `GitHub did not report an id for environment "${target}", so Radius cannot confirm it is the environment it created. It removed nothing.`
-          };
-        }
-        return live === recorded ?
-            { decision: "delete" }
-          : {
-              decision: "refuse",
-              detail: `GitHub environment "${target}" now has a different id than the one Radius created, so the name belongs to a replacement. Radius removed nothing.`
-            };
-      },
-      isAlreadyAbsent: (result) =>
-        isNotFoundResponse(result) ? "unproven" : false,
-      // The same proof the delete port uses. A bare 404 from the environment
-      // endpoint is what GitHub answers for an environment this token cannot
-      // see, so settling a deletion on it would move ledger ownership for a
-      // resource that is still there.
-      readExactIdentity: async () => {
-        if (!readEnvironment) return "unreadable";
-        try {
-          const proof = await proveEnvironmentAbsentAt(
-            environmentPath,
-            readEnvironment,
-            optionalString(artifact.providerId)
-          );
-          if (proof.state === "absent") return "absent";
-          return proof.state === "present" ? "present" : "unreadable";
-        } catch {
-          return "unreadable";
-        }
-      }
-    });
-  } catch (error) {
-    if (!(error instanceof CleanupJournalPersistenceError)) throw error;
-    const detail = `Radius stopped before removing GitHub environment "${target}" because it could not save the record of what it was deleting: ${error.message}`;
-    warnings.push(detail);
-    steps?.push(`⚠️ ${detail}`);
-    recordOutcome("warning", detail);
-    return { results, warnings, attempted: true };
-  }
-
-  if (settled.outcome === "deleted" || settled.outcome === "not_found") {
-    steps?.push(
-      settled.outcome === "deleted" ?
-        `✅ Deleted GitHub environment "${envName}"`
-      : `✅ GitHub environment "${envName}" was already absent`
-    );
-    recordOutcome(settled.outcome, null);
-    invalidateEnvironmentListing?.(envRepo);
-  } else {
-    const warning = `Failed to delete GitHub environment "${envName}": ${settled.detail}`;
-    warnings.push(warning);
-    steps?.push(`⚠️ ${warning}`);
-    recordOutcome(settled.outcome, settled.detail);
-  }
-  return { results, warnings, attempted: true };
-}
-
-export async function finalizeSetupFailure(
-  op: any,
-  {
-    status,
-    error,
-    code,
-    stage,
-    classification,
-    evidence = null,
-    remediation = null,
-    extra = {},
-    steps,
-    runAz,
-    runGitHubVariable,
-    runDeleteEnvironment,
-    readEnvironment
-  }: {
-    status: number;
-    error: string;
-    code: string;
-    stage?: string | null;
-    classification?: string;
-    evidence?: string | null;
-    remediation?: RemediationReference | null;
-    extra?: Record<string, unknown>;
-    steps?: string[];
-    runAz?: ((args: string[]) => Promise<Partial<CommandResult>>) | null;
-    runGitHubVariable?: GitHubVariableCommand | null;
-    runDeleteEnvironment?: ((args: string[]) => Promise<unknown>) | null;
-    readEnvironment?: ((args: string[]) => Promise<CommandResult>) | null;
-  }
-): Promise<{ status: number; body: Record<string, unknown> }> {
-  const safeExtra = sanitizeFailureExtra(extra || {});
-  const body: Record<string, unknown> = {
-    error,
-    ...(code ? { code } : {}),
-    ...(op ? { operationId: op.operationId } : {}),
-    ...safeExtra
-  };
-  const ledger = getSetupArtifactLedger(op);
-  const commitPointReached = hasReachedSetupCommitPoint(op);
-  let terminalState: "failed" | "failed_partial" = "failed";
-  let cleanupSummary:
-    | {
-        attempt: number;
-        rollbackAttempted: boolean;
-        rollbackBeforeCommit: boolean;
-        state: "not_needed" | "succeeded" | "succeeded_with_warnings";
-        warnings: string[];
-        results: SetupCleanupResult[];
-      }
-    | undefined;
-
-  if (ledger) {
-    // A quarantined or unproven provider mutation means Radius cannot say what
-    // this attempt owns. Deleting the App Registration and the GitHub
-    // environment on that footing is the destructive half of the same guess the
-    // journal exists to refuse — and it would contradict, in the same response,
-    // the guidance the record already carries. Unproven counts as well as
-    // quarantined: an interrupted request that reached the provider is exactly
-    // the one whose resource is missing from the ledger. This is deliberately
-    // stricter than the disposition that governs a customer's explicit
-    // post-terminal rollback, because nobody asked for this one.
-    const unresolved = unresolvedProviderMutations(op);
-    const quarantine =
-      providerRecoveryManualGuidance(op) ||
-      (unresolved.length > 0 ?
-        `Radius has not confirmed the outcome of ${unresolved[0].kind} for ${unresolved[0].target}, so it cannot tell which resources this attempt owns.`
-      : null);
-    if (quarantine && !commitPointReached) {
-      recordCleanupState(op, { state: "not_needed" });
-      addLegacyStep(
-        op,
-        "⚠️ Radius removed nothing automatically because it could not prove what this attempt owns."
-      );
-      body.providerRecoveryGuidance = quarantine;
-      cleanupSummary = projectCleanupSummary(op);
-      terminalState = "failed_partial";
-    } else if (commitPointReached) {
-      recordCleanupState(op, { state: "not_needed" });
-      cleanupSummary = projectCleanupSummary(op);
-      if (ledger.commit.workflowFiles.length > 0)
-        terminalState = "failed_partial";
-    } else {
-      const attempt = Number(ledger.cleanup.attempts || 0) + 1;
-      const warnings: string[] = [];
-      let results: SetupCleanupResult[] = [];
-      let cleanupState: "not_needed" | "succeeded" | "succeeded_with_warnings" =
-        "not_needed";
-
-      const variableCleanup = await rollbackGitHubEnvironmentVariableArtifacts(
-        op,
-        {
-          attempt,
-          run:
-            runGitHubVariable ??
-            (async () => ({
-              code: 1,
-              stdout: "",
-              stderr: "The selected GitHub account is unavailable."
-            })),
-          persist: () => operations.persist(),
-          steps
-        }
-      );
-      warnings.push(...variableCleanup.warnings);
-      results = [...results, ...variableCleanup.results];
-      if (variableCleanup.results.length > 0) {
-        cleanupState =
-          variableCleanup.blocked ? "succeeded_with_warnings" : "succeeded";
-      }
-
-      if (!variableCleanup.blocked && runAz) {
-        const azureCleanup = await cleanupAzureSetupArtifacts(op, {
-          runAz,
-          steps,
-          persistJournal: () => operations.persist()
-        });
-        warnings.push(...azureCleanup.warnings);
-        results = [...results, ...azureCleanup.results];
-        if (
-          azureCleanup.state === "succeeded_with_warnings" ||
-          (cleanupState === "not_needed" && azureCleanup.state === "succeeded")
-        ) {
-          cleanupState = azureCleanup.state;
-        }
-      } else if (!variableCleanup.blocked) {
-        recordCleanupState(op, { attempts: attempt, state: "not_needed" });
-      }
-
-      if (!variableCleanup.blocked) {
-        const environmentCleanup = await cleanupGitHubEnvironmentArtifact(op, {
-          attempt,
-          runDeleteEnvironment,
-          readEnvironment,
-          persistJournal: () => operations.persist(),
-          invalidateEnvironmentListing: (repo) => {
-            envListCache.invalidate(repo);
-          },
-          steps
-        });
-        warnings.push(...environmentCleanup.warnings);
-        results = [...results, ...environmentCleanup.results];
-        if (environmentCleanup.warnings.length > 0) {
-          cleanupState = "succeeded_with_warnings";
-        } else if (
-          environmentCleanup.results.length > 0 &&
-          cleanupState === "not_needed"
-        ) {
-          cleanupState = "succeeded";
-        }
-      }
-
-      // Same reason as the rollback runner: this record is about to be terminal,
-      // so an unresolved deletion would have nobody left to settle it.
-      quarantineUnsettledCleanupDeletions(op);
-      if (results.length > 0) {
-        const priorResults =
-          Array.isArray(ledger.cleanup.results) ?
-            ledger.cleanup.results.filter(
-              (entry: any) => entry.attempt < attempt
-            )
-          : [];
-        if (warnings.length > 0) cleanupState = "succeeded_with_warnings";
-        else if (cleanupState === "not_needed") cleanupState = "succeeded";
-        recordCleanupState(op, {
-          attempts: attempt,
-          state: cleanupState,
-          results: [...priorResults, ...results]
-        });
-      }
-
-      cleanupSummary = projectCleanupSummary(op);
-      if (warnings.length > 0 || ledger.commit.workflowFiles.length > 0) {
-        terminalState = "failed_partial";
-      }
-    }
-  }
-
-  if (cleanupSummary) {
-    body.cleanup = cleanupSummary;
-    if (cleanupSummary.warnings.length > 0) {
-      body.cleanupWarning = cleanupSummary.warnings[0];
-    }
-  }
-  if (op) {
-    finish(op, terminalState, {
-      failure: {
-        code: code || "setup-failed",
-        stage: stage || op.currentStage,
-        message: error,
-        classification:
-          classification ||
-          (status === 403 ? "needs-someone-else" : "user-fixable"),
-        evidence,
-        // Only the id and params: the canvas rebuilds the command from the
-        // registry so a persisted record cannot carry one of its own.
-        ...(remediation ? { remediation } : {})
-      }
-    });
-  }
-  return { status, body };
-}
-
-// Preflight the acting gh account's access to `repo` BEFORE any Azure/GitHub
-// mutation (App Registration create, environment PUT). Uses ghApiJson, which
-// routes through cliExec→ghChildEnv and therefore acts as the same active
-// keyring account the later mutations use. Returns a clear, actionable error
-// string when the account can't read the repo or lacks admin, else ''.
-//
-// Keying on ghApiJson's parsed HTTP status (not string-matched error text) makes
-// the two failure modes unambiguous: a 404 means the account genuinely can't see
-// the repo (readFailed), while any other non-ok result — a transient error, a
-// non-JSON body, or an unparseable status — is treated as ambiguous and returns
-// '' so the preflight never silently misdirects; the real op then surfaces the
-// true error. GitHub still enforces permissions server-side regardless.
-export async function preflightRepoAdmin(
-  repo: string,
-  executor?: SelectedGhExecutor,
-  ghCommandPresentation = BARE_GH_COMMAND_PRESENTATION
-): Promise<string> {
-  const result = await preflightSetupRepository(repo, {
-    read: (path) =>
-      executor ? selectedGhApiJson(executor, path) : ghApiJson(path),
-    fallbackLogin: async () =>
-      executor ? executor.login : (await getGitHubIdentity()).actingLogin,
-    isAppLogin: isGitHubAppBotLogin,
-    probes: GITHUB_APP_ACCESS_PROBES,
-    optionalString,
-    record
-  });
-  if (result.kind === "allowed" || result.kind === "ambiguous") return "";
-  if (result.kind === "app-denied") {
-    return describeMissingGitHubAppAccess(
-      result.login,
-      repo,
-      result.permission
-    );
-  }
-  return explainRepoAccessForEnvSetup(
-    { repo, ...result },
-    ghCommandPresentation
-  );
-}
-
-type GhcrPackageCredentialLoader = typeof getGhPackageCredentials;
-type GhcrPackageIdentityLoader = typeof getGitHubIdentity;
-type GhcrPackageCredentials = Awaited<ReturnType<GhcrPackageCredentialLoader>>;
-type GhcrPackageIdentity = Awaited<ReturnType<GhcrPackageIdentityLoader>>;
-type GhcrPackagePreflightResult =
-  | {
-      ok: true;
-      credentials: GhcrPackageCredentials;
-      identity: GhcrPackageIdentity;
-      login: string;
-    }
-  | {
-      ok: false;
-      status: 403;
-      code: "ghcr-auth-failed" | "ghcr-scope-required";
-      error: string;
-      // The command the customer should run, when there is one the registry
-      // will build. Carried alongside the prose so the canvas can offer Copy /
-      // Run with Copilot instead of leaving a command to be retyped by hand.
-      remediation?: RemediationView | null;
-    };
-
-// Resolve the exact GitHub Packages credential GHCR writes will use, then check
-// that very account for write:packages. The package credential is
-// authoritative: on multi-account machines it can differ from a merely-active
-// gh login, and the credential's own `source` decides both which scopes are
-// read and which remediation is possible — a `gh auth refresh` cannot change an
-// injected session token.
-export async function preflightGhcrPackageWriteAccess(
-  loadCredentials: GhcrPackageCredentialLoader = getGhPackageCredentials,
-  loadIdentity: GhcrPackageIdentityLoader = getGitHubIdentity,
-  selectedExecutor?: SelectedGhExecutor,
-  ghCommandPresentation = BARE_GH_COMMAND_PRESENTATION
-): Promise<GhcrPackagePreflightResult> {
-  let packageCredentials: GhcrPackageCredentials;
-  try {
-    packageCredentials =
-      selectedExecutor ?
-        selectedExecutor.packageCredentials()
-      : await loadCredentials();
-  } catch (e) {
-    const loginCommand = displayGhCommand(ghCommandPresentation, [
-      "auth",
-      "login",
-      "-h",
-      "github.com",
-      "-s",
-      "read:packages",
-      "-s",
-      "write:packages"
-    ]);
-    const guidance =
-      loginCommand ?
-        ` Run \`${loginCommand}\` in a terminal, then retry.${
-          ghCommandPresentation.installationNote ?
-            ` ${ghCommandPresentation.installationNote}`
-          : ""
-        }`
-      : ` ${ghCommandPresentation.installationNote}`;
-    return {
-      ok: false,
-      status: 403,
-      code: "ghcr-auth-failed",
-      error: `Could not authenticate to GitHub Packages for this repository. ${errorMessage(
-        e
-      )}${guidance}`
-    };
-  }
-
-  let ghPkgIdentity: GhcrPackageIdentity;
-  try {
-    if (selectedExecutor) {
-      ghPkgIdentity = selectedSetupPackageIdentity(
-        {
-          username: packageCredentials.username,
-          source: packageCredentials.source,
-          scopes: packageCredentials.scopes
-        },
-        { login: selectedExecutor.login, scopes: selectedExecutor.scopes }
-      );
-    } else {
-      ghPkgIdentity = await loadIdentity();
-    }
-  } catch (e) {
-    return {
-      ok: false,
-      status: 403,
-      code: "ghcr-auth-failed",
-      error: `Could not authenticate to GitHub Packages for this repository. ${errorMessage(
-        e
-      )}`
-    };
-  }
-
-  const access = assessSetupPackageWriteAccess(
-    {
-      username: packageCredentials.username,
-      source: packageCredentials.source,
-      scopes: packageCredentials.scopes
-    },
-    ghPkgIdentity
-  );
-  if (access.kind === "identity-missing") {
-    return {
-      ok: false,
-      status: 403,
-      code: "ghcr-auth-failed",
-      error:
-        "Could not determine which GitHub account the GHCR package credentials belong to. Re-authenticate to GitHub Packages and retry."
-    };
-  }
-  const ghPkgLogin = access.login;
-  if (access.kind === "scope-required") {
-    const scope = explainMissingPackagesScope(
-      ghPkgLogin,
-      packageCredentials.source,
-      ghPkgIdentity.accounts || [],
-      ghCommandPresentation
-    );
-    return {
-      ok: false,
-      status: 403,
-      code: "ghcr-scope-required",
-      error: scope.message,
-      remediation: scope.remediation
-    };
-  }
-
-  return {
-    ok: true,
-    credentials: packageCredentials,
-    identity: ghPkgIdentity,
-    login: ghPkgLogin
-  };
-}
-
-// Build the remediation for a packages credential that lacks write:packages.
-// The advice depends on WHICH credential was resolved: a stored keyring login
-// can be refreshed in place, while the host-injected session token overrides
-// stored logins and can only be replaced by selecting another stored account —
-// and that is worth suggesting only when such an account actually exists.
-export function explainMissingPackagesScope(
-  login: string,
-  source: GhcrPackageCredentials["source"],
-  accounts: readonly GitHubIdentityAccount[],
-  ghCommandPresentation = BARE_GH_COMMAND_PRESENTATION
-): { message: string; remediation: RemediationView | null } {
-  const missing = `The GitHub account @${login} is missing the "write:packages" scope required to create this repository's private Radius state package in GHCR.`;
-  if (source === "injected-token") {
-    const alternative =
-      accounts.find(
-        (a) => a.switchable && a.hasPackages && a.login !== login
-      ) || null;
-    const preamble = `${missing} That credential is the Copilot session token, which overrides stored gh logins, so "gh auth refresh" cannot add the scope to it. `;
-    if (alternative) {
-      // Switching accounts happens in the dialog, so there is no command here.
-      return {
-        message: `${preamble}Select the stored account @${alternative.login} in the Create Environment dialog, then retry.`,
-        remediation: null
-      };
-    }
-    const login_ = presentedRemediationView(
-      "github-cli-login",
-      { packages: "true" },
-      ghCommandPresentation
-    );
-    return {
-      message:
-        preamble +
-        (login_.runnable ?
-          "Run the command below to sign in a stored account that can publish packages, then retry."
-        : `${ghCommandPresentation.installationNote} Then sign in a stored account that can publish packages and retry.`),
-      remediation: login_.runnable ? login_ : null
-    };
-  }
-  // Build the command from the remediation registry rather than by hand. A
-  // hand-written copy drifts from what the Copy/Run buttons offer and misses
-  // registry-wide rules -- notably one command per line, because `&&` does not
-  // parse in Windows PowerShell 5.1.
-  const fix = presentedRemediationView(
-    "github-account-scopes",
-    {
-      login,
-      packages: "true"
-    },
-    ghCommandPresentation
-  );
-  const grant =
-    fix.runnable ?
-      "Run the command below (or switch to an account that has it in the Create Environment dialog), then retry."
-    : `Grant @${login} the read:packages and write:packages scopes with GitHub CLI (or switch to an account that has them in the Create Environment dialog), then retry.`;
-  const accountSwitchWarning =
-    fix.runnable ?
-      ` This will make @${login} the active GitHub CLI account if it is not already active. Note: gh auth switch changes your machine's active GitHub account for every tool in this terminal until you switch back.`
-    : "";
-  return {
-    message: `${missing} ${grant}${accountSwitchWarning}`,
-    remediation: fix.runnable ? fix : null
-  };
-}
-
 // How many of an environment's newest deployment records to resolve
 // concurrently before falling back to a serial walk. The relevant deploy/delete
 // record is almost always in the newest handful.
 const DEPLOY_MAX_PARALLEL_RECORDS = 10;
-
-// Resolve the Radius application name for a repo the same way /api/list-applications
-// does: read the name declared in `.radius/app.bicep` (or `app.bicep`) on `branch`,
-// falling back to the repo's short name when it can't be read. A repo hosts a single
-// Radius application in this model. Best-effort — a read failure falls back to the
-// basename rather than throwing, since callers use the name only for display and for
-// targeting the app's deploy/delete, not for the fail-closed deployment check itself.
-async function resolveRepoAppName(
-  repo: string,
-  branch: string
-): Promise<string> {
-  let appName = repo.split("/").pop() || repo;
-  const ref = branch || "main";
-  for (const p of [".radius/app.bicep", "app.bicep"]) {
-    let raw: string;
-    try {
-      raw = await ghOrThrow([
-        "api",
-        `/repos/${repo}/contents/${p}?ref=${ref}`,
-        "--jq",
-        ".content"
-      ]);
-    } catch {
-      raw = "";
-    }
-    if (!raw) continue;
-    let decoded: string;
-    try {
-      decoded = Buffer.from(raw, "base64").toString("utf8");
-    } catch {
-      decoded = "";
-    }
-    const name = extractAppName(decoded);
-    if (name) {
-      appName = name;
-      break;
-    }
-  }
-  return appName;
-}
 
 // Resolve the CURRENT application deployment for a single environment, or null
 // when no application is deployed (no deploy/delete record, or the latest delete
@@ -3850,18 +1375,36 @@ async function resolveRepoAppName(
 // record out of a shared, repo-wide page. Rejects on any GitHub error so callers
 // fail closed rather than mistaking an outage for "nothing deployed".
 //
-// `appName` is the resolved Radius application name (see resolveRepoAppName); it
-// must be passed in so the returned row targets the real app declared in
-// app.bicep, not the repo basename — the environment-deletion guard dispatches a
-// delete for this name and redirects to it, and the deployments list links to it.
-// Returns `{ app, environment, provider, status, deploymentId, runUrl }`.
+// The legacy appName argument is not identity evidence. Each row resolves its
+// application from artifacts belonging to the deployment's own workflow run.
 async function resolveEnvDeployment(
   repo: string,
   environment: string,
-  appName: string
+  appName: string,
+  execute: typeof cliExec = cliExec
 ): Promise<DeploymentRow | null> {
-  return resolveEnvironmentDeployment(repo, environment, appName, {
-    ghOrThrow,
+  return deploymentLookupFor(execute).resolveEnvDeployment(
+    repo,
+    environment,
+    appName
+  );
+}
+
+function deploymentLookupFor(
+  execute: Parameters<typeof createDeploymentRepository>[0]["execute"],
+  redactDiagnostic = redactGhCredentials
+) {
+  const repository = createDeploymentRepository({ execute, redactDiagnostic });
+  return createDeploymentLookup({
+    repository,
+    readApplicationIdentity: createDeploymentIdentityReader({
+      ...createDeploymentObservationBindings({
+        execute,
+        redactDiagnostic
+      }),
+      redactDiagnostic
+    }),
+    ghOrThrow: (args) => repository.ghOrThrow(args, 12000),
     deployWorkflowFile: DEPLOY_WORKFLOW_FILE,
     deleteWorkflowFile: DELETE_WORKFLOW_FILE,
     maxParallelRecords: DEPLOY_MAX_PARALLEL_RECORDS
@@ -3873,146 +1416,6 @@ async function resolveEnvDeployment(
  * target repo. No-op when the file is absent. Self-contained (uses cliExec) so
  * it can be called from any request handler regardless of its local gh runner.
  */
-async function deleteLegacyDeployWorkflow(
-  targetRepo: string,
-  executor?: SelectedGhExecutor,
-  beforeDelete?: () => Promise<boolean>,
-  branch?: string
-): Promise<boolean | "cancelled"> {
-  const path = ".github/workflows/" + LEGACY_DEPLOY_WORKFLOW_FILE;
-  const contentPath =
-    "/repos/" +
-    targetRepo +
-    "/contents/" +
-    path +
-    (branch ? "?ref=" + encodeURIComponent(branch) : "");
-  if (executor) {
-    const lookup = await executor.run(["api", contentPath, "--jq", ".sha"], {
-      timeout: 30000
-    });
-    const sha = lookup.code === 0 ? lookup.stdout.trim() : "";
-    if (!sha) return false;
-    if (beforeDelete && !(await beforeDelete())) return "cancelled";
-    // Answering `true` for a DELETE that failed would report a removal that did
-    // not happen, and the legacy workflow would keep double-triggering
-    // alongside the new dispatcher with nothing saying so.
-    const removed = await executor.run(
-      [
-        "api",
-        "--method",
-        "DELETE",
-        "/repos/" + targetRepo + "/contents/" + path,
-        "-f",
-        "message=Remove legacy Radius deploy workflow (replaced by run-rad-commands.yml)",
-        "-f",
-        "sha=" + sha,
-        ...(branch ? ["-f", "branch=" + branch] : [])
-      ],
-      { timeout: 30000 }
-    );
-    return removed.code === 0 || removed.code === "0";
-  }
-  return new Promise((resolve, reject) => {
-    cliExec(
-      "gh",
-      ["api", contentPath, "--jq", ".sha"],
-      { timeout: 30000 },
-      (err, stdout) => {
-        const sha = err ? "" : (stdout || "").trim();
-        if (!sha) {
-          resolve(false);
-          return;
-        }
-        void (async () => {
-          if (beforeDelete && !(await beforeDelete())) {
-            resolve("cancelled");
-            return;
-          }
-          cliExec(
-            "gh",
-            [
-              "api",
-              "--method",
-              "DELETE",
-              "/repos/" + targetRepo + "/contents/" + path,
-              "-f",
-              "message=Remove legacy Radius deploy workflow (replaced by run-rad-commands.yml)",
-              "-f",
-              "sha=" + sha,
-              ...(branch ? ["-f", "branch=" + branch] : [])
-            ],
-            { timeout: 30000 },
-            (deleteErr) => resolve(!deleteErr)
-          );
-        })().catch(reject);
-      }
-    );
-  });
-}
-
-// Ensure the deploy workflow files exist on `branch` so that dispatching
-// `run-rad-commands.yml` with `--ref branch` resolves — both the dispatcher
-// itself and the provider workflow it pulls in via a local-path `uses:`. The
-// env-creation flow commits these to the repo's DEFAULT branch only (the GitHub
-// contents API commit is branch-less), so a feature/worktree branch usually
-// lacks them. Missing files are generated from the pinned upstream templates and
-// committed onto `branch`; existing ones are left untouched. Best-effort per
-// file — a commit failure is surfaced by the caller, not thrown here.
-async function ensureDeployWorkflowsOnBranch(
-  repo: string,
-  branch: string,
-  envName: string,
-  log: (message: string) => void,
-  onWorkflowWritten: (file: string) => void
-): Promise<void> {
-  if (!repo || !branch) return;
-  // Only the dispatcher + the Azure provider workflow are published to target
-  // repos today (the AWS provider file is intentionally withheld, matching the
-  // env-creation commit step), so those are the two a `--ref` dispatch needs.
-  const wanted = [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE];
-  const existsOnBranch = (file: string): Promise<boolean> =>
-    new Promise<boolean>((resolve) => {
-      cliExec(
-        "gh",
-        [
-          "api",
-          `/repos/${repo}/contents/.github/workflows/${file}?ref=${encodeURIComponent(
-            branch
-          )}`,
-          "--jq",
-          ".sha"
-        ],
-        { timeout: 15000 },
-        (err, stdout) => resolve(!err && !!(stdout || "").trim())
-      );
-    });
-  const presence = await Promise.all(wanted.map(existsOnBranch));
-  const missing = wanted.filter((_, i) => !presence[i]);
-  if (missing.length === 0) return;
-  log(
-    'Publishing deploy workflow(s) to branch "' +
-      branch +
-      '": ' +
-      missing.join(", ")
-  );
-  const generated = await generateDeployWorkflow(envName, ".radius/app.bicep");
-  for (const file of missing) {
-    const content = generated && generated[file];
-    if (!content) continue;
-    const written = await commitFileToRepo(
-      repo,
-      ".github/workflows/" + file,
-      content,
-      branch,
-      "Add Radius deploy workflow (" +
-        file +
-        ") to " +
-        branch +
-        " for worktree-consistent deploy"
-    );
-    if (written) onWorkflowWritten(file);
-  }
-}
 
 function accessForSelection(
   entry: { state: CanvasState },
@@ -4048,55 +1451,6 @@ function repoMatchesWorkspace(state: CanvasState, repo: string): boolean {
 // Takes only the state-bearing shape of an instance entry, not the whole
 // `CanvasServerEntry`, so the migrated `graphs-planning` write routes can inject
 // it against their own narrow entry type without a cast.
-async function fetchBicepSelection(
-  entry: { state: CanvasState },
-  repo: string,
-  branch: string
-): Promise<{
-  content: string | null;
-  fromWorkspace: boolean;
-  branch: string;
-  bicepPath: string;
-}> {
-  const access = accessForSelection(entry, repo, branch);
-  if (access.useWorkspace) {
-    const local = await resolveWorkspaceBicep(entry.state, repo, access.branch);
-    if (local)
-      return {
-        content: local.content,
-        fromWorkspace: true,
-        branch: access.branch,
-        bicepPath: local.repoPath
-      };
-  }
-  const remote = await fetchBicepFromRepo(github, repo, access.branch);
-  return {
-    content: remote,
-    fromWorkspace: false,
-    branch: access.branch,
-    bicepPath: ""
-  };
-}
-
-async function fetchFileForSelection(
-  entry: CanvasServerEntry,
-  repo: string,
-  branch: string,
-  repoPath: string
-): Promise<string | null> {
-  const access = accessForSelection(entry, repo, branch);
-  if (access.useWorkspace) {
-    const local = await fetchWorkspaceFile(
-      entry.state,
-      repo,
-      access.branch,
-      repoPath
-    );
-    if (local !== null) return local;
-  }
-  return await fetchFileFromRepo(repo, repoPath, access.branch);
-}
-
 // Every path on a branch, resolved through the same workspace-or-remote access
 // rule as the Bicep selection so the answer describes the tree the graph would
 // actually be built from. Resolves empty when the tree cannot be read, which
@@ -4131,14 +1485,31 @@ export type EnvironmentDeletionCoordinatorPorts = Omit<
   "reportStatePackageDeletionFailure"
 >;
 
-function productionEnvironmentDeletionPorts(): EnvironmentDeletionCoordinatorPorts {
+function productionEnvironmentDeletionPorts(
+  includeAws: boolean,
+  awsEnvironmentAccess: AwsEnvironmentAccess<EnvironmentOperationRecord>
+): EnvironmentDeletionCoordinatorPorts {
   return {
-    deleteRadiusEnvironment: (input, onHeartbeat) =>
-      deleteRadiusEnvironmentViaWorkflow(
-        input.repo,
-        input.environment,
-        onHeartbeat
+    deleteRadiusEnvironment: createRadiusEnvironmentWorkflowDeletion({
+      workflowFiles: deleteEnvironmentWorkflowFiles(includeAws),
+      ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(
+        undefined,
+        includeAws
       ),
+      generateDeleteWorkflow: workflowTemplates(includeAws).delete,
+      getDefaultBranch,
+      fetchFileFromRepo,
+      runGh: runGhForDeploy,
+      processEnv: process.env,
+      findWorkflowRun,
+      getRunDetail,
+      listWorkflowArtifacts,
+      downloadWorkflowArtifact,
+      sleep: sleepMs,
+      now: Date.now,
+      random: Math.random,
+      errorMessage
+    }),
     runAz: (args) => runCliCommand("az", args),
     readAzureIdentity: async (clientId) => {
       const tenant = await runCliCommand("az", [
@@ -4176,6 +1547,19 @@ function productionEnvironmentDeletionPorts(): EnvironmentDeletionCoordinatorPor
         applicationObjectId: application.stdout.trim()
       };
     },
+    readRepositoryId: async (repo) => {
+      const response = await runGitHubJsonRequest(`/repos/${repo}`);
+      const id = response.json?.id;
+      if (!response.ok || typeof id !== "number") {
+        throw new Error(
+          response.stderr || `HTTP ${response.status ?? "unknown"}`
+        );
+      }
+      return id;
+    },
+    removeAwsEnvironmentAccess: awsEnvironmentAccess.remove,
+    removeAwsDeployIdentityLock: (lock) =>
+      removeAwsDeployIdentityLock(lock, runAwsCli),
     deleteGitHubEnvironment: (input) =>
       deleteGitHubEnvironmentIdempotent(input.repo, input.environment),
     deleteStatePackage: createStatePackageDeletion({
@@ -4202,301 +1586,46 @@ export function createInstanceRequestCoordinator(
   resolveBaseUrl: () => string,
   environmentDeletionPorts: EnvironmentDeletionCoordinatorPorts,
   dependencies: {
+    awsEnabled: boolean;
     executionOwner: EnvironmentExecutionOwner;
-    accountContext: EnvironmentAccountContext;
-    setupServices: SetupServices;
+    createExecution: ProductionEnvironmentBinding["createExecution"];
+    operationControl: OperationControlService;
     servers: ReadonlyMap<string, CanvasServerEntry>;
-    environmentOperationRunner?: EnvironmentOperationRunner;
   }
 ) {
-  const { executionOwner, accountContext, servers, setupServices } =
-    dependencies;
-  if (!accountContext)
-    throw new Error("Missing request coordinator dependency: accountContext");
-  for (const name of ["authorizeAzure", "configureEnvironment"] as const) {
-    if (typeof setupServices?.[name] !== "function") {
-      throw new Error(
-        `Missing request coordinator dependency: setupServices.${name}`
-      );
+  const { awsEnabled } = dependencies;
+  if (typeof awsEnabled !== "boolean")
+    throw new Error("Missing request coordinator dependency: awsEnabled");
+  if (typeof dependencies.operationControl !== "function") {
+    throw new Error("Missing request coordinator dependency: operationControl");
+  }
+  const attachment = dependencies.executionOwner.attach(instanceId);
+  const deletionAttachment =
+    dependencies.executionOwner.attachDeletion(instanceId);
+  const scope: typeof attachment = {
+    ...attachment,
+    schedule(operationId, task) {
+      const owner =
+        operations.get(operationId)?.kind === "delete" ?
+          deletionAttachment
+        : attachment;
+      owner.schedule(operationId, task);
     }
-  }
-  const githubAccountCoordinator = accountContext.coordinator;
-  const attachment = executionOwner.attach(instanceId);
-  const serverOwnedToken = randomUUID();
-  const browserMutationNonce = randomUUID();
-
-  // Every server-owned runner saves through the same registry and reports
-  // through the same diagnostic channel, so the wiring is bound once rather
-  // than rebuilt at each write.
-  const saveOperation = (operation: any): Promise<boolean> =>
-    persistBestEffort({
-      operation,
-      persist: () => operations.persist(),
-      report: (diagnostic) => operations.report?.(diagnostic)
-    });
-
-  function scheduleServerOwnedTask(
-    operationId: string,
-    task: () => Promise<void>
-  ): void {
-    let reconciliationNeeded = false;
-    let currentAtSettlement: ReturnType<typeof operations.get>;
-    const op = operations.get(operationId);
-    if (op) setExecutionActive(op, true);
-    attachment.schedule(operationId, {
-      run: task,
-      failed: async (error) => {
-        const current = operations.get(operationId);
-        if (executionOwner.isShuttingDown(instanceId)) return;
-        if (reopenProviderReconciliation(current)) {
-          if (
-            !current.steps.some(
-              (step: { label?: string }) =>
-                step.label ===
-                "⏳ A provider step's outcome could not be confirmed. Radius is reconciling it without repeating the mutation."
-            )
-          ) {
-            addLegacyStep(
-              current,
-              "⏳ A provider step's outcome could not be confirmed. Radius is reconciling it without repeating the mutation."
-            );
-          }
-          reconciliationNeeded = true;
-          await operations.persist().catch(() => {});
-          return;
-        }
-        if (current && !current.endedAt) {
-          finish(current, "failed", {
-            failure: {
-              code: "server-owned-task-failed",
-              stage: current.currentStage,
-              stepSeq: null,
-              message: errorMessage(error),
-              classification: "unknown",
-              evidence: error instanceof Error ? error.stack || null : null
-            }
-          });
-          await operations.persist().catch(() => {});
-        }
-      },
-      settling: () => {
-        const current = (currentAtSettlement = operations.get(operationId));
-        if (current && !current.endedAt) setExecutionActive(current, false);
-      },
-      settled: () => {
-        const current = currentAtSettlement;
-        if (
-          current?.endedAt &&
-          current.providerRecovery?.state === "rollback_pending" &&
-          !providerRecoveryManualGuidance(current)
-        ) {
-          scheduleAutomaticRecoveryRollback(operationId);
-        } else if (
-          reconciliationNeeded &&
-          current &&
-          !current.endedAt &&
-          unresolvedProviderMutations(current).length > 0
-        ) {
-          scheduleProviderReconciliation(operationId);
-        }
+  };
+  const execution = dependencies.createExecution({
+    scope,
+    presentation: { instanceId },
+    control: dependencies.operationControl,
+    projectVerification: ({ dispatchedAt, verifyRunId, verifyRunUrl }) => {
+      const entry = dependencies.servers.get(instanceId);
+      if (entry) {
+        entry.state.deployDispatchedAt = dispatchedAt;
+        entry.state.verifyRunId = verifyRunId;
+        entry.state.verifyRunUrl = verifyRunUrl;
       }
-    });
-  }
-
-  function scheduleProviderReconciliation(operationId: string): void {
-    attachment.scheduleReconciliation(operationId, () => {
-      if (executionOwner.isShuttingDown(instanceId)) return;
-      const operation = operations.get(operationId);
-      if (
-        !operation ||
-        operation.endedAt ||
-        unresolvedProviderMutations(operation).length === 0
-      ) {
-        return;
-      }
-      scheduleRecoveredProviderMutation(operation);
-    });
-  }
-
-  function scheduleAutomaticRecoveryRollback(operationId: string): void {
-    if (!attachment.claimAutomaticRollback(operationId)) return;
-    queueMicrotask(() => {
-      void postInternal(
-        `/api/operations/${encodeURIComponent(operationId)}/rollback`,
-        {}
-      )
-        .catch((error) => {
-          operations.report?.({
-            scope: "provider-recovery-auto-rollback",
-            operationId,
-            message: errorMessage(error)
-          });
-        })
-        .finally(() => {
-          attachment.releaseAutomaticRollback(operationId);
-        });
-    });
-  }
-
-  async function postInternal(pathname: string, data: unknown): Promise<any> {
-    const response = await fetch(`${resolveBaseUrl()}${pathname}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Radius-Server-Owned": serverOwnedToken
-      },
-      body: JSON.stringify(data)
-    });
-    const result: any = await response.json();
-    if (!response.ok && !result?.inputRequired) {
-      throw new Error(
-        result?.error || `Request failed with HTTP ${response.status}.`
-      );
-    }
-    return result;
-  }
-
-  async function monitorVerification(operationId: string): Promise<void> {
-    const initialOperation = operations.get(operationId);
-    const deadline = verificationTrackingDeadline(
-      initialOperation || { operationId },
-      Date.now
-    );
-    let delayMs = 5000;
-    while (Date.now() < deadline) {
-      const op = operations.get(operationId);
-      if (!op || op.endedAt || op.currentStage !== STAGE_VERIFY) return;
-      // Each polling observation is a safe boundary: nothing is being written.
-      if (shouldStop(op)) {
-        stopAtBoundary(op, "verification-observation", { announce: false });
-        const saved = await saveOperation(op);
-        if (saved) announceOperationTerminal(op);
-        return;
-      }
-      const params = new URLSearchParams({
-        repo: op.repo,
-        environment: op.environment,
-        operationId
-      });
-      const response = await fetch(
-        `${resolveBaseUrl()}/api/verify-status?${params.toString()}`,
-        { headers: { "X-Radius-Server-Owned": serverOwnedToken } }
-      );
-      const result: any = await response.json();
-      if (!response.ok) {
-        throw new Error(
-          result?.error ||
-            `Verification status failed with HTTP ${response.status}.`
-        );
-      }
-      if (result?.state === "success" || result?.state === "failed") return;
-      if (result?.terminal || result?.state === "expired") {
-        const current = operations
-          .all()
-          .find((candidate: any) => candidate.operationId === operationId);
-        if (current && !current.endedAt) {
-          finish(current, "failed_partial", {
-            failure: {
-              code: "verification-tracking-expired",
-              stage: current.currentStage,
-              stepSeq: null,
-              message:
-                result?.error ||
-                "Credential verification is no longer being tracked.",
-              classification: "user-fixable",
-              evidence: null
-            }
-          });
-          await saveOperation(current);
-        }
-        return;
-      }
-      const jitterMs = Math.floor(Math.random() * 1000);
-      await new Promise((resolve) =>
-        setTimeout(resolve, Math.min(delayMs, 15_000) + jitterMs)
-      );
-      delayMs = Math.min(Math.ceil(delayMs * 1.5), 15_000);
-    }
-    throw new Error(
-      "Credential verification did not complete within 45 minutes."
-    );
-  }
-
-  async function monitorVerificationAsSelectedAccount(
-    op: any,
-    beforeMonitor?: (executor: SelectedGhExecutor) => Promise<boolean>
-  ): Promise<void> {
-    await monitorVerificationWithSelectedAccount(op, {
-      createExecutor: (login) =>
-        githubAccountCoordinator.createReadOnlyExecutor(login),
-      registerExecutor: (operationId, executor) => {
-        accountContext.registerExecutor(operationId, executor);
-      },
-      unregisterExecutor: (operationId) => {
-        accountContext.unregisterExecutor(operationId);
-      },
-      beforeMonitor,
-      monitor: monitorVerification,
-      accountUnavailable: async (operation, login, detail) => {
-        operation.verification = {
-          ...(operation.verification || {}),
-          accountUnavailablePhase:
-            operation.verification?.runId ? "monitor" : "dispatch"
-        };
-        const account = login ? `@${login}` : "the saved GitHub account";
-        addLegacyStep(
-          operation,
-          `❌ Could not use ${account} to resume credential verification.`
-        );
-        finish(operation, "failed_partial", {
-          failure: {
-            code:
-              login ?
-                "verification-retry-github-account-unavailable"
-              : "verification-retry-github-account-missing",
-            stage: STAGE_VERIFY,
-            stepSeq: null,
-            message:
-              login ?
-                `Radius could not use @${login} to resume credential verification. Re-check that account and retry verification.`
-              : "Radius cannot resume credential verification because this operation has no saved GitHub account. Start a new environment setup.",
-            classification: "user-fixable",
-            evidence: detail
-          }
-        });
-        await saveOperation(operation);
-      },
-      trackingExpired: async (operation, expiration) => {
-        const copy = verificationAcquisitionExpiredCopy("resume", expiration);
-        finish(operation, "failed_partial", {
-          failure: {
-            code: "verification-tracking-expired",
-            stage: STAGE_VERIFY,
-            stepSeq: null,
-            message: copy.message,
-            classification: "user-fixable",
-            evidence: expiration.detail
-          }
-        });
-        await saveOperation(operation);
-      },
-      isRateLimitError: (error) => isGitHubRateLimitError(error),
-      now: Date.now,
-      sleep: (milliseconds) =>
-        new Promise((resolve) => setTimeout(resolve, milliseconds)),
-      errorMessage
-    });
-  }
-
-  async function runEnvironmentOperation(operationId: string): Promise<void> {
-    if (dependencies.environmentOperationRunner) {
-      await dependencies.environmentOperationRunner(operationId);
-      return;
-    }
-    const op = operations.get(operationId);
-    if (!op) return;
-    if (op.kind === "delete") {
-      await runEnvironmentDeletion(op, {
+    },
+    runDeletion: (operation) =>
+      runEnvironmentDeletion(operation, {
         ...environmentDeletionPorts,
         reportStatePackageDeletionFailure: async (input) => {
           const result = await invokeSessionPrompt(
@@ -4510,979 +1639,34 @@ export function createInstanceRequestCoordinator(
             );
           }
         }
-      });
-      return;
-    }
-    const request = op.request || op.resumeRequest || {};
-    const selectedLogin =
-      typeof op.context?.githubLogin === "string" ? op.context.githubLogin
-      : typeof request.github?.login === "string" ? request.github.login
-      : "";
-    if (!selectedLogin) {
-      throw new Error(
-        "The environment operation does not have a pinned GitHub account."
-      );
-    }
-    let executorRegistered = false;
-    try {
-      const setup = await githubAccountCoordinator.withSelectedAccount(
-        selectedLogin,
-        { ownerKey: accountContext.ownerKey, operationId },
-        async (executor) => {
-          accountContext.registerExecutor(operationId, executor);
-          executorRegistered = true;
-          return runEnvironmentOperationWorkflow(op, executor, {
-            preflightRepoAdmin: (repo, selectedExecutor) =>
-              preflightRepoAdmin(
-                repo,
-                selectedExecutor,
-                GH_COMMAND_PRESENTATION
-              ),
-            guardStopBoundary: (operation, boundary) =>
-              honorStopBoundary({
-                operation,
-                boundary,
-                persist: () => operations.persist(),
-                report: (diagnostic) => operations.report?.(diagnostic)
-              }),
-            preflightGhcrPackageWriteAccess: (selectedExecutor) =>
-              preflightGhcrPackageWriteAccess(
-                getGhPackageCredentials,
-                getGitHubIdentity,
-                selectedExecutor,
-                GH_COMMAND_PRESENTATION
-              ),
-            readGitHubJson: (apiPath, selectedExecutor) =>
-              runGitHubJsonRequest(apiPath, selectedExecutor),
-            setCanonicalEnvironment: (operation, environment) => {
-              setCanonicalEnvironment(operation, environment);
-            },
-            recordGitHubEnvironment: (operation, patch) => {
-              recordGitHubEnvironment(operation, patch);
-            },
-            promoteCreatedGitHubEnvironment: (operation, identity) =>
-              promoteCreatedGitHubEnvironment(operation, identity),
-            addLegacyStep: (operation, text) => {
-              addLegacyStep(operation, text);
-            },
-            persistEnvironmentResolution: (operation) =>
-              persistMutationCheckpoint({
-                operation,
-                persist: () => operations.persist(),
-                report: (diagnostic) => operations.report?.(diagnostic),
-                fail: async (status, error, code) => {
-                  await finalizeSetupFailure(operation, {
-                    status,
-                    error,
-                    code,
-                    stage: operation.currentStage,
-                    classification: "unknown",
-                    runDeleteEnvironment: async (args) => {
-                      const result = await executor.run(args);
-                      if (result.code !== 0 && result.code !== "0") {
-                        throw new Error(
-                          (result.stderr || result.stdout || "").trim() ||
-                            "GitHub API request failed."
-                        );
-                      }
-                    },
-                    readEnvironment: selectedEnvironmentReader(executor)
-                  });
-                }
-              }),
-            persistProviderMutation: () => operations.persist(),
-            finalizeEnvironmentResolutionFailure: async (
-              operation,
-              input,
-              selectedExecutor
-            ) => {
-              await finalizeSetupFailure(operation, {
-                ...input,
-                stage: operation.currentStage,
-                classification:
-                  input.code === "repo-admin-required" ?
-                    "needs-someone-else"
-                  : "unknown",
-                runDeleteEnvironment: async (args) => {
-                  const result = await selectedExecutor.run(args);
-                  if (result.code !== 0 && result.code !== "0") {
-                    throw new Error(
-                      (result.stderr || result.stdout || "").trim() ||
-                        "GitHub API request failed."
-                    );
-                  }
-                },
-                readEnvironment: selectedEnvironmentReader(selectedExecutor)
-              });
-            },
-            getOperation: (id) => operations.get(id),
-            instanceId,
-            setupServices: {
-              authorizeAzure: (request) => {
-                if (executionOwner.isShuttingDown(instanceId))
-                  throw new Error("Setup execution is shutting down.");
-                return setupServices.authorizeAzure(request);
-              },
-              configureEnvironment: (request, projectionInstanceId) => {
-                if (executionOwner.isShuttingDown(instanceId))
-                  throw new Error("Setup execution is shutting down.");
-                return setupServices.configureEnvironment(
-                  request,
-                  projectionInstanceId
-                );
-              }
-            },
-            now: () => Date.now()
-          });
-        },
-        30000
-      );
-      setContext(op, {
-        githubLogin: setup.selectedLogin,
-        githubCredentialSource: setup.credentialSource,
-        githubAccountSwitched: setup.switched,
-        githubAccountRestoration: setup.restoration
-      });
-      if (
-        setup.restoration.state === "failed" ||
-        setup.restoration.state === "changed_externally"
-      ) {
-        addLegacyStep(
-          op,
-          `⚠️ GitHub CLI account restoration needs attention. ${
-            setup.restoration.guidance || ""
-          }`.trim()
-        );
-      }
-      await saveOperation(op);
-      if (!setup.value.shouldMonitor) return;
-      await monitorVerification(operationId);
-    } catch (error) {
-      if (!(error instanceof ProviderMutationRecoveryError)) {
-        const unresolved = unresolvedProviderMutations(op)[0];
-        if (unresolved) {
-          await recordProviderReconciliationFailure(
-            op,
-            unresolved,
-            () => operations.persist(),
-            error
-          );
-        }
-      }
-      throw error;
-    } finally {
-      if (executorRegistered) {
-        accountContext.unregisterExecutor(operationId);
-      }
-    }
-  }
-
-  /**
-   * Repeat verification against the exact workflow identity Radius saved.
-   *
-   * Two different failures land here: the workflow is not installed until the
-   * setup pull request merges, and an Azure role assignment can take minutes to
-   * propagate. Both are fixed by running the same workflow again on the same
-   * branch for the same environment — never by recreating the environment, and
-   * never by adopting some other run that happens to be in the repository.
-   */
-  async function runVerificationRetry(
-    operationId: string,
-    commandId: string
-  ): Promise<void> {
-    if (dependencies.environmentOperationRunner) {
-      await dependencies.environmentOperationRunner(operationId, commandId);
-      return;
-    }
-
-    const operation = operations.get(operationId);
-    if (!operation) return;
-    await runSelectedVerificationRetry(operation, commandId, {
-      createExecutor: (login) =>
-        githubAccountCoordinator.createReadOnlyExecutor(login),
-      registerExecutor: (id, executor) => {
-        accountContext.registerExecutor(id, executor);
-      },
-      unregisterExecutor: (id) => {
-        accountContext.unregisterExecutor(id);
-      },
-      stopBoundary: ({ operation: target, boundary, beforePersist }) =>
-        honorStopBoundary({
-          operation: target,
-          boundary,
-          persist: () => operations.persist(),
-          report: (diagnostic) => operations.report?.(diagnostic),
-          beforePersist
-        }),
-      buildDispatchArgs: buildVerifyWorkflowDispatchArgs,
-      selectedCommandAuthorizationError,
-      isAuthorizationError: isSelectedGhAuthorizationError,
-      isRateLimitError: isGitHubRateLimitError,
-      now: Date.now,
-      sleep: (milliseconds) =>
-        new Promise((resolve) => setTimeout(resolve, milliseconds)),
-      verifyWorkflowFile: VERIFY_WORKFLOW_FILE,
-      stageVerify: STAGE_VERIFY,
-      addStep: (target, text, stage) => addLegacyStep(target, text, stage),
-      setCommandState,
-      finish,
-      persist: saveOperation,
-      persistJournal: () => operations.persist(),
-      monitor: monitorVerification,
-      currentState: (id) => operations.get(id)?.state || null,
-      errorMessage
-    });
-    return;
-  }
-
-  async function runRecoveredVerificationContinuation(
-    operationId: string,
-    commandId: string
-  ): Promise<void> {
-    if (dependencies.environmentOperationRunner) {
-      await dependencies.environmentOperationRunner(operationId, commandId);
-      return;
-    }
-    const operation = operations.get(operationId);
-    if (!operation) return;
-    await monitorVerificationAsSelectedAccount(operation, (executor) =>
-      resolveRecoveredVerificationRun(operation, executor)
-    );
-    setCommandState(
-      operation,
-      commandId,
-      "finished",
-      isTerminalState(operation.state) ? operation.state : "monitoring"
-    );
-    await saveOperation(operation);
-  }
-
-  /**
-   * Delete the selected resources this attempt created, before the commit point.
-   *
-   * Deletion runs in reverse dependency order: the GitHub environment first,
-   * then the Azure role assignments, federated credentials, Service Principal,
-   * and finally the App Registration everything else hangs off. Each result is
-   * written to the ledger and persisted before the next deletion starts, so an
-   * interrupted pass still reports exactly what it removed.
-   */
-  async function runCleanupCommand(
-    kind: CleanupCommandKind,
-    operationId: string,
-    commandId: string
-  ): Promise<void> {
-    if (dependencies.environmentOperationRunner) {
-      await dependencies.environmentOperationRunner(operationId, commandId);
-      return;
-    }
-    const op = operations.get(operationId);
-    if (!op || op.endedAt) return;
-    const recoveryBeforeCleanup = cleanupProviderRecoveryDisposition(op);
-    if (!recoveryBeforeCleanup.mayStartDestructiveCleanup) {
-      throw new Error(
-        "Provider mutations must be reconciled before cleanup can continue."
-      );
-    }
-    const command = CLEANUP_COMMANDS[kind];
-    const selected = command.selectTargets(op);
-    const ledger = getSetupArtifactLedger(op);
-    const priorResults: SetupCleanupResult[] =
-      Array.isArray(ledger?.cleanup?.results) ?
-        [...ledger.cleanup.results]
-      : [];
-    const attempt = Number(ledger?.cleanup?.attempts || 0) + 1;
-    const steps: string[] = [];
-    const persist = async (): Promise<void> => {
-      await saveOperation(op);
-    };
-    const warnings: string[] = [];
-    let results: SetupCleanupResult[] = [];
-    const carriedResults = () => [
-      ...priorResults.filter((entry) => entry.attempt < attempt),
-      ...results
-    ];
-    const cleanupGitHub = await resolveCleanupGitHubContext({
-      targets: selected,
-      selectedLogin: optionalString(op.context?.githubLogin)
-    });
-
-    // The workflow files come first and gate everything after them. Removing
-    // the GitHub environment or the cloud identity while an installed workflow
-    // still references them would leave the repository with a job that fails at
-    // Azure Login rather than one that is simply gone, so a workflow pass that
-    // cannot finish stops the whole rollback here.
-    const workflowPass = await rollbackCommittedWorkflowFiles(op, {
-      attempt,
-      ports: createWorkflowRollbackPorts(cleanupGitHub.rollbackCommand),
-      only: new Set<string>(
-        selected
-          .filter(
-            (entry: { artifactType: string }) =>
-              entry.artifactType === "workflow_file"
-          )
-          .map((entry: { key: string }) => entry.key)
-      ),
-      steps
-    });
-    if (workflowPass.attempted) {
-      warnings.push(...workflowPass.warnings);
-      results = [...results, ...workflowPass.results];
-      recordCleanupState(op, { state: "running", results: carriedResults() });
-      await persist();
-      if (workflowPass.blocked) {
-        for (const step of steps) addLegacyStep(op, step);
-        recordCleanupState(op, {
-          attempts: attempt,
-          state: "succeeded_with_warnings",
-          results: carriedResults()
-        });
-        setCommandState(op, commandId, "finished", "blocked");
-        finish(op, "failed_partial", {
-          failure: {
-            code: "setup-rollback-blocked",
-            stage: op.currentStage,
-            stepSeq: null,
-            message:
-              "Radius could not prove every committed workflow file is still the file it wrote, so it removed nothing and kept the environment and credentials in place.",
-            classification: "user-fixable",
-            evidence: null
-          }
-        });
-        await persist();
-        return;
-      }
-    }
-
-    const variablePass = await rollbackGitHubEnvironmentVariableArtifacts(op, {
-      attempt,
-      run: async (args) => {
-        const result = await cleanupGitHub.rollbackCommand({ args });
-        return {
-          code: result.ok ? 0 : 1,
-          stdout: result.stdout,
-          stderr: result.stderr
-        };
-      },
-      persist,
-      only: new Set<string>(
-        selected
-          .filter(
-            (entry: { artifactType: string }) =>
-              entry.artifactType === "github_environment_variable"
-          )
-          .map((entry: { key: string }) => entry.key)
-      ),
-      steps
-    });
-    if (variablePass.attempted) {
-      warnings.push(...variablePass.warnings);
-      results = [...results, ...variablePass.results];
-      recordCleanupState(op, { state: "running", results: carriedResults() });
-      await persist();
-      if (variablePass.blocked) {
-        for (const step of steps) addLegacyStep(op, step);
-        recordCleanupState(op, {
-          attempts: attempt,
-          state: "succeeded_with_warnings",
-          results: carriedResults()
-        });
-        setCommandState(op, commandId, "finished", "blocked");
-        finish(op, "failed_partial", {
-          failure: {
-            code: "setup-variable-rollback-blocked",
-            stage: op.currentStage,
-            stepSeq: null,
-            message:
-              "Radius could not safely restore every GitHub environment variable, so it left the environment and credentials in place.",
-            classification: "user-fixable",
-            evidence: null
-          }
-        });
-        await persist();
-        return;
-      }
-    }
-
-    // A GitHub environment can be one of the selected targets, and skipping it
-    // here would report a clean removal while the environment survived.
-    if (
-      selected.some(
-        (entry: { artifactType: string }) =>
-          entry.artifactType === "github_environment"
-      )
-    ) {
-      const environmentCleanup = await cleanupGitHubEnvironmentArtifact(op, {
-        attempt,
-        runDeleteEnvironment: cleanupGitHub.deleteEnvironment,
-        readEnvironment: cleanupGitHub.readEnvironment,
-        persistJournal: () => operations.persist(),
-        invalidateEnvironmentListing: (repo) => {
-          envListCache.invalidate(repo);
-        },
-        steps
-      });
-      warnings.push(...environmentCleanup.warnings);
-      results = [...results, ...environmentCleanup.results];
-      if (environmentCleanup.results.length > 0) {
-        // The attempt counter stays where it is until the Azure pass claims it,
-        // so both passes record against the same cleanup attempt.
-        recordCleanupState(op, { state: "running", results: carriedResults() });
-        await persist();
-      }
-    }
-
-    const runAz = (args: string[]): Promise<CommandResult> =>
-      runCliCommand("az", args);
-    const azureCleanup = await cleanupAzureSetupArtifacts(op, {
-      runAz,
-      steps,
-      only: new Set<string>(
-        selected
-          .filter(
-            (entry: { artifactType: string }) =>
-              entry.artifactType !== "github_environment" &&
-              entry.artifactType !== "github_environment_variable"
-          )
-          .map((entry: { key: string }) => entry.key)
-      ),
-      onResultRecorded: persist,
-      persistJournal: () => operations.persist()
-    });
-    warnings.push(...azureCleanup.warnings);
-    results = [...results, ...azureCleanup.results];
-
-    for (const step of steps) addLegacyStep(op, step);
-    // A deletion this pass issued and could not settle has nobody left to
-    // settle it: the record is about to end, and every scheduler that would
-    // reread it is gated on a live operation. Leaving it merely unresolved
-    // would hold the repository behind an entry no command can clear, so it is
-    // handed to the customer by name instead. The delete is still never
-    // repeated — `manual_required` refuses that as firmly as `outcome_unknown`.
-    quarantineUnsettledCleanupDeletions(op);
-    const recoveryAfterCleanup = cleanupProviderRecoveryDisposition(op);
-    if (!recoveryAfterCleanup.mayCompleteCleanup) {
-      recordCleanupState(op, {
-        attempts: azureCleanup.attempt,
-        state: "pending",
-        results: carriedResults()
-      });
-      setCommandState(
-        op,
-        commandId,
-        "finished",
-        "provider-reconciliation-pending"
-      );
-      finish(op, "failed_partial", {
-        failure: {
-          code: "provider-reconciliation-pending",
-          stage: op.currentStage,
-          stepSeq: null,
-          message:
-            "Cleanup could not finish because one or more provider mutation outcomes are still unresolved.",
-          classification: "user-fixable",
-          evidence: recoveryAfterCleanup.blockers
-            .map((mutation) => `${mutation.kind} for ${mutation.target}`)
-            .join("; ")
-        }
-      });
-      await persist();
-      return;
-    }
-    // The browser reloads the environment table the moment this record turns
-    // terminal, and that reload is answered from the repo-scoped listing cache.
-    // Invalidating here — before `finish`, not only where the deletion happened
-    // — means the reload cannot be answered from a listing assembled before the
-    // removal, so a completed rollback never hands the customer back the
-    // environment it just removed.
-    const cleanupRepo = String(op.repo || "");
-    if (cleanupRepo !== "" && cleanupRemovedGitHubEnvironment(results)) {
-      envListCache.invalidate(cleanupRepo);
-    }
-    recordCleanupState(op, {
-      attempts: azureCleanup.attempt,
-      state: warnings.length ? "succeeded_with_warnings" : "succeeded",
-      results: carriedResults()
-    });
-    if (
-      kind === "rollback" &&
-      op.providerRecovery?.state === "rollback_pending"
-    ) {
-      op.providerRecovery.state = "complete";
-      op.recoveryState = null;
-    }
-    setCommandState(
-      op,
-      commandId,
-      "finished",
-      warnings.length ? "warnings" : command.cleanedOutcome
-    );
-    if (warnings.length > 0) {
-      finish(op, "failed_partial", {
-        failure: {
-          code: "setup-cleanup-incomplete",
-          stage: op.currentStage,
-          stepSeq: null,
-          message: command.incompleteMessage,
-          classification: "user-fixable",
-          evidence: null
-        }
-      });
-    } else {
-      finish(op, "cancelled", {
-        terminal: {
-          reason: command.terminalReason,
-          userMessage: command.cleanedMessage
-        }
-      });
-    }
-    await persist();
-  }
-
-  /**
-   * Settle an unresolved setup-branch deletion before anything else runs.
-   *
-   * This is the one recovery that cannot be folded into the others. Running the
-   * setup forward would rebuild against a branch whose fate is unknown, and
-   * running the rollback would report a cleanup that skipped the branch it was
-   * supposed to remove first. Both are resolved here, or the record ends saying
-   * plainly that the branch is the customer's to remove.
-   */
-  async function runRecoveredBranchDelete(operationId: string): Promise<void> {
-    const op = operations.get(operationId);
-    if (!op) return;
-    const mutation = pendingBranchDelete(op);
-    if (!mutation) return;
-    // The branch belongs to the account that created it. An ambient `gh` here
-    // would read the repository as whoever the CLI happens to be logged in as,
-    // and a 404 from the wrong identity is exactly the answer this recovery
-    // must never mistake for "the branch is gone".
-    const selectedLogin =
-      typeof op.context?.githubLogin === "string" ?
-        op.context.githubLogin.trim()
-      : "";
-    let executor: SelectedGhExecutor;
-    try {
-      if (!selectedLogin) {
-        throw new Error(
-          "The operation record does not name the GitHub account that created the setup branch."
-        );
-      }
-      executor =
-        await githubAccountCoordinator.createReadOnlyExecutor(selectedLogin);
-      await executor.verifyIdentity();
-    } catch (error) {
-      await failRecoveredBranchDelete(
-        op,
-        "setup-branch-delete-unresolved",
-        "Radius could not use the GitHub account that created the recovered setup branch, so it still cannot say whether its deletion took effect: " +
-          `${errorMessage(error)}. It changed nothing further.`
-      );
-      return;
-    }
-    const outcome = await reconcileRecoveredBranchDelete({
-      operation: op,
-      mutation,
-      readBranchRef: (repo, branch) =>
-        executor.run(branchRefReadArgs(repo, branch)),
-      // The same permission the 404 came from. Matching-refs answers with every
-      // ref sharing the prefix, so the account either can see this repository's
-      // refs — in which case the branch's absence from the listing is real — or
-      // cannot, in which case nothing is concluded.
-      listBranchRefs: (repo, branch, page) =>
-        executor.run(branchRefListingArgs(repo, branch, page))
-    });
-    if (outcome.state === "removed") {
-      addLegacyStep(op, `✅ ${outcome.evidence}`);
-      // `operations.persist` rather than the best-effort save: a command a
-      // runner executes but no reload can find is the one shape that lets the
-      // same deletion be scheduled again after the next restart.
-      const plan = await planRecoveredCleanup({
-        operation: op,
-        persist: () => operations.persist()
-      });
-      if (plan.state === "resume" || plan.state === "start") {
-        if (plan.state === "start") {
-          addLegacyStep(
-            op,
-            "⏳ Deleting the resources this interrupted setup created."
-          );
-        }
-        await saveOperation(op);
-        await runCleanupCommand(plan.kind, operationId, plan.commandId);
-        return;
-      }
-      // Nothing is left to remove, or a provider answer is still outstanding.
-      // The record has to become terminal either way so the panel stops showing
-      // work nothing will do, and so the refusal the gates already compute is
-      // the one the customer reads.
-      finish(op, "failed_partial", {
-        failure: {
-          code: "setup-branch-removed-pending-rollback",
-          stage: op.currentStage,
-          stepSeq: null,
-          message:
-            plan.state === "blocked" ?
-              `Radius removed the setup branch an interrupted attempt had created, but it cannot remove anything else yet. ${plan.detail}`
-            : "Radius removed the setup branch an interrupted attempt had created. Nothing else from this attempt is left to remove.",
-          classification: "user-fixable",
-          evidence: null
-        }
-      });
-      await saveOperation(op);
-      return;
-    }
-    addLegacyStep(op, `⚠️ ${outcome.guidance}`);
-    await failRecoveredBranchDelete(
-      op,
-      outcome.state === "unreadable" ?
-        "setup-branch-delete-unresolved"
-      : "setup-branch-delete-manual-required",
-      outcome.guidance,
-      { announced: true }
-    );
-  }
-
-  /**
-   * End a recovered branch delete that could not be settled.
-   *
-   * The blocker is written to the provider recovery record as well as the
-   * failure, because the recovery state is what the destructive gates read: a
-   * failure message alone would still leave Rollback and Exit on offer for a
-   * record whose setup branch may still be in the repository.
-   */
-  async function failRecoveredBranchDelete(
-    op: any,
-    code: string,
-    guidance: string,
-    { announced = false }: { announced?: boolean } = {}
-  ): Promise<void> {
-    if (!announced) addLegacyStep(op, `⚠️ ${guidance}`);
-    if (op.providerRecovery) {
-      op.providerRecovery.state = "manual_required";
-      op.providerRecovery.guidance = guidance;
-    }
-    finish(op, "failed_partial", {
-      failure: {
-        code,
-        stage: op.currentStage,
-        stepSeq: null,
-        message: guidance,
-        classification: "user-fixable",
-        evidence: null
-      }
-    });
-    await saveOperation(op);
-  }
-
-  /**
-   * Run the deletion a reconciled operation decided on, opening one if needed.
-   *
-   * Reconciliation reaching `rollback_pending` is a decision, not a command:
-   * without a durable command behind it the record would sit running with no
-   * pass to execute and no entry the panel could name. Resolving it here keeps
-   * that decision and the command that carries it out in one place, whether the
-   * pass was already in flight when the process went away or has to be opened.
-   */
-
-  /**
-   * Read back the exact identity of every deletion this operation left open.
-   *
-   * Restricted to artifacts whose journal entry is still unresolved, because a
-   * cleanup executor asked about an artifact with no entry would delete it.
-   * For the ones it is asked about, `executeRecoverableMutation` takes the
-   * reconcile branch — the delete is never issued a second time — so this
-   * settles them from provider state alone.
-   */
-  async function reconcileUnsettledCleanupDeletions(op: any): Promise<void> {
-    const unsettled = new Set(
-      unresolvedProviderMutations(op)
-        .filter((mutation) => isCleanupDeletionKind(mutation.kind))
-        .map((mutation) => mutation.mutationId)
-    );
-    if (unsettled.size === 0) return;
-    const targets = provenOwnedCleanupTargets(op).filter((target: any) =>
-      unsettled.has(
-        providerMutationId(
-          op.operationId,
-          cleanupDeletionKind(String(target.artifactType)),
-          String(target.identity ?? "")
-        )
-      )
-    );
-    if (targets.length === 0) return;
-    const steps: string[] = [];
-    const selectedLogin = optionalString(op.context?.githubLogin);
-    if (
-      targets.some(
-        (target: any) => target.artifactType === "github_environment"
-      )
-    ) {
-      const cleanupGitHub = await resolveCleanupGitHubContext({
-        targets,
-        selectedLogin
-      });
-      await cleanupGitHubEnvironmentArtifact(op, {
-        attempt: Number(getSetupArtifactLedger(op)?.cleanup?.attempts || 1),
-        runDeleteEnvironment: cleanupGitHub.deleteEnvironment,
-        readEnvironment: cleanupGitHub.readEnvironment,
-        persistJournal: () => operations.persist(),
-        invalidateEnvironmentListing: (repo) => {
-          envListCache.invalidate(repo);
-        },
-        steps
-      });
-    }
-    const azureKeys = new Set<string>(
-      targets
-        .filter((target: any) => target.artifactType !== "github_environment")
-        .map((target: any) => String(target.key))
-    );
-    if (azureKeys.size > 0 && op.provider === "azure") {
-      await cleanupAzureSetupArtifacts(op, {
-        runAz: (args: string[]) => runCliCommand("az", args),
-        steps,
-        only: azureKeys,
-        persistJournal: () => operations.persist()
-      });
-    }
-    for (const step of steps) addLegacyStep(op, step);
-    await saveOperation(op);
-  }
-
-  async function runRecoveredCleanup(operationId: string): Promise<void> {
-    const op = operations.get(operationId);
-    if (!op || op.endedAt) return;
-    // Settle the deletions this operation already issued before deciding
-    // anything else. The executors reconcile a journaled entry by reading its
-    // exact identity and never reissue it, so this is the reconciliation the
-    // resume gate is waiting on rather than another pass over the ledger.
-    await reconcileUnsettledCleanupDeletions(op);
-    const plan = await planRecoveredCleanup({
-      operation: op,
-      persist: () => operations.persist()
-    });
-    if (plan.state === "resume" || plan.state === "start") {
-      await runCleanupCommand(plan.kind, operationId, plan.commandId);
-      return;
-    }
-    // Nothing executable is left. Terminalizing is what stops the record from
-    // holding the repository open for a pass that will never be scheduled; the
-    // destructive gates then decide what, if anything, the customer is offered.
-    // A deletion still awaiting an answer is named before that happens, because
-    // once the record is terminal nothing will reread it.
-    quarantineUnsettledCleanupDeletions(op);
-    // A record that was already terminal when recovery reopened it keeps the
-    // verdict the customer was shown. Reconciliation names what it could not
-    // settle, but a cancellation does not become a failure because a delete it
-    // issued lost its answer.
-    const priorOutcome = op.reconciliationPriorOutcome;
-    finish(op, priorOutcome?.state || "failed_partial", {
-      failure: {
-        code:
-          plan.state === "blocked" ?
-            "provider-reconciliation-manual-required"
-          : "setup-rollback-nothing-owned",
-        stage: op.currentStage,
-        stepSeq: null,
-        message:
-          plan.state === "blocked" ?
-            plan.detail
-          : "Radius reconciled the interrupted setup and found nothing it can prove it created, so it removed nothing.",
-        classification: "user-fixable",
-        evidence: null
-      }
-    });
-    delete op.reconciliationPriorOutcome;
-    await saveOperation(op);
-  }
-
-  function scheduleRecoveredProviderMutation(op: {
-    operationId: string;
-    providerRecovery?: { state?: string };
-    control?: {
-      commands?: Array<{ commandId?: string; kind?: string; state?: string }>;
-    };
-  }): void {
-    const next = planRecoveredSchedule(op);
-    if (next.kind === "branch_delete") {
-      scheduleServerOwnedTask(op.operationId, () =>
-        runRecoveredBranchDelete(op.operationId)
-      );
-      return;
-    }
-    if (next.kind === "cleanup") {
-      scheduleServerOwnedTask(op.operationId, () =>
-        runRecoveredCleanup(op.operationId)
-      );
-      return;
-    }
-    if (next.kind === "verification_retry") {
-      const commandId = next.commandId;
-      scheduleServerOwnedTask(op.operationId, () =>
-        runVerificationRetry(op.operationId, commandId)
-      );
-      return;
-    }
-    scheduleEnvironmentOperation(op);
-  }
+      })
+  });
+  const serverOwnedToken = randomUUID();
+  const browserMutationNonce = randomUUID();
 
   function startRecoveredTasks(): void {
-    for (const op of operations.all()) {
-      // Resume a delete operation that was mid-flight when the process
-      // restarted. The runner is resume-safe (each stage re-runs only while
-      // pending/running), so re-scheduling converges. Delete operations never
-      // enter input_required, so there is no prompt state to skip here.
-      if (
-        op.kind === "delete" &&
-        !op.endedAt &&
-        !attachment.hasTask(op.operationId)
-      ) {
-        scheduleServerOwnedTask(op.operationId, () =>
-          runEnvironmentOperation(op.operationId)
-        );
-        continue;
-      }
-      if (
-        op.endedAt &&
-        op.providerRecovery?.state === "rollback_pending" &&
-        !providerRecoveryManualGuidance(op)
-      ) {
-        scheduleAutomaticRecoveryRollback(op.operationId);
-        continue;
-      }
-      if (
-        op.recoveryState === "provider_reconciliation_pending" &&
-        !op.endedAt
-      ) {
-        scheduleRecoveredProviderMutation(op);
-        continue;
-      }
-      if (
-        (op.recoveryState !== "verification_pending" &&
-          op.recoveryState !== "verification_acquisition_pending") ||
-        op.currentStage !== STAGE_VERIFY ||
-        op.endedAt ||
-        !executionOwner.claimVerificationMonitor(op.operationId)
-      )
-        continue;
-      scheduleServerOwnedTask(op.operationId, async () => {
-        try {
-          if (op.recoveryState === "verification_acquisition_pending") {
-            await runVerificationRetry(
-              op.operationId,
-              String(op.verification?.retryCommandId || "")
-            );
-          } else {
-            await monitorVerificationAsSelectedAccount(op, (executor) =>
-              resolveRecoveredVerificationRun(op, executor)
-            );
-          }
-        } finally {
-          executionOwner.releaseVerificationMonitor(op.operationId);
-        }
-      });
-    }
+    for (const op of operations.all()) startRecoveredTask(op.operationId);
   }
 
-  /**
-   * Give a restarted verification the run identity its dispatch never recorded.
-   *
-   * The dispatch is journaled before the request goes out and confirmed after
-   * GitHub accepts it, so a restart in between leaves a record that knows a run
-   * exists and cannot say which one. Monitoring that record polls a null run id
-   * until the tracking window closes, which reads as a hung setup. So the run is
-   * discovered here first, by the operation-specific marker and nothing weaker,
-   * and a record whose workflow never carried a marker is handed to the customer
-   * immediately rather than waiting for an identity it can never obtain.
-   *
-   * Returns whether monitoring should continue.
-   */
-  async function resolveRecoveredVerificationRun(
-    op: any,
-    executor: SelectedGhExecutor
-  ): Promise<boolean> {
-    const identity = readRecoveredVerificationIdentity(
-      op,
-      VERIFY_WORKFLOW_FILE
-    );
-    const actionsUrl = verificationActionsUrl(identity.repo, identity.workflow);
-    const handOff = async (guidance: string): Promise<boolean> => {
-      op.verification = {
-        ...(op.verification || {}),
-        runId: null,
-        runUrl: actionsUrl
-      };
-      finish(op, "action_required", {
-        terminal: { reason: "verification-run-manual", userMessage: guidance }
-      });
-      await saveOperation(op);
-      return false;
-    };
-    const listArgs = [
-      "run",
-      "list",
-      "--workflow=" + identity.workflow,
-      "--limit",
-      "10",
-      "--json",
-      "databaseId,createdAt,displayTitle,event,headBranch",
-      "--repo",
-      identity.repo
-    ];
-    let outcome;
-    try {
-      outcome = await recoverVerificationRun({
-        runId: op.verification?.runId,
-        identity,
-        listRuns: async () => {
-          const listed = await executor.run(listArgs, { timeout: 30000 });
-          const authorizationError = await selectedCommandAuthorizationError(
-            executor,
-            identity.repo,
-            listed
-          );
-          if (authorizationError) throw authorizationError;
-          return listed;
-        },
-        isAuthorizationError: isSelectedGhAuthorizationError
-      });
-    } catch (error) {
-      if (!isSelectedGhAuthorizationError(error)) throw error;
-      addLegacyStep(
-        op,
-        `❌ Could not use @${executor.login} to recover credential verification.`
-      );
-      finish(op, "failed_partial", {
-        failure: {
-          code: "verification-retry-github-account-unavailable",
-          stage: STAGE_VERIFY,
-          stepSeq: null,
-          message: `Radius could not use @${executor.login} to resume credential verification. Re-check that account and retry verification.`,
-          classification: "user-fixable",
-          evidence: error.message
-        }
-      });
-      op.verification = {
-        ...(op.verification || {}),
-        accountUnavailablePhase: "dispatch"
-      };
-      await saveOperation(op);
-      return false;
+  function startRecoveredTask(operationId: string): void {
+    const op = operations.get(operationId);
+    if (!op) return;
+    if (op.kind === "delete") {
+      if (!attachment.isCurrent() || deletionAttachment.isShuttingDown())
+        return;
+      if (
+        dependencies.executionOwner.deferAdmissionRecovery(
+          operationId,
+          startRecoveredTask
+        )
+      )
+        return;
+      if (!op.endedAt && !deletionAttachment.hasTask(op.operationId)) {
+        execution.scheduleEnvironmentOperation(op);
+      }
+    } else {
+      execution.recoverOperation(op);
     }
-    if (outcome.state === "monitor") return true;
-    if (outcome.state === "hand_off") return handOff(outcome.guidance);
-    op.verification = {
-      ...(op.verification || {}),
-      runId: outcome.runId,
-      runUrl: outcome.runUrl
-    };
-    addLegacyStep(
-      op,
-      `✅ Recovered the credential verification run this setup dispatched: ${outcome.runUrl}`,
-      STAGE_VERIFY
-    );
-    await saveOperation(op);
-    return true;
   }
 
   const handleUnmatchedRequest = async (
@@ -5499,7 +1683,7 @@ export function createInstanceRequestCoordinator(
 
     // Default: serve the page HTML based on state
     res.setHeader("Content-Type", "text/html; charset=utf-8");
-    const entry = servers.get(instanceId);
+    const entry = dependencies.servers.get(instanceId);
     let page = requestedPage || entry?.page || DEFAULT_CANVAS_PAGE;
     const state = entry?.state || {};
     // While a deployment is actively in progress, an IMPLICIT landing on the
@@ -5523,6 +1707,7 @@ export function createInstanceRequestCoordinator(
       state.activeSubtab =
         page === "credentials" ? "credentials" : "environments";
     }
+    state.awsEnabled = awsEnabled;
     if (renderer) {
       res.writeHead(200);
       res.end(renderer(state));
@@ -5543,44 +1728,15 @@ export function createInstanceRequestCoordinator(
       nonce: browserMutationNonce
     });
   };
-  // Exposed so the migrated `POST /api/operations` route, which is composed once
-  // per runtime, can reach this instance's server-owned task runner. The
-  // route registers and persists the operation itself and then hands the record
-  // back here to preserve the established scheduling order.
-  const scheduleEnvironmentOperation = (op: { operationId: string }): void => {
-    scheduleServerOwnedTask(op.operationId, () =>
-      runEnvironmentOperation(op.operationId)
-    );
-  };
-  // The three cooperative-control runners, exposed for the same reason: the
-  // control routes are composed once per runtime and hand the accepted
-  // command back to the instance that received the request.
-  const scheduleCommandTask = (
-    kind:
-      | "verification_monitor"
-      | "verification_retry"
-      | "cleanup_retry"
-      | "rollback"
-      | "exit_setup",
-    op: { operationId: string },
-    commandId: string
-  ): void => {
-    scheduleServerOwnedTask(op.operationId, () =>
-      kind === "verification_monitor" ?
-        runRecoveredVerificationContinuation(op.operationId, commandId)
-      : kind === "verification_retry" ?
-        runVerificationRetry(op.operationId, commandId)
-      : runCleanupCommand(kind, op.operationId, commandId)
-    );
-  };
   return {
     browserMutationNonce,
     handleUnmatchedRequest,
     startRecoveredTasks,
     isServerOwned,
     validateBrowserMutation,
-    scheduleEnvironmentOperation,
-    scheduleCommandTask
+    detach: attachment.detach,
+    scheduleEnvironmentOperation: execution.scheduleEnvironmentOperation,
+    scheduleCommandTask: execution.scheduleCommandTask
   };
 }
 
@@ -5622,9 +1778,22 @@ async function preferredPortForInstance(instanceId: string): Promise<number> {
 
 export interface ProductionCanvasServerRuntimeOptions {
   executionOwner: EnvironmentExecutionOwner;
+  environment: ProductionEnvironmentBinding;
+  deploymentRuntime: DeploymentRuntime;
   accountContext: EnvironmentAccountContext;
-  environmentOperationRunner?: EnvironmentOperationRunner;
   environmentDeletionPorts?: EnvironmentDeletionCoordinatorPorts;
+  applicationDeleteRecovery: Parameters<
+    typeof createApplicationDeleteBinding
+  >[0]["recovery"];
+  reserveDeploymentMutation: Parameters<
+    typeof createDeploymentAbandonmentService
+  >[0]["reserveMutation"];
+  cliExec?: typeof cliExec;
+  buildGraphViaRad?: typeof buildGraphViaRad;
+  // The developer-only AWS switch, read once by the composition root. Off, AWS
+  // stays hidden: no AWS provider, no AWS environment create or delete, and no
+  // AWS workflows committed to the repository.
+  awsEnabled: boolean;
   serverDependencies?: Pick<
     CanvasServerDependencyOverrides,
     | "createHttpServer"
@@ -5638,16 +1807,70 @@ export interface ProductionCanvasServerRuntimeOptions {
 export function createProductionCanvasServerRuntime(
   options: ProductionCanvasServerRuntimeOptions
 ) {
+  let authoringLifecycle:
+    | Parameters<HostCallbackDependencies["setAuthoringLifecycle"]>[0]
+    | undefined;
+  function prepareGraphSelection(
+    entry: SourceRefEntry,
+    view: unknown,
+    input: SourceRefContextInput
+  ) {
+    const previous = { ...entry.state.sourceRefSelectionEpochs };
+    const context = prepareSourceRefResources(entry, view, input);
+    if (
+      previous[context.view] !==
+      entry.state.sourceRefSelectionEpochs?.[context.view]
+    )
+      authoringLifecycle?.selectionChanged(entry.state);
+    return context;
+  }
+  function observeServerWorkspaceModelingRun(
+    state: CanvasState,
+    repo: string,
+    branches: string[]
+  ) {
+    return observeWorkspaceModelingRun(
+      repo,
+      branches,
+      {
+        repo: state.workspaceRepo ?? "",
+        branch: state.workspaceBranch ?? "",
+        path: state.workspacePath
+      },
+      modelingRunLastActivityAtMs,
+      () => authoringLifecycle?.liveStage(state, repo, branches)
+    );
+  }
   const {
     executionOwner,
+    environment,
+    deploymentRuntime,
     accountContext,
     environmentDeletionPorts,
-    serverDependencies
+    serverDependencies,
+    awsEnabled,
+    cliExec: cliExecPort = cliExec,
+    buildGraphViaRad: buildGraphPort = buildGraphViaRad
   } = options;
   if (!executionOwner)
     throw new Error("Missing canvas server dependency: executionOwner");
+  if (typeof awsEnabled !== "boolean")
+    throw new Error("Missing canvas server dependency: awsEnabled");
   if (!accountContext)
     throw new Error("Missing canvas server dependency: accountContext");
+  if (!environment)
+    throw new Error("Missing canvas server dependency: environment");
+  if (!deploymentRuntime)
+    throw new Error("Missing canvas server dependency: deploymentRuntime");
+  if (!options.applicationDeleteRecovery)
+    throw new Error(
+      "Missing canvas server dependency: applicationDeleteRecovery"
+    );
+  if (typeof options.reserveDeploymentMutation !== "function")
+    throw new Error(
+      "Missing canvas server dependency: reserveDeploymentMutation"
+    );
+  const deploymentViews = createDeploymentViews(deploymentRuntime);
   const githubAccountCoordinator = accountContext.coordinator;
   const githubAccountReadiness = createGitHubAccountReadinessService(
     githubAccountCoordinator,
@@ -5658,6 +1881,7 @@ export function createProductionCanvasServerRuntime(
   );
   const githubSelectionHandles = createGitHubSelectionHandleStore();
   const identityProfilesRoutes = createIdentityProfilesRoutes({
+    runAws: (args) => runCliCommand("aws", args, 15000),
     listCredentialProfiles,
     saveCredentialProfile,
     deleteCredentialProfile,
@@ -5720,13 +1944,15 @@ export function createProductionCanvasServerRuntime(
     toSafeRepoRelPath
   });
 
-  // Server-owned work is scheduled on the instance that received the request, so
-  // an instance that is gone reports a miss instead of silently dropping accepted
-  // work. Every route that schedules resolves its runner through here.
-  function resolveInstanceRunner(
-    instanceId: string,
-    operationId: string
-  ): ReturnType<typeof createInstanceRequestCoordinator> | null {
+  const {
+    setupExecution,
+    verificationStatus,
+    verificationStatusDependencies,
+    operationActionDependencies,
+    setupStartDependencies,
+    awsEnvironmentAccess
+  } = environment;
+  function resolvePanelRunner(instanceId: string, operationId: string) {
     const coordinator = instanceRequestCoordinators.get(instanceId);
     if (!coordinator) {
       console.error(
@@ -5736,129 +1962,94 @@ export function createProductionCanvasServerRuntime(
     }
     return coordinator;
   }
+  environment.bindPanelScheduling(resolvePanelRunner);
 
   function scheduleEnvironmentOperationForInstance(
-    instanceId: string,
+    instanceId: string | undefined,
     operation: { operationId: string }
   ): boolean {
-    const coordinator = resolveInstanceRunner(
-      instanceId,
-      operation.operationId
-    );
+    const coordinator =
+      instanceId === undefined ? setupExecution : (
+        resolvePanelRunner(instanceId, operation.operationId)
+      );
     if (!coordinator) return false;
-    coordinator.scheduleEnvironmentOperation(operation);
-    return true;
+    return coordinator.scheduleEnvironmentOperation(operation);
   }
 
   // Composition root for the migrated `operations-status` family. Reads, creates,
   // and resumable actions each receive only the registry, mutation, persistence,
   // projection, and per-instance scheduling seams they invoke.
+  const operationResume: OperationResumeService = (
+    input,
+    readInput,
+    publish
+  ) => {
+    if (input.instanceId === undefined && input.isCurrent && input.schedule) {
+      return environment.resume(input, readInput, publish);
+    }
+    const original =
+      input.instanceId === undefined ?
+        undefined
+      : instanceRequestCoordinators.get(input.instanceId);
+    return environment.resume(
+      {
+        ...input,
+        isCurrent: () =>
+          original !== undefined &&
+          input.instanceId !== undefined &&
+          instanceRequestCoordinators.get(input.instanceId) === original &&
+          (input.isCurrent?.() ?? true),
+        schedule: (operation) => {
+          if (!original) return false;
+          original.scheduleEnvironmentOperation(operation);
+          return true;
+        }
+      },
+      readInput,
+      publish
+    );
+  };
+
   const operationsStatusRoutes = createOperationsStatusRoutes(
     {
       latest: (repo) => operations.latest(repo),
       latestAny: () => operations.latestAny(),
       get: (operationId) => operations.get(operationId),
-      toClientView,
+      toClientView: (record: any) => toClientView(record, { awsEnabled }),
       productVersion: resolveGeneratorVersion,
       now: () => Date.now()
     },
     {
-      isValidRepoSlug,
-      isResourceGroupName,
-      isAksClusterName,
-      isKubernetesNamespace,
-      isUuid,
-      buildStages,
-      createOperation,
-      claimSelectionHandle: (input) => githubSelectionHandles.claim(input),
-      startConflict: (repo) => operations.startConflict(repo),
-      startOperation: (op) => operations.start(op),
-      persistOperations: () => operations.persist(),
-      finish,
-      scheduleEnvironmentOperation: scheduleEnvironmentOperationForInstance,
-      errorMessage
+      ...setupStartDependencies,
+      claimSelectionHandle: (input) => githubSelectionHandles.claim(input)
     },
-    {
-      getOperation: (operationId) => operations.get(operationId),
-      canResumeInput,
-      resumeAfterInput,
-      requireInput,
-      finish,
-      isTerminalState,
-      canDismissOperation,
-      dismissOperation,
-      persistOperations: () => operations.persist(),
-      toClientView,
-      scheduleEnvironmentOperation: scheduleEnvironmentOperationForInstance,
-      errorMessage,
-      inputRequiredState: INPUT_REQUIRED_STATE
-    }
+    operationActionDependencies,
+    operationResume,
+    environment.start
   );
 
-  const operationsControlRoutes = createOperationsControlRoutes({
-    get: (operationId) => operations.get(operationId),
-    acquireForRetry: (op) => operations.acquireForRetry(op),
-    persistOperations: () => operations.persist(),
-    checkPullRequestMerge: (op, pullRequestUrl) =>
-      checkSetupPullRequestMergeForOperation(op, pullRequestUrl, {
-        createExecutor: (login) =>
-          githubAccountCoordinator.createReadOnlyExecutor(login),
-        fetchJson: async (executor, apiPath) => {
-          const result = await selectedGhApiJson(executor, apiPath);
-          return { ok: result.ok, json: result.json, error: result.stderr };
-        },
-        errorMessage
-      }),
-    inspectVerificationWorkflow: async (op) => {
-      const { identity, login } = requiredVerificationWorkflowContext(op);
-      const result = await githubAccountCoordinator.withSelectedAccount(
-        login,
-        { ownerKey: accountContext.ownerKey, operationId: op.operationId },
-        (executor) =>
-          readVerificationWorkflowState(executor, identity, {
-            run: (selected, args) => selected.run(args, { timeout: 30000 })
-          }),
-        30000
-      );
-      if (result.value !== "active" && result.value !== "inactive") {
-        throw new Error("GitHub returned an unsupported workflow state.");
-      }
-      return result.value;
-    },
-    cancelVerificationWorkflow: async (op) => {
-      const { identity, login } = requiredVerificationWorkflowContext(op);
-      const result = await githubAccountCoordinator.withSelectedAccount(
-        login,
-        { ownerKey: accountContext.ownerKey, operationId: op.operationId },
-        (executor) =>
-          cancelVerificationWorkflow(executor, identity, {
-            run: (selected, args) => selected.run(args, { timeout: 30000 })
-          }),
-        30000
-      );
-      return result.value;
-    },
-    schedule: ({ kind, instanceId, operation, commandId }) => {
-      const coordinator = resolveInstanceRunner(
-        instanceId,
-        operation.operationId
-      );
-      if (!coordinator) return false;
-      if (kind === "setup_continuation" || kind === "deletion_retry") {
-        coordinator.scheduleEnvironmentOperation(operation);
-      } else {
-        coordinator.scheduleCommandTask(kind, operation, commandId);
-      }
-      return true;
-    },
-    // The environments picker reads a repo-scoped cached listing, so an exit that
-    // closes a setup has to drop it here: the browser reloads the table straight
-    // after, and a cached payload would answer with the environment the abandoned
-    // attempt left behind.
-    invalidateEnvironmentListing: (repo) => {
-      envListCache.invalidate(repo);
-    }
-  });
+  const operationControl: OperationControlService = (input, publish) => {
+    if (operations.get(input.operationId)?.kind !== "delete")
+      return environment.control(input, publish);
+    const original =
+      input.instanceId === undefined ?
+        undefined
+      : instanceRequestCoordinators.get(input.instanceId);
+    return environment.control(
+      {
+        ...input,
+        isCurrent: () =>
+          (input.instanceId === undefined ||
+            (original !== undefined &&
+              instanceRequestCoordinators.get(input.instanceId) ===
+                original)) &&
+          (input.isCurrent?.() ?? true)
+      },
+      publish
+    );
+  };
+  const operationsControlRoutes =
+    createOperationsControlRoutes(operationControl);
 
   // Composition root for the migrated `repositories` family. Three seams: the
   // subprocess runner, a reader for the live instance state the branch cache is
@@ -5866,7 +2057,7 @@ export function createProductionCanvasServerRuntime(
   // injected rather than copied.
   const repositoriesRoutes = createRepositoriesRoutes({
     cliExec: (command, args, options, callback) => {
-      cliExec(command, args, options, callback);
+      cliExecPort(command, args, options, callback);
     },
     readInstanceState: (instanceId) =>
       canvasServer.instances.get(instanceId)?.state,
@@ -5881,18 +2072,49 @@ export function createProductionCanvasServerRuntime(
   // The listing cache, its TTL and the deploy service are read through getters
   // because all three are declared later and would otherwise be in the
   // temporal dead zone when this runtime's route dependencies are built.
+  const { inspectRepoApplication, resolveRepoAppName } =
+    deploymentLookupFor(cliExecPort);
+  const readDeleteLogin = async () =>
+    (await getGitHubIdentity({ fresh: true })).displayLogin;
   const deploymentsRoutes = createDeploymentsRoutes({
-    ghCommandPresentation: GH_COMMAND_PRESENTATION,
+    readDeleteLogin,
+    bindDelete: createApplicationDeleteBinding({
+      readDeleteLogin,
+      createExecutor: (login) =>
+        githubAccountCoordinator.createReadOnlyExecutor(login),
+      isShuttingDown: () =>
+        executionOwner.isShuttingDown() ||
+        deploymentRuntime.owner.isShuttingDown(),
+      onExecutionShutdown: (listener) => executionOwner.onShutdown(listener),
+      resolveDeploymentWith: (execute, redact) =>
+        deploymentLookupFor(execute, redact).resolveEnvDeployment,
+      awsEnabled,
+      now: Date.now,
+      id: randomUUID,
+      sleep: sleepMs,
+      recovery: options.applicationDeleteRecovery
+    }),
     isValidRepoSlug,
-    readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
-    triggerDeployRepairHandoff,
-    triggerDeployFailureNotice,
+    readInstanceEntry: (instanceId) => {
+      const entry = canvasServer.instances.get(instanceId);
+      if (entry) deploymentViews.refresh(instanceId, entry.state);
+      return entry;
+    },
+    triggerDeployRepairHandoff: () => false,
+    triggerDeployFailureNotice: () => false,
     deployHandoffStatus,
-    resolveRepoAppName,
-    resolveEnvDeployment,
-    ghOrThrow: (args) => ghOrThrow(args),
+    inspectRepoApplication,
+    resolveEnvDeployment: (repo, environment, application) =>
+      resolveEnvDeployment(repo, environment, application, cliExecPort),
+    listEnvDeployment: (repo, environment, application) =>
+      deploymentLookupFor(cliExecPort).listEnvDeployment(
+        repo,
+        environment,
+        application
+      ),
+    ghOrThrow: (args) => ghOrThrow(args, 12000, cliExecPort),
     resetDeploymentViewState: (state, attemptId) => {
-      resetDeploymentViewState(state, attemptId);
+      deploymentViews.reset(state, attemptId);
     },
     get deployListCache() {
       return deployListCache;
@@ -5900,26 +2122,27 @@ export function createProductionCanvasServerRuntime(
     get deployListTtlMs() {
       return DEPLOY_LIST_TTL_MS;
     },
-    activeDeploymentMutation: (state) => activeDeploymentMutation(state),
+    scheduleDeleteLeaseRelease: (release, delay) => {
+      setTimeout(release, delay).unref();
+    },
+    activeDeploymentMutation: () => undefined,
     reserveDeploymentMutation: (state, reservation) =>
-      reserveDeploymentMutation(state, reservation),
-    releaseDeploymentMutation,
-    deploymentStatusBlocksMutation,
-    localDeploymentBlocksMutation: (state) =>
-      localDeploymentBlocksMutation(state),
-    ensureWorkflowsCurrent: (repo, environment, provider, only) =>
-      ensureWorkflowsCurrent(repo, environment, provider, only),
-    findWorkflowRun,
-    runGh: (args, timeout = 20000, extraEnv) =>
-      new Promise((resolve) => {
-        const opts: CliOptions = { timeout };
-        if (extraEnv) opts.env = extraEnv;
-        cliExec("gh", args, opts, (err, stdout, stderr) => {
-          resolve(toGhCommandResult(err, stdout, stderr, { trimStdout: true }));
-        });
-      }),
+      deploymentViews.reserve(state, reservation),
+    releaseDeploymentMutation: deploymentViews.release,
+    captureDeletedDeployment: deploymentViews.captureDeletion,
+    logError: console.error,
+    localDeploymentBlocksMutation: () => false,
     readProcessEnv: () => process.env,
-    setTimer: (callback, ms) => setTimeout(callback, ms),
+    awsTrustRepair: createAwsTrustRepairService({
+      awsEnabled,
+      reserveMutation: options.reserveDeploymentMutation,
+      readInstanceState: (instanceId) =>
+        canvasServer.instances.get(instanceId)?.state,
+      cloudAuthDriftKind: DEPLOY_CLOUD_AUTH_DRIFT_KIND,
+      readEnvironmentTarget: createEnvironmentTargetReader(runCommand),
+      repair: (input) => awsEnvironmentAccess.repair(input),
+      errorMessage
+    }),
     // Declared as a getter for the same temporal-dead-zone reason as the cache
     // above: the deploy services are composed further down, after the workflow
     // file names and the instance container they narrow over exist.
@@ -5928,143 +2151,15 @@ export function createProductionCanvasServerRuntime(
     },
     get abandonment() {
       return deploymentAbandonmentService;
-    },
-    probeDeleteConflict: (request, instanceId) => {
-      const scope = canvasServer.instances.get(instanceId)?.observation;
-      if (!scope)
-        throw new Error("Workflow observation instance is unavailable.");
-      let observation: WorkflowReadRequest | undefined;
-      const read = () =>
-        (observation ??= scope.observe(
-          undefined,
-          WORKFLOW_READ_LIMITS.deleteConflictMs
-        ));
-      return probeDeleteConflict(request, {
-        resolveEnvDeployment,
-        listArtifacts: (repo, runId) =>
-          listWorkflowArtifacts(repo, runId, undefined, read().context),
-        downloadArtifact: (repo, artifact) =>
-          downloadWorkflowArtifact(repo, artifact, read().context)
-      });
     }
   });
 
-  const azureSetupDependencies = composeAzureAutoSetupDependencies({
-    lifecycle: {
-      get: (operationId) => operations.get(operationId),
-      isStale: (operation) => isStale(operation),
-      create: (input) => createOperation(input),
-      buildStages: () => buildStages(),
-      start: (operation) => operations.start(operation),
-      persist: () => operations.persist(),
-      report: (diagnostic) => operations.report?.(diagnostic),
-      finish: (operation, state, options) => {
-        finish(operation, state, options);
-      },
-      getAzureAppCreateContinuation,
-      setAzureAppCreateContinuation
-    },
-    progress: {
-      enterStage: (operation, stage) => {
-        enterStage(operation, stage);
-      },
-      setStageState: (operation, stage, state) => {
-        setStageState(operation, stage, state);
-      },
-      hasWarnings: (operation) => hasWarnings(operation),
-      addLegacyStep: (operation, text) => {
-        addLegacyStep(operation, text);
-      },
-      setContext: (operation, patch) => {
-        setContext(operation, patch);
-      },
-      setCloudContext: (operation, provider, patch) => {
-        setCloudContext(operation, provider, patch);
-      },
-      requireInput: (operation, input) => {
-        requireInput(operation, input);
-      },
-      resumeAfterInput: (operation) => {
-        resumeAfterInput(operation);
-      }
-    },
-    artifacts: {
-      withCredentialProvenanceLock,
-      recordAzureApp: (operation, patch) => {
-        recordAzureApp(operation, patch);
-      },
-      recordServicePrincipal: (operation, patch) => {
-        recordServicePrincipal(operation, patch);
-      },
-      recordCreatedFederatedCredential: (operation, entry) => {
-        recordCreatedFederatedCredential(operation, entry);
-      },
-      recordFederatedCredentialProvenance: async (operation, entry) => {
-        const recorded = await recordCredentialProvenance({
-          ...entry,
-          operationId: String(operation.operationId || "")
-        });
-        if (!recorded) {
-          throw new Error(
-            `Invalid provenance for federated credential ${entry.name}.`
-          );
-        }
-      },
-      recordCreatedRoleAssignment: (operation, entry) => {
-        recordCreatedRoleAssignment(operation, entry);
-      }
-    },
-    external: {
-      getSelectedGitHubExecutor: (operationId) =>
-        accountContext.getExecutor(operationId),
-      getGitHubIdentity,
-      preflightRepoAdmin: (repo, executor) =>
-        preflightRepoAdmin(repo, executor, GH_COMMAND_PRESENTATION),
-      preflightGhcrPackageWriteAccess: (executor) =>
-        preflightGhcrPackageWriteAccess(
-          getGhPackageCredentials,
-          getGitHubIdentity,
-          executor,
-          GH_COMMAND_PRESENTATION
-        ),
-      runGitHubJson: (apiPath, executor) =>
-        runGitHubJsonRequest(apiPath, executor),
-      runAz: (args) => runCliCommand("az", args)
-    },
-    tempFile: {
-      createPath: () =>
-        join(
-          tmpdir(),
-          `radius-fed-cred-${randomBytes(12).toString("hex")}.json`
-        ),
-      write: (path, contents) => {
-        writeFileSync(path, contents, { mode: 0o600 });
-      },
-      remove: (path) => {
-        try {
-          unlinkSync(path);
-        } catch {}
-      }
-    },
-    ensureServicePrincipal,
-    finalizeSetupFailure,
-    persistMutationCheckpoint,
-    honorStopBoundary,
-    sleep: (milliseconds) =>
-      new Promise((resolve) => setTimeout(resolve, milliseconds)),
-    stageAuthorizeIdentity: STAGE_AUTHORIZE_IDENTITY
-  });
-  const authorizeAzure = createAzureSetupService(azureSetupDependencies);
-  const azureAutoSetupRoutes = createAzureAutoSetupRoutes(
-    {
-      ...azureSetupDependencies,
-      isServerOwnedRequest: (instanceId, request) =>
-        instanceRequestCoordinators.get(instanceId)?.isServerOwned(request) ??
-        false
-    },
-    authorizeAzure
+  const graphSources = createCanvasGraphSources(
+    createGraphSourceBindings(graphSourceOptions(cliExecPort)),
+    isWorkspaceSelection,
+    currentWorkspaceBranch
   );
-
+  const fetchBicepSelection = graphSources.select;
   const graphsPlanningStreamRoutes = createGraphsPlanningStreamRoutes({
     readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
     resolveBranchForRequest: (entry, repo, requestedBranch) =>
@@ -6078,13 +2173,13 @@ export function createProductionCanvasServerRuntime(
     commitBranchResolution: (entry, repo, resolution) =>
       commitWorkspaceBranchResolution(entry.state, repo, resolution),
     prepareSourceRef: (entry, context) =>
-      prepareSourceRefResources(entry, "graph", context),
+      prepareGraphSelection(entry, "graph", context),
     commitSourceRef: (entry, resources, context, expectedToken) =>
       setSourceRefResources(entry, "graph", resources, context, expectedToken),
     isCurrentSourceRef: (entry, expectedToken) =>
       isCurrentSourceRefToken(entry.state, "graph", expectedToken),
-    triggerAppBicepHandoff: (entry, repo, branch) =>
-      triggerAppBicepHandoff(entry, repo, branch, "graph"),
+    triggerAppBicepHandoff: (entry, repo, branch, isCurrent) =>
+      triggerAppBicepHandoff(entry, repo, branch, "graph", "graph", isCurrent),
     triggerGraphRepairHandoff: (entry, request) =>
       triggerGraphRepairHandoff(entry, request),
     clearGraphRepairAttempt: (entry) =>
@@ -6095,11 +2190,11 @@ export function createProductionCanvasServerRuntime(
       listBranchPaths(entry, repo, branch),
     workspaceGraphJsonPath: (state, bicepRepoPath) =>
       workspaceGraphJsonPath(state, bicepRepoPath),
-    radArtifactsDirForSelection: (options) =>
-      radArtifactsDirForSelection({ ...options, github }),
-    buildGraphViaRad: (content, bicepPath, options) =>
-      buildGraphViaRad(content, bicepPath, options),
+    graphDefinitionHash,
+    radArtifactsDirForSelection: graphSources.stage,
+    buildGraphViaRad: buildGraphPort,
     canvasGraphResources,
+    removeDirectory: (dir) => rmSync(dir, { recursive: true, force: true }),
     errorMessage,
     logError: (message) => console.error(message)
   });
@@ -6125,14 +2220,11 @@ export function createProductionCanvasServerRuntime(
       pipeline: createGraphPipeline<CanvasServerEntry>({
         fetchBicepSelection: (entry, repo, branch) =>
           fetchBicepSelection(entry, repo, branch),
-        resolveRadArtifactsDir: (request) =>
-          radArtifactsDirForSelection({ ...request, github }),
-        buildGraphViaRad: (content, definitionFile, options) =>
-          buildGraphViaRad(content, definitionFile, options),
+        resolveRadArtifactsDir: graphSources.stage,
+        buildGraphViaRad: buildGraphPort,
         canvasGraphResources,
         workspaceGraphJsonPath,
         graphDefinitionHash,
-        radArtifactsFingerprint,
         removeDirectory: (dir) => {
           rmSync(dir, { recursive: true, force: true });
         }
@@ -6147,7 +2239,7 @@ export function createProductionCanvasServerRuntime(
       listBranchPaths: (entry, repo, branch) =>
         listBranchPaths(entry, repo, branch),
       prepareSourceRefResources: (entry, view, sourceRefInput) =>
-        prepareSourceRefResources(entry, view, sourceRefInput),
+        prepareGraphSelection(entry, view, sourceRefInput),
       setSourceRefResources: (entry, view, resources, sourceRefInput, token) =>
         setSourceRefResources(entry, view, resources, sourceRefInput, token),
       isCurrentSourceRefToken,
@@ -6161,6 +2253,8 @@ export function createProductionCanvasServerRuntime(
       computeGraphDiff: (baseResources, headResources) =>
         computeGraphDiff(baseResources, headResources),
       observeModelingRun: observeServerWorkspaceModelingRun,
+      isAuthoringCancelled: (input) =>
+        authoringLifecycle?.isCancelled(input) ?? Promise.resolve(false),
       readBranchSourceRevision: (entry, repo, branch) =>
         readSelectedSourceRevision(entry.state, repo, branch, {
           isWorkspaceSelection,
@@ -6224,8 +2318,7 @@ export function createProductionCanvasServerRuntime(
     workflows: graphPlanningWorkflows
   });
 
-  // route, `POST /api/create-environment`, is large enough to own a separate
-  // composition root below. Every seam is a narrow named function: the two subprocess
+  // Every seam is a narrow named function: the two subprocess
   // runners (`cliExec`, `runCommand`), the repo-file fetch and bicep param parse
   // for `app-params`, the app-name and active-deployment resolvers plus the
   // error logger for `delete-environment`, three narrow accessors over the
@@ -6235,9 +2328,9 @@ export function createProductionCanvasServerRuntime(
   // `errorMessage`, `VERIFY_WORKFLOW_FILE`, and `STAGE_VERIFY` stay defined here
   // and are injected rather than moved, so the route module spawns nothing and
   // reads no module-level mutable state.
-  const environmentsRoutes = createEnvironmentsRoutes({
-    errorMessage,
-    redactDiagnostic: (value) => redactGhCredentials(value),
+  const environmentsDependencies: EnvironmentsDependencies = {
+    awsEnabled,
+    ...verificationStatusDependencies,
     repoMatchesWorkspace,
     readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
     runCommand: (command, args, options) => runCommand(command, args, options),
@@ -6248,8 +2341,7 @@ export function createProductionCanvasServerRuntime(
     resolveEnvDeployment: (repo, environment, appName) =>
       resolveEnvDeployment(repo, environment, appName),
     logError: (message) => console.error(message),
-    discoverEnvironmentTarget: (repo, environment) =>
-      discoverEnvironmentTarget(repo, environment),
+    discoverEnvironmentTarget: createEnvironmentTargetReader(runCommand),
     activeDeleteOperation: (repo, environment) => {
       return matchDeleteOperationEnvironment(
         operations.running(repo),
@@ -6259,10 +2351,10 @@ export function createProductionCanvasServerRuntime(
     createOperation,
     buildDeleteStages: (options) => buildDeleteStages(options),
     startOperation: (op) => operations.start(op),
-    toClientView,
+    toClientView: (record: any) => toClientView(record, { awsEnabled }),
     scheduleEnvironmentOperation: scheduleEnvironmentOperationForInstance,
     cliExec: (command, args, options, callback) => {
-      cliExec(command, args, options, callback);
+      cliExecPort(command, args, options, callback);
     },
     activeDeleteEnvironment: (repo) => {
       const op = operations.latest(repo);
@@ -6285,15 +2377,8 @@ export function createProductionCanvasServerRuntime(
     },
     envListCacheGeneration: (repo) => envListCache.generation(repo),
     envListTtlMs: ENV_LIST_TTL_MS,
-    kickoffWorkflowSync: (repo, managedEnvironments, workingBranch) =>
-      kickoffWorkflowSync(repo, managedEnvironments, workingBranch),
+    kickoffWorkflowSync: kickoffWorkflowSync.bind(undefined, awsEnabled),
     now: () => Date.now(),
-    getOperation: (operationId) => operations.get(operationId),
-    getSelectedGitHubExecutor: (operationId) =>
-      accountContext.getExecutor(operationId),
-    isSelectedGitHubAuthorizationError: (error) =>
-      isSelectedGhAuthorizationError(error),
-    hasCompleteVerificationIdentity,
     findWorkflowRun: (
       repo,
       workflowFile,
@@ -6329,179 +2414,9 @@ export function createProductionCanvasServerRuntime(
         );
       }
     },
-    getRunDetail,
-    fetchRunLog,
-    extractErrorLines: (logText, max) => extractErrorLines(logText, max),
-    extractGitHubActionsStepLog,
-    explainOidcEnterpriseClaim,
-    explainNoSubscriptions,
-    addLegacyStep: (operation, text) => addLegacyStep(operation, text),
-    isTerminalState,
-    finish,
-    finishSucceeded,
-    persistBestEffort,
-    persistOperations: () => operations.persist(),
-    reportOperationDiagnostic: (diagnostic) => operations.report?.(diagnostic),
-    verifyWorkflowFile: VERIFY_WORKFLOW_FILE,
-    stageVerify: STAGE_VERIFY
-  });
-
-  // Composition root for `POST /api/create-environment`. The route's four seams
-  // live in `create-environment*.ts`; everything they touch is injected here, so
-  // the module spawns no process directly, imports no `node:fs`, and reads no
-  // module-level mutable state. `isServerOwnedRequest` is deliberately a
-  // per-request function rather than a value: the token is a per-instance
-  // `randomUUID()` held by that instance's request coordinator, and this route is
-  // used only by the retained HTTP adapter, not by the setup services.
-  const configureEnvironmentDependencies: ConfigureEnvironmentDependencies = {
-    ghCommandPresentation: GH_COMMAND_PRESENTATION,
-    readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
-    getSelectedGitHubExecutor: (operationId) =>
-      accountContext.getExecutor(operationId),
-    cliExec: (command, args, options, callback) =>
-      cliExec(command, args, options, callback),
-    readProcessEnv: () => process.env,
-    isValidRepoSlug,
-    getOperation: (operationId) => operations.get(operationId),
-    isStale: (operation) => isStale(operation),
-    isTerminalState: (state) => isTerminalState(state),
-    createOperation,
-    buildStages,
-    startOperation: (operation) => operations.start(operation),
-    persistOperations: () => operations.persist(),
-    reportOperationDiagnostic: (diagnostic) => operations.report?.(diagnostic),
-    finishFailed: (operation, failure) => {
-      finish(operation, "failed", { failure });
-    },
-    enterStage: (operation, stage) => {
-      enterStage(operation, stage);
-    },
-    errorMessage,
-    stageAuthorizeIdentity: STAGE_AUTHORIZE_IDENTITY,
-    stageConfigureEnvironment: STAGE_CONFIGURE_ENVIRONMENT,
-    namespaceClaimsFor: (operationId) =>
-      namespaceClaimsFor(accountContext, operationId),
-    addLegacyStep: (operation, text) => {
-      addLegacyStep(operation, text);
-    },
-    finalizeSetupFailure: (operation, input) =>
-      finalizeSetupFailure(operation, input as never),
-    persistMutationCheckpoint,
-    persistBestEffort,
-    guardStopBoundary,
-    runAzCommand: (args) => runCliCommand("az", args),
-    preflightRepoAdmin: (repo, executor) =>
-      preflightRepoAdmin(repo, executor, GH_COMMAND_PRESENTATION),
-    preflightGhcrPackageWriteAccess: (executor) =>
-      preflightGhcrPackageWriteAccess(
-        getGhPackageCredentials,
-        getGitHubIdentity,
-        executor,
-        GH_COMMAND_PRESENTATION
-      ),
-    readGitHubJson: (apiPath, executor) =>
-      runGitHubJsonRequest(apiPath, executor),
-    bootstrapGHCRStatePackage: (input) =>
-      bootstrapGHCRStatePackage({
-        targetRepository: input.targetRepository,
-        registry: input.registry,
-        credentials: input.credentials as GhcrPackageCredentials,
-        ghCommandPresentation: GH_COMMAND_PRESENTATION
-      }),
-    stateRegistryForEnvironment,
-    getDefaultBranch: (repo, executor) =>
-      executor ?
-        selectedGetDefaultBranch(executor, repo)
-      : getDefaultBranch(repo),
-    getBranchHeadSha: (repo, branch, executor) =>
-      executor ?
-        selectedGetBranchHeadSha(executor, repo, branch)
-      : getBranchHeadSha(repo, branch),
-    createBranchRef: (repo, branch, sha, executor) =>
-      executor ?
-        selectedCreateBranchRef(executor, repo, branch, sha)
-      : createBranchRef(repo, branch, sha),
-    tempFile: workflowTempFile,
-    setCanonicalEnvironment: (operation, environment) => {
-      setCanonicalEnvironment(operation, environment);
-    },
-    recordGitHubEnvironment: (operation, patch) => {
-      recordGitHubEnvironment(operation, patch);
-    },
-    recordGitHubEnvironmentVariable: (operation, entry) => {
-      recordGitHubEnvironmentVariable(operation, entry);
-    },
-    promoteCreatedGitHubEnvironment: (operation, identity) =>
-      promoteCreatedGitHubEnvironment(operation, identity),
-    envListCacheDelete: (repo) => {
-      envListCache.invalidate(repo);
-    },
-    ociStateBackend: OCI_STATE_BACKEND,
-    defaultStateArchive: DEFAULT_STATE_ARCHIVE,
-    azureCredential: () => cloudCredential(sharedCredentials.azure),
-    awsCredential: () => cloudCredential(sharedCredentials.aws),
-    optionalString,
-    generateVerifyWorkflow: (environment, provider, setupPushOperationMarker) =>
-      generateVerifyWorkflow(environment, provider, undefined, {
-        setupPushOperationMarker
-      }),
-    generateDeployWorkflow: (environment, appFile) =>
-      generateDeployWorkflow(environment, appFile),
-    generateDeleteWorkflow: (environment) =>
-      generateDeleteWorkflow(environment),
-    recordCommittedWorkflowFile: (operation, entry) => {
-      recordCommittedWorkflowFile(operation, entry);
-    },
-    deleteLegacyDeployWorkflow,
-    createPullRequestApi: (repo, head, base, title, body, executor) =>
-      executor ?
-        selectedCreatePullRequest(executor, repo, head, base, title, body)
-      : createPullRequestApi(repo, head, base, title, body),
-    planCredentialVerification,
-    fetchFileFromRepo: (repo, path, branch, executor) =>
-      executor ?
-        selectedFetchFileFromRepo(executor, repo, path, branch)
-      : fetchFileFromRepo(repo, path, branch),
-    fetchFileFromRepoResult: (repo, path, branch, executor) =>
-      executor ?
-        selectedFetchFileFromRepoResult(executor, repo, path, branch)
-      : fetchFileFromRepoResult(repo, path, branch),
-    buildVerifyWorkflowDispatchArgs,
-    verifyWorkflowFile: VERIFY_WORKFLOW_FILE,
-    stageVerify: STAGE_VERIFY,
-    recordCleanupState: (operation, patch) => {
-      recordCleanupState(operation, patch);
-    },
-    recordCommitState: (operation, patch) => {
-      recordCommitState(operation, patch);
-    },
-    setStageState: (operation, stage, state) => {
-      setStageState(operation, stage, state);
-    },
-    finish: (operation, state, options) => {
-      finish(operation, state, options);
-    },
-    sleep: (milliseconds) =>
-      new Promise((resolve) => setTimeout(resolve, milliseconds)),
-    now: () => Date.now()
+    verifyWorkflowFile: VERIFY_WORKFLOW_FILE
   };
-  const configureEnvironment = createConfigureEnvironmentService(
-    configureEnvironmentDependencies
-  );
-  const setupServices: SetupServices = {
-    authorizeAzure: (data) => authorizeAzure({ data }),
-    configureEnvironment: (data, instanceId) =>
-      configureEnvironment({ data }, instanceId)
-  };
-  const createEnvironmentRoutes = createCreateEnvironmentRoutes(
-    {
-      ...configureEnvironmentDependencies,
-      isServerOwnedRequest: (instanceId, request) =>
-        instanceRequestCoordinators.get(instanceId)?.isServerOwned(request) ??
-        false
-    },
-    configureEnvironment
-  );
+  const environmentsRoutes = createEnvironmentsRoutes(environmentsDependencies);
 
   // Built once per runtime so validation fails before opening any server.
   const serverRoutes = createServerRouteTable({
@@ -6511,19 +2426,17 @@ export function createProductionCanvasServerRuntime(
     ...repositoriesRoutes,
     ...deploymentsRoutes,
     ...azureDiscoveryRoutes,
-    ...azureAutoSetupRoutes,
+    ...awsDiscoveryRoutes,
     ...identityProfilesRoutes,
     ...identityAuthRoutes,
     ...remediationRoutes,
     ...graphsPlanningRoutes,
     ...graphsPlanningStreamRoutes,
     ...graphsPlanningWritesRoutes,
-    ...environmentsRoutes,
-    ...createEnvironmentRoutes
+    ...environmentsRoutes
   });
 
-  // Coordinators retain transport and provider behavior. Task/claim storage lives
-  // in the runtime owner, preserving the scope of each attachment.
+  // Panels project shared setup; deletion retains its server-ready runner.
   const instanceRequestCoordinators = new Map<
     string,
     ReturnType<typeof createInstanceRequestCoordinator> & {
@@ -6536,18 +2449,23 @@ export function createProductionCanvasServerRuntime(
       {
         createRequestHandler: ({ instanceId, instances, markActivity }) => {
           let baseUrl = "";
-          const coordinator = createInstanceRequestCoordinator(
+          const coordinator: ReturnType<
+            typeof createInstanceRequestCoordinator
+          > = createInstanceRequestCoordinator(
             instanceId,
             () => baseUrl,
-            environmentDeletionPorts ?? productionEnvironmentDeletionPorts(),
+            environmentDeletionPorts ??
+              productionEnvironmentDeletionPorts(
+                awsEnabled,
+                awsEnvironmentAccess
+              ),
             {
+              awsEnabled,
               executionOwner,
-              accountContext,
-              setupServices,
-              servers: instances,
-              get environmentOperationRunner() {
-                return options.environmentOperationRunner;
-              }
+              createExecution: environment.createExecution,
+              operationControl: (input, publish) =>
+                operationControl({ ...input, instanceId: undefined }, publish),
+              servers: instances
             }
           );
           instanceRequestCoordinators.set(instanceId, {
@@ -6584,7 +2502,9 @@ export function createProductionCanvasServerRuntime(
             coordinator.start(entry.baseUrl);
           }
         },
-        onStopped: (instanceId) => {
+        onStopped: (instanceId, entry) => {
+          deploymentViews.detach(instanceId, entry.state);
+          instanceRequestCoordinators.get(instanceId)?.detach();
           instanceRequestCoordinators.delete(instanceId);
         },
         defaultPage: DEFAULT_CANVAS_PAGE,
@@ -6594,123 +2514,68 @@ export function createProductionCanvasServerRuntime(
     )
   );
 
-  // deployStatusReaderFromState - build a deployed-graph/status reader for a
-  // canvas instance's state.
-  //
-  // Deploy status and the deployed application graph are published by the deploy
-  // workflow as a workflow artifact (see ./deploy-artifacts.ts). Scope the read to
-  // the run being monitored when there is one, so an in-flight deploy reports its
-  // own status rather than the previous run's; otherwise read the newest matching
-  // artifact repo-wide, which is what a fresh canvas session with no run in flight
-  // needs.
-  //
-  // Repo-wide discovery permits a guessed application name as a tie-breaker.
-  // An active run instead requires matching application and execution evidence;
-  // another application's progress must not paint this deployment's graph.
-  async function deployStatusReaderFromState(
-    state: CanvasState,
-    repo: string,
-    branch: string,
-    runId?: number | string | null
-  ) {
-    const environment = state?.deployEnvName || state?.envName || "";
-    let application = state?.deployAppName || "";
-    if (!application && repo) {
-      application = await resolveRepoAppName(
-        repo,
-        branch || state?.deployingBranch || state?.graphBranch || ""
-      );
-      if (application && state) state.deployAppName = application;
-    }
-    const entry = [...canvasServer.instances.values()].find(
-      (candidate) => candidate.state === state
-    );
-    if (!entry?.observation)
-      throw new Error("Workflow observation instance is unavailable.");
-    return entry.observation.reader({
-      repo,
-      environment,
-      application,
-      runId: runId ?? state?.deployRunId ?? null
-    });
-  }
-
-  const deployMonitorService = createDeployMonitorService({
-    plannedGraph: deployPlannedGraphService,
-    dispatch: deployDispatchService,
-    outcome: deployOutcomeService,
-    deployRadCommandsStep: DEPLOY_RAD_COMMANDS_STEP,
-    unconfirmedRunKind: DEPLOY_RUN_UNCONFIRMED_KIND,
-    findWorkflowRun: (repo, workflowFile, sinceMs, knownId, afterRunId) =>
-      findWorkflowRun(
-        repo,
-        workflowFile,
-        sinceMs,
-        knownId,
-        undefined,
-        afterRunId
-      ),
-    getRunDetail: (repo, runId, request) =>
-      getRunDetail(repo, runId, undefined, request, {
-        includeProtection: true
-      }),
-    createStatusReader: (state, repo, branch, runId) =>
-      deployStatusReaderFromState(state, repo, branch, runId),
-    buildDeployStatusMap,
-    buildDeployMessageMap,
-    applyDeployMessages,
-    applyDeployStatusToResources,
-    settleDeployStatuses,
-    generatePortalUrl,
-    optionalString,
-    errorMessage,
-    sleep: (milliseconds) =>
-      new Promise((resolve) => setTimeout(resolve, milliseconds)),
-    now: () => Date.now()
+  const readDeployModelForSelection = createDeployModelSource({
+    readWorkspace: async (state, repo, branch, path) =>
+      accessForSelection({ state }, repo, branch).useWorkspace ?
+        readWorkspaceFile(state.workspacePath, path)
+      : null,
+    readRepository: createDeploymentRepository({
+      execute: cliExecPort,
+      redactDiagnostic: redactGhCredentials
+    }).readFileResult,
+    redactDiagnostic: redactGhCredentials
   });
-
   const deployRequestService = createDeployRequestService({
-    readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
-    resolveDeployRepairLoop,
-    resolveDeploymentEnvironment,
-    activeDeploymentMutation: (state) => activeDeploymentMutation(state),
-    localDeploymentBlocksMutation: (state) =>
-      localDeploymentBlocksMutation(state),
-    reserveDeploymentMutation: (state, reservation) =>
-      reserveDeploymentMutation(state, reservation),
-    releaseDeploymentMutation,
-    deploymentStatusBlocksMutation,
-    resolveEnvDeployment,
-    runCommand: (command, args) => runCommand(command, args),
-    canvasGraphResources,
-    beginDeployAttempt,
-    triggerDeployRepairHandoff: (entry, instanceId) =>
-      triggerDeployRepairHandoff(entry, instanceId),
-    triggerDeployFailureNotice: (entry, instanceId) =>
-      triggerDeployFailureNotice(entry, instanceId),
-    monitor: deployMonitorService,
-    unconfirmedRunKind: DEPLOY_RUN_UNCONFIRMED_KIND,
-    repairAttemptCap: DEPLOY_REPAIR_ATTEMPT_CAP,
+    runtime: deploymentRuntime,
+    plannedGraph: createPlannedGraphRecoveryService({
+      prepareSourceRefResources: prepareGraphSelection,
+      setSourceRefResources,
+      readModelForSelection: graphSources.readForRecovery,
+      radArtifactsDirForSelection: graphSources.stage,
+      buildGraphViaRad: buildGraphPort,
+      fetchRecipePack: (provider) => fetchRecipePack(github, provider),
+      resolveRecipeOutputs: (parsed, recipes, provider) =>
+        resolveRecipeOutputs(github, parsed, recipes, provider),
+      canvasGraphResources,
+      removeDirectory: (dir) => rmSync(dir, { recursive: true, force: true }),
+      errorMessage
+    }),
+    readModelForSelection: readDeployModelForSelection,
+    readInstanceEntry: (instanceId) => {
+      const entry = canvasServer.instances.get(instanceId);
+      if (entry) deploymentViews.refresh(instanceId, entry.state);
+      return entry;
+    },
+    attach: deploymentViews.attach,
+    readDeploymentDefaults: deploymentViews.defaults,
+    reportError: (error) =>
+      console.error(redactGhCredentials(errorMessage(error))),
     errorMessage
   });
 
-  const deploymentAbandonmentService = createDeploymentAbandonmentService({
+  const abandonment = createDeploymentAbandonmentService({
+    reserveMutation: options.reserveDeploymentMutation,
     ghCommandPresentation: GH_COMMAND_PRESENTATION,
     isValidRepoSlug,
     readInstanceState: (instanceId) =>
       canvasServer.instances.get(instanceId)?.state,
-    activeDeploymentMutation: (state) => activeDeploymentMutation(state),
-    localDeploymentBlocksMutation: (state) =>
-      localDeploymentBlocksMutation(state),
+    activeDeploymentMutation: () => undefined,
+    localDeploymentBlocksMutation: () => false,
     reserveDeploymentMutation: (state, reservation) =>
-      reserveDeploymentMutation(state, reservation),
-    releaseDeploymentMutation,
+      deploymentViews.reserve(state, reservation),
+    releaseDeploymentMutation: deploymentViews.release,
     deploymentStatusBlocksMutation,
-    resolveEnvDeployment,
-    ghOrThrow: (args) => ghOrThrow(args),
+    resolveEnvDeployment: (repo, environment, application) =>
+      resolveEnvDeployment(repo, environment, application, cliExecPort),
+    ghOrThrow: (args) => ghOrThrow(args, 12000, cliExecPort),
     invalidateDeployListCache: (repo) => {
-      deployListCache.delete(repo);
+      deployListCache.invalidate(repo);
     }
+  });
+  const deploymentAbandonmentService = createDeploymentAbandonmentViewService({
+    service: abandonment,
+    owner: deploymentRuntime.owner,
+    retire: deploymentViews.retire
   });
 
   function getLastWebviewActivityAt(): number {
@@ -6751,6 +2616,18 @@ export function createProductionCanvasServerRuntime(
 
   return {
     servers: canvasServer.instances,
+    prepareGraphSelection,
+    setAuthoringLifecycle: (
+      lifecycle: NonNullable<typeof authoringLifecycle>
+    ) => {
+      authoringLifecycle = lifecycle;
+    },
+    deploymentRuntime,
+    detachDeploymentView: deploymentViews.detach,
+    setupExecution,
+    verificationStatus,
+    operationControl,
+    operationResume,
     getOrCreateServer,
     stopServer,
     getLastWebviewActivityAt,
@@ -6760,8 +2637,20 @@ export function createProductionCanvasServerRuntime(
     onEnvironmentTasksSettled: executionOwner.onEnvironmentTasksSettled
   };
 }
+
 import {
-  assessSetupPackageWriteAccess,
-  preflightSetupRepository,
-  selectedSetupPackageIdentity
+  deploymentStatusBlocksMutation,
+  deploymentGraphResources as canvasGraphResources
 } from "@radius-project/core";
+export { deploymentStatusBlocksMutation } from "@radius-project/core";
+export { createProductionDeploymentRuntime } from "./runtime/production-deployment.js";
+
+export function invalidateEnvironmentListCache(repo: string): void {
+  envListCache.invalidate(repo);
+}
+
+export function invalidateDeployListCache(repo: string): void {
+  deployListCache.invalidate(repo);
+}
+
+export type { EnvironmentOperationRunner };

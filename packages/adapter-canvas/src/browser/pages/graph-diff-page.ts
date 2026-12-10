@@ -1,7 +1,7 @@
 import { requireBrowserFunction } from "../globals.js";
 import { asGraphController } from "../graph/surface.js";
 import { clearGraphProgress, createGraphProgress } from "../graph/progress.js";
-import { githubRepositoryUrl } from "@radius-project/graph-react/presentation";
+import { githubRepositoryUrl } from "@radius-project/react-graph/presentation";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { readArray, readBoolean, readNumber, readString } from "../json.js";
 import { populateApplications, populateDiffBranches } from "../repositories.js";
@@ -210,6 +210,7 @@ export function initializeGraphDiffPage(
       .then((payload) => {
         if (requestGeneration !== generation) return;
         stopProgress();
+        if (readBoolean(payload, "stale")) return;
         const unsupported = unsupportedGraphModelMessage(payload);
         if (unsupported) {
           showModelingFailure(unsupported);

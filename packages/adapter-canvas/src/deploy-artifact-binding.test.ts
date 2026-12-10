@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { ChildProcess } from "node:child_process";
 import path from "node:path";
@@ -125,6 +126,13 @@ describe("Canvas artifact execution binding", () => {
   });
   it("retains force-delete conflict proof through the real generic artifact binding", async () => {
     let directory = "";
+    const source = JSON.stringify({
+      resourceType: "application",
+      name: "app",
+      outcome: "failed",
+      output: "in progress state: Updating",
+      forced: false
+    });
     vi.mocked(cliExec).mockImplementation((_file, args, _options, callback) => {
       if (args[0] === "api") {
         callback(
@@ -152,14 +160,7 @@ describe("Canvas artifact execution binding", () => {
           "--dir"
         ]);
         directory = args[6];
-        writeFileSync(
-          path.join(directory, "rad-delete-result.json"),
-          JSON.stringify({
-            outcome: "failed",
-            output: "in progress state: Updating",
-            forced: false
-          })
-        );
+        writeFileSync(path.join(directory, "rad-delete-result.json"), source);
         callback(null, "", "");
       }
       return new ChildProcess();
@@ -174,6 +175,7 @@ describe("Canvas artifact execution binding", () => {
         {
           resolveEnvDeployment: async () => ({
             app: "app",
+            identity: { state: "known", application: "app" },
             environment: "dev",
             provider: "azure",
             status: "delete-failed",
@@ -184,7 +186,17 @@ describe("Canvas artifact execution binding", () => {
           downloadArtifact: downloadWorkflowArtifact
         }
       )
-    ).toEqual({ state: "conflict", resourceState: "Updating", forced: false });
+    ).toEqual({
+      state: "conflict",
+      resourceState: "Updating",
+      cleanupInventoryUnavailable: false,
+      unrecoverableDeployments: [],
+      forced: false,
+      forceProof: {
+        artifactId: 1,
+        digest: createHash("sha256").update(source).digest("hex")
+      }
+    });
     expect(existsSync(directory)).toBe(false);
   });
 

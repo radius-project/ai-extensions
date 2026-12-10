@@ -1,17 +1,18 @@
 import type { SelectedGhExecutor } from "../../gh.js";
-import type { CanvasState } from "../../shared.js";
+import type { SetupEnvironmentPorts } from "@radius-project/core";
+import { isSetupExecutionInterrupted } from "@radius-project/core";
 import {
   admitCreateEnvironmentRequest,
   type AdmissionPorts,
   type CreateEnvironmentRequestData
-} from "../routes/create-environment-refusals.js";
-import type { WorkflowScopeGhRunnerPorts } from "../routes/create-environment-gh-runner.js";
+} from "./create-environment-refusals.js";
+import type { WorkflowScopeGhRunnerPorts } from "./create-environment-gh-runner.js";
 import { configureSetupEnvironment } from "@radius-project/core";
-import { createSetupEnvironmentPorts } from "../routes/setup-environment-adapter.js";
-import { presentSetupVerificationSkip } from "../routes/setup-environment-presentation.js";
+import { createSetupEnvironmentPorts } from "./setup-environment-adapter.js";
+import { presentSetupVerificationSkip } from "./setup-environment-presentation.js";
 import type { GhCommandPresentation } from "../../gh-command-display.js";
 import type { GitHubEnvironmentReadResult } from "../services/github-environment.js";
-import type { WorkflowTempFilePort } from "../routes/create-environment-workflow-committer.js";
+import type { WorkflowTempFilePort } from "./create-environment-workflow-committer.js";
 import type {
   CreateEnvironmentCommandResult,
   CreateEnvironmentOperation,
@@ -19,12 +20,13 @@ import type {
   CredentialVerificationPlanResult,
   GhcrPreflightResult,
   SetupFailureResponse
-} from "../routes/create-environment-types.js";
+} from "./create-environment-types.js";
 import { ProviderMutationRecoveryError } from "../services/provider-mutation-recovery.js";
 import { selectedEnvironmentReader } from "../services/github-environment.js";
 import type { WorkflowFileReadResult } from "../../verification-plan.js";
 import {
   setupHandlerFailure,
+  type SetupFailureInput,
   type SetupInput,
   type SetupOutcome
 } from "./setup-outcome.js";
@@ -32,26 +34,28 @@ import {
 // Core owns setup ordering. These Canvas admission and cleanup bindings retain
 // the checkpoint boundaries and operation lock scope for both callers.
 
-export interface CreateEnvironmentInstanceEntry {
-  state: CanvasState;
-}
+export type VerificationProjection = Parameters<
+  SetupEnvironmentPorts["projectVerification"]
+>[0];
 
 export interface ConfigureEnvironmentDependencies
   extends AdmissionPorts, WorkflowScopeGhRunnerPorts {
+  isShuttingDown(): boolean;
   ghCommandPresentation?: GhCommandPresentation;
   // --- request scope ---
   getSelectedGitHubExecutor(
     operationId: string
   ): SelectedGhExecutor | null | undefined;
-  readInstanceEntry(
-    instanceId: string
-  ): CreateEnvironmentInstanceEntry | undefined;
+  projectVerification?(
+    instanceId: string,
+    projection: VerificationProjection
+  ): void;
 
   // --- narration + operation finalization ---
   addLegacyStep(operation: CreateEnvironmentOperation, text: string): void;
   finalizeSetupFailure(
     operation: CreateEnvironmentOperation | null,
-    input: Record<string, unknown>
+    input: SetupFailureInput
   ): Promise<SetupFailureResponse>;
   persistMutationCheckpoint(input: {
     operation: CreateEnvironmentOperation | null;
@@ -82,7 +86,8 @@ export interface ConfigureEnvironmentDependencies
   // --- preflight ---
   preflightRepoAdmin(
     repo: string,
-    executor?: SelectedGhExecutor
+    executor?: SelectedGhExecutor,
+    assertActive?: () => void
   ): Promise<string>;
   preflightGhcrPackageWriteAccess(
     executor?: SelectedGhExecutor
@@ -95,6 +100,7 @@ export interface ConfigureEnvironmentDependencies
     targetRepository: string;
     registry: string;
     credentials: unknown;
+    assertActive(): void;
   }): Promise<{ visibility: string | undefined }>;
   stateRegistryForEnvironment(repo: string, environment: string): string;
 
@@ -279,12 +285,12 @@ const REQUIRED_BINDINGS = {
   cliExec: "function",
   readProcessEnv: "function",
   getSelectedGitHubExecutor: "function",
-  readInstanceEntry: "function",
   addLegacyStep: "function",
   finalizeSetupFailure: "function",
   persistMutationCheckpoint: "function",
   persistBestEffort: "function",
   guardStopBoundary: "function",
+  isShuttingDown: "function",
   runAzCommand: "function",
   preflightRepoAdmin: "function",
   preflightGhcrPackageWriteAccess: "function",
@@ -325,7 +331,7 @@ const REQUIRED_BINDINGS = {
 } satisfies Record<
   Exclude<
     keyof ConfigureEnvironmentDependencies,
-    "ghCommandPresentation" | "tempFile"
+    "ghCommandPresentation" | "tempFile" | "projectVerification"
   >,
   "function" | "string"
 >;
@@ -359,7 +365,8 @@ export function createConfigureEnvironmentService(
   validateDependencies(dependencies);
   return async (
     input: SetupInput<CreateEnvironmentRequestData>,
-    instanceId: string
+    instanceId?: string,
+    isCurrentPresentation?: () => boolean
   ): Promise<SetupOutcome> => {
     let outcome: SetupOutcome | undefined;
     const complete = (result: SetupOutcome) => {
@@ -370,12 +377,14 @@ export function createConfigureEnvironmentService(
         input,
         instanceId,
         dependencies,
-        complete
+        complete,
+        isCurrentPresentation
       );
       if (!outcome)
         throw new Error("Environment setup did not report an outcome.");
       return outcome;
     } catch (error) {
+      if (isSetupExecutionInterrupted(error)) throw error;
       return setupHandlerFailure(error, dependencies.reportOperationDiagnostic);
     }
   };
@@ -383,9 +392,10 @@ export function createConfigureEnvironmentService(
 
 async function runConfigureEnvironmentService(
   input: SetupInput<CreateEnvironmentRequestData>,
-  instanceId: string,
+  instanceId: string | undefined,
   dependencies: ConfigureEnvironmentDependencies,
-  complete: (outcome: SetupOutcome) => void
+  complete: (outcome: SetupOutcome) => void,
+  isCurrentPresentation?: () => boolean
 ): Promise<void> {
   const stopped = (status: number, body: Record<string, unknown>) =>
     complete({ kind: "stopped", status, body });
@@ -458,7 +468,7 @@ async function runConfigureEnvironmentService(
         respond: stopped
       });
     const finalize = async (
-      input: Record<string, unknown>
+      input: SetupFailureInput
     ): Promise<"failed" | "stopped"> => {
       if (!(await stopBoundary("before-setup-failure-cleanup")))
         return "stopped";
@@ -512,13 +522,15 @@ async function runConfigureEnvironmentService(
         targetRepo,
         provider,
         envName,
-        data
+        data,
+        setupRetryAttempt: operation.setupRetryAttempt
       },
       createSetupEnvironmentPorts({
         dependencies,
         operation,
         selectedExecutor,
         instanceId,
+        isCurrentPresentation,
         provider,
         steps,
         stopBoundary,
@@ -542,7 +554,13 @@ async function runConfigureEnvironmentService(
       }
     });
   } catch (e) {
-    if (finalizationStarted) throw e;
+    if (finalizationStarted || isSetupExecutionInterrupted(e)) throw e;
+    if (
+      dependencies.isShuttingDown() &&
+      e instanceof ProviderMutationRecoveryError &&
+      e.code === "provider-mutation-recovery-persistence-failed"
+    )
+      throw e;
     // Reconciliation still owns this operation and it is not terminal. A stop
     // recorded now is honored by the reconciling pass at its own boundary;
     // ending the operation here would strand the journal entry unreconciled.

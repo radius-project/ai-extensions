@@ -52,10 +52,12 @@ jobs:
           set -euo pipefail
           mapfile -t scripts < <(
             git ls-files \
+              '.github/extension/*.sh' \
               '.github/extension/**/*.sh' \
               'build/scripts/verify-contrib-consumers*.sh' \
               'build/scripts/update-radius-installer*.sh' \
               'build/scripts/cloud-e2e-lease*.sh' \
+              'build/scripts/cloud-e2e-aws-runbook*.sh' \
               'build/scripts/cloud-e2e-cleanup-lib*.sh'
           )
           if [ "${#scripts[@]}" -eq 0 ]; then
@@ -71,9 +73,11 @@ jobs:
           set -euo pipefail
           mapfile -t tests < <(
             git ls-files \
+              '.github/extension/*_test.sh' \
               '.github/extension/**/*_test.sh' \
               'build/scripts/update-radius-installer_test.sh' \
               'build/scripts/cloud-e2e-lease_test.sh' \
+              'build/scripts/cloud-e2e-aws-runbook_test.sh' \
               'build/scripts/cloud-e2e-cleanup-lib_test.sh'
           )
           if [ "${#tests[@]}" -eq 0 ]; then
@@ -109,7 +113,7 @@ jobs:
           persist-credentials: false
 
       - name: Install pnpm
-        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -117,9 +121,10 @@ jobs:
           node-version-file: .node-version
 
       # Use pnpm installed above from the repository root's packageManager.
-      # --dir and --ignore-workspace preserve the uploader's standalone lockfile.
+      # --dir picks up the uploader's own pnpm-workspace.yaml, so its lockfile
+      # and overrides stay separate from the root workspace.
       - name: Install uploader dependencies
-        run: pnpm --dir "$UPLOADER_DIRECTORY" install --frozen-lockfile --ignore-workspace
+        run: pnpm --dir "$UPLOADER_DIRECTORY" install --frozen-lockfile
 
       - name: Test uploader
         run: pnpm --dir "$UPLOADER_DIRECTORY" run test

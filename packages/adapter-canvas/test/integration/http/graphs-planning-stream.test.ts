@@ -45,19 +45,16 @@ interface Harness {
 // model token preparation and stale-commit rejection but deliberately do not
 // claim to reproduce the source-ref helpers' wider invalidation and queueing
 // behavior. Network, staging, and subprocess seams are scripted as well.
-function start(): Harness {
-  const state: CanvasState = {};
+function start(state: CanvasState = {}): Harness {
   const script: Script = {};
   const handoffs: { repo: string; branch: string }[] = [];
   let entryMissing = false;
 
-  const entryFor = (
-    resolved: CanvasServerEntry | undefined
-  ): CanvasServerEntry | undefined => (entryMissing ? undefined : resolved);
+  const entry = { state } as CanvasServerEntry;
 
   const routes = createTestRouteTable(
     createGraphsPlanningStreamRoutes({
-      readInstanceEntry: () => entryFor({ state } as CanvasServerEntry),
+      readInstanceEntry: () => (entryMissing ? undefined : entry),
       resolveBranchForRequest: (_entry, _repo, requestedBranch) => {
         if (script.branchResolutionThrows) {
           return Promise.reject(script.branchResolutionThrows);
@@ -120,6 +117,8 @@ function start(): Harness {
       listBranchPaths: () => Promise.resolve([]),
       workspaceGraphJsonPath: (_current, bicepRepoPath) =>
         `/ws/${bicepRepoPath}.graph.json`,
+      graphDefinitionHash: (content, fingerprint) =>
+        JSON.stringify([content, fingerprint]),
       radArtifactsDirForSelection: () =>
         Promise.resolve({ dir: "/tmp/rad", remote: true }),
       buildGraphViaRad: async (_content, _bicepPath, options) => {
@@ -135,6 +134,7 @@ function start(): Harness {
         ];
       },
       canvasGraphResources: (values) => values as CanvasGraphResource[],
+      removeDirectory: () => {},
       errorMessage: (error) =>
         error instanceof Error ? error.message : String(error),
       logError: () => {}
@@ -262,7 +262,13 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
         event: "progress",
         data: { message: "Mapped 1 resource(s) — rendering graph..." }
       },
-      { event: "done", data: { reload: true } }
+      {
+        event: "done",
+        data: {
+          reload: true,
+          saveWarning: expect.stringContaining("may be stale")
+        }
+      }
     ]);
     // Byte-exact framing: no leading data, single trailing terminator.
     expect(raw.startsWith("event: progress\ndata: ")).toBe(true);
@@ -309,6 +315,7 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
       event: "done",
       data: {
         reload: true,
+        saveWarning: expect.stringContaining("may be stale"),
         resolvedBranch: "renamed-worktree"
       }
     });
@@ -407,7 +414,10 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
     });
     expect(await stream.next()).toEqual({
       event: "done",
-      data: { reload: true }
+      data: {
+        reload: true,
+        saveWarning: expect.stringContaining("may be stale")
+      }
     });
     await stream.cancel();
   });
@@ -438,11 +448,15 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
   });
 
   it("hands off generation and streams needsAppBicep when no app.bicep exists", async () => {
-    const harness = start();
+    const harness = start({
+      workspacePath: "/workspace",
+      workspaceRepo: "octo/app",
+      workspaceBranch: "feature/x"
+    });
     harness.script.selection = {
       content: null,
-      fromWorkspace: false,
-      branch: "main",
+      fromWorkspace: true,
+      branch: "feature/x",
       bicepPath: ""
     };
     const entry = await container!.getOrCreate("panel-a");
@@ -461,12 +475,43 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
         branch: "feature/x"
       }
     });
+
     // The query branch reached the handoff, not the state default.
     expect(harness.handoffs).toEqual([
       { repo: "octo/app", branch: "feature/x" }
     ]);
   });
 
+  it("closes a missing remote selection without requesting authoring", async () => {
+    const harness = start({
+      workspacePath: "/workspace",
+      workspaceRepo: "octo/app",
+      workspaceBranch: "main"
+    });
+    harness.script.selection = {
+      content: null,
+      fromWorkspace: false,
+      branch: "feature/x",
+      bicepPath: ""
+    };
+    const entry = await container!.getOrCreate("panel-a");
+
+    const response = await fetch(
+      `${entry.baseUrl}/api/load-graph-stream?repo=octo%2Fapp&branch=feature%2Fx`
+    );
+    const { frames } = await readFrames(response);
+    expect(frames.filter(({ event }) => event === "done")).toEqual([
+      {
+        event: "done",
+        data: {
+          error: expect.stringContaining("read-only"),
+          repo: "octo/app",
+          branch: "feature/x"
+        }
+      }
+    ]);
+    expect(harness.handoffs).toEqual([]);
+  });
   it("keeps compile diagnostics out of the terminal done frame", async () => {
     const harness = start();
     harness.script.buildThrows = new Error("rad app graph failed", {

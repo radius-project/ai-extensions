@@ -28,6 +28,15 @@ on:
         type: string
         required: false
         default: ''
+      app_file:
+        description: 'Repository-relative application model path; empty uses the generated default'
+        type: string
+        required: false
+        default: ''
+      application:
+        type: string
+        required: false
+        default: unknown
 
 permissions:
   id-token: write
@@ -40,7 +49,7 @@ concurrency:
 
 env:
   ENVIRONMENT: ${{ inputs.environment }}
-  APP_FILE: '{{APP_FILE}}'
+  APP_FILE: ${{ inputs.app_file || '{{APP_FILE}}' }}
   APP_IMAGE: ${{ inputs.image || github.sha || 'latest' }}
   # Target-cluster architecture-aware container image builds. Rendered by the
   # Radius extension: TARGET_CLUSTER_ARCH_MODE -> ${{ vars.RADIUS_BUILD_ARCH_MODE
@@ -72,6 +81,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate declared application identity
+        id: identity
+        uses: radius-project/ai-extensions/.github/extension/actions/validate-deployment-identity@{{RADIUS_REF}}
+        with:
+          application: ${{ inputs.application || 'unknown' }}
+          app-file: ${{ env.APP_FILE }}
+          environment: ${{ inputs.environment }}
+          rad-commands: ${{ inputs.rad_commands || vars.RADIUS_RAD_COMMANDS }}
 
       - name: Azure Login (OIDC)
         if: ${{ vars.AZURE_CLIENT_ID != '' }}
@@ -325,67 +343,7 @@ jobs:
           # Kubernetes recipes. Rewrite each one present to the namespace commit
           # that defaults.yaml validated. A pack may omit a resource Recipe; warn
           # and continue in that case.
-          pin_kube_recipe() {
-            local resource_type="$1" recipe="$2" pinned_source mutable_source
-            pinned_source="$(radius_contrib_kube_recipe_source "$resource_type" "$recipe")"
-            mutable_source="${pinned_source%:*}:latest"
-            if grep -Fq "source: '${pinned_source}'" "$RECIPE_PACK_BICEP"; then
-              return 0
-            fi
-            if ! grep -Fq "source: '${mutable_source}'" "$RECIPE_PACK_BICEP"; then
-              echo "WARNING: the Azure recipe pack has no ${resource_type} Recipe; continuing without it." >&2
-              return 0
-            fi
-            sed -i "s|${mutable_source}|${pinned_source}|g" "$RECIPE_PACK_BICEP"
-            if ! grep -Fq "source: '${pinned_source}'" "$RECIPE_PACK_BICEP"; then
-              echo "ERROR: expected ${recipe} source was not pinned in the Azure recipe pack." >&2
-              exit 1
-            fi
-          }
-          # Derive the Kubernetes recipes to pin directly from the pack instead of
-          # maintaining a hardcoded list. Each recipe entry is keyed by its Radius
-          # resource type, e.g.
-          #   'Radius.Messaging/rabbitMQ': { kind: 'bicep' source: '...rabbitmq:latest' }
-          # so both the resource type (which selects the namespace commit in
-          # defaults.yaml) and the kube-recipe artifact come from the pack itself.
-          # Whatever kube recipes the Azure pack ships, present or future, are pinned
-          # automatically. awk remembers the most recent resource-type key and emits
-          # it alongside each kube-recipes '*:latest' source it then encounters. The
-          # quote is passed via -v to keep the program single-quote free, and only
-          # 2-arg match/RSTART/RLENGTH are used so it runs under mawk on the runner.
-          while read -r resource_type artifact; do
-            [ -n "$resource_type" ] || continue
-            pin_kube_recipe "$resource_type" "$artifact"
-          done < <(awk -v q="'" '
-            {
-              if (match($0, q "Radius\\.[^" q "]*" q)) {
-                rt = substr($0, RSTART + 1, RLENGTH - 2)
-              }
-              else if (match($0, /kube-recipes\/[a-z0-9._-]+:latest/)) {
-                s = substr($0, RSTART, RLENGTH)
-                sub(/^kube-recipes\//, "", s)
-                sub(/:latest$/, "", s)
-                if (rt != "") { print rt, s }
-              }
-            }
-          ' "$RECIPE_PACK_BICEP")
-          # grep exits 1 when there are no matches, which is the success case here.
-          # Tolerate that under `set -eo pipefail` while still failing on a real
-          # grep error (exit status greater than 1).
-          offenders=$(grep -oE 'ghcr\.io/radius-project/kube-recipes/[a-z0-9._-]+:latest' "$RECIPE_PACK_BICEP") || {
-            grep_status=$?
-            if [ "$grep_status" -gt 1 ]; then
-              echo "ERROR: failed to scan ${RECIPE_PACK_BICEP} for unpinned kube recipes." >&2
-              exit "$grep_status"
-            fi
-          }
-          offenders=$(printf '%s' "$offenders" | sort -u)
-          if [ -n "$offenders" ]; then
-            echo "ERROR: unpinned kube recipes remain in the Azure recipe pack:" >&2
-            echo "$offenders" >&2
-            echo "Each must be keyed by its 'Radius.<namespace>/<type>' resource type in the pack, with that namespace pinned in deploy/manifest/defaults.yaml, so its commit can be resolved." >&2
-            exit 1
-          fi
+          radius_contrib_pin_kube_recipes "$RECIPE_PACK_BICEP" Azure
 
           # The default routes recipe always receives a concrete Gateway reference.
           # A separately-passed boolean tells the lifecycle action whether this is a
@@ -469,7 +427,7 @@ jobs:
           app-file: ${{ env.APP_FILE }}
 
       - name: Teardown
-        if: always()
+        if: ${{ always() && steps.identity.outcome == 'success' }}
         uses: radius-project/ai-extensions/.github/extension/actions/teardown@{{RADIUS_REF}}
         with:
           state-restored: ${{ steps.restore-state.outputs.state-restored }}

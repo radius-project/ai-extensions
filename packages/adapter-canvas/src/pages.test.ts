@@ -186,15 +186,19 @@ describe("compiled page entry API contracts", () => {
       "deploying-page",
       [
         "/api/run-remediation",
-        "/api/delete-conflict",
         "/api/discover-branches",
         "/api/list-applications",
         "/api/list-environments",
         "/api/list-deployments",
         "/api/deploy",
+        "/api/deployment-cleanup-details",
+        "/api/delete-conflict",
+        "/api/forced-delete-result",
+        "/api/recover-application-delete",
         "/api/delete-deployment",
         "/api/deploy-status",
-        "/api/deployed-graph"
+        "/api/deployed-graph",
+        "/api/abandon-deployment"
       ]
     ],
     [
@@ -212,6 +216,7 @@ describe("compiled page entry API contracts", () => {
         "/api/discover",
         "/api/list-azure-app-registrations",
         "/api/azure-app-serves-repos",
+        "/api/list-aws-roles",
         "/api/operations",
         "/api/verify-status",
         "/api/bypass-verification",
@@ -543,8 +548,9 @@ describe("compiled graph page network contracts", () => {
     [
       "deployed-graph-page",
       [
-        "/api/delete-conflict",
         "/api/deploy",
+        "/api/deployment-cleanup-details",
+        "/api/delete-conflict",
         "/api/list-deployments",
         "/api/deployed-graph",
         "/api/deploy-status",

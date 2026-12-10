@@ -1,5 +1,6 @@
 import { assertNoUnresolvedPlaceholders, fillTemplate } from "./template.js";
 import { RADIUS_REF } from "./deploy.js";
+import { AWS_RADIUS_RELEASE_OVERRIDE } from "./aws-radius-release.js";
 
 // Release builds replace this environment read with their exact source commit.
 // Source and live-test runs may override it to validate another revision.
@@ -22,6 +23,8 @@ export const DELETE_ENV_DISPATCHER_FILE = "delete-environment.yml";
 // The environment-delete Azure provider workflow. Static, ai-extensions-owned,
 // and committed alongside the environment dispatcher.
 export const DELETE_ENV_AZURE_FILE = "delete-environment-azure.yml";
+// The environment-delete AWS provider workflow, carrying the same guard.
+export const DELETE_ENV_AWS_FILE = "delete-environment-aws.yml";
 
 // The exact name of the guard step inside `delete-environment-azure.yml` that
 // fails when applications are still deployed to the environment. The canvas
@@ -40,10 +43,11 @@ export type DeleteWorkflowFiles = Record<string, string>;
  * Returns the files committed to the target repo's `.github/workflows/`: the
  * `delete-application.yml` and `delete-environment.yml` dispatchers plus the
  * reusable provider workflows — `delete-azure.yml` / `delete-aws.yml` for the
- * application-delete path and `delete-environment-azure.yml` for the
+ * application-delete path and `delete-environment-azure.yml` /
+ * `delete-environment-aws.yml` for the
  * environment-delete path. The dispatchers only fill `{{ENV}}` (the dispatch
  * default); the provider workflows also pin their composite actions to
- * `{{RADIUS_REF}}`.
+ * `{{RADIUS_REF}}`, and the AWS ones fill `{{AWS_RADIUS_RELEASE_OVERRIDE}}`.
  *
  * `templates` maps the committed file name to the raw template body fetched
  * from `radius-project/ai-extensions`. The caller must supply every file;
@@ -51,13 +55,14 @@ export type DeleteWorkflowFiles = Record<string, string>;
  */
 export function generateDeleteWorkflow(
   env: string,
-  templates: DeleteWorkflowFiles
+  templates: DeleteWorkflowFiles,
+  sourceRevision = DELETE_RADIUS_REF
 ): DeleteWorkflowFiles {
   const pick = (file: string): string => {
     const body = templates[file];
     if (!body) {
       throw new Error(
-        `Missing delete template "${file}". Templates must be fetched from radius-project/ai-extensions/.github/extension at "${DELETE_RADIUS_REF}".`
+        `Missing delete template "${file}". Templates must be fetched from radius-project/ai-extensions/.github/extension at "${sourceRevision}".`
       );
     }
     return body;
@@ -73,15 +78,21 @@ export function generateDeleteWorkflow(
     ),
     [DELETE_ENV_AZURE_FILE]: fillTemplate(pick(DELETE_ENV_AZURE_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF
+      RADIUS_REF: sourceRevision
     }),
     [DELETE_AZURE_FILE]: fillTemplate(pick(DELETE_AZURE_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF
+      RADIUS_REF: sourceRevision
+    }),
+    [DELETE_ENV_AWS_FILE]: fillTemplate(pick(DELETE_ENV_AWS_FILE), {
+      ENV: env,
+      RADIUS_REF: sourceRevision,
+      AWS_RADIUS_RELEASE_OVERRIDE
     }),
     [DELETE_AWS_FILE]: fillTemplate(pick(DELETE_AWS_FILE), {
       ENV: env,
-      RADIUS_REF: DELETE_RADIUS_REF
+      RADIUS_REF: sourceRevision,
+      AWS_RADIUS_RELEASE_OVERRIDE
     })
   };
   for (const [file, body] of Object.entries(files)) {

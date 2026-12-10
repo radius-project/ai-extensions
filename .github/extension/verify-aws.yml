@@ -21,27 +21,81 @@ permissions:
   # check below tests the same token capability the deploy will rely on.
   packages: write
 
+# Every step only reads AWS and the cluster. Canvas classifies a failed run
+# by the failed step's name and the words in the log, so a bad variable or
+# subnet fails a step whose name it never treats as a bypassable cause.
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment: ${{ inputs.environment || '{{ENV}}' }}
     steps:
+      - name: Check AWS environment variables
+        timeout-minutes: 1
+        uses: radius-project/ai-extensions/.github/extension/actions/validate-aws-inputs@{{RADIUS_REF}}
+        with:
+          role-arn: ${{ vars.AWS_ROLE_ARN }}
+          account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+          require-subnet-ids: "true"
+          app-boundary-arn: ${{ vars.AWS_APP_BOUNDARY_ARN }}
+          require-app-boundary-arn: "true"
+
       - name: Configure AWS Credentials
+        timeout-minutes: 3
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
       - name: Verify AWS Credentials
+        timeout-minutes: 2
         run: |
           aws sts get-caller-identity
           echo "✅ AWS OIDC login successful"
 
-      - name: Verify EKS Access
+      - name: Check the deploy role's AWS account
+        # Radius makes every AWS call with this role and reads only the region
+        # from the environment, so a role in another account would act there
+        # while Radius records the resources under AWS_ACCOUNT_ID.
+        if: ${{ vars.AWS_ROLE_ARN != '' }}
+        timeout-minutes: 2
+        env:
+          ENVIRONMENT_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
         run: |
-          aws eks update-kubeconfig --name "${{ vars.AWS_EKS_CLUSTER_NAME }}" --region "${{ vars.AWS_REGION }}"
-          kubectl cluster-info
-          echo "✅ EKS cluster accessible"
+          if ! [[ "$ENVIRONMENT_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::AWS_ACCOUNT_ID is not a 12-digit AWS account ID. Set it in this GitHub environment's variables to the account of AWS_ROLE_ARN."
+            exit 1
+          fi
+          # No pipe, so under bash -e a failed call fails this assignment and the step.
+          ROLE_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          if ! [[ "$ROLE_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
+            echo "::error::aws sts get-caller-identity returned no account for AWS_ROLE_ARN."
+            exit 1
+          fi
+          if [ "$ROLE_ACCOUNT_ID" != "$ENVIRONMENT_ACCOUNT_ID" ]; then
+            echo "::error::AWS_ROLE_ARN is in AWS account $ROLE_ACCOUNT_ID, but AWS_ACCOUNT_ID is $ENVIRONMENT_ACCOUNT_ID. Fix AWS_ROLE_ARN or AWS_ACCOUNT_ID in this GitHub environment's variables so both name the same account."
+            exit 1
+          fi
+          echo "AWS_ROLE_ARN is in AWS account $ROLE_ACCOUNT_ID, matching AWS_ACCOUNT_ID."
+
+      - name: Verify AWS subnets
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-subnet-check@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+
+      # Canvas matches this step name to classify cluster failures.
+      - name: Verify EKS Access
+        timeout-minutes: 4
+        uses: radius-project/ai-extensions/.github/extension/actions/eks-preflight@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
 
       - name: Verify GHCR package push permission
         uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}
@@ -50,8 +104,12 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Summary
+        env:
+          # A workflow_dispatch input is user-controlled, so it reaches the
+          # shell as data rather than script text.
+          VERIFIED_ENVIRONMENT: ${{ inputs.environment || '{{ENV}}' }}
         run: |
           echo "## ✅ Credentials Verified" >> $GITHUB_STEP_SUMMARY
-          echo "Environment: ${{ inputs.environment || '{{ENV}}' }}" >> $GITHUB_STEP_SUMMARY
+          echo "Environment: $VERIFIED_ENVIRONMENT" >> $GITHUB_STEP_SUMMARY
           echo "Provider: aws" >> $GITHUB_STEP_SUMMARY
           echo "GHCR package push: ${GHCR_PUSH_CHECK:-unknown}" >> $GITHUB_STEP_SUMMARY

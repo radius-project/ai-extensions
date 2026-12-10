@@ -22,7 +22,7 @@ Before invoking this skill:
 
 1. A GitHub deploy environment configured with cloud credentials → use the `radius-environment` skill if missing.
 2. For a deployment delete: the application was deployed to that environment at least once (the delete restores persisted state to know what to remove).
-3. Authenticated `gh` CLI access to dispatch workflows. The extension shells out to `gh`, which uses your stored GitHub credential (the keyring credential from `gh auth token`) and falls back to it when an injected token lacks the `workflow` scope — there is no separate extension-managed PAT to configure.
+3. Authenticated `gh` CLI access to dispatch workflows. Application deletion pins the GitHub login from the deployment listing and does not fall back to another account. The selected account needs permission to dispatch and, during rollout, update the repository's workflow files. Environment deletion has its own credential checks.
 
 ## How to invoke
 
@@ -32,9 +32,9 @@ Open the canvas hub and use the deployed-application view:
 2. Select the environment (and, for a deployment delete, the deployed application).
 3. Click **Delete Deployment** to tear down the app, or use **Delete Env** to run the tracked environment cleanup. Live status streams until success / failure / timeout.
 
-If a previous delete of that application failed, the canvas first asks the server whether it failed with the stranded-resource conflict below. Only when the failed run's `rad-delete-result` artifact proves it does the button offer the **force delete** confirmation, which warns that forcing may orphan cloud resources and dispatches the workflow with `force: true`. The server does not trust that offer: before dispatching, it re-reads the artifact itself and refuses `force` unless the deployment is in the `delete-failed` state **and** the failure is still provably this conflict. A delete that failed for credential, network or workflow-configuration reasons cannot be forced, and neither can one whose artifact is missing, expired or unreadable. If the failed run was itself a forced delete, forcing stays available — it is the only escape — but the confirmation says the conflict survived one force already, so leftover provider resources are likely.
+If a previous delete of that application failed, the canvas first asks the server whether it failed with one of the two failures below that only force gets past: the stranded-resource conflict, or a failed recipe deployment whose cleanup inventory Radius can't recover. Only when the failed run's `rad-delete-result` artifact proves it does the button offer the **force delete** confirmation, which warns that forcing may orphan cloud resources, lists any recipe deployments Radius named, and dispatches the workflow with `force: true`. The server does not trust that offer: before dispatching, it re-reads the artifact itself and refuses `force` unless the deployment is in the `delete-failed` state **and** the failure is still provably one of these. A delete that failed for credential, network or workflow-configuration reasons cannot be forced, and neither can one whose artifact is missing, expired or unreadable. If the failed run was itself a forced delete, forcing stays available — it is the only escape — but the confirmation says the conflict survived one force already, so leftover provider resources are likely.
 
-The extension keeps the committed delete workflow files current before dispatching, so a run never executes a drifted copy.
+Canvas rechecks the confirmed deployment and workflow run before dispatch, and the provider workflow verifies that no newer deployment record intervened before it connects to the cloud. Canvas prefers a verified `radius-delete-workflows-*` immutable release in the deployment repository. If no eligible immutable release exists, it synchronizes the trusted workflow files on the default branch and dispatches there. When GitHub does not acknowledge a dispatch, Radius looks for the exact run without retrying. Check GitHub Actions for the reported correlation ID before taking further action.
 
 ## What the deployment-delete workflow does
 
@@ -63,10 +63,12 @@ An incomplete deletion exposes only **Retry deletion**. Retry reopens the same d
 ## After a successful delete
 
 - Tell the user it succeeded and include the workflow run URL (for a deployment delete).
-- If the delete was forced, tell the user to verify in the cloud provider that no orphaned resources remain: resources in non-terminal states may leave external resources that require manual cleanup.
+- If the delete was forced, tell the user to verify in the cloud provider that no orphaned resources remain: resources in non-terminal states, and resources from recipe deployments the forced delete skipped, may need manual cleanup. The canvas lists the skipped recipe deployments it read from the run's `rad-delete-result` artifact; if it couldn't read them, check the delete workflow run log.
 - Note that deleting a deployment removed the app's resources. If it was the last managed routes app, the workflow also removed unused Radius-owned Gateway infrastructure while retaining pre-existing or shared CRDs. For environment deletion, report the operation's actual steps: the Radius environment, GitHub deploy environment, and private GHCR state package were removed; a proven-safe credential was removed or a retained credential was explained; and the Entra app registration was left in place with the acknowledgement's Azure Portal link.
 
 ## Common failure modes
+
+When deletion or cleanup ends in failure and recovery stops, use the `radius-report-issue` skill to offer a report to the Radius team. State that the user can review the issue before submission. Do not collect extra diagnostics until they agree, and require separate explicit permission to submit the reviewed draft. Record incomplete cleanup without replaying deletion or removing retained resources to collect evidence.
 
 - **`OCI archive repository is not configured` or GHCR authentication/visibility errors**
   → Recreate or update the deploy environment so `RADIUS_STATE_BACKEND=oci`, package-only `RADIUS_STATE_REGISTRY`, and `RADIUS_STATE_ARCHIVE=radius-state` are present. Confirm the delete workflow logs in to `ghcr.io` before `rad startup`, has `packages: write`, and that the state package is private or internal.
@@ -77,6 +79,13 @@ An incomplete deletion exposes only **Retry deletion**. Retry reopens the same d
 - **`The target resource is in progress state: Updating` (409 Conflict) on delete**
   → A resource was stranded in a non-terminal state by a prior run whose control plane was torn down before its async operation finished. The persisted state restores it still `Updating`, and no operation completes it, so every ordinary delete 409s. Press **Retry Delete** and accept the **force delete** confirmation the canvas offers: it reruns the workflow as `rad app delete --force`, which drops the stranded records instead of waiting for an operation that will never finish. Afterwards, tell the user to check the cloud provider for orphaned resources — forcing deletes resources in non-terminal states from Radius, but may leave their external resources behind for manual cleanup.
   → The offer depends on the failed run's `rad-delete-result` artifact, which is retained for one day. If it has expired, the canvas cannot prove the failure and shows only the ordinary confirmation; run the delete once more to produce a fresh result, then force.
+
+- **`RecipeCleanupInventoryUnavailable` on an application delete**
+  → A recipe deployment failed earlier, and Radius can no longer read what it created, so it won't confirm a clean delete. The error names the deployment. Either fix the resource and deploy again, which clears the entry, or press **Retry Delete** and accept the **force delete** confirmation, which lists the named deployments. The forced delete removes everything else Radius knows about and skips those deployments; afterwards the canvas lists what Radius skipped. Tell the user to check the cloud provider for resources those deployments created and remove them by hand.
+  → The same one-day artifact retention applies as for the 409 conflict above.
+
+- **`RecipeCleanupInventoryUnavailable` on an environment delete**
+  → A resource in the environment that isn't part of an application has a failed recipe deployment Radius can't inventory. The environment delete stops fail-closed and its failure names the deployments. Force delete is not offered for environments. Fix and redeploy the failed resource so its recipe succeeds, which clears the entry, then retry the deletion; check the cloud provider for leftover resources from the named deployments.
 
 - **The application was deleted but managed Gateway cleanup failed**
   → Treat the workflow as failed and read the cleanup diagnostic. Discovery and ownership checks are deliberately fail-closed: the workflow retains Gateway infrastructure rather than guessing that no other Radius or non-Radius route uses it. Repair the listed CLI, Kubernetes, Helm, or ownership failure, then rerun cleanup; do not manually delete shared CRDs without first proving that no Gateway API objects remain.

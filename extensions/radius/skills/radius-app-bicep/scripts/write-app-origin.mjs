@@ -26,7 +26,7 @@
 // node:crypto.) They are duplicated here rather than imported because this
 // script ships inside the installed plugin, where the workspace packages do not
 // exist; app-origin-writer.test.ts asserts the two implementations agree. The
-// Radius registry below is a copy of RADIUS_EXTENSION_REGISTRY in
+// Radius registries below mirror the release and edge registries in
 // packages/adapter-shared/src/rad-release.ts for the same reason, and the same
 // test builds its pins from that constant.
 
@@ -35,7 +35,10 @@ import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-const RADIUS_EXTENSION_PREFIX = "br:biceptypes.azurecr.io/radius:";
+const RADIUS_EXTENSION_PREFIXES = [
+  "br:biceptypes.azurecr.io/radius:",
+  "br:ghcr.io/radius-project/bicep-types-radius:"
+];
 const RADIUS_VERSION_TAG = /^[0-9A-Za-z][0-9A-Za-z._-]*$/u;
 
 function fail(message) {
@@ -114,14 +117,14 @@ function readRadiusVersion(configPath) {
     };
   }
   const value = pin.trim();
-  const tag =
-    value.startsWith(RADIUS_EXTENSION_PREFIX) ?
-      value.slice(RADIUS_EXTENSION_PREFIX.length)
-    : "";
+  const prefix = RADIUS_EXTENSION_PREFIXES.find((item) =>
+    value.startsWith(item)
+  );
+  const tag = prefix ? value.slice(prefix.length) : "";
   if (!RADIUS_VERSION_TAG.test(tag)) {
     return {
       version: "",
-      problem: `extensions.radius in ${configPath} is "${value}", which is not a ${RADIUS_EXTENSION_PREFIX}<version> reference`
+      problem: `extensions.radius in ${configPath} is "${value}", which is not a supported Radius registry <version> reference`
     };
   }
   return { version: tag, problem: "" };
@@ -135,9 +138,9 @@ const PLACEHOLDER = "<loaded-skill-version>";
 // since this model was made?", which is only a meaningful question if the value
 // recorded here is the same value the canvas resolves for itself. The canvas
 // reads the package manifest sitting beside the bundle it loaded, and passes the
-// result to the agent through the radius_generate_app handoff, which is what
-// substitutes --skill-version. So the flag carries the one authoritative answer,
-// and this script's job is to write it down unchanged.
+// result to the agent through its modeling handoff or radius_generate_app,
+// which is what substitutes --skill-version. So the flag carries the one
+// authoritative answer, and this script's job is to write it down unchanged.
 //
 // This script used to fall back to the manifest three directories above itself
 // when the flag was absent. That reads a real version — just not necessarily the

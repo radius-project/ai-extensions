@@ -4,8 +4,8 @@
 // It asks the extension-managed `rad` binary for the exact Radius commit,
 // downloads that release's generated Bicep definitions from a pinned source,
 // converts them into compact model-facing schemas, includes exact matching
-// definitions from the release-pinned Azure Recipe pack, and wires the matching
-// Radius extension into the staged bicepconfig.json.
+// registrations and digest-verified implementations from the release-pinned Azure
+// Recipe pack, and wires the matching Radius extension into staged bicepconfig.json.
 //
 // This is executable code rather than prompt guidance so release selection,
 // source confinement, cache safety, schema validation, and staged config
@@ -18,6 +18,7 @@ import {
   spawnRad
 } from "../../../../../packages/adapter-shared/src/rad-process.mjs";
 import {
+  RADIUS_EXTENSION_REGISTRY,
   isRadiusEdgeRelease,
   isRadiusPullRequestRelease,
   radiusEdgeAuthorizationError,
@@ -26,6 +27,7 @@ import {
   radiusVersionFromExtensionRef
 } from "../../../../../packages/adapter-shared/src/rad-release.ts";
 import { compareRadiusVersions } from "../../../../../packages/core/src/modeling/radius-version.ts";
+import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -49,6 +51,7 @@ export {
 import {
   extractRecipeDefinition,
   parseAzureRecipePackPin,
+  parseResourceTypeCommit,
   validateAzureRecipePack
 } from "./radius-recipe-pack.mjs";
 
@@ -257,15 +260,13 @@ function savedRadiusVersion(radiusDir) {
 }
 
 // Decides what to do with a configured Radius pin that differs from the one the
-// managed CLI needs. Returns true when the pin may move to the CLI's, and throws
-// when it may not.
+// managed CLI needs. Keep an equivalent release pin, move an older one, and
+// throw on conflicts.
 //
-// A pin equal to the Radius version the last run saved is the one modeling
-// wrote, so moving it forward to the CLI's newer version replaces nothing a
-// person chose. Any other pin was set on purpose and is left for the user to
-// change. A pin NEWER than the CLI is never moved back: that is a plugin behind
-// the one that generated the model, and moving the pin would put the model on
-// older types for everyone else on the branch.
+// Modeling owns release pins from the Radius registry, including legacy pins
+// whose origin record has no saved version. A pin NEWER than the CLI is never
+// moved back: moving it would put the model on older types for everyone else
+// on the branch.
 function mayMoveRadiusPin(configured, extension, saved, source) {
   const pinVersion = radiusVersionFromExtensionRef(configured);
   const cliVersion = radiusVersionFromExtensionRef(extension);
@@ -275,17 +276,19 @@ function mayMoveRadiusPin(configured, extension, saved, source) {
       `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${extension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
     );
   }
-  // An edge pin left by an earlier run has no order, but any released version
-  // is a better pin than `latest`. Moving TO `latest` is never allowed, so an
-  // edge CLI cannot replace a released pin.
-  const movesForward =
-    order === null ?
-      pinVersion === "latest" &&
-      compareRadiusVersions(cliVersion, cliVersion) !== null
-    : order < 0;
-  if (saved !== "" && pinVersion === saved && movesForward) return true;
+  if (order !== null) return order < 0;
+  // Rolling pins need matching provenance, even for the ACR-to-GHCR rename.
+  if (
+    (pinVersion === "edge" || pinVersion === "latest") &&
+    saved === pinVersion &&
+    (compareRadiusVersions(cliVersion, cliVersion) !== null ||
+      (configured === `${RADIUS_EXTENSION_REGISTRY}:latest` &&
+        extension === radiusExtensionRefForRelease("edge")))
+  ) {
+    return true;
+  }
   throw new Error(
-    `Configured Radius extension "${configured}" in "${source}" does not match managed Radius extension "${extension}", and it is not the pin an earlier modeling run wrote, so it was left unchanged. Ask the user to set extensions.radius to "${extension}" or remove it, then run modeling again.`
+    `Configured Radius extension "${configured}" in "${source}" cannot be updated automatically to managed Radius extension "${extension}", so it was left unchanged. Ask the user to set extensions.radius to "${extension}" or remove it, then run modeling again.`
   );
 }
 
@@ -341,7 +344,8 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
     ...config,
     experimentalFeaturesEnabled: {
       ...experimentalFeaturesEnabled,
-      extensibility: true
+      extensibility: true,
+      ociEnabled: true
     },
     extensions: {
       ...extensions,
@@ -838,7 +842,7 @@ async function loadCachedText(
 }
 
 async function loadManagedAzureRecipePack(releaseCommit, options) {
-  const { validationResult: pin } = await loadCachedText(
+  const { text: defaults, validationResult: pin } = await loadCachedText(
     `${MANAGED_RECIPES_CACHE_PATH}/defaults.json`,
     releaseCommit,
     `${GENERATED_ROOT}/${releaseCommit}/${RADIUS_DEFAULTS_PATH}`,
@@ -857,6 +861,7 @@ async function loadManagedAzureRecipePack(releaseCommit, options) {
     repository: pin.repository,
     commit: pin.commit,
     path: pin.path,
+    defaults,
     source
   };
 }
@@ -975,7 +980,16 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                   repository: pack.repository,
                   commit: pack.commit,
                   path: pack.path,
-                  definition
+                  definition,
+                  packDefinition: pack.source,
+                  implementation: await resolveRecipeImplementation(
+                    definition,
+                    {
+                      ...options,
+                      resolveKubeRecipeCommit: () =>
+                        parseResourceTypeCommit(pack.defaults, resource.type)
+                    }
+                  )
                 };
           } catch (error) {
             const detail = message(error);

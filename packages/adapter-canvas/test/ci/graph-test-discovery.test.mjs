@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { parse } from "yaml";
+import reliabilityConfig from "../../vitest.reliability.config.ts";
 
 const execFileAsync = promisify(execFile);
 // A nested Vitest process loads every project config. On a loaded machine that
@@ -61,8 +62,10 @@ describe("shared graph test discovery", () => {
             "legend",
             "model",
             "node"
-          ].map((name) => `packages/graph-react/src/${name}.test.ts`),
-          "packages/graph-react/src/graph.browser.test.ts",
+          ].map((name) => `packages/react-graph/src/${name}.test.ts`),
+          "packages/react-graph/src/graph.browser.test.ts",
+          "packages/core/src/modeling/app-authoring.test.ts",
+          "packages/adapter-shared/src/environment-inspection.test.ts",
           "packages/adapter-canvas/src/browser/graph/surface.test.ts",
           "packages/adapter-canvas/src/browser/graph/navigation.test.ts",
           "packages/adapter-canvas/src/browser/graph/progress.test.ts",
@@ -76,9 +79,9 @@ describe("shared graph test discovery", () => {
         specifications.find(({ file }) =>
           file
             .replaceAll("\\", "/")
-            .endsWith("/graph-react/src/graph.browser.test.ts")
+            .endsWith("/react-graph/src/graph.browser.test.ts")
         )
-      ).toMatchObject({ projectName: "graph-react-component (chromium)" });
+      ).toMatchObject({ projectName: "react-graph-component (chromium)" });
     },
     NESTED_VITEST_TIMEOUT_MS
   );
@@ -99,5 +102,32 @@ describe("shared graph test discovery", () => {
     );
     expect(install).toBeGreaterThan(-1);
     expect(run).toBeGreaterThan(install);
+  });
+
+  it("uploads the reliability report even when the reliability run fails", () => {
+    const workflow = parse(
+      readFileSync(
+        join(repoRoot, ".github", "workflows", "canvas-reliability.yml"),
+        "utf8"
+      )
+    );
+    const steps = workflow.jobs.resilience.steps;
+    const run = steps.findIndex(
+      (step) => step.run === "pnpm run test:reliability"
+    );
+    const upload = steps.findIndex(
+      (step) => step.name === "Upload reliability test report"
+    );
+    const reportFile = join(
+      "packages",
+      "adapter-canvas",
+      reliabilityConfig.test.outputFile.json
+    );
+    expect(upload).toBeGreaterThan(run);
+    expect(steps[upload]).toMatchObject({
+      if: "always()",
+      with: { path: dirname(reportFile).replaceAll("\\", "/") }
+    });
+    expect(steps[upload].uses).toMatch(/^actions\/upload-artifact@/);
   });
 });

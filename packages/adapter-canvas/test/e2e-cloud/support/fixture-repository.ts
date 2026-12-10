@@ -20,7 +20,36 @@ export const FIXTURE_REPO_DEFAULT_BRANCH = "main";
 /**
  * The commit the fixture repository is reset to before and after every run.
  */
-export const FIXTURE_BASELINE_SHA = "cc6a688a0073baf11890dcf3f518f4621272b5e4";
+export const FIXTURE_BASELINE_SHA = "c4aebc8271ded56e6915926ae650238804aa16c5";
+
+/**
+ * The AWS run's baseline: the Azure baseline's app replaced by a managed
+ * MySQL database and a client that signs in to it, then a second database
+ * and a Kubernetes write late enough to prove the deploy's EKS token was
+ * refreshed.
+ */
+export const FIXTURE_AWS_BASELINE_SHA =
+  "242a5264feca97a85edf4499c87186cd43d5822d";
+/**
+ * Keeps the AWS baseline reachable. Cleanup force-resets the default branch
+ * to the Azure baseline, which would otherwise leave it unreferenced. The
+ * branch also keeps the failed-deploy commits for the stage #1301 put on hold.
+ */
+export const FIXTURE_AWS_BASELINES_BRANCH = "baselines/aws";
+/**
+ * The Kubernetes Secrets the AWS baseline's `Radius.Security/secrets`
+ * resources render: the client's database password and the late write.
+ * The pinned recipe names each after its resource.
+ */
+export const FIXTURE_AWS_SECRET_NAMES = [
+  "cloud-e2e-late-write",
+  "cloud-e2e-mysql-client"
+] as const;
+/**
+ * The Secret the AWS baseline writes last, only after its second database
+ * exists. Its creation time is the deploy's proof of EKS token refresh.
+ */
+export const FIXTURE_AWS_LATE_WRITE_SECRET = FIXTURE_AWS_SECRET_NAMES[0];
 
 /** `owner/name`, the form both `gh` and the product's OIDC lookup use. */
 export const FIXTURE_REPOSITORY = `${FIXTURE_REPO_OWNER}/${FIXTURE_REPO_NAME}`;
@@ -58,8 +87,14 @@ export const CLOUD_E2E_LEASE_OWNER_PREFIX = "cloud-e2e-owner-run-id:";
  * workflow matches stale environments on it. A second copy of the prefix in
  * YAML would be a destructive operation keyed off a value nothing keeps in
  * step with this one.
+ *
+ * Azure runs use this prefix directly. AWS runs extend it with
+ * `AWS_ENVIRONMENT_NAME_PREFIX`, and the Azure cleanup skips those names.
  */
 export const ENVIRONMENT_NAME_PREFIX = "radtest-";
+
+/** Prefix of every AWS Cloud E2E environment name. */
+export const AWS_ENVIRONMENT_NAME_PREFIX = `${ENVIRONMENT_NAME_PREFIX}aws-`;
 
 const PLACEHOLDER_PATTERN = /^TODO-/;
 const UNSET_SHA_PATTERN = /^0+$/;
@@ -143,6 +178,107 @@ export function describeUnprovisionedFixtureRepository(
   return missing.length === 0 ?
       "The fixture repository is provisioned."
     : `The fixture repository is not provisioned yet: ${missing.join(", ")} still hold placeholder values in test/e2e-cloud/support/fixture-repository.ts.`;
+}
+
+/** The fixture repository a run uses, and the commits pinned in it. */
+export interface FixtureSelection {
+  readonly repository: string;
+  readonly baselineSha: string;
+  readonly awsBaselineSha: string;
+  /** Whether a developer pointed the run at their own copy. */
+  readonly overridden: boolean;
+}
+
+/** The shared fixture repository and its pinned commits. */
+export const PINNED_FIXTURE: FixtureSelection = {
+  repository: FIXTURE_REPOSITORY,
+  baselineSha: FIXTURE_BASELINE_SHA,
+  awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
+  overridden: false
+};
+
+/**
+ * Point a local run at the developer's own fixture copy. A copy's commits are
+ * not the pinned ones, so all three are set together or not at all.
+ */
+export const FIXTURE_OVERRIDE_VARIABLES = [
+  "RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY",
+  "RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA",
+  "RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA"
+] as const;
+
+// GitHub owners are letters, digits, and hyphens; repository names also allow
+// dots and underscores.
+const REPOSITORY_PATTERN = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
+const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/i;
+
+/** Any non-empty `CI` counts, so an unusual value fails closed. */
+export function isContinuousIntegration(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  return !!env.CI?.trim();
+}
+
+/**
+ * The fixture a run uses: the pinned one, or the developer's own copy.
+ *
+ * A partial override fails rather than mixing a copy with pinned commits it
+ * doesn't contain. An override in CI fails rather than being ignored: ignoring
+ * it could leave a developer testing the shared repository by mistake, and
+ * honoring it could point CI at somebody's copy.
+ */
+export function resolveFixtureSelection(
+  env: NodeJS.ProcessEnv = process.env
+): FixtureSelection {
+  const [repository, baselineSha, awsBaselineSha] =
+    FIXTURE_OVERRIDE_VARIABLES.map((name) => env[name]?.trim() ?? "");
+  const values = [repository, baselineSha, awsBaselineSha];
+  const set = FIXTURE_OVERRIDE_VARIABLES.filter((_name, i) => values[i]);
+  if (set.length === 0) return PINNED_FIXTURE;
+  if (isContinuousIntegration(env))
+    throw new Error(
+      `${set.join(", ")} must not be set when CI is set. They point a local run at your own fixture copy; unset them.`
+    );
+  const missing = FIXTURE_OVERRIDE_VARIABLES.filter((_name, i) => !values[i]);
+  if (missing.length > 0)
+    throw new Error(
+      `Set ${FIXTURE_OVERRIDE_VARIABLES.join(", ")} together. Missing: ${missing.join(", ")}.`
+    );
+  if (!REPOSITORY_PATTERN.test(repository))
+    throw new Error(
+      `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY must be owner/name; received "${repository}".`
+    );
+  const shas = [baselineSha, awsBaselineSha];
+  FIXTURE_OVERRIDE_VARIABLES.slice(1).forEach((name, i) => {
+    if (!COMMIT_SHA_PATTERN.test(shas[i]))
+      throw new Error(
+        `${name} must be a full 40-character commit SHA; received "${shas[i]}".`
+      );
+  });
+  const normalized = shas.map((sha) => sha.toLowerCase());
+  if (new Set(normalized).size !== normalized.length)
+    throw new Error(
+      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name two different commits.`
+    );
+  return {
+    repository,
+    baselineSha: normalized[0],
+    awsBaselineSha: normalized[1],
+    overridden: true
+  };
+}
+
+/**
+ * The Copilot app names a project after its repository, so this is the
+ * fixture's project name, whichever repository the run uses.
+ */
+export function fixtureProjectName(repository: string): string {
+  const [owner, name, ...rest] = repository.split("/");
+  if (!owner || !name || rest.length > 0)
+    throw new Error(
+      `A fixture repository must be owner/name; received "${repository}".`
+    );
+  return name;
 }
 
 /**

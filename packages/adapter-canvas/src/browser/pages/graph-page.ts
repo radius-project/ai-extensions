@@ -4,7 +4,7 @@ import { clearGraphProgress, createGraphProgress } from "../graph/progress.js";
 import {
   githubRepositoryUrl,
   parseGraphResources
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import {
   isRecord,
@@ -26,7 +26,7 @@ import type { BrowserTeardown, ScopeTimer } from "../lifecycle.js";
 import type {
   GraphOptions,
   GraphResource
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import type { GraphController } from "../graph/surface.js";
 import type { AbortHandle, BrowserContext } from "../ports.js";
 import { readPageState } from "./state.js";
@@ -35,6 +35,7 @@ import {
   unsupportedGraphModelMessage
 } from "./graph-modeling-failure.js";
 import { WORKSPACE_MODEL_CHANGED_EVENT } from "../heartbeat.js";
+import { GRAPH_SAVE_WARNING_ID } from "../../graph-save-warning.js";
 import { GRAPH_PAGE_STATE_ID } from "../../pages/browser-state-ids.js";
 
 const ENTRY_KEY = "graph-page";
@@ -51,7 +52,6 @@ export const GRAPH_RETRY_SCHEDULE_MS: readonly number[] = Object.freeze([
 // The last entry of the schedule, which every attempt past its end reuses.
 export const GRAPH_RETRY_MAX_MS =
   GRAPH_RETRY_SCHEDULE_MS[GRAPH_RETRY_SCHEDULE_MS.length - 1];
-export const GRAPH_STALE_RETRY_MS = 1_000;
 export const GRAPH_PROGRESS_MS = 800;
 
 // The delay before the `attempt`-th (0-based) `needsAppBicep` retry. Attempts
@@ -303,13 +303,18 @@ export function initializeGraphPage(
     }
     return graphFromWorkspace;
   };
+  const showSaveWarning = (message: string): void => {
+    const warning = context.dom.byId(GRAPH_SAVE_WARNING_ID);
+    if (warning && warning.textContent !== message)
+      warning.textContent = message;
+  };
 
   const showGuidance = (): void => {
     const guidance = context.dom.byId("graph-guidance");
     if (guidance) guidance.style.display = "";
   };
 
-  const showLoadedGraph = (): void => {
+  const showLoadedGraph = (notice: string): void => {
     const wrapper = context.dom.byId("graph-container-wrapper");
     if (wrapper) {
       const container = context.dom.createElement("div");
@@ -324,10 +329,9 @@ export function initializeGraphPage(
       wrapper.replaceChildren(container, hint);
     }
     showGuidance();
-    const status =
-      context.dom.byId("graph-status") ??
-      context.dom.byId("graph-refresh-status");
-    if (status) status.style.display = "none";
+    showStatus(context, notice || "Application graph ready.", "info");
+    const status = statusElement(context);
+    if (status && !notice) status.style.display = "none";
   };
 
   const pollProgress = (
@@ -425,18 +429,25 @@ export function initializeGraphPage(
       .then((response) => response.json())
       .then((payload) => {
         if (requestGeneration !== generation) return;
+        if (readBoolean(payload, "stale")) {
+          stopProgress();
+          if (wrapper) wrapper.innerHTML = "";
+          showStatus(context, "The graph request was superseded.", "info");
+          return;
+        }
         const resolvedBranch = readString(payload, "resolvedBranch");
         if (resolvedBranch && resolvedBranch !== branch) {
           context.nav.reload();
           return;
         }
         if (isRecord(payload) && Array.isArray(payload.resources)) {
+          showSaveWarning(readString(payload, "saveWarning"));
           modelState = "ready";
-          retryRecommended = false;
+          const stopped = readString(payload, "authoringStopped");
+          retryRecommended = Boolean(stopped);
           syncPrimaryButton();
           stopProgress();
-          showStatus(context, "Application graph ready.", "info");
-          showLoadedGraph();
+          showLoadedGraph(stopped);
           renderOrUpdate(parseGraphResources(payload.resources), {
             repoUrl: githubRepositoryUrl(page.repo),
             branch,
@@ -456,18 +467,6 @@ export function initializeGraphPage(
             "info"
           );
           retry = entry.after(graphRetryDelayMs(loadRetryAttempt++), () => {
-            retry = null;
-            load({ continuing: true });
-          });
-          return;
-        }
-        if (readBoolean(payload, "stale")) {
-          showStatus(
-            context,
-            "A newer graph request replaced this one. Retrying…",
-            "info"
-          );
-          retry = entry.after(GRAPH_STALE_RETRY_MS, () => {
             retry = null;
             load({ continuing: true });
           });
@@ -515,6 +514,7 @@ export function initializeGraphPage(
     entry.on(branchSelect, "change", () => {
       branchSelectionGeneration++;
       followWorkspaceBranch = false;
+      showSaveWarning("");
       stopRequest();
       modelState = "pending";
       retryRecommended = false;
@@ -578,17 +578,23 @@ export function initializeGraphPage(
         .then((response) => response.json())
         .then((payload) => {
           if (refreshGeneration !== generation) return;
+          if (readBoolean(payload, "stale")) {
+            stopProgress();
+            return;
+          }
           const resolvedBranch = readString(payload, "resolvedBranch");
           if (resolvedBranch && resolvedBranch !== page.branch) {
             context.nav.reload();
             return;
           }
           if (isRecord(payload) && Array.isArray(payload.resources)) {
+            showSaveWarning(readString(payload, "saveWarning"));
             modelState = "ready";
-            retryRecommended = false;
+            const stopped = readString(payload, "authoringStopped");
+            retryRecommended = Boolean(stopped);
             syncPrimaryButton();
             stopProgress();
-            showStatus(context, "Application graph ready.", "info");
+            showStatus(context, stopped || "Application graph ready.", "info");
             renderOrUpdate(parseGraphResources(payload.resources), {
               ...graphOptions,
               localSource: recordSourceProvenance(payload)
@@ -621,16 +627,6 @@ export function initializeGraphPage(
                 refresh({ continuing: true });
               }
             );
-          } else if (readBoolean(payload, "stale")) {
-            showStatus(
-              context,
-              "A newer graph request replaced this one. Retrying…",
-              "info"
-            );
-            retry = entry.after(GRAPH_STALE_RETRY_MS, () => {
-              retry = null;
-              refresh({ continuing: true });
-            });
           } else {
             const error = readString(payload, "error");
             if (error) {

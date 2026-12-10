@@ -1,11 +1,15 @@
 import { Readable } from "node:stream";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { captureDeployedApplicationState } from "../services/deployed-view-state.js";
+import { createEnvironmentListingCache } from "../services/environment-listing-cache.js";
+import type { EnvironmentListingCache } from "../services/environment-listing-cache.js";
 import { createRequestContext } from "../request-context.js";
 import {
   createDeploymentsRoutes,
   handleAbandonDeployment,
   handleDeleteConflict,
+  handleForcedDeleteResult,
   handleDeleteDeployment,
   handleDeploy,
   handleDeployNotification,
@@ -13,6 +17,7 @@ import {
   handleDeployStatus,
   handleListApplications,
   handleListDeployments,
+  handleCleanupDetails,
   type DeployListCacheEntry,
   type DeploymentsInstanceEntry,
   type DeploymentsDependencies,
@@ -74,9 +79,46 @@ function context(method: string, url: string, body = "") {
 // a dependency it should not need fails loudly rather than silently getting a
 // benign default.
 function dependencies(
-  overrides: Partial<DeploymentsDependencies> = {}
+  overrides: Partial<DeploymentsDependencies> & {
+    probeDeleteConflict?: Awaited<
+      ReturnType<DeploymentsDependencies["bindDelete"]>
+    >["probeConflict"];
+    readForcedDeleteResult?: Awaited<
+      ReturnType<DeploymentsDependencies["bindDelete"]>
+    >["readForcedResult"];
+  } = {}
 ): DeploymentsDependencies {
+  const { probeDeleteConflict, readForcedDeleteResult, ...routeOverrides } =
+    overrides;
   return {
+    readDeleteLogin: async () => "",
+    bindDelete: async () => ({
+      resolveDeployment: (target) => {
+        if (!overrides.resolveEnvDeployment)
+          throw new Error("resolveEnvDeployment not stubbed");
+        return overrides.resolveEnvDeployment(
+          target.repo,
+          target.environment,
+          target.application
+        );
+      },
+      probeConflict: (target, admitted) => {
+        if (!probeDeleteConflict)
+          throw new Error("probeDeleteConflict not stubbed");
+        return probeDeleteConflict(target, admitted);
+      },
+      readForcedResult: (target) => {
+        if (!readForcedDeleteResult)
+          throw new Error("readForcedDeleteResult not stubbed");
+        return readForcedDeleteResult(target);
+      },
+      execute: () => {
+        throw new Error("execute not stubbed");
+      },
+      discover: () => {
+        throw new Error("discover not stubbed");
+      }
+    }),
     isValidRepoSlug: (value) => value === "octo/todolist",
     readInstanceEntry: () => {
       throw new Error("readInstanceEntry not stubbed");
@@ -88,11 +130,19 @@ function dependencies(
     deployHandoffStatus: () => {
       throw new Error("deployHandoffStatus not stubbed");
     },
-    resolveRepoAppName: () => {
-      throw new Error("resolveRepoAppName not stubbed");
+    inspectRepoApplication: () => {
+      throw new Error("inspectRepoApplication not stubbed");
     },
     resolveEnvDeployment: () => {
       throw new Error("resolveEnvDeployment not stubbed");
+    },
+    listEnvDeployment: async (...args) => {
+      if (!overrides.resolveEnvDeployment)
+        throw new Error("listEnvDeployment not stubbed");
+      return {
+        deployment: await overrides.resolveEnvDeployment(...args),
+        incomplete: false
+      };
     },
     ghOrThrow: () => {
       throw new Error("ghOrThrow not stubbed");
@@ -107,11 +157,17 @@ function dependencies(
       set: () => {
         throw new Error("deployListCache.set not stubbed");
       },
-      delete: () => {
-        throw new Error("deployListCache.delete not stubbed");
+      invalidate: () => {
+        throw new Error("deployListCache.invalidate not stubbed");
+      },
+      generation: () => {
+        throw new Error("deployListCache.generation not stubbed");
       }
     },
     deployListTtlMs: 15000,
+    scheduleDeleteLeaseRelease: () => {
+      throw new Error("scheduleDeleteLeaseRelease not stubbed");
+    },
     activeDeploymentMutation: () => {
       throw new Error("activeDeploymentMutation not stubbed");
     },
@@ -121,27 +177,13 @@ function dependencies(
     releaseDeploymentMutation: () => {
       throw new Error("releaseDeploymentMutation not stubbed");
     },
-    deploymentStatusBlocksMutation: () => {
-      throw new Error("deploymentStatusBlocksMutation not stubbed");
-    },
     localDeploymentBlocksMutation: () => {
       throw new Error("localDeploymentBlocksMutation not stubbed");
     },
-    ensureWorkflowsCurrent: () => {
-      throw new Error("ensureWorkflowsCurrent not stubbed");
-    },
-    findWorkflowRun: () => {
-      throw new Error("findWorkflowRun not stubbed");
-    },
-    runGh: () => {
-      throw new Error("runGh not stubbed");
-    },
     readProcessEnv: () => ({}),
-    // Timers run inline so the dispatch retry delays cost nothing; the lease
-    // callback is captured rather than fired, matching a real pending timer.
-    setTimer: (callback, ms) => {
-      if (ms === 0) callback();
-      return {};
+    captureDeletedDeployment: captureDeployedApplicationState,
+    logError: () => {
+      throw new Error("logError not stubbed");
     },
     deployRequest: {
       deploy: () => {
@@ -153,10 +195,12 @@ function dependencies(
         throw new Error("abandonment.abandon not stubbed");
       }
     },
-    probeDeleteConflict: () => {
-      throw new Error("probeDeleteConflict not stubbed");
+    awsTrustRepair: {
+      repair: () => {
+        throw new Error("awsTrustRepair.repair not stubbed");
+      }
     },
-    ...overrides
+    ...routeOverrides
   };
 }
 
@@ -171,17 +215,13 @@ function deleteDependencies(
     localDeploymentBlocksMutation: () => false,
     reserveDeploymentMutation: () => LEASE,
     releaseDeploymentMutation: () => {},
-    deploymentStatusBlocksMutation: () => false,
     resolveEnvDeployment: () => Promise.resolve(null),
-    ensureWorkflowsCurrent: () => Promise.resolve({ created: [], failed: [] }),
-    runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" }),
-    findWorkflowRun: () => Promise.resolve(null),
     deployListCache: {
       get: () => undefined,
       set: () => undefined,
-      delete: () => undefined
+      invalidate: () => undefined,
+      generation: () => 0
     },
-    setTimer: () => ({}),
     ...overrides
   });
 }
@@ -215,6 +255,7 @@ function statusDependencies(
 function row(environment: string, status = "deployed"): DeploymentRow {
   return {
     app: "todolist",
+    identity: { state: "known", application: "todolist" },
     environment,
     provider: "azure",
     status,
@@ -229,19 +270,80 @@ const JSON_HEADERS = {
 };
 
 describe("deployments routes (SU-06)", () => {
-  it("declares exactly the nine routes it owns", () => {
+  it("declares exactly the routes it owns", () => {
     const routes = createDeploymentsRoutes(dependencies());
     expect(Object.keys(routes)).toEqual([
       "GET /api/deploy-status",
+      "POST /api/deploy/repair-aws-trust",
       "GET /api/deploy-notification",
       "GET /api/list-applications",
       "GET /api/list-deployments",
+      "POST /api/deployment-cleanup-details",
       "GET /api/delete-conflict",
+      "GET /api/forced-delete-result",
       "POST /api/deploy",
       "POST /api/deploy-reset",
       "POST /api/delete-deployment",
+      "POST /api/recover-application-delete",
       "POST /api/abandon-deployment"
     ]);
+  });
+
+  it.each(["error", "incomplete"] as const)(
+    "keeps healthy rows visible when another environment has %s history",
+    async (kind) => {
+      const { recording, context: ctx } = context(
+        "GET",
+        "/api/list-deployments?repo=octo/todolist"
+      );
+      const resolveEnvDeployment = vi.fn(async () => null);
+      await handleListDeployments(
+        ctx,
+        dependencies({
+          deployListCache: createEnvironmentListingCache(),
+          deployListTtlMs: 15000,
+          ghOrThrow: async () => "dev\nprod",
+          resolveEnvDeployment,
+          listEnvDeployment: async (_repo, environment) => {
+            if (environment === "dev") {
+              if (kind === "error") throw new Error("rate limit exceeded");
+              return { deployment: null, incomplete: true };
+            }
+            return {
+              deployment: {
+                app: "app",
+                environment,
+                provider: "azure",
+                status: "success",
+                deploymentId: "7",
+                runUrl: "https://github.com/octo/todolist/actions/runs/42"
+              },
+              incomplete: false
+            };
+          }
+        })
+      );
+      expect(JSON.parse(recording.body)).toMatchObject({
+        deployments: [{ app: "app", environment: "prod" }],
+        environmentDiagnostics: [
+          { environment: "dev", kind, message: expect.any(String) }
+        ]
+      });
+      expect(resolveEnvDeployment).not.toHaveBeenCalled();
+    }
+  );
+
+  it("refuses malformed cleanup details JSON before any resolver call", async () => {
+    const { recording, context: ctx } = context(
+      "POST",
+      "/api/deployment-cleanup-details",
+      "{"
+    );
+    await handleCleanupDetails(ctx, dependencies());
+    expect(recording.status).toBe(400);
+    expect(JSON.parse(recording.body)).toEqual({
+      error: "Invalid cleanup request."
+    });
   });
 
   it("dispatches each declared key to its own handler", async () => {
@@ -251,11 +353,18 @@ describe("deployments routes (SU-06)", () => {
         readInstanceEntry: () => ({ state }),
         triggerDeployRepairHandoff: () => false,
         deployHandoffStatus: () => IDLE_HANDOFF,
-        resolveRepoAppName: () => Promise.resolve("todolist"),
+        inspectRepoApplication: () =>
+          Promise.resolve({
+            kind: "defined",
+            name: "todolist",
+            path: ".radius/app.bicep",
+            branch: "main"
+          }),
         deployListCache: {
           get: () => undefined,
           set: () => undefined,
-          delete: () => undefined
+          invalidate: () => undefined,
+          generation: () => 0
         },
         ghOrThrow: () => Promise.resolve(""),
         resetDeploymentViewState: () => {},
@@ -568,6 +677,7 @@ describe("deployments routes (SU-06)", () => {
         deployedGraph: null,
         deployRunUrl: null,
         attempt: null,
+        generation: 0,
         active: false,
         repairing: false,
         handoff: IDLE_HANDOFF
@@ -654,6 +764,8 @@ describe("deployments routes (SU-06)", () => {
         deployLogs: ["one", "two"],
         deployLogBase: 10,
         deployStatus: "in_progress",
+        workspaceRepo: "octo/todolist",
+        workspaceBranch: "feature/x",
         deployError: "boom",
         deployErrorKind: "branch-not-pushed",
         deployErrorBranch: "feature/x",
@@ -662,7 +774,11 @@ describe("deployments routes (SU-06)", () => {
         deployFinishedAt: 222,
         deployedGraph: [{ id: "g", name: "g", type: "t" }],
         deployRunUrl: "https://example.test/run",
-        deployAttempt: { id: "attempt-1" } as CanvasState["deployAttempt"]
+        deployAttempt: {
+          id: "attempt-1",
+          targetRepo: "octo/todolist",
+          branch: "feature/x"
+        }
       };
       const { recording, context: ctx } = context("GET", "/api/deploy-status");
       handleDeployStatus(ctx, statusDependencies(state));
@@ -686,6 +802,58 @@ describe("deployments routes (SU-06)", () => {
         active: true
       });
     });
+
+    it.each([
+      { workspaceRepo: undefined, workspaceBranch: "feature", expected: null },
+      {
+        workspaceRepo: "acme/other",
+        workspaceBranch: "feature",
+        expected: null
+      },
+      {
+        workspaceRepo: "acme/widgets",
+        workspaceBranch: undefined,
+        expected: null
+      },
+      { workspaceRepo: "acme/widgets", workspaceBranch: "", expected: null },
+      {
+        workspaceRepo: "acme/widgets",
+        workspaceBranch: "other",
+        expected: null
+      },
+      {
+        workspaceRepo: "ACME/WIDGETS",
+        workspaceBranch: "feature",
+        expected: "feature"
+      }
+    ])(
+      "offers branch remediation only for the verified workspace $workspaceRepo@$workspaceBranch",
+      ({ workspaceRepo, workspaceBranch, expected }) => {
+        const state: CanvasState = {
+          workspaceRepo,
+          workspaceBranch,
+          deployErrorKind: "branch-not-pushed",
+          deployErrorBranch: "feature",
+          deployAttempt: {
+            id: "attempt",
+            targetRepo: "acme/widgets",
+            branch: "feature"
+          }
+        };
+        const { recording, context: ctx } = context(
+          "GET",
+          "/api/deploy-status"
+        );
+
+        handleDeployStatus(ctx, statusDependencies(state));
+
+        expect(JSON.parse(recording.body)).toMatchObject({
+          errorKind: "branch-not-pushed",
+          errorBranch: expected,
+          attempt: state.deployAttempt
+        });
+      }
+    );
 
     it.each([
       ["success", false],
@@ -901,9 +1069,14 @@ describe("deployments routes (SU-06)", () => {
         ctx,
         dependencies({
           readInstanceEntry: () => ({ state: { contextBranch: "feature/x" } }),
-          resolveRepoAppName: (repo, branch) => {
+          inspectRepoApplication: (repo, branch) => {
             seen.push([repo, branch]);
-            return Promise.resolve("todo-app");
+            return Promise.resolve({
+              kind: "defined",
+              name: "todo-app",
+              path: ".radius/app.bicep",
+              branch
+            });
           }
         })
       );
@@ -949,9 +1122,14 @@ describe("deployments routes (SU-06)", () => {
         ctx,
         dependencies({
           readInstanceEntry: () => ({ state: state as CanvasState }),
-          resolveRepoAppName: (_repo, branch) => {
+          inspectRepoApplication: (_repo, branch) => {
             seen.push(branch);
-            return Promise.resolve("todo-app");
+            return Promise.resolve({
+              kind: "defined",
+              name: "todo-app",
+              path: ".radius/app.bicep",
+              branch
+            });
           }
         })
       );
@@ -968,9 +1146,14 @@ describe("deployments routes (SU-06)", () => {
         ctx,
         dependencies({
           readInstanceEntry: () => undefined,
-          resolveRepoAppName: (_repo, branch) => {
+          inspectRepoApplication: (_repo, branch) => {
             seen.push(branch);
-            return Promise.resolve("todo-app");
+            return Promise.resolve({
+              kind: "defined",
+              name: "todo-app",
+              path: ".radius/app.bicep",
+              branch
+            });
           }
         })
       );
@@ -986,7 +1169,7 @@ describe("deployments routes (SU-06)", () => {
         ctx,
         dependencies({
           readInstanceEntry: () => undefined,
-          resolveRepoAppName: () => Promise.reject(new Error("gh exploded"))
+          inspectRepoApplication: () => Promise.reject(new Error("gh exploded"))
         })
       );
 
@@ -1007,7 +1190,7 @@ describe("deployments routes (SU-06)", () => {
         ctx,
         dependencies({
           readInstanceEntry: () => undefined,
-          resolveRepoAppName: () => Promise.reject("plain string")
+          inspectRepoApplication: () => Promise.reject("plain string")
         })
       );
       expect(JSON.parse(recording.body).error).toBe("plain string");
@@ -1022,7 +1205,7 @@ describe("deployments routes (SU-06)", () => {
         ctx,
         dependencies({
           readInstanceEntry: () => undefined,
-          resolveRepoAppName: () => Promise.reject(new Error("nope"))
+          inspectRepoApplication: () => Promise.reject(new Error("nope"))
         })
       );
       expect(JSON.parse(recording.body).applications).toEqual([
@@ -1061,7 +1244,8 @@ describe("deployments routes (SU-06)", () => {
             set: () => {
               throw new Error("a cache hit must not rewrite the cache");
             },
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           }
         })
       );
@@ -1088,11 +1272,18 @@ describe("deployments routes (SU-06)", () => {
               payload: { deployments: [row("stale")] }
             }),
             set: (_repo, entry) => written.push(entry),
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           },
           readInstanceEntry: () => undefined,
           ghOrThrow: () => Promise.resolve("dev"),
-          resolveRepoAppName: () => Promise.resolve("todolist"),
+          inspectRepoApplication: () =>
+            Promise.resolve({
+              kind: "defined",
+              name: "todolist",
+              path: ".radius/app.bicep",
+              branch: "main"
+            }),
           resolveEnvDeployment: (_repo, environment) =>
             Promise.resolve(row(environment))
         })
@@ -1105,15 +1296,15 @@ describe("deployments routes (SU-06)", () => {
       expect(written[0].payload).toEqual({ deployments: [row("dev")] });
     });
 
-    // The cache is injected as the live Map rather than owned by this module,
-    // because server.ts still invalidates it (`deployListCache.delete(repo)`) on
-    // deploy and delete dispatch. A stubbed get/set pair cannot model that, so
-    // this case drives a real Map through the full round trip and then deletes
+    // The cache is injected rather than owned by this module, because server.ts
+    // still invalidates it (`deployListCache.invalidate(repo)`) on deploy and
+    // delete dispatch. A stubbed get/set pair cannot model that, so this case
+    // drives the real cache through the full round trip and then invalidates
     // from the outside exactly the way server.ts does. If a later refactor moved
     // the cache inward, that external invalidation would silently stop working
     // and this is the test that would catch it.
-    it("round-trips a real Map and misses again after an external delete", async () => {
-      const cache = new Map<string, DeployListCacheEntry>();
+    it("round-trips the real cache and misses again after an external invalidation", async () => {
+      const cache = createEnvironmentListingCache();
       let ghCalls = 0;
       const shared: Partial<DeploymentsDependencies> = {
         deployListCache: cache,
@@ -1122,7 +1313,13 @@ describe("deployments routes (SU-06)", () => {
           ghCalls += 1;
           return Promise.resolve("dev");
         },
-        resolveRepoAppName: () => Promise.resolve("todolist"),
+        inspectRepoApplication: () =>
+          Promise.resolve({
+            kind: "defined",
+            name: "todolist",
+            path: ".radius/app.bicep",
+            branch: "main"
+          }),
         resolveEnvDeployment: (_repo, environment) =>
           Promise.resolve(row(environment))
       };
@@ -1130,7 +1327,7 @@ describe("deployments routes (SU-06)", () => {
       const first = context("GET", "/api/list-deployments?repo=octo/todolist");
       await handleListDeployments(first.context, dependencies(shared));
       expect(ghCalls).toBe(1);
-      expect(cache.has("octo/todolist")).toBe(true);
+      expect(cache.get("octo/todolist")).toBeDefined();
       expect(JSON.parse(first.recording.body).deployments).toEqual([
         row("dev")
       ]);
@@ -1142,7 +1339,7 @@ describe("deployments routes (SU-06)", () => {
         row("dev")
       ]);
 
-      cache.delete("octo/todolist");
+      cache.invalidate("octo/todolist");
 
       const third = context("GET", "/api/list-deployments?repo=octo/todolist");
       await handleListDeployments(third.context, dependencies(shared));
@@ -1151,6 +1348,67 @@ describe("deployments routes (SU-06)", () => {
         row("dev")
       ]);
     });
+
+    // A delete dispatched while a listing is still being assembled, or a reset
+    // of every listing, has to win: otherwise the listing that started first
+    // writes the pre-dispatch deployments back into the cache the dispatch just
+    // emptied, and every non-fresh read serves them for a whole TTL.
+    it.each([
+      [
+        "an invalidation",
+        (cache: EnvironmentListingCache) => cache.invalidate("octo/todolist")
+      ],
+      ["a reset", (cache: EnvironmentListingCache) => cache.clear()]
+    ])(
+      "answers but does not cache a listing that %s overtook",
+      async (_overtaker, overtake) => {
+        const cache = createEnvironmentListingCache();
+        let enterNames!: () => void;
+        const readingNames = new Promise<void>((resolve) => {
+          enterNames = resolve;
+        });
+        let releaseNames!: (names: string) => void;
+        const names = new Promise<string>((resolve) => {
+          releaseNames = resolve;
+        });
+        let ghCalls = 0;
+        const shared: Partial<DeploymentsDependencies> = {
+          deployListCache: cache,
+          readInstanceEntry: () => undefined,
+          ghOrThrow: () => {
+            ghCalls += 1;
+            if (ghCalls > 1) return Promise.resolve("dev");
+            enterNames();
+            return names;
+          },
+          resolveEnvDeployment: (_repo, environment) =>
+            Promise.resolve(row(environment))
+        };
+
+        const overtaken = context(
+          "GET",
+          "/api/list-deployments?repo=octo/todolist&fresh=1"
+        );
+        const listing = handleListDeployments(
+          overtaken.context,
+          dependencies(shared)
+        );
+        await readingNames;
+        overtake(cache);
+        releaseNames("dev");
+        await listing;
+
+        expect(JSON.parse(overtaken.recording.body).deployments).toEqual([
+          row("dev")
+        ]);
+        expect(cache.get("octo/todolist")).toBeUndefined();
+
+        const next = context("GET", "/api/list-deployments?repo=octo/todolist");
+        await handleListDeployments(next.context, dependencies(shared));
+        expect(ghCalls).toBe(2);
+        expect(cache.get("octo/todolist")).toBeDefined();
+      }
+    );
 
     it("bypasses the cache read entirely for ?fresh=1", async () => {
       const { recording, context: ctx } = context(
@@ -1165,11 +1423,18 @@ describe("deployments routes (SU-06)", () => {
               throw new Error("?fresh=1 must not read the cache");
             },
             set: () => undefined,
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           },
           readInstanceEntry: () => undefined,
           ghOrThrow: () => Promise.resolve("dev"),
-          resolveRepoAppName: () => Promise.resolve("todolist"),
+          inspectRepoApplication: () =>
+            Promise.resolve({
+              kind: "defined",
+              name: "todolist",
+              path: ".radius/app.bicep",
+              branch: "main"
+            }),
           resolveEnvDeployment: (_repo, environment) =>
             Promise.resolve(row(environment))
         })
@@ -1191,7 +1456,8 @@ describe("deployments routes (SU-06)", () => {
               payload: { deployments: [row("cached")] }
             }),
             set: () => undefined,
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           }
         })
       );
@@ -1211,7 +1477,8 @@ describe("deployments routes (SU-06)", () => {
           deployListCache: {
             get: () => undefined,
             set: () => undefined,
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           },
           readInstanceEntry: () => ({ state: { plannedBranch: "feature/x" } }),
           ghOrThrow: (args) => {
@@ -1220,7 +1487,13 @@ describe("deployments routes (SU-06)", () => {
             // produces across page boundaries.
             return Promise.resolve("dev\nprod\ndev\n\n");
           },
-          resolveRepoAppName: () => Promise.resolve("todo-app"),
+          inspectRepoApplication: () =>
+            Promise.resolve({
+              kind: "defined",
+              name: "todo-app",
+              path: ".radius/app.bicep",
+              branch: "main"
+            }),
           resolveEnvDeployment: (repo, environment, appName) => {
             resolveCalls.push([repo, environment, appName]);
             return Promise.resolve(
@@ -1240,8 +1513,8 @@ describe("deployments routes (SU-06)", () => {
         ]
       ]);
       expect(resolveCalls).toEqual([
-        ["octo/todolist", "dev", "todo-app"],
-        ["octo/todolist", "prod", "todo-app"]
+        ["octo/todolist", "dev", ""],
+        ["octo/todolist", "prod", ""]
       ]);
       expect(JSON.parse(recording.body)).toEqual({
         deployments: [row("dev")]
@@ -1259,11 +1532,18 @@ describe("deployments routes (SU-06)", () => {
           deployListCache: {
             get: () => undefined,
             set: () => undefined,
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           },
           readInstanceEntry: () => undefined,
           ghOrThrow: () => Promise.resolve(""),
-          resolveRepoAppName: () => Promise.resolve("todolist"),
+          inspectRepoApplication: () =>
+            Promise.resolve({
+              kind: "defined",
+              name: "todolist",
+              path: ".radius/app.bicep",
+              branch: "main"
+            }),
           resolveEnvDeployment: () => {
             throw new Error("no environment to resolve");
           }
@@ -1285,7 +1565,8 @@ describe("deployments routes (SU-06)", () => {
             set: () => {
               throw new Error("a failed listing must not be cached");
             },
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           },
           ghOrThrow: () => Promise.reject(new Error("HTTP 502")),
           readInstanceEntry: () => undefined
@@ -1311,7 +1592,8 @@ describe("deployments routes (SU-06)", () => {
           deployListCache: {
             get: () => undefined,
             set: () => undefined,
-            delete: () => undefined
+            invalidate: () => undefined,
+            generation: () => 0
           },
           ghOrThrow: () => Promise.reject("gh vanished"),
           readInstanceEntry: () => undefined
@@ -1516,1205 +1798,358 @@ describe("deployments routes (SU-06)", () => {
   // the point: each one must keep its exact status, and must not leave a
   // reservation behind that would deadlock the next attempt.
   describe("POST /api/delete-deployment", () => {
-    const BODY = JSON.stringify({
+    const target = {
       repo: "octo/todolist",
       environment: "dev",
       application: "todolist"
-    });
+    };
+    const identity = {
+      deploymentId: "42",
+      runId: 7,
+      runAttempt: 1,
+      runUrl: "https://github.com/octo/todolist/actions/runs/7",
+      provider: "azure"
+    };
+    const body = {
+      ...target,
+      deploymentId: identity.deploymentId,
+      runUrl: identity.runUrl,
+      runAttempt: identity.runAttempt,
+      provider: identity.provider,
+      deleteLogin: "fixture"
+    };
 
-    function deleteContext(body = BODY) {
-      return context("POST", "/api/delete-deployment", body);
+    function setup(
+      input: {
+        status?: string;
+        outcome?: "accepted" | "uncertain" | "refused";
+        proof?: "clear" | "conflict";
+        busy?: boolean;
+      } = {}
+    ) {
+      const invalidate = vi.fn();
+      const release = vi.fn();
+      const scheduleRelease =
+        vi.fn<(release: () => void, delay: number) => void>();
+      const executor = {
+        resolveDeployment: vi.fn(async () => ({
+          ...row("dev", input.status ?? "deployed"),
+          ...identity
+        })),
+        probeConflict: vi.fn<
+          Awaited<
+            ReturnType<DeploymentsDependencies["bindDelete"]>
+          >["probeConflict"]
+        >(async () =>
+          input.proof === "conflict" ?
+            {
+              state: "conflict" as const,
+              forced: false,
+              resourceState: "Updating",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: []
+            }
+          : { state: "clear" as const }
+        ),
+        readForcedResult: vi.fn(async () => {
+          throw new Error("readForcedResult not stubbed");
+        }),
+        execute: vi.fn(async () =>
+          input.outcome && input.outcome !== "accepted" ?
+            {
+              kind: input.outcome,
+              error: "GitHub did not accept a confirmed dispatch",
+              correlationId: "dep-fixture",
+              dispatchedAt: 12
+            }
+          : {
+              kind: "accepted" as const,
+              runId: null,
+              correlationId: "dep-fixture",
+              dispatchedAt: 12
+            }
+        ),
+        discover: vi.fn(async () => {
+          expect(invalidate).toHaveBeenCalledOnce();
+          return 8;
+        })
+      };
+      const bindDelete = vi.fn(async () => executor);
+      const deployListCache = createEnvironmentListingCache();
+      deployListCache.set(target.repo, { at: 0, payload: {} });
+      const deps = deleteDependencies({
+        bindDelete,
+        logError: vi.fn(),
+        captureDeletedDeployment: () => invalidate,
+        releaseDeploymentMutation: release,
+        scheduleDeleteLeaseRelease: scheduleRelease,
+        localDeploymentBlocksMutation: () => input.busy ?? false,
+        deployListCache
+      });
+      return {
+        executor,
+        bindDelete,
+        invalidate,
+        release,
+        scheduleRelease,
+        deps,
+        deployListCache
+      };
     }
 
-    it("refuses a request missing or malformed repo, environment or application", async () => {
-      for (const body of [
-        // An absent body is not a parse error: it means "{}", which then fails
-        // the required-fields check rather than the JSON check.
-        "",
-        "{}",
-        '{"repo":"octo/todolist"}',
-        '{"repo":"octo/todolist","environment":"dev"}',
-        '{"environment":"dev","application":"todolist"}',
-        // Present but empty is the same refusal: the handler coerces with `||`.
-        '{"repo":"","environment":"dev","application":"todolist"}',
-        '{"repo":"invalid","environment":"dev","application":"todolist"}'
-      ]) {
-        const { recording, context: ctx } = deleteContext(body);
-        await handleDeleteDeployment(
-          ctx,
-          dependencies({
-            readInstanceEntry: () => {
-              throw new Error("must refuse before reading the instance");
-            }
-          })
+    it.each([
+      [{ recoveryRunId: 8 }, 503, true],
+      [{ action: "inspect" }, 503, true],
+      [
+        { action: "abandon-unconfirmed", correlationId: "dep-fixture" },
+        400,
+        false
+      ],
+      [{ recoveryRunId: 8, repo: "octo/../todo" }, 400, false],
+      [{ recoveryRunId: 0 }, 400, false],
+      [{ recoveryRunId: 8, deleteLogin: "" }, 400, false]
+    ] as const)(
+      "does not fall back to deletion after a rejected recovery request (%#)",
+      async (recovery, status, bound) => {
+        const h = setup();
+        const { context: ctx, recording } = context(
+          "POST",
+          "/api/recover-application-delete",
+          JSON.stringify({ ...body, ...recovery })
         );
-        expect(recording.status).toBe(400);
-        expect(JSON.parse(recording.body)).toEqual({
-          error: "A valid repo, environment, and application are required."
-        });
+        await createDeploymentsRoutes(h.deps)[
+          "POST /api/recover-application-delete"
+        ](ctx);
+        expect(recording.status).toBe(status);
+        expect(h.bindDelete).toHaveBeenCalledTimes(bound ? 1 : 0);
+        expect(h.executor.execute).not.toHaveBeenCalled();
+        expect(h.invalidate).not.toHaveBeenCalled();
       }
-    });
+    );
 
-    it("answers 503 when the canvas has no instance entry", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({ readInstanceEntry: () => undefined })
+    it("binds the confirmed account and deployment, then evicts matching views before discovering the run", async () => {
+      const h = setup();
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify(body)
       );
-
-      expect(recording.status).toBe(503);
-      expect(JSON.parse(recording.body)).toEqual({
-        error: "Canvas server state is unavailable."
-      });
-    });
-
-    it("refuses with 409 while a local deploy is still running", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readInstanceEntry: () => ({
-            state: { deployingRepo: "octo/other", envName: "staging" }
-          }),
-          localDeploymentBlocksMutation: () => true,
-          reserveDeploymentMutation: () => {
-            throw new Error("must not reserve while blocked");
-          }
-        })
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(h.bindDelete).toHaveBeenCalledExactlyOnceWith("fixture");
+      expect(h.executor.execute).toHaveBeenCalledExactlyOnceWith(
+        target,
+        identity,
+        false
       );
-
-      expect(recording.status).toBe(409);
-      expect(JSON.parse(recording.body).error).toBe(
-        "A deploy operation for octo/other in environment staging is already in progress. Wait for it to finish before starting another operation."
+      expect(h.executor.probeConflict).not.toHaveBeenCalled();
+      expect(h.executor.discover).toHaveBeenCalledExactlyOnceWith(
+        target,
+        "dep-fixture",
+        12
       );
-    });
-
-    // The conflict message prefers the active attempt over the loose state
-    // fields, and only falls back to the request's own values.
-    it("names the reserved operation and its target in the conflict message", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readInstanceEntry: () => ({
-            state: {
-              deployAttempt: {
-                id: "attempt-1",
-                targetRepo: "octo/attempt",
-                environment: "prod"
-              }
-            }
-          }),
-          localDeploymentBlocksMutation: () => false,
-          activeDeploymentMutation: () => ({
-            repo: "octo/reserved",
-            environment: "reserved-env",
-            kind: "delete",
-            expiresAt: 0
-          }),
-          reserveDeploymentMutation: () => {
-            throw new Error("must not reserve while reserved");
-          }
-        })
+      expect(h.deployListCache.get(target.repo)).toBeUndefined();
+      expect(h.deployListCache.generation(target.repo)).toBe(1);
+      expect(h.release).not.toHaveBeenCalled();
+      expect(h.scheduleRelease).toHaveBeenCalledExactlyOnceWith(
+        expect.any(Function),
+        30000
       );
-
-      expect(recording.status).toBe(409);
-      expect(JSON.parse(recording.body).error).toBe(
-        "A delete operation for octo/reserved in environment reserved-env is already in progress. Wait for it to finish before starting another operation."
-      );
-    });
-
-    it("falls back to the request's own repo and environment when nothing else is known", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readInstanceEntry: () => ({ state: {} }),
-          localDeploymentBlocksMutation: () => true
-        })
-      );
-
-      expect(JSON.parse(recording.body).error).toBe(
-        "A deploy operation for octo/todolist in environment dev is already in progress. Wait for it to finish before starting another operation."
-      );
-    });
-
-    it("answers 409 when the reservation is lost in a race", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let call = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          reserveDeploymentMutation: () => null,
-          activeDeploymentMutation: () => {
-            call += 1;
-            return call === 1 ? undefined : (
-                {
-                  repo: "octo/winner",
-                  environment: "dev",
-                  kind: "deploy",
-                  expiresAt: 0
-                }
-              );
-          }
-        })
-      );
-
-      expect(recording.status).toBe(409);
-      expect(JSON.parse(recording.body).error).toBe(
-        "A deploy operation for octo/winner in environment dev is already starting."
-      );
-    });
-
-    it("answers the generic message when the race leaves no conflict to name", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          reserveDeploymentMutation: () => null,
-          activeDeploymentMutation: () => undefined
-        })
-      );
-
-      expect(recording.status).toBe(409);
-      expect(JSON.parse(recording.body).error).toBe(
-        "Another deployment operation is already starting."
-      );
-    });
-
-    it("releases the reservation and answers 503 when GitHub state cannot be read", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const released: unknown[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          resolveEnvDeployment: () => Promise.reject(new Error("offline")),
-          releaseDeploymentMutation: (_state, lease) => released.push(lease)
-        })
-      );
-
-      expect(recording.status).toBe(503);
-      expect(JSON.parse(recording.body).error).toBe(
-        "Could not verify the current deployment state. Check your GitHub connection and try again."
-      );
-      expect(released).toEqual([LEASE]);
-    });
-
-    it("refuses and releases when GitHub says the deployment is already busy", async () => {
-      for (const [status, error] of [
-        ["deleting", "This deployment is already being deleted."],
-        [
-          "in_progress",
-          "This application is still being deployed to the selected environment. Wait for the deployment to finish before deleting it."
-        ]
-      ]) {
-        const { recording, context: ctx } = deleteContext();
-        const released: unknown[] = [];
-        await handleDeleteDeployment(
-          ctx,
-          deleteDependencies({
-            resolveEnvDeployment: () => Promise.resolve(row("dev", status)),
-            deploymentStatusBlocksMutation: () => true,
-            releaseDeploymentMutation: (_state, lease) => released.push(lease)
-          })
-        );
-
-        expect(recording.status).toBe(409);
-        expect(JSON.parse(recording.body).error).toBe(error);
-        expect(released).toEqual([LEASE]);
-      }
-    });
-
-    it("releases and answers 400 when the delete workflow cannot be committed", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const released: unknown[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          ensureWorkflowsCurrent: () =>
-            Promise.resolve({
-              created: [],
-              failed: [
-                {
-                  path: ".github/workflows/delete-application.yml",
-                  branch: "main"
-                }
-              ]
-            }),
-          releaseDeploymentMutation: (_state, lease) => released.push(lease),
-          runGh: () => {
-            throw new Error("must not dispatch without a committed workflow");
-          }
-        })
-      );
-
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body).error).toContain(
-        'to the "main" branch of octo/todolist'
-      );
-      expect(released).toEqual([LEASE]);
-    });
-
-    // A failure committing some *other* workflow file is not this route's
-    // problem, so it must not short-circuit the dispatch.
-    it("ignores a commit failure for an unrelated workflow file", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          ensureWorkflowsCurrent: () =>
-            Promise.resolve({
-              created: [],
-              failed: [{ path: ".github/workflows/deploy.yml", branch: "main" }]
-            })
-        })
-      );
-
+      h.scheduleRelease.mock.calls[0][0]();
+      expect(h.release).toHaveBeenCalledOnce();
       expect(recording.status).toBe(200);
-    });
-
-    it("dispatches, evicts the cached listing and reports the run URL", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const cache = new Map<string, DeployListCacheEntry>();
-      cache.set("octo/todolist", { at: Date.now(), payload: {} });
-      const dispatched: string[][] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          deployListCache: cache,
-          runGh: (args) => {
-            dispatched.push(args);
-            return Promise.resolve({ code: 0, stdout: "", stderr: "" });
-          },
-          findWorkflowRun: () => Promise.resolve(42)
-        })
-      );
-
-      expect(recording.status).toBe(200);
-      expect(recording.headers).toEqual({
-        "Content-Type": "application/json"
-      });
       expect(JSON.parse(recording.body)).toEqual({
         success: true,
-        runUrl: "https://github.com/octo/todolist/actions/runs/42",
-        forced: false
-      });
-      expect(dispatched).toEqual([
-        [
-          "workflow",
-          "run",
-          "delete-application.yml",
-          "-f",
-          "environment=dev",
-          "-f",
-          "application=todolist",
-          "--repo",
-          "octo/todolist"
-        ]
-      ]);
-      // The eviction the injection exists for: the reader must miss next time.
-      expect(cache.has("octo/todolist")).toBe(false);
-    });
-
-    it("reports an empty run URL when the run cannot be resolved", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({ findWorkflowRun: () => Promise.resolve(null) })
-      );
-
-      expect(JSON.parse(recording.body)).toEqual({
-        success: true,
-        runUrl: "",
+        runUrl: "https://github.com/octo/todolist/actions/runs/8",
         forced: false
       });
     });
 
-    // The delete run removes this application's deploy-status artifact, but the
-    // session that pressed Delete also holds its own copy of that deploy. Left
-    // behind, it keeps the Deployed view reporting a deployment that no longer
-    // exists (issue #707).
-    it("discards this session's copy of the deleted application's graph", async () => {
-      const state: CanvasState = {
-        deployEnvName: "dev",
-        deployAppName: "todolist",
-        deployStatus: "complete",
-        deployRunId: 42,
-        deployedGraph: [{ name: "frontend" }],
-        deployedGraphRepo: "octo/todolist",
-        deployingResources: [{ name: "frontend", deployStatus: "success" }]
-      } as CanvasState;
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({ readInstanceEntry: () => ({ state }) })
+    it.each([
+      [{ deploymentId: "" }, 409],
+      [{ runUrl: false }, 400],
+      [{ deleteLogin: "" }, 409],
+      [{ provider: "" }, 409],
+      [{ provider: true }, 400],
+      [{ provider: "aws" }, 409],
+      [{ deploymentId: "43" }, 409],
+      [{ runUrl: "https://github.com/octo/todolist/actions/runs/70" }, 409]
+    ])("refuses incomplete or stale approval %j", async (changes, status) => {
+      const h = setup();
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify({ ...body, ...changes })
       );
-
-      expect(recording.status).toBe(200);
-      expect(state.deployedGraph).toBeNull();
-      expect(state.deployingResources).toBeNull();
-      expect(state.deployStatus).toBe("");
-      expect(state.deployRunId).toBeNull();
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(status);
+      expect(h.executor.execute).not.toHaveBeenCalled();
+      expect(h.invalidate).not.toHaveBeenCalled();
     });
 
-    it("keeps a session graph belonging to a different application", async () => {
-      const state: CanvasState = {
-        deployEnvName: "dev",
-        deployAppName: "storefront",
-        deployStatus: "complete",
-        deployedGraph: [{ name: "frontend" }]
-      } as CanvasState;
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({ readInstanceEntry: () => ({ state }) })
-      );
-
-      expect(recording.status).toBe(200);
-      expect(state.deployedGraph).toEqual([{ name: "frontend" }]);
-      expect(state.deployStatus).toBe("complete");
-    });
-
-    it("keeps a session graph belonging to a different environment", async () => {
-      const state: CanvasState = {
-        deployEnvName: "staging",
-        deployAppName: "todolist",
-        deployStatus: "complete",
-        deployedGraph: [{ name: "frontend" }]
-      } as CanvasState;
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({ readInstanceEntry: () => ({ state }) })
-      );
-
-      expect(recording.status).toBe(200);
-      expect(state.deployedGraph).toEqual([{ name: "frontend" }]);
-      expect(state.deployStatus).toBe("complete");
-    });
-
-    it("leaves the session graph alone when the dispatch is refused", async () => {
-      const state: CanvasState = {
-        deployEnvName: "dev",
-        deployAppName: "todolist",
-        deployStatus: "complete",
-        deployedGraph: [{ name: "frontend" }]
-      } as CanvasState;
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readInstanceEntry: () => ({ state }),
-          runGh: () =>
-            Promise.resolve({ code: 1, stdout: "", stderr: "HTTP 403" })
-        })
-      );
-
-      expect(recording.status).toBe(400);
-      expect(state.deployedGraph).toEqual([{ name: "frontend" }]);
-      expect(state.deployStatus).toBe("complete");
-    });
-
-    it("holds the reservation open for twice the listing TTL", async () => {
-      const { context: ctx } = deleteContext();
-      const timers: number[] = [];
-      let unrefs = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          deployListTtlMs: 15000,
-          setTimer: (_callback, ms) => {
-            timers.push(ms);
-            return {
-              unref: () => {
-                unrefs += 1;
-              }
-            };
-          }
-        })
-      );
-
-      expect(timers).toEqual([30000]);
-      expect(unrefs).toBe(1);
-    });
-
-    it("survives a timer handle with no unref", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({ setTimer: () => ({}) })
-      );
-
-      expect(recording.status).toBe(200);
-    });
-
-    it("retries the dispatch without the injected token when the first attempt fails", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const envs: (NodeJS.ProcessEnv | undefined)[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({ GH_TOKEN: "t", PATH: "/usr/bin" }),
-          runGh: (_args, _timeout, extraEnv) => {
-            envs.push(extraEnv);
-            return Promise.resolve(
-              envs.length === 1 ?
-                { code: 1, stdout: "", stderr: "missing workflow scope" }
-              : { code: 0, stdout: "", stderr: "" }
-            );
-          }
-        })
-      );
-
-      expect(recording.status).toBe(200);
-      expect(envs).toHaveLength(2);
-      expect(envs[0]).toBeUndefined();
-      expect(envs[1]).toEqual({ PATH: "/usr/bin" });
-    });
-
-    it("does not retry when there is no injected token to strip", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          ghCommandPresentation: {
-            kind: "absolute",
-            shell: "posix",
-            executablePath: "/opt/Copilot Tools/gh",
-            installationNote: "Install GitHub CLI system-wide."
-          },
-          readProcessEnv: () => ({}),
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr: "workflow scope missing"
-            });
-          }
-        })
-      );
-
-      expect(calls).toBe(1);
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body).error).toContain(
-        "'/opt/Copilot Tools/gh' auth refresh -h github.com -s workflow"
-      );
-    });
-
-    it("does not retry for a whitespace-only injected token", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({ GH_TOKEN: "   " }),
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr: "workflow scope missing"
-            });
-          }
-        })
-      );
-
-      expect(calls).toBe(1);
-      expect(recording.status).toBe(400);
-    });
-
-    it("still retries when GH_TOKEN is empty but GITHUB_TOKEN is set", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({ GH_TOKEN: "", GITHUB_TOKEN: "t" }),
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: calls === 1 ? 1 : 0,
-              stdout: "",
-              stderr: calls === 1 ? "workflow scope missing" : ""
-            });
-          }
-        })
-      );
-
-      expect(calls).toBe(2);
-      expect(recording.status).toBe(200);
-    });
-
-    it("keeps the first failure when the retry also fails", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({ GITHUB_TOKEN: "t" }),
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr:
-                calls === 1 ?
-                  "first failure: missing workflow scope"
-                : "second failure"
-            });
-          }
-        })
-      );
-
-      expect(calls).toBe(2);
-      expect(JSON.parse(recording.body).error).toContain("first failure");
-      expect(JSON.parse(recording.body).error).not.toContain("second failure");
-    });
-
-    it("does not re-dispatch a delete whose first attempt timed out", async () => {
-      // A timed-out dispatch may already have been accepted, so a retry could
-      // start a second delete run.
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({ GH_TOKEN: "t" }),
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr: "missing workflow scope",
-              timedOut: true
-            });
-          }
-        })
-      );
-
-      expect(calls).toBe(1);
-      expect(recording.status).toBe(400);
-    });
-
-    it("does not re-dispatch a failure the keyring credential cannot fix", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const stderrs: string[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({ GH_TOKEN: "t" }),
-          runGh: () => {
-            stderrs.push("call");
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr: "HTTP 403: Actions are disabled for this repository"
-            });
-          }
-        })
-      );
-
-      expect(stderrs).toHaveLength(1);
-      expect(JSON.parse(recording.body).error).toContain(
-        "Actions are disabled for this repository"
-      );
-    });
-
-    it("retries a not-found race only when the workflow was just created", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      const delays: number[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          ensureWorkflowsCurrent: () =>
-            Promise.resolve({
-              created: [".github/workflows/delete-application.yml"],
-              failed: []
-            }),
-          setTimer: (callback, ms) => {
-            delays.push(ms);
-            callback();
-            return {};
-          },
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve(
-              calls < 3 ?
-                { code: 1, stdout: "", stderr: "HTTP 404: Not Found" }
-              : { code: 0, stdout: "", stderr: "" }
-            );
-          }
-        })
-      );
-
-      expect(recording.status).toBe(200);
-      expect(calls).toBe(3);
-      // The 3s registration wait, then the 2s and 5s retry backoffs. The lease
-      // timer is the trailing entry.
-      expect(delays.slice(0, 3)).toEqual([3000, 2000, 5000]);
-    });
-
-    it("does not retry a timed-out 404 from the workflow registration race", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const delays: number[] = [];
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          ensureWorkflowsCurrent: () =>
-            Promise.resolve({
-              created: [".github/workflows/delete-application.yml"],
-              failed: []
-            }),
-          setTimer: (callback, ms) => {
-            delays.push(ms);
-            callback();
-            return {};
-          },
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr: "HTTP 404: Not Found",
-              timedOut: true
-            });
-          }
-        })
-      );
-
-      expect(recording.status).toBe(400);
-      expect(calls).toBe(1);
-      expect(delays.filter((delay) => delay < 30_000)).toEqual([3000]);
-    });
-
-    it("stops retrying a failure that is not the registration race", async () => {
-      const { recording, context: ctx } = deleteContext();
-      let calls = 0;
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          ensureWorkflowsCurrent: () =>
-            Promise.resolve({
-              created: [".github/workflows/delete-application.yml"],
-              failed: []
-            }),
-          setTimer: (callback, ms) => {
-            if (ms < 30000) callback();
-            return {};
-          },
-          runGh: () => {
-            calls += 1;
-            return Promise.resolve({
-              code: 1,
-              stdout: "",
-              stderr: "Actions is disabled"
-            });
-          }
-        })
-      );
-
-      expect(calls).toBe(1);
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body).error).toContain(
-        "GitHub Actions is disabled for octo/todolist"
-      );
-    });
-
-    it("uses the generic message when the dispatch fails with no stderr", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const released: unknown[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({}),
-          runGh: () => Promise.resolve({ code: 1, stdout: "", stderr: "" }),
-          releaseDeploymentMutation: (_state, lease) => released.push(lease)
-        })
-      );
-
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body).error).toContain(
-        "The dispatch request failed."
-      );
-      expect(released).toEqual([LEASE]);
-    });
-
-    // A spawn failure surfaces a string errno, which must still read as a
-    // failure rather than accidentally comparing equal to 0.
-    it("treats a string exit code as a dispatch failure", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          readProcessEnv: () => ({}),
-          runGh: () =>
-            Promise.resolve({ code: "ENOENT", stdout: "", stderr: "" })
-        })
-      );
-
-      expect(recording.status).toBe(400);
-    });
-
-    it("answers 400 and releases the reservation when the body is not JSON", async () => {
-      const { recording, context: ctx } = deleteContext("{oops");
-      await handleDeleteDeployment(ctx, deleteDependencies());
-
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body)).toHaveProperty("error");
-    });
-
-    it("releases a held reservation when a later step throws", async () => {
-      const { recording, context: ctx } = deleteContext();
-      const released: unknown[] = [];
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          releaseDeploymentMutation: (_state, lease) => released.push(lease),
-          ensureWorkflowsCurrent: () =>
-            Promise.reject(new Error("sync blew up"))
-        })
-      );
-
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body)).toEqual({ error: "sync blew up" });
-      expect(released).toEqual([LEASE]);
-    });
-
-    // Nothing is reserved yet at this point, so the catch must not try to
-    // release a null lease.
-    it("does not release anything when it fails before reserving", async () => {
-      const { recording, context: ctx } = deleteContext();
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          activeDeploymentMutation: () => {
-            throw new Error("state read blew up");
-          },
-          releaseDeploymentMutation: () => {
-            throw new Error("there is no reservation to release");
-          }
-        })
-      );
-
-      expect(recording.status).toBe(400);
-      expect(JSON.parse(recording.body)).toEqual({
-        error: "state read blew up"
-      });
-    });
-
-    // The lease timer fires long after the response; releasing twice must stay
-    // harmless.
-    it("is idempotent when the lease timer fires after an early release", async () => {
-      const { context: ctx } = deleteContext();
-      const released: unknown[] = [];
-      let fire = (): void => {};
-      await handleDeleteDeployment(
-        ctx,
-        deleteDependencies({
-          releaseDeploymentMutation: (_state, lease) => released.push(lease),
-          setTimer: (callback) => {
-            fire = callback;
-            return {};
-          }
-        })
-      );
-
-      expect(released).toEqual([]);
-      fire();
-      expect(released).toEqual([LEASE]);
-      fire();
-      expect(released).toEqual([LEASE]);
-    });
-
-    // Forcing removes control-plane records whose external resources may still
-    // exist, so the route treats it as a strictly narrower operation than an
-    // ordinary delete rather than as another flag to pass along.
-    describe("force", () => {
-      const FORCE_BODY = JSON.stringify({
-        repo: "octo/todolist",
-        environment: "dev",
-        application: "todolist",
-        force: true
-      });
-
-      function forceDependencies(
-        overrides: Partial<DeploymentsDependencies> = {}
-      ): DeploymentsDependencies {
-        return deleteDependencies({
-          resolveEnvDeployment: () =>
-            Promise.resolve(row("dev", "delete-failed")),
-          probeDeleteConflict: () =>
-            Promise.resolve({
-              state: "conflict",
-              resourceState: "Updating",
-              forced: false
-            }),
-          ...overrides
-        });
-      }
-
-      it("adds --force to the dispatch once a previous delete has failed", async () => {
-        const dispatched: string[][] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            runGh: (args) => {
-              dispatched.push(args);
-              return Promise.resolve({ code: 0, stdout: "", stderr: "" });
-            }
-          })
-        );
-
-        expect(recording.status).toBe(200);
-        expect(JSON.parse(recording.body)).toEqual({
-          success: true,
-          runUrl: "",
-          forced: true
-        });
-        expect(dispatched).toEqual([
-          [
-            "workflow",
-            "run",
-            "delete-application.yml",
-            "-f",
-            "environment=dev",
-            "-f",
-            "application=todolist",
-            "-f",
-            "force=true",
-            "--repo",
-            "octo/todolist"
-          ]
-        ]);
-      });
-
-      it.each([
-        ["nothing is deployed", null],
-        ["the deployment never failed a delete", row("dev", "success")]
-      ])("refuses to force when %s", async (_case, current) => {
-        const released: unknown[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            resolveEnvDeployment: () => Promise.resolve(current),
-            releaseDeploymentMutation: (_state, lease) => released.push(lease),
-            runGh: () => {
-              throw new Error("must refuse before dispatching");
-            }
-          })
-        );
-
-        expect(recording.status).toBe(409);
-        expect(JSON.parse(recording.body)).toEqual({
-          error:
-            "A delete can only be forced after a previous delete of this application failed. Run the delete normally first."
-        });
-        expect(released).toEqual([LEASE]);
-      });
-
-      // `delete-failed` alone is not proof. A delete that failed for credential,
-      // network or workflow-configuration reasons must not be forceable, so the
-      // route re-reads the artifact itself instead of trusting that the client
-      // probed, and fails closed on anything short of a proven conflict.
-      it("re-proves the conflict itself rather than trusting the client", async () => {
-        const asked: unknown[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            probeDeleteConflict: (request) => {
-              asked.push(request);
-              return Promise.resolve({
-                state: "conflict",
-                resourceState: "Updating",
-                forced: false
-              });
-            },
-            runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" })
-          })
-        );
-
-        expect(recording.status).toBe(200);
-        expect(asked).toEqual([
-          {
-            repo: "octo/todolist",
-            environment: "dev",
-            application: "todolist"
-          }
-        ]);
-      });
-
-      it("refuses to force a failure that was not the stranded-resource conflict", async () => {
-        const released: unknown[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            probeDeleteConflict: () => Promise.resolve({ state: "clear" }),
-            releaseDeploymentMutation: (_state, lease) => released.push(lease),
-            runGh: () => {
-              throw new Error("must refuse before dispatching");
-            }
-          })
-        );
-
-        expect(recording.status).toBe(409);
-        expect(JSON.parse(recording.body)).toEqual({
-          error:
-            "The previous delete did not fail because a resource was stuck in a non-terminal state, so forcing would not help. Run the delete normally and address the reported failure."
-        });
-        expect(released).toEqual([LEASE]);
-      });
-
-      // An expired, missing or malformed artifact is "unknown", not "clear":
-      // the conflict is unproven either way, so forcing is refused.
-      it("refuses to force when the previous failure cannot be verified", async () => {
-        const released: unknown[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            probeDeleteConflict: () =>
-              Promise.resolve({
-                state: "unknown",
-                detail: "the delete result artifact has expired."
-              }),
-            releaseDeploymentMutation: (_state, lease) => released.push(lease),
-            runGh: () => {
-              throw new Error("must refuse before dispatching");
-            }
-          })
-        );
-
-        expect(recording.status).toBe(409);
-        expect(JSON.parse(recording.body)).toEqual({
-          error:
-            "The previous delete failure could not be verified, so this delete was not forced: the delete result artifact has expired."
-        });
-        expect(released).toEqual([LEASE]);
-      });
-
-      it("refuses to force when the proof lookup itself throws", async () => {
-        const released: unknown[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            probeDeleteConflict: () => Promise.reject(new Error("gh exploded")),
-            releaseDeploymentMutation: (_state, lease) => released.push(lease),
-            runGh: () => {
-              throw new Error("must refuse before dispatching");
-            }
-          })
-        );
-
-        expect(recording.status).toBe(503);
-        expect(JSON.parse(recording.body)).toEqual({
-          error:
-            "The previous delete failure could not be verified, so this delete was not forced: gh exploded"
-        });
-        expect(released).toEqual([LEASE]);
-      });
-
-      // The unforced path must not pay for the proof, nor be blocked by it.
-      it("never reads the artifact for an ordinary delete", async () => {
-        const { recording, context: ctx } = deleteContext(
-          JSON.stringify({
-            repo: "octo/todolist",
-            environment: "dev",
-            application: "todolist"
-          })
-        );
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            probeDeleteConflict: () => {
-              throw new Error("an ordinary delete must not need proof");
-            },
-            runGh: () => Promise.resolve({ code: 0, stdout: "", stderr: "" })
-          })
-        );
-
-        expect(recording.status).toBe(200);
-      });
-
-      it.each([
-        ["a string", '"true"'],
-        ["a number", "1"],
-        ["absent", "false"]
-      ])(
-        "does not force when the requested value is %s rather than true",
-        async (_case, value) => {
-          const dispatched: string[][] = [];
-          const { recording, context: ctx } = deleteContext(
-            `{"repo":"octo/todolist","environment":"dev","application":"todolist","force":${value}}`
+    it.each(["uncertain", "refused"] as const)(
+      "keeps the existing graph on %s dispatch",
+      async (outcome) => {
+        const h = setup({ outcome });
+        if (outcome === "uncertain")
+          h.executor.discover.mockRejectedValueOnce(
+            new Error("Lookup unavailable")
           );
-          await handleDeleteDeployment(
-            ctx,
-            forceDependencies({
-              runGh: (args) => {
-                dispatched.push(args);
-                return Promise.resolve({ code: 0, stdout: "", stderr: "" });
-              }
-            })
-          );
-
-          expect(recording.status).toBe(200);
-          expect(JSON.parse(recording.body)).toEqual({
-            success: true,
-            runUrl: "",
-            forced: false
-          });
-          expect(dispatched[0]).not.toContain("force=true");
+        const { context: ctx, recording } = context(
+          "POST",
+          "/api/delete-deployment",
+          JSON.stringify(body)
+        );
+        await handleDeleteDeployment(ctx, h.deps);
+        expect(recording.status).toBe(outcome === "uncertain" ? 504 : 400);
+        expect(h.invalidate).not.toHaveBeenCalled();
+        expect(h.executor.discover).toHaveBeenCalledTimes(
+          outcome === "uncertain" ? 1 : 0
+        );
+        expect(h.deployListCache.get(target.repo)).toBeDefined();
+        expect(h.deployListCache.generation(target.repo)).toBe(0);
+        if (outcome === "uncertain") {
+          expect(h.release).not.toHaveBeenCalled();
+          expect(h.scheduleRelease).toHaveBeenCalledOnce();
+          h.scheduleRelease.mock.calls[0][0]();
+        } else {
+          expect(h.scheduleRelease).not.toHaveBeenCalled();
         }
+        expect(h.release).toHaveBeenCalledOnce();
+      }
+    );
+
+    it("observes the original uncertain dispatch before invalidating the graph", async () => {
+      const h = setup({ outcome: "uncertain" });
+      h.executor.discover.mockImplementationOnce(async () => {
+        expect(h.invalidate).not.toHaveBeenCalled();
+        expect(h.deployListCache.get(target.repo)).toBeDefined();
+        expect(h.deployListCache.generation(target.repo)).toBe(0);
+        return 8;
+      });
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify(body)
       );
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(200);
+      expect(h.executor.discover).toHaveBeenCalledExactlyOnceWith(
+        target,
+        "dep-fixture",
+        12
+      );
+      expect(h.executor.execute).toHaveBeenCalledOnce();
+      expect(h.invalidate).toHaveBeenCalledOnce();
+      expect(h.deployListCache.get(target.repo)).toBeUndefined();
+      expect(h.deployListCache.generation(target.repo)).toBe(1);
+    });
 
-      // GitHub answers 422 until it has re-read the freshly committed
-      // dispatcher that declares the `force` input, so that refusal is a race
-      // rather than an answer.
-      it("retries a force dispatch GitHub refuses as an unexpected input", async () => {
-        const attempts: string[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            runGh: () => {
-              attempts.push("dispatch");
-              return Promise.resolve(
-                attempts.length < 3 ?
-                  {
-                    code: 1,
-                    stdout: "",
-                    stderr: 'HTTP 422: Unexpected inputs provided: ["force"]'
-                  }
-                : { code: 0, stdout: "", stderr: "" }
-              );
-            },
-            setTimer: (callback) => {
-              callback();
-              return {};
-            }
-          })
+    it.each(["clear", "conflict"] as const)(
+      "forces only when the exact admitted run has evidence: %s",
+      async (proof) => {
+        const h = setup({ status: "delete-failed", proof });
+        const { context: ctx, recording } = context(
+          "POST",
+          "/api/delete-deployment",
+          JSON.stringify({ ...body, force: true })
         );
+        await handleDeleteDeployment(ctx, h.deps);
+        expect(h.executor.probeConflict).toHaveBeenCalledExactlyOnceWith(
+          target,
+          identity
+        );
+        expect(recording.status).toBe(proof === "conflict" ? 200 : 409);
+        if (proof === "conflict")
+          expect(h.executor.execute).toHaveBeenCalledExactlyOnceWith(
+            target,
+            identity,
+            true
+          );
+        else expect(h.executor.execute).not.toHaveBeenCalled();
+      }
+    );
 
-        expect(attempts).toHaveLength(3);
-        expect(recording.status).toBe(200);
+    it("refuses while a shared deployment mutation is active", async () => {
+      const h = setup({ busy: true });
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify(body)
+      );
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(409);
+      expect(h.bindDelete).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["missing instance", 503, "Canvas server state is unavailable"],
+      ["unreadable state", 503, "Could not verify the current deployment"],
+      ["deleting", 409, "already being deleted"],
+      ["in_progress", 409, "still being deployed"],
+      ["no failed delete", 409, "previous delete of this application failed"],
+      ["unknown proof", 409, "artifact expired"],
+      ["unreadable proof", 503, "artifact read failed"]
+    ] as const)("fails closed for %s", async (scenario, status, message) => {
+      const h = setup({
+        status: scenario.endsWith("proof") ? "delete-failed" : scenario
       });
-
-      // Once those retries run out the dispatcher on the default branch is
-      // simply behind. Blaming disabled Actions or branch protection sends the
-      // user to settings that are already correct.
-      it("blames the stale force input, not Actions or branch protection", async () => {
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            runGh: () =>
-              Promise.resolve({
-                code: 1,
-                stdout: "",
-                stderr: 'HTTP 422: Unexpected inputs provided: ["force"]'
-              }),
-            setTimer: (callback) => {
-              callback();
-              return {};
-            }
-          })
+      if (scenario === "missing instance")
+        h.deps.readInstanceEntry = () => undefined;
+      if (scenario === "unreadable state")
+        h.executor.resolveDeployment.mockRejectedValueOnce(
+          new Error("unavailable")
         );
-
-        expect(recording.status).toBe(400);
-        const error = String(
-          (JSON.parse(recording.body) as { error?: unknown }).error ?? ""
+      if (scenario === "unknown proof")
+        h.executor.probeConflict.mockResolvedValueOnce({
+          state: "unknown",
+          detail: "artifact expired"
+        });
+      if (scenario === "unreadable proof")
+        h.executor.probeConflict.mockRejectedValueOnce(
+          new Error("artifact read failed")
         );
-        expect(error).toContain("still rejecting the `force` input");
-        expect(error).toContain("wait a moment and retry");
-        expect(error).not.toContain("Actions is disabled");
-        expect(error).not.toContain("protected");
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify({
+          ...body,
+          force: scenario.endsWith("proof") || scenario === "no failed delete"
+        })
+      );
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(status);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: expect.stringContaining(message)
       });
+      expect(h.executor.execute).not.toHaveBeenCalled();
+      expect(h.invalidate).not.toHaveBeenCalled();
+      expect(h.release).toHaveBeenCalledTimes(
+        scenario === "missing instance" ? 0 : 1
+      );
+    });
 
-      it("stops retrying a force dispatch that failed without a diagnostic", async () => {
-        const attempts: string[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            runGh: () => {
-              attempts.push("dispatch");
-              return Promise.resolve({ code: 1, stdout: "", stderr: "" });
-            },
-            setTimer: (callback) => {
-              callback();
-              return {};
-            }
-          })
-        );
-
-        expect(attempts).toHaveLength(1);
-        expect(recording.status).toBe(400);
+    it("preserves accepted dispatch when discovery fails and reports the diagnostic", async () => {
+      const h = setup();
+      h.executor.discover.mockRejectedValueOnce(new Error("Runs unavailable"));
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/delete-deployment",
+        JSON.stringify(body)
+      );
+      await handleDeleteDeployment(ctx, h.deps);
+      expect(recording.status).toBe(200);
+      expect(JSON.parse(recording.body)).toMatchObject({
+        success: true,
+        runUrl: ""
       });
-
-      // The 422 retry exists only because a just-committed workflow may not
-      // declare `force` yet, so an ordinary delete must not inherit it.
-      it("does not retry an unforced dispatch refused as an unexpected input", async () => {
-        const attempts: string[] = [];
-        const { recording, context: ctx } = deleteContext();
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            runGh: () => {
-              attempts.push("dispatch");
-              return Promise.resolve({
-                code: 1,
-                stdout: "",
-                stderr: "HTTP 422: Unexpected inputs provided"
-              });
-            },
-            setTimer: (callback) => {
-              callback();
-              return {};
-            }
-          })
-        );
-
-        expect(attempts).toHaveLength(1);
-        expect(recording.status).toBe(400);
-      });
-
-      it("stops retrying a force dispatch GitHub refuses for another reason", async () => {
-        const attempts: string[] = [];
-        const { recording, context: ctx } = deleteContext(FORCE_BODY);
-        await handleDeleteDeployment(
-          ctx,
-          forceDependencies({
-            runGh: () => {
-              attempts.push("dispatch");
-              return Promise.resolve({
-                code: 1,
-                stdout: "",
-                stderr: "Actions are disabled for this repository"
-              });
-            },
-            setTimer: (callback) => {
-              callback();
-              return {};
-            }
-          })
-        );
-
-        expect(attempts).toHaveLength(1);
-        expect(recording.status).toBe(400);
-      });
+      expect(h.deps.logError).toHaveBeenCalledExactlyOnceWith(
+        expect.stringContaining("Runs unavailable")
+      );
+      expect(h.release).not.toHaveBeenCalled();
+      expect(h.scheduleRelease).toHaveBeenCalledOnce();
     });
   });
 
-  // Read-only probe in front of the destructive route: it decides whether the
-  // page may offer the force-delete confirmation at all.
   describe("GET /api/delete-conflict", () => {
     const QUERY =
       "/api/delete-conflict?repo=octo%2Ftodolist&environment=dev&application=todolist";
@@ -2761,6 +2196,8 @@ describe("deployments routes (SU-06)", () => {
             return Promise.resolve({
               state: "conflict",
               resourceState: "Updating",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: [],
               forced: false
             });
           }
@@ -2772,6 +2209,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: true,
         resourceState: "Updating",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: ""
       });
@@ -2789,6 +2228,8 @@ describe("deployments routes (SU-06)", () => {
             Promise.resolve({
               state: "conflict",
               resourceState: "Deleting",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: [],
               forced: true
             })
         })
@@ -2797,6 +2238,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: true,
         resourceState: "Deleting",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: true,
         detail: ""
       });
@@ -2815,6 +2258,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: false,
         resourceState: "",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: ""
       });
@@ -2833,6 +2278,8 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: false,
         resourceState: "",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: "artifact expired."
       });
@@ -2853,8 +2300,147 @@ describe("deployments routes (SU-06)", () => {
       expect(JSON.parse(recording.body)).toEqual({
         conflict: false,
         resourceState: "",
+        cleanupInventoryUnavailable: false,
+        unrecoverableDeployments: [],
         forced: false,
         detail: "gh exploded"
+      });
+    });
+
+    it("names the deployments a failed recipe deployment's cleanup inventory blocks", async () => {
+      const deployment =
+        "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+      const { recording, context: ctx } = context("GET", QUERY);
+      await handleDeleteConflict(
+        ctx,
+        dependencies({
+          probeDeleteConflict: () =>
+            Promise.resolve({
+              state: "conflict",
+              resourceState: "",
+              cleanupInventoryUnavailable: true,
+              unrecoverableDeployments: [deployment],
+              forced: false
+            })
+        })
+      );
+
+      expect(JSON.parse(recording.body)).toEqual({
+        conflict: true,
+        resourceState: "",
+        cleanupInventoryUnavailable: true,
+        unrecoverableDeployments: [deployment],
+        forced: false,
+        detail: ""
+      });
+    });
+  });
+
+  describe("GET /api/forced-delete-result", () => {
+    const RUN_URL = "https://github.com/octo/todolist/actions/runs/9";
+    const RESULT_QUERY = `/api/forced-delete-result?repo=octo%2Ftodolist&application=todolist&runUrl=${encodeURIComponent(RUN_URL)}`;
+    const skipped =
+      "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+
+    it.each([
+      ["repo is missing", "/api/forced-delete-result?application=a&runUrl=u"],
+      [
+        "application is missing",
+        "/api/forced-delete-result?repo=octo%2Ftodolist&runUrl=u"
+      ],
+      [
+        "run URL is missing",
+        "/api/forced-delete-result?repo=octo%2Ftodolist&application=a"
+      ],
+      [
+        "repo is invalid",
+        "/api/forced-delete-result?repo=bad&application=a&runUrl=u"
+      ]
+    ])("refuses the read when %s", async (_case, url) => {
+      const { recording, context: ctx } = context("GET", url);
+      await handleForcedDeleteResult(
+        ctx,
+        dependencies({
+          readForcedDeleteResult: () => {
+            throw new Error("must refuse before reading");
+          }
+        })
+      );
+
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body)).toEqual({
+        error: "A valid repo, application, and run URL are required."
+      });
+    });
+
+    it("reports the skipped deployments with the account that started the delete", async () => {
+      const reads: unknown[] = [];
+      const logins: string[] = [];
+      const { recording, context: ctx } = context(
+        "GET",
+        `${RESULT_QUERY}&deleteLogin=octocat`
+      );
+      const deps = dependencies({
+        readForcedDeleteResult: (target) => {
+          reads.push(target);
+          return Promise.resolve({
+            state: "read",
+            skippedDeployments: [skipped],
+            skippedListIncomplete: true
+          });
+        }
+      });
+      const bind = deps.bindDelete;
+      await handleForcedDeleteResult(ctx, {
+        ...deps,
+        bindDelete: (login) => {
+          logins.push(login);
+          return bind(login);
+        }
+      });
+
+      expect(recording.status).toBe(200);
+      expect(recording.headers).toEqual(JSON_HEADERS);
+      expect(JSON.parse(recording.body)).toEqual({
+        read: true,
+        skippedDeployments: [skipped],
+        skippedListIncomplete: true,
+        detail: ""
+      });
+      expect(reads).toEqual([
+        { repo: "octo/todolist", application: "todolist", runUrl: RUN_URL }
+      ]);
+      expect(logins).toEqual(["octocat"]);
+    });
+
+    it.each([
+      [
+        "an unreadable result",
+        () =>
+          Promise.resolve({ state: "unknown" as const, detail: "expired." }),
+        "expired."
+      ],
+      [
+        "a failed read",
+        () => Promise.reject(new Error("gh exploded")),
+        "gh exploded"
+      ]
+    ])("passes %s through as nothing read", async (_case, read, detail) => {
+      const { recording, context: ctx } = context("GET", RESULT_QUERY);
+      await handleForcedDeleteResult(
+        ctx,
+        dependencies({
+          readDeleteLogin: async () => "fixture",
+          readForcedDeleteResult: read
+        })
+      );
+
+      expect(recording.status).toBe(200);
+      expect(JSON.parse(recording.body)).toEqual({
+        read: false,
+        skippedDeployments: [],
+        skippedListIncomplete: false,
+        detail
       });
     });
   });
@@ -2948,5 +2534,73 @@ describe("deployments routes (SU-06)", () => {
       ]);
       expect(recording.status).toBe(400);
     });
+  });
+});
+
+describe("POST /api/deploy/repair-aws-trust", () => {
+  it.each([
+    ["no body", ""],
+    ["text that is not JSON", "not json"],
+    ["no generation", "{}"],
+    ["a fractional generation", '{"generation":1.5}'],
+    ["a string generation", '{"generation":"4"}'],
+    ["a JSON array", "[4]"],
+    ["JSON null", "null"]
+  ])(
+    "answers 400 for a body with %s, without asking the repair service",
+    async (_label, body) => {
+      const calls: unknown[] = [];
+      const routes = createDeploymentsRoutes(
+        dependencies({
+          awsTrustRepair: {
+            repair: async (input) => {
+              calls.push(input);
+              return { status: 200, body: {} };
+            }
+          }
+        })
+      );
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/deploy/repair-aws-trust",
+        body
+      );
+
+      await routes["POST /api/deploy/repair-aws-trust"](ctx);
+
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body)).toEqual({
+        code: "repair-request-invalid",
+        error:
+          "Repair needs the deploy the panel shows, as an integer generation. Reload the page and try again."
+      });
+      expect(calls).toEqual([]);
+    }
+  );
+
+  it("drains the body and answers with the repair service's result", async () => {
+    const calls: unknown[] = [];
+    const routes = createDeploymentsRoutes(
+      dependencies({
+        awsTrustRepair: {
+          repair: async (input) => {
+            calls.push(input);
+            return { status: 409, body: { code: "aws-lock-busy" } };
+          }
+        }
+      })
+    );
+    const { context: ctx, recording } = context(
+      "POST",
+      "/api/deploy/repair-aws-trust",
+      '{"repo":"ignored/repo","generation":4}'
+    );
+
+    await routes["POST /api/deploy/repair-aws-trust"](ctx);
+
+    // Only the deploy the panel showed is read; the repository is ignored.
+    expect(calls).toEqual([{ instanceId: "panel-a", generation: 4 }]);
+    expect(recording.status).toBe(409);
+    expect(JSON.parse(recording.body)).toEqual({ code: "aws-lock-busy" });
   });
 });

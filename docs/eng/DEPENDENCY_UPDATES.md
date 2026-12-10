@@ -15,9 +15,10 @@ Dependabot is configured by [`.github/dependabot.yml`](../../.github/dependabot.
 
 | Failure                                                                                  | Section                                                     |
 |------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| Playwright reports that the installed version does not match the container               | [Playwright](#playwright)                                   |
 | `flow.css does not match the pinned @xyflow/react`                                       | [React Flow](#react-flow-xyflowreact)                       |
 | `React Flow no longer ships <hook>, which hosts may style`                               | [React Flow](#react-flow-xyflowreact)                       |
-| `The Headlamp fixture must use graph-react's @xyflow/react pin`                          | [React Flow](#react-flow-xyflowreact)                       |
+| `The Headlamp fixture must use react-graph's @xyflow/react pin`                          | [React Flow](#react-flow-xyflowreact)                       |
 | A `THIRD-PARTY-NOTICES.txt` marker is missing after a bundled dependency changes version | [Bundled third-party notices](#bundled-third-party-notices) |
 
 ## pnpm
@@ -30,23 +31,27 @@ After changing the pin, run these commands from the repository root:
 npm install --global "$(node -p "require('./package.json').packageManager")"
 pnpm --version
 pnpm install --frozen-lockfile
-pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install --frozen-lockfile --ignore-workspace
+pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install --frozen-lockfile
 ```
 
 The reported version must match the root declaration. Preserve the uploader's independent workspace and lockfile while invoking pnpm from the repository root with `--dir`. If the upgrade requires a lockfile migration, regenerate the affected lockfile with the declared pnpm version, review its changes, and confirm frozen installs succeed before running the repository checks. Do not update unrelated dependency versions just to upgrade the package manager.
 
+## Playwright
+
+The Playwright package version must match the browser image used by Chromium CI and canonical visual tests. When updating Playwright, update the image tag and verified multi-platform image-index digest in `.github/workflows/build.yml` and `packages/adapter-canvas/test/visual/Dockerfile`, then update `CANONICAL_VISUAL_IMAGE` in `scripts/canvas-visual.mjs`; `canvas-visual.test.mjs` verifies that the image versions match the lockfile. Run the Chromium and canonical visual checks after the image is updated. Do not regenerate visual baselines to resolve a browser/image version mismatch.
+
 ## React Flow (`@xyflow/react`)
 
-`@radius-project/graph-react` pins `@xyflow/react` to an exact version in `packages/graph-react/package.json`. That pin is the source of truth: the stylesheet generator, the packed-manifest check, and the notice test all read it, and a test fails until the Headlamp fixture matches it. Dependabot updates the pin for you; the manual work is regenerating the stylesheet, updating the Headlamp fixture, and reviewing what the new version changes:
+`@radius-project/react-graph` pins `@xyflow/react` to an exact version in `packages/react-graph/package.json`. That pin is the source of truth: the stylesheet generator, the packed-manifest check, and the notice test all read it, and a test fails until the Headlamp fixture matches it. Dependabot updates the pin for you; the manual work is regenerating the stylesheet, updating the Headlamp fixture, and reviewing what the new version changes:
 
-- **Vendored stylesheet.** `packages/graph-react/src/flow.css` is a scoped copy of React Flow's `dist/style.css`, stamped with the version it was generated from. It is checked into source and must be regenerated, and reviewed, whenever the pin changes.
-- **Public styling hooks.** Hosts may style `.radius-graph__edge .react-flow__edge-path`, `.react-flow__controls`, `.react-flow__controls-button`, `.react-flow__background`, and the `--xy-background-pattern-color` custom property. A test fails if the vendored stylesheet loses one of them; that change requires a graph-react major release. See [Styling contract](../../packages/graph-react/README.md#styling-contract) in the graph-react README for the full contract.
+- **Vendored stylesheet.** `packages/react-graph/src/flow.css` is a scoped copy of React Flow's `dist/style.css`, stamped with the version it was generated from. It is checked into source and must be regenerated, and reviewed, whenever the pin changes.
+- **Public styling hooks.** Hosts may style `.radius-graph__edge .react-flow__edge-path`, `.react-flow__controls`, `.react-flow__controls-button`, `.react-flow__background`, and the `--xy-background-pattern-color` custom property. A test fails if the vendored stylesheet loses one of them; that change requires a react-graph major release. See [Styling contract](../../packages/react-graph/README.md#styling-contract) in the react-graph README for the full contract.
 
 To unblock a Dependabot pull request that bumps `@xyflow/react`:
 
 1. Check out the Dependabot branch and run `pnpm install`.
-2. Run `node scripts/graph-vendor-styles.mjs` to regenerate `packages/graph-react/src/flow.css`.
-3. Set `@xyflow/react` to the new version in `scripts/fixtures/headlamp/package.json` and in `TOOL_VERSIONS` in `scripts/fixtures/headlamp/contracts.mjs`. Dependabot does not update this fixture, and the Headlamp qualification must run the React Flow version graph-react ships: it extracts graph-react into the fixture without installing graph-react's dependencies, so both use the fixture's copy.
+2. Run `node scripts/graph-vendor-styles.mjs` to regenerate `packages/react-graph/src/flow.css`.
+3. Set `@xyflow/react` to the new version in `scripts/fixtures/headlamp/package.json` and in `TOOL_VERSIONS` in `scripts/fixtures/headlamp/contracts.mjs`. Dependabot does not update this fixture, and the Headlamp qualification must run the React Flow version react-graph ships: it extracts react-graph into the fixture without installing react-graph's dependencies, so both use the fixture's copy.
 4. Review the `flow.css` diff alongside the React Flow release notes. Look for changes to the supported hooks above, node and handle markup, `Controls`, `Background`, and viewport behavior.
 5. Run `pnpm run coverage`, `pnpm run test:integration:libraries`, `pnpm run test:component`, and `pnpm run test:chromium`. If **Visual comparisons** then reports an intended rendering change, follow [Canvas visual baselines](../../CONTRIBUTING.md#canvas-visual-baselines).
 6. Run the **Headlamp Compatibility** workflow on the Dependabot branch. It is not a pull request check, so start it manually.
