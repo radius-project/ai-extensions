@@ -7,7 +7,8 @@
 #
 # When the cluster itself can't be read, this passes with a notice and leaves
 # the error to the EKS preflight, so the failure keeps that step's verify
-# classification. Run validate-aws-inputs first.
+# classification, unless require-cluster is "true". Run validate-aws-inputs
+# first.
 name: Radius - Check AWS subnets
 description: Check that the recipe subnets fit the EKS cluster's VPC and Availability Zones, without changing anything.
 
@@ -21,6 +22,12 @@ inputs:
   subnet-ids:
     description: Comma-separated subnet IDs (vars.RADIUS_SUBNET_IDS).
     required: true
+  require-cluster:
+    description: >-
+      Set to "true" to fail when the cluster can't be read, so the subnets are
+      always checked. Verify leaves it "false" so the EKS preflight reports it.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -31,4 +38,5 @@ runs:
         AWS_REGION: ${{ inputs.region }}
         AWS_EKS_CLUSTER_NAME: ${{ inputs.cluster-name }}
         RADIUS_SUBNET_IDS: ${{ inputs.subnet-ids }}
+        REQUIRE_CLUSTER: ${{ inputs.require-cluster }}
       run: bash "$GITHUB_ACTION_PATH/aws-subnet-check.sh"

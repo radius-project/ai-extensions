@@ -118,7 +118,8 @@ run() {
     env -i PATH="${TEST_ROOT}/bin:${PATH}" TEST_CALLS="${CALLS}" \
         TEST_FIXTURE="${TEST_ROOT}/fixture.json" SCENARIO="$1" \
         AWS_REGION=us-west-2 AWS_EKS_CLUSTER_NAME=radius-cluster \
-        RADIUS_SUBNET_IDS="$2" bash "${SCRIPT}" >"${OUTPUT}" 2>&1 || status=$?
+        RADIUS_SUBNET_IDS="$2" REQUIRE_CLUSTER="${REQUIRE_CLUSTER:-false}" \
+        bash "${SCRIPT}" >"${OUTPUT}" 2>&1 || status=$?
     echo "${status}"
 }
 
@@ -216,5 +217,20 @@ fi
 if grep -q ' ec2 ' "${CALLS}"; then
     fail "subnets were read without the cluster's VPC"
 fi
+
+# A deploy requires the check, so a cluster it can't read fails it rather than
+# letting an unchecked subnet set through.
+status="$(REQUIRE_CLUSTER=true run cluster-denied subnet-0a1,subnet-0b1)"
+[[ "${status}" == 1 ]] || fail "expected a required check to fail on an unreadable cluster"
+grep -q "^::error title=AWS request failed::\[AWS_API_ERROR\] \
+eks:DescribeCluster for 'radius-cluster' failed: " "${OUTPUT}" ||
+    fail "required check error message"
+if grep -q ' ec2 ' "${CALLS}"; then
+    fail "subnets were read without the cluster's VPC"
+fi
+status="$(REQUIRE_CLUSTER=true run ok subnet-0a1,subnet-0b1)"
+[[ "${status}" == 0 ]] || fail "expected a required check to pass with a readable cluster"
+status="$(REQUIRE_CLUSTER=yes run ok subnet-0a1,subnet-0b1)"
+[[ "${status}" == 2 ]] || fail "expected a bad REQUIRE_CLUSTER to stop the script"
 
 echo "aws-subnet-check tests passed"
