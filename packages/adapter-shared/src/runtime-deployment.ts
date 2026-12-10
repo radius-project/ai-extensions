@@ -23,6 +23,8 @@ import {
   createDeploymentRepairCoordinator,
   type DeploymentRepairDependencies
 } from "./deployment-repair.js";
+import type { DeploymentModelCheck } from "./deployment-model-check.js";
+import type { DeployPreparationStage } from "@radius-project/core/modeling";
 
 export type {
   DeploymentWorkspace,
@@ -62,6 +64,16 @@ export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
     DeploymentRepairDependencies,
     "sendRepair" | "sendNotice" | "redactDiagnostic" | "reportDiagnostic"
   >;
+  /** The last check before admission, on the resolved target and model. */
+  checkModel(target: Readonly<DeploymentTarget>): Promise<DeploymentModelCheck>;
+}
+
+/** Work a refused deploy needs before the same target can deploy. */
+export interface DeploymentPreparation {
+  target: Readonly<DeploymentTarget>;
+  // The modeling stages to run, in order.
+  stages: readonly DeployPreparationStage[];
+  attemptId?: string;
 }
 
 export type DeploymentStartResult =
@@ -71,7 +83,12 @@ export type DeploymentStartResult =
       repairAttempt?: number;
       repairAttemptCap?: number;
     }
-  | { ok: false; status: 400 | 409 | 503; error: string };
+  | {
+      ok: false;
+      status: 400 | 409 | 503;
+      error: string;
+      preparation?: DeploymentPreparation;
+    };
 
 function wait(milliseconds: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.resolve();
@@ -107,7 +124,8 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
     "normalizeAppFile",
     "resolveDeployment",
     "statusBlocksMutation",
-    "createExecution"
+    "createExecution",
+    "checkModel"
   ]);
   if (typeof ports.awsEnabled !== "boolean")
     throw new Error("createDeploymentRuntime requires awsEnabled.");
@@ -296,6 +314,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
           error:
             "The deployment context changed while checking its branch. Nothing was deployed."
         };
+      let selectionCurrent = () => true;
       if (
         context.modelSelection &&
         input.appFile === undefined &&
@@ -303,6 +322,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
         !input.attemptId
       ) {
         const selection = context.modelSelection;
+        selectionCurrent = () => selection.isCurrent();
         const current = () => admissionCurrent() && selection.isCurrent();
         if (!current())
           return {
@@ -347,6 +367,38 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
           };
         }
       }
+      let check: DeploymentModelCheck;
+      try {
+        check = await ports.checkModel(Object.freeze({ ...target }));
+      } catch (error) {
+        return {
+          ok: false,
+          status: 503,
+          error: ports.delivery.redactDiagnostic(
+            `Could not check the application model: ${error instanceof Error ? error.message : String(error)}. Nothing was deployed.`
+          )
+        };
+      }
+      if (!admissionCurrent() || !selectionCurrent())
+        return {
+          ok: false,
+          status: 409,
+          error:
+            "The deployment context changed while checking its model. Nothing was deployed."
+        };
+      if (check.kind === "refuse")
+        return { ok: false, status: check.status, error: check.error };
+      if (check.kind === "prepare")
+        return {
+          ok: false,
+          status: 409,
+          error: check.error,
+          preparation: {
+            target: Object.freeze({ ...target }),
+            stages: Object.freeze([...check.stages]),
+            ...(input.attemptId ? { attemptId: input.attemptId } : {})
+          }
+        };
       const { appFile: _selectedAppFile, ...repeatTarget } = target;
       const repeatAppFile =
         loop.repairLoop ?

@@ -59,6 +59,7 @@ function fixture(
     resolveDeployment,
     statusBlocksMutation: (status) => status === "deploying",
     createExecution,
+    checkModel: async () => ({ kind: "deploy" }),
     delivery: {
       sendRepair,
       sendNotice,
@@ -259,6 +260,122 @@ describe("panel-independent deployment runtime", () => {
       expect(repair.invocation.state.deployParams?.appFile).toBe(appFile);
       expect(repair.invocation.attemptId).toBe(first.invocation.attemptId);
       expect(resolve).toHaveBeenCalledTimes(appFile ? 0 : 1);
+    }
+  );
+
+  it("checks the final selected model before admission", async () => {
+    const checkModel = vi.fn<DeploymentRuntimePorts["checkModel"]>(
+      async () => ({ kind: "deploy" })
+    );
+    const h = fixture({ checkModel });
+    const workspace = { repo: target.repo, branch: "release" };
+    const result = await h.runtime.start(
+      { ...target, branch: "", appFile: undefined },
+      {
+        workspace,
+        modelSelection: {
+          resolve: async () => ".radius/app.bicep",
+          isCurrent: () => true
+        }
+      }
+    );
+    if (!result.ok) throw new Error(result.error);
+    expect(checkModel).toHaveBeenCalledExactlyOnceWith({
+      ...target,
+      branch: "release",
+      appFile: ".radius/app.bicep"
+    });
+    expect(Object.isFrozen(checkModel.mock.calls[0][0])).toBe(true);
+  });
+
+  it("returns a model refusal without reserving or starting work", async () => {
+    const error = "Could not read the model. Nothing was deployed.";
+    const h = fixture({
+      checkModel: async () => ({ kind: "refuse", status: 503, error })
+    });
+    expect(await h.runtime.start(target)).toEqual({
+      ok: false,
+      status: 503,
+      error
+    });
+    expect(h.createExecution).not.toHaveBeenCalled();
+    expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+    await expect(h.runtime.start(target)).resolves.toMatchObject({
+      status: 503
+    });
+  });
+
+  it("returns the preparation a model needs for the exact target and repair attempt", async () => {
+    let checks = 0;
+    const h = fixture(
+      {
+        checkModel: async () =>
+          ++checks === 1 ?
+            { kind: "deploy" }
+          : {
+              kind: "prepare",
+              stages: ["plan", "complete"],
+              error: "The model needs preparation. Nothing was deployed."
+            }
+      },
+      async ({ entry }) => {
+        entry.state.deployStatus = "failed";
+        entry.state.deployError = "Model failed";
+      }
+    );
+    const first = await h.runtime.start(target);
+    if (!first.ok) throw new Error(first.error);
+    await expect.poll(() => h.runtime.owner.hasActiveWork()).toBe(false);
+    const attemptId = first.invocation.attemptId;
+    const repair = await h.runtime.start({ attemptId });
+    expect(repair).toEqual({
+      ok: false,
+      status: 409,
+      error: "The model needs preparation. Nothing was deployed.",
+      preparation: { target, stages: ["plan", "complete"], attemptId }
+    });
+    expect(h.createExecution).toHaveBeenCalledOnce();
+    const current = h.runtime.owner.lookup({ attemptId });
+    if (current.kind !== "found") throw new Error("Repair attempt was lost.");
+    expect(current.invocation.generation).toBe(first.invocation.generation);
+  });
+
+  it.each(["throws", "context changes"] as const)(
+    "refuses admission when the model check %s",
+    async (failure) => {
+      let current = true;
+      const h = fixture({
+        checkModel: async () => {
+          if (failure === "throws") throw new Error("disk unavailable");
+          current = false;
+          return { kind: "deploy" };
+        }
+      });
+      const result = await h.runtime.start(
+        { ...target, appFile: undefined },
+        {
+          modelSelection: {
+            resolve: async () => ".radius/app.bicep",
+            isCurrent: () => current
+          }
+        }
+      );
+      expect(result).toEqual(
+        failure === "throws" ?
+          {
+            ok: false,
+            status: 503,
+            error:
+              "Could not check the application model: disk unavailable. Nothing was deployed."
+          }
+        : {
+            ok: false,
+            status: 409,
+            error:
+              "The deployment context changed while checking its model. Nothing was deployed."
+          }
+      );
+      expect(h.createExecution).not.toHaveBeenCalled();
     }
   );
 

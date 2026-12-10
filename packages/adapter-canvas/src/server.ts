@@ -229,6 +229,8 @@ import { createEnvironmentsRoutes } from "./server/routes/environments.js";
 import type { EnvironmentsDependencies } from "./server/routes/environments-types.js";
 import { createDeployRequestService } from "./server/services/deploy-request.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
+import { radiusModelingNodeCommand } from "./skill.js";
+import { deployPreparationPrompt } from "./deploy-tools.js";
 import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
 import {
@@ -2546,7 +2548,12 @@ export function createProductionCanvasServerRuntime(
     readDeploymentDefaults: deploymentViews.defaults,
     reportError: (error) =>
       console.error(redactGhCredentials(errorMessage(error))),
-    errorMessage
+    errorMessage,
+    queuePreparation: (preparation) =>
+      invokeSessionPrompt(
+        sessionPromptHandler,
+        deployPreparationPrompt(preparation, radiusModelingNodeCommand())
+      )
   });
 
   const abandonment = createDeploymentAbandonmentService({

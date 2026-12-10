@@ -3819,7 +3819,10 @@ function startDeploy(
       throw error;
     },
     errorMessage: (error) =>
-      error instanceof Error ? error.message : String(error)
+      error instanceof Error ? error.message : String(error),
+    queuePreparation: async () => {
+      throw new Error("Unexpected preparation prompt");
+    }
   });
 
   const routes = createTestRouteTable(

@@ -1,4 +1,7 @@
-// Compact bootstrap for the radius-app-bicep skill packaged with the Canvas.
+// Compact bootstrap for the radius-app-model skill packaged with the Canvas.
+// A graph needs only Stage 1, so the handoff names radius-app-model. The plugin
+// build copies the radius-app-bicep scripts into each modeling skill, so the
+// skill base holds the checker that the Canvas runs on a managed run.
 
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -12,15 +15,16 @@ import {
 } from "./node-executable.js";
 import { resolvePluginRoot } from "./plugin-root.js";
 
+const MODELING_SKILL = "radius-app-model";
 const REQUIRED_SKILL_FILES = [
   "SKILL.md",
   path.join("scripts", "validate-bicep.mjs"),
   path.join("scripts", "prepare-ghcr-bicep.mjs"),
   path.join("scripts", "bicep-security-rules.mjs"),
-  path.join("references", "source-code-references.md")
+  path.join("references", "example.bicep")
 ];
 const SKILL_INSTRUCTION =
-  "Continue with the loaded skill. If it is unavailable, read SKILL.md from skillBase. Substitute skillBase for <loaded-skill-base>. Substitute nodeCommand for <loaded-node>. Substitute skillVersion for <loaded-skill-version> only when skillVersion is present; otherwise leave <loaded-skill-version> unchanged so the skill omits the flag.";
+  "Continue with the loaded radius-app-model skill. If it is unavailable, read SKILL.md from skillBase. Use skillBase as <skill-dir>, and run the skill's scripts with nodeCommand in place of node.";
 // Returned instead of the handoff when the machine has no Node.js interpreter
 // the scripts can run. The run cannot start, and the only permitted next step
 // is to ask the user — never to download or install a runtime on their behalf.
@@ -38,7 +42,7 @@ export interface RadiusAppBicepSkillDependencies {
 }
 
 interface RadiusAppBicepHandoff {
-  skill: "radius-app-bicep";
+  skill: typeof MODELING_SKILL;
   repoPath: string;
   skillBase: string;
   skillVersion?: string;
@@ -48,7 +52,7 @@ interface RadiusAppBicepHandoff {
 }
 
 interface RadiusAppBicepNodeMissing {
-  skill: "radius-app-bicep";
+  skill: typeof MODELING_SKILL;
   repoPath: string;
   nodeCommand: null;
   // What was found and refused, so the report names the user's actual
@@ -88,10 +92,11 @@ function skillBaseCandidates(
 ): readonly string[] {
   const pluginRoot = resolvePluginRoot(moduleDir);
   return [
-    path.join(pluginRoot, "skills", "radius-app-bicep"),
+    path.join(pluginRoot, "skills", MODELING_SKILL),
     path.resolve(
       moduleDir,
-      "../../../extensions/radius/skills/radius-app-bicep"
+      "../../../extensions/radius/skills",
+      MODELING_SKILL
     ),
     path.join(
       homeDir,
@@ -100,7 +105,7 @@ function skillBaseCandidates(
       "radius-plugins",
       "radius",
       "skills",
-      "radius-app-bicep"
+      MODELING_SKILL
     )
   ];
 }
@@ -119,7 +124,7 @@ export function createRadiusAppBicepSkill(
     if (!nodeCommand) {
       const rejectedRuntimes = describeRejected(resolution);
       const missing: RadiusAppBicepNodeMissing = {
-        skill: "radius-app-bicep",
+        skill: MODELING_SKILL,
         repoPath: sanitizeRepoPath(repoPath),
         nodeCommand: null,
         ...(rejectedRuntimes ? { rejectedRuntimes } : {}),
@@ -135,7 +140,7 @@ export function createRadiusAppBicepSkill(
     if (!skillBase) {
       throw new Error(
         [
-          "Unable to locate a usable radius-app-bicep skill.",
+          `Unable to locate a usable ${MODELING_SKILL} skill.`,
           "Checked candidates:",
           ...candidates.map((candidate) => `- ${candidate}`),
           "Each candidate must include:",
@@ -147,7 +152,7 @@ export function createRadiusAppBicepSkill(
 
     const skillVersion = dependencies.generatorVersion().trim();
     const handoff: RadiusAppBicepHandoff = {
-      skill: "radius-app-bicep",
+      skill: MODELING_SKILL,
       repoPath: sanitizeRepoPath(repoPath),
       skillBase,
       ...(skillVersion ? { skillVersion } : {}),
@@ -169,4 +174,10 @@ const defaultRadiusAppBicepSkill = createRadiusAppBicepSkill({
 
 export function radiusAppBicepSkill(repoPath?: string, brief?: string): string {
   return defaultRadiusAppBicepSkill(repoPath, brief);
+}
+
+// The interpreter that a prompt naming the modeling skills tells the agent to
+// run their scripts with, or null when this machine has none.
+export function radiusModelingNodeCommand(): string | null {
+  return defaultNodeExecutable().executable;
 }

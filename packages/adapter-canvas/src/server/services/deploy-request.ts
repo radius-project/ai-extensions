@@ -1,5 +1,6 @@
 import type {
   DeploymentInvocation,
+  DeploymentPreparation,
   DeploymentRuntime
 } from "@radius-project/adapter-shared";
 import type {
@@ -10,6 +11,7 @@ import type { CanvasState } from "../../shared.js";
 import { assertDeployDependencies } from "./deploy-service-dependencies.js";
 import type { PlannedGraphRecoveryService } from "./deploy-planned-graph.js";
 import type { DeployModelSource } from "./deploy-model-source.js";
+import { preparationSkills } from "../../deploy-tools.js";
 
 export interface DeployRequestInstanceEntry {
   state: CanvasState;
@@ -35,6 +37,11 @@ export interface DeployRequestDependencies {
   ): void;
   errorMessage(error: unknown): string;
   reportError(error: unknown): void;
+  // Queues one prompt in the Copilot session that runs the stages and then
+  // deploys. Not retried: an unconfirmed send may still have been delivered.
+  queuePreparation(
+    preparation: DeploymentPreparation
+  ): Promise<{ status: number; error?: string }>;
 }
 
 export interface DeployRequestResult {
@@ -63,7 +70,8 @@ export function createDeployRequestService(
     "attach",
     "errorMessage",
     "reportError",
-    "readModelForSelection"
+    "readModelForSelection",
+    "queuePreparation"
   ]);
   if (typeof dependencies.runtime?.start !== "function")
     throw new Error("createDeployRequestService requires runtime.");
@@ -194,6 +202,20 @@ export function createDeployRequestService(
               state.plannedResources || []
             : []
         });
+        if (!result.ok && result.preparation) {
+          const queued = await dependencies.queuePreparation(
+            result.preparation
+          );
+          return {
+            status: result.status,
+            body: {
+              error:
+                queued.status < 400 ?
+                  `${result.error} Copilot is running ${preparationSkills(result.preparation)} in the chat and will deploy when they pass.`
+                : `${result.error} Radius could not ask Copilot to run ${preparationSkills(result.preparation)}: ${queued.error ?? "the session did not accept the prompt"}`
+            }
+          };
+        }
         if (!result.ok)
           return { status: result.status, body: { error: result.error } };
         // Closing/resetting the panel during admission cannot cancel admitted work.

@@ -10,6 +10,8 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { createHash } from "node:crypto";
+import { normalizeAppBicep } from "@radius-project/core";
 import {
   DEPLOY_STATUS_FILES,
   DEPLOY_RAD_COMMANDS_STEP,
@@ -104,6 +106,21 @@ function fixture(
         return {};
       }
       stdout = "";
+    } else if (endpoint.includes("/contents/.radius/app.origin.json?")) {
+      const record = options.models?.[".radius/app.origin.json"];
+      if (record === undefined) {
+        callback(
+          Object.assign(new Error("HTTP 404"), { code: 1 }),
+          "",
+          "gh: Not Found (HTTP 404)"
+        );
+        return {};
+      }
+      stdout = JSON.stringify({
+        content: Buffer.from(record).toString("base64"),
+        encoding: "base64",
+        size: Buffer.byteLength(record)
+      });
     } else if (
       endpoint === "/repos/owner/app/git/ref/heads/topic" ||
       endpoint === "/repos/owner/app/git/ref/heads/main"
@@ -923,6 +940,49 @@ describe("shared production deployment composition", () => {
     ).toBe(false);
     expect(h.sendRepair).not.toHaveBeenCalled();
     expect(h.sendNotice).not.toHaveBeenCalled();
+  });
+
+  it("checks a stage model on the branch before any workflow command", async () => {
+    const model =
+      "resource app 'Radius.Core/applications@2025-08-01-preview' = {\n name: 'modeled-app'\n}";
+    const h = fixture({
+      dispatch: "success",
+      models: {
+        ".radius/app.bicep": model,
+        ".radius/app.origin.json": JSON.stringify({
+          generatedAt: "2026-12-01T00:00:00Z",
+          sourceCommit: "a".repeat(40),
+          appBicepHash: `sha256:${createHash("sha256").update(normalizeAppBicep(model), "utf8").digest("hex")}`,
+          stage: "model"
+        })
+      }
+    });
+    expect(
+      await h.runtime.start({
+        repo: "owner/app",
+        branch: "topic",
+        environment: "dev",
+        appFile: ".radius/app.bicep"
+      })
+    ).toMatchObject({
+      ok: false,
+      status: 409,
+      error:
+        "The model on branch `topic` of owner/app needs radius-app-plan and radius-app-complete for azure before it can deploy. Nothing was deployed.",
+      preparation: { stages: ["plan", "complete"] }
+    });
+    expect(
+      h.calls
+        .map((args) => args[1])
+        .filter((endpoint) => endpoint?.includes("/contents/.radius/"))
+    ).toEqual([
+      "/repos/owner/app/contents/.radius/app.origin.json?ref=topic",
+      "/repos/owner/app/contents/.radius/app.bicep?ref=topic"
+    ]);
+    expect(
+      h.calls.some((args) => args[0] === "workflow" || args[0] === "secret")
+    ).toBe(false);
+    expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
   });
 
   it("constructs without commands or a Canvas dependency and validates host ports", async () => {

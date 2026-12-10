@@ -1,15 +1,26 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChildProcess, execFileSync, execFile } from "node:child_process";
+import {
+  ChildProcess,
+  execFileSync,
+  execFile,
+  spawnSync
+} from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createWorkflowObservationScope } from "@radius-project/adapter-shared";
+import {
+  createDeploymentModelCheck,
+  createWorkflowObservationScope
+} from "@radius-project/adapter-shared";
+import { hashAppBicep } from "../../../src/app-bicep-hash.js";
+import { setSessionPromptHandler } from "../../../src/server.js";
 import type {
   DeployMonitorRequest,
   WorkflowObservationScope,
   buildGraphViaRad
 } from "@radius-project/adapter-shared";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
+import { createDeploymentTools } from "../../../src/runtime/deployment-tools.js";
 import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
 import { createTestDeploymentRuntime } from "../../support/server/deployment-runtime.js";
 import { createDeferred } from "../../support/browser/fakes.js";
@@ -699,5 +710,349 @@ describe("shared deployment runtime through production Canvas HTTP", () => {
       status: "in_progress",
       attempt: { id: admitted.invocation.attemptId }
     });
+  });
+});
+
+describe("Deploy on a stage-recorded model through production Canvas HTTP", () => {
+  const MODEL =
+    "resource app 'Radius.Core/applications@2025-08-01-preview' = {\n  name: 'widgets'\n}\n";
+  const record = (fields: Record<string, unknown>, model = MODEL) =>
+    JSON.stringify({
+      generatedAt: "2026-12-01T00:00:00Z",
+      sourceCommit: "a".repeat(40),
+      radiusVersion: "0.60",
+      appBicepHash: hashAppBicep(model),
+      ...fields
+    });
+
+  // `remote` is the branch on GitHub. With `git`, the workspace is a git
+  // checkout of branch `feature` that pushes to a real bare repository, which
+  // then backs the branch on GitHub in place of `remote`.
+  function preparation(options: {
+    remote?: { origin?: string; model?: string };
+    local?: { origin?: string; model?: string };
+    awsEnabled?: boolean;
+    prompt?: () => Promise<unknown>;
+    git?: boolean;
+  }) {
+    const root = mkdtempSync(join(tmpdir(), "radius-prepare-http-"));
+    const workspace = join(root, "workspace");
+    const origin = join(root, "origin.git");
+    mkdirSync(join(workspace, ".radius"), { recursive: true });
+    const write = (path: string, text: string) =>
+      writeFileSync(join(workspace, path), text);
+    if (options.local?.model) write(".radius/app.bicep", options.local.model);
+    if (options.local?.origin)
+      write(".radius/app.origin.json", options.local.origin);
+    // No user or system git configuration applies, so signing and hooks on
+    // this machine cannot change the result.
+    const gitEnv = {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: join(root, "gitconfig"),
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_TERMINAL_PROMPT: "0"
+    };
+    const runGit = (cwd: string, args: readonly string[]) =>
+      spawnSync("git", args, { cwd, env: gitEnv, encoding: "utf8" });
+    const git = (cwd: string, ...args: string[]) => {
+      const result = runGit(cwd, args);
+      if (result.status !== 0)
+        throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
+      return result.stdout.trim();
+    };
+    if (options.git) {
+      writeFileSync(
+        join(root, "gitconfig"),
+        "[user]\n\tname = Radius Fixture\n\temail = radius-fixture@example.invalid\n[commit]\n\tgpgSign = false\n"
+      );
+      git(
+        root,
+        "init",
+        "--quiet",
+        "--bare",
+        "--initial-branch=feature",
+        origin
+      );
+      git(workspace, "init", "--quiet", "--initial-branch=feature");
+      git(workspace, "remote", "add", "origin", origin);
+      write("README.md", "widgets\n");
+      git(workspace, "add", "--", ".");
+      git(workspace, "commit", "--quiet", "-m", "app");
+      git(workspace, "push", "--quiet", "-u", "origin", "feature");
+    }
+    const remote = (path: string) => {
+      if (!options.git)
+        return path === ".radius/app.origin.json" ?
+            options.remote?.origin
+          : options.remote?.model;
+      const shown = runGit(root, [
+        "--git-dir",
+        origin,
+        "show",
+        `feature:${path}`
+      ]);
+      return shown.status === 0 ? shown.stdout : undefined;
+    };
+    const readRepositoryFile = vi.fn(
+      async (repo: string, path: string, ref: string) => {
+        expect([repo, ref]).toEqual(["acme/widgets", "feature"]);
+        const content = remote(path);
+        return content === undefined ?
+            { content: null, error: "Not Found", status: 404 }
+          : { content, error: null, status: 200 };
+      }
+    );
+    const prompts: { prompt: string; displayPrompt: string }[] = [];
+    setSessionPromptHandler(async (prompt) => {
+      if (typeof prompt === "string") throw new Error("Expected a message.");
+      prompts.push(prompt);
+      await options.prompt?.();
+    });
+    const finished = createDeferred<void>();
+    const monitored = vi.fn();
+    const deployment = createTestDeploymentRuntime({
+      awsEnabled: options.awsEnabled ?? false,
+      resolveDeployment: async () => null,
+      checkModel: createDeploymentModelCheck({
+        readRepositoryFile,
+        redactDiagnostic: redactCredentials
+      }),
+      createExecution: () => ({
+        observation: createWorkflowObservationScope(() => {
+          throw new Error("Unexpected artifact read");
+        }),
+        monitor: {
+          async run(input) {
+            monitored(input);
+            await finished.promise;
+            input.entry.state.deployStatus = "success";
+          }
+        }
+      })
+    });
+    // The Deploy button's model selection reads the branch on GitHub.
+    const server = createTestCanvasServerRuntime({
+      executionOwner: createEnvironmentExecutionOwner(),
+      deploymentRuntime: deployment,
+      awsEnabled: options.awsEnabled ?? false,
+      cliExec: (_command, args, _options, callback) => {
+        const path = args
+          .find((arg) => arg.startsWith("/repos/acme/widgets/contents/"))
+          ?.match(/contents\/(.+)\?ref=feature$/)?.[1];
+        if (!path) throw new Error(`Unexpected command ${args.join(" ")}`);
+        const content = remote(path);
+        callback(
+          content === undefined ? new Error("Not Found") : null,
+          content === undefined ? "" : (
+            JSON.stringify({
+              content: Buffer.from(content).toString("base64"),
+              encoding: "base64",
+              size: Buffer.byteLength(content)
+            })
+          ),
+          content === undefined ? "gh: Not Found (HTTP 404)" : ""
+        );
+        return new ChildProcess();
+      }
+    });
+    cleanups.push(async () => {
+      setSessionPromptHandler(null);
+      finished.resolve();
+      await deployment.owner.shutdown(1000);
+      await Promise.all(
+        [...server.servers.keys()].map((id) => server.stopServer(id, true))
+      );
+      rmSync(root, { recursive: true, force: true });
+    });
+    return {
+      deployment,
+      monitored,
+      prompts,
+      write,
+      git: (...args: string[]) => git(workspace, ...args),
+      remoteFiles: () =>
+        git(
+          root,
+          "--git-dir",
+          origin,
+          "ls-tree",
+          "-r",
+          "--name-only",
+          "feature"
+        )
+          .split("\n")
+          .filter(Boolean),
+      // radius_deploy, as the agent calls it from the session's workspace.
+      tools: createDeploymentTools({
+        runtime: deployment,
+        workspace: async () => ({
+          repo: "acme/widgets",
+          branch: "feature",
+          workspacePath: workspace
+        }),
+        readModel: async () => {
+          throw new Error("The prompt names the model, so none is selected.");
+        }
+      }),
+      async panel() {
+        const entry = await server.getOrCreateServer("panel", "planned");
+        Object.assign(entry.state, {
+          contextRepo: "acme/widgets",
+          workspaceRepo: "acme/widgets",
+          workspaceBranch: "feature",
+          workspacePath: workspace
+        });
+        return entry;
+      }
+    };
+  }
+
+  // The Deploy button's request body.
+  const click = {
+    targetRepo: "acme/widgets",
+    branch: "feature",
+    environment: "production",
+    provider: "azure"
+  };
+
+  it("queues one prompt for a Stage 1 model, and its commands push the completed model that radius_deploy then deploys once", async () => {
+    const h = preparation({ git: true });
+    h.write(".radius/app.bicep", MODEL);
+    h.write(".radius/app.origin.json", record({ stage: "model" }));
+    h.git("add", "--", ".radius");
+    h.git("commit", "--quiet", "-m", "Add Radius application model");
+    h.git("push", "--quiet", "origin", "feature");
+    // The user's own work, which the commit must leave as it is.
+    h.write("README.md", "edited\n");
+    const entry = await h.panel();
+
+    const response = await post(entry, "/api/deploy", click);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "The model on branch `feature` of acme/widgets needs radius-app-plan and radius-app-complete for azure before it can deploy. Nothing was deployed. Copilot is running radius-app-plan, then radius-app-complete in the chat and will deploy when they pass."
+    });
+    expect(h.prompts).toHaveLength(1);
+    const [{ prompt, displayPrompt }] = h.prompts;
+    expect(displayPrompt).toBe(
+      "Preparing the Radius model on branch `feature` for environment `production`, then deploying it."
+    );
+    expect(h.monitored).not.toHaveBeenCalled();
+    expect(entry.state.deployAttempt).toBeUndefined();
+
+    // What a passing radius-app-complete check publishes.
+    const completed = `${MODEL}// completed\n`;
+    h.write(".radius/app.bicep", completed);
+    h.write(
+      ".radius/app.origin.json",
+      record({ stage: "complete", provider: "azure" }, completed)
+    );
+    expect(h.git("branch", "--show-current")).toBe("feature");
+    for (const [, command] of prompt.matchAll(/^ {4}git (.+)$/gm))
+      h.git(
+        ...[...command.matchAll(/"([^"]*)"|\S+/g)].map(
+          (word) => word[1] ?? word[0]
+        )
+      );
+    expect(h.remoteFiles()).toEqual([
+      ".radius/app.bicep",
+      ".radius/app.origin.json",
+      "README.md"
+    ]);
+    expect(h.git("status", "--porcelain")).toBe("M README.md");
+
+    const deploy = prompt.match(
+      /Call radius_deploy once with (\{.*?\})\./
+    )?.[1];
+    if (!deploy) throw new Error("The prompt names no radius_deploy call.");
+    expect(await h.tools.start(JSON.parse(deploy))).toMatch(
+      /^Deploy of acme\/widgets \(branch feature\) to environment "production" started\./
+    );
+    await vi.waitFor(() => expect(h.monitored).toHaveBeenCalledOnce());
+    const admitted = h.deployment.owner.lookup();
+    if (admitted.kind !== "found") throw new Error("Nothing was admitted.");
+    expect(admitted.invocation.target).toEqual({
+      repo: "acme/widgets",
+      branch: "feature",
+      environment: "production",
+      provider: "azure",
+      appFile: ".radius/app.bicep"
+    });
+    expect(h.prompts).toHaveLength(1);
+  });
+
+  it("names only radius-app-complete for AWS", async () => {
+    const files = { model: MODEL, origin: record({ stage: "model" }) };
+    const h = preparation({ awsEnabled: true, remote: files });
+    const entry = await h.panel();
+    const response = await post(entry, "/api/deploy", {
+      ...click,
+      provider: "aws"
+    });
+    expect(response.status).toBe(409);
+    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts[0].prompt).toContain(
+      "each with `--provider aws`: radius-app-complete."
+    );
+    expect(h.prompts[0].prompt).not.toContain("radius-app-plan");
+    expect(h.monitored).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a radius-app-bicep model", { model: MODEL, origin: record({}) }],
+    [
+      "a hand-edited stage model",
+      {
+        model: `${MODEL}// edited\n`,
+        origin: record({ stage: "model" })
+      }
+    ],
+    [
+      "a model completed for the environment's provider",
+      { model: MODEL, origin: record({ stage: "complete", provider: "azure" }) }
+    ]
+  ])("deploys %s as before", async (_name, files) => {
+    const h = preparation({ remote: files });
+    const entry = await h.panel();
+    const response = await post(entry, "/api/deploy", click);
+    expect(response.status, await response.clone().text()).toBe(200);
+    await vi.waitFor(() => expect(h.monitored).toHaveBeenCalledOnce());
+    expect(h.prompts).toEqual([]);
+  });
+
+  it("deploys the branch's radius-app-bicep model when the workspace has a new Stage 1 model", async () => {
+    const regenerated = `${MODEL}// regenerated\n`;
+    const h = preparation({
+      remote: { model: MODEL, origin: record({}) },
+      local: {
+        model: regenerated,
+        origin: record({ stage: "model" }, regenerated)
+      }
+    });
+    const entry = await h.panel();
+    const response = await post(entry, "/api/deploy", click);
+    expect(response.status, await response.clone().text()).toBe(200);
+    await vi.waitFor(() => expect(h.monitored).toHaveBeenCalledOnce());
+    expect(h.prompts).toEqual([]);
+  });
+
+  it("reports a prompt that the session did not accept, without retrying or deploying", async () => {
+    const files = { model: MODEL, origin: record({ stage: "model" }) };
+    const h = preparation({
+      remote: files,
+      prompt: async () => {
+        throw new Error("session closed");
+      }
+    });
+    const entry = await h.panel();
+    const response = await post(entry, "/api/deploy", click);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: expect.stringMatching(
+        /Nothing was deployed\. Radius could not ask Copilot to run radius-app-plan, then radius-app-complete: The Copilot session could not run this command\.$/
+      )
+    });
+    expect(h.prompts).toHaveLength(1);
+    expect(h.monitored).not.toHaveBeenCalled();
   });
 });

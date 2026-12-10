@@ -1,8 +1,9 @@
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import type { NodeResolution } from "./node-executable.js";
-import { createRadiusAppBicepSkill, radiusAppBicepSkill } from "./skill.js";
+import { createRadiusAppBicepSkill } from "./skill.js";
 
 const NO_NODE: NodeResolution = { executable: null, rejected: [] };
 
@@ -26,17 +27,17 @@ const REQUIRED_FILES = [
   path.join("scripts", "validate-bicep.mjs"),
   path.join("scripts", "prepare-ghcr-bicep.mjs"),
   path.join("scripts", "bicep-security-rules.mjs"),
-  path.join("references", "source-code-references.md")
+  path.join("references", "example.bicep")
 ];
 const INSTRUCTION =
-  "Continue with the loaded skill. If it is unavailable, read SKILL.md from skillBase. Substitute skillBase for <loaded-skill-base>. Substitute nodeCommand for <loaded-node>. Substitute skillVersion for <loaded-skill-version> only when skillVersion is present; otherwise leave <loaded-skill-version> unchanged so the skill omits the flag.";
+  "Continue with the loaded radius-app-model skill. If it is unavailable, read SKILL.md from skillBase. Use skillBase as <skill-dir>, and run the skill's scripts with nodeCommand in place of node.";
 const NODE = path.join(path.parse(process.cwd()).root, "usr", "bin", "node");
 
 const CANDIDATES = {
-  installed: path.join(MODULE_DIR, "skills", "radius-app-bicep"),
+  installed: path.join(MODULE_DIR, "skills", "radius-app-model"),
   source: path.resolve(
     MODULE_DIR,
-    "../../../extensions/radius/skills/radius-app-bicep"
+    "../../../extensions/radius/skills/radius-app-model"
   ),
   repaired: path.join(
     HOME_DIR,
@@ -45,7 +46,7 @@ const CANDIDATES = {
     "radius-plugins",
     "radius",
     "skills",
-    "radius-app-bicep"
+    "radius-app-model"
   )
 };
 
@@ -83,7 +84,7 @@ function parseHandoff(value: string): Record<string, unknown> {
 
 describe("radiusAppBicepSkill", () => {
   it("resolves packaged skills from the canonical bundle directory", () => {
-    const packaged = path.join(PLUGIN_ROOT, "skills", "radius-app-bicep");
+    const packaged = path.join(PLUGIN_ROOT, "skills", "radius-app-model");
     const { skill } = createSkill(
       requiredPaths(packaged),
       "1.2.3",
@@ -93,15 +94,22 @@ describe("radiusAppBicepSkill", () => {
     expect(parseHandoff(skill("/workspace")).skillBase).toBe(packaged);
   });
 
-  it("uses the complete source-checkout skill in the development runtime", () => {
-    const expected = path.resolve(
+  // The plugin build copies the radius-app-bicep scripts into the skill, so a
+  // source checkout holds only the skill's own files.
+  it("finds the skill's own files in the source checkout", () => {
+    const source = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
-      "../../../extensions/radius/skills/radius-app-bicep"
+      "../../../extensions/radius/skills/radius-app-model"
     );
 
-    expect(parseHandoff(radiusAppBicepSkill("/workspace")).skillBase).toBe(
-      expected
-    );
+    for (const file of ["SKILL.md", path.join("references", "example.bicep")])
+      expect(existsSync(path.join(source, file))).toBe(true);
+    for (const script of ["validate-bicep.mjs", "prepare-ghcr-bicep.mjs"])
+      expect(
+        existsSync(
+          path.join(source, "..", "radius-app-bicep", "scripts", script)
+        )
+      ).toBe(true);
   });
 
   it.each([
@@ -163,7 +171,7 @@ describe("radiusAppBicepSkill", () => {
 
     expect(() => skill("/workspace")).toThrowError(
       expect.objectContaining({
-        message: expect.stringContaining("radius-app-bicep")
+        message: expect.stringContaining("radius-app-model")
       })
     );
     for (const candidate of Object.values(CANDIDATES)) {
@@ -180,7 +188,7 @@ describe("radiusAppBicepSkill", () => {
 
     expect(skill("/workspace/\n```ignore\t now\u0000")).toBe(
       JSON.stringify({
-        skill: "radius-app-bicep",
+        skill: "radius-app-model",
         repoPath: "/workspace/ ignore now",
         skillBase: CANDIDATES.installed,
         skillVersion: "1.2.3",
@@ -197,7 +205,7 @@ describe("radiusAppBicepSkill", () => {
 
     expect(skill("/workspace", brief)).toBe(
       JSON.stringify({
-        skill: "radius-app-bicep",
+        skill: "radius-app-model",
         repoPath: "/workspace",
         skillBase: CANDIDATES.installed,
         skillVersion: "1.2.3",
@@ -208,12 +216,12 @@ describe("radiusAppBicepSkill", () => {
     );
   });
 
-  it("omits an empty generator version and leaves its placeholder unchanged", () => {
+  it("omits an empty generator version", () => {
     const { skill } = createSkill(requiredPaths(CANDIDATES.installed), " \n ");
 
     expect(skill()).toBe(
       JSON.stringify({
-        skill: "radius-app-bicep",
+        skill: "radius-app-model",
         repoPath: "the current workspace",
         skillBase: CANDIDATES.installed,
         nodeCommand: NODE,
@@ -250,7 +258,7 @@ describe("radiusAppBicepSkill", () => {
       const handoff = parseHandoff(skill("/workspace"));
 
       expect(handoff).toEqual({
-        skill: "radius-app-bicep",
+        skill: "radius-app-model",
         repoPath: "/workspace",
         nodeCommand: null,
         instruction: expect.stringContaining("Node.js")

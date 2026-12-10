@@ -47,7 +47,7 @@ These tools share deployment ownership, monitoring and repair coordination with 
 
 Use them like this:
 
-1. Call `radius_deploy` with `repo`, `environment` and, when needed, `branch`, `provider` and `appFile`. Omitted fields use the runtime's unambiguous prior deployment or trusted workspace. A missing branch is looked up on GitHub; a failed lookup returns guidance, not a guess. The provider defaults to `azure` when no prior value applies; AWS must be enabled in the extension.
+1. Call `radius_deploy` with `repo`, `environment` and, when needed, `branch`, `provider` and `appFile`. Omitted fields use the runtime's unambiguous prior deployment or trusted workspace. A missing branch is looked up on GitHub; a failed lookup returns guidance, not a guess. The provider defaults to `azure` when no prior value applies; AWS must be enabled in the extension. If the model on the branch still needs `radius-app-plan` or `radius-app-complete` for the deploy's provider, `radius_deploy` deploys nothing and names them. Run them in order with `--provider <provider>`, commit and push `.radius/`, then call `radius_deploy` once more with the same arguments. If it refuses again, stop and tell the user.
 2. Poll `radius_deploy_status` with the returned `observationId` until `status` is `success` or `failed`; do not assume the outcome from the start response.
 3. On failure, classify before acting (see [When a deploy fails](#when-a-deploy-fails)).
 

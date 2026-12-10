@@ -1107,6 +1107,11 @@ export function defaultFakeCliScenario(): FakeCliScenario {
         ]
       },
       appBicep404,
+      // The deploy model check reads the branch's origin record first. The
+      // branch has none, so its model deploys as before.
+      missingGhContent(
+        `/repos/${REPOSITORY}/contents/.radius/app.origin.json?ref=${WORKTREE_BRANCH}`
+      ),
       ...[WORKTREE_BRANCH, inspectionRevision].map((ref) => ({
         tool: "gh",
         args: [

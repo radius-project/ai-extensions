@@ -49,6 +49,7 @@ import { createWorkflowObservationScope } from "./workflow-observation-scope.js"
 import { createDeployDispatchService } from "./deployment-dispatch.js";
 import { createDeployMonitorService } from "./deployment-monitor.js";
 import { createDeployOutcomeService } from "./deployment-outcome.js";
+import { createDeploymentModelCheck } from "./deployment-model-check.js";
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 
 export interface ProductionDeploymentPorts {
@@ -165,6 +166,12 @@ export function createProductionDeploymentRuntime(
     },
     resolveDeployment: lookup.resolveEnvDeployment,
     statusBlocksMutation: deploymentStatusBlocksMutation,
+    // The workflow deploys the branch as it is on GitHub, so the model check
+    // reads the branch.
+    checkModel: createDeploymentModelCheck({
+      readRepositoryFile: repository.readFileResult,
+      redactDiagnostic: ports.redactDiagnostic
+    }),
     delivery: {
       ...ports.delivery,
       redactDiagnostic: ports.redactDiagnostic,

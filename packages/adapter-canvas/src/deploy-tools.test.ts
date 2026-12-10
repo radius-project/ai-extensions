@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   summarizeDeployStatus,
   describeDeployStarted,
+  deployPreparationPrompt,
   DEPLOY_LOG_TAIL_DEFAULT,
   DEPLOY_LOG_TAIL_MAX
 } from "./deploy-tools.js";
@@ -155,5 +156,58 @@ describe("describeDeployStarted", () => {
     });
     expect(out).toContain("automatic repair attempt 5 of 5");
     expect(out).toMatch(/last one/);
+  });
+});
+
+describe("deployPreparationPrompt", () => {
+  const target = {
+    repo: "acme/widgets",
+    branch: "feature",
+    environment: "dev",
+    provider: "azure",
+    appFile: ".radius/app.bicep"
+  };
+
+  it("runs the stages, commits and pushes .radius/, and deploys once", () => {
+    const { prompt, displayPrompt } = deployPreparationPrompt(
+      { target, stages: ["plan", "complete"] },
+      "/opt/node/bin/node"
+    );
+    expect(prompt).toContain(
+      "\n2. Run these skills on `.radius/app.bicep` in order, each with `--provider azure`: radius-app-plan, then radius-app-complete."
+    );
+    expect(prompt).toContain('Run each skill script with "/opt/node/bin/node"');
+    expect(prompt).toContain(
+      "\n1. In this session's workspace, run `git branch --show-current`. If it does not print `feature`, tell the user that the workspace is on another branch, and stop."
+    );
+    expect(prompt).toContain(
+      '    git add -- .radius\n    git commit -m "Add Radius application model" -- .radius\n    git push -u origin feature'
+    );
+    expect(prompt).toMatch(
+      /\n4\. Call radius_deploy once with \{"repo":"acme\/widgets","branch":"feature","environment":"dev","provider":"azure","appFile":"\.radius\/app\.bicep"\}\./
+    );
+    expect(displayPrompt).toBe(
+      "Preparing the Radius model on branch `feature` for environment `dev`, then deploying it."
+    );
+  });
+
+  it("tells the agent to stop rather than install Node.js when none was found", () => {
+    expect(
+      deployPreparationPrompt(
+        { target: { ...target, provider: "aws" }, stages: ["complete"] },
+        null
+      ).prompt
+    ).toContain(
+      "Radius could not find a Node.js runtime for the skill scripts. Stop and ask the user how to run Node.js; never install it."
+    );
+  });
+
+  it("refuses a branch that Radius cannot push", () => {
+    expect(() =>
+      deployPreparationPrompt(
+        { target: { ...target, branch: "bad..branch" }, stages: ["complete"] },
+        "node"
+      )
+    ).toThrow("safely push");
   });
 });

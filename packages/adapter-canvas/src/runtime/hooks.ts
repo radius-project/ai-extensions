@@ -45,8 +45,8 @@ interface DeployRepairDetails {
 }
 
 // Shared instruction lines for the three modeling handoff prompts below. The
-// radius-app-bicep skill owns the full authoring workflow (namespaces, types,
-// structure, and writing the file to the working tree), so these hooks only
+// radius-app-model skill owns the Stage 1 workflow (types, structure, and
+// writing the file to the working tree), so these hooks only
 // point the agent at that skill and state the graph's data source. They never
 // restate the skill's steps, so they cannot drift from it or short-circuit it
 // (for example, stopping before the model is written).
@@ -58,17 +58,17 @@ interface DeployRepairDetails {
 // the extension was reconnecting (#1243).
 function skillHandoffInstruction(skillHandoff: string): string {
   return [
-    "Author the application model with the radius-app-bicep skill, and follow that skill through to the end; it writes and stages .radius/app.bicep in the working tree.",
+    "Author the application model with the radius-app-model skill, and follow that skill through to the end; it writes and stages .radius/app.bicep in the working tree.",
     "Load the skill, or read SKILL.md from skillBase; no other tool is needed to start it. Use this handoff from the Canvas:",
     skillHandoff
   ].join("\n");
 }
 const RECIPE_PACK_NOTE =
-  "Recipes are supplied by recipe packs, not by inline per-type recipes fabricated in app.bicep or in the graph. When no built-in type fits, the radius-app-bicep skill generates a custom resource type together with a recipe pack for it; follow the skill rather than inventing a singleton recipe here.";
+  "Recipes are supplied by recipe packs, not by inline per-type recipes fabricated in app.bicep or in the graph. When no built-in type fits, the radius-app-model skill defines a custom resource type and the radius-app-plan skill adds its Recipe; follow those skills rather than inventing a singleton recipe here.";
 // Canvas supplies no Environment contract; the user's request can still name
-// a target whose Recipe and registration checks must remain in force (#962).
+// a target whose checks must remain in force (#962). Stage 1 needs none.
 const ENVIRONMENT_INDEPENDENT_NOTE =
-  "This Canvas handoff supplies no deployment Environment contract. If the user names a target Environment or supplies its contract, follow the skill's named-Environment checks for Recipe behavior and registration; do not bypass them. Only when no Environment is named and no contract is supplied, model against the managed-default Azure Recipe profile that the radius-app-bicep skill resolves, and leave registration checks to deployment readiness. Azure Recipe evidence does not establish AWS Recipe behavior. In that no-target case, missing Environment-registration evidence is not a permanent modeling failure.";
+  "This Canvas handoff supplies no deployment Environment contract. If the user names a target Environment or supplies its contract, do not treat it as absent: keep it for the radius-app-plan and radius-app-complete stages and do not bypass any check that applies to it. Only when no Environment is named and no contract is supplied, model without one: the radius-app-model stage is platform-neutral and leaves Recipe and registration checks to the later stages and deployment readiness. Azure Recipe evidence does not establish AWS Recipe behavior. In that no-target case, missing Environment-registration evidence is not a permanent modeling failure.";
 
 // Turns a branches array (which may contain undefined/empty entries meaning
 // "the default branch for the current state") into a human-readable phrase
@@ -182,7 +182,7 @@ function failureReportInstruction(
     : `instanceId \`${instanceId}\`, repo \`${repo}\`, attemptToken \`${attemptToken}\`, the actionable failure summary, and branch set to each branch it could not model (${branches
         .map((branch) => `\`${branch}\``)
         .join(", ")}) — one call per branch`;
-  return `If the radius-app-bicep skill classifies this attempt as a permanent failure and leaves the application definition missing or blank, call radius_report_modeling_failure with ${callArguments}. Do not report transient failures, cancellations, or a run that wrote a nonblank model.`;
+  return `If the radius-app-model skill classifies this attempt as a permanent failure and leaves the application definition missing or blank, call radius_report_modeling_failure with ${callArguments}. Do not report transient failures, cancellations, or a run that wrote a nonblank model.`;
 }
 
 // Prompt sent to the agent when a Radius graph canvas is opened but no
@@ -280,7 +280,7 @@ export function appModelRefreshPrompt(
     status.freshness.reason,
     "",
     `Refresh it. ${skillHandoffInstruction(skillHandoff)}`,
-    "Regenerate from the current source rather than editing the existing file, and tell the user the graph they are looking at predates the refresh so they know to reopen it.",
+    "Bring the model up to date with the current source, starting from the existing model as the skill describes, and tell the user the graph they are looking at predates the refresh so they know to reopen it.",
     "The model is on the current workspace branch, so writing the working tree is enough. Do not commit or push it as part of the refresh.",
     "",
     RECIPE_PACK_NOTE,
@@ -370,7 +370,7 @@ export function appModelStaleNotice(
 }
 
 // Log line for a modeling handoff the Canvas could not build, for example
-// because the radius-app-bicep skill files are missing. Nothing is sent to the
+// because the radius-app-model skill files are missing. Nothing is sent to the
 // agent in that case, so this is the only place the user sees the reason.
 export function appModelSkillHandoffFailureNotice(detail: string): string {
   return `Radius could not start application modeling. ${detail}`;

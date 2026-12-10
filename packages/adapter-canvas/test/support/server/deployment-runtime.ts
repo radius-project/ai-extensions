@@ -30,6 +30,7 @@ export function createTestDeploymentRuntime(
     normalizeAppFile: normalizeDeploymentAppFile,
     statusBlocksMutation: deploymentStatusBlocksMutation,
     createExecution: unexpected,
+    checkModel: async () => ({ kind: "deploy" }),
     delivery: {
       redactDiagnostic: redactCredentials,
       reportDiagnostic: unexpected

@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createWorkflowObservationScope,
-  type DeploymentRuntime
+  type DeploymentPreparation,
+  type DeploymentRuntime,
+  type DeploymentRuntimePorts
 } from "@radius-project/adapter-shared";
 import { createTestDeploymentRuntime } from "../../../test/support/server/deployment-runtime.js";
 import { createDeferred } from "../../../test/support/browser/fakes.js";
@@ -18,10 +20,14 @@ afterEach(async () => {
   );
 });
 
-function harness(state: CanvasState = {}) {
+function harness(
+  state: CanvasState = {},
+  checkModel?: DeploymentRuntimePorts["checkModel"]
+) {
   const finished = createDeferred<void>();
   const checked = vi.fn(async () => null);
   const runtime = createTestDeploymentRuntime({
+    ...(checkModel ? { checkModel } : {}),
     resolveDeployment: checked,
     resolveDefaultBranch: async () => "default-feature",
     createExecution: () => ({
@@ -58,7 +64,12 @@ function harness(state: CanvasState = {}) {
     attach,
     reportError: vi.fn(),
     errorMessage: (error: unknown) =>
-      error instanceof Error ? error.message : String(error)
+      error instanceof Error ? error.message : String(error),
+    queuePreparation: vi.fn(
+      async (
+        _preparation: DeploymentPreparation
+      ): Promise<{ status: number; error?: string }> => ({ status: 200 })
+    )
   };
   return {
     runtime,
@@ -156,12 +167,69 @@ describe("deployment HTTP request adapter", () => {
     h.finished.resolve();
   });
 
+  describe("a model that needs the later modeling stages", () => {
+    const error =
+      "The model on branch `feature` of acme/widgets needs radius-app-plan and radius-app-complete for azure before it can deploy. Nothing was deployed.";
+    const prepare: DeploymentRuntimePorts["checkModel"] = async () => ({
+      kind: "prepare",
+      stages: ["plan", "complete"],
+      error
+    });
+
+    it("queues one prompt for the exact target and refuses the deploy", async () => {
+      const h = harness({}, prepare);
+      expect(
+        await h.service.deploy({
+          instanceId: "panel",
+          body: body({ provider: "azure" })
+        })
+      ).toEqual({
+        status: 409,
+        body: {
+          error: `${error} Copilot is running radius-app-plan, then radius-app-complete in the chat and will deploy when they pass.`
+        }
+      });
+      expect(h.dependencies.queuePreparation).toHaveBeenCalledOnce();
+      expect(h.dependencies.queuePreparation.mock.calls[0][0]).toEqual({
+        target: {
+          repo: "acme/widgets",
+          branch: "feature",
+          environment: "production",
+          provider: "azure",
+          appFile: ".radius/app.bicep"
+        },
+        stages: ["plan", "complete"]
+      });
+      expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+      expect(h.attach).not.toHaveBeenCalled();
+    });
+
+    it("reports a prompt that the session did not accept, once", async () => {
+      const h = harness({}, prepare);
+      h.dependencies.queuePreparation.mockResolvedValue({
+        status: 503,
+        error: "Could not reach the Copilot session to run this command."
+      });
+      expect(
+        await h.service.deploy({ instanceId: "panel", body: body() })
+      ).toEqual({
+        status: 409,
+        body: {
+          error: `${error} Radius could not ask Copilot to run radius-app-plan, then radius-app-complete: Could not reach the Copilot session to run this command.`
+        }
+      });
+      expect(h.dependencies.queuePreparation).toHaveBeenCalledOnce();
+      expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+    });
+  });
+
   it.each([
     "readInstanceEntry",
     "attach",
     "errorMessage",
     "reportError",
-    "readModelForSelection"
+    "readModelForSelection",
+    "queuePreparation"
   ] as const)("requires the %s binding", (key) => {
     const h = harness();
     Object.defineProperty(h.dependencies, key, { value: undefined });

@@ -31,6 +31,7 @@ export function createFakeDeploymentRuntime(
     createExecution: () => {
       throw new Error("Deployment execution was not scripted.");
     },
+    checkModel: async () => ({ kind: "deploy" }),
     delivery: {
       redactDiagnostic: (value) => value,
       reportDiagnostic: (message) => {

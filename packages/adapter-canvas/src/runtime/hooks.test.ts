@@ -464,7 +464,7 @@ describe("modeling Environment context", () => {
         "If the user names a target Environment or supplies its contract"
       );
       expect(text).toContain(
-        "follow the skill's named-Environment checks for Recipe behavior and registration; do not bypass them."
+        "do not treat it as absent: keep it for the radius-app-plan and radius-app-complete stages and do not bypass any check that applies to it."
       );
       expect(text).toContain(
         "Only when no Environment is named and no contract is supplied"

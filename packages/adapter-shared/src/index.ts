@@ -108,6 +108,7 @@ export * from "./deployment-owner.js";
 export {
   createDeploymentRuntime,
   type DeploymentRuntime,
+  type DeploymentPreparation,
   type DeploymentRuntimePorts,
   type DeploymentStartResult,
   type DeploymentStartContext,
@@ -115,6 +116,7 @@ export {
   type DeploymentWorkspace
 } from "./runtime-deployment.js";
 export * from "./deployment-repair.js";
+export * from "./deployment-model-check.js";
 export * from "./production-deployment.js";
 export * from "./graph-source-bindings.js";
 export * from "./graph-artifacts.js";

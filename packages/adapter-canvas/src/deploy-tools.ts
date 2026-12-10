@@ -1,6 +1,8 @@
 // Pure helpers behind the radius_deploy / radius_deploy_status tools, kept out of
 // extension.ts so they can be tested without the SDK or a live canvas server.
 
+import type { DeploymentPreparation } from "@radius-project/adapter-shared";
+import { buildRemediation } from "@radius-project/core/remediations";
 import {
   fenceDeployDiagnostic,
   DEPLOY_DIAGNOSTIC_NOTE
@@ -92,5 +94,57 @@ export function summarizeDeployStatus(
     ...(diagnostic ?
       { diagnosticNote: DEPLOY_DIAGNOSTIC_NOTE, diagnostic }
     : {})
+  };
+}
+
+const STAGE_SKILL = {
+  plan: "radius-app-plan",
+  complete: "radius-app-complete"
+} as const;
+
+export function preparationSkills(preparation: DeploymentPreparation): string {
+  return preparation.stages.map((stage) => STAGE_SKILL[stage]).join(", then ");
+}
+
+// The prompt that the Deploy button queues when the model on the branch needs
+// the later modeling stages. Its last step is the only deploy it may start.
+// Throws when the branch is not one that Radius can push.
+export function deployPreparationPrompt(
+  preparation: DeploymentPreparation,
+  nodeCommand: string | null
+): { prompt: string; displayPrompt: string } {
+  const { repo, branch, environment, provider, appFile } = preparation.target;
+  const push = buildRemediation("git-push-branch", {
+    branch,
+    currentBranch: branch,
+    paths: ".radius"
+  });
+  if (!push.ok) throw new Error(push.reason);
+  const deploy = JSON.stringify({
+    repo,
+    branch,
+    environment,
+    provider,
+    appFile,
+    ...(preparation.attemptId ? { attemptId: preparation.attemptId } : {})
+  });
+  const steps = [
+    `In this session's workspace, run \`git branch --show-current\`. If it does not print \`${branch}\`, tell the user that the workspace is on another branch, and stop.`,
+    `Run these skills on \`${appFile}\` in order, each with \`--provider ${provider}\`: ${preparationSkills(preparation)}. ` +
+      (nodeCommand ?
+        `Run each skill script with ${JSON.stringify(nodeCommand)} in place of \`node\`; quote it, and in PowerShell start the command with \`&\`. Never install Node.js.`
+      : "Radius could not find a Node.js runtime for the skill scripts. Stop and ask the user how to run Node.js; never install it.") +
+      " If a stage fails or stops, tell the user which stage stopped and why, and do not deploy.",
+    `Commit the model and push the branch:\n\n${push.remediation.displayCommand
+      .split("\n")
+      .map((line) => `    ${line}`)
+      .join(
+        "\n"
+      )}\n\n   If the repository requires a \`Signed-off-by\` line or signed commits, add \`--signoff\` or \`-S\` to \`git commit\`. If a command fails or the push is rejected, tell the user and do not deploy.`,
+    `Call radius_deploy once with ${deploy}. If it refuses, tell the user why. Do not run the stages or call radius_deploy again.`
+  ];
+  return {
+    prompt: `The user clicked Deploy in the Radius canvas for branch \`${branch}\` of ${repo} and environment \`${environment}\`. The application model needs ${preparationSkills(preparation)} before it can deploy, and nothing was deployed. Do these steps once:\n\n${steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}`,
+    displayPrompt: `Preparing the Radius model on branch \`${branch}\` for environment \`${environment}\`, then deploying it.`
   };
 }
