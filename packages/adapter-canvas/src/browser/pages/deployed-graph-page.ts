@@ -5,7 +5,7 @@ import { createGraphProgress } from "../graph/progress.js";
 import {
   githubRepositoryUrl,
   parseGraphResources
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import { createEnvironmentConfirmDialog } from "../environment/confirm-dialog.js";
 import { deletionInventoryResources } from "../deletion-inventory.js";
 import {

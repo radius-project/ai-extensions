@@ -421,8 +421,8 @@ function browserEntrySource(spec: BrowserEntrySpec): string {
   if (spec.name !== "graph") {
     return `${installer}\ninstall(globalThis);\n`;
   }
-  return `import { mountRadiusGraph } from "@radius-project/graph-react";
-import "@radius-project/graph-react/styles.css";
+  return `import { mountRadiusGraph } from "@radius-project/react-graph";
+import "@radius-project/react-graph/styles.css";
 ${installer}
 install(globalThis, mountRadiusGraph);
 `;
@@ -454,6 +454,8 @@ export function compileBrowserEntrySpec(
       treeShaking: true,
       sourcemap: false,
       metafile: true,
+      // Canvas ships React 19; only React 18 library hosts need the compiler shim.
+      alias: { "react-compiler-runtime": "react/compiler-runtime" },
       define:
         spec.name === "graph" ?
           {

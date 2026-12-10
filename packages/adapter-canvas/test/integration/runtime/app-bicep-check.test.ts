@@ -20,7 +20,7 @@ import {
 import {
   githubSourceReferenceUrl,
   srcPathFromRef
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 
 const root = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),

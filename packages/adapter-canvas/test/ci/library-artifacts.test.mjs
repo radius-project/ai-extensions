@@ -23,7 +23,7 @@ import {
 
 function manifest() {
   return {
-    name: "@radius-project/graph-react",
+    name: "@radius-project/react-graph",
     version: "0.1.0",
     private: false,
     publishConfig: {
@@ -33,7 +33,7 @@ function manifest() {
     repository: {
       type: "git",
       url: "git+https://github.com/radius-project/ai-extensions.git",
-      directory: "packages/graph-react"
+      directory: "packages/react-graph"
     },
     license: "Apache-2.0",
     type: "module",
@@ -140,7 +140,7 @@ describe("packed library contracts", () => {
   });
 
   it.each([["^12.11.6"], ["12.x"], ["latest"], [undefined]])(
-    "requires graph-react to pin @xyflow/react exactly, not %s",
+    "requires react-graph to pin @xyflow/react exactly, not %s",
     (version) => {
       expect(() =>
         pinnedFlowVersion({ dependencies: { "@xyflow/react": version } })
@@ -148,7 +148,7 @@ describe("packed library contracts", () => {
     }
   );
 
-  it("reads the exact @xyflow/react pin from a graph-react manifest", () => {
+  it("reads the exact @xyflow/react pin from a react-graph manifest", () => {
     expect(
       pinnedFlowVersion({ dependencies: { "@xyflow/react": "12.12.0" } })
     ).toBe("12.12.0");
@@ -168,7 +168,7 @@ describe("packed library contracts", () => {
     (hook) => {
       expect(
         hasFlowHook(readFileSync(scopedFlowStylesPath, "utf8"), hook),
-        `React Flow no longer ships ${hook}, which hosts may style. Removing it is a graph-react major release; see docs/eng/DEPENDENCY_UPDATES.md.`
+        `React Flow no longer ships ${hook}, which hosts may style. Removing it is a react-graph major release; see docs/eng/DEPENDENCY_UPDATES.md.`
       ).toBe(true);
     }
   );
@@ -246,7 +246,7 @@ describe("packed library contracts", () => {
     async (entry) => {
       const result = await build({
         absWorkingDir: fileURLToPath(
-          new URL("../../../graph-react/", import.meta.url)
+          new URL("../../../react-graph/", import.meta.url)
         ),
         entryPoints: [`src/${entry}`],
         outfile: `dist/${entry}`,
@@ -401,7 +401,7 @@ describe("packed library contracts", () => {
     const value = manifest();
     value.dependencies["@xyflow/react"] = "0.0.0";
     expect(() => validateLibraryManifest(value, value.name, "0.1.0")).toThrow(
-      /exact @xyflow\/react pinned in packages\/graph-react\/package\.json; see .*docs\/eng\/DEPENDENCY_UPDATES\.md/
+      /exact @xyflow\/react pinned in packages\/react-graph\/package\.json; see .*docs\/eng\/DEPENDENCY_UPDATES\.md/
     );
   });
 
@@ -562,13 +562,13 @@ describe("packed library contracts", () => {
         "dist/index.js": { imports: [{ path: "react", external: true }] }
       }
     };
-    expect(() => validateBuildBoundary(build, "graph-react")).not.toThrow();
+    expect(() => validateBuildBoundary(build, "react-graph")).not.toThrow();
     expect(() => validateBuildBoundary(build, "core")).toThrow("react");
   });
 
   it("bundles the layout engine instead of deferring conditional requires to consumers", () => {
     for (const dependency of ["dagre", "graphlib", "lodash"]) {
-      expect(libraryExternalImports("graph-react")).not.toContain(dependency);
+      expect(libraryExternalImports("react-graph")).not.toContain(dependency);
     }
     expect(libraryExternalImports("core")).toEqual([]);
     expect(() => libraryExternalImports("other")).toThrow();
@@ -582,7 +582,7 @@ describe("packed library contracts", () => {
     "tracks bundled layout licenses without admitting them to core: %s",
     (root) => {
       const metafile = { inputs: { [`${root}/index.js`]: {} }, outputs: {} };
-      expect([...validateBuildBoundary(metafile, "graph-react")]).toEqual([
+      expect([...validateBuildBoundary(metafile, "react-graph")]).toEqual([
         root.replaceAll("\\", "/")
       ]);
       expect(() => validateBuildBoundary(metafile, "core")).toThrow();
@@ -623,7 +623,7 @@ describe("packed library contracts", () => {
             "dist/index.js": { imports: [{ path, external: true }] }
           }
         },
-        "graph-react"
+        "react-graph"
       )
     ).toThrow(path);
   });
@@ -641,7 +641,7 @@ describe("packed library contracts", () => {
             inputs: { [input]: {} },
             outputs: {}
           },
-          "graph-react"
+          "react-graph"
         )
       ).toThrow();
     }

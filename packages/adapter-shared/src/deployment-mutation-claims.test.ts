@@ -272,8 +272,14 @@ it("retains partial cleanup, rejects stale owners, and archives completed cleanu
       resumed.complete();
       expect(first.readAzureDelete(target)).toBeNull();
       expect(first.reserveAzureDelete(reservation)).toEqual({
-        kind: "already-completed"
+        kind: "operation-id-consumed"
       });
+      expect(
+        first.reserveAzureDelete({
+          ...reservation,
+          workflowRevision: "b".repeat(40)
+        })
+      ).toEqual({ kind: "operation-id-consumed" });
       expect(first.resumeAzureDelete(reservation)).toEqual({ kind: "missing" });
       const other = acquired(
         first.reserveAzureDelete({
@@ -349,6 +355,161 @@ it("does not treat unknown journal versions or unavailable storage as an empty r
     expect(() => first.readAzureDelete(target)).toThrow("claim is invalid");
   } finally {
     db.close();
+  }
+});
+
+const sendRejection = {
+  kind: "send-rejected",
+  correlationId: possibleSend.correlationId,
+  evidenceDigest: "d".repeat(64)
+} as const;
+const nonexecution = {
+  kind: "not-executed",
+  runId: receipt.runId,
+  attempt: receipt.attempt,
+  evidenceDigest: "e".repeat(64)
+} as const;
+
+it.each([sendRejection, nonexecution])(
+  "archives $kind and releases the durable claim atomically",
+  (disposition) => {
+    const { directory, first, second } = fixture();
+    const initial = acquired(first.reserveAzureDelete(reservation));
+    const events =
+      disposition.kind === "send-rejected" ?
+        [possibleSend]
+      : [possibleSend, receipt];
+    events.forEach((event) => initial.record(event));
+    if (disposition.kind === "not-executed") initial.close();
+    const owner =
+      disposition.kind === "send-rejected" ?
+        initial
+      : acquired(second.resumeAzureDelete(reservation));
+    try {
+      const file = readdirSync(directory).find((entry) =>
+        entry.endsWith(".sqlite")
+      );
+      if (!file) throw new Error("Missing database");
+      const db = new DatabaseSync(join(directory, file));
+      try {
+        db.exec(`CREATE TRIGGER fail_delete BEFORE DELETE ON deployment_claims
+          BEGIN SELECT RAISE(ABORT, 'delete failed'); END;`);
+        expect(() => owner.settleNonexecution(disposition)).toThrow(
+          "delete failed"
+        );
+        expect(second.readAzureDelete(target)?.events).toEqual(events);
+        expect(second.acquireTransient(target)).toBeNull();
+        expect(
+          db.prepare("SELECT journal FROM azure_delete_completion").get()
+        ).toBeUndefined();
+        db.exec("DROP TRIGGER fail_delete");
+        owner.settleNonexecution(disposition);
+        expect(second.readAzureDelete(target)).toBeNull();
+        expect(second.reserveAzureDelete(reservation)).toEqual({
+          kind: "operation-id-consumed"
+        });
+        expect(
+          second.reserveAzureDelete({
+            ...reservation,
+            workflowRevision: "b".repeat(40)
+          })
+        ).toEqual({ kind: "operation-id-consumed" });
+        expect(second.resumeAzureDelete(reservation)).toEqual({
+          kind: "missing"
+        });
+        const audit = db
+          .prepare("SELECT journal FROM azure_delete_completion")
+          .get()?.journal;
+        expect(typeof audit === "string" && JSON.parse(audit)).toEqual({
+          kind: "azure-environment-delete",
+          version: 1,
+          reservation,
+          events,
+          disposition
+        });
+      } finally {
+        db.close();
+      }
+    } finally {
+      owner.close();
+    }
+  }
+);
+
+it("reports active claim conflicts before checking a consumed operation ID", () => {
+  const { first, second } = fixture();
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  try {
+    owner.record(possibleSend);
+    owner.settleNonexecution(sendRejection);
+  } finally {
+    owner.close();
+  }
+
+  const replacement = { ...reservation, operationId: "replacement" };
+  acquired(first.reserveAzureDelete(replacement)).close();
+  expect(second.reserveAzureDelete(reservation)).toEqual({
+    kind: "reservation-mismatch"
+  });
+  const resumed = acquired(first.resumeAzureDelete(replacement));
+  try {
+    resumed.discardUnsent();
+  } finally {
+    resumed.close();
+  }
+
+  const prepared = first.prepareDelete(target);
+  if (!prepared) throw new Error("Missing application owner");
+  try {
+    const claim = prepared.recordSend(intent);
+    expect(second.reserveAzureDelete(reservation)).toEqual({
+      kind: "application-delete"
+    });
+    first.releaseRejected(claim);
+  } finally {
+    prepared.close();
+  }
+  expect(second.reserveAzureDelete(reservation)).toEqual({
+    kind: "operation-id-consumed"
+  });
+});
+
+it("keeps exclusion when evidence is missing, mismatched, or submitted by a stale writer", () => {
+  const { first, second } = fixture();
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  try {
+    expect(() => owner.settleNonexecution(sendRejection)).toThrow("matching");
+    owner.record(possibleSend);
+    expect(() =>
+      owner.settleNonexecution({ ...sendRejection, evidenceDigest: "" })
+    ).toThrow("matching");
+    expect(() =>
+      owner.settleNonexecution({ ...sendRejection, correlationId: "other" })
+    ).toThrow("matching");
+    expect(() => owner.settleNonexecution(nonexecution)).toThrow("matching");
+  } finally {
+    owner.close();
+  }
+  const resumed = acquired(second.resumeAzureDelete(reservation));
+  try {
+    expect(() => owner.settleNonexecution(sendRejection)).toThrow(
+      "no longer owns"
+    );
+    expect(() => resumed.settleNonexecution(sendRejection)).toThrow("matching");
+    resumed.record(receipt);
+    expect(() =>
+      resumed.settleNonexecution({ ...nonexecution, runId: 43 })
+    ).toThrow("matching");
+    expect(() =>
+      Reflect.apply(resumed.settleNonexecution, resumed, [
+        { ...nonexecution, attempt: 2 }
+      ])
+    ).toThrow("matching");
+    resumed.record(stateSaved);
+    expect(() => resumed.settleNonexecution(nonexecution)).toThrow("matching");
+    expect(first.acquireTransient(target)).toBeNull();
+  } finally {
+    resumed.close();
   }
 });
 

@@ -1,12 +1,12 @@
 import { createElement } from "react";
-import { RadiusGraph, mountRadiusGraph } from "@radius-project/graph-react";
-import type { GraphStyle, RadiusGraphProps } from "@radius-project/graph-react";
+import { RadiusGraph, mountRadiusGraph } from "@radius-project/react-graph";
+import type { GraphStyle, RadiusGraphProps } from "@radius-project/react-graph";
 
 import {
   RADIUS_BRAND_MARK,
   radiusBrandMarkSvg
-} from "@radius-project/graph-react/brand";
-import type { RadiusBrandMark } from "@radius-project/graph-react/brand";
+} from "@radius-project/react-graph/brand";
+import type { RadiusBrandMark } from "@radius-project/react-graph/brand";
 import {
   graphContextKey,
   normalizeLiveGraph
@@ -54,7 +54,7 @@ void [
 // @ts-expect-error Internal core APIs are intentionally not public exports.
 import "@radius-project/core/modeling";
 // @ts-expect-error Presentation helpers are workspace-only, not a packed export.
-import "@radius-project/graph-react/presentation";
+import "@radius-project/react-graph/presentation";
 
 // The published mark is a readonly contract, so one host cannot mutate the
 // shared definition out from under another.
