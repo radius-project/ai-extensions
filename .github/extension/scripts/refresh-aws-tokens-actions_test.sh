@@ -84,6 +84,7 @@ extract_step run-rad-commands "Run rad commands"
 extract_step delete-resource "Delete Radius resource"
 mkdir -p "${EXT}/actions/deploy-progress" "${EXT}/scripts" "${TEST_ROOT}/bin"
 cp "${ACTIONS_DIR}/deploy-progress/progress.sh" "${EXT}/actions/deploy-progress/"
+cp "${ACTIONS_DIR}/run-rad-commands/allowed-commands.sh" "${EXT}/actions/run-rad-commands/"
 # The fake parameter loader records the app file it reads, so the default
 # deploy's calls show whether it stopped at the refresh. With WAIT_FOR_WATCHER
 # set, it first waits for the watcher, so the order of the calls is fixed.

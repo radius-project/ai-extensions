@@ -230,16 +230,11 @@ runs:
         }
         trap cleanup EXIT
 
-        # Allowed-command set. Each command's leading verb must be in this list, so
-        # commands that do not fit the ephemeral, per-run model — managing or
-        # upgrading a control plane, switching workspaces, or changing install state —
-        # cannot run. Validation happens before any command runs, so a disallowed
-        # command fails fast (exit 2) without deploying anything.
-        ALLOWED_VERBS="deploy app resource env recipe group credential resource-type version bicep"
-        is_allowed() {
-          local verb="${1%% *}"
-          case " $ALLOWED_VERBS " in *" $verb "*) return 0 ;; *) return 1 ;; esac
-        }
+        # Allowed-command set (is_allowed). Validation happens before any command
+        # runs, so a disallowed command fails fast (exit 2) without deploying
+        # anything. The AWS deploy preflight checks the same set.
+        # shellcheck source=allowed-commands.sh
+        source "$GITHUB_ACTION_PATH/allowed-commands.sh"
 
         # Record one command's result into the combined artifact. Keeps live console
         # output via tee while capturing it for the artifact.
