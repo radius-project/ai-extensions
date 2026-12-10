@@ -227,6 +227,114 @@ describe(".github/extension release assets", () => {
     }
   });
 
+  // The chart generates a new AWS fingerprint key unless the Secret exists
+  // before `rad install`, and the restored fingerprints can only be checked
+  // after `rad startup`, so the order of these steps is the fix.
+  it("restores the AWS fingerprint key before Radius installs and saves it before a deploy", () => {
+    const readAction = (name) =>
+      parseYaml(
+        readFileSync(
+          join(EXTENSION_ROOT, "actions", name, "action.yml"),
+          "utf8"
+        )
+      );
+    const stepNames = (steps) => steps.map((step) => step.name);
+    const setup = readAction("setup-control-plane");
+    const setupSteps = stepNames(setup.runs.steps);
+    const restoreKey = setup.runs.steps.find(
+      (step) => step.name === "Restore the AWS fingerprint key"
+    );
+    expect(setup.inputs["aws-fingerprint-key"]).toMatchObject({
+      required: false,
+      default: "false"
+    });
+    expect(restoreKey).toMatchObject({
+      if: "${{ inputs.aws-fingerprint-key == 'true' }}",
+      run: 'bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" restore'
+    });
+    expect(setupSteps.indexOf("Install oras")).toBeLessThan(
+      setupSteps.indexOf(restoreKey.name)
+    );
+    expect(setupSteps.indexOf(restoreKey.name)).toBeLessThan(
+      setupSteps.indexOf("Install Radius on control plane")
+    );
+
+    const restoreState = readAction("restore-state");
+    const restoreSteps = stepNames(restoreState.runs.steps);
+    const saveKey = restoreState.runs.steps.find(
+      (step) => step.name === "Check and save the AWS fingerprint key"
+    );
+    expect(restoreState.inputs["aws-fingerprint-key"]).toMatchObject({
+      required: false,
+      default: "false"
+    });
+    expect(saveKey).toMatchObject({
+      if: "${{ inputs.aws-fingerprint-key == 'true' }}",
+      run: 'bash "${GITHUB_ACTION_PATH}/../../scripts/aws-fingerprint-key.sh" save'
+    });
+    expect(
+      restoreSteps.indexOf("Restore Radius state (rad startup)")
+    ).toBeLessThan(restoreSteps.indexOf(saveKey.name));
+
+    const workflows = readdirSync(EXTENSION_ROOT).filter((file) =>
+      /\.ya?ml$/u.test(file)
+    );
+    const callers = workflows.flatMap((file) => {
+      const workflow = parseYaml(
+        readFileSync(join(EXTENSION_ROOT, file), "utf8")
+      );
+      return Object.values(workflow.jobs ?? {}).flatMap((job) => {
+        const steps = job.steps ?? [];
+        const index = (action) =>
+          steps.findIndex((step) =>
+            step.uses?.startsWith(`${INTERNAL_PREFIX}${action}@`)
+          );
+        const setupIndex = index("setup-control-plane");
+        if (setupIndex < 0) return [];
+        return [
+          {
+            file,
+            loginIndex: steps.findIndex((step) =>
+              step.uses?.startsWith("docker/login-action@")
+            ),
+            setupIndex,
+            saveIndex: index("restore-state"),
+            // The first step that can create or update cloud resources.
+            deployIndex: steps.findIndex(
+              (step) =>
+                /\brad deploy\b/u.test(step.run ?? "") ||
+                /\/actions\/(?:run-rad-commands|attach-recipe-pack|apply-custom-recipe-packs)@/u.test(
+                  step.uses ?? ""
+                )
+            ),
+            restoreKey: steps[setupIndex].with?.["aws-fingerprint-key"],
+            saveKey:
+              steps[index("restore-state")]?.with?.["aws-fingerprint-key"]
+          }
+        ];
+      });
+    });
+
+    expect(callers).toHaveLength(6);
+    for (const caller of callers) {
+      const aws = caller.file.includes("aws");
+      // Only the AWS deploy sends write-only values. A delete must not need
+      // the key, so a broken saved key can't block deleting the applications
+      // whose fingerprints it made.
+      const deploy = caller.file === "run-rad-commands-aws.yml";
+      expect(caller.restoreKey, caller.file).toBe(deploy ? "true" : undefined);
+      expect(caller.saveKey, caller.file).toBe(deploy ? "true" : undefined);
+      if (deploy) {
+        expect(caller.setupIndex).toBeLessThan(caller.saveIndex);
+        expect(caller.deployIndex).toBeGreaterThan(caller.saveIndex);
+      }
+      if (aws) {
+        expect(caller.loginIndex, caller.file).toBeGreaterThanOrEqual(0);
+        expect(caller.loginIndex, caller.file).toBeLessThan(caller.setupIndex);
+      }
+    }
+  });
+
   // A `workflow_dispatch` boolean input is a real boolean in the `inputs`
   // context, but older runners and `github.event.inputs` carry the string
   // "true"/"false" (actions/runner#1483). Comparing only to 'true' turns a real

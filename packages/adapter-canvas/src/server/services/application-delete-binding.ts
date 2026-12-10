@@ -17,8 +17,13 @@ import {
   generateDeleteWorkflow
 } from "../../infra.js";
 import type { DeploymentsDependencies } from "../routes/deployments.js";
-import { probeDeleteConflict } from "./delete-conflict.js";
 import {
+  probeDeleteConflict,
+  readForcedDeleteResult,
+  type DeleteConflictDependencies
+} from "./delete-conflict.js";
+import {
+  assertDeleteApplicationRun,
   assertOriginalFailedDeleteRun,
   createSelectedDeleteGitHub,
   createSelectedDeleteRecoveryGitHub,
@@ -115,6 +120,48 @@ export function createApplicationDeleteBinding(
       );
       return { ...target, host: "github.com", repositoryId: id };
     };
+    // Reads one delete run's artifacts after `assertRun` confirms which run
+    // they come from, within the deletion runtime's read budget.
+    const readRunArtifacts = async <T>(
+      assertRun: typeof assertDeleteApplicationRun,
+      use: (
+        artifacts: Pick<
+          DeleteConflictDependencies,
+          "listArtifacts" | "downloadArtifact"
+        >
+      ) => Promise<T>
+    ): Promise<T> => {
+      const scope = createWorkflowObservationScope(
+        reads.createDeployStatusReader
+      );
+      const stopListening = deps.onExecutionShutdown(() => scope.stop());
+      try {
+        const read = scope.observe(
+          executor,
+          WORKFLOW_READ_LIMITS.deleteConflictMs
+        );
+        return await use({
+          async listArtifacts(repo, runId) {
+            await assertRun(
+              repo,
+              runId,
+              createSelectedDeleteGitHub(executor).read
+            );
+            return reads.listWorkflowArtifacts(
+              repo,
+              runId,
+              undefined,
+              read.context
+            );
+          },
+          downloadArtifact: (repo, artifact) =>
+            reads.downloadWorkflowArtifact(repo, artifact, read.context)
+        });
+      } finally {
+        stopListening();
+        scope.stop();
+      }
+    };
     const { recovery } = deps;
     const selected: Awaited<ReturnType<BindDelete>> = {
       operatorRecovery: {
@@ -178,43 +225,18 @@ export function createApplicationDeleteBinding(
           target.environment,
           target.application
         ),
-      async probeConflict(target, admitted) {
-        const scope = createWorkflowObservationScope(
-          reads.createDeployStatusReader
-        );
-        const stopListening = deps.onExecutionShutdown(() => scope.stop());
-        try {
-          const read = scope.observe(
-            executor,
-            WORKFLOW_READ_LIMITS.deleteConflictMs
-          );
-          return await probeDeleteConflict(
+      probeConflict: (target, admitted) =>
+        readRunArtifacts(assertOriginalFailedDeleteRun, (artifacts) =>
+          probeDeleteConflict(
             target,
-            {
-              resolveEnvDeployment,
-              async listArtifacts(repo, runId) {
-                await assertOriginalFailedDeleteRun(
-                  repo,
-                  runId,
-                  createSelectedDeleteGitHub(executor).read
-                );
-                return reads.listWorkflowArtifacts(
-                  repo,
-                  runId,
-                  undefined,
-                  read.context
-                );
-              },
-              downloadArtifact: (repo, artifact) =>
-                reads.downloadWorkflowArtifact(repo, artifact, read.context)
-            },
+            { resolveEnvDeployment, ...artifacts },
             admitted
-          );
-        } finally {
-          stopListening();
-          scope.stop();
-        }
-      },
+          )
+        ),
+      readForcedResult: (target) =>
+        readRunArtifacts(assertDeleteApplicationRun, (artifacts) =>
+          readForcedDeleteResult(target, artifacts)
+        ),
       async execute(target, identity, force) {
         const github = createSelectedDeleteGitHub(executor);
         const sourceRevision = await resolveDeleteTemplateCommit(github.read);

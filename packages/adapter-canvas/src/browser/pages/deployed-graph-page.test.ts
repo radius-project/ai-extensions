@@ -1938,7 +1938,9 @@ describe("initializeDeployedGraphPage", () => {
 
     page.confirm["env-confirm-ok"].dispatch("click");
     expect(modalText.textContent).toContain("Force deleting application app");
-    expect(modalText.textContent).toContain("orphaned external resources");
+    expect(modalText.textContent).toContain(
+      "may remain in your cloud provider"
+    );
     await flushPromises();
     expect(JSON.parse(String(dispatched))).toEqual({
       repo: "octo/app",

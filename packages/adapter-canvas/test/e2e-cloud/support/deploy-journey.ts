@@ -18,9 +18,12 @@
 //   would be stage four written by mistake, and it would pass.
 import {
   DELETE_APP_DISPATCHER_FILE,
+  DELETE_AWS_FILE,
   DELETE_AZURE_FILE,
+  DELETE_ENV_AWS_FILE,
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
+  DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
@@ -66,6 +69,21 @@ export const REQUIRED_LIFECYCLE_WORKFLOWS: readonly string[] = [
     DELETE_ENV_AZURE_FILE
   ].map((file) => `.github/workflows/${file}`)
 ];
+
+/**
+ * The workflows the Azure journey requires on the default branch. With AWS on,
+ * the canvas also publishes the AWS deploy and delete workflows, so requiring
+ * them proves the run had AWS on.
+ */
+export function azureLifecycleWorkflows(awsOn: boolean): readonly string[] {
+  if (!awsOn) return REQUIRED_LIFECYCLE_WORKFLOWS;
+  return [
+    ...REQUIRED_LIFECYCLE_WORKFLOWS,
+    ...[DEPLOY_AWS_FILE, DELETE_AWS_FILE, DELETE_ENV_AWS_FILE].map(
+      (file) => `.github/workflows/${file}`
+    )
+  ];
+}
 
 /**
  * Environment variables the Azure deploy and delete workflows read.

@@ -650,28 +650,50 @@ function withoutScopedRules(html: string): string {
   return unscoped + html.slice(index);
 }
 
-const GRAPH_STYLE_SAMPLE = `(() => {
+function readGraphStyles() {
   const properties = [
-    "display", "position", "z-index", "box-sizing", "width", "color",
-    "background-color", "border-top-style", "border-top-width",
-    "border-top-color", "border-top-left-radius", "padding-top", "font-size",
-    "font-weight", "white-space", "stroke", "stroke-width", "cursor"
+    "display",
+    "position",
+    "z-index",
+    "box-sizing",
+    "width",
+    "color",
+    "background-color",
+    "border-top-style",
+    "border-top-width",
+    "border-top-color",
+    "border-top-left-radius",
+    "padding-top",
+    "font-size",
+    "font-weight",
+    "white-space",
+    "stroke",
+    "stroke-width",
+    "cursor"
   ];
   const selectors = [
-    ".radius-graph", ".react-flow", ".react-flow__renderer",
-    ".react-flow__pane", ".react-flow__node", ".rad-node",
-    ".rad-node__title", ".rad-node__type", ".react-flow__edge-path",
+    ".radius-graph",
+    ".react-flow",
+    ".react-flow__renderer",
+    ".react-flow__pane",
+    ".react-flow__node",
+    ".rad-node",
+    ".rad-node__title",
+    ".rad-node__type",
+    ".react-flow__edge-path",
     ".react-flow__controls-button"
   ];
-  return Object.fromEntries(selectors.map((selector) => {
+  const sample: Record<string, Record<string, string>> = {};
+  for (const selector of selectors) {
     const element = document.querySelector(selector);
-    if (!element) return [selector, null];
+    if (!element) return false;
     const style = getComputedStyle(element);
-    return [selector, Object.fromEntries(
+    sample[selector] = Object.fromEntries(
       properties.map((name) => [name, style.getPropertyValue(name)])
-    )];
-  }));
-})()`;
+    );
+  }
+  return sample;
+}
 
 // Buttons such as #plan-btn animate background-color (and opacity) over a
 // 0.15s CSS transition when they go from disabled to enabled, while their
@@ -3845,10 +3867,18 @@ test.describe("Radius Canvas in Chromium", () => {
     page,
     canvas
   }) => {
-    const sampleGraphStyles = async (): Promise<unknown> => {
+    const sampleGraphStyles = async () => {
       await expect(page.locator(".rad-node")).toHaveCount(3);
-      await expect(page.locator(".react-flow__edge-path")).not.toHaveCount(0);
-      return page.evaluate(GRAPH_STYLE_SAMPLE);
+      // Edges can render after the nodes are measured. Capture all styles
+      // in the same browser evaluation that finds every sampled element.
+      const sample = await page.waitForFunction(readGraphStyles, undefined, {
+        timeout: 5_000
+      });
+      try {
+        return await sample.jsonValue();
+      } finally {
+        await sample.dispose();
+      }
     };
     await gotoCanvas(page, canvas, "graph");
     const scoped = await sampleGraphStyles();
@@ -6563,6 +6593,22 @@ test.describe("Radius Canvas in Chromium", () => {
       await expectNoWcagViolations(page);
       await page.keyboard.press("Space");
       await expect(subnetB).toBeChecked();
+      await expect(subnetError).toBeHidden();
+      await expect(subnets).toHaveAttribute("aria-invalid", "false");
+
+      // A second subnet in a zone that already has one is refused, because an
+      // ElastiCache endpoint takes one subnet per zone.
+      const subnetC = subnets.getByRole("checkbox", { name: /subnet-c/ });
+      await subnetC.focus();
+      await page.keyboard.press("Space");
+      await expect(subnetC).toBeChecked();
+      await expect(subnetError).toHaveText(
+        "Select only one subnet in each availability zone. More than one is selected in us-west-2a."
+      );
+      await expect(subnets).toHaveAttribute("aria-invalid", "true");
+      await expect(create).toBeDisabled();
+      await page.keyboard.press("Space");
+      await expect(subnetC).not.toBeChecked();
       await expect(subnetError).toBeHidden();
       await expect(subnets).toHaveAttribute("aria-invalid", "false");
 
@@ -10620,6 +10666,147 @@ test.describe("Radius Canvas in Chromium", () => {
       runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
       deleteLogin: "fixture-user"
     });
+  });
+
+  // Radius refuses the delete because it can't confirm what a failed recipe
+  // deployment created (#1302). The force question names the deployment, and
+  // once the forced delete finishes the Deployments page lists what it skipped.
+  test("forces past an unrecoverable recipe cleanup inventory and lists what Radius skipped @safety", async ({
+    page,
+    canvas
+  }) => {
+    const deployment = `/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe${"1795135835408970296".repeat(4)}`;
+    const hostile = '<img src=x onerror="window.__forcedXss=1">';
+    const forcedRun = `https://github.com/${REPOSITORY}/actions/runs/77`;
+    const deletes: unknown[] = [];
+    const results: string[] = [];
+    const listings: { fresh: boolean }[] = [];
+    let deleted = false;
+    await page.clock.install();
+    await routeDeployedPage(page, () => "delete-failed");
+    await page.route("**/api/list-deployments**", async (route) => {
+      listings.push({
+        fresh: new URL(route.request().url()).searchParams.get("fresh") === "1"
+      });
+      await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          deleteLogin: "fixture-user",
+          deployments:
+            deleted ?
+              []
+            : [
+                {
+                  app: "radius-app",
+                  environment: "fixture-environment",
+                  status: "delete-failed",
+                  deploymentId: "7",
+                  provider: "azure",
+                  runAttempt: 1,
+                  runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+                  identity: { state: "known", application: "radius-app" }
+                }
+              ]
+        })
+      });
+    });
+    await page.route("**/api/delete-conflict**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conflict: true,
+          resourceState: "",
+          cleanupInventoryUnavailable: true,
+          unrecoverableDeployments: [deployment, hostile],
+          forced: false,
+          detail: ""
+        })
+      });
+    });
+    await page.route("**/api/delete-deployment", async (route) => {
+      deletes.push(route.request().postDataJSON());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ success: true, runUrl: forcedRun, forced: true })
+      });
+    });
+    await page.route("**/api/forced-delete-result**", async (route) => {
+      results.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          read: true,
+          skippedDeployments: [deployment, hostile],
+          skippedListIncomplete: false,
+          detail: ""
+        })
+      });
+    });
+
+    await gotoCanvas(page, canvas, "deployed");
+    await page.getByRole("button", { name: "Retry Delete" }).click();
+    const confirmModal = page.locator("#env-confirm-modal");
+    await expect(confirmModal).toContainText("Force delete this deployment?");
+    await expect(confirmModal).toContainText(
+      "Radius can't confirm which resources a failed recipe deployment created"
+    );
+    await expect(page.locator("#env-confirm-usage-label")).toHaveText(
+      "Radius can't confirm what these recipe deployments created:"
+    );
+    await expect(page.locator("#env-confirm-usage-list li")).toHaveText([
+      deployment,
+      hostile
+    ]);
+    await expect(page.locator("#env-confirm-usage-list img")).toHaveCount(0);
+    // A long deployment ID wraps inside the dialog instead of widening it.
+    const usage = page.locator("#env-confirm-usage-list");
+    expect(
+      await usage.evaluate((list) => list.scrollWidth <= list.clientWidth)
+    ).toBe(true);
+    await expect(page.getByRole("button", { name: "Cancel" })).toBeFocused();
+    await expectNoWcagViolations(page);
+
+    await page.getByRole("button", { name: "Force delete" }).click();
+    await page.waitForURL(/[?&]page=deploying&/);
+    expect(deletes).toEqual([
+      expect.objectContaining({
+        force: true,
+        application: "radius-app",
+        deploymentId: "7",
+        provider: "azure"
+      })
+    ]);
+
+    const status = page.locator("#deploy-inline-status");
+    await expect(status).toContainText("Force deleting deployment");
+    await expect.poll(() => listings.length).toBeGreaterThan(0);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    deleted = true;
+    await nextDeleteCheck(page, listings);
+
+    await expect(status).toContainText("has been successfully deleted.");
+    await expect(status).toContainText(
+      `Radius skipped, or may have skipped, cleanup for these failed recipe deployments, so resources they created may remain: ${deployment}, ${hostile}.`
+    );
+    await expect(status.locator("img")).toHaveCount(0);
+    expect(await page.evaluate(() => "__forcedXss" in window)).toBe(false);
+    await expect(
+      status.getByRole("link", { name: /View delete workflow run/ })
+    ).toHaveAttribute("href", forcedRun);
+    expect(
+      await status.evaluate(
+        (element) => element.scrollWidth <= element.clientWidth
+      )
+    ).toBe(true);
+    expect(results).toHaveLength(1);
+    const query = new URL(results[0]).searchParams;
+    expect(query.get("application")).toBe("radius-app");
+    expect(query.get("runUrl")).toBe(forcedRun);
   });
 
   // The forced delete starts on the Deployed graph page and is followed on the

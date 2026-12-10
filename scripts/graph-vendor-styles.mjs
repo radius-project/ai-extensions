@@ -8,12 +8,12 @@ import { repoRoot } from "./plugins.mjs";
 const graphManifestPath = join(
   repoRoot,
   "packages",
-  "graph-react",
+  "react-graph",
   "package.json"
 );
 
 // Vendor class names and custom properties that hosts may style. Removing or
-// renaming one is a graph-react major release.
+// renaming one is a react-graph major release.
 export const supportedFlowHooks = [
   ".react-flow__edge-path",
   ".react-flow__controls",
@@ -29,7 +29,7 @@ export function hasFlowHook(css, hook) {
   return new RegExp(`(?<![\\w-])${escaped}(?![\\w-])`).test(css);
 }
 
-// graph-react's exact @xyflow/react pin is the single source of truth for the
+// react-graph's exact @xyflow/react pin is the single source of truth for the
 // React Flow version. Every other contract derives from it.
 export function pinnedFlowVersion(
   manifest = JSON.parse(readFileSync(graphManifestPath, "utf8"))
@@ -38,7 +38,7 @@ export function pinnedFlowVersion(
   assert.match(
     String(version),
     /^\d+\.\d+\.\d+$/,
-    `packages/graph-react/package.json must pin @xyflow/react to an exact version, not ${version}.`
+    `packages/react-graph/package.json must pin @xyflow/react to an exact version, not ${version}.`
   );
   return version;
 }
@@ -46,7 +46,7 @@ export function pinnedFlowVersion(
 export const scopedFlowStylesPath = join(
   repoRoot,
   "packages",
-  "graph-react",
+  "react-graph",
   "src",
   "flow.css"
 );
@@ -113,13 +113,13 @@ ${keyframes.join("\n")}
 }
 
 export const staleFlowStylesMessage =
-  "packages/graph-react/src/flow.css does not match the pinned @xyflow/react. Run `node scripts/graph-vendor-styles.mjs` and review the diff; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md.";
+  "packages/react-graph/src/flow.css does not match the pinned @xyflow/react. Run `node scripts/graph-vendor-styles.mjs` and review the diff; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md.";
 
 export function assertInstalledFlowVersion(installed, pinned) {
   assert.equal(
     installed,
     pinned,
-    `Installed @xyflow/react ${installed} does not match the ${pinned} pin in packages/graph-react/package.json. Run \`pnpm install\`; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md.`
+    `Installed @xyflow/react ${installed} does not match the ${pinned} pin in packages/react-graph/package.json. Run \`pnpm install\`; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md.`
   );
 }
 

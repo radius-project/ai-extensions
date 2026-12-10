@@ -164,7 +164,7 @@ function prepareBuildWorkspace(
     join(workspaceAdapter, "node_modules"),
     "junction"
   );
-  for (const packageName of ["adapter-shared", "core", "graph-react"]) {
+  for (const packageName of ["adapter-shared", "core", "react-graph"]) {
     symlinkSync(
       join(REPO_ROOT, "packages", packageName),
       join(workspaceRoot, "packages", packageName),
@@ -424,6 +424,45 @@ describe("P0-C built Radius extension artifact", () => {
     assertCurrentArtifact();
     smoke = await runArtifactSmoke(ARTIFACT, 20_000, DIST);
   }, 30_000);
+
+  it.runIf(process.platform === "win32")(
+    "publishes the packaged extension from an 8.3 temporary directory alias",
+    async (context) => {
+      const longParent = mkdtempSync(
+        join(tmpdir(), "radius artifact long temporary parent-")
+      );
+      const previous = { TEMP: process.env.TEMP, TMP: process.env.TMP };
+      try {
+        const alias = spawnSync(
+          process.env.ComSpec ?? "cmd.exe",
+          ["/d", "/s", "/c", `"for %I in ("${longParent}") do @echo %~sI"`],
+          {
+            encoding: "utf8",
+            windowsHide: true,
+            windowsVerbatimArguments: true
+          }
+        );
+        expect(alias.status).toBe(0);
+        const shortParent = alias.stdout.trim();
+        if (shortParent.toLowerCase() === longParent.toLowerCase()) {
+          context.skip("8.3 name generation is disabled on this volume.");
+        }
+        process.env.TEMP = shortParent;
+        process.env.TMP = shortParent;
+        expect(tmpdir()).toBe(shortParent);
+        const result = await runArtifactSmoke(ARTIFACT, 20_000, DIST);
+        expect(result.exitCode).toBe(0);
+        expect(result.closeCount).toBe(1);
+      } finally {
+        for (const [name, value] of Object.entries(previous)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        rmSync(longParent, { recursive: true, force: true });
+      }
+    },
+    30_000
+  );
 
   it("wires readiness admission and settlement through the shipped registered setup tool", async () => {
     const result = await runArtifactSmoke(ARTIFACT, 20_000, DIST, "readiness");
@@ -835,7 +874,7 @@ describe("P0-C built Radius extension artifact", () => {
     expectMatchingFile(SOURCE_CODE_REFERENCE, DIST_CODE_REFERENCE);
     const notices = readFileSync(join(DIST, "THIRD-PARTY-NOTICES.txt"), "utf8");
     const canvasRoot = join(REPO_ROOT, "packages", "adapter-canvas");
-    const graphRoot = join(REPO_ROOT, "packages", "graph-react");
+    const graphRoot = join(REPO_ROOT, "packages", "react-graph");
     const flow = installedPackageRoot(graphRoot, "@xyflow/react");
     const dagre = installedPackageRoot(graphRoot, "dagre");
     const graphlib = installedPackageRoot(dagre, "graphlib");

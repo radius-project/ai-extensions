@@ -1722,7 +1722,7 @@ jobs:
       - name: Sign in to AWS
         id: aws-login
         if: steps.aws-config.outputs.configured == 'true'
-        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
           aws-region: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}

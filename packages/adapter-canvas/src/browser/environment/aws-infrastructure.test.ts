@@ -19,6 +19,7 @@ import {
   awsInfrastructureWarnings,
   awsMissingClusterNoteLine,
   awsSubnetSelectionError,
+  awsSubnetSharedZoneError,
   initializeAwsInfrastructure,
   parseAwsClusterInfo,
   parseAwsSubnetInfo,
@@ -288,6 +289,10 @@ describe("AWS infrastructure rules", () => {
     [["subnet-a", "subnet-lz"], AWS_UNUSABLE_SUBNET_ERROR],
     [["subnet-a", "subnet-b", "subnet-c"], AWS_UNUSABLE_SUBNET_ERROR],
     [["subnet-a", "subnet-gone"], AWS_UNUSABLE_SUBNET_ERROR],
+    [
+      ["subnet-a", "subnet-b", "subnet-pub"],
+      "Select only one subnet in each availability zone. More than one is selected in us-west-2a."
+    ],
     [["subnet-a", "subnet-b"], ""]
   ])("checks the selection %j", (selected, error) => {
     expect(awsSubnetSelectionError(subnets, "vpc-1", selected)).toBe(error);
@@ -517,6 +522,13 @@ describe("initializeAwsInfrastructure", () => {
       "subnet-pub",
       "subnet-b"
     ]);
+    expect(elements.error.textContent).toBe(
+      awsSubnetSharedZoneError(["us-west-2a"])
+    );
+    expect(elements.list.getAttribute("aria-invalid")).toBe("true");
+    toggle("subnet-a", false);
+    expect(handle.selectedSubnetIds()).toEqual(["subnet-pub", "subnet-b"]);
+    expect(elements.error.hidden).toBe(true);
     expect(handle.validationError()).toBe("");
   });
 
