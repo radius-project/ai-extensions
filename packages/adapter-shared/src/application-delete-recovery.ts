@@ -296,6 +296,37 @@ export function createApplicationDeleteRecovery(
 
   return {
     reconcile,
+    async observeForAccount(
+      target: Target,
+      application: string,
+      github: OperatorGitHub,
+      runId: number | undefined,
+      now: () => number,
+      settle: boolean
+    ) {
+      const pending = claims.pendingDelete(target);
+      if (!pending || pending.intent.application !== application) return null;
+      await github.verifyIdentity();
+      if ((await selectedAccountId(github)) !== pending.intent.accountId)
+        throw new Error(
+          "Only the original GitHub account may inspect or reconcile this delete."
+        );
+      const run = await observeRecordedDelete(
+        target,
+        pending,
+        github,
+        runId === undefined ? undefined : { runId, now }
+      );
+      await github.verifyIdentity();
+      if ((await selectedAccountId(github)) !== pending.intent.accountId)
+        throw new Error("The original GitHub account changed during recovery.");
+      return {
+        correlationId: pending.intent.correlationId,
+        run,
+        settled:
+          settle && run?.terminal === true && claims.settleDelete(pending)
+      };
+    },
     async inspectUnconfirmed(
       target: Target,
       application: string,

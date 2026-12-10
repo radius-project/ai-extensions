@@ -88,6 +88,7 @@ export async function dispatchApprovedApplicationDelete(input: {
   verifyApproval(evidence: { correlationId: string }): Promise<void>;
   journal?: ApplicationDeleteDispatchJournal;
   rejectionHint?(status: string, detail: string): string;
+  staleTargetMessage?: string;
 }): Promise<ApplicationDeleteDispatchResult> {
   const { target, identity, force, assertCurrent } = input;
   const { repo, application, environment } = target;
@@ -123,6 +124,7 @@ export async function dispatchApprovedApplicationDelete(input: {
     return {
       kind: "refused",
       error:
+        input.staleTargetMessage ??
         "The approved deployment is not the newest GitHub deployment record for this environment. No delete was dispatched."
     };
   }

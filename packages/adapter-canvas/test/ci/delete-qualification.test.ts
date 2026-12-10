@@ -12,6 +12,7 @@ import {
 
 const preview: Preview = {
   accountId: 12,
+  repositoryId: 13,
   login: "operator",
   target: { repo: "fixture/demo", environment: "preview", application: "app" },
   identity: {
