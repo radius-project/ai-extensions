@@ -146,6 +146,11 @@ describe("shared setup admission", () => {
     { region: "" },
     { region: "not-a-region" },
     { cluster: "" },
+    { cluster: "bad cluster" },
+    { cluster: "-fixture-eks" },
+    { cluster: " fixture-eks" },
+    { cluster: `a${"b".repeat(100)}` },
+    { cluster: ["fixture-eks"] },
     { vpcId: "" },
     { subnetIds: "" },
     { roleName: "" },
@@ -167,6 +172,23 @@ describe("shared setup admission", () => {
       });
       expect(h.claimAccount).not.toHaveBeenCalled();
       expect(h.deps.persistOperations).not.toHaveBeenCalled();
+    }
+  );
+  it.each(["a", `a${"b".repeat(99)}`, "0_fixture-EKS"])(
+    "admits the EKS cluster name %s",
+    async (cluster) => {
+      const h = harness();
+      expect(
+        (
+          await h.start({
+            data: { ...aws, cluster },
+            claimAccount: h.claimAccount
+          })
+        ).status
+      ).toBe(202);
+      expect(h.registry.latest(aws.repo).request.environment).toMatchObject({
+        cluster
+      });
     }
   );
   it("saves the AWS request a continuation reads after a restart", async () => {

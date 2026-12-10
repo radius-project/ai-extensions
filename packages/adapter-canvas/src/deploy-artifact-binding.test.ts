@@ -189,6 +189,8 @@ describe("Canvas artifact execution binding", () => {
     ).toEqual({
       state: "conflict",
       resourceState: "Updating",
+      cleanupInventoryUnavailable: false,
+      unrecoverableDeployments: [],
       forced: false,
       forceProof: {
         artifactId: 1,

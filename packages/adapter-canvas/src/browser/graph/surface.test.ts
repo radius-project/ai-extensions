@@ -175,7 +175,7 @@ describe("Canvas graph mounting boundary", () => {
     surface.destroyAll();
     expect(renderer.roots[0].unmounts).toBe(1);
   });
-  it("threads callbacks without introducing networking into graph-react", async () => {
+  it("threads callbacks without introducing networking into react-graph", async () => {
     const { surface, renderer, browser } = setup();
     surface.render("graph-container", []);
     const callbacks = renderer.roots[0].props.callbacks;

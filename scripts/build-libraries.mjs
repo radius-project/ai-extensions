@@ -18,7 +18,7 @@ const compiler = join(
 );
 const packages = [
   { directory: "core", entries: ["graph/index", "domain/index"] },
-  { directory: "graph-react", entries: ["index", "brand"] }
+  { directory: "react-graph", entries: ["index", "brand"] }
 ];
 
 for (const { directory, entries } of packages) {
@@ -71,7 +71,7 @@ for (const { directory, entries } of packages) {
     `${JSON.stringify(built.metafile, null, 2)}\n`
   );
   await copyFile(join(repoRoot, "LICENSE"), join(outdir, "LICENSE"));
-  if (directory === "graph-react") {
+  if (directory === "react-graph") {
     for (const entry of ["base.css", "styles.css"]) {
       const stylesheet = await build({
         absWorkingDir: root,
@@ -88,8 +88,8 @@ for (const { directory, entries } of packages) {
           ".artifacts",
           "libraries",
           entry === "base.css" ?
-            "graph-react-base-css-build.json"
-          : "graph-react-css-build.json"
+            "react-graph-base-css-build.json"
+          : "react-graph-css-build.json"
         ),
         `${JSON.stringify(stylesheet.metafile, null, 2)}\n`
       );

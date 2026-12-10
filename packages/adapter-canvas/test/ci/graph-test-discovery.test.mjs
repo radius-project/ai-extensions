@@ -62,8 +62,8 @@ describe("shared graph test discovery", () => {
             "legend",
             "model",
             "node"
-          ].map((name) => `packages/graph-react/src/${name}.test.ts`),
-          "packages/graph-react/src/graph.browser.test.ts",
+          ].map((name) => `packages/react-graph/src/${name}.test.ts`),
+          "packages/react-graph/src/graph.browser.test.ts",
           "packages/core/src/modeling/app-authoring.test.ts",
           "packages/adapter-shared/src/environment-inspection.test.ts",
           "packages/adapter-canvas/src/browser/graph/surface.test.ts",
@@ -79,9 +79,9 @@ describe("shared graph test discovery", () => {
         specifications.find(({ file }) =>
           file
             .replaceAll("\\", "/")
-            .endsWith("/graph-react/src/graph.browser.test.ts")
+            .endsWith("/react-graph/src/graph.browser.test.ts")
         )
-      ).toMatchObject({ projectName: "graph-react-component (chromium)" });
+      ).toMatchObject({ projectName: "react-graph-component (chromium)" });
     },
     NESTED_VITEST_TIMEOUT_MS
   );

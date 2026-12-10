@@ -59,6 +59,12 @@ function harness(
       conclusion: "success",
       steps: []
     })),
+    listWorkflowArtifacts: vi.fn(async () => {
+      throw new Error("listWorkflowArtifacts not stubbed");
+    }),
+    downloadWorkflowArtifact: vi.fn(async () => {
+      throw new Error("downloadWorkflowArtifact not stubbed");
+    }),
     sleep: vi.fn(async (milliseconds: number) => {
       sleeps.push(milliseconds);
       clock += milliseconds;
@@ -410,5 +416,145 @@ describe("deleting a Radius environment through its workflow", () => {
         "The delete-environment workflow did not complete within 30 minutes."
     });
     expect(h.sleeps.reduce((total, ms) => total + ms, 0)).toBe(30 * 60 * 1000);
+  });
+
+  describe("when the run failed", () => {
+    const deployment =
+      "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
+    const failedRun = {
+      getRunDetail: vi.fn(async () => ({
+        status: "completed",
+        conclusion: "failure",
+        steps: [{ name: "Delete Radius resource", conclusion: "failure" }]
+      }))
+    };
+    const GENERIC = {
+      outcome: "failed",
+      detail:
+        'The delete-environment workflow finished with conclusion "failure".'
+    };
+    const result = (overrides: Record<string, unknown> = {}) => ({
+      "rad-delete-result.json": JSON.stringify({
+        resourceType: "environment",
+        name: "dev",
+        outcome: "failed",
+        forced: false,
+        output: `Code: RecipeCleanupInventoryUnavailable\ncannot confirm which resources failed deployment "${deployment}" of recipe "default" created, so they may still exist.`,
+        ...overrides
+      })
+    });
+    const artifact = {
+      id: 5,
+      name: "rad-delete-result",
+      workflow_run: { id: 99 }
+    };
+
+    it("names the deployments Radius can't inventory, and says force isn't offered", async () => {
+      const listWorkflowArtifacts = vi.fn<
+        RadiusEnvironmentWorkflowDeletionDependencies["listWorkflowArtifacts"]
+      >(async () => [{ id: 4, name: "radius-logs" }, artifact]);
+      const downloadWorkflowArtifact = vi.fn(async () => result());
+      const h = harness({
+        ...failedRun,
+        listWorkflowArtifacts,
+        downloadWorkflowArtifact
+      });
+
+      const outcome = await h.run();
+
+      expect(outcome).toEqual({
+        outcome: "failed",
+        detail: `Radius didn't delete environment "dev" because it can't confirm which resources a failed recipe deployment created, so they may still exist. These recipe deployments are affected: ${deployment}. Check your cloud provider for resources those deployments created and remove them by hand. Radius Canvas doesn't offer force delete for environments. Redeploying the failed resource so its recipe succeeds clears this, and the environment delete can then go through.`
+      });
+      expect(listWorkflowArtifacts).toHaveBeenCalledWith(
+        REPO,
+        99,
+        undefined,
+        expect.anything()
+      );
+      // The run already failed, so the lookup gets only a short budget.
+      const context = listWorkflowArtifacts.mock.calls[0]?.[3];
+      expect(context?.remaining()).toBeLessThanOrEqual(30_000);
+      expect(downloadWorkflowArtifact).toHaveBeenCalledWith(
+        REPO,
+        artifact,
+        expect.anything()
+      );
+    });
+
+    it("says so even when Radius named no deployment", async () => {
+      const h = harness({
+        ...failedRun,
+        listWorkflowArtifacts: vi.fn(async () => [artifact]),
+        downloadWorkflowArtifact: vi.fn(async () =>
+          result({ output: "Code: RecipeCleanupInventoryUnavailable" })
+        )
+      });
+
+      const { detail } = await h.run();
+
+      expect(detail).toContain("can't confirm which resources");
+      expect(detail).not.toContain("These recipe deployments");
+      expect(detail).toContain("doesn't offer force delete for environments");
+    });
+
+    it.each([
+      [
+        "the artifacts can't be listed",
+        {
+          listWorkflowArtifacts: vi.fn(async () => {
+            throw new Error("HTTP 403");
+          })
+        }
+      ],
+      [
+        "the run uploaded no result",
+        { listWorkflowArtifacts: vi.fn(async () => []) }
+      ],
+      [
+        "the result can't be downloaded",
+        {
+          listWorkflowArtifacts: vi.fn(async () => [artifact]),
+          downloadWorkflowArtifact: vi.fn(async () => null)
+        }
+      ],
+      [
+        "the delete failed for another reason",
+        {
+          listWorkflowArtifacts: vi.fn(async () => [artifact]),
+          downloadWorkflowArtifact: vi.fn(async () =>
+            result({ output: "Code: RecipeDeletionFailed" })
+          )
+        }
+      ],
+      [
+        "the result is for another environment",
+        {
+          listWorkflowArtifacts: vi.fn(async () => [artifact]),
+          downloadWorkflowArtifact: vi.fn(async () => result({ name: "prod" }))
+        }
+      ]
+    ])("keeps the generic failure when %s", async (_case, overrides) => {
+      const h = harness({ ...failedRun, ...overrides });
+
+      expect(await h.run()).toEqual(GENERIC);
+    });
+
+    it("never reads the result of a successful or guarded run", async () => {
+      const listWorkflowArtifacts = vi.fn(async () => [artifact]);
+      const guarded = harness({
+        listWorkflowArtifacts,
+        getRunDetail: vi.fn(async () => ({
+          status: "completed",
+          conclusion: "failure",
+          steps: [{ name: DELETE_ENV_GUARD_STEP_NAME, conclusion: "failure" }]
+        }))
+      });
+      const succeeded = harness({ listWorkflowArtifacts });
+
+      expect(await guarded.run()).toMatchObject({ outcome: "apps_present" });
+      expect(await succeeded.run()).toEqual({ outcome: "deleted" });
+      expect(listWorkflowArtifacts).not.toHaveBeenCalled();
+    });
   });
 });

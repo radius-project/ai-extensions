@@ -11,8 +11,7 @@ import {
   unsupportedAppSourceReport
 } from "@radius-project/core";
 import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
-import { join } from "node:path";
-import { isPublishableExtraArtifact } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
+import { createManagedModelPublication } from "./managed-model-publication.js";
 import { errorMessage, optionalString } from "./util.js";
 import {
   createGraphContextHelpers,
@@ -101,20 +100,32 @@ export function createRadiusTools(
         fromFile,
         target,
         log: logToSession,
-        beforeSpawn: () => authoring.assertStandalone(workspace)
+        beforeSpawn: () => authoring.assertStandaloneWorkspace(workspace)
       }),
     publishRecipe: (file, target, workspace) =>
       deps.withGhcrDockerConfig((env) => {
-        authoring.assertStandalone(workspace);
+        authoring.assertStandaloneWorkspace(workspace);
         return deps.rad.runRadBicepPublish({
           file,
           target,
           env,
           log: logToSession,
-          beforeSpawn: () => authoring.assertStandalone(workspace)
+          beforeSpawn: () => authoring.assertStandaloneWorkspace(workspace)
         });
       })
   });
+
+  const managedPublication = createManagedModelPublication(
+    authoring,
+    publication,
+    {
+      rad: deps.rad,
+      withGhcrDockerConfig: (run) => deps.withGhcrDockerConfig(run),
+      validateRegistryTarget: (target, repo) =>
+        deps.publishTargets.validateGhcrTargetForRepo(target, repo),
+      log: logToSession
+    }
+  );
 
   // Records that a modeling run is about to start, so a graph render that finds
   // no model defers to it instead of asking for the same work again. Called
@@ -259,7 +270,9 @@ export function createRadiusTools(
           error: failure,
           ...(sourceRevision ? { sourceRevision } : {}),
           ...(entry.state.appModelAttemptEnvironments?.[target] !== undefined ?
-            { environmentKey: entry.state.appModelAttemptEnvironments[target] }
+            {
+              environmentKey: entry.state.appModelAttemptEnvironments[target]
+            }
           : {})
         };
         authoring.retire(attemptToken);
@@ -368,33 +381,12 @@ export function createRadiusTools(
               throw new Error(
                 "Managed compilation takes a request token only; the staging paths are fixed."
               );
-            return await authoring.publish(
-              token,
-              (_, stagingDir) =>
-                publication.extensionKey(join(stagingDir, "custom-types.tgz")),
-              publication.enqueue,
-              async (staging, _, guards) => {
-                const fromFile = staging.artifact("custom-types.yaml", true);
-                const target = staging.artifact("custom-types.tgz", false);
-                await deps.rad.runRadBicepPublishExtension({
-                  fromFile,
-                  target,
-                  log: logToSession,
-                  prepareSpawn: guards.prepareSpawn,
-                  beforeSpawn() {
-                    guards.beforeSpawn();
-                    staging.artifact("custom-types.yaml", true);
-                    staging.artifact("custom-types.tgz", false);
-                  }
-                });
-                return `Published custom-type extension to ${target}. Reference it from the staged bicepconfig.json.`;
-              }
-            );
+            const target = await managedPublication.compile(token);
+            return `Published custom-type extension to ${target}. Reference it from the staged bicepconfig.json.`;
           }
           const { workspacePath } = await workspaceState();
-          authoring.assertStandalone(workspacePath);
           const result = await publication.compileExtension(
-            workspacePath,
+            authoring.captureStandaloneWorkspace(workspacePath),
             args
           );
           if (result.kind === "missing") {
@@ -411,55 +403,21 @@ export function createRadiusTools(
       handler: async (args: ToolArgs) => {
         try {
           const token = managedToken(args);
-          const recipe = token ? optionalString(args.file) : "";
-          const target = token ? String(args.target ?? "").trim() : "";
-          if (
-            token &&
-            (recipe === "custom-recipe-pack.bicep" ||
-              !isPublishableExtraArtifact(recipe))
-          ) {
-            throw new Error(
-              "Managed publication requires a staged recipe filename, not a path."
-            );
-          }
           const result =
             token ?
-              await authoring.publish(
-                token,
-                (source) => {
-                  const error = deps.publishTargets.validateGhcrTargetForRepo(
-                    args.target,
-                    source.repo
-                  );
-                  if (error) throw new Error(error);
-                  return publication.recipeKey(target);
-                },
-                publication.enqueue,
-                async (staging, _, guards) => {
-                  const published = await deps.withGhcrDockerConfig((env) => {
-                    guards.assertCurrent();
-                    return deps.rad.runRadBicepPublish({
-                      file: staging.artifact(recipe, true),
-                      target,
-                      env,
-                      log: logToSession,
-                      prepareSpawn: guards.prepareSpawn,
-                      beforeSpawn() {
-                        guards.beforeSpawn();
-                        staging.artifact(recipe, true);
-                      }
-                    });
-                  });
-                  return {
-                    kind: "published",
-                    reference: String(published)
-                  } as const;
-                }
-              )
+              await managedPublication.recipe(token, args.file, args.target)
             : await publication.publishRecipe(
-                workspaceState,
+                async () => {
+                  const { workspacePath, workspaceRepo } =
+                    await workspaceState();
+                  return {
+                    workspacePath:
+                      authoring.captureStandaloneWorkspace(workspacePath),
+                    workspaceRepo
+                  };
+                },
                 args,
-                authoring.assertStandalone
+                authoring.assertStandaloneWorkspace
               );
           if (result.kind === "refused") return result.error;
           if (result.kind === "missing") {

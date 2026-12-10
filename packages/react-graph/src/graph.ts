@@ -65,7 +65,8 @@ export interface RadiusGraphProps {
 const EMPTY_CALLBACKS: GraphCallbacks = {};
 const EMPTY_OPTIONS = {};
 const NODE_TYPES = { rad: ResourceNode };
-const FIT_OPTIONS = { padding: 0.18 };
+// The v12 padding of 0.18 left (1 - 1 / 1.18) / 2 of the viewport on each side.
+const FIT_OPTIONS = { padding: `${(0.18 / (2 * 1.18)) * 100}%` } as const;
 // React Flow v12 anchors each dot half a gap from the pattern origin; v11
 // anchored it half a dot. This offset keeps the established grid position.
 const GRID_GAP = 16;
@@ -200,7 +201,7 @@ function GraphContent({
 
   // React Flow copies the nodes prop into its store from its own passive
   // effect, which runs before this parent effect. Asking for the fit here lets
-  // v12 queue it against the new nodes and apply it once they are measured;
+  // React Flow queue it against the new nodes and apply it once they are measured;
   // asked earlier, it could frame the previous graph. The initial fit comes
   // from the fitView prop.
   useEffect(() => {
