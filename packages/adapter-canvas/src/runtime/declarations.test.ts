@@ -352,10 +352,10 @@ describe("RU-03: tool declarations", () => {
         "For that check, call get_graph_resources at most once; if ready is false, stop the reference check without waiting or retrying."
       );
       expect(RADIUS_SESSION_START_CONTEXT).toContain(
-        "Repair missing source references on a ready graph through the radius-app-graph skill's radius-app-bicep repair workflow."
+        "Repair missing source references on a ready graph through the radius-app-graph skill's radius-app-model repair workflow."
       );
       expect(RADIUS_SESSION_START_CONTEXT).not.toContain(
-        "poll for a missing model, call radius_generate_app or the radius-app-bicep skill"
+        "poll for a missing model, call radius_generate_app or the radius-app-model skill"
       );
     });
 

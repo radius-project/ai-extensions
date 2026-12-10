@@ -1,6 +1,6 @@
 // Generation origin record for the skill-authored application model.
 //
-// `.radius/app.bicep` is written by the radius-app-bicep skill, but the graph
+// `.radius/app.bicep` is written by the Radius modeling skills, but the graph
 // views only ever asked "does the file exist?" before rendering it. A model that
 // was generated from an older commit, or by an older generator, still exists,
 // so the graph silently showed a picture of source that has since moved on.
@@ -38,7 +38,7 @@ export interface AppOrigin {
   generatedAt: string;
   // Full commit SHA of the source the model was generated from.
   sourceCommit: string;
-  // Version of the generator (the bundled radius-app-bicep skill) that ran.
+  // Version of the generator (the bundled Radius modeling skills) that ran.
   // May be empty when the writer could not resolve it; the generator-drift check
   // is skipped then rather than treating "unknown" as a version that differs.
   skillVersion: string;

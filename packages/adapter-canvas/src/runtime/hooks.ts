@@ -1,7 +1,7 @@
 // Handoff prompts for authoring and refreshing .radius/app.bicep.
 //
 // With the recipe-pack refactor, .radius/app.bicep is authored exclusively by
-// the radius-app-bicep skill (the agent) — this adapter never fabricates bicep.
+// the Radius modeling skills (the agent) — this adapter never fabricates bicep.
 // But the application-graph views require that file to exist AND to still
 // describe the branch it sits on. This module owns the wording used to ask the
 // agent for that work.
@@ -423,7 +423,7 @@ export function deployRepairHandoffPrompt(
     `- A modeling or schema failure points at ${model} — ${modelFailureSummaryList()}. Repair these.`,
     `- An infrastructure or environment failure (${infrastructureFailureSummaryList()}) is not caused by the app model. Do not repair the model for these: report the failure and the workflow run URL to the user, and do not redeploy.`,
     "",
-    `For a modeling or schema failure: use the radius-app-bicep skill. Repair ${model} in place; do not regenerate or substitute a different application model.`,
+    `For a modeling or schema failure: use the skill that owns the failing part: radius-app-model for resources, connections, types, images, and ports; radius-app-plan for values that Azure limits; radius-app-complete for settings, credentials, and secrets. Repair ${model} in place; do not regenerate or substitute a different application model.`,
     `Then commit the repaired ${model} and push it to ${branchName} before redeploying. The deploy runs on GitHub Actions against that branch as it exists on GitHub, so a fix left only in the local worktree is not deployed — the workflow would check out and redeploy the unchanged file. If you cannot push to that branch (for example it is protected), stop and tell the user, or open a pull request; do not redeploy an unchanged branch.`,
     "Once the fix is pushed, redeploy by calling the radius_deploy tool, and poll the radius_deploy_status tool until the deploy reaches a terminal state.",
     attemptId ?

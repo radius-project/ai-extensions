@@ -796,7 +796,7 @@ async function ensureWorkflowsCurrent(
 
 // no access to the SDK `session`, so when a graph/generate route finds no
 // app.bicep it delegates through this hook, which injects a user turn asking the
-// agent to run the radius-app-bicep skill. This is what makes branch/repo
+// agent to run the radius-app-model skill. This is what makes branch/repo
 // selection (not just canvas open) trigger generation automatically.
 let appBicepHandoff: AppBicepHandoff | null = null;
 export function setAppBicepHandoff(fn: AppBicepHandoff | null): void {

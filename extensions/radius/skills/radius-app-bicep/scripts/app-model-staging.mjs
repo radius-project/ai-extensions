@@ -269,7 +269,7 @@ function discardedStagedFiles(entries, files) {
 
 function discardedFilesMessage(discarded) {
   if (discarded.length === 0) return "";
-  return `Not published: ${discarded.join(", ")}. Only the files listed in the radius-app-bicep skill are published, and anything else in the staging directory is discarded with it. If one of these belongs to the application model, the published model is missing it: rename it to a listed name and re-run modeling.`;
+  return `Not published: ${discarded.join(", ")}. Only the files listed in the Radius modeling skills are published, and anything else in the staging directory is discarded with it. If one of these belongs to the application model, the published model is missing it: rename it to a listed name and re-run modeling.`;
 }
 
 // Fingerprints of every file this run could replace, so a concurrent edit to any

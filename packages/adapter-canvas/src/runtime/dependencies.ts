@@ -267,7 +267,7 @@ export interface ClockDependencies {
 // a single seam: a graph open reads an origin record, a head commit, the installed
 // generator version, and the installed Radius version, and nothing else.
 export interface AppModelDependencies {
-  // Installed generator (radius-app-bicep) version, or "" when unresolvable.
+  // Installed generator (Radius modeling skills) version, or "" when unresolvable.
   generatorVersion(): string;
   // Radius version the installed Radius CLI compiles with, in the form the
   // origin record saves it (`0.60`), or "" when it cannot be resolved.
