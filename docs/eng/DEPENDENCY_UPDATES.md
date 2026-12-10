@@ -15,6 +15,7 @@ Dependabot is configured by [`.github/dependabot.yml`](../../.github/dependabot.
 
 | Failure                                                                                  | Section                                                     |
 |------------------------------------------------------------------------------------------|-------------------------------------------------------------|
+| Playwright reports that the installed version does not match the container               | [Playwright](#playwright)                                   |
 | `flow.css does not match the pinned @xyflow/react`                                       | [React Flow](#react-flow-xyflowreact)                       |
 | `React Flow no longer ships <hook>, which hosts may style`                               | [React Flow](#react-flow-xyflowreact)                       |
 | `The Headlamp fixture must use graph-react's @xyflow/react pin`                          | [React Flow](#react-flow-xyflowreact)                       |
@@ -34,6 +35,10 @@ pnpm --dir .github/extension/actions/deploy-progress/artifact-uploader install -
 ```
 
 The reported version must match the root declaration. Preserve the uploader's independent workspace and lockfile while invoking pnpm from the repository root with `--dir`. If the upgrade requires a lockfile migration, regenerate the affected lockfile with the declared pnpm version, review its changes, and confirm frozen installs succeed before running the repository checks. Do not update unrelated dependency versions just to upgrade the package manager.
+
+## Playwright
+
+The Playwright package version must match the browser image used by Chromium CI and canonical visual tests. When updating Playwright, update the image tag and verified multi-platform image-index digest in `.github/workflows/build.yml` and `packages/adapter-canvas/test/visual/Dockerfile`, then update `CANONICAL_VISUAL_IMAGE` in `scripts/canvas-visual.mjs`; `canvas-visual.test.mjs` verifies that the image versions match the lockfile. Run the Chromium and canonical visual checks after the image is updated. Do not regenerate visual baselines to resolve a browser/image version mismatch.
 
 ## React Flow (`@xyflow/react`)
 
