@@ -80,7 +80,8 @@ export function ensureDeployWorkflowsOnBranch(
 export function verifyDeploymentWorkflowInputs(
   includeAws: boolean,
   repo: string,
-  branch: string
+  branch: string,
+  environment: string
 ): Promise<void> {
   const repository = createDeploymentRepository({
     execute: cliExec,
@@ -92,7 +93,7 @@ export function verifyDeploymentWorkflowInputs(
     readRepositoryFile: fetchFileFromRepoResult,
     now: () => Date.now(),
     reportDiagnostic: (message) => console.error(message)
-  }).verifyAppFileInput(repo, branch);
+  }).verifyAppFileInput(repo, branch, environment);
 }
 
 // Removed from target repos so it cannot double-trigger beside the dispatcher.

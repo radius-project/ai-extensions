@@ -12,7 +12,10 @@ import {
   verifyDeleteBundleCommit,
   verifyDeleteBundleDraft
 } from "./application-delete-revision.js";
-import { renderDeleteWorkflowBundle } from "./delete-workflow-templates.js";
+import {
+  azureOnlyDeleteWorkflows,
+  renderDeleteWorkflowBundle
+} from "./delete-workflow-templates.js";
 import { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
 import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
 import { createApplicationDeleteRecovery } from "./application-delete-recovery.js";
@@ -327,6 +330,17 @@ describe("unregistered immutable application deletion", () => {
     expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
       ref: `refs/tags/${immutableDeleteBundleTag(source, "azure-aws")}`,
       inputs: { approved_provider: "aws" }
+    });
+  });
+
+  it("uses the Azure bundle for an Azure deployment with AWS on", async () => {
+    const { request, send } = await execution();
+    await expect(
+      executeImmutableApplicationDelete({ ...request, awsEnabled: true })
+    ).resolves.toMatchObject({ kind: "accepted", runId: 99 });
+    expect(JSON.parse(send.mock.calls[0][1].stdin)).toMatchObject({
+      ref: `refs/tags/${tag}`,
+      inputs: { approved_provider: "azure" }
     });
   });
 
@@ -806,6 +820,18 @@ describe("immutable delete bundle", () => {
     expect(ports.file).not.toHaveBeenCalled();
   });
 
+  it("derives the Azure-only bundle from the AWS-aware one", async () => {
+    const full = await renderDeleteWorkflowBundle(
+      "Preview",
+      true,
+      source,
+      template
+    );
+    expect(azureOnlyDeleteWorkflows(full)).toEqual(
+      await renderDeleteWorkflowBundle("Preview", false, source, template)
+    );
+  });
+
   it.each(["azure", "azure-aws"] as const)(
     "verifies both registered dispatchers and the real %s workflow closure at the tag commit",
     async (variant) => {
@@ -1020,7 +1046,7 @@ describe("immutable delete bundle", () => {
         names.map((tag_name) => ({ tag_name, draft: false, immutable: true }))
       );
       await expect(
-        resolveApplicationDeleteRevision(repo, {}, ports)
+        resolveApplicationDeleteRevision(repo, [{}], ports)
       ).resolves.toEqual({ kind: "rollout" });
     }
   });

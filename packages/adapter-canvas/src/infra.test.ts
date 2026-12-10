@@ -1461,7 +1461,7 @@ describe("publishing deploy workflows to a working branch", () => {
         ])
       );
       await expect(
-        verifyDeploymentWorkflowInputs(includeAws, "owner/app", "topic")
+        verifyDeploymentWorkflowInputs(includeAws, "owner/app", "topic", "dev")
       ).resolves.toBeUndefined();
       const path = ".github/workflows/run-rad-commands.yml";
       h.committed.topic[path] = h.committed.topic[path].replace(
@@ -1469,7 +1469,7 @@ describe("publishing deploy workflows to a working branch", () => {
         "legacy_input:"
       );
       await expect(
-        verifyDeploymentWorkflowInputs(includeAws, "owner/app", "topic")
+        verifyDeploymentWorkflowInputs(includeAws, "owner/app", "topic", "dev")
       ).rejects.toThrow();
       expect(h.commits).toEqual([]);
     }
@@ -1487,14 +1487,14 @@ describe("publishing deploy workflows to a working branch", () => {
     [
       true,
       [
-        "run-rad-commands.yml",
         "run-rad-commands-azure.yml",
-        "run-rad-commands-aws.yml"
+        "run-rad-commands-aws.yml",
+        "run-rad-commands.yml"
       ]
     ],
-    [false, ["run-rad-commands.yml", "run-rad-commands-azure.yml"]]
+    [false, ["run-rad-commands-azure.yml", "run-rad-commands.yml"]]
   ])(
-    "commits every workflow the dispatch needs (AWS switch on: %s)",
+    "commits every workflow the dispatch needs, providers first (AWS switch on: %s)",
     async (includeAws, expected) => {
       const written: string[] = [];
       const log = vi.fn();
@@ -1512,7 +1512,7 @@ describe("publishing deploy workflows to a working branch", () => {
       expect(h.commits.map(({ branch }) => branch)).toEqual(
         expected.map(() => "feature/x")
       );
-      expect(h.commits[0]?.message).toBe(
+      expect(h.commits.at(-1)?.message).toBe(
         "Add Radius deploy workflow (run-rad-commands.yml) to feature/x for worktree-consistent deploy"
       );
       expect(
@@ -1528,7 +1528,7 @@ describe("publishing deploy workflows to a working branch", () => {
         )
       ).toBe(includeAws);
       expect(log).toHaveBeenCalledWith(
-        `Publishing deploy workflow(s) to branch "feature/x": ${expected.join(", ")}`
+        `Publishing deploy workflow(s) to branch "feature/x": ${deployWorkflowFiles(includeAws).join(", ")}`
       );
     }
   );
