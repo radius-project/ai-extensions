@@ -10,6 +10,7 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { SelectedGhExecutor } from "../../gh.js";
 import { createTestMutationClaims } from "../../../test/support/server/mutation-claims.js";
 import {
+  assertDeleteApplicationRun,
   assertOriginalFailedDeleteRun,
   bindDeploymentMutationReservation,
   createSelectedDeleteGitHub,
@@ -286,6 +287,40 @@ describe("guarded application delete dispatch", () => {
       github.discover(repo, "current-request", 1800000000000)
     ).rejects.toThrow("invalid application deletion evidence");
   });
+
+  it("reads a forced delete's result from any attempt of a dispatched delete run", async () => {
+    await expect(
+      assertDeleteApplicationRun(repo, 8, async () => ({
+        id: 8,
+        run_attempt: 2,
+        repository: { full_name: repo.toUpperCase() },
+        event: "workflow_dispatch",
+        path: workflowPath,
+        status: "in_progress",
+        conclusion: null
+      }))
+    ).resolves.toBeUndefined();
+  });
+
+  it.each([
+    { id: 9 },
+    { repository: { full_name: "octo/other" } },
+    { event: "push" },
+    { path: ".github/workflows/another.yml" }
+  ])(
+    "refuses a result from a run that is not this repo's delete %#",
+    async (changes) => {
+      await expect(
+        assertDeleteApplicationRun(repo, 8, async () => ({
+          id: 8,
+          repository: { full_name: repo },
+          event: "workflow_dispatch",
+          path: workflowPath,
+          ...changes
+        }))
+      ).rejects.toThrow("does not come from a Radius application delete run");
+    }
+  );
 
   it("accepts force evidence tied to the original terminal failure", async () => {
     await expect(
