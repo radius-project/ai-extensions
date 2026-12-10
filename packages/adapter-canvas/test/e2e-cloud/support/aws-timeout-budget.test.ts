@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { PROBE_POOL_CAPS } from "./aws-connection-probe.js";
 import { AWS_JOURNEY_PROFILES } from "./aws-journey-profile.js";
 import {
   AWS_APP_DELETE_TIMEOUT_MS,
   AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
   AWS_CONNECTION_CHECK_SERVICES,
   AWS_HOOK_TIMEOUT_MS,
+  AWS_IAM_PROBE_RUN_TIMEOUT_MS,
   AWS_NODE_GROUP_START_TIMEOUT_MS,
   AWS_PROBE_CONNECT_TIMEOUT_SECONDS,
   AWS_PROBE_RUN_TIMEOUT_MS,
@@ -110,14 +112,46 @@ describe("AWS Cloud E2E time budget", () => {
     }
   );
 
-  it("fits a default and an isolated probe for each service in the connection check", () => {
+  // The longest a pool's probes can take. A Job starts as soon as one of the
+  // pool's slots is free, so the i-th Job starts within floor(i / cap) of the
+  // longest Job's time, and the last one ends within ceil(n / cap) of it.
+  function poolMs(jobsMs: readonly number[], cap: number): number {
+    return jobsMs.length === 0 ?
+        0
+      : Math.ceil(jobsMs.length / cap) * Math.max(...jobsMs);
+  }
+  const TCP_PROBE_MS = AWS_PROBE_START_TIMEOUT_MS + AWS_PROBE_RUN_TIMEOUT_MS;
+  const AWS_PROBE_MS =
+    AWS_PROBE_START_TIMEOUT_MS + AWS_IAM_PROBE_RUN_TIMEOUT_MS;
+
+  it("gives each probe's connect less than its run time", () => {
     expect(AWS_PROBE_CONNECT_TIMEOUT_SECONDS * 1000).toBeLessThan(
       AWS_PROBE_RUN_TIMEOUT_MS
     );
-    expect(
-      AWS_CONNECTION_CHECK_SERVICES *
-        2 *
-        (AWS_PROBE_START_TIMEOUT_MS + AWS_PROBE_RUN_TIMEOUT_MS)
-    ).toBeLessThanOrEqual(AWS_STAGE_TIMEOUTS_MS.connectionCheck);
   });
+
+  it.each([
+    // The baseline's two MySQL databases, without the app role probes.
+    ["baseline", AWS_CONNECTION_CHECK_SERVICES, 0],
+    // MySQL x2, PostgreSQL, SQL Server, Redis, MongoDB, RabbitMQ, and Search,
+    // plus the app role and deny-all Jobs on the default pool.
+    ["recipes", 8, 2],
+    ["s3-case", 8, 2]
+  ] as const)(
+    "fits the %s connection check's waves of probes, at most the cap on each pool",
+    (profile, services, awsJobs) => {
+      const tcp = Array.from({ length: services }, () => TCP_PROBE_MS);
+      const longest = Math.max(
+        poolMs(
+          [...tcp, ...Array.from({ length: awsJobs }, () => AWS_PROBE_MS)],
+          PROBE_POOL_CAPS.default
+        ),
+        poolMs(tcp, PROBE_POOL_CAPS.isolated)
+      );
+      // A minute is left for the deletes and the reads around the probes.
+      expect(longest + MINUTE_MS).toBeLessThanOrEqual(
+        awsStageTimeouts(profile).connectionCheck
+      );
+    }
+  );
 });

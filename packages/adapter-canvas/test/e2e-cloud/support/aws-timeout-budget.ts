@@ -24,7 +24,7 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   // database is a second RDS create after the client.
   deploy: 45 * MINUTE_MS,
   // 0.9 minutes for two databases, four probes. Each probe may take 2
-  // minutes to start and run, one at a time.
+  // minutes to start and run; they run at the same time.
   connectionCheck: 8 * MINUTE_MS,
   // 12.2 minutes with one database: the app delete, the RDS deletes it waits
   // on, then the snapshot deletes.
@@ -167,10 +167,14 @@ export const AWS_SNAPSHOT_TAGS_SETTLE_MS = 5 * MINUTE_MS;
 export const AWS_SNAPSHOT_GONE_TIMEOUT_MS = 10 * MINUTE_MS;
 export const AWS_RDS_POLL_MS = 30_000;
 
-// Connection probes run one at a time: each may take this long to start,
-// then this long to finish. The TCP connect gives up after its own timeout,
-// which is what the isolated probe expects.
+// Connection probes run at the same time, a few per node pool: each may take
+// this long to start, then this long to finish. The TCP connect gives up
+// after its own timeout, which is what the isolated probe expects.
 export const AWS_PROBE_START_TIMEOUT_MS = 90_000;
 export const AWS_PROBE_RUN_TIMEOUT_MS = 30_000;
+// The app role probe makes seven AWS CLI calls and two signed curl calls,
+// each a second or two. Each AWS CLI call gets 5 seconds to connect and 15
+// to answer.
+export const AWS_IAM_PROBE_RUN_TIMEOUT_MS = 60_000;
 export const AWS_PROBE_CONNECT_TIMEOUT_SECONDS = 10;
 export const AWS_PROBE_POLL_MS = 5_000;
