@@ -297,6 +297,8 @@ Add the deletion tool declarations/handlers and update the source `radius-delete
 
 ## Stage 7: close the migration, not just the file moves
 
+**Azure environment-deletion scope:** The existing Canvas gaps in [archive-write evidence (#1431)](https://github.com/radius-project/ai-extensions/issues/1431), [exact-attempt approval and target binding (#1430)](https://github.com/radius-project/ai-extensions/issues/1430), and [exclusion through cleanup (#1432)](https://github.com/radius-project/ai-extensions/issues/1432) are follow-ups, not migration prerequisites. Preserve the existing Canvas safeguards and developer-gated AWS behavior. Production wiring, actual-handler and Canvas compatibility tests, and separately authorized hosted qualification remain in scope. This decision does not approve the proposed narrower Stage 6 exit gate or change the application-deletion requirements. See the [migration inventory](./2026-09-github-radius-migration-inventory.md#stage-6-environment-deletion-extraction) for the limits of the current implementation.
+
 **Outcome:** Every in-scope capability is exercised without Canvas, and Canvas no longer owns a second implementation of the same decisions.
 
 See the [revision-pinned reuse audit](./2026-09-github-radius-implementation-plan/stage-7-reuse-audit.md#evidence-update-workspace-consumers-not-closure) and [runnable workspace-only consumer examples](./2026-09-github-radius-implementation-plan/stage-7-consumer-draft.md). Stage 7 remains partially ready pending the Stage 5 and 6 gates and reviewed scope decisions.
