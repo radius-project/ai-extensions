@@ -271,6 +271,9 @@ it("retains partial cleanup, rejects stale owners, and archives completed cleanu
       db.exec("DROP TRIGGER fail_delete");
       resumed.complete();
       expect(first.readAzureDelete(target)).toBeNull();
+      expect(first.lookupAzureDelete(reservation)).toEqual({
+        kind: "completed"
+      });
       expect(first.reserveAzureDelete(reservation)).toEqual({
         kind: "operation-id-consumed"
       });
@@ -405,6 +408,22 @@ it.each([sendRejection, nonexecution])(
         db.exec("DROP TRIGGER fail_delete");
         owner.settleNonexecution(disposition);
         expect(second.readAzureDelete(target)).toBeNull();
+        expect(second.lookupAzureDelete(reservation)).toEqual({
+          kind: "settled-nonexecution"
+        });
+        const next = acquired(
+          first.reserveAzureDelete({ ...reservation, operationId: "next" })
+        );
+        try {
+          expect(second.lookupAzureDelete(reservation)).toEqual({
+            kind: "settled-nonexecution"
+          });
+          expect(
+            second.lookupAzureDelete({ ...reservation, accountId: 99 })
+          ).toEqual({ kind: "different-operation" });
+        } finally {
+          next.discardUnsent();
+        }
         expect(second.reserveAzureDelete(reservation)).toEqual({
           kind: "operation-id-consumed"
         });
@@ -436,6 +455,136 @@ it.each([sendRejection, nonexecution])(
   }
 );
 
+it("reports only the exact active Azure operation without mutating storage", () => {
+  const { directory, first, second } = fixture();
+  expect(second.lookupAzureDelete(reservation)).toEqual({ kind: "not-found" });
+  expect(readdirSync(directory)).toEqual([]);
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  try {
+    for (const [event, phase] of [
+      [null, "reserved"],
+      [possibleSend, "send-unconfirmed"],
+      [receipt, "awaiting-save-evidence"],
+      [stateSaved, "cleanup-unfinished"]
+    ] as const) {
+      if (event) owner.record(event);
+      expect(second.lookupAzureDelete(reservation)).toEqual({
+        kind: "active",
+        phase
+      });
+    }
+    for (const mismatch of [
+      { operationId: "unknown" },
+      { environmentId: 10 },
+      { accountId: 18 },
+      { login: "other" }
+    ]) {
+      expect(second.lookupAzureDelete({ ...reservation, ...mismatch })).toEqual(
+        { kind: "different-operation" }
+      );
+    }
+    expect(
+      second.lookupAzureDelete({ ...reservation, login: "OPERATOR" })
+    ).toMatchObject({ kind: "active" });
+    expect(second.acquireTransient(target)).toBeNull();
+  } finally {
+    owner.close();
+  }
+});
+
+it("distinguishes legacy application ownership from invalid storage", () => {
+  const { directory, first, second } = fixture();
+  const preparation = first.prepareDelete(target);
+  if (!preparation) throw new Error("Missing preparation lock");
+  try {
+    const claim = preparation.recordSend(intent);
+    expect(second.lookupAzureDelete(reservation)).toEqual({
+      kind: "application-delete-claim"
+    });
+    first.releaseRejected(claim);
+    expect(second.lookupAzureDelete(reservation)).toEqual({
+      kind: "not-found"
+    });
+  } finally {
+    preparation.close();
+  }
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  owner.close();
+  const file = readdirSync(directory).find((entry) =>
+    entry.endsWith(".sqlite")
+  );
+  if (!file) throw new Error("Missing database");
+  const db = new DatabaseSync(join(directory, file));
+  try {
+    db.exec("UPDATE deployment_claims SET receipt = 42");
+    expect(second.lookupAzureDelete(reservation)).toEqual({
+      kind: "unavailable"
+    });
+    db.exec("UPDATE deployment_claims SET intent = 'invalid', receipt = NULL");
+    expect(second.lookupAzureDelete(reservation)).toEqual({
+      kind: "unavailable"
+    });
+  } finally {
+    db.close();
+  }
+  expect(second.acquireTransient(target)).toBeNull();
+});
+
+it.skipIf(process.platform === "win32")(
+  "reports ENOTDIR as unavailable rather than an absent operation",
+  () => {
+    const { directory } = fixture();
+    const file = join(directory, "file");
+    writeFileSync(file, "");
+    expect(
+      createDeploymentMutationClaims(file).lookupAzureDelete(reservation)
+    ).toEqual({ kind: "unavailable" });
+  }
+);
+
+it.each([
+  [
+    "an incomplete completion record",
+    "journal = json_remove(journal, '$.disposition')"
+  ],
+  [
+    "a disposition for a different send",
+    "journal = json_set(journal, '$.disposition.correlationId', 'different')"
+  ],
+  [
+    "a record stored under the wrong operation ID",
+    "journal = json_set(journal, '$.reservation.operationId', 'different')"
+  ],
+  ["a record with an invalid owner generation", "generation = 'legacy'"]
+])("reports %s as unavailable and leaves it intact", (_label, assignment) => {
+  const { directory, first } = fixture();
+  const owner = acquired(first.reserveAzureDelete(reservation));
+  try {
+    owner.record(possibleSend);
+    owner.settleNonexecution(sendRejection);
+  } finally {
+    owner.close();
+  }
+  const file = readdirSync(directory).find((entry) =>
+    entry.endsWith(".sqlite")
+  );
+  if (!file) throw new Error("Missing database");
+  const db = new DatabaseSync(join(directory, file));
+  try {
+    db.exec(`UPDATE azure_delete_completion SET ${assignment}`);
+    const row = db.prepare(
+      "SELECT generation, journal FROM azure_delete_completion"
+    );
+    const before = row.get();
+    expect(first.lookupAzureDelete(reservation)).toEqual({
+      kind: "unavailable"
+    });
+    expect(row.get()).toEqual(before);
+  } finally {
+    db.close();
+  }
+});
+
 it("reports active claim conflicts before checking a consumed operation ID", () => {
   const { first, second } = fixture();
   const owner = acquired(first.reserveAzureDelete(reservation));
@@ -445,7 +594,6 @@ it("reports active claim conflicts before checking a consumed operation ID", () 
   } finally {
     owner.close();
   }
-
   const replacement = { ...reservation, operationId: "replacement" };
   acquired(first.reserveAzureDelete(replacement)).close();
   expect(second.reserveAzureDelete(reservation)).toEqual({

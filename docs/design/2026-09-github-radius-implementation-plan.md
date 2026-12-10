@@ -293,6 +293,8 @@ Add the deletion tool declarations/handlers and update the source `radius-delete
 
 **Exit gate:** Cover deployed-app guards, wrong identity, missing ownership proof, unreadable artifacts, unsupported providers, force conflict revalidation, cancellation/failure, cleanup order, incomplete package deletion, and retries of unresolved stages only. Exercise existing persisted deletion records and Canvas/tool concurrency. Preserve workflow restore/save safeguards and report partial completion without claiming rollback.
 
+**Proposed narrower exit gate (not approved):** Land the reviewed Azure inventory guard and journal settlement in [#1410](https://github.com/radius-project/ai-extensions/pull/1410), plus a reviewed legacy caller inventory and offline tests for unregistered Azure handlers. Start and retry must refuse before confirmation, journal writes, dispatch, or cleanup. Status must read only the exact authorized operation and distinguish unresolved, settled and unavailable evidence. Verify retained Canvas and developer-gated AWS behavior. Production Canvas cutover, Azure registration, and panel-free application deletion would move to Stage 7 without waiving their original safety and hosted qualification requirements. Record explicit maintainer approval and both landed revisions before closing this narrower milestone. Until then, the original exit gate remains in force.
+
 ## Stage 7: close the migration, not just the file moves
 
 **Outcome:** Every in-scope capability is exercised without Canvas, and Canvas no longer owns a second implementation of the same decisions.
