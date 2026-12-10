@@ -158,7 +158,7 @@ Keep the Copilot distribution separate. Bundle the shared graph into the existin
 
 #### Build & packaging
 
-Build core before graph-react; emit JavaScript, declarations, and CSS. Canvas uses workspace dependencies; external hosts install versioned npm artifacts and import `@radius-project/graph-react/styles.css`. React/ReactDOM remain peers, not bundled copies. Keep library Changesets/release selection separate from Copilot plugin discovery. When publishing begins, publish only from CI through npm trusted publishing (OIDC), never with a long-lived token; every published version carries npm provenance and has an SBOM attached to its release. Release compatible library versions together and record each client's resolved versions so a regression can be rolled back to a known-compatible set.
+Build core before graph-react; emit JavaScript, declarations, and CSS. Canvas uses workspace dependencies; external hosts install versioned npm artifacts and import `@radius-project/graph-react/styles.css`. React/ReactDOM remain peers, not bundled copies. Keep library Changesets/release selection separate from Copilot plugin discovery. When publishing begins, publish only from CI to the GitHub Packages npm registry with the workflow's short-lived `GITHUB_TOKEN`, never with a long-lived token; every published version carries GitHub build provenance for its exact tarball and has an SBOM attached to its release. Release compatible library versions together and record each client's resolved versions so a regression can be rolled back to a known-compatible set.
 
 ### Error handling
 
