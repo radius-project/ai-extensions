@@ -153,7 +153,12 @@ export async function observeRecordedDelete(
   pending: PendingDelete,
   github: GitHubReader,
   explicit?: ExplicitRunCandidate
-): Promise<{ id: number; terminal: boolean } | null> {
+): Promise<{
+  id: number;
+  terminal: boolean;
+  conclusion: string | null;
+  latestAttempt: number;
+} | null> {
   const { intent } = pending;
   const recoveryRunId = explicit?.runId;
   await github.verifyIdentity();
@@ -190,15 +195,14 @@ export async function observeRecordedDelete(
     run.display_title === title &&
     typeof run.head_sha === "string" &&
     /^[a-f0-9]{40}$/u.test(run.head_sha);
-  const terminal = (run: Record<string, unknown>) =>
-    typeof run.status === "string" &&
-    typeof run.conclusion === "string" &&
-    Boolean(
+  const conclusion = (run: Record<string, unknown>) =>
+    (typeof run.status === "string" &&
+      typeof run.conclusion === "string" &&
       confirmedWorkflowConclusion({
         status: run.status,
         conclusion: run.conclusion
-      })
-    );
+      })) ||
+    null;
   if (!latest || !isId(latest.run_attempt) || !matches(latest)) return null;
   const original =
     latest.run_attempt === 1 ?
@@ -250,9 +254,13 @@ export async function observeRecordedDelete(
       );
     if (createdAt < earliest || createdAt > latestAllowed) return null;
   }
+  const originalConclusion = conclusion(original);
   return {
     id: candidate,
-    terminal: terminal(original) && terminal(latest)
+    terminal: originalConclusion !== null && conclusion(latest) !== null,
+    // A rerun cannot replace the original dispatch's outcome.
+    conclusion: originalConclusion,
+    latestAttempt: latest.run_attempt
   };
 }
 
@@ -309,7 +317,7 @@ export function createApplicationDeleteRecovery(
       settle: boolean,
       assertCurrent: () => void
     ) {
-      const pending = claims.pendingDelete(target);
+      const pending = claims.lookupPendingDelete(target);
       if (!pending || pending.intent.application !== application) return null;
       await github.verifyIdentity();
       if ((await selectedAccountId(github)) !== pending.intent.accountId)

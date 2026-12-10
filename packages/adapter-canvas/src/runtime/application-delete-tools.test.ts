@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { renderImmutableDeleteBundle } from "@radius-project/adapter-shared";
 import { expect, it, vi } from "vitest";
 import {
@@ -21,7 +24,7 @@ const root = `/repos/${target.repo}`;
 const runUrl = `${root}/actions/runs/99`;
 const receipt = {
   id: 99,
-  repository: { id: 5 },
+  repository: { id: 5, full_name: target.repo },
   workflow_id: 21,
   head_sha: commit,
   run_attempt: 1,
@@ -30,6 +33,8 @@ const receipt = {
   display_title: "Radius - Delete dev [radius:v1 app=todo] dep-fixture"
 };
 const request = { ...target, selection: approved, force: false };
+const recipeDeployment =
+  "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe";
 
 async function setup(
   test: (data: {
@@ -152,7 +157,18 @@ it("binds ordinary and separate force approvals to the exact failed run, proof, 
           ref: expect.stringMatching(/^refs\/tags\//u),
           commit,
           id: 21
-        }
+        },
+        ...(kind === "force" ?
+          {
+            conflict: {
+              resourceState: "Updating",
+              cleanupInventoryUnavailable: false,
+              unrecoverableDeployments: [],
+              previouslyForced: false,
+              warning: expect.stringContaining("orphaned resources")
+            }
+          }
+        : {})
       }))
     );
     expect(send).toHaveBeenCalledExactlyOnceWith(
@@ -168,17 +184,168 @@ it("binds ordinary and separate force approvals to the exact failed run, proof, 
   });
 });
 
+it("shows verified skipped-cleanup risk and prior force only in the force approval", async () => {
+  await setup(async ({ ports, context, setRow, confirm, send }) => {
+    setRow({ ...row, status: "delete-failed" });
+    const source = JSON.stringify({
+      schemaVersion: "1.0",
+      resourceType: "application",
+      name: target.application,
+      outcome: "failed",
+      exitCode: 1,
+      forced: true,
+      output: `Code: RecipeCleanupInventoryUnavailable\ncannot confirm which resources failed deployment "${recipeDeployment}" of recipe "default" created, so they may still exist.`
+    });
+    const createExecutor = ports.createExecutor;
+    ports.createExecutor = async (login) => {
+      const executor = await createExecutor(login);
+      return {
+        ...executor,
+        async run(args, options) {
+          if (args[0] !== "run" || args[1] !== "download")
+            return executor.run(args, options);
+          await writeFile(join(args[6], "rad-delete-result.json"), source);
+          return ok({});
+        }
+      };
+    };
+    confirm.mockImplementation(async ({ approvalId, kind }) => ({
+      approvalId,
+      approved: kind === "delete"
+    }));
+
+    await expect(
+      createApplicationDeleteTools(ports).delete(
+        { ...request, force: true },
+        context
+      )
+    ).rejects.toThrow("not separately approved");
+    const [ordinary, force] = confirm.mock.calls.map(([approval]) => approval);
+    expect(ordinary.conflict).toBeUndefined();
+    expect(force).toMatchObject({
+      identity: {
+        forceProof: {
+          artifactId: proof.artifactId,
+          digest: createHash("sha256").update(source).digest("hex")
+        }
+      },
+      conflict: {
+        cleanupInventoryUnavailable: true,
+        unrecoverableDeployments: [recipeDeployment],
+        previouslyForced: true,
+        warning: expect.stringContaining("may still incur charges")
+      }
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["readable", "missing artifact", "rerun while reading"] as const)(
+  "reports an exact forced result without settling the claim: %s",
+  async (scenario) => {
+    await setup(async ({ ports, context, setRow, respond, send }) => {
+      setRow({ ...row, status: "delete-failed" });
+      const tools = createApplicationDeleteTools(ports);
+      await expect(
+        tools.delete({ ...request, force: true }, context)
+      ).resolves.toMatchObject({ kind: "accepted", runId: 99 });
+      const result = { ...receipt, status: "completed", conclusion: "success" };
+      respond(runUrl, result);
+      respond(`${runUrl}/attempts/1`, result);
+      const artifact = {
+        schemaVersion: "1.0",
+        resourceType: "application",
+        name: target.application,
+        outcome: "succeeded",
+        exitCode: 0,
+        forced: true,
+        output: `Warning: ${target.application} was deleted, but Radius could not confirm which resources its failed recipe deployments created, so the forced delete skipped them: ${recipeDeployment}. Check for leftover resources and remove them by hand.`
+      };
+      const download = vi.fn(async (directory: string) => {
+        await writeFile(
+          join(directory, "rad-delete-result.json"),
+          JSON.stringify(artifact)
+        );
+        if (scenario === "rerun while reading")
+          respond(runUrl, { ...result, run_attempt: 2 });
+        return ok({});
+      });
+      const createExecutor = ports.createExecutor;
+      ports.createExecutor = async (login) => {
+        const executor = await createExecutor(login);
+        return {
+          ...executor,
+          async run(args, options) {
+            if (args[1]?.startsWith(`${runUrl}/artifacts?`))
+              return {
+                code: 0,
+                stderr: "",
+                stdout: `HTTP/2 200\n\n${JSON.stringify({
+                  artifacts:
+                    scenario === "missing artifact" ?
+                      []
+                    : [
+                        {
+                          name: "rad-delete-result",
+                          id: 10,
+                          workflow_run: { id: 99 }
+                        }
+                      ]
+                })}`
+              };
+            if (args[0] === "run" && args[1] === "download")
+              return download(args[6]);
+            return executor.run(args, options);
+          }
+        };
+      };
+
+      await expect(
+        tools.forcedResult(target, 100, context)
+      ).resolves.toMatchObject({ state: "unknown" });
+      expect(download).not.toHaveBeenCalled();
+      await expect(tools.forcedResult(target, 99, context)).resolves.toEqual(
+        scenario === "readable" ?
+          {
+            state: "read",
+            skippedDeployments: [recipeDeployment],
+            skippedListIncomplete: false
+          }
+        : {
+            state: "unknown",
+            detail: expect.stringContaining(
+              scenario === "missing artifact" ? "no longer has" : (
+                "could not verify the original"
+              )
+            )
+          }
+      );
+      await expect(tools.status(target, context)).resolves.toMatchObject({
+        run: { id: 99, conclusion: "success" },
+        settled: false
+      });
+      await expect(tools.reconcile(target, 99, context)).resolves.toMatchObject(
+        { settled: true }
+      );
+      await expect(
+        tools.forcedResult(target, 99, context)
+      ).resolves.toMatchObject({ state: "unknown" });
+      expect(send).toHaveBeenCalledOnce();
+    });
+  }
+);
+
 it.each([
-  "decline",
-  "force decline",
-  "cancel",
-  "account drift",
-  "repository drift",
-  "target drift",
-  "stale force",
-  "workflow drift",
-  "registration drift"
-] as const)("dispatches nothing on %s", async (scenario) => {
+  ["decline", "not explicitly approved"],
+  ["force decline", "not separately approved"],
+  ["cancel", "Cancelled"],
+  ["account drift", "selected GitHub account changed"],
+  ["repository drift", "approved GitHub repository changed"],
+  ["target drift", "approved deployment changed"],
+  ["stale force", "or its force evidence changed"],
+  ["workflow drift", "not published and immutable"],
+  ["registration drift", "approved immutable workflow changed"]
+] as const)("dispatches nothing on %s", async (scenario, reason) => {
   await setup(
     async ({ ports, context, setRow, abort, confirm, respond, send }) => {
       const force = scenario === "force decline" || scenario === "stale force";
@@ -219,24 +386,66 @@ it.each([
           { ...request, force },
           context
         )
-      ).rejects.toThrow();
+      ).rejects.toThrow(reason);
+      expect(confirm.mock.calls.map(([approval]) => approval.kind)).toEqual(
+        force ? ["delete", "force"] : ["delete"]
+      );
       expect(send).not.toHaveBeenCalled();
     }
   );
 });
 
-it("fails closed when the host cannot independently approve", async () => {
-  await setup(async ({ ports, context, send }) => {
-    const { createExecutor } = ports;
-    ports.confirm = undefined;
-    ports.createExecutor = vi.fn(createExecutor);
-    await expect(
-      createApplicationDeleteTools(ports).delete(request, context)
-    ).resolves.toMatchObject({ kind: "refused" });
-    expect(ports.createExecutor).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-  });
-});
+it.each(["missing confirmation callback", "empty request ID"])(
+  "fails closed before any GitHub access for %s",
+  async (scenario) => {
+    await setup(async ({ ports, context, confirm, send }) => {
+      if (scenario === "missing confirmation callback")
+        ports.confirm = undefined;
+      const createExecutor = vi.fn(ports.createExecutor);
+      ports.createExecutor = createExecutor;
+      await expect(
+        createApplicationDeleteTools(ports).delete(request, {
+          ...context,
+          requestId: scenario === "empty request ID" ? "" : context.requestId
+        })
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("Trusted host approval is unavailable")
+      });
+      expect(createExecutor).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+  }
+);
+
+it.each([
+  [404, false, "release-missing-or-inaccessible"],
+  [404, true, "invalid-or-unreadable-evidence"],
+  [403, false, "invalid-or-unreadable-evidence"]
+] as const)(
+  "classifies bundle release HTTP %i with timedOut=%s",
+  async (status, timedOut, kind) => {
+    await setup(async ({ ports, context, confirm, send }) => {
+      const createExecutor = ports.createExecutor;
+      ports.createExecutor = async (login) => {
+        const executor = await createExecutor(login);
+        return {
+          ...executor,
+          run: async (args, options) =>
+            args[1]?.startsWith(`${root}/releases/tags/`) ?
+              { code: 1, timedOut, stdout: "", stderr: `gh: HTTP ${status}` }
+            : executor.run(args, options)
+        };
+      };
+      await expect(
+        createApplicationDeleteTools(ports).delete(request, context)
+      ).rejects.toMatchObject({ kind });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    });
+  }
+);
 
 it.each([
   ["shutdown", "runtime has shut down"],

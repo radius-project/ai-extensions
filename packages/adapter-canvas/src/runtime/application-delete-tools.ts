@@ -20,6 +20,13 @@ type Approval = Parameters<Execution["verifyApproval"]>[0] & {
   kind: "delete" | "force";
   requestId: string;
   approvalId: string;
+  conflict?: {
+    resourceState: string;
+    cleanupInventoryUnavailable: boolean;
+    unrecoverableDeployments: string[];
+    previouslyForced: boolean;
+    warning: string;
+  };
 };
 
 interface ApplicationDeleteToolsDependencies extends Omit<Binding, "sleep"> {
@@ -72,23 +79,60 @@ export function createApplicationDeleteTools(
   }
 
   async function observe(
-    request: Target,
-    context: Context,
-    recovery?: { runId: number }
+    { target, github, assertCurrent }: Awaited<ReturnType<typeof bind>>,
+    runId?: number,
+    settle = false
   ) {
-    const { target, github, assertCurrent } = await bind(request, context);
     const repository = await readDeploymentMutationRepository(
       target.repo,
       github.read
     );
+    assertCurrent();
     return deps.recovery.observeForAccount(
       { ...target, host: "github.com", repositoryId: repository.id },
       target.application,
       github,
-      recovery?.runId,
+      runId,
       deps.now,
-      recovery !== undefined,
+      settle,
       assertCurrent
+    );
+  }
+
+  function bindObservation(
+    { executor, assertCurrent }: Awaited<ReturnType<typeof bind>>,
+    signal: AbortSignal
+  ) {
+    return createApplicationDeleteObservation(
+      {
+        resolveDeploymentWith: deps.resolveDeploymentWith,
+        onExecutionShutdown(listener) {
+          const stop = deps.onExecutionShutdown(listener);
+          signal.addEventListener("abort", listener, { once: true });
+          if (signal.aborted) listener();
+          return () => {
+            signal.removeEventListener("abort", listener);
+            stop();
+          };
+        }
+      },
+      executor,
+      assertCurrent
+    );
+  }
+
+  function requireRunId(runId: number) {
+    if (!Number.isSafeInteger(runId) || runId < 1)
+      throw new Error("Specify the exact GitHub delete run ID.");
+  }
+
+  function isOriginalSuccess(
+    observed: NonNullable<Awaited<ReturnType<typeof observe>>>
+  ) {
+    return (
+      observed.run?.terminal === true &&
+      observed.run.conclusion === "success" &&
+      observed.run.latestAttempt === 1
     );
   }
 
@@ -113,26 +157,15 @@ export function createApplicationDeleteTools(
             "Force must be explicitly true or false. No delete was dispatched."
         };
       const selection = { ...request.selection };
-      const { target, login, executor, github, assertCurrent } = await bind(
-        { repo, application, environment },
-        context
-      );
-      const observation = createApplicationDeleteObservation(
-        {
-          resolveDeploymentWith: deps.resolveDeploymentWith,
-          onExecutionShutdown(listener) {
-            const stop = deps.onExecutionShutdown(listener);
-            signal.addEventListener("abort", listener, { once: true });
-            if (signal.aborted) listener();
-            return () => {
-              signal.removeEventListener("abort", listener);
-              stop();
-            };
-          }
-        },
-        executor,
-        assertCurrent
-      );
+      const binding = await bind({ repo, application, environment }, context);
+      const { target, login, executor, github, assertCurrent } = binding;
+      const observation = bindObservation(binding, signal);
+      let verifiedConflict:
+        | Extract<
+            Awaited<ReturnType<typeof observation.probeConflict>>,
+            { state: "conflict" }
+          >
+        | undefined;
       const approve =
         (kind: Approval["kind"]) =>
         async (approval: Parameters<Execution["verifyApproval"]>[0]) => {
@@ -142,8 +175,36 @@ export function createApplicationDeleteTools(
             approval.correlationId,
             kind
           ]);
+          let conflict: Approval["conflict"];
+          if (kind === "force") {
+            const evidence = verifiedConflict;
+            const proof = approval.identity.forceProof;
+            if (
+              !evidence?.forceProof ||
+              !proof ||
+              evidence.forceProof.artifactId !== proof.artifactId ||
+              evidence.forceProof.digest !== proof.digest
+            )
+              throw new Error(
+                "The force approval has no matching conflict details."
+              );
+            conflict = {
+              resourceState: evidence.resourceState,
+              cleanupInventoryUnavailable: evidence.cleanupInventoryUnavailable,
+              unrecoverableDeployments: [...evidence.unrecoverableDeployments],
+              previouslyForced: evidence.forced,
+              warning:
+                "Force deletion can skip recipe cleanup and leave orphaned resources that may still incur charges."
+            };
+          }
           const decision = await confirm(
-            { ...approval, requestId, kind, approvalId },
+            {
+              ...approval,
+              requestId,
+              kind,
+              approvalId,
+              ...(conflict ? { conflict } : {})
+            },
             signal
           );
           return (
@@ -158,7 +219,6 @@ export function createApplicationDeleteTools(
         awsEnabled: deps.awsEnabled,
         github: {
           ...github,
-          readRelease: github.read,
           resolveDeployment: observation.resolveDeployment,
           send: async (args, options) => {
             await github.verifyIdentity();
@@ -168,7 +228,12 @@ export function createApplicationDeleteTools(
         },
         verifyApproval: approve("delete"),
         forceAuthorization: {
-          probeConflict: observation.probeConflict,
+          async probeConflict(...args) {
+            const evidence = await observation.probeConflict(...args);
+            verifiedConflict =
+              evidence.state === "conflict" ? evidence : undefined;
+            return evidence;
+          },
           verifyApproval: approve("force")
         },
         now: deps.now,
@@ -178,13 +243,46 @@ export function createApplicationDeleteTools(
         reportError: (error) => deps.reportError(executor.errorMessage(error))
       });
     },
-    status(request: Target, context: Context) {
-      return observe(request, context);
+    // Read before reconciliation removes the original dispatch evidence.
+    async forcedResult(request: Target, runId: number, context: Context) {
+      requireRunId(runId);
+      const binding = await bind(request, context);
+      const before = await observe(binding, runId);
+      const unknown = {
+        state: "unknown" as const,
+        detail:
+          "Radius could not verify the original successful delete attempt. Inspect the exact GitHub run and check for resources that may still exist."
+      };
+      if (!before || !isOriginalSuccess(before)) return unknown;
+      const { repo, application } = binding.target;
+      const result = await bindObservation(
+        binding,
+        context.signal
+      ).readForcedResult({
+        repo,
+        application,
+        runUrl: `https://github.com/${repo}/actions/runs/${runId}`
+      });
+      const after = await observe(binding, runId);
+      if (
+        !after ||
+        !isOriginalSuccess(after) ||
+        before.correlationId !== after.correlationId
+      )
+        return unknown;
+      return result.state === "unknown" ?
+          {
+            ...result,
+            detail: `${result.detail} Inspect the exact GitHub run and check for resources that may still exist.`
+          }
+        : result;
+    },
+    async status(request: Target, context: Context) {
+      return observe(await bind(request, context));
     },
     async reconcile(request: Target, runId: number, context: Context) {
-      if (!Number.isSafeInteger(runId) || runId < 1)
-        throw new Error("Specify the exact GitHub delete run ID to reconcile.");
-      return observe(request, context, { runId });
+      requireRunId(runId);
+      return observe(await bind(request, context), runId, true);
     }
   };
 }
