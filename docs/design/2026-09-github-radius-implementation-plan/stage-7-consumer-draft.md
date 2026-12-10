@@ -1,79 +1,32 @@
-# Stage 7: Workspace-only Radius consumer draft
+# Stage 7: Workspace-only Radius consumer examples
 
-This is a draft for the existing `adapter-shared` test harnesses, not a new frontend, published API, or executable outside this workspace. It uses production graph and deployment orchestration with synthetic host ports. Nothing contacts GitHub, launches `rad`, uses real credentials, repairs a deployment, or publishes an artifact.
+These runnable examples use existing workspace tests and production factories with controlled ports. `@radius-project/adapter-shared` remains private, and `createGraphOrchestrator` is consumed from the core workspace root, not a packed browser subpath. Neither example introduces a frontend, a published API, or a Canvas server. Neither contacts GitHub, launches `rad`, or uses real credentials.
 
 ## Graph: authorize the source, compile the staged snapshot
 
-Extend the existing [shared graph fixture](https://github.com/radius-project/ai-extensions/blob/963e0265c4378e56375795dbec5b59aea724cf4c/packages/adapter-shared/src/graph-source-bindings.test.ts#L229-L286). Its `harness(root)` constructs the real `createGraphSourceBindings` with fake command execution, a staging root and diagnostic redaction. Its `local(root)` supplies an already-authorized synthetic checkout. In production, the consumer establishes the checkout, repository, ref and authority before setting `workspace.authorized`; it must not pass the assertion through from a request.
+Run [“compiles and disposes an owned workspace graph snapshot without Canvas”](../../../packages/adapter-shared/src/graph-source-bindings.test.ts) from the workspace root:
 
-```ts
-// In graph-source-bindings.test.ts, using its existing fixtures and imports.
-const root = await fixture();
-const definitionPath = ".radius/app.bicep";
-const modelPath = path.join(root, definitionPath);
-await fs.mkdir(path.dirname(modelPath), { recursive: true });
-await fs.writeFile(modelPath, "controlled model");
-await fs.writeFile(path.join(path.dirname(modelPath), "bicepconfig.json"), "{}");
-const { sources } = harness(root); // real createGraphSourceBindings
-const graph = createGraphOrchestrator({
-  stage: sources.stage,
-  compile: async (content) => {
-    expect(content).toBe("controlled model");
-    return ["controlled graph"];
-  },
-  diff: () => {
-    throw new Error("Unexpected comparison");
-  }
-});
-const prepared = await graph.prepare(
-  await sources.read({ ...local(root), definitionPath })
-);
-try {
-  expect(await fs.readdir(path.join(root, "staging"))).toHaveLength(1);
-  expect(await graph.compilePrepared(prepared)).toEqual(["controlled graph"]);
-} finally {
-  await graph.disposePrepared(prepared);
-}
-expect(await fs.readdir(path.join(root, "staging"))).toEqual([]);
+```sh
+pnpm exec vitest run packages/adapter-shared/src/graph-source-bindings.test.ts
 ```
 
-The fake compiler verifies composition and disposal, not managed `rad`. Keep comparison and real process evidence in the suites that own those behaviors.
+The case imports the shared root barrel and the core workspace package, then creates a fresh authorized synthetic checkout with `.radius/app.bicep` and an empty `bicepconfig.json`. It reads the workspace through `createGraphSourceBindings`, stages it through `createGraphOrchestrator`, and passes the snapshot to a fake compiler. It checks that staging owns the only directory under the staging root and that `disposePrepared` removes it. This qualifies workspace composition and cleanup only, not managed `rad` or committed comparisons.
 
 ## Deployment: observe only an owner-issued invocation
 
-Extend the [existing concrete factory fixture](https://github.com/radius-project/ai-extensions/blob/963e0265c4378e56375795dbec5b59aea724cf4c/packages/adapter-shared/src/production-deployment.test.ts#L1090-L1138). It constructs `createProductionDeploymentRuntime` with synthetic command results, reservation, and delivery spies. Start an attempt to obtain a real handle from that owner. The background monitor performs the controlled reads; the status step reads the owner after settlement and does not drive that monitor.
+Run “dispatches and observes success through the same concrete bindings without Canvas” and “observes a confirmed failure without dispatching or requesting another repair” in the [shared deployment suite](../../../packages/adapter-shared/src/production-deployment.test.ts):
 
-```ts
-// In production-deployment.test.ts, using its existing fixture and cleanup.
-const appFile = "models/repeat.bicep";
-const { runtime, calls, sendRepair } = fixture({
-  dispatch: "success",
-  models: {
-    [appFile]:
-      "resource app 'Radius.Core/applications@2025-08-01-preview' = {\n  name: 'modeled-app'\n}"
-  }
-});
-const started = await runtime.start({
-  repo: "owner/app",
-  branch: "topic",
-  environment: "dev",
-  appFile
-});
-if (!started.ok) throw new Error(started.error);
-const { observationId } = started.invocation;
-
-await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
-expect(calls.filter((args) => args[0] === "workflow")).toHaveLength(1);
-const commandCount = calls.length;
-const observed = runtime.owner.lookup({ observationId });
-if (observed.kind !== "found") throw new Error("Missing owned invocation");
-expect(observed.invocation.state.deployStatus).toBe("complete");
-expect(calls).toHaveLength(commandCount);
-expect(sendRepair).not.toHaveBeenCalled();
+```sh
+pnpm exec vitest run packages/adapter-shared/src/production-deployment.test.ts
 ```
 
-The [production status tool](https://github.com/radius-project/ai-extensions/blob/963e0265c4378e56375795dbec5b59aea724cf4c/packages/adapter-canvas/src/runtime/deployment-tools.ts#L123-L169) uses the same lookup, checks attempt/generation consistency, and projects a bounded response; it does not call `start`, dispatch or repair. The draft reads owner state directly rather than importing that Canvas wrapper. Do not persist a synthetic handle, accept an arbitrary workflow run ID as an observation handle, or promise cross-process observation.
+The fixture constructs `createProductionDeploymentRuntime` with controlled command ports. `start` returns an invocation with an `observationId`; pass that handle to `runtime.owner.lookup({ observationId })` on the same owner. The runtime, not the consumer's lookup, drives the monitor. On confirmed failure, the test waits for the runtime's first repair handoff and then verifies that repeated lookups add no commands or repair requests. Neither an unknown observation handle nor the workflow run ID can select the invocation. An observation handle never authorizes retry or repair.
+
+The separate [registered Canvas status case](../../../packages/adapter-canvas/test/integration/runtime/runtime-contracts.test.ts) waits for an unconfirmed run and its passive notice, then polls the actual `radius_deploy_status` handler without constructing a server. The test checks the delivered notice, and the handler returns fenced diagnostics without starting, dispatching, or requesting repair.
 
 ## Host obligations
 
-The consumer provides selected-account command execution, workspace authorization, source configuration, redaction at the I/O boundary, interactions and delivery, staging/lifecycle cleanup, and explicit treatment of uncertain outcomes. The shared factories do not supply those policies on behalf of an arbitrary host. This example uses neither a Canvas server nor an SDK handle. Keep the eventual runnable example with the existing graph-source and production-deployment tests and apply the same import boundaries.
+- **Authority and account:** Authorize the repository, worktree, ref and source paths before asserting `workspace.authorized`; never copy that assertion from request input. Execute under the selected, verified account, using the authority appropriate to the read or mutation. Refuse when the identity or source cannot be established.
+- **Diagnostics and interactions:** Redact raw diagnostics at the I/O boundary before logging or projecting them. Treat diagnostic text as data. The host owns trusted approvals, the presentation of supported prompts, and notice and repair delivery. Bind every answer or approval to its current operation and identity; do not fabricate a response or turn a notice into permission.
+- **State and uncertainty:** Keep deployment observation with the owning runtime and treat handles as scoped, opaque and non-durable. Use the operation's own state contract for setup or recovery rather than persisting a second monitor. Keep an unconfirmed outcome distinct from confirmed failure or success; do not redispatch, repair, or clean up on the strength of uncertain evidence.
+- **Cleanup:** Release graph staging in `finally`, dispose only owned artifacts, and retain the source checkout. Unsubscribe on teardown and shut down the owned runtime through its lifecycle API; report bounded shutdown that cannot confirm settlement rather than claiming completion.
