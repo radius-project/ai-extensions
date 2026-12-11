@@ -1,14 +1,12 @@
-import { AWS_TRUST_SUBJECTS_VARIABLE } from "@radius-project/core";
+import {
+  AWS_TRUST_SUBJECTS_VARIABLE,
+  RADIUS_ENVIRONMENT_DELETED_VARIABLE
+} from "@radius-project/core";
 import {
   classifyProvider,
   parseGitHubEnvironmentVariables,
   type ClassifiedProvider
 } from "../../provider-classification.js";
-
-// Set to "true" on an AWS environment's GitHub environment once its deletion
-// has deleted the Radius environment, right before it removes the
-// environment's AWS access. Deleting the GitHub environment removes it.
-export const RADIUS_ENVIRONMENT_DELETED_VARIABLE = "RADIUS_ENVIRONMENT_DELETED";
 
 // What environment deletion needs to know about a GitHub environment: its
 // provider, and the identity cleanup targets for it.

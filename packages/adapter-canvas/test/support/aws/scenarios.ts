@@ -8,7 +8,8 @@ import {
   buildAwsAppRolesPolicyName,
   buildGitHubTrustPolicy,
   isSetupExecutionInterrupted,
-  parsePolicyDocument
+  parsePolicyDocument,
+  RADIUS_ENVIRONMENT_DELETED_VARIABLE
 } from "@radius-project/core";
 import {
   addLegacyStep,
@@ -48,8 +49,7 @@ import { createAwsTrustRepairService } from "../../../src/server/services/aws-tr
 import { honorStopBoundary } from "../../../src/server/services/operation-stop-boundary.js";
 import {
   createEnvironmentTargetReader,
-  createRadiusEnvironmentDeletedRecorder,
-  RADIUS_ENVIRONMENT_DELETED_VARIABLE
+  createRadiusEnvironmentDeletedRecorder
 } from "../../../src/server/services/environment-target.js";
 import { readAwsEnvironmentPolicy } from "../../../src/server/services/aws-deploy-identity.js";
 import type { EnvironmentOperationRecord } from "../../../src/server/services/environment-operation.js";

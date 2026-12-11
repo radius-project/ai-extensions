@@ -52,7 +52,8 @@ const awsWrites = [
   [
     "AWS_TRUST_SUBJECTS",
     '["repo:o/r:environment:dev","repository_owner_id:1:x"]'
-  ]
+  ],
+  ["RADIUS_ENVIRONMENT_DELETED", "false"]
 ];
 const start = ["event", { kind: "configuration-started" }];
 

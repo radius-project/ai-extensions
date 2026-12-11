@@ -460,6 +460,44 @@ describe.each(["new", "reused"] as const)(
 );
 
 describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role that stopped after recording, then set up again",
+  (role) => {
+    it("runs the delete workflow again, even once the policy is removed by hand", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      s.aws.refuseOnce("iam delete-role-policy", "Throttling");
+      await runDelete(s, op);
+      expect(op.failure?.code).toBe("aws-role-access-delete-failed");
+      expect(
+        s.github
+          .environment(ENVIRONMENT)
+          ?.variables.get("RADIUS_ENVIRONMENT_DELETED")
+      ).toBe("true");
+
+      await runSetup(s, createSetupOperation(s, "op_setup_again"));
+      expect(
+        s.github
+          .environment(ENVIRONMENT)
+          ?.variables.get("RADIUS_ENVIRONMENT_DELETED")
+      ).toBe("false");
+      s.aws.role(ROLE)?.inline.delete(SETUP_POLICY);
+      const dispatches = () =>
+        s.outside.calls.filter(
+          (call) => call.command === "dispatch delete-environment workflow"
+        ).length;
+      const before = dispatches();
+
+      const again = await deleteFromAnotherSession(s);
+
+      expect(dispatches()).toBe(before + 1);
+      expect(again.failure?.code).toBe("radius-env-delete-failed");
+      expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+    });
+  }
+);
+
+describe.each(["new", "reused"] as const)(
   "environment delete on a %s role whose lock release landed but was never saved",
   (role) => {
     it("releases only the lock on Retry deletion, keeping an environment created again since", async () => {
