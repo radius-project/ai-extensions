@@ -646,6 +646,104 @@ function containerConnections(connections: unknown) {
   });
 }
 
+describe("connections kept from the published model", () => {
+  const databaseType = "Radius.Data/postgreSqlDatabases@2025-08-01-preview";
+  const secretType = "Radius.Security/secrets@2025-08-01-preview";
+
+  function runAgainstBaseline(model: object, baseline: object, status = 0) {
+    const directory = temporaryDirectory();
+    const baselineDirectory = temporaryDirectory();
+    fakeBicep(baselineDirectory, sarif([]), status, template(baseline));
+    fs.writeFileSync(path.join(baselineDirectory, "app.bicep"), "");
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(
+      process.execPath,
+      [checker, app, "--baseline", path.join(baselineDirectory, "app.bicep")],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          ...fakeBicep(directory, sarif([]), 0, template(model))
+        }
+      }
+    );
+  }
+
+  const db = radiusResource(databaseType, {});
+  const published = { db, web: { ...containerEnv({}), dependsOn: ["db"] } };
+
+  it("fails when a workload reaches its database only through a secret", () => {
+    const result = runAgainstBaseline(
+      {
+        db,
+        credentials: { ...radiusResource(secretType, {}), dependsOn: ["db"] },
+        web: { ...containerEnv({}), dependsOn: ["credentials"] }
+      },
+      published
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error connection-lost: web: the published model connects web to db/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ db: \{ source: db\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  it("accepts a workload that keeps its own connection", () => {
+    const result = runAgainstBaseline(
+      {
+        db,
+        credentials: { ...radiusResource(secretType, {}), dependsOn: ["db"] },
+        web: { ...containerEnv({}), dependsOn: ["db", "credentials"] }
+      },
+      published
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("stops when the published model does not compile", () => {
+    const result = runAgainstBaseline(published, published, 1);
+
+    assert.equal(result.status, 2);
+    assert.match(
+      result.stderr,
+      /could not be compiled to compare its connections/u
+    );
+  });
+
+  it("compares a connection to one instance of a resource loop", () => {
+    const caches = {
+      ...radiusResource("Radius.Data/redisCaches@2025-08-01-preview", {}),
+      copy: { name: "caches", count: 2 }
+    };
+    const looped = (index: number) => ({
+      caches,
+      web: {
+        ...containerEnv({}),
+        dependsOn: [`[format('caches[{0}]', ${index})]`]
+      }
+    });
+
+    assert.equal(runAgainstBaseline(looped(0), looped(0)).status, 0);
+    const result = runAgainstBaseline(looped(1), looped(0));
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /connection-lost: web: the published model connects web to caches\[0\]/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ caches: \{ source: caches\[0\]\.id/u
+    );
+  });
+});
+
 describe("managed Secret connection sources", () => {
   const managedSecretName = "[reference('cache').properties.secrets.name]";
 

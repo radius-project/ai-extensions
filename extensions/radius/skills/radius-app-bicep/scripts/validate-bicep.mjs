@@ -807,6 +807,55 @@ function checkConnectionSources(
   return failed;
 }
 
+// A `dependsOn` entry for one instance of a resource loop, such as
+// `[format('caches[{0}]', 0)]`.
+const LOOP_INSTANCE =
+  /^\[format\('([A-Za-z_][A-Za-z0-9_]*)\[\{0\}\]', (.+)\)\]$/u;
+
+// The connections in a compiled template: each `dependsOn` pair between two
+// resources other than secrets and the application. Bicep lists only direct
+// references there, so a workload that reaches a database only through a
+// secret has no pair for it. A pair to a loop instance keeps its index.
+function connectionPairs(template) {
+  const resources =
+    isPlainObject(template?.resources) ? template.resources : {};
+  const counts = (type) =>
+    typeof type === "string" &&
+    !type.startsWith("Radius.Security/secrets@") &&
+    !type.startsWith("Radius.Core/applications@");
+  const pairs = new Map();
+  for (const [from, resource] of Object.entries(resources)) {
+    if (!counts(resource?.type) || !Array.isArray(resource.dependsOn)) continue;
+    for (const to of resource.dependsOn) {
+      if (typeof to !== "string") continue;
+      const loop = LOOP_INSTANCE.exec(to);
+      const target = loop?.[1] ?? to;
+      if (counts(resources[target]?.type))
+        pairs.set(`${from}\u0000${to}`, {
+          from,
+          target,
+          reference: loop ? `${target}[${loop[2]}]` : to
+        });
+    }
+  }
+  return pairs;
+}
+
+// A later stage keeps every connection of the published model. Removing a
+// `dependsOn` entry that only a secret's reference replaced loses one.
+function checkLostConnections(template, baseline, app) {
+  const kept = connectionPairs(template);
+  let failed = false;
+  for (const [key, { from, target, reference }] of connectionPairs(baseline)) {
+    if (kept.has(key)) continue;
+    report(
+      `${app}: error connection-lost: ${from}: the published model connects ${from} to ${reference}, and this model does not. A reference through a secret does not keep a connection. Add \`connections: { ${target}: { source: ${reference}.id, disableDefaultEnvVars: true } }\` to ${from}, or reference ${reference}'s properties in ${from}'s own settings.`
+    );
+    failed = true;
+  }
+  return failed;
+}
+
 function checkRuntimeVariableExpansion(
   template,
   app,
@@ -1543,7 +1592,7 @@ function compileModel(app) {
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
-async function check(app, staged) {
+async function check(app, staged, baseline = null) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
   // reports the check as unavailable (exit 2) instead of failing to load
@@ -1563,9 +1612,10 @@ async function check(app, staged) {
   // alongside the compile, and its findings are reported first; a finding
   // still lets the compile's own diagnostics through, so one attempt reports
   // everything the model has to fix.
-  const [securityRules, compiled] = await Promise.all([
+  const [securityRules, compiled, published] = await Promise.all([
     inspectCompiledFiles(securityRuleModule, app, staged),
-    compileModel(app)
+    compileModel(app),
+    baseline === null ? null : compileModel(baseline)
   ]);
   securityRules.findings.forEach(report);
   if (securityRules.unavailable !== null) {
@@ -1629,6 +1679,21 @@ async function check(app, staged) {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
+  let baselineTemplate = null;
+  if (published !== null) {
+    try {
+      if (published.error) throw published.error;
+      if (published.status !== EXIT_SUCCESS)
+        throw new Error(`Bicep exited with status ${published.status}.`);
+      baselineTemplate = JSON.parse(published.stdout ?? "");
+    } catch (error) {
+      report(
+        `${app}: error checker-unavailable: the published model ${baseline} could not be compiled to compare its connections: ${error.message}`
+      );
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+  }
+
   const resolvedTypes = readResolvedTypes(app, staged);
   if (resolvedTypes.status === "unusable") {
     report(
@@ -1652,6 +1717,9 @@ async function check(app, staged) {
     app
   );
   const usernameCopy = checkUsernameCopies(template, app);
+  const lostConnection =
+    baselineTemplate !== null &&
+    checkLostConnections(template, baselineTemplate, app);
   const misplacedSecureParameter = checkSecureParameterTargets(
     template,
     app,
@@ -1666,6 +1734,7 @@ async function check(app, staged) {
         unresolvedRuntimeVariable ||
         incompatibleAggregateSecretAlias ||
         usernameCopy ||
+        lostConnection ||
         misplacedSecureParameter
     ) ?
       EXIT_MODEL_INVALID
@@ -1678,13 +1747,23 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
   const app = path.resolve(process.argv[2] || ".radius/app.bicep");
+  const flag = process.argv.indexOf("--baseline");
+  let baseline = null;
+  if (flag !== -1) {
+    const value = process.argv[flag + 1];
+    if (typeof value !== "string" || value.startsWith("-")) {
+      console.error("--baseline needs the path of the published model.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+    baseline = path.resolve(value);
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false);
+    return await check(app, false, baseline);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1710,7 +1789,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true);
+  const status = await check(app, true, baseline);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.
