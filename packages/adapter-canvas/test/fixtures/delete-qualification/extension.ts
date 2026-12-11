@@ -8,6 +8,7 @@ import {
 
 const preview = {
   accountId: 100,
+  repositoryId: 101,
   login: "qualification-fixture",
   target: {
     repo: "fixture-owner/fixture-repo",
