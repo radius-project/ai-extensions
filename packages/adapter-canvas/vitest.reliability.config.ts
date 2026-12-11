@@ -114,6 +114,7 @@ export default defineConfig({
       "src/server/services/deploy-request.test.ts",
       "src/server/services/{deployment-views,deployment-abandonment,deployment-abandonment-view,deployment-cleanup-details,deployed-view-state}.test.ts",
       "src/server/routes/deployments.test.ts",
+      "src/runtime/application-delete-tools.test.ts",
       "src/server/services/application-delete-reconciliation.test.ts",
       "../adapter-shared/src/immutable-delete-bundle.test.ts",
       "../adapter-shared/src/application-delete-recovery.test.ts",
