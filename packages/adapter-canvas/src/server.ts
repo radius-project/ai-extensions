@@ -145,6 +145,7 @@ import {
   finish,
   setStageState,
   OPERATION_KIND_DELETE,
+  isUnverifiedLegacyAzureDeleteForTarget,
   matchDeleteOperationEnvironment,
   providerMutationRecord,
   settleProviderMutation
@@ -2508,10 +2509,27 @@ export function createProductionCanvasServerRuntime(
     appParams,
     resolveRepoAppName: (repo, branch) => resolveRepoAppName(repo, branch),
     resolveEnvDeployment: (repo, environment, appName) =>
-      resolveEnvDeployment(repo, environment, appName),
+      resolveEnvDeployment(repo, environment, appName, cliExecPort),
     logError: (message) => console.error(message),
-    discoverEnvironmentTarget: createEnvironmentTargetReader(runCommand),
+    discoverEnvironmentTarget: createEnvironmentTargetReader(
+      (command, args, options) =>
+        runCommand(command, args, options, cliExecPort)
+    ),
     guardedAzureDeleteAdmission: guardedAzureDelete?.admission,
+    unverifiedLegacyAzureDelete:
+      options.reserveLegacyAzureDelete ?
+        (repo, environment, repoId) =>
+          operations
+            .all()
+            .find((op: unknown) =>
+              isUnverifiedLegacyAzureDeleteForTarget(
+                op,
+                repo,
+                environment,
+                repoId
+              )
+            )
+      : undefined,
     activeDeleteOperation: (repo, environment) => {
       return matchDeleteOperationEnvironment(
         operations.running(repo),

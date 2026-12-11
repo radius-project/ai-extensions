@@ -95,24 +95,30 @@ it.each(["credential", "environment", "package"] as const)(
   }
 );
 
-it.each(["unsent", "partial", "completed"] as const)(
+it.each([
+  ["unsent", undefined, "failed", 1],
+  ["partial", undefined, "succeeded", 0],
+  ["blocked", "blocked-by-apps", "action_required", 1],
+  ["completed", "completed", "succeeded_with_warnings", 1]
+] as const)(
   "releases the durable legacy claim only when safe: %s",
-  async (state) => {
+  async (scenario, outcome, state, settlements) => {
     const { operation, ports, reserve, settle } = fixture();
     await runWithLegacyAzureEnvironmentClaim(
       operation,
       ports,
       reserve,
       async (owned) => {
-        if (state !== "unsent")
+        if (scenario !== "unsent")
           await owned.deleteRadiusEnvironment({
             repo: "octo/todo",
             environment: "preview",
             provider: "azure"
           });
-        operation.state = state === "completed" ? "succeeded" : "failed";
+        operation.state = state;
+        return outcome;
       }
     );
-    expect(settle).toHaveBeenCalledTimes(state === "partial" ? 0 : 1);
+    expect(settle).toHaveBeenCalledTimes(settlements);
   }
 );

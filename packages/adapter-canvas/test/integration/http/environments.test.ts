@@ -928,7 +928,7 @@ describe("the async delete route through its background runner", () => {
       });
       const deletions = trackDeletions();
       let operation: DeletionOperation | undefined;
-      let task: Promise<void> | undefined;
+      let task: ReturnType<typeof runEnvironmentDeletion> | undefined;
       const harness = await start(listingScript("7\tdev"), {
         discoverEnvironmentTarget: async () => ({
           provider: "azure",

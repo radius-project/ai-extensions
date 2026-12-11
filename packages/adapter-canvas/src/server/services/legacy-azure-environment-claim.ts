@@ -1,6 +1,7 @@
 import type { DeploymentMutationClaims } from "@radius-project/adapter-shared";
 import type {
   DeletionOperation,
+  EnvironmentDeletionOutcome,
   EnvironmentDeletionPorts
 } from "./environment-deletion.js";
 
@@ -20,7 +21,7 @@ export async function runWithLegacyAzureEnvironmentClaim<
   operation: DeletionOperation,
   ports: Ports,
   reserve: Claim,
-  run: (ports: Ports) => Promise<void>
+  run: (ports: Ports) => Promise<EnvironmentDeletionOutcome | undefined>
 ): Promise<void> {
   const { repo, environment } = operation;
   const repoId = operation.request?.repoId;
@@ -45,12 +46,13 @@ export async function runWithLegacyAzureEnvironmentClaim<
       "An unresolved mutation owns this Azure target. Inspect the exact operation before retrying."
     );
   let possibleEffect = false;
+  let outcome: EnvironmentDeletionOutcome | undefined;
   async function mutate<T>(effect: () => Promise<T>) {
     possibleEffect = true;
     return effect();
   }
   try {
-    await run({
+    outcome = await run({
       ...ports,
       deleteRadiusEnvironment: (...args) =>
         mutate(() => ports.deleteRadiusEnvironment(...args)),
@@ -61,6 +63,6 @@ export async function runWithLegacyAzureEnvironmentClaim<
         mutate(() => ports.deleteStatePackage(...args))
     });
   } finally {
-    if (!possibleEffect || operation.state === "succeeded") claim.settle();
+    if (!possibleEffect || outcome !== undefined) claim.settle();
   }
 }

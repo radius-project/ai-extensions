@@ -1,3 +1,4 @@
+import { ChildProcess } from "node:child_process";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +18,7 @@ import {
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
 import { composeAzureEnvironmentDelete } from "../../../src/runtime/compose-azure-environment-delete.js";
 import { createProductionAzureEnvironmentDelete } from "../../../src/runtime/production-azure-environment-delete.js";
+import type { cliExec } from "../../../src/gh.js";
 import {
   login,
   ok,
@@ -348,6 +350,24 @@ it.each([
   }
 );
 
+const readLegacyAzureTarget: typeof cliExec = (
+  command,
+  args,
+  _options,
+  callback
+) => {
+  expect(command).toBe("gh");
+  const path = args[1];
+  if (path?.startsWith(`/repos/${target.repo}/deployments?`))
+    callback(null, "", "");
+  else if (path?.includes("/variables?"))
+    callback(null, "AZURE_CLIENT_ID\tazure-client", "");
+  else if (path === `/repos/${target.repo}` && args.includes(".id"))
+    callback(null, "5", "");
+  else throw new Error(`Unexpected read: ${args.join(" ")}`);
+  return new ChildProcess();
+};
+
 it("does not reserve or replay a restored legacy Azure deletion", async () => {
   const dir = await mkdtemp(join(tmpdir(), "radius-delete-legacy-http-"));
   const store = createFileOperationStore({
@@ -358,7 +378,8 @@ it("does not reserve or replay a restored legacy Azure deletion", async () => {
   );
   const runtime = createTestCanvasServerRuntime({
     executionOwner: createEnvironmentExecutionOwner(),
-    reserveLegacyAzureDelete: reserve
+    reserveLegacyAzureDelete: reserve,
+    cliExec: readLegacyAzureTarget
   });
   onTestFinished(async () => {
     await runtime.stopServer("legacy-delete", true);
@@ -404,5 +425,99 @@ it("does not reserve or replay a restored legacy Azure deletion", async () => {
   expect(await retry.json()).toMatchObject({
     code: "legacy-azure-deletion-unverified"
   });
+  await operations.persist();
+  operations.clear();
+  await configureOperationStore(store);
+
+  const fresh = await fetch(`${entry.baseUrl}/api/delete-environment`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: entry.baseUrl,
+      "sec-fetch-site": "same-origin",
+      "x-radius-mutation-nonce": String(entry.state.browserMutationNonce)
+    },
+    body: JSON.stringify({ repo: target.repo, environment: target.environment })
+  });
+  expect(fresh.status).toBe(409);
+  expect(await fresh.json()).toMatchObject({
+    code: "legacy-azure-deletion-unverified",
+    operationId: op.operationId
+  });
+  expect(operations.all()).toHaveLength(1);
   expect(reserve).not.toHaveBeenCalled();
+});
+
+it("releases the real SQLite target after the legacy app guard refuses deletion", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "radius-delete-app-guard-http-"));
+  const store = createFileOperationStore({
+    filePath: join(dir, "operations.json")
+  });
+  const claims = createDeploymentMutationClaims(dir);
+  const unexpected = vi.fn(() => {
+    throw new Error("Unexpected cleanup after the app guard refused");
+  });
+  const deleteRadiusEnvironment = vi.fn(async () => ({
+    outcome: "apps_present" as const
+  }));
+  const runtime = createTestCanvasServerRuntime({
+    executionOwner: createEnvironmentExecutionOwner(),
+    reserveLegacyAzureDelete: claims.reserveLegacyAzureDelete,
+    cliExec: readLegacyAzureTarget,
+    environmentDeletionPorts: {
+      deleteRadiusEnvironment,
+      readRepositoryId: async () => 5,
+      runAz: unexpected,
+      readAzureIdentity: unexpected,
+      withCredentialProvenanceLock: unexpected,
+      readCredentialProvenance: unexpected,
+      removeCredentialProvenance: unexpected,
+      clearEnvironmentCredentialProvenance: unexpected,
+      deleteGitHubEnvironment: unexpected,
+      deleteStatePackage: unexpected,
+      removeAwsEnvironmentAccess: unexpected,
+      removeAwsDeployIdentityLock: unexpected,
+      persist: () => operations.persist(),
+      errorMessage: String
+    }
+  });
+  onTestFinished(async () => {
+    await runtime.stopServer("legacy-app-guard", true);
+    operations.clear();
+    await configureOperationStore(disabledOperationStore());
+    await rm(dir, { force: true, recursive: true });
+  });
+  await configureOperationStore(store);
+  const entry = await runtime.getOrCreateServer(
+    "legacy-app-guard",
+    "environment"
+  );
+  const response = await fetch(`${entry.baseUrl}/api/delete-environment`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: entry.baseUrl,
+      "sec-fetch-site": "same-origin",
+      "x-radius-mutation-nonce": String(entry.state.browserMutationNonce)
+    },
+    body: JSON.stringify({ repo: target.repo, environment: target.environment })
+  });
+  expect(response.status).toBe(202);
+  const { operationId } = await response.json();
+  await vi.waitFor(() => {
+    expect(operations.get(operationId)).toMatchObject({
+      state: "action_required",
+      request: { legacyAzureDeleteUsesClaim: true },
+      terminal: { code: "environment-has-applications" }
+    });
+    const appDelete = claims.prepareDelete({
+      host: "github.com",
+      repositoryId: 5,
+      environment: target.environment
+    });
+    expect(appDelete).not.toBeNull();
+    appDelete?.close();
+  });
+  expect(deleteRadiusEnvironment).toHaveBeenCalledOnce();
+  expect(unexpected).not.toHaveBeenCalled();
 });

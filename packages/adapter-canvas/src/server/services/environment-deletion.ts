@@ -343,6 +343,8 @@ async function checkAwsDeletion(
   return { ok: true, trustSubjects };
 }
 
+export type EnvironmentDeletionOutcome = "blocked-by-apps" | "completed";
+
 /**
  * Run (or resume) an environment-deletion operation to completion.
  *
@@ -352,7 +354,7 @@ async function checkAwsDeletion(
 export async function runEnvironmentDeletion(
   op: DeletionOperation,
   ports: EnvironmentDeletionPorts
-): Promise<void> {
+): Promise<EnvironmentDeletionOutcome | undefined> {
   const repo = String(op.repo || "");
   const environment = String(op.environment || "");
   const provider = String(op.provider || "");
@@ -463,7 +465,7 @@ export async function runEnvironmentDeletion(
         }
       });
       await ports.persist();
-      return;
+      return "blocked-by-apps";
     } else {
       // The Radius environment delete could not be confirmed: the workflow
       // dispatch failed, the run was never found, it timed out, or it finished
@@ -862,6 +864,7 @@ export async function runEnvironmentDeletion(
     hasWarnings(op) ? "succeeded_with_warnings" : "succeeded"
   );
   await ports.persist();
+  return "completed";
 }
 
 // Record what the role cleanup removed, kept, and could not confirm, and close

@@ -2,4 +2,4 @@
 "radius": patch
 ---
 
-**Fixed:** Radius Canvas refuses to replay Azure environment deletions from older records when it cannot verify what ran. Inspect the original GitHub Actions run and the affected resources before proceeding.
+**Fixed:** Radius Canvas blocks another Azure environment deletion while the previous attempt remains unresolved, including after a restart. If Radius confirms that deployed applications prevented deletion, you can delete those applications and then try again.

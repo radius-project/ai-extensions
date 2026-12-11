@@ -1425,11 +1425,12 @@ export function cliExec(
 export function runCommand(
   cmd: string,
   args: string[],
-  opts: CommandOptions = {}
+  opts: CommandOptions = {},
+  execute: typeof cliExec = cliExec
 ): Promise<string> {
   const { stdin, ...execOpts } = opts;
   return new Promise((resolve, reject) => {
-    const child = cliExec(cmd, args, execOpts, (err, stdout, stderr) => {
+    const child = execute(cmd, args, execOpts, (err, stdout, stderr) => {
       if (err)
         reject(
           new CommandFailure(

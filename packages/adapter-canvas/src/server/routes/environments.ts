@@ -247,6 +247,23 @@ export async function handleDeleteEnvironment(
       return;
     }
     const { provider, target } = admission;
+    const unverified =
+      provider === "azure" ?
+        dependencies.unverifiedLegacyAzureDelete?.(repo, envName, target.repoId)
+      : undefined;
+    if (unverified) {
+      response.setHeader("Content-Type", "application/json");
+      response.writeHead(409);
+      response.end(
+        JSON.stringify({
+          code: "legacy-azure-deletion-unverified",
+          error:
+            "An earlier Azure deletion could not be verified. Inspect the original GitHub Actions run and affected resources; Radius will not start another deletion.",
+          operationId: unverified.operationId
+        })
+      );
+      return;
+    }
     // An environment is only classified Azure when its canonical
     // AZURE_CLIENT_ID variable is present, and AWS when AWS_ROLE_ARN is, so the
     // identity each cleanup stage targets was readable.
@@ -274,6 +291,8 @@ export async function handleDeleteEnvironment(
         dependencies.guardedAzureDeleteAdmission === "enabled"
       ) ?
         { guardedAzureDelete: true }
+      : includeAzureCleanup && dependencies.unverifiedLegacyAzureDelete ?
+        { legacyAzureDeleteUsesClaim: true }
       : {}),
       ...(includeAwsCleanup ?
         {
