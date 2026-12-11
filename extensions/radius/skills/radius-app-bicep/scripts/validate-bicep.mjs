@@ -458,8 +458,8 @@ function checkContainerImageBuildSources(
 
 // A container's codeReference must lead to the code the workload runs. These
 // packaging files describe how it is built or deployed instead, so they render a
-// link that answers the wrong question. Kept in step with the "Always skip" list
-// in ../references/source-code-references.md.
+// link that answers the wrong question. Kept in step with the "Source
+// references" rule in the radius-app-model skill.
 const packagingBasenamePatterns = [
   /^dockerfile$/u,
   /^dockerfile\..+$/u,
@@ -1274,7 +1274,7 @@ function checkUsernameCopies(template, app, parentPath = "") {
           continue;
         }
         report(
-          `${app}: error username-copy: ${resourcePath}.properties.containers.${containerKey}.env.${name}: this value repeats the username set at ${matches.map((source) => source.path).join(", ")}, so nothing keeps the two equal. Bind it to <resource>.properties.username where the schema exposes it, or to the one var the resource's username uses. See Provisioned service usernames in references/secrets-handling.md.`
+          `${app}: error username-copy: ${resourcePath}.properties.containers.${containerKey}.env.${name}: this value repeats the username set at ${matches.map((source) => source.path).join(", ")}, so nothing keeps the two equal. Bind it to <resource>.properties.username where the schema exposes it, or to the one var the resource's username uses. See "A database whose credentials you choose" in references/wiring.md of the radius-app-complete skill.`
         );
         failed = true;
       }

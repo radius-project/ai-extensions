@@ -4019,7 +4019,22 @@ describe("deploy flow", () => {
     expect(page.progressModal.style.display).toBe("none");
     expect(page.deployBtn.disabled).toBe(false);
     expect(inlineMessage(page.inlineStatus)).toContain("bad ref");
+    expect(page.inlineStatus.className).toBe("rad-inline rad-inline--error");
     expect(page.browser.clock.pending).toBe(0);
+  });
+
+  it("shows an expected next step from a refused deploy as information", async () => {
+    const page = fixture();
+    init(page);
+    await flushPromises();
+    page.browser.net.handle(DEPLOY_PATH, () =>
+      jsonResponse({ error: "Not ready yet.", severity: "info" }, false, 409)
+    );
+    page.deployBtn.dispatch("click");
+    await flushPromises();
+    expect(page.inlineStatus.className).toBe("rad-inline rad-inline--info");
+    expect(inlineMessage(page.inlineStatus)).toContain("Not ready yet.");
+    expect(page.deployBtn.disabled).toBe(false);
   });
 
   it("shows a default dispatch-failure message when the server omits one", async () => {

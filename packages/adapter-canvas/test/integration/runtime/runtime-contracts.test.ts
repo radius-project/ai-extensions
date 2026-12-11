@@ -209,9 +209,12 @@ describe("P0-A Radius runtime registration contract", () => {
         Parameters<typeof createDeploymentRepository>[0]["execute"]
       >((command, args, _options, callback) => {
         expect(command).toBe("gh");
+        // The model, then its origin record when the model exists.
         expect(args).toEqual([
           "api",
-          "/repos/explicit/app/contents/.radius/app.bicep?ref=feature"
+          expect.stringMatching(
+            /^\/repos\/explicit\/app\/contents\/\.radius\/app\.(bicep|origin\.json)\?ref=feature$/u
+          )
         ]);
         callback(null, JSON.stringify(metadata), "");
         return {};
@@ -263,7 +266,11 @@ describe("P0-A Radius runtime registration contract", () => {
           expect(harness.deps.deployment.owner.lookup().kind).toBe("missing");
           expect(harness.deps.deployment.owner.hasActiveWork()).toBe(false);
         }
-        expect(execute).toHaveBeenCalledOnce();
+        expect(
+          execute.mock.calls.filter(([, args]) =>
+            args.some((arg) => arg.includes("/.radius/app.bicep?"))
+          )
+        ).toHaveLength(1);
         expect(harness.getOrCreateServer).not.toHaveBeenCalled();
       } finally {
         await harness.extension.shutdown("test");
@@ -565,7 +572,11 @@ describe("P0-A Radius runtime registration contract", () => {
       expect(current().target.appFile).toBe(".radius/app.bicep");
       expect(current().attemptId).not.toBe(attemptId);
       expect(current().state.deployParams).not.toHaveProperty("appFile");
-      expect(harness.deps.readDeploymentModel).toHaveBeenCalledTimes(2);
+      expect(
+        vi
+          .mocked(harness.deps.readDeploymentModel)
+          .mock.calls.filter(([, , , path]) => path === ".radius/app.bicep")
+      ).toHaveLength(2);
       const prior = current();
       vi.mocked(harness.deps.readDeploymentModel).mockResolvedValue({
         status: "unavailable",

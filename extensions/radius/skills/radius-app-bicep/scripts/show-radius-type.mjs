@@ -7,6 +7,11 @@
 // registrations and digest-verified implementations from the release-pinned Azure
 // Recipe pack, and wires the matching Radius extension into staged bicepconfig.json.
 //
+// It prints a readable card for each type and a short Recipe summary, and saves
+// the full JSON contract outside the repository, at the path it prints last.
+// The pack source and implementation templates are in that file, not in the
+// output, because they are many times larger than the schemas.
+//
 // This is executable code rather than prompt guidance so release selection,
 // source confinement, cache safety, schema validation, and staged config
 // updates cannot be skipped by an agent. The installed plugin has no workspace
@@ -33,6 +38,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { beginRun, isPublishableExtraArtifact } from "./app-model-staging.mjs";
 import {
   DefinitionNotFoundError,
   buildSchema,
@@ -90,7 +96,15 @@ const RESOLVED_TYPES_CONTRACT_VERSION = 1;
 const RETRY_DELAY_MS = 300;
 const MAX_RETRY_DELAY_MS = 5_000;
 const USAGE =
-  "Usage: show-radius-type.mjs --staging <directory> Radius.<namespace>/<type>[@<api-version>] [...]";
+  "Usage: show-radius-type.mjs (--staging <directory> | --begin) [--no-recipes] Radius.<namespace>/<type>[@<api-version>] [...]";
+// The published files that a new run starts from. Each stage writes its own
+// origin record, so app.origin.json stays behind.
+const MODEL_FILES = [
+  "app.bicep",
+  "bicepconfig.json",
+  "custom-types.yaml",
+  "custom-types.tgz"
+];
 
 function message(error) {
   return error instanceof Error ? error.message : String(error);
@@ -130,10 +144,16 @@ function parseArguments(args) {
     return { help: true };
   }
   let stagingDir;
+  let begin = false;
+  let recipes = true;
   const selectors = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === "--staging") {
+    if (arg === "--begin" && !begin) {
+      begin = true;
+    } else if (arg === "--no-recipes") {
+      recipes = false;
+    } else if (arg === "--staging") {
       const value = args[index + 1];
       if (
         stagingDir !== undefined ||
@@ -150,8 +170,9 @@ function parseArguments(args) {
       selectors.push(parseResourceSelector(arg));
     }
   }
-  if (stagingDir === undefined || selectors.length === 0) throw usageError();
-  return { help: false, stagingDir, selectors };
+  if (begin === (stagingDir !== undefined) || selectors.length === 0)
+    throw usageError();
+  return { help: false, stagingDir, begin, recipes, selectors };
 }
 
 export function deriveExtensionReference(release) {
@@ -953,7 +974,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
       });
     }
 
-    if (resources.length > 0) {
+    if (resources.length > 0 && options.recipes !== false) {
       try {
         const pack = await loadManagedAzureRecipePack(identity.commit, options);
         for (const resource of resources) {
@@ -1038,6 +1059,208 @@ export async function resolveRadiusTypes(selectors, options = {}) {
   }
 }
 
+// The card shows this many levels below `properties`; the saved file has the rest.
+const CARD_DEPTH = 6;
+const DESCRIPTION_LIMIT = 200;
+
+// The first sentence of a generated description, and the sentence that gives
+// its default, without the "(Optional)" or "(Read Only)" prefix that the
+// card's flags already show.
+function descriptionNote(text) {
+  if (typeof text !== "string") return "";
+  const clean = text
+    .replace(/^\((?:Optional|Required|Read[ -]Only)\)\s*/iu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  // A sentence ends at . ! or ? before a capital letter, so "e.g. a value"
+  // does not end one.
+  const [first = "", ...rest] = clean.split(/(?<=[.!?])\s+(?=[A-Z`])/u);
+  const fallback = rest.find((sentence) =>
+    /^(?:[^.]*,\s*)?defaults to\b/iu.test(sentence)
+  );
+  return [first, fallback]
+    .filter((sentence) => sentence !== undefined)
+    .map((sentence) =>
+      sentence.length > DESCRIPTION_LIMIT ?
+        `${sentence.slice(0, DESCRIPTION_LIMIT - 3)}...`
+      : sentence
+    )
+    .join(" ");
+}
+
+// The object whose properties a card lists under a property, if any.
+function listedObject(schema) {
+  if (!isObject(schema)) return undefined;
+  if (schema.type === "array") return listedObject(schema.items);
+  if (schema.type !== "object") return undefined;
+  if (isObject(schema.properties) && Object.keys(schema.properties).length > 0)
+    return schema;
+  if (isObject(schema.variants)) return schema;
+  return listedObject(schema.additionalProperties);
+}
+
+function typeLabel(schema) {
+  if (!isObject(schema)) return "unknown";
+  if (Array.isArray(schema.enum))
+    return schema.enum.map((value) => `'${value}'`).join(" | ");
+  if (typeof schema.const === "string") return `'${schema.const}'`;
+  if (Array.isArray(schema.oneOf))
+    return schema.oneOf.map(typeLabel).join(" | ");
+  if (schema.type === "array") return `${typeLabel(schema.items)}[]`;
+  if (schema.type === "object") {
+    if (isObject(schema.variants))
+      return `object, by ${schema.discriminator}: ${Object.keys(schema.variants)
+        .map((name) => `'${name}'`)
+        .join(" | ")}`;
+    const named =
+      isObject(schema.properties) && Object.keys(schema.properties).length > 0;
+    return !named && isObject(schema.additionalProperties) ?
+        `map of ${typeLabel(schema.additionalProperties)}`
+      : "object";
+  }
+  return typeof schema.type === "string" ? schema.type : "unknown";
+}
+
+function propertyLine(name, schema, required, indent) {
+  const flags = [
+    ...(required ? ["required"] : []),
+    ...(schema.readOnly ? ["read-only"] : []),
+    ...(schema.writeOnly ? ["write-only"] : []),
+    ...(schema.sensitive ? ["sensitive"] : [])
+  ];
+  const note = descriptionNote(schema.description);
+  return `${indent}${name}: ${typeLabel(schema)}${flags.length > 0 ? ` (${flags.join(", ")})` : ""}${note ? ` - ${note}` : ""}`;
+}
+
+function propertyTree(schema, indent, depth, lines, skip = new Set()) {
+  const object = listedObject(schema);
+  if (object === undefined) return;
+  if (depth > CARD_DEPTH) {
+    lines.push(`${indent}... (deeper properties are in the saved JSON)`);
+    return;
+  }
+  const required = new Set(object.required ?? []);
+  for (const [name, property] of Object.entries(object.properties ?? {})) {
+    if (skip.has(name)) continue;
+    lines.push(propertyLine(name, property, required.has(name), indent));
+    propertyTree(property, `${indent}  `, depth + 1, lines);
+  }
+  for (const [name, variant] of Object.entries(object.variants ?? {})) {
+    lines.push(`${indent}when ${object.discriminator} is '${name}':`);
+    propertyTree(
+      variant,
+      `${indent}  `,
+      depth + 1,
+      lines,
+      new Set(Object.keys(object.properties ?? {}))
+    );
+  }
+}
+
+// What the deployed module takes and returns: its parameter names and the
+// value and secret keys of its `result` output, when they are literal.
+function implementationSummary(implementation) {
+  if (!isObject(implementation)) return [];
+  if (implementation.status !== "available")
+    return [
+      `  implementation: ${implementation.status}${implementation.message ? ` - ${implementation.message}` : ""}`
+    ];
+  const lines = [
+    `  implementation: ${implementation.resolvedSource ?? implementation.source} (${implementation.format})`
+  ];
+  const template = implementation.template;
+  if (!isObject(template)) return lines;
+  if (isObject(template.parameters))
+    lines.push(
+      `    parameters: ${Object.keys(template.parameters).join(", ") || "none"}`
+    );
+  const result = template.outputs?.result?.value;
+  if (isObject(result))
+    for (const key of ["values", "secrets"]) {
+      if (!(key in result)) continue;
+      lines.push(
+        `    ${key}: ${
+          isObject(result[key]) ?
+            Object.keys(result[key]).join(", ") || "none"
+          : "computed by the template"
+        }`
+      );
+    }
+  return lines;
+}
+
+function recipeSummary(recipe) {
+  if (!isObject(recipe)) return [];
+  const lines = [
+    `  Recipe: ${recipe.status}${recipe.recipePack ? ` in the ${recipe.recipePack} pack` : ""}${recipe.message ? ` - ${recipe.message}` : ""}`
+  ];
+  if (typeof recipe.definition === "string") {
+    const block = recipe.definition.split("\n");
+    const margin = Math.min(
+      ...block
+        .filter((line) => line.trim() !== "")
+        .map((line) => line.length - line.trimStart().length)
+    );
+    lines.push(
+      "  registration:",
+      ...block.map((line) => `    ${line.slice(margin)}`)
+    );
+  }
+  lines.push(...implementationSummary(recipe.implementation));
+  return lines;
+}
+
+// One card for each resolved type: `name`, the `properties` tree with each
+// property's type, flags, and first description sentence, then the Recipe.
+export function formatTypeCards(contract, savedFile, { recipes = true } = {}) {
+  const lines = [];
+  for (const resource of contract.resources) {
+    lines.push(`${resource.type}@${resource.apiVersion}`);
+    const root = resource.schema;
+    const required = new Set(root?.required ?? []);
+    for (const name of ["name", "properties"]) {
+      const property = root?.properties?.[name];
+      if (property === undefined) continue;
+      lines.push(propertyLine(name, property, required.has(name), "  "));
+      if (name === "properties") propertyTree(property, "    ", 1, lines);
+    }
+    lines.push(...recipeSummary(resource.recipe), "");
+  }
+  for (const missing of contract.notFound)
+    lines.push(`Not found: ${missing.type} - ${missing.message}`, "");
+  lines.push(
+    `Full JSON, with the schemas${recipes ? ", the Recipe pack, and each implementation template" : ""}, in a temporary file that needs no cleanup: ${savedFile}`
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+// Starts a run and copies the published model files into it, so a stage needs
+// no separate call to start its run before it looks up the types.
+function beginWithModel(radiusDir) {
+  const stagingDir = beginRun(radiusDir);
+  const published = path.dirname(stagingDir);
+  for (const entry of fs.readdirSync(published, { withFileTypes: true })) {
+    if (
+      entry.isFile() &&
+      (MODEL_FILES.includes(entry.name) ||
+        isPublishableExtraArtifact(entry.name))
+    )
+      fs.copyFileSync(
+        path.join(published, entry.name),
+        path.join(stagingDir, entry.name)
+      );
+  }
+  return stagingDir;
+}
+
+// Outside the repository, so the file never reaches a commit or a published run.
+async function saveContract(text) {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), "radius-types-"));
+  const file = path.join(directory, "types.json");
+  await fsp.writeFile(file, text, { mode: 0o600 });
+  return file;
+}
+
 export async function main(
   args = process.argv.slice(2),
   {
@@ -1045,7 +1268,8 @@ export async function main(
     stderr = process.stderr,
     resolve = resolveRadiusTypes,
     writeConfig = writeStagedBicepConfig,
-    writeResolvedTypes = writeStagedResolvedTypes
+    writeResolvedTypes = writeStagedResolvedTypes,
+    radiusDir
   } = {}
 ) {
   try {
@@ -1054,9 +1278,15 @@ export async function main(
       stdout.write(`${USAGE}\n`);
       return 0;
     }
-    const stagingDir = validateStagingDirectory(parsed.stagingDir);
+    let stagingInput = parsed.stagingDir;
+    if (parsed.begin) {
+      stagingInput = beginWithModel(radiusDir);
+      stdout.write(`Staging directory: ${stagingInput}\n`);
+    }
+    const stagingDir = validateStagingDirectory(stagingInput);
     const contract = await resolve(parsed.selectors, {
-      warn: (text) => stderr.write(`${text}\n`)
+      warn: (text) => stderr.write(`${text}\n`),
+      recipes: parsed.recipes
     });
     const output = `${JSON.stringify({
       contractVersion: contract.contractVersion,
@@ -1065,7 +1295,10 @@ export async function main(
     })}\n`;
     await writeConfig(stagingDir, contract.extension);
     await writeResolvedTypes(stagingDir, contract.resources);
-    stdout.write(output);
+    const savedFile = await saveContract(output);
+    stdout.write(
+      formatTypeCards(contract, savedFile, { recipes: parsed.recipes })
+    );
     return 0;
   } catch (error) {
     stderr.write(`${message(error)}\n`);

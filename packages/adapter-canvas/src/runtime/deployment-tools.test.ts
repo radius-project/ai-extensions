@@ -10,6 +10,7 @@ import {
   type DeploymentToolsPorts
 } from "./deployment-tools.js";
 import type { DeployModelSource } from "../server/services/deploy-model-source.js";
+import { hashAppBicep } from "../app-bicep-hash.js";
 
 const target = {
   repo: "fixture/app",
@@ -48,11 +49,20 @@ function fixture() {
       fromWorkspace: true
     })
   );
+  const readModelOnGitHub = vi.fn<DeploymentToolsPorts["readModelOnGitHub"]>(
+    async (): Promise<DeployModelSource> => ({ status: "missing" })
+  );
   return {
     runtime,
     workspace,
     readModel,
-    tools: createDeploymentTools({ runtime, workspace, readModel })
+    readModelOnGitHub,
+    tools: createDeploymentTools({
+      runtime,
+      workspace,
+      readModel,
+      readModelOnGitHub
+    })
   };
 }
 
@@ -112,6 +122,69 @@ describe("direct deployment tools", () => {
       "reader failed"
     );
     expect(runtime.owner.lookup().kind).toBe("missing");
+  });
+
+  describe("a model that a modeling stage recorded", () => {
+    const MODEL =
+      "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
+    // The model and its origin record from one source.
+    function files(record: Record<string, string>, fromWorkspace = true) {
+      const origin = JSON.stringify({
+        generatedAt: "2026-12-01T00:00:00Z",
+        sourceCommit: "a".repeat(40),
+        appBicepHash: hashAppBicep(MODEL),
+        ...record
+      });
+      return async (
+        _entry: unknown,
+        _repo: string,
+        _branch: string,
+        path: string
+      ): Promise<DeployModelSource> => ({
+        status: "available",
+        content: path === ".radius/app.bicep" ? MODEL : origin,
+        fromWorkspace
+      });
+    }
+
+    it.each([
+      [
+        "needs later stages",
+        { stage: "model" },
+        "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them with `--provider azure`, then commit and push .radius/, and deploy again."
+      ],
+      [
+        "is ready but not on GitHub",
+        { stage: "complete", provider: "azure" },
+        "Could not start the deploy: The model in this workspace is ready, but branch `topic` on GitHub does not have it yet. Commit and push .radius/, then deploy again. Nothing was deployed."
+      ]
+    ])(
+      "refuses a model that %s, as the Deploy button does",
+      async (_name, record, message) => {
+        const { tools, runtime, readModel } = fixture();
+        readModel.mockImplementation(files(record));
+        expect(await tools.start({ environment: "dev" })).toBe(message);
+        expect(runtime.owner.lookup().kind).toBe("missing");
+      }
+    );
+
+    it("names the branch to prepare for a model read from GitHub", async () => {
+      const { tools, readModel } = fixture();
+      readModel.mockImplementation(files({ stage: "model" }, false));
+      expect(await tools.start({ environment: "dev" })).toBe(
+        "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them in a Copilot session on branch `topic` of fixture/app with `--provider azure`, then commit and push .radius/, and deploy again."
+      );
+    });
+
+    it("deploys a ready model that GitHub has", async () => {
+      const { tools, readModel, readModelOnGitHub } = fixture();
+      const ready = files({ stage: "complete", provider: "azure" });
+      readModel.mockImplementation(ready);
+      readModelOnGitHub.mockImplementation(
+        files({ stage: "complete", provider: "azure" }, false)
+      );
+      expect(await tools.start({ environment: "dev" })).toContain("started");
+    });
   });
 
   it("uses the captured workspace for model selection instead of later host mutations", async () => {
@@ -196,7 +269,11 @@ describe("direct deployment tools", () => {
       appFile: ".radius/app.bicep"
     });
     expect(current.invocation.state.deployParams).not.toHaveProperty("appFile");
-    expect(readModel).toHaveBeenCalledOnce();
+    expect(
+      readModel.mock.calls.filter(
+        ([, , , path]) => path === ".radius/app.bicep"
+      )
+    ).toHaveLength(1);
   });
 
   it("selects an explicit repository model without inventing trusted workspace context", async () => {

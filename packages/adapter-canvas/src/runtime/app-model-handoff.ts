@@ -109,7 +109,7 @@ export interface AppModelHandoffDependencies {
     state: CanvasState
   ): Promise<AppSourceEvaluation>;
   send(message: HandoffMessage): Promise<void>;
-  // The radius-app-bicep skill bootstrap, the same JSON radius_generate_app
+  // The radius-app-model skill bootstrap, the same JSON radius_generate_app
   // returns. Each modeling handoff embeds it, so the agent starts the skill
   // without finding and calling the tool. A rejection abandons the handoff the
   // same way a failed send does.

@@ -1959,7 +1959,7 @@ export function initializeDeployingPage(
         deployBtn.disabled = false;
         refreshDeployBtn();
         showInline(
-          "error",
+          readString(result.payload, "severity") === "info" ? "info" : "error",
           readString(result.payload, "error") ||
             "Could not start the deployment."
         );

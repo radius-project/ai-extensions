@@ -86,8 +86,10 @@ const radiusTypeResolver = join(
   "scripts",
   "show-radius-type.mjs"
 );
-// The Radius modeling stage skills run the radius-app-bicep scripts. A skill is
-// installed as one folder, so each one ships its own copy of the built scripts.
+// The Radius modeling stage skills run the scripts in
+// skills/radius-app-bicep/scripts, which is not a skill itself. A skill is
+// installed as one folder, so each one ships its own copy of the built scripts,
+// and the plugin does not ship the scripts folder.
 const modelingStageSkills = [
   "radius-app-model",
   "radius-app-plan",
@@ -295,6 +297,10 @@ async function assembleDist(bundleInputs) {
     cpSync(builtSkillScripts, join(distDir, "skills", skill, "scripts"), {
       recursive: true
     });
+  rmSync(join(distDir, "skills", "radius-app-bicep"), {
+    recursive: true,
+    force: true
+  });
   writeThirdPartyNotices([
     ...bundleInputs,
     ...browserBundleInputs,
@@ -385,15 +391,15 @@ const installPath =
 
 function installToLocal() {
   try {
-    const skillFrom = join(distDir, "skills", "radius-app-bicep");
-    const sourceReferencesFrom = join(
+    const skillFrom = join(distDir, "skills", "radius-app-model", "SKILL.md");
+    const skillScriptFrom = join(
       distDir,
       "skills",
-      "radius-app-bicep",
-      "references",
-      "source-code-references.md"
+      "radius-app-model",
+      "scripts",
+      "validate-bicep.mjs"
     );
-    for (const requiredAsset of [skillFrom, sourceReferencesFrom]) {
+    for (const requiredAsset of [skillFrom, skillScriptFrom]) {
       if (!existsSync(requiredAsset)) {
         throw new Error(
           `Missing required local-install asset: ${requiredAsset}`
