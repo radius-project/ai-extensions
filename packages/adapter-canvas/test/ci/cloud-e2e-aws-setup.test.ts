@@ -575,7 +575,7 @@ const DEPLOY_ROLE_CASES = [
   )
 ];
 
-// The pinned containers Recipe (resource-types-contrib 581148d9,
+// The pinned containers Recipe (resource-types-contrib 900d7f49,
 // Compute/containers/recipes/aws/bicep/aws-eks-containers.bicep) creates an
 // AWS::IAM::Role and an AWS::EKS::PodIdentityAssociation through Cloud
 // Control, with the deploy role's credentials. These are the permissions each

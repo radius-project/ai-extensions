@@ -52,11 +52,7 @@ const EXTENSION_DIRECTORY = path.resolve(
 // Files known to still interpolate, each tracked to be fixed. Listing one here
 // is a deliberate, reviewable act: the entry says the vulnerability is present
 // and accepted for now, rather than letting it pass unnoticed.
-//
-// The AWS application delete workflow carries the same pattern the Azure ones
-// and the AWS deploy workflow shed. It is a separate change because the fix
-// cannot be verified from this repository.
-const KNOWN_UNHARDENED = new Set(["delete-aws.yml"]);
+const KNOWN_UNHARDENED = new Set<string>();
 
 interface Step {
   readonly name?: string;

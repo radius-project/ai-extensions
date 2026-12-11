@@ -106,8 +106,15 @@ describe("deployment workflow production bindings", () => {
       expect(
         providerWorkflow.getIn([...steps, preflight, "with", "force-delete"])
       ).toBe("${{ inputs.force }}");
-      expect(providerWorkflow.getIn([...steps, preflight + 1, "name"])).toBe(
-        credentialStep
+      const names = (
+        providerWorkflow.toJS() as {
+          jobs: { delete: { steps: { name: string }[] } };
+        }
+      ).jobs.delete.steps.map((step) => step.name);
+      // Only the offline AWS input check may sit between the identity
+      // preflight and the sign-in.
+      expect(names.slice(preflight + 1, names.indexOf(credentialStep))).toEqual(
+        provider === "azure" ? [] : ["Check AWS delete inputs"]
       );
     }
   );
