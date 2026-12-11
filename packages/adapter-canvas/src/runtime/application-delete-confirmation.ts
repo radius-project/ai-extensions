@@ -15,7 +15,7 @@ const refusalMessages: Record<NativeApprovalReason, string> = {
   // The desktop host auto-cancels elicitations in autopilot mode.
   cancelled:
     "The native approval prompt was cancelled before a decision was recorded. The desktop host cancels approval prompts automatically in autopilot mode; if this turn ran in autopilot, run the delete from an interactive turn.",
-  malformed: "The native approval prompt returned an unrecognized response.",
+  malformed: "The native approval prompt returned an unrecognized response."
 };
 
 // Raised only before any delete intent is recorded or sent.
@@ -24,19 +24,19 @@ class NativeApprovalRefusal extends Error {
 
   constructor(
     readonly reason: NativeApprovalReason,
-    readonly phase: NativeApprovalPhase,
+    readonly phase: NativeApprovalPhase
   ) {
     const message =
-      reason === "declined" && phase === "force"
-        ? "The force deletion was declined in the native approval prompt."
-        : refusalMessages[reason];
+      reason === "declined" && phase === "force" ?
+        "The force deletion was declined in the native approval prompt."
+      : refusalMessages[reason];
     super(`${message} No delete was dispatched.`);
     this.name = "NativeApprovalRefusal";
   }
 }
 
 export async function refuseOnNativeApprovalFailure<T>(
-  run: Promise<T>,
+  run: Promise<T>
 ): Promise<
   | T
   | {
@@ -56,7 +56,7 @@ export async function refuseOnNativeApprovalFailure<T>(
       stage: error.stage,
       phase: error.phase,
       reason: error.reason,
-      error: error.message,
+      error: error.message
     };
   }
 }
@@ -89,7 +89,7 @@ export function createApplicationDeleteConfirmation(host: {
       target,
       identity,
       workflow,
-      conflict,
+      conflict
     } = approval;
     signal.throwIfAborted();
     if (!host.supportsElicitation())
@@ -108,31 +108,31 @@ export function createApplicationDeleteConfirmation(host: {
         `Environment: ${target.environment}; application: ${target.application}; provider: ${identity.provider}`,
         `Deployment: ${identity.deploymentId}; run: ${identity.runId}; attempt: ${identity.runAttempt}`,
         `Tag: ${workflow.ref}; commit: ${workflow.commit}; workflow ID: ${workflow.id}`,
-        ...(force && proof
-          ? [`Conflict artifact: ${proof.artifactId}; digest: ${proof.digest}`]
-          : []),
-        ...(conflict
-          ? [
-              conflict.warning,
-              `Resource state: ${conflict.resourceState}; prior force: ${conflict.previouslyForced ? "yes" : "no"}`,
-              ...(conflict.cleanupInventoryUnavailable
-                ? ["Cleanup inventory is unavailable."]
-                : conflict.unrecoverableDeployments.map(
-                    (deployment) => `Potential leftover: ${deployment}`,
-                  )),
-            ]
-          : []),
+        ...(force && proof ?
+          [`Conflict artifact: ${proof.artifactId}; digest: ${proof.digest}`]
+        : []),
+        ...(conflict ?
+          [
+            conflict.warning,
+            `Resource state: ${conflict.resourceState}; prior force: ${conflict.previouslyForced ? "yes" : "no"}`,
+            ...(conflict.cleanupInventoryUnavailable ?
+              ["Cleanup inventory is unavailable."]
+            : conflict.unrecoverableDeployments.map(
+                (deployment) => `Potential leftover: ${deployment}`
+              ))
+          ]
+        : [])
       ].join("\n"),
       requestedSchema: {
         type: "object",
         properties: {
           approve: {
             type: "boolean",
-            title: force ? "Approve force deletion" : "Approve deletion",
-          },
+            title: force ? "Approve force deletion" : "Approve deletion"
+          }
         },
-        required: ["approve"],
-      },
+        required: ["approve"]
+      }
     });
     signal.throwIfAborted();
     const reason = refusalReason(response);

@@ -6,16 +6,16 @@ import { build, type Plugin } from "esbuild";
 export async function buildHostedDeleteQualification(
   outfile: string,
   sourceRef: string,
-  plugins: Plugin[] = [],
+  plugins: Plugin[] = []
 ) {
   if (!/^[0-9a-f]{40}$/u.test(sourceRef))
     throw new Error(
-      "Provide the full reviewed source commit SHA for the qualification build.",
+      "Provide the full reviewed source commit SHA for the qualification build."
     );
 
   await build({
     entryPoints: [
-      fileURLToPath(new URL("./hosted-extension.ts", import.meta.url)),
+      fileURLToPath(new URL("./hosted-extension.ts", import.meta.url))
     ],
     bundle: true,
     format: "esm",
@@ -25,15 +25,15 @@ export async function buildHostedDeleteQualification(
     alias: {
       yaml: resolve(
         dirname(fileURLToPath(import.meta.resolve("yaml"))),
-        "../browser/index.js",
+        "../browser/index.js"
       ),
       "jsonc-parser": createRequire(
-        import.meta.resolve("@radius-project/adapter-shared"),
-      ).resolve("jsonc-parser/lib/esm/main.js"),
+        import.meta.resolve("@radius-project/adapter-shared")
+      ).resolve("jsonc-parser/lib/esm/main.js")
     },
     external: ["@github/copilot-sdk", "@github/copilot-sdk/extension"],
     legalComments: "none",
-    plugins,
+    plugins
   });
 }
 
@@ -44,7 +44,7 @@ if (
   const [outfile, sourceRef] = process.argv.slice(2);
   if (!outfile || !sourceRef)
     throw new Error(
-      "Usage: node build-hosted.ts <outfile> <source-commit-sha>",
+      "Usage: node build-hosted.ts <outfile> <source-commit-sha>"
     );
   await buildHostedDeleteQualification(outfile, sourceRef);
 }

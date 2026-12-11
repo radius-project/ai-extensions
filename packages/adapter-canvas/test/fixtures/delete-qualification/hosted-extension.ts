@@ -8,12 +8,12 @@ import { promisify } from "node:util";
 import { joinSession } from "@github/copilot-sdk/extension";
 import {
   createApplicationDeleteRecovery,
-  createDeploymentMutationClaims,
+  createDeploymentMutationClaims
 } from "@radius-project/adapter-shared";
 import { getGitHubIdentity, redactGhCredentials } from "../../../src/gh.js";
 import {
   createApplicationDeleteConfirmation,
-  refuseOnNativeApprovalFailure,
+  refuseOnNativeApprovalFailure
 } from "../../../src/runtime/application-delete-confirmation.js";
 import { createApplicationDeleteTools } from "../../../src/runtime/application-delete-tools.js";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
@@ -22,11 +22,11 @@ import { deploymentLookupFor } from "../../../src/server/services/deployment-loo
 
 const git = promisify(execFile);
 const workspace = await realpath(
-  fileURLToPath(new URL("../../../", import.meta.url)),
+  fileURLToPath(new URL("../../../", import.meta.url))
 );
 if (workspace !== (await realpath(process.cwd()))) {
   throw new Error(
-    "Run the qualification extension only in its disposable workspace.",
+    "Run the qualification extension only in its disposable workspace."
   );
 }
 
@@ -35,7 +35,7 @@ function isRecord(input: unknown): input is Record<string, unknown> {
 }
 
 const config: unknown = JSON.parse(
-  await readFile(new URL("target.json", import.meta.url), "utf8"),
+  await readFile(new URL("target.json", import.meta.url), "utf8")
 );
 if (
   !isRecord(config) ||
@@ -49,31 +49,31 @@ if (
   !/^[a-z0-9][a-z0-9-]*$/iu.test(config.login)
 ) {
   throw new Error(
-    "A local qualification target and GitHub login are required.",
+    "A local qualification target and GitHub login are required."
   );
 }
 const target = {
   repo: config.repo,
   environment: config.environment,
-  application: config.application,
+  application: config.application
 };
 const configuredLogin = config.login;
 
 async function assertWorkspace() {
   const { stdout } = await git("git", ["remote", "get-url", "origin"], {
-    cwd: workspace,
+    cwd: workspace
   });
   const origin = stdout
     .trim()
     .match(
-      /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+)$/iu,
+      /^(?:https:\/\/github\.com\/|git@github\.com:)([\w.-]+\/[\w.-]+)$/iu
     );
   if (
     origin?.[1]?.replace(/\.git$/iu, "").toLowerCase() !==
     target.repo.toLowerCase()
   ) {
     throw new Error(
-      "The disposable workspace origin does not match the qualification repository.",
+      "The disposable workspace origin does not match the qualification repository."
     );
   }
 }
@@ -87,9 +87,9 @@ const recovery = createApplicationDeleteRecovery(
       process.env.USERPROFILE || homedir(),
       ".copilot",
       "radius",
-      "deployment-claims",
-    ),
-  ),
+      "deployment-claims"
+    )
+  )
 );
 let session: Awaited<ReturnType<typeof joinSession>> | undefined;
 const tools = createApplicationDeleteTools({
@@ -102,7 +102,7 @@ const tools = createApplicationDeleteTools({
     const { displayLogin } = await getGitHubIdentity({ fresh: true });
     if (displayLogin?.toLowerCase() !== configuredLogin.toLowerCase()) {
       throw new Error(
-        "The selected GitHub login does not match the qualification target.",
+        "The selected GitHub login does not match the qualification target."
       );
     }
     return displayLogin;
@@ -118,20 +118,20 @@ const tools = createApplicationDeleteTools({
       if (!session)
         throw new Error("The qualification session has not joined.");
       return session.ui.elicitation(params);
-    },
+    }
   }),
   awsEnabled: false,
   now: Date.now,
   id: randomUUID,
   recovery,
-  reportError: (error) => console.error(redactGhCredentials(String(error))),
+  reportError: (error) => console.error(redactGhCredentials(String(error)))
 });
 
 function context(invocation: { toolCallId: string; signal?: AbortSignal }) {
   const { signal } = invocation;
   if (!signal)
     throw new Error(
-      "The host did not supply an invocation cancellation signal.",
+      "The host did not supply an invocation cancellation signal."
     );
   return {
     requestId: invocation.toolCallId,
@@ -140,7 +140,7 @@ function context(invocation: { toolCallId: string; signal?: AbortSignal }) {
       if (!session)
         throw new Error("The qualification session has not joined.");
       signal.throwIfAborted();
-    },
+    }
   };
 }
 
@@ -157,9 +157,9 @@ session = await joinSession({
           deploymentId: { type: "string" },
           runUrl: { type: "string" },
           runAttempt: { type: "integer", minimum: 1 },
-          force: { type: "boolean" },
+          force: { type: "boolean" }
         },
-        required: ["deploymentId", "runUrl", "runAttempt", "force"],
+        required: ["deploymentId", "runUrl", "runAttempt", "force"]
       },
       handler(args, invocation) {
         if (
@@ -173,7 +173,7 @@ session = await joinSession({
           typeof args.force !== "boolean"
         ) {
           throw new Error(
-            "An exact deployment and run selection and an explicit force flag are required.",
+            "An exact deployment and run selection and an explicit force flag are required."
           );
         }
         return refuseOnNativeApprovalFailure(
@@ -184,20 +184,20 @@ session = await joinSession({
                 deploymentId: args.deploymentId,
                 runUrl: args.runUrl,
                 runAttempt: args.runAttempt,
-                provider: "azure",
+                provider: "azure"
               },
-              force: args.force,
+              force: args.force
             },
-            context(invocation),
-          ),
+            context(invocation)
+          )
         );
-      },
+      }
     },
     {
       name: "radius_qualify_azure_application_delete_status",
       description:
         "Read the disposable target's application delete claim without settling or resending it.",
-      handler: (_args, invocation) => tools.status(target, context(invocation)),
+      handler: (_args, invocation) => tools.status(target, context(invocation))
     },
     {
       name: "radius_qualify_azure_application_force_result",
@@ -207,14 +207,14 @@ session = await joinSession({
         type: "object",
         additionalProperties: false,
         properties: { runId: { type: "integer", minimum: 1 } },
-        required: ["runId"],
+        required: ["runId"]
       },
       handler(args, invocation) {
         if (!isRecord(args) || typeof args.runId !== "number") {
           throw new Error("The exact GitHub run ID is required.");
         }
         return tools.forcedResult(target, args.runId, context(invocation));
-      },
+      }
     },
     {
       name: "radius_qualify_azure_application_delete_reconcile",
@@ -224,16 +224,16 @@ session = await joinSession({
         type: "object",
         additionalProperties: false,
         properties: { runId: { type: "integer", minimum: 1 } },
-        required: ["runId"],
+        required: ["runId"]
       },
       handler(args, invocation) {
         if (!isRecord(args) || typeof args.runId !== "number") {
           throw new Error("The exact GitHub run ID is required.");
         }
         return tools.reconcile(target, args.runId, context(invocation));
-      },
-    },
-  ],
+      }
+    }
+  ]
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
@@ -242,14 +242,14 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
       (outcome) => {
         if (!outcome.complete)
           console.error(
-            "Qualification shutdown was incomplete; inspect the original delete claim.",
+            "Qualification shutdown was incomplete; inspect the original delete claim."
           );
         process.exit(outcome.complete ? 0 : 1);
       },
       (error: unknown) => {
         console.error(redactGhCredentials(String(error)));
         process.exit(1);
-      },
+      }
     );
   });
 }

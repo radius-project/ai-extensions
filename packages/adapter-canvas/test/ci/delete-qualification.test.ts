@@ -1,6 +1,9 @@
-import { execFileSync } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { renderImmutableDeleteBundle } from "@radius-project/adapter-shared";
 import { build } from "esbuild";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
@@ -9,6 +12,14 @@ import {
   executeNoopDispatch,
   type Preview
 } from "../fixtures/delete-qualification/approval.js";
+import { buildHostedDeleteQualification } from "../fixtures/delete-qualification/build-hosted.js";
+import {
+  approved,
+  file,
+  login,
+  readTemplate,
+  target
+} from "../support/server/application-delete-fixture.js";
 
 const preview: Preview = {
   accountId: 12,
@@ -234,6 +245,178 @@ it("starts the standalone bundle and exercises the registered probe with a mock 
     }
   ]);
 });
+
+it("starts the hosted bundle, fails closed, and returns a native decline without sending or retaining a claim", async () => {
+  const workspace = await mkdtemp(join(tmpdir(), "radius-hosted-delete-"));
+  try {
+    const extension = join(workspace, ".github", "extensions", "qualification");
+    const profile = join(workspace, "profile");
+    await mkdir(extension, { recursive: true });
+    await mkdir(profile);
+    const bundle = join(extension, "extension.mjs");
+    const env = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      HOME: profile,
+      USERPROFILE: profile,
+      TMP: workspace,
+      TEMP: workspace,
+      TMPDIR: workspace,
+      GIT_CONFIG_NOSYSTEM: "1"
+    };
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: workspace, env, stdio: "pipe" });
+    const start = (cwd: string) =>
+      spawnSync(process.execPath, [bundle], {
+        cwd,
+        env,
+        encoding: "utf8",
+        timeout: 4_000
+      });
+
+    const source = "a".repeat(40);
+    const commit = "b".repeat(40);
+    const root = `/repos/${target.repo}`;
+    const workflowDir = ".github/workflows";
+    const run = `${root}/actions/runs/${approved.runId}`;
+    const responses: Record<string, string> = {};
+    const json = (path: string, value: unknown) => {
+      responses[path] = JSON.stringify(value);
+    };
+    const { tag, workflows } = await renderImmutableDeleteBundle(
+      target.environment,
+      source,
+      "azure",
+      async (repo, path, ref) => {
+        const template = await readTemplate(
+          path.replace(".github/extension/", "")
+        );
+        json(
+          `/repos/${repo}/contents/${path}?ref=${ref}`,
+          file(path, template)
+        );
+        return template;
+      }
+    );
+    json(root, { id: 5, full_name: target.repo, default_branch: "main" });
+    json("/user", { id: 17, login });
+    json(`${root}/releases/tags/${tag}`, {
+      tag_name: tag,
+      draft: false,
+      immutable: true
+    });
+    json(`${root}/git/ref/tags/${tag}`, {
+      ref: `refs/tags/${tag}`,
+      object: { type: "commit", sha: commit }
+    });
+    for (const [index, name] of [
+      "delete-application.yml",
+      "delete-environment.yml"
+    ].entries()) {
+      const path = `${workflowDir}/${name}`;
+      json(`${root}/actions/workflows/${name}`, {
+        id: 21 + index,
+        state: "active",
+        path
+      });
+      json(`${root}/contents/${path}`, { path, type: "file" });
+    }
+    for (const [name, body] of Object.entries(workflows)) {
+      const path = `${workflowDir}/${name}`;
+      json(`${root}/contents/${path}?ref=${commit}`, file(path, body));
+    }
+    responses[
+      `${root}/environments/${target.environment}/variables?per_page=100`
+    ] = "AZURE_CLIENT_ID";
+    responses[
+      `${root}/deployments?per_page=100&environment=${target.environment}`
+    ] = approved.deploymentId;
+    responses[
+      `${root}/deployments/${approved.deploymentId}/statuses?per_page=1`
+    ] = `success\t${approved.runUrl}\t`;
+    responses[run] = [
+      `${workflowDir}/run-rad-commands.yml`,
+      "completed",
+      "success",
+      approved.runAttempt,
+      commit,
+      "",
+      approved.runId,
+      target.repo,
+      "workflow_dispatch"
+    ].join("\t");
+    json(`${run}/artifacts?per_page=100`, {
+      artifacts: [
+        {
+          id: 1,
+          name: "radius-deploy-status-dev-todo",
+          workflow_run: { id: approved.runId }
+        }
+      ]
+    });
+
+    const ports = fileURLToPath(
+      new URL(
+        "../fixtures/delete-qualification/hosted-smoke-ports.ts",
+        import.meta.url
+      )
+    );
+    await Promise.all([
+      writeFile(
+        join(extension, "target.json"),
+        JSON.stringify({ ...target, login })
+      ),
+      writeFile(
+        join(extension, "github.json"),
+        JSON.stringify({
+          responses,
+          progress: {
+            schemaVersion: 1,
+            environment: target.environment,
+            application: target.application,
+            runId: approved.runId,
+            sequence: 1,
+            resources: []
+          }
+        })
+      ),
+      buildHostedDeleteQualification(bundle, source, [
+        {
+          name: "offline-hosted-ports",
+          setup(builder) {
+            builder.onResolve(
+              {
+                filter:
+                  /(?:^@github\/copilot-sdk\/extension$|\/(?:gh|production-github-account-context)\.js$)/
+              },
+              ({ importer }) =>
+                /[/\\]hosted-extension\.ts$/u.test(importer) ?
+                  { path: ports }
+                : undefined
+            );
+          }
+        }
+      ])
+    ]);
+
+    git("init", "--quiet");
+    git("remote", "add", "origin", "https://github.com/fixture/wrong.git");
+    const wrongDirectory = start(profile);
+    expect(wrongDirectory.status).toBe(1);
+    expect(wrongDirectory.stderr).toContain("only in its disposable workspace");
+    const wrongOrigin = start(workspace);
+    expect(wrongOrigin.status).toBe(1);
+    expect(wrongOrigin.stderr).toContain("origin does not match");
+
+    git("remote", "set-url", "origin", `https://github.com/${target.repo}.git`);
+    const declined = start(workspace);
+    expect(declined.error).toBeUndefined();
+    expect(declined.status, declined.stderr).toBe(0);
+    expect(declined.stdout).toBe("hosted smoke passed\n");
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+}, 15_000);
 
 it("mirrors the approved dispatch path without credentials or write permissions", async () => {
   const load = async (path: string) =>
