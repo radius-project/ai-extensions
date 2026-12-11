@@ -465,7 +465,9 @@ describe("generated fake CLI script", () => {
           [script, "gh", ...args],
           {
             env: {
-              ...process.env,
+              ...(process.env.SystemRoot ?
+                { SystemRoot: process.env.SystemRoot }
+              : {}),
               RADIUS_FAKE_CLI_SCENARIO: scenario,
               RADIUS_FAKE_CLI_LOG: log
             }
