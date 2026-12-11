@@ -227,6 +227,20 @@ describe("judgeServiceFootprint", () => {
       domain: ""
     });
   });
+  it("names every resource whose ownership AWS didn't answer for, since it can't be counted", () => {
+    const cache = `ElastiCache serverless cache redis-b (creating) in ${MAIN.region} is listed, but AWS didn't give its tags`;
+    const bucket = `S3 bucket objectstorage-b in ${MAIN.region} is listed, but AWS didn't give its tags`;
+    expect(
+      judgeServiceFootprint(
+        footprint({ unresolved: [cache, bucket] }),
+        ENVIRONMENT,
+        BUCKET
+      ).problems
+    ).toEqual([
+      `${cache}, so it can't be counted for environment ${ENVIRONMENT}.`,
+      `${bucket}, so it can't be counted for environment ${ENVIRONMENT}.`
+    ]);
+  });
 });
 
 describe("serviceFootprintLeft", () => {
@@ -260,6 +274,31 @@ describe("serviceFootprintLeft", () => {
         "RADTEST-AWS-NONE"
       )
     ).toEqual([]);
+  });
+
+  it("keeps a resource whose ownership AWS didn't answer for, such as a cache it is deleting", () => {
+    const deleting = `ElastiCache serverless cache redis-a (deleting) in ${MAIN.region} is listed, but AWS didn't give its tags`;
+    const domain = `OpenSearch domain search-a in ${MAIN.region} is listed, but AWS didn't give its tags`;
+    const empty = {
+      docdbInstances: [],
+      docdbClusters: [],
+      docdbSubnetGroups: [],
+      caches: [],
+      domains: [],
+      brokers: [],
+      buckets: []
+    };
+    expect(
+      serviceFootprintLeft(
+        MAIN.region,
+        footprint({
+          ...empty,
+          unresolved: [deleting, domain],
+          deletingCaches: ["redis-a"]
+        }),
+        ENVIRONMENT
+      )
+    ).toEqual([deleting, domain]);
   });
 });
 

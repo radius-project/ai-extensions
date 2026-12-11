@@ -215,21 +215,33 @@ export function judgeServiceFootprint(
     problems.push(
       `The app's storage connection names bucket ${bucket}, but the environment's bucket is ${found}.`
     );
+  // AWS lists these but didn't say whose they are, so none can be counted.
+  for (const label of footprint.unresolved)
+    problems.push(
+      `${label}, so it can't be counted for environment ${environment}.`
+    );
   return { problems, domain: only(footprint.domains) ?? "" };
 }
 
 /**
  * The environment's recipe services besides RDS that are left, as labels.
- * The DocumentDB final snapshot isn't counted; its own check deletes it.
+ * The DocumentDB final snapshot isn't counted; its own check deletes it. A
+ * resource AWS lists but whose tags it didn't give, such as a cache it is
+ * deleting, has no environment to filter on, so it always counts as left:
+ * the run holds the fixture's lease and started from a clean slate, so a
+ * recipe resource in the region is its own.
  */
 export function serviceFootprintLeft(
   region: string,
   footprint: RecipeServiceFootprint,
   environment: string
 ): string[] {
-  return serviceLabels(region, { ...footprint, docdbSnapshots: [] })
-    .filter((item) => item.environment === environment.toLowerCase())
-    .map((item) => item.label);
+  return [
+    ...serviceLabels(region, { ...footprint, docdbSnapshots: [] })
+      .filter((item) => item.environment === environment.toLowerCase())
+      .map((item) => item.label),
+    ...footprint.unresolved
+  ];
 }
 
 // --- The app role's grants ------------------------------------------------------
