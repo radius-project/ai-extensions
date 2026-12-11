@@ -20,8 +20,7 @@ const VALUES: Record<string, string> = {
     "mongodb://mongo-abc.cluster-x.us-east-2.docdb.amazonaws.com:27017",
   CONNECTION_SEARCH_ENDPOINT: `https://${SEARCH_HOST}`,
   CONNECTION_STORAGE_CONTAINERNAME: "objectstorage-abc123",
-  CONNECTION_STORAGE_ENDPOINT:
-    "https://objectstorage-abc123.s3.us-east-2.amazonaws.com",
+  CONNECTION_STORAGE_ENDPOINT: "https://s3.us-east-2.amazonaws.com",
   CONNECTION_STORAGE_REGION: "us-east-2",
   CONNECTION_MODELS_MODEL: "global.amazon.nova-2-lite-v1:0",
   CONNECTION_MODELS_ENDPOINT: "https://bedrock-runtime.us-east-2.amazonaws.com",
@@ -111,10 +110,14 @@ describe("readConnectionTargets", () => {
       ],
       storage: {
         bucket: "objectstorage-abc123",
-        endpoint: "https://objectstorage-abc123.s3.us-east-2.amazonaws.com",
+        endpoint: "https://s3.us-east-2.amazonaws.com",
         region: "us-east-2"
       },
-      search: { host: SEARCH_HOST, region: "us-east-2" },
+      search: {
+        host: SEARCH_HOST,
+        endpoint: `https://${SEARCH_HOST}`,
+        region: "us-east-2"
+      },
       models: {
         model: "global.amazon.nova-2-lite-v1:0",
         endpoint: "https://bedrock-runtime.us-east-2.amazonaws.com",
@@ -131,6 +134,18 @@ describe("readConnectionTargets", () => {
     expect(targets.services.map((service) => service.port)).toEqual([
       5432, 1433, 6380, 5671, 27017, 9200
     ]);
+    // The signed requests go to the same port as the TCP check.
+    expect(targets.search.endpoint).toBe(`https://${SEARCH_HOST}:9200`);
+  });
+
+  it("returns each rendered endpoint as it is, wrong hosts included, so the probes call it", () => {
+    const targets = read({
+      ...VALUES,
+      CONNECTION_STORAGE_ENDPOINT: "https://wrong-storage.invalid/",
+      CONNECTION_MODELS_ENDPOINT: "https://wrong-model.invalid"
+    });
+    expect(targets.storage.endpoint).toBe("https://wrong-storage.invalid");
+    expect(targets.models.endpoint).toBe("https://wrong-model.invalid");
   });
 
   it.each([
@@ -170,12 +185,12 @@ describe("readConnectionTargets", () => {
     [
       "a MongoDB endpoint that isn't a URL",
       { CONNECTION_MONGO_ENDPOINT: "mongo-abc:27017" },
-      'CONNECTION_MONGO_ENDPOINT is "mongo-abc:27017", not a mongodb://host URL.'
+      'CONNECTION_MONGO_ENDPOINT is "mongo-abc:27017", not a mongodb://host[:port] URL.'
     ],
     [
       "a search endpoint with another scheme",
       { CONNECTION_SEARCH_ENDPOINT: `http://${SEARCH_HOST}` },
-      "not a https://host URL."
+      "not a https://host[:port] URL."
     ],
     [
       "a search endpoint that isn't OpenSearch Service",
@@ -185,7 +200,35 @@ describe("readConnectionTargets", () => {
     [
       "a malformed storage endpoint",
       { CONNECTION_STORAGE_ENDPOINT: "https://" },
-      'CONNECTION_STORAGE_ENDPOINT is "https://", not a https://host URL.'
+      'CONNECTION_STORAGE_ENDPOINT is "https://", not a https://host[:port] URL.'
+    ],
+    [
+      "a storage endpoint with a path",
+      {
+        CONNECTION_STORAGE_ENDPOINT: "https://s3.us-east-2.amazonaws.com/bucket"
+      },
+      'CONNECTION_STORAGE_ENDPOINT is "https://s3.us-east-2.amazonaws.com/bucket", not a https://host[:port] URL.'
+    ],
+    [
+      "a models endpoint with a query",
+      {
+        CONNECTION_MODELS_ENDPOINT:
+          "https://bedrock-runtime.us-east-2.amazonaws.com?x=1"
+      },
+      "CONNECTION_MODELS_ENDPOINT"
+    ],
+    [
+      "a search endpoint with a fragment",
+      { CONNECTION_SEARCH_ENDPOINT: `https://${SEARCH_HOST}#x` },
+      "CONNECTION_SEARCH_ENDPOINT"
+    ],
+    [
+      "a storage endpoint with a user",
+      {
+        CONNECTION_STORAGE_ENDPOINT:
+          "https://key:secret@s3.us-east-2.amazonaws.com"
+      },
+      "CONNECTION_STORAGE_ENDPOINT"
     ],
     [
       "a models endpoint without a host",

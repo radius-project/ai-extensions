@@ -87,12 +87,24 @@ export function readConnectionTargets(
       );
     return number;
   };
+  // The probes call each endpoint by its origin, so a URL with anything more
+  // (a path, a query, a fragment, or a user) is refused rather than quietly
+  // trimmed. Every recipe renders `<scheme>://<host>[:<port>]`.
   const url = (connection: string, property: string, scheme: string): URL => {
     const raw = value(connection, property);
     const parsed = URL.canParse(raw) ? new URL(raw) : null;
-    if (!parsed || parsed.protocol !== `${scheme}:` || !parsed.hostname)
+    if (
+      !parsed ||
+      parsed.protocol !== `${scheme}:` ||
+      !parsed.hostname ||
+      !["", "/"].includes(parsed.pathname) ||
+      parsed.search ||
+      parsed.hash ||
+      parsed.username ||
+      parsed.password
+    )
       throw new Error(
-        `Container ${container}'s CONNECTION_${connection.toUpperCase()}_${property} is "${raw}", not a ${scheme}://host URL.`
+        `Container ${container}'s CONNECTION_${connection.toUpperCase()}_${property} is "${raw}", not a ${scheme}://host[:port] URL.`
       );
     return parsed;
   };
@@ -110,8 +122,8 @@ export function readConnectionTargets(
     throw new Error(
       `Container ${container}'s CONNECTION_SEARCH_ENDPOINT host ${search.hostname} is not an OpenSearch Service endpoint (<name>.<region>.es.amazonaws.com).`
     );
-  url("storage", "ENDPOINT", "https");
-  url("models", "ENDPOINT", "https");
+  const storage = url("storage", "ENDPOINT", "https");
+  const models = url("models", "ENDPOINT", "https");
   return {
     services: [
       ...hostPort,
@@ -130,13 +142,17 @@ export function readConnectionTargets(
     ],
     storage: {
       bucket: value("storage", "CONTAINERNAME"),
-      endpoint: value("storage", "ENDPOINT"),
+      endpoint: storage.origin,
       region: value("storage", "REGION")
     },
-    search: { host: search.hostname, region: searchRegion },
+    search: {
+      host: search.hostname,
+      endpoint: search.origin,
+      region: searchRegion
+    },
     models: {
       model: value("models", "MODEL"),
-      endpoint: value("models", "ENDPOINT"),
+      endpoint: models.origin,
       region: value("models", "REGION")
     }
   };

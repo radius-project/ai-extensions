@@ -97,8 +97,11 @@ export const PROBE_SCRIPT = [
 
 // What both AWS probe scripts share. Each prints one result line per check in
 // `$checks`: "<marker> <check> passed", or "denied:", "failed:", or
-// "untested:" and a detail. AccessDenied is "denied"; a missing tool or an
-// AWS CLI without the command is "untested".
+// "untested:" and a detail. A missing tool or an AWS CLI without the command
+// is "untested". A call is "denied" only when the service itself refused the
+// named operation: an AWS CLI error for a failure before the request, such as
+// getting the role's credentials, can carry AccessDenied too, so those are
+// checked first and are "failed", like the core AWS CLI error classifier.
 const AWS_PROBE_HELPERS = [
   `report() { echo "${PROBE_RESULT_MARKER} $1 $2"; }`,
   'work="${TMPDIR:-/tmp}"',
@@ -112,45 +115,50 @@ const AWS_PROBE_HELPERS = [
   'call() { out=$(aws --cli-connect-timeout 5 --cli-read-timeout 15 "$@" 2>&1 </dev/null); }',
   "verdict() {",
   '  case "$2" in',
-  '    *AccessDenied*|*"not authorized to perform"*) report "$1" "denied: $(oneline "$2")" ;;',
   '    *"Invalid choice"*) report "$1" "untested: $(oneline "$2")" ;;',
+  '    *"Error when retrieving credentials"*|*"Unable to locate credentials"*|*"Partial credentials found"*|*"Error loading SSO Token"*|*"Error when retrieving token"*|*ExpiredToken*|*"Token has expired"*|*InvalidClientTokenId*|*UnrecognizedClientException*|*InvalidIdentityToken*|*"security token included in the request is"*)',
+  '      report "$1" "failed: the probe got no working credentials: $(oneline "$2")" ;;',
+  '    *"An error occurred (AccessDenied) when calling the $3 operation"*|*"An error occurred (AccessDeniedException) when calling the $3 operation"*)',
+  '      report "$1" "denied: $(oneline "$2")" ;;',
   '    *) report "$1" "failed: $(oneline "$2")" ;;',
   "  esac",
   "}"
 ];
 
-// The app role probe. Every value arrives as a positional argument. S3 writes
-// an object, reads it back, and lists it, then deletes it and checks it is
-// gone, unless the 9th argument is "keep". Files go to $TMPDIR. OpenSearch takes the role's
-// credentials from the AWS CLI and signs with curl, which reads them from
-// stdin rather than its arguments. Bedrock answers one short Converse call.
+// The app role probe. Every value arrives as a positional argument, and each
+// call goes to the endpoint the app's connection renders. S3 writes an object,
+// reads it back, and lists it, then deletes it and checks it is gone, unless
+// the last argument is "keep". Files go to $TMPDIR. OpenSearch takes the
+// role's credentials from the AWS CLI and signs with curl, which reads them
+// from stdin rather than its arguments. Bedrock answers one short Converse
+// call.
 export const APP_ROLE_PROBE_SCRIPT = [
-  'run="$1"; key="$2"; bucket="$3"; s3_region="$4"; search_host="$5"; search_region="$6"; model="$7"; model_region="$8"; keep="$9"',
+  'run="$1"; key="$2"; bucket="$3"; s3_region="$4"; s3_endpoint="$5"; search_endpoint="$6"; search_region="$7"; model="$8"; model_region="$9"; model_endpoint="${10}"; keep="${11}"',
   'checks="s3 search models"',
   ...AWS_PROBE_HELPERS,
   "s3_list() {",
-  '  call s3api list-objects-v2 --bucket "$bucket" --prefix "$key" --query "Contents[].Key" --output text --region "$s3_region"',
+  '  call s3api list-objects-v2 --bucket "$bucket" --prefix "$key" --query "Contents[].Key" --output text --region "$s3_region" --endpoint-url "$s3_endpoint"',
   "}",
   "check_s3() {",
   '  printf \'radius cloud e2e probe %s\\n\' "$run" >"$work/probe-put" ||',
   '    { report s3 "untested: could not write $work/probe-put"; return; }',
-  '  call s3api put-object --bucket "$bucket" --key "$key" --body "$work/probe-put" --region "$s3_region" ||',
-  '    { verdict s3 "put-object $key: $out"; return; }',
-  '  call s3api get-object --bucket "$bucket" --key "$key" --region "$s3_region" "$work/probe-got" ||',
-  '    { verdict s3 "get-object $key: $out"; return; }',
+  '  call s3api put-object --bucket "$bucket" --key "$key" --body "$work/probe-put" --region "$s3_region" --endpoint-url "$s3_endpoint" ||',
+  '    { verdict s3 "put-object $key: $out" PutObject; return; }',
+  '  call s3api get-object --bucket "$bucket" --key "$key" --region "$s3_region" --endpoint-url "$s3_endpoint" "$work/probe-got" ||',
+  '    { verdict s3 "get-object $key: $out" GetObject; return; }',
   // Command substitution strips trailing newlines, so each read ends with a
   // sentinel and the comparison sees every byte.
   '  [ "$(cat "$work/probe-got"; echo .)" = "$(cat "$work/probe-put"; echo .)" ] ||',
   '    { report s3 "failed: get-object $key returned other bytes than put-object wrote"; return; }',
-  '  s3_list || { verdict s3 "list-objects-v2: $out"; return; }',
+  '  s3_list || { verdict s3 "list-objects-v2: $out" ListObjectsV2; return; }',
   '  case "$out" in',
   '    *"$key"*) ;;',
   '    *) report s3 "failed: list-objects-v2 did not return $key: $(oneline "$out")"; return ;;',
   "  esac",
   '  if [ "$keep" = keep ]; then report s3 passed; return; fi',
-  '  call s3api delete-object --bucket "$bucket" --key "$key" --region "$s3_region" ||',
-  '    { verdict s3 "delete-object $key: $out"; return; }',
-  '  s3_list || { verdict s3 "list-objects-v2 after delete-object $key: $out"; return; }',
+  '  call s3api delete-object --bucket "$bucket" --key "$key" --region "$s3_region" --endpoint-url "$s3_endpoint" ||',
+  '    { verdict s3 "delete-object $key: $out" DeleteObject; return; }',
+  '  s3_list || { verdict s3 "list-objects-v2 after delete-object $key: $out" ListObjectsV2; return; }',
   '  case "$out" in',
   '    *"$key"*) report s3 "failed: list-objects-v2 still returned $key after delete-object"; return ;;',
   "  esac",
@@ -160,7 +168,7 @@ export const APP_ROLE_PROBE_SCRIPT = [
   '  status=$(printf \'user = "%s:%s"\\nheader = "x-amz-security-token: %s"\\n\' "$key_id" "$secret" "$token" |',
   '    curl --config - --silent --show-error --max-time 20 --aws-sigv4 "aws:amz:$search_region:es" \\',
   '      --request "$1" --header "Content-Type: application/json" ${3:+--data-binary "$3"} \\',
-  '      --output "$work/search-body" --write-out "%{http_code}" "https://$search_host$2" 2>"$work/search-error")',
+  '      --output "$work/search-body" --write-out "%{http_code}" "$search_endpoint$2" 2>"$work/search-error")',
   "  code=$?",
   '  if [ "$code" -ne 0 ]; then',
   '    error=$(cat "$work/search-error")',
@@ -172,7 +180,13 @@ export const APP_ROLE_PROBE_SCRIPT = [
   "  fi",
   '  case "$status" in',
   "    2??) return 0 ;;",
-  '    403) report search "denied: $1 $2 returned 403: $(oneline "$(cat "$work/search-body")")" ;;',
+  // OpenSearch answers 403 for a bad signature or token too, so only its
+  // authorization refusal is a denial.
+  '    403) body=$(cat "$work/search-body")',
+  '      case "$body" in',
+  '        *"is not authorized to perform"*) report search "denied: $1 $2 returned 403: $(oneline "$body")" ;;',
+  '        *) report search "failed: $1 $2 returned 403 without refusing the role: $(oneline "$body")" ;;',
+  "      esac ;;",
   '    *) report search "failed: $1 $2 returned $status: $(oneline "$(cat "$work/search-body")")" ;;',
   "  esac",
   "  return 1",
@@ -198,8 +212,8 @@ export const APP_ROLE_PROBE_SCRIPT = [
   "  report search passed",
   "}",
   "check_models() {",
-  '  call bedrock-runtime converse --model-id "$model" --messages \'[{"role":"user","content":[{"text":"Reply with OK."}]}]\' --inference-config maxTokens=8 --region "$model_region" ||',
-  '    { verdict models "converse: $out"; return; }',
+  '  call bedrock-runtime converse --model-id "$model" --messages \'[{"role":"user","content":[{"text":"Reply with OK."}]}]\' --inference-config maxTokens=8 --region "$model_region" --endpoint-url "$model_endpoint" ||',
+  '    { verdict models "converse: $out" Converse; return; }',
   '  case "$out" in',
   "    *stopReason*) report models passed ;;",
   '    *) report models "failed: converse gave no stopReason: $(oneline "$out")" ;;',
@@ -210,15 +224,16 @@ export const APP_ROLE_PROBE_SCRIPT = [
   "check_models"
 ].join("\n");
 
-// The deny-all probe: the bucket and region arrive as positional arguments.
+// The deny-all probe: the bucket, region, and endpoint arrive as positional
+// arguments. It passes only when S3 itself refuses ListObjectsV2.
 export const DENY_ALL_PROBE_SCRIPT = [
-  'bucket="$1"; region="$2"',
+  'bucket="$1"; region="$2"; endpoint="$3"',
   'checks="s3-denied"',
   ...AWS_PROBE_HELPERS,
-  'if call s3api list-objects-v2 --bucket "$bucket" --max-items 1 --region "$region"; then',
+  'if call s3api list-objects-v2 --bucket "$bucket" --max-items 1 --region "$region" --endpoint-url "$endpoint"; then',
   "  report s3-denied passed",
   "else",
-  '  verdict s3-denied "list-objects-v2: $out"',
+  '  verdict s3-denied "list-objects-v2: $out" ListObjectsV2',
   "fi"
 ].join("\n");
 
@@ -241,6 +256,8 @@ export interface StorageTarget {
 /** The OpenSearch domain an app container's search connection names. */
 export interface SearchTarget {
   readonly host: string;
+  // The rendered endpoint's origin, `https://<host>[:<port>]`.
+  readonly endpoint: string;
   readonly region: string;
 }
 
@@ -911,10 +928,12 @@ function awsProbes(
           key,
           storage.bucket,
           storage.region,
-          search.host,
+          storage.endpoint,
+          search.endpoint,
           search.region,
           models.model,
           models.region,
+          models.endpoint,
           keep ? "keep" : "delete"
         ]
       }),
@@ -937,7 +956,7 @@ function awsProbes(
         probe: "deny-all",
         serviceAccount: appRole.denyAllServiceAccount,
         script: DENY_ALL_PROBE_SCRIPT,
-        args: [storage.bucket, storage.region]
+        args: [storage.bucket, storage.region, storage.endpoint]
       }),
       rows: (end) => [
         judgeDenyAll(

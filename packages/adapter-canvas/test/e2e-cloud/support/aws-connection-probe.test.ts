@@ -69,11 +69,12 @@ const APP_ROLE: AppRoleProbeInput = {
   denyAllServiceAccount: "radius-app-mysql-client",
   storage: {
     bucket: "objectstorage-abc123",
-    endpoint: "https://objectstorage-abc123.s3.us-east-2.amazonaws.com",
+    endpoint: "https://s3.us-east-2.amazonaws.com",
     region: "us-east-2"
   },
   search: {
     host: "vpc-search-abc.us-east-2.es.amazonaws.com",
+    endpoint: "https://vpc-search-abc.us-east-2.es.amazonaws.com",
     region: "us-east-2"
   },
   models: {
@@ -881,18 +882,45 @@ describe("runConnectionCheck", () => {
         KEY,
         "objectstorage-abc123",
         "us-east-2",
-        APP_ROLE.search.host,
+        APP_ROLE.storage.endpoint,
+        APP_ROLE.search.endpoint,
         "us-east-2",
         APP_ROLE.models.model,
         "us-east-2",
+        APP_ROLE.models.endpoint,
         "delete"
       ]);
       expect(command(cluster, "deny-all").slice(3)).toEqual([
         "probe",
         "objectstorage-abc123",
-        "us-east-2"
+        "us-east-2",
+        APP_ROLE.storage.endpoint
       ]);
       expect(cluster.deleted).toHaveLength(4);
+    });
+
+    it("gives the Jobs the rendered endpoints, whatever their hosts and ports", async () => {
+      const cluster = probeCluster();
+      const rendered = {
+        ...APP_ROLE,
+        storage: {
+          ...APP_ROLE.storage,
+          endpoint: "https://wrong-storage.invalid"
+        },
+        search: {
+          ...APP_ROLE.search,
+          endpoint: `${APP_ROLE.search.endpoint}:9200`
+        },
+        models: { ...APP_ROLE.models, endpoint: "https://wrong-model.invalid" }
+      };
+      await check(cluster, [DB], IMAGE, rendered);
+      const args = command(cluster, "app-role");
+      expect(args).toContain("https://wrong-storage.invalid");
+      expect(args).toContain(`${APP_ROLE.search.endpoint}:9200`);
+      expect(args).toContain("https://wrong-model.invalid");
+      expect(command(cluster, "deny-all").at(-1)).toBe(
+        "https://wrong-storage.invalid"
+      );
     });
 
     it("keeps the probe's object when asked, and says so", async () => {
@@ -1254,7 +1282,9 @@ describe.skipIf(process.platform === "win32")("PROBE_SCRIPT", () => {
 // The AWS probe scripts, run by /bin/sh with fake `aws` and `curl` and the
 // real `tr`, `cut`, and `cat` as the only commands on PATH. The fake `aws` is
 // a tiny S3: put-object stores the object, delete-object removes it, and
-// list-objects-v2 lists it. A test replaces one operation by writing
+// list-objects-v2 lists it. It answers only the regional S3 and Bedrock
+// Runtime endpoints and fails a call to any other, as DNS would. A test
+// replaces one operation by writing
 // `<operation>.sh` to the state directory, which the fake sources first.
 describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
   const directories: string[] = [];
@@ -1265,13 +1295,17 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
 
   const FAKE_AWS = [
     'echo "$*" >> "$STATE/aws-calls"',
-    "op=; body=; key=; prev=; last=",
+    "op=; body=; key=; prev=; last=; endpoint=",
     "for arg; do",
-    '  case "$prev" in --body) body="$arg" ;; --key) key="$arg" ;; esac',
+    '  case "$prev" in --body) body="$arg" ;; --key) key="$arg" ;; --endpoint-url) endpoint="$arg" ;; esac',
     '  case "$arg" in put-object|get-object|list-objects-v2|delete-object|export-credentials|converse) op="$arg" ;; esac',
     '  prev="$arg"; last="$arg"',
     "done",
     '[ -f "$STATE/$op.sh" ] && . "$STATE/$op.sh"',
+    'case "$endpoint" in',
+    '  ""|https://s3.us-east-2.amazonaws.com|https://bedrock-runtime.us-east-2.amazonaws.com) ;;',
+    '  *) echo "Could not connect to the endpoint URL: $endpoint/" >&2; exit 255 ;;',
+    "esac",
     'case "$op" in',
     '  put-object) /bin/cat "$body" > "$STATE/object"; printf "%s" "$key" > "$STATE/object-key"; echo "{}" ;;',
     '  get-object) /bin/cat "$STATE/object" > "$last"; echo "{}" ;;',
@@ -1341,22 +1375,34 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
     };
   }
 
-  const APP_ARGS = [
+  const S3_ENDPOINT = "https://s3.us-east-2.amazonaws.com";
+  const SEARCH_ENDPOINT = "https://vpc-search-abc.us-east-2.es.amazonaws.com";
+  const MODELS_ENDPOINT = "https://bedrock-runtime.us-east-2.amazonaws.com";
+  const appArgs = (
+    keep: "keep" | "delete",
+    endpoints: {
+      s3?: string;
+      search?: string;
+      models?: string;
+    } = {}
+  ) => [
     "run1",
     KEY,
     "objectstorage-abc123",
     "us-east-2",
-    "vpc-search-abc.us-east-2.es.amazonaws.com",
+    endpoints.s3 ?? S3_ENDPOINT,
+    endpoints.search ?? SEARCH_ENDPOINT,
     "us-east-2",
     "global.amazon.nova-2-lite-v1:0",
-    "us-east-2"
+    "us-east-2",
+    endpoints.models ?? MODELS_ENDPOINT,
+    keep
   ];
   const appRole = (
     keep: "keep" | "delete",
     overrides?: Record<string, string>,
     missing?: string[]
-  ) =>
-    runScript(APP_ROLE_PROBE_SCRIPT, [...APP_ARGS, keep], overrides, missing);
+  ) => runScript(APP_ROLE_PROBE_SCRIPT, appArgs(keep), overrides, missing);
   const PASSED = ["s3 passed", "search passed", "models passed"].map(
     (line) => `RADIUS_PROBE ${line}`
   );
@@ -1375,8 +1421,11 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
     ]);
     expect(s3("delete-object")).toHaveLength(1);
     expect(s3("list-objects-v2")).toHaveLength(2);
+    // Every S3 call goes to the endpoint the connection renders.
+    for (const call of result.aws.filter((item) => item.includes("s3api")))
+      expect(call).toContain(`--endpoint-url ${S3_ENDPOINT}`);
     expect(result.aws).toContain(
-      `--cli-connect-timeout 5 --cli-read-timeout 15 bedrock-runtime converse --model-id global.amazon.nova-2-lite-v1:0 --messages [{"role":"user","content":[{"text":"Reply with OK."}]}] --inference-config maxTokens=8 --region us-east-2`
+      `--cli-connect-timeout 5 --cli-read-timeout 15 bedrock-runtime converse --model-id global.amazon.nova-2-lite-v1:0 --messages [{"role":"user","content":[{"text":"Reply with OK."}]}] --inference-config maxTokens=8 --region us-east-2 --endpoint-url ${MODELS_ENDPOINT}`
     );
     // curl signs for OpenSearch in the domain's region, and reads the
     // credentials from stdin rather than its arguments.
@@ -1481,9 +1530,16 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
     [
       "a 403",
       {
-        curl: 'status=403; echo \'{"Message":"not authorized"}\' > "$out"; printf "%s" "$status"; exit 0'
+        curl: 'status=403; echo \'{"Message":"User: arn:aws:sts::1:assumed-role/r/s is not authorized to perform: es:ESHttpGet"}\' > "$out"; printf "%s" "$status"; exit 0'
       },
-      'search denied: GET /_cluster/health returned 403: {"Message":"not authorized"}'
+      'search denied: GET /_cluster/health returned 403: {"Message":"User: arn:aws:sts::1:assumed-role/r/s is not authorized to perform: es:ESHttpGet"}'
+    ],
+    [
+      "a 403 for a bad token, which isn't a refusal of the role",
+      {
+        curl: 'status=403; echo \'{"message":"The security token included in the request is invalid."}\' > "$out"; printf "%s" "$status"; exit 0'
+      },
+      'search failed: GET /_cluster/health returned 403 without refusing the role: {"message":"The security token included in the request is invalid."}'
     ],
     [
       "a failed write",
@@ -1545,10 +1601,112 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
     ]);
   });
 
+  const CREDENTIALS_ERROR =
+    "Error when retrieving credentials from container-role: Error retrieving metadata: Received non 200 response 403 from container metadata: AccessDeniedException: Not authorized to assume the role";
+
+  it("calls the endpoints the connections render, so a wrong host fails its check", () => {
+    const result = runScript(
+      APP_ROLE_PROBE_SCRIPT,
+      appArgs("delete", {
+        s3: "https://wrong-storage.invalid",
+        models: "https://wrong-model.invalid"
+      })
+    );
+    expect(result.lines).toEqual([
+      `RADIUS_PROBE s3 failed: put-object ${KEY}: Could not connect to the endpoint URL: https://wrong-storage.invalid/`,
+      PASSED[1],
+      "RADIUS_PROBE models failed: converse: Could not connect to the endpoint URL: https://wrong-model.invalid/"
+    ]);
+  });
+
+  it("signs the OpenSearch requests for the rendered endpoint, port included", () => {
+    const result = runScript(
+      APP_ROLE_PROBE_SCRIPT,
+      appArgs("delete", { search: `${SEARCH_ENDPOINT}:9200` })
+    );
+    expect(result.lines).toEqual(PASSED);
+    expect(result.curl).toEqual([
+      expect.stringMatching(
+        / https:\/\/vpc-search-abc\.us-east-2\.es\.amazonaws\.com:9200\/_cluster\/health$/
+      ),
+      expect.stringMatching(
+        / https:\/\/vpc-search-abc\.us-east-2\.es\.amazonaws\.com:9200\/cloud-e2e-probe\/_doc\/1$/
+      )
+    ]);
+  });
+
+  it.each([
+    [
+      "the role's credentials, whose error names AccessDenied",
+      deny(CREDENTIALS_ERROR),
+      `s3-denied failed: the probe got no working credentials: list-objects-v2: ${CREDENTIALS_ERROR}`
+    ],
+    [
+      "an AccessDenied from another operation than ListObjectsV2",
+      deny(
+        "An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized"
+      ),
+      "s3-denied failed: list-objects-v2: An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized"
+    ],
+    [
+      "an expired token, which S3 answers but doesn't refuse the role for",
+      deny(
+        "An error occurred (ExpiredToken) when calling the ListObjectsV2 operation: The provided token has expired."
+      ),
+      "s3-denied failed: the probe got no working credentials: list-objects-v2: An error occurred (ExpiredToken) when calling the ListObjectsV2 operation: The provided token has expired."
+    ],
+    [
+      "a wrong endpoint",
+      "",
+      "s3-denied failed: list-objects-v2: Could not connect to the endpoint URL: https://wrong-storage.invalid/"
+    ]
+  ])(
+    "fails the deny-all list on %s, which S3 never refused",
+    (_case, listObjects, line) => {
+      const endpoint =
+        listObjects === "" ? "https://wrong-storage.invalid" : S3_ENDPOINT;
+      expect(
+        runScript(
+          DENY_ALL_PROBE_SCRIPT,
+          ["objectstorage-abc123", "us-east-2", endpoint],
+          listObjects === "" ? {} : { "list-objects-v2": listObjects }
+        ).lines
+      ).toEqual([`RADIUS_PROBE ${line}`]);
+    }
+  );
+
+  it.each([
+    [
+      "S3",
+      { "put-object": deny(CREDENTIALS_ERROR) },
+      0,
+      `s3 failed: the probe got no working credentials: put-object ${KEY}: ${CREDENTIALS_ERROR}`
+    ],
+    [
+      "OpenSearch",
+      { "export-credentials": deny(CREDENTIALS_ERROR) },
+      1,
+      `search failed: the probe got no working credentials: export-credentials: ${CREDENTIALS_ERROR}`
+    ],
+    [
+      "Bedrock",
+      { converse: deny(CREDENTIALS_ERROR) },
+      2,
+      `models failed: the probe got no working credentials: converse: ${CREDENTIALS_ERROR}`
+    ]
+  ] as const)(
+    "reports a credentials failure in the %s check as failed, not denied",
+    (_case, overrides, index, line) => {
+      const lines = [...PASSED];
+      lines[index] = `RADIUS_PROBE ${line}`;
+      expect(appRole("delete", overrides).lines).toEqual(lines);
+    }
+  );
+
   it("reports the deny-all list as denied, or as passed when the role may list", () => {
     const denied = runScript(
       DENY_ALL_PROBE_SCRIPT,
-      ["objectstorage-abc123", "us-east-2"],
+      ["objectstorage-abc123", "us-east-2", S3_ENDPOINT],
       {
         "list-objects-v2": deny(
           "An error occurred (AccessDenied) when calling the ListObjectsV2 operation"
@@ -1559,11 +1717,14 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
       "RADIUS_PROBE s3-denied denied: list-objects-v2: An error occurred (AccessDenied) when calling the ListObjectsV2 operation"
     ]);
     expect(denied.aws).toEqual([
-      "--cli-connect-timeout 5 --cli-read-timeout 15 s3api list-objects-v2 --bucket objectstorage-abc123 --max-items 1 --region us-east-2"
+      `--cli-connect-timeout 5 --cli-read-timeout 15 s3api list-objects-v2 --bucket objectstorage-abc123 --max-items 1 --region us-east-2 --endpoint-url ${S3_ENDPOINT}`
     ]);
     expect(
-      runScript(DENY_ALL_PROBE_SCRIPT, ["objectstorage-abc123", "us-east-2"])
-        .lines
+      runScript(DENY_ALL_PROBE_SCRIPT, [
+        "objectstorage-abc123",
+        "us-east-2",
+        S3_ENDPOINT
+      ]).lines
     ).toEqual(["RADIUS_PROBE s3-denied passed"]);
   });
 });
