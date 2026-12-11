@@ -2,7 +2,7 @@
 
 ## Public npm graph API
 
-The `@radius-project/core` npm package exports only the browser-safe `@radius-project/core/graph` and `@radius-project/core/domain` subpaths, with compiled ESM and TypeScript declarations. The root barrel and the modeling, platform, remediation, and workflow modules are workspace-only APIs. See the [React graph library](../react-graph/README.md) for a consumer example and the [npm release guide](../../docs/eng/RELEASING.md#releasing-npm-graph-libraries) for publication.
+The `@radius-project/core` npm package, published to the GitHub Packages registry, exports only the browser-safe `@radius-project/core/graph` and `@radius-project/core/domain` subpaths, with compiled ESM and TypeScript declarations. The root barrel and the modeling, platform, remediation, and workflow modules are workspace-only APIs. See the [React graph library](../react-graph/README.md) for a consumer example and the [npm release guide](../../docs/eng/RELEASING.md#releasing-npm-graph-libraries) for publication.
 
 ## Workspace architecture
 
