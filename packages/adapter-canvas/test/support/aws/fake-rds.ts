@@ -1,4 +1,5 @@
 import type { AwsCommandResult } from "../../../src/server/services/aws-cli-session.js";
+import { RDS_DOCDB_NOT_OFFERED } from "./recorded-errors.js";
 
 // The RDS state the Cloud E2E cleanup sweep reads and deletes: DB instances,
 // DB subnet groups, DB parameter groups, and manual DB snapshots, each in one
@@ -64,6 +65,13 @@ import type { AwsCommandResult } from "../../../src/server/services/aws-cli-sess
 //     has its VpcId.
 //     https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBCluster.html
 //     https://docs.aws.amazon.com/AmazonRDS/latest/APIReference/API_DBClusterSnapshot.html
+// - DocumentDB isn't offered in every Region. In one without it, a
+//   DescribeDBInstances, DescribeDBClusters, or DescribeDBClusterSnapshots
+//   whose engine filter names docdb, alone or beside other engines, is
+//   refused with InvalidParameterValue (`Unrecognized engine name: docdb`),
+//   as RDS answered in us-west-1 on 2026-12-11; the same reads without the
+//   filter answer as usual.
+//   https://docs.aws.amazon.com/documentdb/latest/devguide/regions-and-azs.html
 // - Not stated by AWS, so taken pessimistically: the tags copied to a final
 //   snapshot show up a few describe reads after the snapshot itself, and
 //   a deleted cluster, like an instance, is listed as `deleting` for a few
@@ -214,7 +222,15 @@ export const RDS_WRITES: ReadonlySet<string> = new Set([
   "docdb delete-db-cluster-snapshot"
 ]);
 
+const DOCDB_FILTERED_READS: ReadonlyMap<string, string> = new Map([
+  ["rds describe-db-instances", "DescribeDBInstances"],
+  ["rds describe-db-clusters", "DescribeDBClusters"],
+  ["rds describe-db-cluster-snapshots", "DescribeDBClusterSnapshots"]
+]);
+
 export class FakeRds {
+  // The Regions that don't offer DocumentDB.
+  readonly regionsWithoutDocDb: ReadonlySet<string> = new Set(["us-west-1"]);
   readonly instances = new Map<string, FakeDbInstance>();
   readonly subnetGroups = new Map<string, FakeDbSubnetGroup>();
   readonly parameterGroups = new Map<string, FakeDbParameterGroup>();
@@ -277,6 +293,7 @@ export class FakeRds {
     vpcId: string;
     tags: RdsTag[];
   }): void {
+    this.requireDocDb(input.region);
     this.addSubnetGroup({
       name: input.name,
       region: input.region,
@@ -314,6 +331,7 @@ export class FakeRds {
     clusterId?: string;
     tagReads?: number;
   }): void {
+    this.requireDocDb(input.region);
     this.clusterSnapshots.set(key(input.region, input.id), {
       id: input.id,
       region: input.region,
@@ -339,6 +357,7 @@ export class FakeRds {
     engine?: string;
     cluster?: string;
   }): void {
+    if (input.engine === "docdb") this.requireDocDb(input.region);
     this.instances.set(key(input.region, input.id), {
       id: input.id,
       region: input.region,
@@ -424,8 +443,27 @@ export class FakeRds {
     };
   }
 
+  private requireDocDb(region: string): void {
+    if (this.regionsWithoutDocDb.has(region))
+      throw new Error(`fake rds: DocumentDB isn't offered in ${region}`);
+  }
+
   run(command: string, args: readonly string[]): AwsCommandResult | null {
     const region = flag(args, "--region");
+    const operation = DOCDB_FILTERED_READS.get(command);
+    if (
+      operation &&
+      this.regionsWithoutDocDb.has(region) &&
+      engineFilter(args)?.has("docdb")
+    )
+      return {
+        code: RDS_DOCDB_NOT_OFFERED.code,
+        stdout: RDS_DOCDB_NOT_OFFERED.stdout,
+        stderr: RDS_DOCDB_NOT_OFFERED.stderr.replace(
+          "DescribeDBInstances",
+          operation
+        )
+      };
     switch (command) {
       case "rds describe-db-instances":
         return this.describeInstances(
