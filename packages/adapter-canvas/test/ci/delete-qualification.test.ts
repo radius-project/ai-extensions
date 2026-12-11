@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { ChildProcess, execFileSync, spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,8 @@ import {
 import { build } from "esbuild";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
+import { createProductionApplicationDeleteRecovery } from "../../src/runtime/production-application-delete.js";
+import { bindDeploymentMutationReservation } from "../../src/server/services/guarded-application-delete.js";
 import {
   createApprovalProbe,
   executeNoopDispatch,
@@ -250,7 +252,7 @@ it("starts the standalone bundle and exercises the registered probe with a mock 
   ]);
 });
 
-it("fails closed on hosted approval refusal and drains active sends and reconciliation on shutdown", async () => {
+it("preserves hosted delete safety across shutdown, deploy reservation, and restart", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "radius-hosted-delete-"));
   try {
     const extension = join(workspace, ".github", "extensions", "qualification");
@@ -444,6 +446,48 @@ it("fails closed on hosted approval refusal and drains active sends and reconcil
     expect(claim?.receipt).toBeNull();
     if (!claim) throw new Error("The possible send did not retain its claim.");
 
+    const runList = `${root}/actions/workflows/${claim.intent.workflowId}/runs?`;
+    const execute: Parameters<
+      typeof bindDeploymentMutationReservation
+    >[0]["execute"] = (tool, args, _options, callback) => {
+      expect(tool).toBe("gh");
+      const [command, endpoint, ...rest] = args;
+      expect(command).toBe("api");
+      expect(rest).toEqual([]);
+      const response =
+        endpoint === root ? responses[root]
+        : endpoint?.startsWith(runList) ?
+          JSON.stringify({ total_count: 0, workflow_runs: [] })
+        : undefined;
+      if (response === undefined)
+        throw new Error(`Unexpected deploy reservation read: ${endpoint}`);
+      callback(null, response, "");
+      return new ChildProcess();
+    };
+    const recovery = (() => {
+      vi.stubEnv("HOME", profile);
+      vi.stubEnv("USERPROFILE", profile);
+      try {
+        return createProductionApplicationDeleteRecovery();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    })();
+    const reserveDeployment = bindDeploymentMutationReservation({
+      recovery,
+      prepareCredential: async () => {},
+      execute,
+      redact: String
+    });
+    const deploymentTarget = {
+      repo: target.repo,
+      environment: target.environment
+    };
+    const blocked = await reserveDeployment(deploymentTarget);
+    blocked?.();
+    expect(blocked).toBeNull();
+    expect(pending(profile)).toEqual(claim);
+
     json(`${root}/actions/runs/99`, {
       id: 99,
       repository: { id: claimTarget.repositoryId },
@@ -473,6 +517,9 @@ it("fails closed on hosted approval refusal and drains active sends and reconcil
     expect(restarted.error).toBeUndefined();
     expect(restarted.status, restarted.stderr).toBe(0);
     expect(pending(profile)).toBeNull();
+    const release = await reserveDeployment(deploymentTarget);
+    release?.();
+    expect(release).toBeTypeOf("function");
 
     const receiptProfile = join(workspace, "receipt-profile");
     await mkdir(receiptProfile);
