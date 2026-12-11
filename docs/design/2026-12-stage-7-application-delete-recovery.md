@@ -5,6 +5,8 @@
 
 ## Overview
 
+The [Stage 7 qualification evidence amendment](./2026-12-stage-7-qualification-evidence-amendment.md) supersedes this document's standalone-only live qualification sequence. The recovery and admission behavior described here is unchanged.
+
 **Status: Accepted; hosted qualification pending.** Standalone application deletion will not support deleting the original deployment again after a rejected delete workflow creates a newer GitHub deployment record. The release gate instead requires hosted qualification of recovery through a fresh deployment. This decision does not relax admission or declare Stage 7 complete.
 
 ## Terms and definitions
