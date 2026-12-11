@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { writeSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { mock } from "node:test";
 import type { joinSession as sdkJoinSession } from "@github/copilot-sdk/extension";
 import type { SelectedGhExecutor } from "../../../src/gh.js";
 import { successfulSelectedGhExecutor } from "../../support/server/selected-gh.js";
@@ -11,6 +13,22 @@ type Tool = NonNullable<SessionOptions["tools"]>[number];
 let displayLogin = "octocat";
 let sends = 0;
 let reads = 0;
+let completedHolds = 0;
+const mode = process.argv[2];
+const deleteRunId = 99;
+let checkAdmission: (() => Promise<void>) | undefined;
+
+async function holdAcrossShutdown() {
+  process.emit("SIGTERM");
+  assert.equal(process.listenerCount("SIGTERM"), 1);
+  assert.equal(process.listenerCount("SIGINT"), 1);
+  process.emit("SIGTERM");
+  assert.ok(checkAdmission);
+  await checkAdmission();
+  // An early exit runs before this I/O turn and cannot report settlement.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  completedHolds++;
+}
 
 export const getGitHubIdentity = async () => ({ displayLogin });
 export const redactGhCredentials = (value: string) => value;
@@ -19,7 +37,18 @@ export function createProductionGitHubAccountContext() {
   const run: SelectedGhExecutor["run"] = async (args) => {
     if (args.includes("POST")) {
       sends++;
-      throw new Error("The hosted smoke test never sends a delete.");
+      assert.ok(
+        mode === "receipt" || mode === "lost-receipt",
+        "Unexpected send"
+      );
+      await holdAcrossShutdown();
+      if (mode === "lost-receipt")
+        throw new Error("The offline sender lost its response.");
+      return {
+        code: 0,
+        stdout: `HTTP/2 200\n\n${JSON.stringify({ workflow_run_id: deleteRunId })}`,
+        stderr: ""
+      };
     }
     reads++;
     const fixture: {
@@ -39,6 +68,11 @@ export function createProductionGitHubAccountContext() {
       return { code: 0, stdout: "", stderr: "" };
     }
     assert.equal(command, "api");
+    if (
+      mode === "reconcile" &&
+      endpoint.endsWith(`/actions/runs/${deleteRunId}`)
+    )
+      await holdAcrossShutdown();
     const manifest =
       /^\/repos\/[\w.-]+\/[\w.-]+\/contents\/((?:[\w.-]+\/)*action\.yml)\?ref=([a-f0-9]{40})$/u.exec(
         endpoint
@@ -91,7 +125,7 @@ export async function joinSession({ tools }: SessionOptions) {
   const deletion = tool("delete");
   const status = tool("delete_status");
   tool("force_result");
-  tool("delete_reconcile");
+  const reconcile = tool("delete_reconcile");
   let prompts = 0;
   setImmediate(async () => {
     const invoke = (entry: Tool, args?: unknown) => {
@@ -113,6 +147,49 @@ export async function joinSession({ tools }: SessionOptions) {
       runAttempt: 1,
       force: false
     };
+    checkAdmission = async () => {
+      await assert.rejects(async () => invoke(status), {
+        message: "Qualification shutdown is not accepting new tool calls."
+      });
+    };
+    if (mode === "receipt" || mode === "lost-receipt") {
+      const result = await invoke(deletion, args);
+      if (mode === "receipt")
+        assert.partialDeepStrictEqual(result, {
+          kind: "accepted",
+          runId: deleteRunId
+        });
+      else assert.partialDeepStrictEqual(result, { kind: "uncertain" });
+      assert.equal(sends, 1);
+      assert.equal(completedHolds, 1);
+      writeSync(1, "hosted send drained\n");
+      return;
+    }
+    if (mode === "reconcile") {
+      try {
+        await invoke(reconcile, { runId: deleteRunId });
+      } catch (error) {
+        assert.match(String(error), /runtime has shut down/u);
+        assert.equal(sends, 0);
+        assert.equal(completedHolds, 1);
+        writeSync(1, "hosted reconciliation drained\n");
+        return;
+      }
+      assert.fail("Reconciliation must refuse settlement during shutdown.");
+    }
+    if (mode === "reconcile-after-restart") {
+      assert.partialDeepStrictEqual(
+        await invoke(reconcile, { runId: deleteRunId }),
+        { settled: true }
+      );
+      assert.equal(sends, 0);
+      process.emit("SIGTERM");
+      return;
+    }
+    if (mode === "stuck-approval") {
+      await invoke(deletion, args);
+      assert.fail("A stuck approval must not succeed.");
+    }
     displayLogin = "wrong-login";
     await assert.rejects(
       async () => invoke(deletion, args),
@@ -144,7 +221,15 @@ export async function joinSession({ tools }: SessionOptions) {
       async elicitation({ message }: { message: string }) {
         assert.match(message, /^Approve application deletion\?\n/u);
         prompts++;
-        return { action: "decline" };
+        if (mode === "stuck-approval") {
+          mock.timers.enable({ apis: ["setTimeout"] });
+          process.emit("SIGTERM");
+          mock.timers.tick(30_000);
+          assert.fail("Shutdown must exit nonzero at its deadline.");
+        }
+        return mode === "receipt" || mode === "lost-receipt" ?
+            { action: "accept", content: { approve: true } }
+          : { action: "decline" };
       }
     }
   };

@@ -144,6 +144,20 @@ function context(invocation: { toolCallId: string; signal?: AbortSignal }) {
   };
 }
 
+const activeInvocations = new Set<Promise<unknown>>();
+
+async function runInvocation<T>(work: () => Promise<T>): Promise<T> {
+  if (owner.isShuttingDown())
+    throw new Error("Qualification shutdown is not accepting new tool calls.");
+  const pending = Promise.resolve().then(work);
+  activeInvocations.add(pending);
+  try {
+    return await pending;
+  } finally {
+    activeInvocations.delete(pending);
+  }
+}
+
 session = await joinSession({
   tools: [
     {
@@ -176,19 +190,22 @@ session = await joinSession({
             "An exact deployment and run selection and an explicit force flag are required."
           );
         }
-        return refuseOnNativeApprovalFailure(
-          tools.delete(
-            {
-              ...target,
-              selection: {
-                deploymentId: args.deploymentId,
-                runUrl: args.runUrl,
-                runAttempt: args.runAttempt,
-                provider: "azure"
+        const { deploymentId, runUrl, runAttempt, force } = args;
+        return runInvocation(() =>
+          refuseOnNativeApprovalFailure(
+            tools.delete(
+              {
+                ...target,
+                selection: {
+                  deploymentId,
+                  runUrl,
+                  runAttempt,
+                  provider: "azure"
+                },
+                force
               },
-              force: args.force
-            },
-            context(invocation)
+              context(invocation)
+            )
           )
         );
       }
@@ -197,7 +214,8 @@ session = await joinSession({
       name: "radius_qualify_azure_application_delete_status",
       description:
         "Read the disposable target's application delete claim without settling or resending it.",
-      handler: (_args, invocation) => tools.status(target, context(invocation))
+      handler: (_args, invocation) =>
+        runInvocation(() => tools.status(target, context(invocation)))
     },
     {
       name: "radius_qualify_azure_application_force_result",
@@ -213,7 +231,10 @@ session = await joinSession({
         if (!isRecord(args) || typeof args.runId !== "number") {
           throw new Error("The exact GitHub run ID is required.");
         }
-        return tools.forcedResult(target, args.runId, context(invocation));
+        const { runId } = args;
+        return runInvocation(() =>
+          tools.forcedResult(target, runId, context(invocation))
+        );
       }
     },
     {
@@ -230,23 +251,38 @@ session = await joinSession({
         if (!isRecord(args) || typeof args.runId !== "number") {
           throw new Error("The exact GitHub run ID is required.");
         }
-        return tools.reconcile(target, args.runId, context(invocation));
+        const { runId } = args;
+        return runInvocation(() =>
+          tools.reconcile(target, runId, context(invocation))
+        );
       }
     }
   ]
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
-  process.once(signal, () => {
-    void owner.shutdown().then(
-      (outcome) => {
-        if (!outcome.complete)
-          console.error(
-            "Qualification shutdown was incomplete; inspect the original delete claim."
-          );
-        process.exit(outcome.complete ? 0 : 1);
+  process.on(signal, () => {
+    if (owner.isShuttingDown()) return;
+    const finish = (complete: boolean) => {
+      if (!complete)
+        console.error(
+          "Qualification shutdown was incomplete; inspect the original delete claim."
+        );
+      process.exit(complete ? 0 : 1);
+    };
+    // Allow an issued GitHub dispatch (20s timeout) to save its receipt, but
+    // don't wait indefinitely for a stuck host prompt or executor.
+    const deadline = setTimeout(() => finish(false), 30_000);
+    void Promise.all([
+      owner.shutdown(),
+      Promise.allSettled(activeInvocations)
+    ]).then(
+      ([outcome]) => {
+        clearTimeout(deadline);
+        finish(outcome.complete);
       },
       (error: unknown) => {
+        clearTimeout(deadline);
         console.error(redactGhCredentials(String(error)));
         process.exit(1);
       }

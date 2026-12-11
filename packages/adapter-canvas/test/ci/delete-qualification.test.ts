@@ -3,7 +3,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { renderImmutableDeleteBundle } from "@radius-project/adapter-shared";
+import {
+  applicationDeleteRunTitle,
+  createDeploymentMutationClaims,
+  renderImmutableDeleteBundle
+} from "@radius-project/adapter-shared";
 import { build } from "esbuild";
 import { parse } from "yaml";
 import { expect, it, vi } from "vitest";
@@ -246,7 +250,7 @@ it("starts the standalone bundle and exercises the registered probe with a mock 
   ]);
 });
 
-it("starts the hosted bundle, fails closed, and returns a native decline without sending or retaining a claim", async () => {
+it("fails closed on hosted approval refusal and drains active sends and reconciliation on shutdown", async () => {
   const workspace = await mkdtemp(join(tmpdir(), "radius-hosted-delete-"));
   try {
     const extension = join(workspace, ".github", "extensions", "qualification");
@@ -266,10 +270,10 @@ it("starts the hosted bundle, fails closed, and returns a native decline without
     };
     const git = (...args: string[]) =>
       execFileSync("git", args, { cwd: workspace, env, stdio: "pipe" });
-    const start = (cwd: string) =>
-      spawnSync(process.execPath, [bundle], {
+    const start = (cwd: string, mode = "decline", userProfile = profile) =>
+      spawnSync(process.execPath, [bundle, mode], {
         cwd,
-        env,
+        env: { ...env, HOME: userProfile, USERPROFILE: userProfile },
         encoding: "utf8",
         timeout: 4_000
       });
@@ -331,6 +335,9 @@ it("starts the hosted bundle, fails closed, and returns a native decline without
     responses[
       `${root}/deployments?per_page=100&environment=${target.environment}`
     ] = approved.deploymentId;
+    json(`${root}/deployments?environment=${target.environment}&per_page=1`, [
+      { id: Number(approved.deploymentId), environment: target.environment }
+    ]);
     responses[
       `${root}/deployments/${approved.deploymentId}/statuses?per_page=1`
     ] = `success\t${approved.runUrl}\t`;
@@ -361,11 +368,7 @@ it("starts the hosted bundle, fails closed, and returns a native decline without
         import.meta.url
       )
     );
-    await Promise.all([
-      writeFile(
-        join(extension, "target.json"),
-        JSON.stringify({ ...target, login })
-      ),
+    const writeGitHubFixture = () =>
       writeFile(
         join(extension, "github.json"),
         JSON.stringify({
@@ -379,7 +382,13 @@ it("starts the hosted bundle, fails closed, and returns a native decline without
             resources: []
           }
         })
+      );
+    await Promise.all([
+      writeFile(
+        join(extension, "target.json"),
+        JSON.stringify({ ...target, login })
       ),
+      writeGitHubFixture(),
       buildHostedDeleteQualification(bundle, source, [
         {
           name: "offline-hosted-ports",
@@ -413,6 +422,65 @@ it("starts the hosted bundle, fails closed, and returns a native decline without
     expect(declined.error).toBeUndefined();
     expect(declined.status, declined.stderr).toBe(0);
     expect(declined.stdout).toBe("hosted smoke passed\n");
+
+    const claimTarget = { ...target, host: "github.com", repositoryId: 5 };
+    const pending = (userProfile: string) =>
+      createDeploymentMutationClaims(
+        join(userProfile, ".copilot", "radius", "deployment-claims")
+      ).lookupPendingDelete(claimTarget);
+    const stuck = start(workspace, "stuck-approval");
+    expect(stuck.error).toBeUndefined();
+    expect(stuck.status, stuck.stderr).toBe(1);
+    expect(stuck.stderr).toContain(
+      "Qualification shutdown was incomplete; inspect the original delete claim."
+    );
+    expect(pending(profile)).toBeNull();
+
+    const lost = start(workspace, "lost-receipt");
+    expect(lost.error).toBeUndefined();
+    expect(lost.status, lost.stderr).toBe(0);
+    expect(lost.stdout).toBe("hosted send drained\n");
+    const claim = pending(profile);
+    expect(claim?.receipt).toBeNull();
+    if (!claim) throw new Error("The possible send did not retain its claim.");
+
+    json(`${root}/actions/runs/99`, {
+      id: 99,
+      repository: { id: claimTarget.repositoryId },
+      actor: { id: claim.intent.accountId },
+      workflow_id: claim.intent.workflowId,
+      path: `${workflowDir}/delete-application.yml`,
+      event: "workflow_dispatch",
+      display_title: applicationDeleteRunTitle(
+        target,
+        claim.intent.correlationId
+      ),
+      head_sha: claim.intent.commit,
+      created_at: new Date(claim.intent.dispatchedAt).toISOString(),
+      run_attempt: 1,
+      status: "completed",
+      conclusion: "success"
+    });
+    await writeGitHubFixture();
+
+    const reconciliation = start(workspace, "reconcile");
+    expect(reconciliation.error).toBeUndefined();
+    expect(reconciliation.status, reconciliation.stderr).toBe(0);
+    expect(reconciliation.stdout).toBe("hosted reconciliation drained\n");
+    expect(pending(profile)).toEqual(claim);
+
+    const restarted = start(workspace, "reconcile-after-restart");
+    expect(restarted.error).toBeUndefined();
+    expect(restarted.status, restarted.stderr).toBe(0);
+    expect(pending(profile)).toBeNull();
+
+    const receiptProfile = join(workspace, "receipt-profile");
+    await mkdir(receiptProfile);
+    const received = start(workspace, "receipt", receiptProfile);
+    expect(received.error).toBeUndefined();
+    expect(received.status, received.stderr).toBe(0);
+    expect(received.stdout).toBe("hosted send drained\n");
+    expect(pending(receiptProfile)?.receipt).toBe(99);
   } finally {
     await rm(workspace, { recursive: true, force: true });
   }
