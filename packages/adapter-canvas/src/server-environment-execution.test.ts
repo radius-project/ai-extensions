@@ -117,6 +117,7 @@ function coordinator(
       deleteGitHubEnvironment: unavailable,
       deleteStatePackage: unavailable,
       recordRadiusEnvironmentDeleted: unavailable,
+      readRadiusEnvironmentDeleted: unavailable,
       readAwsEnvironmentPolicy: unavailable,
       withCredentialProvenanceLock: (work) => work(),
       readCredentialProvenance: () => {

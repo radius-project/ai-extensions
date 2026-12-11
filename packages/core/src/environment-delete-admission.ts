@@ -9,7 +9,6 @@ export interface EnvironmentDeleteTarget {
   trustSubjects?: string[] | null;
   region?: string;
   cluster?: string;
-  radiusEnvironmentDeleted?: boolean;
 }
 
 interface ActiveDeployment {

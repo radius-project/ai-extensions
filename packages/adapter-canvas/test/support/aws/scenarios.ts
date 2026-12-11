@@ -8,8 +8,7 @@ import {
   buildAwsAppRolesPolicyName,
   buildGitHubTrustPolicy,
   isSetupExecutionInterrupted,
-  parsePolicyDocument,
-  RADIUS_ENVIRONMENT_DELETED_VARIABLE
+  parsePolicyDocument
 } from "@radius-project/core";
 import {
   addLegacyStep,
@@ -49,6 +48,7 @@ import { createAwsTrustRepairService } from "../../../src/server/services/aws-tr
 import { honorStopBoundary } from "../../../src/server/services/operation-stop-boundary.js";
 import {
   createEnvironmentTargetReader,
+  createRadiusEnvironmentDeletedReader,
   createRadiusEnvironmentDeletedRecorder
 } from "../../../src/server/services/environment-target.js";
 import { readAwsEnvironmentPolicy } from "../../../src/server/services/aws-deploy-identity.js";
@@ -484,9 +484,7 @@ export function createDeleteOperation(
     roleArn: variables.AWS_ROLE_ARN ?? "",
     trustSubjects: JSON.parse(variables.AWS_TRUST_SUBJECTS ?? "[]"),
     region: variables.AWS_REGION ?? "",
-    cluster: variables.AWS_EKS_CLUSTER_NAME ?? "",
-    radiusEnvironmentDeleted:
-      variables[RADIUS_ENVIRONMENT_DELETED_VARIABLE] === "true"
+    cluster: variables.AWS_EKS_CLUSTER_NAME ?? ""
   };
   operations.put(op);
   return op;
@@ -583,6 +581,9 @@ export async function runDelete(
       removeAwsDeployIdentityLock(lock, outside.runAws),
     recordRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedRecorder(
       (args) => outside.gh(args)
+    ),
+    readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
+      outside.readGitHubJson
     ),
     readAwsEnvironmentPolicy: (input) =>
       readAwsEnvironmentPolicy(input, { runAws: outside.runAws }),

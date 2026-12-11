@@ -28,11 +28,13 @@ import {
   createDeleteOperation,
   createSetupOperation,
   ENVIRONMENT,
+  REPO,
   ROLE,
   runAwsRollback,
   runDelete,
   runRepair,
   runSetup,
+  SETUP_INPUT,
   type AwsScenario,
   type SetupRole
 } from "../../support/aws/scenarios.js";
@@ -489,6 +491,90 @@ describe.each(["new", "reused"] as const)(
       const before = dispatches();
 
       const again = await deleteFromAnotherSession(s);
+
+      expect(dispatches()).toBe(before + 1);
+      expect(again.failure?.code).toBe("radius-env-delete-failed");
+      expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+    });
+  }
+);
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role while another setup holds the lock",
+  (role) => {
+    it("keeps its record when that setup resets it before the deletion's first change", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      // Another session's setup holds the lock through Configure environment.
+      const setup = createSetupOperation(s, "op_setup_again");
+      expect((await s.access.setup(setup, SETUP_INPUT, s.executor)).ok).toBe(
+        true
+      );
+      const op = createDeleteOperation(s);
+      s.aws.refuseOnce("iam update-assume-role-policy", "RequestTimeout");
+      let configured = false;
+      s.onSleep = async () => {
+        if (configured) return;
+        configured = true;
+        // What Configure environment writes, then the setup's release.
+        await s.outside.gh([
+          "variable",
+          "set",
+          "RADIUS_ENVIRONMENT_DELETED",
+          "--body",
+          "false",
+          "--env",
+          ENVIRONMENT,
+          "--repo",
+          REPO
+        ]);
+        await s.access.release(setup);
+      };
+      await runDelete(s, op);
+      s.onSleep = null;
+      expect(configured).toBe(true);
+      expect(op.failure?.code).toBe("aws-role-access-delete-failed");
+      expect(
+        s.github
+          .environment(ENVIRONMENT)
+          ?.variables.get("RADIUS_ENVIRONMENT_DELETED")
+      ).toBe("true");
+
+      const again = await deleteFromAnotherSession(s);
+
+      expect(again.failure).toBeNull();
+      expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
+      expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+    });
+  }
+);
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role whose policy read failed, then set up again",
+  (role) => {
+    it("runs the workflow on Retry deletion once the record is cleared, even with the policy removed by hand", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const first = createDeleteOperation(s);
+      s.aws.refuseOnce("iam update-assume-role-policy", "RequestTimeout");
+      await runDelete(s, first);
+      expect(first.failure?.code).toBe("aws-role-access-delete-failed");
+      const again = createDeleteOperation(s, "op_delete_again");
+      s.aws.refuseOnce("iam get-role-policy", "AccessDenied");
+      await runDelete(s, again);
+      expect(again.failure?.code).toBe("aws-environment-policy-unreadable");
+
+      await runSetup(s, createSetupOperation(s, "op_setup_again"));
+      s.aws.role(ROLE)?.inline.delete(SETUP_POLICY);
+      const dispatches = () =>
+        s.outside.calls.filter(
+          (call) => call.command === "dispatch delete-environment workflow"
+        ).length;
+      const before = dispatches();
+
+      beginRetryAttempt(again, "deletion");
+      applyDeletionRetry(again);
+      await runDelete(s, again);
 
       expect(dispatches()).toBe(before + 1);
       expect(again.failure?.code).toBe("radius-env-delete-failed");

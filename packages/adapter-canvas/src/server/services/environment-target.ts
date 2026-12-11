@@ -2,6 +2,11 @@ import {
   AWS_TRUST_SUBJECTS_VARIABLE,
   RADIUS_ENVIRONMENT_DELETED_VARIABLE
 } from "@radius-project/core";
+import type { GitHubJsonRunner } from "../../azure-oidc.js";
+import {
+  confirmGitHubEnvironmentAbsent,
+  type GitHubEnvironmentDeletionPorts
+} from "./github-environment.js";
 import {
   classifyProvider,
   parseGitHubEnvironmentVariables,
@@ -26,9 +31,6 @@ export interface EnvironmentTarget {
   // environment that did not record it.
   region: string;
   cluster: string;
-  // AWS only: an earlier deletion deleted the Radius environment and may
-  // have started removing its AWS access.
-  radiusEnvironmentDeleted?: boolean;
 }
 
 // Null when `value` is not a JSON list of subjects.
@@ -133,27 +135,21 @@ export function createEnvironmentTargetReader(
           []
         : readTrustSubjects(vars[AWS_TRUST_SUBJECTS_VARIABLE]),
       region: vars.AWS_REGION || "",
-      cluster: vars.AWS_EKS_CLUSTER_NAME || "",
-      radiusEnvironmentDeleted:
-        vars[RADIUS_ENVIRONMENT_DELETED_VARIABLE] === "true"
+      cluster: vars.AWS_EKS_CLUSTER_NAME || ""
     };
   };
 }
 
-export type EnvironmentVariableCommandRunner = (args: string[]) => Promise<{
-  code?: string | number;
-  stdout?: string;
-  stderr?: string;
-}>;
-
 /**
  * Records on the GitHub environment that its Radius environment is deleted.
  * A GitHub environment that is gone needs no record, because no deletion can
- * start for it. Throws on any other refusal, so the deletion stops before any
- * AWS change.
+ * start for it. GitHub also answers 404 for an environment the account can't
+ * see, so a 404 counts as gone only when the environment list, read the same
+ * way, confirms it. Throws otherwise, so the deletion stops before any AWS
+ * change.
  */
 export function createRadiusEnvironmentDeletedRecorder(
-  runGh: EnvironmentVariableCommandRunner
+  runGh: GitHubEnvironmentDeletionPorts["runGh"]
 ): (input: {
   repo: string;
   environment: string;
@@ -172,7 +168,34 @@ export function createRadiusEnvironmentDeletedRecorder(
     ]);
     if (result.code === 0 || result.code === "0") return "recorded";
     const detail = (result.stderr || result.stdout || "").trim();
-    if (/HTTP 404/.test(detail)) return "environment_missing";
-    throw new Error(detail || "gh variable set failed");
+    if (!/HTTP 404/.test(detail)) {
+      throw new Error(detail || "gh variable set failed");
+    }
+    const absence = await confirmGitHubEnvironmentAbsent(repo, environment, {
+      runGh
+    });
+    if (absence.absent) return "environment_missing";
+    throw new Error([detail, absence.detail].filter(Boolean).join(" "));
+  };
+}
+
+/**
+ * Whether the GitHub environment records that an earlier deletion deleted its
+ * Radius environment, read from GitHub now. A variable that isn't there, or
+ * a 404 for any reason, reads as not recorded, so the deletion runs its
+ * workflow. Throws when GitHub can't be read.
+ */
+export function createRadiusEnvironmentDeletedReader(
+  readJson: GitHubJsonRunner
+): (input: { repo: string; environment: string }) => Promise<boolean> {
+  return async ({ repo, environment }) => {
+    const response = await readJson(
+      `/repos/${repo}/environments/${encodeURIComponent(
+        environment
+      )}/variables/${RADIUS_ENVIRONMENT_DELETED_VARIABLE}`
+    );
+    if (response.ok) return response.json?.value === "true";
+    if (response.status === 404) return false;
+    throw new Error(response.stderr || `HTTP ${response.status ?? "unknown"}`);
   };
 }

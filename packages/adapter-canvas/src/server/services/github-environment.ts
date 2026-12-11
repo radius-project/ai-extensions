@@ -111,7 +111,7 @@ function looksLikeNotFound(stderr: string | undefined): boolean {
 export async function confirmGitHubEnvironmentAbsent(
   repo: string,
   environment: string,
-  ports: GitHubEnvironmentDeletionPorts
+  ports: Pick<GitHubEnvironmentDeletionPorts, "runGh">
 ): Promise<{ absent: boolean; detail?: string }> {
   const listing = await ports.runGh(buildGitHubEnvironmentListArgs(repo));
   const code = Number(listing.code);

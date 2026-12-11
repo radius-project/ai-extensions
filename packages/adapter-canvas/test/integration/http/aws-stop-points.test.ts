@@ -541,7 +541,6 @@ describe("A deletion from another session through the production runtime, after 
     // Another session's deletion, read from the GitHub environment. Marked
     // done so it sends nothing to GHCR, which no fake answers.
     const again = createDeleteOperation(s, "op_delete_again");
-    expect(again.request.radiusEnvironmentDeleted).toBe(true);
     setStageState(again, STAGE_DELETE_STATE_PACKAGE, "succeeded");
     finish(again, "failed_partial");
     await operations.persist();
@@ -558,7 +557,11 @@ describe("A deletion from another session through the production runtime, after 
 
     const commands = s.outside.calls.slice(from).map((call) => call.command);
     expect(commands).toEqual(
-      expect.arrayContaining(["iam get-role-policy", "gh variable set"])
+      expect.arrayContaining([
+        `gh api /repos/${REPO}/environments/${ENVIRONMENT}/variables/RADIUS_ENVIRONMENT_DELETED`,
+        "iam get-role-policy",
+        "gh variable set"
+      ])
     );
     expect(
       commands.filter((command) => /workflow|actions\/runs/.test(command))

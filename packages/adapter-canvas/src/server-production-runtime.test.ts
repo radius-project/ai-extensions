@@ -46,6 +46,7 @@ const deletionPorts: EnvironmentDeletionCoordinatorPorts = {
   deleteGitHubEnvironment: unexpectedDeletion,
   deleteStatePackage: unexpectedDeletion,
   recordRadiusEnvironmentDeleted: unexpectedDeletion,
+  readRadiusEnvironmentDeleted: unexpectedDeletion,
   readAwsEnvironmentPolicy: unexpectedDeletion,
   withCredentialProvenanceLock: (work) => work(),
   readCredentialProvenance: () => {

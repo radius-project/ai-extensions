@@ -115,6 +115,7 @@ import { resolveGeneratorVersion } from "./generator-version.js";
 import {
   createEnvironmentProviderReader,
   createEnvironmentTargetReader,
+  createRadiusEnvironmentDeletedReader,
   createRadiusEnvironmentDeletedRecorder
 } from "./server/services/environment-target.js";
 import { createAwsTrustRepairService } from "./server/services/aws-trust-repair.js";
@@ -1564,6 +1565,9 @@ function productionEnvironmentDeletionPorts(
       removeAwsDeployIdentityLock(lock, runAwsCli),
     recordRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedRecorder(
       (args) => runGhForDeploy(args)
+    ),
+    readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
+      (apiPath) => runGitHubJsonRequest(apiPath)
     ),
     readAwsEnvironmentPolicy: (input) =>
       readAwsEnvironmentPolicy(input, { runAws: runAwsCli }),

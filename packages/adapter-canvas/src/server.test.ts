@@ -1809,6 +1809,9 @@ describe("environment deletion session reporting coordinator", () => {
         recordRadiusEnvironmentDeleted: async () => {
           throw new Error("unexpected deleted record");
         },
+        readRadiusEnvironmentDeleted: async () => {
+          throw new Error("unexpected deleted record read");
+        },
         readAwsEnvironmentPolicy: async () => {
           throw new Error("unexpected AWS policy read");
         },

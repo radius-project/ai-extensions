@@ -953,6 +953,7 @@ describe("the async delete route through its background runner", () => {
             deleteRadiusEnvironment: workflow.run,
             runAz: unexpectedCleanup,
             recordRadiusEnvironmentDeleted: unexpectedCleanup,
+            readRadiusEnvironmentDeleted: unexpectedCleanup,
             readAwsEnvironmentPolicy: unexpectedCleanup,
             withCredentialProvenanceLock: unexpectedCleanup,
             deleteGitHubEnvironment: unexpectedCleanup,
@@ -1103,6 +1104,9 @@ describe("the async delete route through its background runner", () => {
           },
           recordRadiusEnvironmentDeleted: async () => {
             throw new Error("unexpected deleted record");
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record read");
           },
           readAwsEnvironmentPolicy: async () => {
             throw new Error("unexpected AWS policy read");
@@ -1319,6 +1323,9 @@ describe("the async delete route through its background runner", () => {
           reportStatePackageDeletionFailure: async () => {},
           recordRadiusEnvironmentDeleted: async () => {
             throw new Error("unexpected deleted record");
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record read");
           },
           readAwsEnvironmentPolicy: async () => {
             throw new Error("unexpected AWS policy read");
@@ -1598,6 +1605,10 @@ describe("the async delete route through its background runner", () => {
           recordRadiusEnvironmentDeleted: async () => {
             awsCommands.push(["github", "record-deleted"]);
             return "recorded";
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            awsCommands.push(["github", "read-deleted"]);
+            return false;
           },
           readAwsEnvironmentPolicy: async () => {
             throw new Error("unexpected AWS policy read");
