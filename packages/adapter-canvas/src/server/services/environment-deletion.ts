@@ -506,7 +506,7 @@ export async function runEnvironmentDeletion(
   // delete the GitHub environment. For an Azure environment both mutations run
   // under a SINGLE credential-provenance lock acquisition, so the invariant
   // "the GitHub-environment delete is owned by the same lock that retired the
-  // credential" is expressed in exactly one place. `deleteEnvironmentCredentials`
+  // credential" is expressed in exactly one place. `reclaimAzureEnvironmentCredentials`
   // sets the `credentialConsumerRetirementReady` handoff that
   // `deleteGitHubEnvironmentStage` consumes; keeping both inside one lock keeps
   // that producer/consumer pair together. On the resume path the credential
@@ -674,17 +674,21 @@ export async function runEnvironmentDeletion(
           if (stagePending(op, STAGE_DELETE_CREDENTIAL)) {
             enterStage(op, STAGE_DELETE_CREDENTIAL);
             await ports.persist();
-            const complete = await deleteEnvironmentCredentials(op, ports, {
-              repo,
-              environment,
-              clientId,
-              tenantId,
-              repoId
-            });
+            const credential = await reclaimAzureEnvironmentCredentials(
+              { repo, environment, clientId, tenantId, repoId },
+              ports,
+              (step) => addStep(op, step)
+            );
+            if (credential.state === "failed") {
+              stopCredentialCleanup(op, credential.code, credential.message);
+            } else {
+              if (op.request)
+                op.request.credentialConsumerRetirementReady =
+                  credential.retirementReady;
+              setStageState(op, STAGE_DELETE_CREDENTIAL, credential.state);
+            }
             await ports.persist();
-            // Credential cleanup failed closed and already latched the terminal
-            // state; do NOT delete the GitHub environment a retry still needs.
-            if (complete === false) return true;
+            if (credential.state === "failed") return true;
           }
           return await deleteGitHubEnvironmentStage(
             op,
@@ -1054,9 +1058,11 @@ async function deleteGitHubEnvironmentStage(
   return false;
 }
 
-async function deleteEnvironmentCredentials(
-  op: DeletionOperation,
-  ports: EnvironmentDeletionPorts,
+type CredentialCleanupResult =
+  | { state: "failed"; code: string; message: string }
+  | { state: "succeeded" | "warning"; retirementReady: boolean };
+
+export async function reclaimAzureEnvironmentCredentials(
   {
     repo,
     environment,
@@ -1069,10 +1075,22 @@ async function deleteEnvironmentCredentials(
     clientId: string;
     tenantId: string;
     repoId: number;
-  }
-): Promise<boolean | void> {
+  },
+  ports: Pick<
+    EnvironmentDeletionPorts,
+    | "runAz"
+    | "readAzureIdentity"
+    | "readCredentialProvenance"
+    | "removeCredentialProvenance"
+    | "errorMessage"
+  >,
+  report: (step: Parameters<typeof addStep>[1]) => void,
+  mode: "reclaim" | "verify-retired" = "reclaim"
+): Promise<CredentialCleanupResult> {
+  const failed = (code: string, message: string) =>
+    ({ state: "failed", code, message }) as const;
   if (!clientId || !tenantId || !Number.isFinite(repoId) || repoId <= 0) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label:
@@ -1085,8 +1103,7 @@ async function deleteEnvironmentCredentials(
           "An orphaned federated credential may remain on the app registration."
       }
     });
-    return stopCredentialCleanup(
-      op,
+    return failed(
       "federated-credential-app-unknown",
       "Radius could not establish the complete credential identity. The GitHub environment was kept so deletion can be retried."
     );
@@ -1098,7 +1115,7 @@ async function deleteEnvironmentCredentials(
   try {
     liveIdentity = await ports.readAzureIdentity(clientId);
   } catch (error) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label: "Could not verify the app registration identity",
@@ -1108,14 +1125,13 @@ async function deleteEnvironmentCredentials(
         impact: "The environment's federated credential may still exist."
       }
     });
-    return stopCredentialCleanup(
-      op,
+    return failed(
       "federated-credential-identity-unavailable",
       "Radius could not verify the active Azure identity. The GitHub environment was kept so deletion can be retried."
     );
   }
   if (liveIdentity.tenantId.toLowerCase() !== tenantId.toLowerCase()) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label: "Left federated credentials in place after a tenant mismatch",
@@ -1125,8 +1141,7 @@ async function deleteEnvironmentCredentials(
         impact: "Radius did not mutate credentials in the unexpected tenant."
       }
     });
-    return stopCredentialCleanup(
-      op,
+    return failed(
       "federated-credential-tenant-mismatch",
       "The active Azure tenant does not match this environment. The GitHub environment was kept so you can switch tenants and retry."
     );
@@ -1135,7 +1150,7 @@ async function deleteEnvironmentCredentials(
     buildFederatedCredentialListArgs({ appId: clientId })
   );
   if (listNotReadable(listResult)) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label: "Could not list the app registration's federated credentials",
@@ -1147,14 +1162,13 @@ async function deleteEnvironmentCredentials(
         impact: "The environment's federated credential may still exist."
       }
     });
-    return stopCredentialCleanup(
-      op,
+    return failed(
       "federated-credential-list-failed",
       "Radius could not list the app registration's credentials. The GitHub environment was kept so deletion can be retried."
     );
   }
   if (federatedCredentialListUnreadable(listResult.stdout)) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label: "Could not read the app registration's federated credentials",
@@ -1165,8 +1179,7 @@ async function deleteEnvironmentCredentials(
         impact: "The environment's federated credential may still exist."
       }
     });
-    return stopCredentialCleanup(
-      op,
+    return failed(
       "federated-credential-list-unreadable",
       "Radius could not read the app registration's credentials. The GitHub environment was kept so deletion can be retried."
     );
@@ -1175,7 +1188,7 @@ async function deleteEnvironmentCredentials(
   try {
     provenance = await ports.readCredentialProvenance(clientId);
   } catch (error) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label: "Could not read credential ownership records",
@@ -1185,8 +1198,7 @@ async function deleteEnvironmentCredentials(
         impact: "Radius could not prove which credentials are safe to remove."
       }
     });
-    return stopCredentialCleanup(
-      op,
+    return failed(
       "credential-provenance-unavailable",
       "Radius could not read the credential ownership records. The GitHub environment was kept so deletion can be retried."
     );
@@ -1223,16 +1235,25 @@ async function deleteEnvironmentCredentials(
       recordedCandidateIds.has(credential.id)
   );
   const plan = planCredentialReclamation(candidates, provenance, context);
+  const canRetire = plan.retain.every(
+    (retained) =>
+      retained.reason !== "evidence-changed" &&
+      retained.reason !== "shared-custom-subject"
+  );
+  if (mode === "verify-retired") {
+    return {
+      state: "succeeded",
+      retirementReady: plan.delete.length === 0 && canRetire
+    };
+  }
   if (plan.delete.length === 0 && plan.retain.length === 0) {
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "observation",
       label: "No federated credential to remove",
       state: "succeeded"
     });
-    setStageState(op, STAGE_DELETE_CREDENTIAL, "succeeded");
-    if (op.request) op.request.credentialConsumerRetirementReady = true;
-    return;
+    return { state: "succeeded", retirementReady: true };
   }
   let warned = false;
   for (const target of plan.delete) {
@@ -1256,7 +1277,7 @@ async function deleteEnvironmentCredentials(
         await ports.removeCredentialProvenance(clientId, target.credential.id);
       } catch (error) {
         warned = true;
-        addStep(op, {
+        report({
           stage: STAGE_DELETE_CREDENTIAL,
           kind: "warning",
           label:
@@ -1269,7 +1290,7 @@ async function deleteEnvironmentCredentials(
           }
         });
       }
-      addStep(op, {
+      report({
         stage: STAGE_DELETE_CREDENTIAL,
         kind: "observation",
         label: "Federated credential was already deleted",
@@ -1282,26 +1303,17 @@ async function deleteEnvironmentCredentials(
         parseFederatedCredentialObject(showResult.stdout || "")
       : null;
     if (!revalidated) {
-      addStep(op, {
+      report({
         stage: STAGE_DELETE_CREDENTIAL,
         kind: "observation",
         label:
           "Could not revalidate the federated credential — deletion stopped",
         state: "failed"
       });
-      setStageState(op, STAGE_DELETE_CREDENTIAL, "failed");
-      finish(op, "failed_partial", {
-        failure: {
-          code: "federated-credential-revalidation-unavailable",
-          stage: STAGE_DELETE_CREDENTIAL,
-          stepSeq: null,
-          message:
-            "Radius could not re-read the federated credential immediately before deletion. Nothing else was removed; retry the environment deletion.",
-          classification: "user-fixable",
-          evidence: null
-        }
-      });
-      return false;
+      return failed(
+        "federated-credential-revalidation-unavailable",
+        "Radius could not re-read the federated credential immediately before deletion. Nothing else was removed; retry the environment deletion."
+      );
     }
     const revalidatedPlan = planCredentialReclamation(
       [revalidated],
@@ -1310,7 +1322,7 @@ async function deleteEnvironmentCredentials(
     );
     if (revalidatedPlan.delete[0]?.credential.id !== target.credential.id) {
       warned = true;
-      addStep(op, {
+      report({
         stage: STAGE_DELETE_CREDENTIAL,
         kind: "warning",
         label: "Left a changed federated credential in place",
@@ -1330,7 +1342,7 @@ async function deleteEnvironmentCredentials(
       })
     );
     if (commandSucceeded(result) || isAzResourceNotFound(result.stderr)) {
-      addStep(op, {
+      report({
         stage: STAGE_DELETE_CREDENTIAL,
         kind: "mutation",
         label: "Removed the environment's federated credential",
@@ -1340,7 +1352,7 @@ async function deleteEnvironmentCredentials(
         await ports.removeCredentialProvenance(clientId, target.credential.id);
       } catch (error) {
         warned = true;
-        addStep(op, {
+        report({
           stage: STAGE_DELETE_CREDENTIAL,
           kind: "warning",
           label: "Removed the credential but could not clear its provenance",
@@ -1353,31 +1365,22 @@ async function deleteEnvironmentCredentials(
         });
       }
     } else {
-      addStep(op, {
+      report({
         stage: STAGE_DELETE_CREDENTIAL,
         kind: "observation",
         label: "Could not remove a federated credential — deletion stopped",
         state: "failed"
       });
-      setStageState(op, STAGE_DELETE_CREDENTIAL, "failed");
-      finish(op, "failed_partial", {
-        failure: {
-          code: "federated-credential-delete-failed",
-          stage: STAGE_DELETE_CREDENTIAL,
-          stepSeq: null,
-          message:
-            (result.stderr || "").trim() ||
-            "Deleting the federated credential failed. The GitHub environment was kept so you can retry.",
-          classification: "user-fixable",
-          evidence: null
-        }
-      });
-      return false;
+      return failed(
+        "federated-credential-delete-failed",
+        (result.stderr || "").trim() ||
+          "Deleting the federated credential failed. The GitHub environment was kept so you can retry."
+      );
     }
   }
   for (const retained of plan.retain) {
     warned = true;
-    addStep(op, {
+    report({
       stage: STAGE_DELETE_CREDENTIAL,
       kind: "warning",
       label: "Left a federated credential in place for manual review",
@@ -1391,14 +1394,10 @@ async function deleteEnvironmentCredentials(
       }
     });
   }
-  if (op.request) {
-    op.request.credentialConsumerRetirementReady = plan.retain.every(
-      (retained) =>
-        retained.reason !== "evidence-changed" &&
-        retained.reason !== "shared-custom-subject"
-    );
-  }
-  setStageState(op, STAGE_DELETE_CREDENTIAL, warned ? "warning" : "succeeded");
+  return {
+    state: warned ? "warning" : "succeeded",
+    retirementReady: canRetire
+  };
 }
 
 function stopCredentialCleanup(

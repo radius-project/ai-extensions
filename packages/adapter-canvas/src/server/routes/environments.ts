@@ -269,6 +269,12 @@ export async function handleDeleteEnvironment(
       provider,
       clientId: target.clientId,
       tenantId: target.tenantId,
+      ...((
+        includeAzureCleanup &&
+        dependencies.guardedAzureDeleteAdmission === "enabled"
+      ) ?
+        { guardedAzureDelete: true }
+      : {}),
       ...(includeAwsCleanup ?
         {
           roleArn: target.roleArn || "",

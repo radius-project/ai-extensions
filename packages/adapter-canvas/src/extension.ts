@@ -1,4 +1,5 @@
 import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
+import { createProductionAzureEnvironmentDelete } from "./runtime/production-azure-environment-delete.js";
 // Extension: radius — SDK entry (joinSession wiring).
 //
 // This is the ONLY place in the codebase that imports the SDK's joinSession
@@ -194,6 +195,18 @@ const environment = createProductionEnvironmentBinding({
   awsEnabled,
   invalidateEnvironmentListing: invalidateEnvironmentListCache
 });
+const guardedAzureDelete = createProductionAzureEnvironmentDelete({
+  admission: "disabled",
+  claims: deploymentMutationClaims,
+  createExecutor: (login) =>
+    accountContext.coordinator.createReadOnlyExecutor(login),
+  selectedLogin: async () =>
+    (await getGitHubIdentity({ fresh: true })).displayLogin,
+  assertCurrent: () => {
+    if (executionOwner.isShuttingDown())
+      throw new Error("The Radius deletion runtime has shut down.");
+  }
+});
 const {
   servers,
   getOrCreateServer,
@@ -207,6 +220,8 @@ const {
   accountContext,
   deploymentRuntime,
   applicationDeleteRecovery,
+  guardedAzureDelete,
+  reserveLegacyAzureDelete: deploymentMutationClaims.reserveLegacyAzureDelete,
   reserveDeploymentMutation,
   awsEnabled
 });

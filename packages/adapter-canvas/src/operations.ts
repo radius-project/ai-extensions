@@ -980,7 +980,9 @@ export function readOperationControl(value: any): OperationControlRecord {
         completedAt: isoOrNull(entry.completedAt),
         outcome: isoOrNull(entry.outcome),
         ...(isWorkflowCancellationTarget(entry.workflowCancellation) ?
-          { workflowCancellation: structuredClone(entry.workflowCancellation) }
+          {
+            workflowCancellation: structuredClone(entry.workflowCancellation)
+          }
         : {})
       });
     }
@@ -6319,6 +6321,7 @@ const PERSISTED_OPERATION_KEYS = new Set([
 // app-registration stages depend on, or the AWS role, trust subjects, and
 // cluster its role cleanup depends on. We persist only these typed fields.
 interface PersistedDeleteRecovery {
+  guardedAzureDelete?: true | "unreadable";
   repo?: string;
   environment?: string;
   provider?: string;
@@ -6337,6 +6340,10 @@ interface PersistedDeleteRecovery {
 function persistedDeleteRecovery(request: any): PersistedDeleteRecovery | null {
   if (!request || typeof request !== "object") return null;
   const out: PersistedDeleteRecovery = {};
+  if (Object.hasOwn(request, "guardedAzureDelete")) {
+    out.guardedAzureDelete =
+      request.guardedAzureDelete === true ? true : "unreadable";
+  }
   for (const key of [
     "repo",
     "environment",
@@ -6534,6 +6541,14 @@ export function fromPersistedOperation(value: any): any {
 
 export function reconcileRestoredOperation(op: any): any {
   if (!op) return op;
+  if (
+    op.deleteRecovery &&
+    typeof op.deleteRecovery === "object" &&
+    Object.hasOwn(op.deleteRecovery, "guardedAzureDelete")
+  ) {
+    op.executionActive = false;
+    return op;
+  }
   if (op.verification?.acquisitionProvisional === true) {
     delete op.verification.acquisitionProvisional;
     delete op.verification.acquisitionProvisionalToken;

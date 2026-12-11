@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export interface DeploymentMutationTarget {
@@ -53,20 +53,29 @@ export interface AzureDeleteReservation extends DeploymentMutationTarget {
   workflowId: number;
   workflowRevision: string;
   workflowChainDigest: string;
+  immutableWorkflow?: {
+    ref: string;
+    sourceRevision: string;
+  };
 }
 
-type CleanupStage = "credential" | "environment" | "package";
+export type AzureDeleteCleanupStage = "credential" | "environment" | "package";
 
 export type AzureDeleteEvent =
   | { kind: "possible-send"; correlationId: string }
   | { kind: "receipt"; runId: number; attempt: 1 }
   | { kind: "state-saved"; manifestDigest: string }
-  | { kind: "cleanup-intent"; stage: CleanupStage }
-  | { kind: "cleanup-settled"; stage: CleanupStage; evidenceDigest: string };
+  | { kind: "cleanup-intent"; stage: AzureDeleteCleanupStage }
+  | {
+      kind: "cleanup-settled";
+      stage: AzureDeleteCleanupStage;
+      evidenceDigest: string;
+    };
 
 export interface AzureDeleteJournal {
   kind: "azure-environment-delete";
   version: 1;
+  visibleOperationId?: string;
   reservation: AzureDeleteReservation;
   events: readonly AzureDeleteEvent[];
 }
@@ -86,6 +95,11 @@ interface AzureDeleteLookup extends DeploymentMutationTarget {
   login: string;
 }
 
+export interface AzureDeleteOperationBinding {
+  visibleOperationId: string;
+  previousAttemptId?: string;
+}
+
 type AzureDeleteStatus =
   | {
       kind: "active";
@@ -96,12 +110,42 @@ type AzureDeleteStatus =
         | "cleanup-unfinished";
     }
   | { kind: "completed" | "settled-nonexecution" }
-  | { kind: "not-found" | "different-operation" | "application-delete-claim" }
-  | { kind: "unavailable"; reason?: "storage-busy" };
+  | {
+      kind:
+        | "not-found"
+        | "different-operation"
+        | "application-delete-claim"
+        | "legacy-environment-delete";
+    }
+  | {
+      kind: "unavailable";
+      reason?: "storage-busy" | "corrupt-evidence" | "missing-attempt";
+    };
+
+type AzureDeleteOperationResolution =
+  | (Extract<AzureDeleteStatus, { kind: "active" }> & {
+      reservation: AzureDeleteReservation;
+    })
+  | { kind: "settled-nonexecution"; reservation: AzureDeleteReservation }
+  | { kind: "completed" }
+  | Exclude<
+      AzureDeleteStatus,
+      { kind: "active" } | { kind: "completed" | "settled-nonexecution" }
+    >;
+
+function azureDeleteStatus(
+  result: AzureDeleteOperationResolution
+): AzureDeleteStatus {
+  if (result.kind === "active") return { kind: "active", phase: result.phase };
+  if (result.kind === "settled-nonexecution")
+    return { kind: "settled-nonexecution" };
+  return result;
+}
 
 interface AzureDeleteOwner {
   record(event: AzureDeleteEvent): void;
   discardUnsent(): void;
+  settleUnsent(): void;
   /** The caller must verify the original send or run evidence before settling. */
   settleNonexecution(disposition: AzureDeleteNonexecution): void;
   complete(): void;
@@ -110,13 +154,19 @@ interface AzureDeleteOwner {
 }
 
 type AzureDeleteAcquisition =
-  | { kind: "acquired"; owner: AzureDeleteOwner }
+  | {
+      kind: "acquired";
+      owner: AzureDeleteOwner;
+      journal: AzureDeleteJournal;
+    }
   | { kind: "busy" }
   | { kind: "missing" }
   | { kind: "application-delete" }
+  | { kind: "legacy-environment-delete" }
   | { kind: "reservation-mismatch" }
   | { kind: "already-reserved" }
-  | { kind: "operation-id-consumed" };
+  | { kind: "operation-id-consumed" }
+  | { kind: "operation-binding-mismatch" };
 
 export interface DeploymentMutationClaims {
   prepareDelete(target: DeploymentMutationTarget): {
@@ -134,24 +184,39 @@ export interface DeploymentMutationClaims {
     operator: { accountId: number; login: string; at: number }
   ): boolean;
   /**
+   * Legacy callers must reserve before scheduling and release only after
+   * confirmed completion or when no effect can have started.
+   */
+  reserveLegacyAzureDelete(
+    target: DeploymentMutationTarget,
+    operationId: string
+  ): { settle(): void } | null;
+  /**
    * After checking active claims, refuse IDs archived for this target.
    * Both completion and nonexecution consume an ID; discarding an unsent
    * reservation does not. Consumption does not prove deletion succeeded.
    */
   reserveAzureDelete(
-    reservation: AzureDeleteReservation
+    reservation: AzureDeleteReservation,
+    operation?: AzureDeleteOperationBinding
   ): AzureDeleteAcquisition;
   /** A missing active claim does not distinguish an archived ID from an unused one. */
   resumeAzureDelete(
-    reservation: AzureDeleteReservation
+    reservation: AzureDeleteReservation,
+    visibleOperationId?: string
   ): AzureDeleteAcquisition;
   readAzureDelete(target: DeploymentMutationTarget): AzureDeleteJournal | null;
   /** Does not create or migrate the database or modify rows. SQLite may create WAL sidecars. */
   lookupAzureDelete(input: AzureDeleteLookup): AzureDeleteStatus;
+  lookupAzureDeleteOperation(input: AzureDeleteLookup): AzureDeleteStatus;
+  resolveAzureDeleteOperation(
+    input: AzureDeleteLookup
+  ): AzureDeleteOperationResolution;
 }
 
 const azureKind = "azure-environment-delete";
 const azureGenerationPrefix = "azure:";
+const legacyAzureGenerationPrefix = "azure:legacy:";
 const azureGenerationPattern =
   /^azure:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const cleanupOrder = ["credential", "environment", "package"] as const;
@@ -200,7 +265,14 @@ function isAzureReservation(value: unknown): value is AzureDeleteReservation {
     azureTextFields.every((field) => text(value[field])) &&
     azureIdFields.every((field) => isId(value[field])) &&
     digest(value.workflowRevision, 40) &&
-    digest(value.workflowChainDigest, 64)
+    digest(value.workflowChainDigest, 64) &&
+    (value.immutableWorkflow === undefined ||
+      (object(value.immutableWorkflow) &&
+        typeof value.immutableWorkflow.ref === "string" &&
+        /^refs\/tags\/radius-delete-[\w.-]+$/u.test(
+          value.immutableWorkflow.ref
+        ) &&
+        digest(value.immutableWorkflow.sourceRevision, 40)))
   );
 }
 
@@ -214,7 +286,9 @@ function sameAzureReservation(
       (field) =>
         field === "host" || field === "environment" || a[field] === b[field]
     ) &&
-    azureIdFields.every((field) => a[field] === b[field])
+    azureIdFields.every((field) => a[field] === b[field]) &&
+    a.immutableWorkflow?.ref === b.immutableWorkflow?.ref &&
+    a.immutableWorkflow?.sourceRevision === b.immutableWorkflow?.sourceRevision
   );
 }
 
@@ -239,7 +313,8 @@ function copyAzureReservation(
     archive,
     workflowId,
     workflowRevision,
-    workflowChainDigest
+    workflowChainDigest,
+    immutableWorkflow
   } = value;
   return {
     host,
@@ -259,7 +334,10 @@ function copyAzureReservation(
     archive,
     workflowId,
     workflowRevision,
-    workflowChainDigest
+    workflowChainDigest,
+    ...(immutableWorkflow ?
+      { immutableWorkflow: { ...immutableWorkflow } }
+    : {})
   };
 }
 
@@ -309,6 +387,8 @@ function readAzureJournal(value: unknown, key: string): AzureDeleteJournal {
     !object(value) ||
     value.kind !== azureKind ||
     value.version !== 1 ||
+    (value.visibleOperationId !== undefined &&
+      !text(value.visibleOperationId)) ||
     !isAzureReservation(value.reservation) ||
     targetKey(value.reservation) !== key ||
     !Array.isArray(value.events) ||
@@ -322,17 +402,60 @@ function readAzureJournal(value: unknown, key: string): AzureDeleteJournal {
   return {
     kind: azureKind,
     version: 1,
+    ...(value.visibleOperationId === undefined ?
+      {}
+    : { visibleOperationId: value.visibleOperationId }),
     reservation: copyAzureReservation(value.reservation),
     events: value.events
   };
+}
+
+function readActiveAzureJournal(
+  token: string,
+  intent: string,
+  receipt: unknown,
+  key: string
+): AzureDeleteJournal {
+  const value: unknown = JSON.parse(intent);
+  if (
+    !azureGenerationPattern.test(token) ||
+    receipt !== null ||
+    (object(value) && Object.hasOwn(value, "disposition"))
+  ) {
+    throw new Error(
+      "The recorded Azure environment deletion claim is invalid."
+    );
+  }
+  return readAzureJournal(value, key);
+}
+
+function validateLegacyAzureClaim(
+  token: string,
+  intent: string,
+  receipt: unknown
+): void {
+  const value: unknown = JSON.parse(intent);
+  if (
+    !azureGenerationPattern.test(
+      `${azureGenerationPrefix}${token.slice(legacyAzureGenerationPrefix.length)}`
+    ) ||
+    receipt !== null ||
+    !object(value) ||
+    !text(value.operationId)
+  )
+    throw new Error(
+      "The recorded legacy Azure environment deletion claim is invalid."
+    );
 }
 
 function matchesNonexecution(
   disposition: unknown,
   events: readonly AzureDeleteEvent[]
 ): boolean {
-  if (!object(disposition) || !digest(disposition.evidenceDigest, 64))
-    return false;
+  if (!object(disposition)) return false;
+  if (disposition.kind === "never-sent")
+    return events.length === 0 && Object.keys(disposition).length === 1;
+  if (!digest(disposition.evidenceDigest, 64)) return false;
   const [send, receipt] = events;
   if (disposition.kind === "send-rejected")
     return (
@@ -501,8 +624,20 @@ export function createDeploymentMutationClaims(
     try {
       statSync(file);
     } catch (error) {
-      if (object(error) && error.code === "ENOENT") return null;
-      throw error;
+      if (!object(error) || error.code !== "ENOENT") throw error;
+      // On Windows a path below a file can also report ENOENT.
+      for (let parent = resolve(directory); ; parent = dirname(parent)) {
+        const info = statSync(parent, { throwIfNoEntry: false });
+        if (info) {
+          if (!info.isDirectory())
+            throw new Error(
+              "The deployment mutation storage path is not a directory.",
+              { cause: error }
+            );
+          return null;
+        }
+        if (parent === dirname(parent)) throw error;
+      }
     }
     return new DatabaseSync(file, { readOnly: true, timeout: 100 });
   }
@@ -563,7 +698,9 @@ export function createDeploymentMutationClaims(
 
   function azureOwner(
     reservation: AzureDeleteReservation,
-    resume: boolean
+    mode:
+      | { kind: "reserve"; operation?: AzureDeleteOperationBinding }
+      | { kind: "resume"; visibleOperationId?: string }
   ): AzureDeleteAcquisition {
     if (!isAzureReservation(reservation))
       throw new Error(
@@ -571,9 +708,15 @@ export function createDeploymentMutationClaims(
       );
     const key = targetKey(reservation);
     const generation = `${azureGenerationPrefix}${randomUUID()}`;
+    const resume = mode.kind === "resume";
+    const visibleId =
+      mode.kind === "reserve" ?
+        mode.operation?.visibleOperationId
+      : mode.visibleOperationId;
     let current: AzureDeleteJournal = {
       kind: azureKind,
       version: 1,
+      ...(visibleId === undefined ? {} : { visibleOperationId: visibleId }),
       reservation: copyAzureReservation(reservation),
       events: []
     };
@@ -603,6 +746,24 @@ export function createDeploymentMutationClaims(
     try {
       const kind = access(key, (db) => {
         db.exec("BEGIN IMMEDIATE");
+        if (visibleId !== undefined) {
+          if (!text(visibleId)) return "operation-binding-mismatch";
+          db.exec(`CREATE TABLE IF NOT EXISTS azure_delete_operation (
+            visible_id TEXT PRIMARY KEY NOT NULL,
+            attempt_id TEXT UNIQUE NOT NULL
+          ) STRICT;`);
+          const head = db
+            .prepare(
+              "SELECT attempt_id FROM azure_delete_operation WHERE visible_id = ?"
+            )
+            .get(visibleId);
+          if (
+            mode.kind === "resume" ?
+              head?.attempt_id !== reservation.operationId
+            : head?.attempt_id !== mode.operation?.previousAttemptId
+          )
+            return "operation-binding-mismatch";
+        }
         const row = db
           .prepare(
             "SELECT token, intent, receipt FROM deployment_claims WHERE target = ?"
@@ -613,16 +774,24 @@ export function createDeploymentMutationClaims(
             throw new Error(
               "The recorded deployment mutation claim is invalid."
             );
+          if (row.token.startsWith(legacyAzureGenerationPrefix)) {
+            validateLegacyAzureClaim(row.token, row.intent, row.receipt);
+            return "legacy-environment-delete";
+          }
           if (!row.token.startsWith(azureGenerationPrefix)) {
             parseIntent(row.intent);
             return "application-delete";
           }
-          const prior = readAzureJournal(JSON.parse(row.intent), key);
-          if (row.receipt !== null)
-            throw new Error(
-              "The recorded Azure environment deletion claim is invalid."
-            );
-          if (!sameAzureReservation(prior.reservation, reservation))
+          const prior = readActiveAzureJournal(
+            row.token,
+            row.intent,
+            row.receipt,
+            key
+          );
+          if (
+            prior.visibleOperationId !== visibleId ||
+            !sameAzureReservation(prior.reservation, reservation)
+          )
             return "reservation-mismatch";
           if (!resume) return "already-reserved";
           current = prior;
@@ -649,6 +818,42 @@ export function createDeploymentMutationClaims(
               .get(reservation.operationId)
           )
             return "operation-id-consumed";
+          if (mode.kind === "reserve" && visibleId !== undefined) {
+            const predecessor = mode.operation?.previousAttemptId;
+            if (predecessor !== undefined) {
+              const prior = db
+                .prepare(
+                  "SELECT generation, journal FROM azure_delete_completion WHERE operation_id = ?"
+                )
+                .get(predecessor);
+              if (!prior) return "operation-binding-mismatch";
+              if (
+                typeof prior.generation !== "string" ||
+                !azureGenerationPattern.test(prior.generation) ||
+                typeof prior.journal !== "string"
+              )
+                throw new Error(
+                  "The archived Azure delete attempt is invalid."
+                );
+              const value: unknown = JSON.parse(prior.journal);
+              const journal = readAzureJournal(value, key);
+              if (
+                journal.visibleOperationId !== visibleId ||
+                !sameAzureReservation(journal.reservation, {
+                  ...reservation,
+                  operationId: predecessor
+                }) ||
+                !object(value) ||
+                !matchesNonexecution(value.disposition, journal.events)
+              )
+                return "operation-binding-mismatch";
+            }
+            db.prepare(
+              `INSERT INTO azure_delete_operation (visible_id, attempt_id)
+               VALUES (?, ?) ON CONFLICT (visible_id)
+               DO UPDATE SET attempt_id = excluded.attempt_id`
+            ).run(visibleId, reservation.operationId);
+          }
           // Older deploy readers refuse any row. Older application-delete
           // readers cannot parse this as a legacy send intent or obtain its token.
           db.prepare(
@@ -721,11 +926,21 @@ export function createDeploymentMutationClaims(
       },
       discardUnsent() {
         assertHeld();
-        if (current.events.length !== 0)
+        if (current.events.length !== 0 || visibleId !== undefined)
           throw new Error(
             "Cannot discard an Azure deletion after a possible send."
           );
         finish(null);
+      },
+      settleUnsent() {
+        assertHeld();
+        if (current.events.length !== 0)
+          throw new Error(
+            "Cannot settle an Azure deletion as unsent after a possible send."
+          );
+        finish(
+          JSON.stringify({ ...current, disposition: { kind: "never-sent" } })
+        );
       },
       settleNonexecution(disposition) {
         assertHeld();
@@ -748,12 +963,206 @@ export function createDeploymentMutationClaims(
       },
       close
     };
-    return { kind: "acquired", owner };
+    // Read the recovery cursor under the same ownership acquisition that
+    // protects subsequent writes, without exposing the owner's mutable state.
+    return { kind: "acquired", owner, journal: structuredClone(current) };
+  }
+
+  function lookupAzureDelete(
+    input: AzureDeleteLookup,
+    visible: boolean
+  ): AzureDeleteOperationResolution {
+    const visibleId = visible ? input.operationId : undefined;
+    const invalidEvidence = (
+      reason: "corrupt-evidence" | "missing-attempt" = "corrupt-evidence"
+    ): Extract<AzureDeleteStatus, { kind: "unavailable" }> =>
+      visible ? { kind: "unavailable", reason } : { kind: "unavailable" };
+    try {
+      if (!isId(input.accountId)) return { kind: "unavailable" };
+      const key = targetKey(input);
+      const db = openReadOnly(key);
+      if (!db) return { kind: "not-found" };
+      try {
+        db.exec("BEGIN");
+        if (visible) {
+          const mappingTable = db
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'azure_delete_operation'"
+            )
+            .get();
+          const head =
+            mappingTable &&
+            db
+              .prepare(
+                "SELECT attempt_id FROM azure_delete_operation WHERE visible_id = ?"
+              )
+              .get(input.operationId);
+          if (!head) return { kind: "not-found" };
+          if (!text(head.attempt_id)) return invalidEvidence();
+          input = { ...input, operationId: head.attempt_id };
+        }
+        const completionTable = db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'azure_delete_completion'"
+          )
+          .get();
+        const archived =
+          completionTable &&
+          db
+            .prepare(
+              "SELECT generation, journal FROM azure_delete_completion WHERE operation_id = ?"
+            )
+            .get(input.operationId);
+        const active = db
+          .prepare(
+            "SELECT token, intent, receipt FROM deployment_claims WHERE target = ?"
+          )
+          .get(key);
+        let activeJournal: AzureDeleteJournal | undefined;
+        if (active) {
+          if (
+            typeof active.token !== "string" ||
+            typeof active.intent !== "string" ||
+            (active.receipt !== null && !isId(active.receipt))
+          )
+            return invalidEvidence();
+          try {
+            if (active.token.startsWith(legacyAzureGenerationPrefix)) {
+              validateLegacyAzureClaim(
+                active.token,
+                active.intent,
+                active.receipt
+              );
+            } else if (active.token.startsWith(azureGenerationPrefix)) {
+              activeJournal = readActiveAzureJournal(
+                active.token,
+                active.intent,
+                active.receipt,
+                key
+              );
+            } else {
+              parseIntent(active.intent);
+            }
+          } catch {
+            return invalidEvidence();
+          }
+        }
+        if (archived) {
+          if (
+            typeof archived.generation !== "string" ||
+            !azureGenerationPattern.test(archived.generation) ||
+            typeof archived.journal !== "string" ||
+            activeJournal?.reservation.operationId === input.operationId
+          )
+            return invalidEvidence();
+          let value: unknown;
+          let journal: AzureDeleteJournal;
+          try {
+            value = JSON.parse(archived.journal);
+            journal = readAzureJournal(value, key);
+          } catch {
+            return invalidEvidence();
+          }
+          if (
+            journal.reservation.operationId !== input.operationId ||
+            (visible && journal.visibleOperationId !== visibleId)
+          )
+            return invalidEvidence();
+          if (!matchesAzureLookup(journal.reservation, input))
+            return { kind: "different-operation" };
+          if (object(value) && Object.hasOwn(value, "disposition"))
+            return matchesNonexecution(value.disposition, journal.events) ?
+                {
+                  kind: "settled-nonexecution",
+                  reservation: journal.reservation
+                }
+              : invalidEvidence();
+          return journal.events.length === 3 + 2 * cleanupOrder.length ?
+              { kind: "completed" }
+            : invalidEvidence();
+        }
+        if (
+          visible &&
+          (activeJournal?.reservation.operationId !== input.operationId ||
+            activeJournal.visibleOperationId !== visibleId)
+        )
+          return invalidEvidence(
+            activeJournal?.reservation.operationId === input.operationId ?
+              "corrupt-evidence"
+            : "missing-attempt"
+          );
+        if (!active) return { kind: "not-found" };
+        if (!activeJournal)
+          return {
+            kind:
+              (
+                typeof active.token === "string" &&
+                active.token.startsWith(legacyAzureGenerationPrefix)
+              ) ?
+                "legacy-environment-delete"
+              : "application-delete-claim"
+          };
+        if (!matchesAzureLookup(activeJournal.reservation, input))
+          return { kind: "different-operation" };
+        return {
+          kind: "active",
+          reservation: activeJournal.reservation,
+          phase:
+            (
+              [
+                "reserved",
+                "send-unconfirmed",
+                "awaiting-save-evidence"
+              ] as const
+            )[activeJournal.events.length] ?? "cleanup-unfinished"
+        };
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      return isBusy(error) ?
+          { kind: "unavailable", reason: "storage-busy" }
+        : { kind: "unavailable" };
+    }
   }
 
   return {
-    reserveAzureDelete: (reservation) => azureOwner(reservation, false),
-    resumeAzureDelete: (reservation) => azureOwner(reservation, true),
+    reserveLegacyAzureDelete(target, operationId) {
+      if (!text(operationId))
+        throw new Error(
+          "The legacy Azure deletion operation is missing its ID."
+        );
+      const key = targetKey(target);
+      const generation = `${legacyAzureGenerationPrefix}${randomUUID()}`;
+      const intent = JSON.stringify({ operationId });
+      const db = lockFreeTarget(key);
+      if (!db) return null;
+      try {
+        db.prepare(
+          "INSERT INTO deployment_claims (target, token, intent) VALUES (?, ?, ?)"
+        ).run(key, generation, intent);
+        db.exec("COMMIT");
+      } finally {
+        db.close();
+      }
+      return {
+        settle() {
+          access(key, (owner) =>
+            requireOwner(
+              owner
+                .prepare(
+                  "DELETE FROM deployment_claims WHERE target = ? AND token = ? AND intent = ? AND receipt IS NULL"
+                )
+                .run(key, generation, intent).changes
+            )
+          );
+        }
+      };
+    },
+    reserveAzureDelete: (reservation, operation) =>
+      azureOwner(reservation, { kind: "reserve", operation }),
+    resumeAzureDelete: (reservation, visibleOperationId) =>
+      azureOwner(reservation, { kind: "resume", visibleOperationId }),
     readAzureDelete(target) {
       const key = targetKey(target);
       const db = openReadOnly(key);
@@ -767,123 +1176,24 @@ export function createDeploymentMutationClaims(
         if (!row) return null;
         if (typeof row.intent !== "string" || typeof row.token !== "string")
           throw new Error("The recorded deployment mutation claim is invalid.");
+        if (row.token.startsWith(legacyAzureGenerationPrefix)) {
+          validateLegacyAzureClaim(row.token, row.intent, row.receipt);
+          return null;
+        }
         if (!row.token.startsWith(azureGenerationPrefix)) {
           parseIntent(row.intent);
           return null;
         }
-        const journal = readAzureJournal(JSON.parse(row.intent), key);
-        if (row.receipt !== null)
-          throw new Error(
-            "The recorded Azure environment deletion claim is invalid."
-          );
-        return journal;
+        return readActiveAzureJournal(row.token, row.intent, row.receipt, key);
       } finally {
         db.close();
       }
     },
-    lookupAzureDelete(input) {
-      try {
-        if (!isId(input.accountId)) return { kind: "unavailable" };
-        const key = targetKey(input);
-        const file = filename(key);
-        try {
-          statSync(file);
-        } catch (error) {
-          if (object(error) && error.code === "ENOENT")
-            return { kind: "not-found" };
-          throw error;
-        }
-        const db = new DatabaseSync(file, { readOnly: true, timeout: 100 });
-        try {
-          db.exec("BEGIN");
-          const completionTable = db
-            .prepare(
-              "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'azure_delete_completion'"
-            )
-            .get();
-          const archived =
-            completionTable &&
-            db
-              .prepare(
-                "SELECT generation, journal FROM azure_delete_completion WHERE operation_id = ?"
-              )
-              .get(input.operationId);
-          const active = db
-            .prepare(
-              "SELECT token, intent, receipt FROM deployment_claims WHERE target = ?"
-            )
-            .get(key);
-          let activeJournal: AzureDeleteJournal | undefined;
-          if (active) {
-            if (
-              typeof active.token !== "string" ||
-              typeof active.intent !== "string" ||
-              (active.receipt !== null && !isId(active.receipt))
-            )
-              return { kind: "unavailable" };
-            if (active.token.startsWith(azureGenerationPrefix)) {
-              if (
-                !azureGenerationPattern.test(active.token) ||
-                active.receipt !== null
-              )
-                return { kind: "unavailable" };
-              activeJournal = readAzureJournal(JSON.parse(active.intent), key);
-            } else {
-              parseIntent(active.intent);
-            }
-          }
-          if (archived) {
-            if (
-              typeof archived.generation !== "string" ||
-              !azureGenerationPattern.test(archived.generation) ||
-              typeof archived.journal !== "string" ||
-              activeJournal?.reservation.operationId === input.operationId
-            )
-              return { kind: "unavailable" };
-            const value: unknown = JSON.parse(archived.journal);
-            const journal = readAzureJournal(value, key);
-            if (journal.reservation.operationId !== input.operationId)
-              return { kind: "unavailable" };
-            if (!matchesAzureLookup(journal.reservation, input))
-              return { kind: "different-operation" };
-            if (object(value) && Object.hasOwn(value, "disposition"))
-              return {
-                kind:
-                  matchesNonexecution(value.disposition, journal.events) ?
-                    "settled-nonexecution"
-                  : "unavailable"
-              };
-            return {
-              kind:
-                journal.events.length === 3 + 2 * cleanupOrder.length ?
-                  "completed"
-                : "unavailable"
-            };
-          }
-          if (!active) return { kind: "not-found" };
-          if (!activeJournal) return { kind: "application-delete-claim" };
-          if (!matchesAzureLookup(activeJournal.reservation, input))
-            return { kind: "different-operation" };
-          return {
-            kind: "active",
-            phase:
-              (
-                [
-                  "reserved",
-                  "send-unconfirmed",
-                  "awaiting-save-evidence"
-                ] as const
-              )[activeJournal.events.length] ?? "cleanup-unfinished"
-          };
-        } finally {
-          db.close();
-        }
-      } catch (error) {
-        return isBusy(error) ?
-            { kind: "unavailable", reason: "storage-busy" }
-          : { kind: "unavailable" };
-      }
-    },
+    lookupAzureDelete: (input) =>
+      azureDeleteStatus(lookupAzureDelete(input, false)),
+    lookupAzureDeleteOperation: (input) =>
+      azureDeleteStatus(lookupAzureDelete(input, true)),
+    resolveAzureDeleteOperation: (input) => lookupAzureDelete(input, true),
     prepareDelete(target) {
       const key = targetKey(target);
       const db = lockFreeTarget(key);

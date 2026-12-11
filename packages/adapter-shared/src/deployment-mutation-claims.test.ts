@@ -84,7 +84,8 @@ function acquired(
 
 async function holdInChild(
   directory: string,
-  work: "deploy" | readonly AzureDeleteEvent[]
+  work: "deploy" | readonly AzureDeleteEvent[],
+  visibleOperationId?: string
 ) {
   const child = spawn(
     process.execPath,
@@ -94,12 +95,12 @@ async function holdInChild(
       `import {createDeploymentMutationClaims as create} from ${JSON.stringify(
         new URL("./deployment-mutation-claims.ts", import.meta.url).href
       )};
-    const [directory, input, rawWork] = process.argv.slice(1);
+    const [directory, input, rawWork, visibleOperationId] = process.argv.slice(1);
     const claims = create(directory);
     const reservation = JSON.parse(input);
     const work = JSON.parse(rawWork);
     const result = work === "deploy" ? claims.acquireTransient(reservation)
-      : claims.reserveAzureDelete(reservation);
+      : claims.reserveAzureDelete(reservation, visibleOperationId ? { visibleOperationId } : undefined);
     const owner = typeof result === "function" ? result : result?.owner;
     if (!owner) process.exit(2);
     if (work !== "deploy") for (const event of work) owner.record(event);
@@ -111,7 +112,8 @@ async function holdInChild(
     });`,
       directory,
       JSON.stringify(reservation),
-      JSON.stringify(work)
+      JSON.stringify(work),
+      ...(visibleOperationId ? [visibleOperationId] : [])
     ],
     { stdio: ["ignore", "pipe", "pipe", "ipc"] }
   );
@@ -141,6 +143,220 @@ it("excludes Azure reservation while another process holds deploy admission", as
     owner.close();
   }
 });
+
+it("keeps a legacy Azure claim after its process exits and refuses guarded and application mutations", () => {
+  const { directory, first } = fixture();
+  const url = new URL("./deployment-mutation-claims.ts", import.meta.url).href;
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `import {createDeploymentMutationClaims as create} from ${JSON.stringify(url)};
+       const [directory, target] = process.argv.slice(1);
+       if (!create(directory).reserveLegacyAzureDelete(JSON.parse(target), "legacy")) process.exit(2);`,
+      directory,
+      JSON.stringify(target)
+    ],
+    { encoding: "utf8", timeout: 5000 }
+  );
+  expect(child.status, child.stderr).toBe(0);
+  expect(first.reserveAzureDelete(reservation)).toEqual({
+    kind: "legacy-environment-delete"
+  });
+  expect(first.lookupAzureDelete(reservation)).toEqual({
+    kind: "legacy-environment-delete"
+  });
+  expect(first.readAzureDelete(target)).toBeNull();
+  expect(first.acquireTransient(target)).toBeNull();
+  expect(first.prepareDelete(target)).toBeNull();
+  expect(() => first.lookupPendingDelete(target)).toThrow(
+    "Azure environment deletion owns"
+  );
+  expect(first.reserveLegacyAzureDelete(target, "new-legacy")).toBeNull();
+});
+
+it("does not mistake damaged legacy ownership evidence for an unclaimed target", () => {
+  const { directory, first } = fixture();
+  const owner = first.reserveLegacyAzureDelete(target, "legacy");
+  if (!owner) throw new Error("Missing legacy owner");
+  const file = readdirSync(directory).find((entry) =>
+    entry.endsWith(".sqlite")
+  );
+  if (!file) throw new Error("Missing database");
+  const db = new DatabaseSync(join(directory, file));
+  try {
+    db.exec("UPDATE deployment_claims SET intent = '{}'");
+  } finally {
+    db.close();
+  }
+  expect(() => first.readAzureDelete(target)).toThrow(
+    "recorded legacy Azure environment deletion claim is invalid"
+  );
+  expect(first.lookupAzureDelete(reservation)).toEqual({ kind: "unavailable" });
+  expect(first.acquireTransient(target)).toBeNull();
+  expect(() => owner.settle()).toThrow("no longer owns");
+});
+
+it("only lets the legacy owner clear its exact claim and excludes legacy during guarded work", () => {
+  const { first, second } = fixture();
+  expect(() => first.reserveLegacyAzureDelete(target, "")).toThrow(
+    "missing its ID"
+  );
+  const legacy = first.reserveLegacyAzureDelete(target, "legacy");
+  if (!legacy) throw new Error("Missing legacy owner");
+  legacy.settle();
+  const owner = acquired(second.reserveAzureDelete(reservation));
+  try {
+    expect(first.reserveLegacyAzureDelete(target, "new-legacy")).toBeNull();
+    expect(() => legacy.settle()).toThrow("no longer owns");
+  } finally {
+    owner.discardUnsent();
+  }
+});
+
+it("recovers a mapped attempt after the owner dies without a Canvas projection", async () => {
+  const { directory, first, second } = fixture();
+  const visibleOperationId = "visible";
+  const stop = await holdInChild(directory, [possibleSend], visibleOperationId);
+  const lookup = { ...reservation, operationId: visibleOperationId };
+  expect(second.resumeAzureDelete(reservation, visibleOperationId)).toEqual({
+    kind: "busy"
+  });
+  await stop();
+  expect(first.lookupAzureDeleteOperation(lookup)).toEqual({
+    kind: "active",
+    phase: "send-unconfirmed"
+  });
+  expect(first.resolveAzureDeleteOperation(lookup)).toEqual({
+    kind: "active",
+    phase: "send-unconfirmed",
+    reservation
+  });
+  expect(
+    first.resolveAzureDeleteOperation({ ...lookup, accountId: 99 })
+  ).toEqual({ kind: "different-operation" });
+  const resumed = second.resumeAzureDelete(reservation, visibleOperationId);
+  if (resumed.kind !== "acquired") throw new Error("Missing journal owner");
+  try {
+    expect(resumed.journal.events).toEqual([possibleSend]);
+    expect(() => resumed.owner.record(possibleSend)).toThrow("does not permit");
+    expect(() => resumed.owner.settleUnsent()).toThrow("after a possible send");
+  } finally {
+    resumed.owner.close();
+  }
+  expect(second.acquireTransient(target)).toBeNull();
+});
+
+it.each([
+  [
+    "a mismatched active journal",
+    false,
+    "UPDATE deployment_claims SET intent = json_set(intent, '$.visibleOperationId', 'other')"
+  ],
+  [
+    "a malformed archived journal",
+    true,
+    "UPDATE azure_delete_completion SET journal = 'truncated'"
+  ],
+  [
+    "an archive from another visible operation",
+    true,
+    "UPDATE azure_delete_completion SET journal = json_set(journal, '$.visibleOperationId', 'other')"
+  ],
+  [
+    "an unproven archived disposition",
+    true,
+    "UPDATE azure_delete_completion SET journal = json_remove(journal, '$.disposition')"
+  ]
+] as const)(
+  "fails closed when the visible ID points to %s",
+  (_, settled, sql) => {
+    const { directory, first } = fixture();
+    const visibleOperationId = "visible";
+    const owner = acquired(
+      first.reserveAzureDelete(reservation, { visibleOperationId })
+    );
+    try {
+      if (settled) owner.settleUnsent();
+    } finally {
+      owner.close();
+    }
+    const file = readdirSync(directory).find((entry) =>
+      entry.endsWith(".sqlite")
+    );
+    if (!file) throw new Error("Missing database");
+    const db = new DatabaseSync(join(directory, file));
+    try {
+      db.exec(sql);
+    } finally {
+      db.close();
+    }
+    expect(
+      first.lookupAzureDeleteOperation({
+        ...reservation,
+        operationId: visibleOperationId
+      })
+    ).toEqual({ kind: "unavailable", reason: "corrupt-evidence" });
+  }
+);
+
+it.each(["missing", "corrupt"] as const)(
+  "refuses a successor when the visible operation's archived attempt is %s",
+  (condition) => {
+    const { directory, first } = fixture();
+    const visibleOperationId = "visible";
+    expect(
+      first.reserveAzureDelete(reservation, { visibleOperationId: " " })
+    ).toEqual({ kind: "operation-binding-mismatch" });
+    const owner = acquired(
+      first.reserveAzureDelete(reservation, { visibleOperationId })
+    );
+    try {
+      owner.settleUnsent();
+    } finally {
+      owner.close();
+    }
+    expect(
+      first.resolveAzureDeleteOperation({
+        ...reservation,
+        operationId: visibleOperationId
+      })
+    ).toEqual({ kind: "settled-nonexecution", reservation });
+    const file = readdirSync(directory).find((entry) =>
+      entry.endsWith(".sqlite")
+    );
+    if (!file) throw new Error("Missing database");
+    const db = new DatabaseSync(join(directory, file));
+    try {
+      db.exec(
+        condition === "missing" ?
+          "DELETE FROM azure_delete_completion"
+        : "UPDATE azure_delete_completion SET generation = 'truncated'"
+      );
+    } finally {
+      db.close();
+    }
+    const retry = () =>
+      first.reserveAzureDelete(
+        { ...reservation, operationId: "successor" },
+        { visibleOperationId, previousAttemptId: reservation.operationId }
+      );
+    if (condition === "missing")
+      expect(retry()).toEqual({ kind: "operation-binding-mismatch" });
+    else expect(retry).toThrow("archived Azure delete attempt is invalid");
+    expect(
+      first.lookupAzureDeleteOperation({
+        ...reservation,
+        operationId: visibleOperationId
+      })
+    ).toEqual({
+      kind: "unavailable",
+      reason: condition === "missing" ? "missing-attempt" : "corrupt-evidence"
+    });
+    expect(first.readAzureDelete(target)).toBeNull();
+  }
+);
 
 it.each([
   ["reservation", []],
@@ -340,6 +556,19 @@ it("does not treat unknown journal versions or unavailable storage as an empty r
   const unavailable = createDeploymentMutationClaims(file);
   expect(() => unavailable.reserveAzureDelete(reservation)).toThrow();
   expect(() => unavailable.readAzureDelete(target)).toThrow();
+  expect(unavailable.lookupAzureDeleteOperation(reservation)).toEqual({
+    kind: "unavailable"
+  });
+  expect(
+    createDeploymentMutationClaims(
+      join(file, "nested")
+    ).lookupAzureDeleteOperation(reservation)
+  ).toEqual({ kind: "unavailable" });
+  expect(
+    createDeploymentMutationClaims(
+      join(directory, "not-created", "nested")
+    ).lookupAzureDeleteOperation(reservation)
+  ).toEqual({ kind: "not-found" });
   expect(() =>
     first.reserveAzureDelete({ ...reservation, workflowRevision: "branch" })
   ).toThrow("Cannot identify");
@@ -939,7 +1168,9 @@ it("does not allow application receipts or cleanup to mutate an Azure generation
           at: 1
         })
       ).toBe(false);
-      db.exec("UPDATE deployment_claims SET token = 'azure:other-generation'");
+      db.exec(
+        "UPDATE deployment_claims SET token = 'azure:00000000-0000-4000-8000-000000000001'"
+      );
       expect(() => owner.record(possibleSend)).toThrow("no longer owns");
       expect(() => owner.discardUnsent()).toThrow("no longer owns");
       expect(first.readAzureDelete(target)?.events).toEqual([]);

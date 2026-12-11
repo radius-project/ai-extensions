@@ -104,6 +104,7 @@ export async function runArtifactSmoke(
     mkdtempSync(join(tmpdir(), "radius-artifact-smoke-"))
   );
   const fakeRad = join(root, process.platform === "win32" ? "rad.exe" : "rad");
+  const fakeGh = join(root, process.platform === "win32" ? "gh.exe" : "gh");
   const fakeBicep = join(
     profileDirectory ?? root,
     ".radius",
@@ -114,11 +115,22 @@ export async function runArtifactSmoke(
   mkdirSync(dirname(fakeBicep), { recursive: true });
   writeFileSync(fakeRad, "artifact smoke rad sentinel\n");
   writeFileSync(fakeBicep, "artifact smoke bicep sentinel\n");
+  const checksReadiness = shutdownBehavior.startsWith("readiness");
+  if (checksReadiness) writeFileSync(fakeGh, "artifact smoke gh sentinel\n");
   if (process.platform !== "win32") {
     chmodSync(fakeRad, 0o755);
     chmodSync(fakeBicep, 0o755);
+    if (checksReadiness) chmodSync(fakeGh, 0o755);
   }
 
+  const env = { ...process.env };
+  if (checksReadiness) {
+    const key = Object.keys(env).find((key) => key.toLowerCase() === "path");
+    const path = key ? env[key] : "";
+    env[key ?? "PATH"] = [root, path]
+      .filter(Boolean)
+      .join(process.platform === "win32" ? ";" : ":");
+  }
   const supportDir = dirname(fileURLToPath(import.meta.url));
   const loader = pathToFileURL(join(supportDir, "sdk-loader.mjs")).href;
   const runner = join(supportDir, "subprocess.mjs");
@@ -128,7 +140,7 @@ export async function runArtifactSmoke(
     {
       cwd: root,
       env: {
-        ...process.env,
+        ...env,
         CI: "",
         COPILOT_AUTO_UPDATE: "true",
         RADIUS_ARTIFACT_UPDATE_APPROVAL: updateApproval,
