@@ -138,7 +138,9 @@ export const APP_ROLE_PROBE_SCRIPT = [
   '    { verdict s3 "put-object $key: $out"; return; }',
   '  call s3api get-object --bucket "$bucket" --key "$key" --region "$s3_region" "$work/probe-got" ||',
   '    { verdict s3 "get-object $key: $out"; return; }',
-  '  [ "$(cat "$work/probe-got")" = "$(cat "$work/probe-put")" ] ||',
+  // Command substitution strips trailing newlines, so each read ends with a
+  // sentinel and the comparison sees every byte.
+  '  [ "$(cat "$work/probe-got"; echo .)" = "$(cat "$work/probe-put"; echo .)" ] ||',
   '    { report s3 "failed: get-object $key returned other bytes than put-object wrote"; return; }',
   '  s3_list || { verdict s3 "list-objects-v2: $out"; return; }',
   '  case "$out" in',

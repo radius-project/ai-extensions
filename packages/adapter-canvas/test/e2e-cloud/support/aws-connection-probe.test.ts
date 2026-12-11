@@ -1410,6 +1410,22 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
       `s3 failed: get-object ${KEY} returned other bytes than put-object wrote`
     ],
     [
+      "a get-object missing the final newline",
+      {
+        "get-object":
+          'printf "%s" "$(/bin/cat "$STATE/object")" > "$last"; echo "{}"; exit 0'
+      },
+      `s3 failed: get-object ${KEY} returned other bytes than put-object wrote`
+    ],
+    [
+      "a get-object with an extra newline at the end",
+      {
+        "get-object":
+          '{ /bin/cat "$STATE/object"; echo; } > "$last"; echo "{}"; exit 0'
+      },
+      `s3 failed: get-object ${KEY} returned other bytes than put-object wrote`
+    ],
+    [
       "a listing without the object",
       { "list-objects-v2": "echo None; exit 0" },
       `s3 failed: list-objects-v2 did not return ${KEY}: None`
