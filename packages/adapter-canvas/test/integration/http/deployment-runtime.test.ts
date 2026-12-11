@@ -892,7 +892,8 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({
       error:
-        "The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Copilot is running them in the chat. When they finish, commit and push .radius/, then click Deploy again."
+        "This app is not ready to deploy to Azure yet, so nothing was deployed. Copilot is planning it for Azure and making it ready to deploy in the chat. When Copilot finishes, commit and push the changes in .radius/, and select Deploy again.",
+      severity: "info"
     });
     expect(h.prompts).toHaveLength(1);
     const [{ prompt, displayPrompt }] = h.prompts;
@@ -918,7 +919,8 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(early.status).toBe(409);
     expect(await early.json()).toEqual({
       error:
-        "The model in this workspace is ready, but branch `feature` on GitHub does not have it yet. Commit and push .radius/, then click Deploy again. Nothing was deployed."
+        "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Commit and push the changes in .radius/, then select Deploy again. Nothing was deployed.",
+      severity: "info"
     });
     expect(h.prompts).toHaveLength(1);
     expect(h.monitored).not.toHaveBeenCalled();
@@ -1012,7 +1014,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({
       error: expect.stringMatching(
-        /Nothing was deployed\. Radius could not ask Copilot to run them\. The Copilot session could not run this command\. Ask Copilot to run them, commit and push \.radius\/, then click Deploy again\.$/
+        /so nothing was deployed\. Radius could not ask Copilot to do this\. The Copilot session could not run this command\. In the chat, ask Copilot to "plan my app for Azure and make it ready to deploy", then commit and push the changes in \.radius\/, and select Deploy again\.$/
       )
     });
     expect(h.prompts).toHaveLength(1);

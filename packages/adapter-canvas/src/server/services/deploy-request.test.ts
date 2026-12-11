@@ -173,8 +173,10 @@ describe("deployment HTTP request adapter", () => {
     const MODEL =
       "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
     const needs =
-      "The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed.";
-    const next = "commit and push .radius/, then click Deploy again.";
+      "This app is not ready to deploy to Azure yet, so nothing was deployed.";
+    const ask = "plan my app for Azure and make it ready to deploy";
+    const next =
+      "commit and push the changes in .radius/, and select Deploy again.";
     // The model and its origin record from one source.
     function files(
       record: Record<string, string> | undefined,
@@ -219,7 +221,8 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error: `${needs} Copilot is running them in the chat. When they finish, ${next}`
+          error: `${needs} Copilot is planning it for Azure and making it ready to deploy in the chat. When Copilot finishes, ${next}`,
+          severity: "info"
         }
       });
       expect(h.dependencies.queuePreparation).toHaveBeenCalledOnce();
@@ -243,7 +246,8 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error: `${needs} Open a Copilot session on branch \`feature\` of acme/widgets, run them, ${next}`
+          error: `${needs} Open a Copilot session on branch feature of acme/widgets, ask Copilot to "${ask}", then ${next}`,
+          severity: "info"
         }
       });
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
@@ -262,7 +266,7 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error: `${needs} Radius could not ask Copilot to run them. Could not reach the Copilot session to run this command. Ask Copilot to run them, ${next}`
+          error: `${needs} Radius could not ask Copilot to do this. Could not reach the Copilot session to run this command. In the chat, ask Copilot to "${ask}", then ${next}`
         }
       });
       expectNoDeployment(h);
@@ -379,7 +383,8 @@ describe("deployment HTTP request adapter", () => {
         status: 409,
         body: {
           error:
-            "The model in this workspace is ready, but branch `feature` on GitHub does not have it yet. Commit and push .radius/, then click Deploy again. Nothing was deployed."
+            "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Commit and push the changes in .radius/, then select Deploy again. Nothing was deployed.",
+          severity: "info"
         }
       });
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
@@ -393,7 +398,9 @@ describe("deployment HTTP request adapter", () => {
       );
       expect(await deploy(h)).toMatchObject({
         status: 409,
-        body: { error: expect.stringContaining("does not have it yet") }
+        body: {
+          error: expect.stringContaining("does not have these changes yet")
+        }
       });
       expect(h.dependencies.readModelOnGitHub).toHaveBeenCalledOnce();
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
