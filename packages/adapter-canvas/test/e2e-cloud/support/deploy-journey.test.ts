@@ -50,7 +50,8 @@ import {
   REQUIRED_LIFECYCLE_WORKFLOWS,
   REQUIRED_STATE_VARIABLES,
   repositoryListingPath,
-  requireDeploymentDeleted,
+  refuseForcedDelete,
+  requireDeploymentDeletion,
   requireWorkflowRunId,
   requireSingleApplication,
   SUCCESSFUL_DEPLOY_STATE,
@@ -845,6 +846,49 @@ describe("waitForDeploymentDeletion", () => {
     timeoutMs: 20 * 60_000
   };
 
+  it("keeps waiting on an earlier run's failed row until this run's own result shows", async () => {
+    const failedBy = (runId: string) => ({
+      deployments: [
+        {
+          ...row("delete-failed"),
+          runUrl: `https://github.com/owner/repo/actions/runs/${runId}`
+        }
+      ]
+    });
+    const retried = world([
+      failedBy("41"),
+      failedBy("41"),
+      { deployments: [] }
+    ]);
+    await expect(
+      waitForDeploymentDeletion(retried.port, { ...input, runId: "42" })
+    ).resolves.toEqual({ state: "deleted" });
+    expect(retried.reads).toHaveLength(4);
+
+    const failedAgain = world([failedBy("41"), failedBy("42")]);
+    await expect(
+      waitForDeploymentDeletion(failedAgain.port, { ...input, runId: "42" })
+    ).resolves.toEqual({
+      state: "failed",
+      status: "delete-failed",
+      runUrl: "https://github.com/owner/repo/actions/runs/42"
+    });
+
+    const stale = world([failedBy("41")]);
+    await expect(
+      waitForDeploymentDeletion(stale.port, { ...input, runId: "42" })
+    ).rejects.toThrow(
+      'The listing last reported status "delete-failed (from an earlier run, not 42)".'
+    );
+  });
+
+  it("settles on any failed row when it doesn't know the run", async () => {
+    const { port } = world([{ deployments: [row("delete-failed")] }]);
+    await expect(waitForDeploymentDeletion(port, input)).resolves.toMatchObject(
+      { state: "failed" }
+    );
+  });
+
   it("reads the listing at most 8 times in any minute of a 12-minute delete", async () => {
     const deleting = Array.from({ length: 48 }, () => ({
       deployments: [row("deleting")]
@@ -974,21 +1018,22 @@ describe("withReadTimeout", () => {
   });
 });
 
-describe("requireDeploymentDeleted", () => {
+describe("requireDeploymentDeletion when the delete must succeed", () => {
   it("accepts a completed delete", () => {
     expect(() =>
-      requireDeploymentDeleted({ state: "deleted" }, "demo", "dev")
+      requireDeploymentDeletion({ state: "deleted" }, "deleted", "demo", "dev")
     ).not.toThrow();
   });
 
   it("fails a delete-failed row with its status and run url", () => {
     expect(() =>
-      requireDeploymentDeleted(
+      requireDeploymentDeletion(
         {
           state: "failed",
           status: "delete-failed",
           runUrl: "https://github.com/owner/repo/actions/runs/42"
         },
+        "deleted",
         "demo",
         "dev"
       )
@@ -1000,8 +1045,9 @@ describe("requireDeploymentDeleted", () => {
 
   it("says so when a failed row carries no run url", () => {
     expect(() =>
-      requireDeploymentDeleted(
+      requireDeploymentDeletion(
         { state: "failed", status: "delete-failed", runUrl: "" },
+        "deleted",
         "demo",
         "dev"
       )
@@ -1010,8 +1056,9 @@ describe("requireDeploymentDeleted", () => {
 
   it("refuses a delete that has not settled", () => {
     expect(() =>
-      requireDeploymentDeleted(
+      requireDeploymentDeletion(
         { state: "deleting", status: "deleting" },
+        "deleted",
         "demo",
         "dev"
       )
@@ -1022,13 +1069,73 @@ describe("requireDeploymentDeleted", () => {
 
   it("names an empty status rather than printing nothing", () => {
     expect(() =>
-      requireDeploymentDeleted({ state: "deleting", status: "" }, "demo", "dev")
+      requireDeploymentDeletion(
+        { state: "deleting", status: "" },
+        "deleted",
+        "demo",
+        "dev"
+      )
     ).toThrow(/still reports status "<empty>"/);
   });
 
   it("refuses when the listing was never read successfully", () => {
-    expect(() => requireDeploymentDeleted(undefined, "demo", "dev")).toThrow(
+    expect(() =>
+      requireDeploymentDeletion(undefined, "deleted", "demo", "dev")
+    ).toThrow(
       'The delete of deployment "demo" in environment "dev" was never observed in the deployment listing.'
+    );
+  });
+});
+
+describe("requireDeploymentDeletion when the delete must fail", () => {
+  const failed = {
+    state: "failed",
+    status: "delete-failed",
+    runUrl: "https://github.com/owner/repo/actions/runs/42"
+  } as const;
+
+  it("accepts a delete-failed row when the delete is expected to fail", () => {
+    expect(() =>
+      requireDeploymentDeletion(failed, "failed", "demo", "dev")
+    ).not.toThrow();
+  });
+
+  it("fails a delete that succeeded when it was expected to fail", () => {
+    expect(() =>
+      requireDeploymentDeletion({ state: "deleted" }, "failed", "demo", "dev")
+    ).toThrow(
+      'The delete of deployment "demo" in environment "dev" succeeded, but it was expected to fail and leave a "delete-failed" row.'
+    );
+  });
+});
+
+describe("refuseForcedDelete", () => {
+  const ordinary = {
+    forcePromptShown: false,
+    requestBodies: [{ force: false }, "not an object"],
+    forcedResultReads: 0
+  };
+
+  it("accepts an ordinary delete", () => {
+    expect(() => refuseForcedDelete(ordinary, "demo", "dev")).not.toThrow();
+  });
+
+  it.each([
+    [
+      { ...ordinary, forcePromptShown: true },
+      'The canvas offered to force the delete of deployment "demo" in environment "dev" instead of confirming an ordinary delete.'
+    ],
+    [
+      { ...ordinary, requestBodies: [{ force: true }] },
+      'The canvas sent the delete of deployment "demo" in environment "dev" as a forced delete.'
+    ],
+    [
+      { ...ordinary, forcedResultReads: 1 },
+      `The canvas read a forced delete's result for the delete of deployment "demo" in environment "dev".`
+    ]
+  ])("refuses a forced delete (%#)", (evidence, message) => {
+    expect(() => refuseForcedDelete(evidence, "demo", "dev")).toThrow(
+      `${message} The journey never forces a delete; the Cloud E2E cleanup workflow removes what is left.`
     );
   });
 });

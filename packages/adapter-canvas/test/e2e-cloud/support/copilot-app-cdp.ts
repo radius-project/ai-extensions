@@ -205,14 +205,21 @@ export async function findRadiusCanvasTarget<
 }
 
 /**
- * Builds the canvas URL for one page. The host adds query values, such as an
- * instance token, that the canvas server needs, so every other value is kept.
+ * Builds the canvas URL for one page, with the page's own `query` values. The
+ * host adds query values, such as an instance token, that the canvas server
+ * needs, so every other value is kept.
  */
-export function canvasPageUrl(current: string, page: string): string {
+export function canvasPageUrl(
+  current: string,
+  page: string,
+  query: Readonly<Record<string, string>> = {}
+): string {
   const url = new URL(current);
   if (!isLoopbackHttpUrl(url.href))
     throw new Error(`The Radius canvas is not on a loopback URL: ${current}`);
   url.searchParams.set("page", page);
+  for (const [name, value] of Object.entries(query))
+    url.searchParams.set(name, value);
   url.hash = "";
   return url.toString();
 }

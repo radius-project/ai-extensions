@@ -16,6 +16,7 @@ import { createJourneyWorld } from "../../support/aws/journey-scenario.js";
 import {
   readAwsEnvironment,
   readRecipeDatabases,
+  readRecipeDocDbCluster,
   resolveAwsJourneyConfig,
   type AwsEnvironmentExpectation
 } from "./aws-environment-journey.js";
@@ -252,13 +253,42 @@ describe("readRecipeDatabases", () => {
     });
   });
 
+  it("reads the PostgreSQL and SQL Server recipes' instances beside the two MySQL ones", async () => {
+    const world = createJourneyWorld();
+    addInstance(world, "mysql-first1", "cloud-e2e-mysql");
+    addInstance(world, "mysql-late1", "cloud-e2e-mysql-late");
+    addInstance(world, "postgresql-pg1", "cloud-e2e-postgres");
+    addInstance(world, "sqlserver-ss1", "cloud-e2e-sqlserver");
+    // A MongoDB instance shows in RDS's list too, but isn't an RDS recipe's.
+    world.aws.rds.addDocDbDatabase({
+      name: "mongo-db1",
+      region: MAIN.region,
+      vpcId: MAIN_VPC,
+      tags: tagsFor(ENVIRONMENT, "cloud-e2e-mongo")
+    });
+    expect(
+      (
+        await readRecipeDatabases(world.ports, SCOPE, ENVIRONMENT, [
+          ...RESOURCES,
+          "cloud-e2e-postgres",
+          "cloud-e2e-sqlserver"
+        ])
+      ).map((item) => item.id)
+    ).toEqual([
+      "mysql-first1",
+      "mysql-late1",
+      "postgresql-pg1",
+      "sqlserver-ss1"
+    ]);
+  });
+
   it("fails when the environment has fewer instances than resources", async () => {
     const world = createJourneyWorld();
     addInstance(world, "mysql-first1", "cloud-e2e-mysql");
     await expect(
       readRecipeDatabases(world.ports, SCOPE, ENVIRONMENT, RESOURCES)
     ).rejects.toThrow(
-      `Expected 2 MySQL recipe DB instances in ${MAIN.region} for environment ${ENVIRONMENT}, one each for cloud-e2e-mysql and cloud-e2e-mysql-late, found 1: mysql-first1.`
+      `Expected 2 RDS recipe DB instances in ${MAIN.region} for environment ${ENVIRONMENT}, one each for cloud-e2e-mysql, cloud-e2e-mysql-late, found 1: mysql-first1.`
     );
   });
 
@@ -269,7 +299,7 @@ describe("readRecipeDatabases", () => {
     await expect(
       readRecipeDatabases(world.ports, SCOPE, ENVIRONMENT, RESOURCES)
     ).rejects.toThrow(
-      `Expected one MySQL recipe DB instance in ${MAIN.region} for environment ${ENVIRONMENT} for cloud-e2e-mysql, found 2.`
+      `Expected one RDS recipe DB instance in ${MAIN.region} for environment ${ENVIRONMENT} for cloud-e2e-mysql, found 2.`
     );
   });
 
@@ -283,6 +313,83 @@ describe("readRecipeDatabases", () => {
       readRecipeDatabases(world.ports, SCOPE, ENVIRONMENT, RESOURCES)
     ).rejects.toThrow(
       "mysql-late1 for cloud-e2e-mysql-late in us-east-2 for environment radtest-aws-run1-main is creating, not available."
+    );
+  });
+});
+
+describe("readRecipeDocDbCluster", () => {
+  const ENVIRONMENT = "radtest-aws-run1-main";
+  const SCOPE = {
+    region: MAIN.region,
+    vpcIds: new Set([MAIN_VPC]),
+    prefix: AWS_ENVIRONMENT_NAME_PREFIX,
+    accountId: ACCOUNT,
+    securityGroupIds: new Set<string>()
+  };
+  const tagsFor = (environment: string, resource: string) =>
+    recipeTags(environment).map((tag) =>
+      tag.Key === "radapp.io/resource" ?
+        {
+          ...tag,
+          Value: `/planes/radius/local/resourcegroups/default/providers/Radius.Data/mongoDatabases/${resource}`
+        }
+      : tag
+    );
+  const addCluster = (
+    world: ReturnType<typeof createJourneyWorld>,
+    name: string,
+    resource = "cloud-e2e-mongo",
+    environment = ENVIRONMENT
+  ) =>
+    world.aws.rds.addDocDbDatabase({
+      name,
+      region: MAIN.region,
+      vpcId: MAIN_VPC,
+      tags: tagsFor(environment, resource)
+    });
+  const read = (world: ReturnType<typeof createJourneyWorld>) =>
+    readRecipeDocDbCluster(world.ports, SCOPE, ENVIRONMENT, "cloud-e2e-mongo");
+
+  it("answers the environment's one available cluster with its tags", async () => {
+    const world = createJourneyWorld();
+    addCluster(world, "mongo-db1");
+    addCluster(
+      world,
+      "mongo-other",
+      "cloud-e2e-mongo",
+      "radtest-aws-run2-main"
+    );
+    expect(await read(world)).toEqual({
+      id: "mongo-db1",
+      tags: Object.fromEntries(
+        tagsFor(ENVIRONMENT, "cloud-e2e-mongo").map((tag) => [
+          tag.Key,
+          tag.Value
+        ])
+      )
+    });
+  });
+
+  it("fails with none, with two, with another resource's, or with one not available", async () => {
+    const none = createJourneyWorld();
+    await expect(read(none)).rejects.toThrow(
+      `Expected one MongoDB recipe DocumentDB cluster in ${MAIN.region} for environment ${ENVIRONMENT}, for cloud-e2e-mongo, found 0.`
+    );
+    const two = createJourneyWorld();
+    addCluster(two, "mongo-db1");
+    addCluster(two, "mongo-db2");
+    await expect(read(two)).rejects.toThrow("found 2: mongo-db1, mongo-db2.");
+    const other = createJourneyWorld();
+    addCluster(other, "mongo-db1", "cloud-e2e-other");
+    await expect(read(other)).rejects.toThrow(
+      "DocumentDB cluster mongo-db1 in us-east-2 for environment radtest-aws-run1-main belongs to cloud-e2e-other, not cloud-e2e-mongo."
+    );
+    const busy = createJourneyWorld();
+    addCluster(busy, "mongo-db1");
+    for (const cluster of busy.aws.rds.clusters.values())
+      cluster.status = "modifying";
+    await expect(read(busy)).rejects.toThrow(
+      "DocumentDB cluster mongo-db1 for cloud-e2e-mongo in us-east-2 for environment radtest-aws-run1-main is modifying, not available."
     );
   });
 });

@@ -1,6 +1,7 @@
 import { awsAppBoundary } from "../../../src/aws-deploy-role-name.js";
 import {
   appAssociationLabel,
+  readAws,
   readAppRoles,
   readAssociations,
   readRoleBoundary,
@@ -8,7 +9,7 @@ import {
   waitFor,
   type AwsCleanupCluster
 } from "./aws-cloud-cleanup.js";
-import type { AwsJourneyPorts } from "./aws-journey-support.js";
+import { asRecord, type AwsJourneyPorts } from "./aws-journey-support.js";
 import { AWS_SETTLE_MS, AWS_SETTLE_POLL_MS } from "./aws-timeout-budget.js";
 
 // The journey's check of what the containers Recipe made for an environment
@@ -38,6 +39,22 @@ export interface AwsPodIdentityExpectation {
 
 function serviceAccount(container: string): string {
   return `radius-app-${container}`;
+}
+
+// The roles named the way the Recipe names `container`'s.
+function containerRoles<T extends { readonly name: string }>(
+  roles: readonly T[],
+  container: string
+): { readonly prefix: string; readonly matching: T[] } {
+  const prefix = `${serviceAccount(container).slice(0, ROLE_NAME_MAX)}-`;
+  return {
+    prefix,
+    matching: roles.filter(
+      (role) =>
+        role.name.startsWith(prefix) &&
+        UNIQUE_STRING.test(role.name.slice(prefix.length))
+    )
+  };
 }
 
 async function readAppIdentity(
@@ -111,12 +128,7 @@ export async function checkAwsPodIdentity(
   );
   const differences: string[] = [];
   for (const container of expected.containers) {
-    const prefix = `${serviceAccount(container).slice(0, ROLE_NAME_MAX)}-`;
-    const matching = roles.filter(
-      (role) =>
-        role.name.startsWith(prefix) &&
-        UNIQUE_STRING.test(role.name.slice(prefix.length))
-    );
+    const { prefix, matching } = containerRoles(roles, container);
     const role = matching.length === 1 ? matching[0] : undefined;
     if (!role) {
       differences.push(
@@ -151,4 +163,38 @@ export async function checkAwsPodIdentity(
     }
   }
   return differences;
+}
+
+/**
+ * The document of one inline policy on `container`'s app role, as IAM
+ * returns it. Throws unless the container has exactly one app role and IAM
+ * reads the policy.
+ */
+export async function readAppRolePolicy(
+  ports: Pick<AwsJourneyPorts, "runAws">,
+  expected: Omit<AwsPodIdentityExpectation, "containers">,
+  container: string,
+  policyName: string
+): Promise<unknown> {
+  const { boundary, roles } = await readAppIdentity(ports, {
+    ...expected,
+    containers: [container]
+  });
+  const { prefix, matching } = containerRoles(roles, container);
+  const [role, ...extra] = matching;
+  if (!role || extra.length > 0)
+    throw new Error(
+      `Container ${container} has ${matching.length} app roles named ${prefix}<uniqueString> under role${boundary.path}, not one.`
+    );
+  const answer = asRecord(
+    await readAws(ports, [
+      "iam",
+      "get-role-policy",
+      "--role-name",
+      role.name,
+      "--policy-name",
+      policyName
+    ])
+  );
+  return answer?.PolicyDocument;
 }

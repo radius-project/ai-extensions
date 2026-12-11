@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,19 +17,30 @@ import {
   type RecordedError
 } from "../../support/aws/recorded-errors.js";
 import {
+  APP_ROLE_PROBE_SCRIPT,
+  AWS_APP_ROLE_PROBE_IMAGE,
+  awsProbeJob,
+  awsProbeJobName,
   connectionProbeJob,
+  DENY_ALL_PROBE_SCRIPT,
   describeService,
+  parseAwsCallOutcome,
   parseProbeOutcome,
+  PROBE_POOL_CAPS,
+  type AwsCallOutcome,
   type ProbeOutcome,
   probeJobName,
+  probeObjectKey,
   PROBE_SCRIPT,
   runConnectionCheck,
+  type AppRoleProbeInput,
   type AwsProbeKubernetes,
   type ConnectionProbeJob,
   type ManagedServiceEndpoint,
   type ProbePool
 } from "./aws-connection-probe.js";
 import {
+  AWS_IAM_PROBE_RUN_TIMEOUT_MS,
   AWS_PROBE_POLL_MS,
   AWS_PROBE_RUN_TIMEOUT_MS,
   AWS_PROBE_START_TIMEOUT_MS
@@ -45,6 +63,35 @@ const DB: ManagedServiceEndpoint = {
   port: 3306
 };
 const DB_TEXT = `Radius.Data/mySqlDatabases db at ${DB.host}:3306`;
+const APP_ROLE: AppRoleProbeInput = {
+  image: AWS_APP_ROLE_PROBE_IMAGE,
+  serviceAccount: "radius-app-services-client",
+  denyAllServiceAccount: "radius-app-mysql-client",
+  storage: {
+    bucket: "objectstorage-abc123",
+    endpoint: "https://s3.us-east-2.amazonaws.com",
+    region: "us-east-2"
+  },
+  search: {
+    host: "vpc-search-abc.us-east-2.es.amazonaws.com",
+    endpoint: "https://vpc-search-abc.us-east-2.es.amazonaws.com",
+    region: "us-east-2"
+  },
+  models: {
+    model: "global.amazon.nova-2-lite-v1:0",
+    endpoint: "https://bedrock-runtime.us-east-2.amazonaws.com",
+    region: "us-east-2"
+  }
+};
+const KEY = "cloud-e2e/probe-run1.txt";
+const BUCKET_TEXT = "S3 bucket objectstorage-abc123";
+const APP_ROLE_PASSES = [
+  "RADIUS_PROBE s3 passed",
+  "RADIUS_PROBE search passed",
+  "RADIUS_PROBE models passed"
+].join("\n");
+const DENIED =
+  "RADIUS_PROBE s3-denied denied: list-objects-v2: An error occurred (AccessDenied) when calling the ListObjectsV2 operation: User is not authorized";
 
 interface ProbeCluster {
   readonly jobs: Map<string, ConnectionProbeJob>;
@@ -61,6 +108,15 @@ interface ProbeCluster {
   // Reads before a started pod finishes; Infinity keeps it Running.
   runningReads: number;
   log: ((pool: ProbePool) => string) | null;
+  // What the app role and deny-all probes print.
+  awsLog: Record<"app-role" | "deny-all", string>;
+  // The probes running on each pool now, and the most there ever were.
+  readonly active: Record<ProbePool, number>;
+  readonly peak: Record<ProbePool, number>;
+  // List reads that succeed before every later one fails.
+  failListAfter: number;
+  // A Job whose every list read fails.
+  failListFor: string | null;
   failCreate: boolean;
   failList: boolean;
   failDelete: boolean;
@@ -72,8 +128,12 @@ interface ProbeCluster {
   };
 }
 
+function podSpec(job: ConnectionProbeJob): Record<string, any> {
+  return (job.spec.template as { spec: Record<string, any> }).spec;
+}
+
 function pool(job: ConnectionProbeJob): ProbePool {
-  return job.metadata.labels["radius-e2e/probe"] === "isolated" ?
+  return podSpec(job).nodeSelector["radius-e2e/pool"] === "isolated" ?
       "isolated"
     : "default";
 }
@@ -84,6 +144,7 @@ function pool(job: ConnectionProbeJob): ProbePool {
 function probeCluster(): ProbeCluster {
   const reads = new Map<string, number>();
   const podlessReads = new Map<string, number>();
+  let lists = 0;
   const now = { value: Date.parse("2026-11-17T05:00:00Z") };
   const cluster: ProbeCluster = {
     jobs: new Map(),
@@ -95,6 +156,11 @@ function probeCluster(): ProbeCluster {
     stuck: null,
     runningReads: 1,
     log: null,
+    awsLog: { "app-role": APP_ROLE_PASSES, "deny-all": DENIED },
+    active: { default: 0, isolated: 0 },
+    peak: { default: 0, isolated: 0 },
+    failListAfter: Infinity,
+    failListFor: null,
     failCreate: false,
     failList: false,
     failDelete: false,
@@ -109,9 +175,21 @@ function probeCluster(): ProbeCluster {
           expect(target).toEqual(MAIN);
           if (cluster.failCreate) throw new Error("admission webhook denied");
           cluster.jobs.set(job.metadata.name, job);
+          const from = pool(job);
+          cluster.active[from] += 1;
+          cluster.peak[from] = Math.max(
+            cluster.peak[from],
+            cluster.active[from]
+          );
         },
         listJobPods: async (_target, namespace, name) => {
-          if (cluster.failList) throw new Error("kubectl: connection refused");
+          lists += 1;
+          if (
+            cluster.failList ||
+            lists > cluster.failListAfter ||
+            name === cluster.failListFor
+          )
+            throw new Error("kubectl: connection refused");
           const job = cluster.jobs.get(name);
           if (!job || job.metadata.namespace !== namespace)
             throw new Error(`No Job ${namespace}/${name}`);
@@ -121,8 +199,7 @@ function probeCluster(): ProbeCluster {
             return { items: [] };
           }
           if (cluster.stuck === "malformed") return {};
-          const spec = (job.spec.template as { spec: Record<string, any> })
-            .spec;
+          const spec = podSpec(job);
           const tolerated = (spec.tolerations as any[]).some(
             (item) =>
               item.key === "radius-e2e/isolated" && item.effect === "NoSchedule"
@@ -178,10 +255,12 @@ function probeCluster(): ProbeCluster {
           const job = cluster.jobs.get(podName.replace(/-pod$/, ""));
           if (!job) throw new Error(`No pod ${podName}`);
           const from = pool(job);
+          cluster.active[from] -= 1;
+          const probe = job.metadata.labels["radius-e2e/probe"];
+          if (probe === "app-role" || probe === "deny-all")
+            return cluster.awsLog[probe];
           if (cluster.log) return cluster.log(from);
-          const spec = (job.spec.template as { spec: Record<string, any> })
-            .spec;
-          if (from === "isolated" && spec.dnsPolicy !== "Default")
+          if (from === "isolated" && podSpec(job).dnsPolicy !== "Default")
             return `RADIUS_PROBE failed: exit 1 after 0s: nc: bad address '${DB.host}'`;
           const connect = cluster.connects[from];
           return (
@@ -204,7 +283,8 @@ function probeCluster(): ProbeCluster {
 function check(
   cluster: ProbeCluster,
   services: readonly ManagedServiceEndpoint[] = [DB],
-  image = IMAGE
+  image = IMAGE,
+  appRole?: AppRoleProbeInput
 ) {
   return runConnectionCheck(cluster.ports, {
     cluster: MAIN,
@@ -213,7 +293,8 @@ function check(
     environment: ENVIRONMENT,
     image,
     runId: "Run-1",
-    services
+    services,
+    ...(appRole ? { appRole } : {})
   });
 }
 
@@ -598,7 +679,8 @@ describe("runConnectionCheck", () => {
       await expect(run()).rejects.toThrow(
         `The connection check stopped: Reading the log of pod radius-probe-default-0-run1-tptv8 on ${MAIN.name}: Error from server (Forbidden)`
       );
-      expect(calls.filter((call) => call === "kubectl delete")).toHaveLength(1);
+      // Both probes started together, so both Jobs are deleted.
+      expect(calls.filter((call) => call === "kubectl delete")).toHaveLength(2);
     });
   });
 
@@ -653,10 +735,13 @@ describe("runConnectionCheck", () => {
     await expect(check(cluster)).rejects.toThrow(
       "The connection check stopped: kubectl: connection refused"
     );
-    expect(cluster.deleted).toEqual(["default/radius-probe-default-0-run1"]);
+    expect(cluster.deleted).toEqual([
+      "default/radius-probe-default-0-run1",
+      "default/radius-probe-isolated-0-run1"
+    ]);
     cluster.failDelete = true;
     await expect(check(cluster)).rejects.toThrow(
-      "The connection check stopped: kubectl: connection refused Deleting probe Job default/radius-probe-default-0-run1 failed: forbidden."
+      "The connection check stopped: kubectl: connection refused Deleting probe Job default/radius-probe-default-0-run1 failed: forbidden. The cleanup workflow removes it by its Radius labels. Deleting probe Job default/radius-probe-isolated-0-run1 failed: forbidden."
     );
   });
 
@@ -670,6 +755,398 @@ describe("runConnectionCheck", () => {
     );
     expect(cluster.jobs.size).toBe(0);
   });
+
+  it("keeps the baseline's four rows for its two MySQL databases", async () => {
+    const late = {
+      ...DB,
+      name: "late",
+      host: "mysql-late.abc.rds.amazonaws.com"
+    };
+    const cluster = probeCluster();
+    const { rows, failures } = await check(cluster, [DB, late]);
+    expect(failures).toEqual([]);
+    expect(
+      rows.map((row) => [row.pool, row.service, row.outcome, row.passed])
+    ).toEqual([
+      ["default", DB_TEXT, "connected", true],
+      ["isolated", DB_TEXT, "timeout", true],
+      ["default", describeService(late), "connected", true],
+      ["isolated", describeService(late), "timeout", true]
+    ]);
+    expect(cluster.deleted).toHaveLength(4);
+  });
+
+  it("runs the probes at once, never more than each pool's cap, and deletes every Job", async () => {
+    const services = Array.from({ length: 10 }, (_, index) => ({
+      ...DB,
+      name: `db${index}`
+    }));
+    const cluster = probeCluster();
+    const { rows, failures } = await check(cluster, services, IMAGE, APP_ROLE);
+    expect(failures).toEqual([]);
+    expect(rows).toHaveLength(services.length * 2 + 4);
+    expect(cluster.peak).toEqual(PROBE_POOL_CAPS);
+    expect(cluster.active).toEqual({ default: 0, isolated: 0 });
+    const names = [...cluster.jobs.keys()];
+    expect(names).toHaveLength(services.length * 2 + 2);
+    expect([...cluster.deleted].sort()).toEqual(
+      names.map((name) => `${NAMESPACE}/${name}`).sort()
+    );
+    // The AWS probes may run longest, so they start in the first wave.
+    expect(names.slice(0, 2)).toEqual([
+      awsProbeJobName("run1", "app-role"),
+      awsProbeJobName("run1", "deny-all")
+    ]);
+  });
+
+  it("starts no more probes once a read fails mid-wave, and deletes every Job it started", async () => {
+    const services = Array.from({ length: 10 }, (_, index) => ({
+      ...DB,
+      name: `db${index}`
+    }));
+    const cluster = probeCluster();
+    cluster.failListAfter = 3;
+    await expect(check(cluster, services, IMAGE, APP_ROLE)).rejects.toThrow(
+      "The connection check stopped: kubectl: connection refused"
+    );
+    // Only the first wave started: a full default pool and isolated pool.
+    expect(cluster.jobs.size).toBe(
+      PROBE_POOL_CAPS.default + PROBE_POOL_CAPS.isolated
+    );
+    expect([...cluster.deleted].sort()).toEqual(
+      [...cluster.jobs.keys()].map((name) => `${NAMESPACE}/${name}`).sort()
+    );
+  });
+
+  it("stops a probe that is still waiting when another probe's read fails", async () => {
+    const cluster = probeCluster();
+    cluster.runningReads = Infinity;
+    cluster.failListFor = "radius-probe-isolated-0-run1";
+    const start = cluster.now.value;
+    await expect(check(cluster)).rejects.toThrow(
+      "The connection check stopped: kubectl: connection refused"
+    );
+    // The default probe stopped at its next poll, not at its deadline.
+    expect(cluster.now.value - start).toBeLessThan(AWS_PROBE_START_TIMEOUT_MS);
+    expect(cluster.deleted).toHaveLength(2);
+  });
+
+  describe("with the app role probes", () => {
+    const AS_APP = "as radius-app-services-client";
+    const SEARCH_TEXT = `OpenSearch domain ${APP_ROLE.search.host}`;
+    const MODEL_TEXT = `Bedrock model ${APP_ROLE.models.model} in us-east-2`;
+
+    function command(cluster: ProbeCluster, probe: "app-role" | "deny-all") {
+      const manifest = cluster.jobs.get(awsProbeJobName("run1", probe));
+      if (!manifest) throw new Error(`No ${probe} Job was created.`);
+      return podSpec(manifest).containers[0].command as string[];
+    }
+
+    it("passes the app role's S3, OpenSearch, and Bedrock calls and the denied deny-all call, after the services' rows", async () => {
+      const cluster = probeCluster();
+      const { rows, failures } = await check(cluster, [DB], IMAGE, APP_ROLE);
+      expect(failures).toEqual([]);
+      expect(rows.slice(2)).toEqual([
+        {
+          service: `${BUCKET_TEXT} ${AS_APP}`,
+          pool: "default",
+          outcome: "passed",
+          passed: true,
+          message: `The app role of radius-app-services-client wrote, read, listed, and deleted ${KEY} in ${BUCKET_TEXT}.`
+        },
+        {
+          service: `${SEARCH_TEXT} ${AS_APP}`,
+          pool: "default",
+          outcome: "passed",
+          passed: true,
+          message: `The app role of radius-app-services-client read the cluster health of ${SEARCH_TEXT} and wrote a document to it.`
+        },
+        {
+          service: `${MODEL_TEXT} ${AS_APP}`,
+          pool: "default",
+          outcome: "passed",
+          passed: true,
+          message: `The app role of radius-app-services-client called Converse on ${MODEL_TEXT}.`
+        },
+        {
+          service: `${BUCKET_TEXT} as radius-app-mysql-client`,
+          pool: "default",
+          outcome: "denied",
+          passed: true,
+          message: `The role of radius-app-mysql-client, which has no AWS connections, was denied listing ${BUCKET_TEXT}, as it should be.`
+        }
+      ]);
+      expect(command(cluster, "app-role").slice(3)).toEqual([
+        "probe",
+        "run1",
+        KEY,
+        "objectstorage-abc123",
+        "us-east-2",
+        APP_ROLE.storage.endpoint,
+        APP_ROLE.search.endpoint,
+        "us-east-2",
+        APP_ROLE.models.model,
+        "us-east-2",
+        APP_ROLE.models.endpoint,
+        "delete"
+      ]);
+      expect(command(cluster, "deny-all").slice(3)).toEqual([
+        "probe",
+        "objectstorage-abc123",
+        "us-east-2",
+        APP_ROLE.storage.endpoint
+      ]);
+      expect(cluster.deleted).toHaveLength(4);
+    });
+
+    it("gives the Jobs the rendered endpoints, whatever their hosts and ports", async () => {
+      const cluster = probeCluster();
+      const rendered = {
+        ...APP_ROLE,
+        storage: {
+          ...APP_ROLE.storage,
+          endpoint: "https://wrong-storage.invalid"
+        },
+        search: {
+          ...APP_ROLE.search,
+          endpoint: `${APP_ROLE.search.endpoint}:9200`
+        },
+        models: { ...APP_ROLE.models, endpoint: "https://wrong-model.invalid" }
+      };
+      await check(cluster, [DB], IMAGE, rendered);
+      const args = command(cluster, "app-role");
+      expect(args).toContain("https://wrong-storage.invalid");
+      expect(args).toContain(`${APP_ROLE.search.endpoint}:9200`);
+      expect(args).toContain("https://wrong-model.invalid");
+      expect(command(cluster, "deny-all").at(-1)).toBe(
+        "https://wrong-storage.invalid"
+      );
+    });
+
+    it("keeps the probe's object when asked, and says so", async () => {
+      const cluster = probeCluster();
+      const { rows } = await check(cluster, [DB], IMAGE, {
+        ...APP_ROLE,
+        keepObject: true
+      });
+      expect(rows[2]?.message).toBe(
+        `The app role of radius-app-services-client wrote, read, and listed ${KEY} in ${BUCKET_TEXT}, and left it there.`
+      );
+      expect(command(cluster, "app-role").at(-1)).toBe("keep");
+    });
+
+    const OTHERS = ["RADIUS_PROBE search passed", "RADIUS_PROBE models passed"];
+    it.each([
+      [
+        "denied",
+        `RADIUS_PROBE s3 denied: put-object ${KEY}: An error occurred (AccessDenied)`,
+        `The app role of radius-app-services-client is denied ${BUCKET_TEXT}: put-object ${KEY}: An error occurred (AccessDenied). The containers recipe didn't grant the connection, which is what a Radius edge without the types of radius-project/ai-extensions#1373 does.`
+      ],
+      [
+        "failed",
+        `RADIUS_PROBE s3 failed: delete-object ${KEY}: read timeout`,
+        `The app role of radius-app-services-client couldn't use ${BUCKET_TEXT}: delete-object ${KEY}: read timeout.`
+      ],
+      [
+        "untested for a missing tool",
+        "RADIUS_PROBE s3 untested: the probe image has no aws",
+        `The app role probe didn't test ${BUCKET_TEXT}: the probe image has no aws. A probe that never made the call proves nothing about the app role.`
+      ],
+      [
+        "untested without a result line",
+        "",
+        `The app role probe didn't test ${BUCKET_TEXT}: the probe succeeded without a result for s3: ${OTHERS.join("\n")}. A probe that never made the call proves nothing about the app role.`
+      ]
+    ])("fails an app role call that is %s", async (_case, line, message) => {
+      const cluster = probeCluster();
+      cluster.awsLog["app-role"] = [line, ...OTHERS].join("\n");
+      expect((await check(cluster, [DB], IMAGE, APP_ROLE)).failures).toEqual([
+        message
+      ]);
+    });
+
+    it.each([
+      [
+        "allowed",
+        "RADIUS_PROBE s3-denied passed",
+        `The role of radius-app-mysql-client, which has no AWS connections, listed ${BUCKET_TEXT}, so a container's AWS access doesn't come only from its connections.`
+      ],
+      [
+        "refused another way",
+        "RADIUS_PROBE s3-denied failed: list-objects-v2: Unable to locate credentials",
+        `The deny-all probe as radius-app-mysql-client got "list-objects-v2: Unable to locate credentials" from ${BUCKET_TEXT} instead of AccessDenied, so it didn't test the deny-all role.`
+      ],
+      [
+        "untested",
+        "RADIUS_PROBE s3-denied untested: the probe image has no aws",
+        `The deny-all probe as radius-app-mysql-client didn't test ${BUCKET_TEXT}: the probe image has no aws. A probe that never made the call proves nothing about the deny-all role.`
+      ]
+    ])("fails a deny-all call that is %s", async (_case, line, message) => {
+      const cluster = probeCluster();
+      cluster.awsLog["deny-all"] = line;
+      expect((await check(cluster, [DB], IMAGE, APP_ROLE)).failures).toEqual([
+        message
+      ]);
+    });
+
+    it("fails every app role and deny-all row whose probe can't start, and still deletes the Jobs", async () => {
+      const cluster = probeCluster();
+      cluster.image = "fails";
+      const { rows, failures } = await check(cluster, [DB], IMAGE, APP_ROLE);
+      expect(rows.map((row) => row.outcome)).toEqual(
+        Array.from({ length: 6 }, () => "cannot-start")
+      );
+      expect(failures.slice(2)).toEqual([
+        `The app role probe for ${BUCKET_TEXT} couldn't start: ErrImagePull: manifest unknown. A probe that never ran proves nothing about the app role.`,
+        `The app role probe for ${SEARCH_TEXT} couldn't start: ErrImagePull: manifest unknown. A probe that never ran proves nothing about the app role.`,
+        `The app role probe for ${MODEL_TEXT} couldn't start: ErrImagePull: manifest unknown. A probe that never ran proves nothing about the app role.`,
+        "The deny-all probe as radius-app-mysql-client couldn't start: ErrImagePull: manifest unknown. A probe that never ran proves nothing about the deny-all role."
+      ]);
+      expect(cluster.deleted).toHaveLength(4);
+    });
+
+    it("gives the AWS probes their longer run time", async () => {
+      const cluster = probeCluster();
+      cluster.runningReads = Infinity;
+      const { failures } = await check(cluster, [DB], IMAGE, APP_ROLE);
+      expect(failures[2]).toContain(
+        `was still Running after ${(AWS_PROBE_START_TIMEOUT_MS + AWS_IAM_PROBE_RUN_TIMEOUT_MS) / 60_000} minutes`
+      );
+    });
+
+    it("refuses an app role probe with a bad service account before creating any Job", async () => {
+      const cluster = probeCluster();
+      await expect(
+        check(cluster, [DB], IMAGE, {
+          ...APP_ROLE,
+          denyAllServiceAccount: "Radius_App"
+        })
+      ).rejects.toThrow(
+        'The deny-all probe needs a Kubernetes service account name; got "Radius_App".'
+      );
+      expect(cluster.jobs.size).toBe(0);
+    });
+  });
+});
+
+describe("awsProbeJob", () => {
+  function awsJob(change: Partial<Parameters<typeof awsProbeJob>[0]> = {}) {
+    return awsProbeJob({
+      name: awsProbeJobName("run1", "app-role"),
+      namespace: NAMESPACE,
+      application: APPLICATION,
+      environment: ENVIRONMENT,
+      probe: "app-role",
+      image: AWS_APP_ROLE_PROBE_IMAGE,
+      serviceAccount: "radius-app-services-client",
+      script: APP_ROLE_PROBE_SCRIPT,
+      args: ["run1", KEY],
+      ...change
+    });
+  }
+
+  it("runs as the service account on the default pool, hardened, with a writable /tmp and no instance role", () => {
+    const manifest = awsJob();
+    expect(manifest.metadata.labels["radius-e2e/probe"]).toBe("app-role");
+    expect(manifest.spec).toMatchObject({
+      activeDeadlineSeconds:
+        (AWS_PROBE_START_TIMEOUT_MS + AWS_IAM_PROBE_RUN_TIMEOUT_MS) / 1000,
+      template: {
+        spec: {
+          serviceAccountName: "radius-app-services-client",
+          automountServiceAccountToken: false,
+          nodeSelector: { "radius-e2e/pool": "default" },
+          tolerations: [],
+          volumes: [{ name: "tmp", emptyDir: { sizeLimit: "16Mi" } }],
+          containers: [
+            {
+              image: AWS_APP_ROLE_PROBE_IMAGE,
+              command: [
+                "/bin/sh",
+                "-c",
+                APP_ROLE_PROBE_SCRIPT,
+                "probe",
+                "run1",
+                KEY
+              ],
+              volumeMounts: [{ name: "tmp", mountPath: "/tmp" }],
+              securityContext: {
+                allowPrivilegeEscalation: false,
+                readOnlyRootFilesystem: true,
+                runAsNonRoot: true,
+                runAsUser: 65534,
+                capabilities: { drop: ["ALL"] }
+              }
+            }
+          ]
+        }
+      }
+    });
+    expect(podSpec(manifest).containers[0].env).toEqual(
+      expect.arrayContaining([
+        { name: "HOME", value: "/tmp" },
+        { name: "TMPDIR", value: "/tmp" },
+        { name: "AWS_EC2_METADATA_DISABLED", value: "true" }
+      ])
+    );
+  });
+
+  it.each([
+    [
+      "an image pinned by tag",
+      { image: "amazon/aws-cli:2.43.7" },
+      "pinned by digest"
+    ],
+    [
+      "a service account Kubernetes would reject",
+      { serviceAccount: "radius-app-" + "x".repeat(250) },
+      "needs a Kubernetes service account name"
+    ],
+    ["an empty argument", { args: ["run1", " "] }, "argument 2 is empty"]
+  ])("refuses %s", (_case, change, message) => {
+    expect(() => awsJob(change)).toThrow(message);
+  });
+
+  it("names the Jobs and the object after the run", () => {
+    expect(awsProbeJobName("Run_1", "deny-all")).toBe(
+      "radius-probe-deny-all-run1"
+    );
+    expect(awsProbeJobName("x".repeat(80), "app-role")).toHaveLength(63);
+    expect(probeObjectKey("Run-1")).toBe(KEY);
+  });
+});
+
+describe("parseAwsCallOutcome", () => {
+  it.each([
+    ["RADIUS_PROBE s3 passed", "s3", { kind: "passed" }],
+    [
+      "RADIUS_PROBE s3 denied: An error occurred (AccessDenied)",
+      "s3",
+      { kind: "denied", detail: "An error occurred (AccessDenied)" }
+    ],
+    [
+      "RADIUS_PROBE models untested: Invalid choice",
+      "models",
+      { kind: "untested", detail: "Invalid choice" }
+    ],
+    [
+      "RADIUS_PROBE search failed: GET /_cluster/health returned 500",
+      "search",
+      { kind: "failed", detail: "GET /_cluster/health returned 500" }
+    ],
+    // Another check's line, even one whose name starts the same, is not it.
+    ["RADIUS_PROBE s3-denied passed", "s3", null],
+    [
+      "RADIUS_PROBE s3 failed: x\nRADIUS_PROBE s3 passed",
+      "s3",
+      { kind: "passed" }
+    ]
+  ] satisfies [string, string, AwsCallOutcome | null][])(
+    "reads %j for %s",
+    (log, name, outcome) => {
+      expect(parseAwsCallOutcome(log, name)).toEqual(outcome);
+    }
+  );
 });
 
 // The probe script itself, run by /bin/sh with fake `getent`, `nc`, and
@@ -800,4 +1277,454 @@ describe.skipIf(process.platform === "win32")("PROBE_SCRIPT", () => {
       });
     }
   );
+});
+
+// The AWS probe scripts, run by /bin/sh with fake `aws` and `curl` and the
+// real `tr`, `cut`, and `cat` as the only commands on PATH. The fake `aws` is
+// a tiny S3: put-object stores the object, delete-object removes it, and
+// list-objects-v2 lists it. It answers only the regional S3 and Bedrock
+// Runtime endpoints and fails a call to any other, as DNS would. A test
+// replaces one operation by writing
+// `<operation>.sh` to the state directory, which the fake sources first.
+describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
+  const directories: string[] = [];
+  afterEach(() => {
+    for (const directory of directories.splice(0))
+      rmSync(directory, { recursive: true, force: true });
+  });
+
+  const FAKE_AWS = [
+    'echo "$*" >> "$STATE/aws-calls"',
+    "op=; body=; key=; prev=; last=; endpoint=",
+    "for arg; do",
+    '  case "$prev" in --body) body="$arg" ;; --key) key="$arg" ;; --endpoint-url) endpoint="$arg" ;; esac',
+    '  case "$arg" in put-object|get-object|list-objects-v2|delete-object|export-credentials|converse) op="$arg" ;; esac',
+    '  prev="$arg"; last="$arg"',
+    "done",
+    '[ -f "$STATE/$op.sh" ] && . "$STATE/$op.sh"',
+    'case "$endpoint" in',
+    '  ""|https://s3.us-east-2.amazonaws.com|https://bedrock-runtime.us-east-2.amazonaws.com) ;;',
+    '  *) echo "Could not connect to the endpoint URL: $endpoint/" >&2; exit 255 ;;',
+    "esac",
+    'case "$op" in',
+    '  put-object) /bin/cat "$body" > "$STATE/object"; printf "%s" "$key" > "$STATE/object-key"; echo "{}" ;;',
+    '  get-object) /bin/cat "$STATE/object" > "$last"; echo "{}" ;;',
+    '  list-objects-v2) if [ -f "$STATE/object" ]; then /bin/cat "$STATE/object-key"; echo; else echo None; fi ;;',
+    '  delete-object) /bin/rm -f "$STATE/object" ;;',
+    "  export-credentials) printf 'AWS_ACCESS_KEY_ID=test-key-id\\nAWS_SECRET_ACCESS_KEY=test/secret+value\\nAWS_SESSION_TOKEN=test-token==\\nAWS_CREDENTIAL_EXPIRATION=2026-12-10T21:00:00+00:00\\n' ;;",
+    '  converse) echo \'{"output":{"message":{"content":[{"text":"OK"}]}},"stopReason":"max_tokens"}\' ;;',
+    "esac"
+  ].join("\n");
+  const FAKE_CURL = [
+    'echo "$*" >> "$STATE/curl-calls"',
+    '/bin/cat >> "$STATE/curl-config"',
+    "out=; method=; prev=",
+    "for arg; do",
+    '  case "$prev" in --output) out="$arg" ;; --request) method="$arg" ;; esac',
+    '  prev="$arg"',
+    "done",
+    "status=200",
+    '[ -f "$STATE/curl.sh" ] && . "$STATE/curl.sh"',
+    'echo \'{"status":"green"}\' > "$out"',
+    'printf "%s" "$status"'
+  ].join("\n");
+
+  function runScript(
+    script: string,
+    args: readonly string[],
+    overrides: Readonly<Record<string, string>> = {},
+    missing: readonly string[] = []
+  ) {
+    const directory = mkdtempSync(path.join(tmpdir(), "radius-aws-probe-"));
+    directories.push(directory);
+    const bin = path.join(directory, "bin");
+    const state = path.join(directory, "state");
+    const work = path.join(directory, "work");
+    for (const folder of [bin, state, work]) spawnSync("/bin/mkdir", [folder]);
+    const tool = (name: string, body: string) => {
+      if (missing.includes(name)) return;
+      const file = path.join(bin, name);
+      writeFileSync(file, `#!/bin/sh\n${body}\n`);
+      chmodSync(file, 0o755);
+    };
+    tool("aws", FAKE_AWS);
+    tool("curl", FAKE_CURL);
+    for (const name of ["tr", "cut", "cat"]) {
+      const real = spawnSync("/bin/sh", ["-c", `command -v ${name}`], {
+        encoding: "utf8"
+      }).stdout.trim();
+      tool(name, `exec ${real} "$@"`);
+    }
+    for (const [name, body] of Object.entries(overrides))
+      writeFileSync(path.join(state, `${name}.sh`), `${body}\n`);
+    const run = spawnSync("/bin/sh", ["-c", script, "probe", ...args], {
+      env: { PATH: bin, STATE: state, TMPDIR: work },
+      encoding: "utf8"
+    });
+    // A file the fakes never wrote, such as a deleted object, reads as empty.
+    const read = (name: string) => {
+      const file = path.join(state, name);
+      return existsSync(file) ? readFileSync(file, "utf8") : "";
+    };
+    return {
+      lines: run.stdout.trim().split("\n"),
+      aws: read("aws-calls").trim().split("\n"),
+      curl: read("curl-calls").trim().split("\n"),
+      config: read("curl-config"),
+      objectLeft: read("object") !== ""
+    };
+  }
+
+  const S3_ENDPOINT = "https://s3.us-east-2.amazonaws.com";
+  const SEARCH_ENDPOINT = "https://vpc-search-abc.us-east-2.es.amazonaws.com";
+  const MODELS_ENDPOINT = "https://bedrock-runtime.us-east-2.amazonaws.com";
+  const appArgs = (
+    keep: "keep" | "delete",
+    endpoints: {
+      s3?: string;
+      search?: string;
+      models?: string;
+    } = {}
+  ) => [
+    "run1",
+    KEY,
+    "objectstorage-abc123",
+    "us-east-2",
+    endpoints.s3 ?? S3_ENDPOINT,
+    endpoints.search ?? SEARCH_ENDPOINT,
+    "us-east-2",
+    "global.amazon.nova-2-lite-v1:0",
+    "us-east-2",
+    endpoints.models ?? MODELS_ENDPOINT,
+    keep
+  ];
+  const appRole = (
+    keep: "keep" | "delete",
+    overrides?: Record<string, string>,
+    missing?: string[]
+  ) => runScript(APP_ROLE_PROBE_SCRIPT, appArgs(keep), overrides, missing);
+  const PASSED = ["s3 passed", "search passed", "models passed"].map(
+    (line) => `RADIUS_PROBE ${line}`
+  );
+  const deny = (code: string) => `echo "${code}" >&2; exit 254`;
+
+  it("makes every call with the values it was given, then deletes the object and checks it is gone", () => {
+    const result = appRole("delete");
+    expect(result.lines).toEqual(PASSED);
+    expect(result.objectLeft).toBe(false);
+    const s3 = (operation: string) =>
+      result.aws.filter((call) => call.includes(` ${operation} `));
+    expect(s3("put-object")).toEqual([
+      expect.stringContaining(
+        `--bucket objectstorage-abc123 --key ${KEY} --body`
+      )
+    ]);
+    expect(s3("delete-object")).toHaveLength(1);
+    expect(s3("list-objects-v2")).toHaveLength(2);
+    // Every S3 call goes to the endpoint the connection renders.
+    for (const call of result.aws.filter((item) => item.includes("s3api")))
+      expect(call).toContain(`--endpoint-url ${S3_ENDPOINT}`);
+    expect(result.aws).toContain(
+      `--cli-connect-timeout 5 --cli-read-timeout 15 bedrock-runtime converse --model-id global.amazon.nova-2-lite-v1:0 --messages [{"role":"user","content":[{"text":"Reply with OK."}]}] --inference-config maxTokens=8 --region us-east-2 --endpoint-url ${MODELS_ENDPOINT}`
+    );
+    // curl signs for OpenSearch in the domain's region, and reads the
+    // credentials from stdin rather than its arguments.
+    expect(result.curl).toEqual([
+      expect.stringMatching(
+        /--aws-sigv4 aws:amz:us-east-2:es --request GET .* https:\/\/vpc-search-abc\.us-east-2\.es\.amazonaws\.com\/_cluster\/health$/
+      ),
+      expect.stringMatching(
+        /--request PUT .*--data-binary \{"run":"run1"\} .* https:\/\/vpc-search-abc\.us-east-2\.es\.amazonaws\.com\/cloud-e2e-probe\/_doc\/1$/
+      )
+    ]);
+    expect(result.curl.join(" ")).not.toContain("test/secret+value");
+    expect(result.config).toContain('user = "test-key-id:test/secret+value"');
+    expect(result.config).toContain(
+      'header = "x-amz-security-token: test-token=="'
+    );
+  });
+
+  it("leaves the object in the bucket when asked to keep it", () => {
+    const result = appRole("keep");
+    expect(result.lines).toEqual(PASSED);
+    expect(result.objectLeft).toBe(true);
+    expect(result.aws.join("\n")).not.toContain("delete-object");
+  });
+
+  it.each([
+    [
+      "a denied put-object",
+      {
+        "put-object": deny(
+          "An error occurred (AccessDenied) when calling the PutObject operation"
+        )
+      },
+      `s3 denied: put-object ${KEY}: An error occurred (AccessDenied) when calling the PutObject operation`
+    ],
+    [
+      "other bytes from get-object",
+      { "get-object": 'echo other > "$last"; echo "{}"; exit 0' },
+      `s3 failed: get-object ${KEY} returned other bytes than put-object wrote`
+    ],
+    [
+      "a get-object missing the final newline",
+      {
+        "get-object":
+          'printf "%s" "$(/bin/cat "$STATE/object")" > "$last"; echo "{}"; exit 0'
+      },
+      `s3 failed: get-object ${KEY} returned other bytes than put-object wrote`
+    ],
+    [
+      "a get-object with an extra newline at the end",
+      {
+        "get-object":
+          '{ /bin/cat "$STATE/object"; echo; } > "$last"; echo "{}"; exit 0'
+      },
+      `s3 failed: get-object ${KEY} returned other bytes than put-object wrote`
+    ],
+    [
+      "a listing without the object",
+      { "list-objects-v2": "echo None; exit 0" },
+      `s3 failed: list-objects-v2 did not return ${KEY}: None`
+    ],
+    [
+      "a failed delete-object",
+      { "delete-object": deny("Read timeout on endpoint URL") },
+      `s3 failed: delete-object ${KEY}: Read timeout on endpoint URL`
+    ],
+    [
+      "a delete-object that leaves the object listed",
+      { "delete-object": "exit 0" },
+      `s3 failed: list-objects-v2 still returned ${KEY} after delete-object`
+    ]
+  ])("fails S3 on %s", (_case, overrides, line) => {
+    expect(appRole("delete", overrides).lines).toEqual([
+      `RADIUS_PROBE ${line}`,
+      ...PASSED.slice(1)
+    ]);
+  });
+
+  it.each([
+    [
+      "an AWS CLI without export-credentials",
+      {
+        "export-credentials": deny(
+          "aws: error: argument operation: Invalid choice"
+        )
+      },
+      "search untested: export-credentials: aws: error: argument operation: Invalid choice"
+    ],
+    [
+      "no session token",
+      {
+        "export-credentials":
+          "printf 'AWS_ACCESS_KEY_ID=a\\nAWS_SECRET_ACCESS_KEY=b\\n'; exit 0"
+      },
+      "search failed: export-credentials gave no temporary credentials"
+    ],
+    [
+      "a curl without --aws-sigv4",
+      { curl: 'echo "curl: option --aws-sigv4: is unknown" >&2; exit 2' },
+      "search untested: curl can't sign the request: curl: option --aws-sigv4: is unknown"
+    ],
+    [
+      "a 403",
+      {
+        curl: 'status=403; echo \'{"Message":"User: arn:aws:sts::1:assumed-role/r/s is not authorized to perform: es:ESHttpGet"}\' > "$out"; printf "%s" "$status"; exit 0'
+      },
+      'search denied: GET /_cluster/health returned 403: {"Message":"User: arn:aws:sts::1:assumed-role/r/s is not authorized to perform: es:ESHttpGet"}'
+    ],
+    [
+      "a 403 for a bad token, which isn't a refusal of the role",
+      {
+        curl: 'status=403; echo \'{"message":"The security token included in the request is invalid."}\' > "$out"; printf "%s" "$status"; exit 0'
+      },
+      'search failed: GET /_cluster/health returned 403 without refusing the role: {"message":"The security token included in the request is invalid."}'
+    ],
+    [
+      "a failed write",
+      {
+        curl: '[ "$method" = PUT ] && { echo oops > "$out"; printf 500; exit 0; }'
+      },
+      "search failed: PUT /cloud-e2e-probe/_doc/1 returned 500: oops"
+    ],
+    [
+      "a curl that times out",
+      { curl: 'echo "curl: (28) Operation timed out" >&2; exit 28' },
+      "search failed: GET /_cluster/health: curl exit 28: curl: (28) Operation timed out"
+    ]
+  ])("reports OpenSearch with %s", (_case, overrides, line) => {
+    expect(appRole("delete", overrides).lines).toEqual([
+      PASSED[0],
+      `RADIUS_PROBE ${line}`,
+      PASSED[2]
+    ]);
+  });
+
+  it.each([
+    [
+      "denied",
+      {
+        converse: deny(
+          "An error occurred (AccessDeniedException) when calling the Converse operation"
+        )
+      },
+      "models denied: converse: An error occurred (AccessDeniedException) when calling the Converse operation"
+    ],
+    [
+      "answered without a stopReason",
+      { converse: "echo '{}'; exit 0" },
+      "models failed: converse gave no stopReason: {}"
+    ],
+    [
+      "missing from the AWS CLI",
+      { converse: deny("aws: error: argument command: Invalid choice") },
+      "models untested: converse: aws: error: argument command: Invalid choice"
+    ]
+  ])("reports a Bedrock call that is %s", (_case, overrides, line) => {
+    expect(appRole("delete", overrides).lines).toEqual([
+      ...PASSED.slice(0, 2),
+      `RADIUS_PROBE ${line}`
+    ]);
+  });
+
+  it("reports every check as untested without the AWS CLI, and only OpenSearch without curl", () => {
+    expect(appRole("delete", {}, ["aws"]).lines).toEqual(
+      ["s3", "search", "models"].map(
+        (check) => `RADIUS_PROBE ${check} untested: the probe image has no aws`
+      )
+    );
+    expect(appRole("delete", {}, ["curl"]).lines).toEqual([
+      PASSED[0],
+      "RADIUS_PROBE search untested: the probe image has no curl",
+      PASSED[2]
+    ]);
+  });
+
+  const CREDENTIALS_ERROR =
+    "Error when retrieving credentials from container-role: Error retrieving metadata: Received non 200 response 403 from container metadata: AccessDeniedException: Not authorized to assume the role";
+
+  it("calls the endpoints the connections render, so a wrong host fails its check", () => {
+    const result = runScript(
+      APP_ROLE_PROBE_SCRIPT,
+      appArgs("delete", {
+        s3: "https://wrong-storage.invalid",
+        models: "https://wrong-model.invalid"
+      })
+    );
+    expect(result.lines).toEqual([
+      `RADIUS_PROBE s3 failed: put-object ${KEY}: Could not connect to the endpoint URL: https://wrong-storage.invalid/`,
+      PASSED[1],
+      "RADIUS_PROBE models failed: converse: Could not connect to the endpoint URL: https://wrong-model.invalid/"
+    ]);
+  });
+
+  it("signs the OpenSearch requests for the rendered endpoint, port included", () => {
+    const result = runScript(
+      APP_ROLE_PROBE_SCRIPT,
+      appArgs("delete", { search: `${SEARCH_ENDPOINT}:9200` })
+    );
+    expect(result.lines).toEqual(PASSED);
+    expect(result.curl).toEqual([
+      expect.stringMatching(
+        / https:\/\/vpc-search-abc\.us-east-2\.es\.amazonaws\.com:9200\/_cluster\/health$/
+      ),
+      expect.stringMatching(
+        / https:\/\/vpc-search-abc\.us-east-2\.es\.amazonaws\.com:9200\/cloud-e2e-probe\/_doc\/1$/
+      )
+    ]);
+  });
+
+  it.each([
+    [
+      "the role's credentials, whose error names AccessDenied",
+      deny(CREDENTIALS_ERROR),
+      `s3-denied failed: the probe got no working credentials: list-objects-v2: ${CREDENTIALS_ERROR}`
+    ],
+    [
+      "an AccessDenied from another operation than ListObjectsV2",
+      deny(
+        "An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized"
+      ),
+      "s3-denied failed: list-objects-v2: An error occurred (AccessDenied) when calling the AssumeRoleWithWebIdentity operation: Not authorized"
+    ],
+    [
+      "an expired token, which S3 answers but doesn't refuse the role for",
+      deny(
+        "An error occurred (ExpiredToken) when calling the ListObjectsV2 operation: The provided token has expired."
+      ),
+      "s3-denied failed: the probe got no working credentials: list-objects-v2: An error occurred (ExpiredToken) when calling the ListObjectsV2 operation: The provided token has expired."
+    ],
+    [
+      "a wrong endpoint",
+      "",
+      "s3-denied failed: list-objects-v2: Could not connect to the endpoint URL: https://wrong-storage.invalid/"
+    ]
+  ])(
+    "fails the deny-all list on %s, which S3 never refused",
+    (_case, listObjects, line) => {
+      const endpoint =
+        listObjects === "" ? "https://wrong-storage.invalid" : S3_ENDPOINT;
+      expect(
+        runScript(
+          DENY_ALL_PROBE_SCRIPT,
+          ["objectstorage-abc123", "us-east-2", endpoint],
+          listObjects === "" ? {} : { "list-objects-v2": listObjects }
+        ).lines
+      ).toEqual([`RADIUS_PROBE ${line}`]);
+    }
+  );
+
+  it.each([
+    [
+      "S3",
+      { "put-object": deny(CREDENTIALS_ERROR) },
+      0,
+      `s3 failed: the probe got no working credentials: put-object ${KEY}: ${CREDENTIALS_ERROR}`
+    ],
+    [
+      "OpenSearch",
+      { "export-credentials": deny(CREDENTIALS_ERROR) },
+      1,
+      `search failed: the probe got no working credentials: export-credentials: ${CREDENTIALS_ERROR}`
+    ],
+    [
+      "Bedrock",
+      { converse: deny(CREDENTIALS_ERROR) },
+      2,
+      `models failed: the probe got no working credentials: converse: ${CREDENTIALS_ERROR}`
+    ]
+  ] as const)(
+    "reports a credentials failure in the %s check as failed, not denied",
+    (_case, overrides, index, line) => {
+      const lines = [...PASSED];
+      lines[index] = `RADIUS_PROBE ${line}`;
+      expect(appRole("delete", overrides).lines).toEqual(lines);
+    }
+  );
+
+  it("reports the deny-all list as denied, or as passed when the role may list", () => {
+    const denied = runScript(
+      DENY_ALL_PROBE_SCRIPT,
+      ["objectstorage-abc123", "us-east-2", S3_ENDPOINT],
+      {
+        "list-objects-v2": deny(
+          "An error occurred (AccessDenied) when calling the ListObjectsV2 operation"
+        )
+      }
+    );
+    expect(denied.lines).toEqual([
+      "RADIUS_PROBE s3-denied denied: list-objects-v2: An error occurred (AccessDenied) when calling the ListObjectsV2 operation"
+    ]);
+    expect(denied.aws).toEqual([
+      `--cli-connect-timeout 5 --cli-read-timeout 15 s3api list-objects-v2 --bucket objectstorage-abc123 --max-items 1 --region us-east-2 --endpoint-url ${S3_ENDPOINT}`
+    ]);
+    expect(
+      runScript(DENY_ALL_PROBE_SCRIPT, [
+        "objectstorage-abc123",
+        "us-east-2",
+        S3_ENDPOINT
+      ]).lines
+    ).toEqual(["RADIUS_PROBE s3-denied passed"]);
+  });
 });

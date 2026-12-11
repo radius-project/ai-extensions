@@ -6,9 +6,10 @@ import type {
 } from "./aws-cloud-cleanup-ports.js";
 import type { AwsProbeKubernetes } from "./aws-connection-probe.js";
 import type { AwsNodeKubernetes } from "./aws-node-groups.js";
+import type { RecipePodKubernetes } from "./aws-recipe-stage.js";
 
 // The journey's Kubernetes port over `kubectl`: the nodes the node groups
-// start, and the connection probes' Jobs. It signs in to each cluster with
+// start, the connection probes' Jobs, and the recipes' Pods. It signs in to each cluster with
 // `aws eks update-kubeconfig` into its own file, as the cleanup's port does,
 // so an inherited KUBECONFIG never points it at another cluster.
 
@@ -33,7 +34,7 @@ function json(result: CommandResult, what: string): unknown {
 
 export function createKubectlJourneyKubernetes(
   options: KubectlJourneyOptions
-): AwsNodeKubernetes & AwsProbeKubernetes {
+): AwsNodeKubernetes & AwsProbeKubernetes & RecipePodKubernetes {
   const configs = new Map<string, Promise<string>>();
 
   function kubeconfig(cluster: AwsCleanupCluster): Promise<string> {
@@ -121,6 +122,22 @@ export function createKubectlJourneyKubernetes(
           namespace,
           "--selector",
           `batch.kubernetes.io/job-name=${job}`,
+          "--output",
+          "json"
+        ]),
+        "kubectl get pods"
+      );
+    },
+
+    async listPods(cluster, namespace, selector) {
+      return json(
+        await kubectl(cluster, `Listing pods ${selector}`, [
+          "get",
+          "pods",
+          "--namespace",
+          namespace,
+          "--selector",
+          selector,
           "--output",
           "json"
         ]),
