@@ -79,7 +79,7 @@ The registered-handler cases and [runtime integration](../../packages/adapter-ca
 
 ## Stage 6 application deletion admission
 
-Core `application-delete-admission.ts` checks the current deployment against the user's selection and returns the exact deployment ID, run ID and provider. Core `delete-conflict-evidence.ts` interprets the result payload. The Canvas preview is advisory; the forced POST reads fresh evidence from the admitted run, not from a second selection. The Canvas probe module forwards `DELETE_FAILED_STATUS` from core for existing callers; remove that export when those callers no longer import it.
+Core `application-delete-admission.ts` checks the current deployment against the user's selection and returns the exact deployment ID, run ID and provider. Core `delete-conflict-evidence.ts` interprets the result payload. The Canvas preview is advisory; the forced POST reads fresh evidence from the admitted run, not from a second selection. The Canvas probe and the cloud-journey support code read `DELETE_FAILED_STATUS` from core. The browser keeps its separate presentation contract.
 
 Both Canvas entry points capture deployment and account evidence when confirmation opens. Core unit tests exercise admission without Canvas. The deployment loopback suite verifies that a stale selection does not dispatch, evict the cache, or retain the mutation reservation, and that positive preview evidence does not authorize force after the artifact changes.
 

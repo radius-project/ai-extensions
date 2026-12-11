@@ -303,7 +303,7 @@ Add the deletion tool declarations/handlers and update the source `radius-delete
 
 **Outcome:** Every in-scope capability is exercised without Canvas, and Canvas no longer owns a second implementation of the same decisions.
 
-See the [revision-pinned reuse audit](./2026-09-github-radius-implementation-plan/stage-7-reuse-audit.md#evidence-update-workspace-consumers-not-closure) and [runnable workspace-only consumer examples](./2026-09-github-radius-implementation-plan/stage-7-consumer-draft.md). Stage 7 remains partially ready pending the Stage 5 and 6 gates and reviewed scope decisions.
+See the [revision-pinned reuse checkpoint and deletion residuals](./2026-09-github-radius-implementation-plan/stage-7-reuse-audit.md#stage-7-checkpoint-keep-the-original-deletion-gates-open) and [runnable workspace-only consumer examples](./2026-09-github-radius-implementation-plan/stage-7-consumer-draft.md). Stage 7 remains partially ready pending the Stage 5 and 6 gates and reviewed scope decisions.
 
 Audit imports and the capability inventory, including transitive helper dependencies. Remove residual business logic from routes/tools, remove unused dependencies and forwarders only when their caller inventory is empty, and retain thin Canvas translation/presentation wrappers.
 
