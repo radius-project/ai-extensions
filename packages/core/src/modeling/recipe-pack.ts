@@ -17,13 +17,14 @@ export const RECIPE_PACK_REF = "main";
 
 // The AWS deploy workflow and the planned graph read the `aws-eks` recipe pack
 // from this pinned resource-types-contrib commit, the merge of
-// resource-types-contrib#476. Its containers recipe gives each container an IAM
-// role capped by the appPermissionsBoundaryArn the workflow passes. The deploy
-// also pins the pack's aws-eks recipes to this commit's image tag, so it must be
-// a main commit that published them. #1130 moves this pin to the Radius release
-// catalog.
+// resource-types-contrib#565. It has every AWS recipe the pack wires, including
+// the optional MongoDB `password` from resource-types-contrib#569, and its
+// containers recipe gives each container an IAM role capped by the
+// appPermissionsBoundaryArn the workflow passes. The deploy also pins the pack's
+// aws-eks recipes to this commit's image tag, so it must be a main commit that
+// published them. #1130 moves this pin to the Radius release catalog.
 export const AWS_EKS_RECIPE_PACK = {
-  ref: "581148d94d2fc6a29371db487b52cf69ee6305ae",
+  ref: "900d7f49d5883cfd158b6846a64cdb670e22c966",
   path: "recipe-packs/aws-eks/aws-eks.bicep"
 } as const;
 
@@ -143,6 +144,48 @@ const SOURCE_CONCRETE_MAP: Record<
   "aws-eks-recipes/mysqldatabases": {
     type: "AWS.RDS/DBInstance",
     displayType: "Amazon RDS for MySQL",
+    provider: "aws"
+  },
+  "aws-eks-recipes/postgresqldatabases": {
+    type: "AWS.RDS/DBInstance",
+    displayType: "Amazon RDS for PostgreSQL",
+    provider: "aws"
+  },
+  "aws-eks-recipes/sqlserverdatabases": {
+    type: "AWS.RDS/DBInstance",
+    displayType: "Amazon RDS for SQL Server",
+    provider: "aws"
+  },
+  "aws-eks-recipes/rediscaches": {
+    type: "AWS.ElastiCache/ServerlessCache",
+    displayType: "Amazon ElastiCache",
+    provider: "aws"
+  },
+  "aws-eks-recipes/mongodatabases": {
+    type: "AWS.DocDB/DBCluster",
+    displayType: "Amazon DocumentDB",
+    provider: "aws"
+  },
+  "aws-eks-recipes/rabbitmq": {
+    type: "AWS.AmazonMQ/Broker",
+    displayType: "Amazon MQ",
+    provider: "aws"
+  },
+  "aws-eks-recipes/objectstorage": {
+    type: "AWS.S3/Bucket",
+    displayType: "Amazon S3",
+    provider: "aws"
+  },
+  "aws-eks-recipes/search": {
+    type: "AWS.OpenSearchService/Domain",
+    displayType: "Amazon OpenSearch Service",
+    provider: "aws"
+  },
+  // The models recipe creates no AWS resource: the app calls a Bedrock model on
+  // demand, so the planned graph names the service rather than a resource.
+  "aws-eks-recipes/models": {
+    type: "AWS.Bedrock/FoundationModel",
+    displayType: "Amazon Bedrock",
     provider: "aws"
   },
   // Containers run on the EKS cluster, so the cluster is their AWS resource.
