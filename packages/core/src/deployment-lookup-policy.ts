@@ -18,6 +18,23 @@ export interface DeploymentRow {
   runUrl: string;
   runAttempt?: number;
   identity?: DeploymentApplicationIdentity;
+  /**
+   * The newest run after this row that failed before changing anything. It
+   * doesn't replace this row, which still describes what is deployed.
+   */
+  preflightFailure?: {
+    workflow: "deploy" | "delete";
+    runUrl: string;
+  };
+  /**
+   * Set with `preflightFailure`: the newest record, which a delete of this
+   * row must name, because the delete workflow only accepts the newest one.
+   */
+  deleteAnchor?: {
+    deploymentId: string;
+    runUrl: string;
+    runAttempt: number;
+  };
   recovery?: {
     runId: number;
     runAttempt: number;

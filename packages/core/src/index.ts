@@ -29,6 +29,10 @@ export {
 export * from "./deployment-command-result.js";
 export * from "./deployment-lookup-policy.js";
 export {
+  preflightAttemptsToInspect,
+  runStoppedBeforeChanges
+} from "./workflow-preflight.js";
+export {
   admitApplicationDelete,
   type AdmittedApplicationDelete
 } from "./application-delete-admission.js";

@@ -1269,6 +1269,28 @@ describe("deployment listings", () => {
     });
     expect(rows[0].recovery).toEqual(name === "valid" ? recovery : undefined);
   });
+  it.each([
+    ["deploy", { workflow: "deploy" }, true],
+    ["delete", { workflow: "delete" }, true],
+    ["unknown workflow", { workflow: "verify" }, false],
+    ["missing run", { runUrl: "" }, false],
+    ["malformed run", { runUrl: 9 }, false]
+  ])(
+    "keeps a preflight failure note only when well formed: %s",
+    (_name, changed, kept) => {
+      const preflightFailure = {
+        workflow: "deploy",
+        runUrl: "https://github.com/octo/app/actions/runs/50",
+        ...changed
+      };
+      const [row] = parseDeploymentListing({
+        deployments: [
+          { environment: "dev", status: "success", preflightFailure }
+        ]
+      });
+      expect(row.preflightFailure).toEqual(kept ? preflightFailure : undefined);
+    }
+  );
   it("retains unknown application rows while dropping entries without an environment", () => {
     expect(
       parseDeploymentListing({

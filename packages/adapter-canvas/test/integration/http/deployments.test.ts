@@ -33,6 +33,7 @@ import type {
 } from "@radius-project/adapter-shared";
 import { createDeployDispatchService } from "../../../src/server/services/deploy-dispatch.js";
 import { resolveEnvironmentDeployment } from "../../../src/server/services/deployment-resolver.js";
+import { createDeploymentLookup } from "@radius-project/adapter-shared";
 import {
   probeDeleteConflict,
   readForcedDeleteResult
@@ -1312,6 +1313,115 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     });
     expect(h.dispatches).toEqual([]);
     expect(h.workflowSyncs).toEqual([]);
+  });
+
+  it("lists and deletes the running app past a deploy that failed before changing anything", async () => {
+    const runUrl = (run: number) =>
+      `https://github.com/octo/todo/actions/runs/${run}`;
+    // Records 10 and 9 are the failed run's detect and deploy jobs.
+    const records: Record<string, number> = { "10": 50, "9": 50, "8": 40 };
+    const lookup = createDeploymentLookup({
+      repository: {
+        readJson: async () => {
+          throw new Error("Unexpected repository read");
+        },
+        readContentResult: async () => {
+          throw new Error("Unexpected repository read");
+        }
+      },
+      deployWorkflowFile: "run-rad-commands.yml",
+      deleteWorkflowFile: "delete-application.yml",
+      readApplicationIdentity: async () => ({
+        state: "known",
+        application: "todo-app"
+      }),
+      ghOrThrow: async (args) => {
+        const path = args[1];
+        if (path.includes("/variables?")) return "AWS_ROLE_ARN";
+        if (path.includes("/deployments?")) return "10\n9\n8";
+        const status = /\/deployments\/(\d+)\/statuses/.exec(path);
+        if (status)
+          return `${records[status[1]] === 50 ? "failure" : "success"}\t${runUrl(records[status[1]])}\t`;
+        const jobs = /\/actions\/runs\/50\/attempts\/1\/jobs/.exec(path);
+        if (jobs)
+          return JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                status: "completed",
+                steps: [
+                  { name: "Verify EKS Access", conclusion: "failure" },
+                  { name: "Set up control plane", conclusion: "skipped" }
+                ]
+              }
+            ]
+          });
+        const run = /\/actions\/runs\/(\d+)$/.exec(path);
+        if (run)
+          return [
+            "run-rad-commands.yml",
+            "completed",
+            run[1] === "50" ? "failure" : "success",
+            "1",
+            "a".repeat(40),
+            "",
+            run[1],
+            "octo/todo",
+            "workflow_dispatch"
+          ].join("\t");
+        throw new Error(`Unexpected history read: ${path}`);
+      }
+    });
+    const h = start({ listEnvDeployment: lookup.listEnvDeployment });
+    h.environments.push("dev");
+    h.setDeploymentResolver(lookup.resolveEnvDeployment);
+    const entry = await container!.getOrCreate("panel-a");
+
+    const listing = await fetch(
+      `${entry.baseUrl}/api/list-deployments?repo=octo/todo`
+    );
+    expect(await listing.json()).toMatchObject({
+      deployments: [
+        {
+          app: "todo-app",
+          environment: "dev",
+          provider: "aws",
+          status: "success",
+          deploymentId: "8",
+          runUrl: runUrl(40),
+          preflightFailure: { workflow: "deploy", runUrl: runUrl(50) },
+          deleteAnchor: {
+            deploymentId: "10",
+            runUrl: runUrl(50),
+            runAttempt: 1
+          },
+          cleanupSelection: { deploymentId: "8", runId: 40, runAttempt: 1 }
+        }
+      ]
+    });
+    // The request confirms the row the user saw; the dispatch names the
+    // newest record, the only one the delete workflow accepts.
+    const response = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app",
+        provider: "aws",
+        deploymentId: "8",
+        runUrl: runUrl(40)
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(h.dispatches).toEqual([
+      [
+        "application=todo-app",
+        "approved_deployment_id=10",
+        "approved_run_id=50",
+        "approved_run_attempt=1"
+      ]
+    ]);
   });
 
   it("checks complete history beyond record 100 before admitting application deletion or conflict clearance", async () => {
@@ -3628,6 +3738,19 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             markers.get(id) ?? ""
           ].join("\t");
         }
+        if (
+          endpoint ===
+          "/repos/octo/todo/actions/runs/42/attempts/1/jobs?per_page=100"
+        )
+          return JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                status: "completed",
+                steps: [{ name: "Set up control plane", conclusion: "success" }]
+              }
+            ]
+          });
         const run = /\/actions\/runs\/(41|42)$/.exec(endpoint ?? "");
         if (run)
           return [

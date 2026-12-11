@@ -204,6 +204,66 @@ describe("admitApplicationDelete", () => {
     }
   );
 
+  it("confirms the row shown and names the newest record past a run that changed nothing", async () => {
+    const deleteAnchor = {
+      deploymentId: "44",
+      runUrl: "https://github.com/octo/todo/actions/runs/9",
+      runAttempt: 2
+    };
+    const running: DeploymentRow = {
+      ...failed,
+      status: "success",
+      preflightFailure: { workflow: "deploy", runUrl: deleteAnchor.runUrl },
+      deleteAnchor
+    };
+    const resolve = async () => running;
+    await expect(
+      admitApplicationDelete(
+        target,
+        {
+          deploymentId: "42",
+          runUrl: failed.runUrl,
+          provider: "azure",
+          runAttempt: 1
+        },
+        false,
+        { resolveDeployment: resolve, probeConflict: unexpectedProbe }
+      )
+    ).resolves.toEqual({
+      kind: "admitted",
+      identity: {
+        deploymentId: "44",
+        runId: 9,
+        runAttempt: 2,
+        runUrl: "https://github.com/octo/todo/actions/runs/9",
+        provider: "azure"
+      }
+    });
+    // The anchor is not the row the user confirmed.
+    await expect(
+      admitApplicationDelete(
+        target,
+        { deploymentId: "44", provider: "azure", runAttempt: 1 },
+        false,
+        { resolveDeployment: resolve, probeConflict: unexpectedProbe }
+      )
+    ).resolves.toMatchObject({ kind: "identity-refused", status: 409 });
+    await expect(
+      admitApplicationDelete(
+        target,
+        { provider: "azure", runAttempt: 1 },
+        false,
+        {
+          resolveDeployment: async () => ({
+            ...running,
+            deleteAnchor: { ...deleteAnchor, deploymentId: "x" }
+          }),
+          probeConflict: unexpectedProbe
+        }
+      )
+    ).resolves.toMatchObject({ kind: "identity-refused", status: 409 });
+  });
+
   it.each([
     { runUrl: "https://github.com/octo/other/actions/runs/7" },
     { deploymentId: "unknown" }

@@ -98,8 +98,10 @@ export async function admitApplicationDelete(
         "The deployment run attempt changed or could not be verified. Refresh the deployment listing and confirm again."
     };
   }
-  const runId = current && deploymentRunId(target.repo, current.runUrl);
-  if (!current || !runId || !/^[1-9]\d*$/.test(current.deploymentId)) {
+  // The caller confirmed the row it saw; the delete names the newest record.
+  const anchor = current && (current.deleteAnchor ?? current);
+  const runId = anchor && deploymentRunId(target.repo, anchor.runUrl);
+  if (!anchor || !runId || !/^[1-9]\d*$/.test(anchor.deploymentId)) {
     return {
       kind: "identity-refused",
       status: 409,
@@ -108,10 +110,10 @@ export async function admitApplicationDelete(
     };
   }
   const identity = {
-    deploymentId: current.deploymentId,
+    deploymentId: anchor.deploymentId,
     runId,
-    runAttempt: expected.runAttempt,
-    runUrl: current.runUrl,
+    runAttempt: current.deleteAnchor?.runAttempt ?? expected.runAttempt,
+    runUrl: anchor.runUrl,
     provider: current.provider
   };
   if (!force) return { kind: "admitted", identity };
