@@ -1,11 +1,11 @@
 #!/bin/bash
 
 # Read-only EKS preflight: can this runner reach and use the target cluster
-# the way a deploy will? In order, it checks that the cluster exists and is
-# ACTIVE (UPDATING only warns), uses EKS access entries, has an API server this
-# runner can connect to, accepts the deploy role's token, and lets the role
-# make the Kubernetes requests a deploy makes. Each problem becomes a coded
-# error annotation, and every request has a short time limit.
+# the way a deploy or delete will? In order, it checks that the cluster exists
+# and is ACTIVE (UPDATING only warns), uses EKS access entries, has an API
+# server this runner can connect to, accepts the deploy role's token, and lets
+# the role make the Kubernetes requests the operation makes. Each problem
+# becomes a coded error annotation, and every request has a short time limit.
 #
 # Canvas classifies a failed verify run from this step's name and the words in
 # the job log, so the messages keep that contract: a connection failure says
@@ -13,7 +13,8 @@
 # "could not connect", and other problems use neither.
 #
 # Environment: AWS_REGION, AWS_EKS_CLUSTER_NAME (validated by
-# validate-aws-inputs first).
+# validate-aws-inputs first), and EKS_PREFLIGHT_OPERATION: "deploy" (the
+# default) checks create permissions, "delete" checks delete permissions.
 # Needs aws, jq, curl, and kubectl.
 # kubectl auth can-i sends SelfSubjectAccessReviews, which change nothing.
 
@@ -27,19 +28,30 @@ readonly RBAC_FIX="Rerun environment setup. It associates \
 AmazonEKSClusterAdminPolicy with the role's access entry."
 readonly ENDPOINT_FIX="Check the cluster's endpoint access settings and \
 security groups, then rerun the workflow."
-# What a deploy creates on the target: Radius and the recipes create
-# namespaces, workloads, services, secrets, and service accounts, and the
-# routes Gateway step installs CRDs and cluster RBAC.
-readonly PERMISSIONS=(
-    "create namespaces"
-    "create deployments.apps --all-namespaces"
-    "create services --all-namespaces"
-    "create secrets --all-namespaces"
-    "create serviceaccounts --all-namespaces"
-    "create customresourcedefinitions.apiextensions.k8s.io"
-    "create clusterroles.rbac.authorization.k8s.io"
-    "create clusterrolebindings.rbac.authorization.k8s.io"
+# What a deploy creates on the target and a delete removes: Radius and the
+# recipes manage namespaces, workloads, services, secrets, and service
+# accounts, and the routes Gateway steps install and remove CRDs and cluster
+# RBAC.
+readonly RESOURCES=(
+    "namespaces"
+    "deployments.apps --all-namespaces"
+    "services --all-namespaces"
+    "secrets --all-namespaces"
+    "serviceaccounts --all-namespaces"
+    "customresourcedefinitions.apiextensions.k8s.io"
+    "clusterroles.rbac.authorization.k8s.io"
+    "clusterrolebindings.rbac.authorization.k8s.io"
 )
+readonly OPERATION="${EKS_PREFLIGHT_OPERATION:-deploy}"
+case "${OPERATION}" in
+    deploy) readonly VERB=create ;;
+    delete) readonly VERB=delete ;;
+    *)
+        echo "EKS_PREFLIGHT_OPERATION must be 'deploy' or 'delete', got \
+'${OPERATION}'." >&2
+        exit 2
+        ;;
+esac
 
 CLUSTER="${AWS_EKS_CLUSTER_NAME}"
 WORK=""
@@ -253,8 +265,9 @@ ${ENDPOINT_FIX}"
 }
 
 check_permissions() {
-    local permission answer missing=""
-    for permission in "${PERMISSIONS[@]}"; do
+    local resource permission answer missing=""
+    for resource in "${RESOURCES[@]}"; do
+        permission="${VERB} ${resource}"
         # shellcheck disable=SC2086 # each entry is a list of arguments
         if answer="$(kc auth can-i ${permission} 2>"${WORK}/err")"; then
             continue
@@ -284,7 +297,7 @@ main() {
     check_authentication
     check_permissions
     echo "✅ EKS cluster '${CLUSTER}' accepts the deploy role, which has the \
-Kubernetes permissions a deploy needs."
+Kubernetes permissions a ${OPERATION} needs."
 }
 
 main

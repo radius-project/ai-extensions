@@ -943,27 +943,137 @@ describe("sweeping the recipes' other services", () => {
       ).toBeLessThan(128 * 1024);
   });
 
-  it("never runs DocumentDB in the second region, where it isn't offered, and still reads it", async () => {
-    const s = createCleanupScenario();
-    await addAwsEnvironment(s, SECOND_ENV, {
-      cluster: "second",
-      deployed: true
+  describe("in a Region without DocumentDB", () => {
+    const WEST = serviceNames(SECOND_ENV, SECOND.region);
+    const DOCDB_READS = [
+      "rds describe-db-instances",
+      "rds describe-db-clusters",
+      "rds describe-db-cluster-snapshots"
+    ];
+
+    async function deployedWest(): Promise<CleanupScenario> {
+      const s = createCleanupScenario();
+      await addAwsEnvironment(s, SECOND_ENV, {
+        cluster: "second",
+        deployed: true,
+        bucketObjects: 1
+      });
+      s.appDelete.set(SECOND_ENV, "leave");
+      return s;
+    }
+
+    // The DocumentDB reads the sweep sent to the second cluster's Region.
+    function westDocDbReads(s: CleanupScenario): string[] {
+      return s.outside.calls
+        .filter(
+          (call) =>
+            DOCDB_READS.includes(call.command) &&
+            call.args.includes(SECOND.region) &&
+            call.args.includes("Name=engine,Values=docdb")
+        )
+        .map((call) => call.command);
+    }
+
+    it("reads no DocumentDB there, and sweeps and verifies everything else", async () => {
+      const s = await deployedWest();
+      expect(s.aws.rds.clusters.size).toBe(0);
+      expect((await runSweep(s)).failures).toEqual([]);
+      expect(new Set(westDocDbReads(s))).toEqual(new Set(DOCDB_READS));
+      for (const id of [WEST.postgresql, WEST.sqlserver])
+        expect(s.aws.rds.instances.has(`${SECOND.region}:${id}`)).toBe(false);
+      expect(
+        s.aws.elasticache.caches.has(`${SECOND.region}:${WEST.redis}`)
+      ).toBe(false);
+      expect(
+        s.aws.opensearch.domains.has(`${SECOND.region}:${WEST.search}`)
+      ).toBe(false);
+      expect(
+        [...s.aws.mq.brokers.values()].map((broker) => broker.name)
+      ).not.toContain(WEST.rabbitmq);
+      expect(s.aws.s3.buckets.has(WEST.bucket)).toBe(false);
+      expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
     });
-    s.appDelete.set(SECOND_ENV, "leave");
-    expect(s.aws.rds.clusters.size).toBe(0);
-    expect((await runSweep(s)).failures).toEqual([]);
-    expect(
-      s.outside.calls.some(
-        (call) =>
-          call.command === "rds describe-db-clusters" &&
-          call.args.includes(SECOND.region)
-      )
-    ).toBe(true);
-    expect(
-      s.aws.elasticache.caches.has(
-        `${SECOND.region}:${serviceNames(SECOND_ENV, SECOND.region).redis}`
-      )
-    ).toBe(false);
-    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+
+    it("still finds what else an earlier run left there", async () => {
+      const s = await deployedWest();
+      const { findings } = await runVerify(s);
+      expect(findings).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining(
+            `ElastiCache serverless cache ${WEST.redis} (available) in ${SECOND.region}`
+          ),
+          expect.stringContaining(
+            `RDS DB instance ${WEST.postgresql} (available) in ${SECOND.region}`
+          )
+        ])
+      );
+      expect(findings.join("\n")).not.toContain("DocumentDB");
+    });
+
+    const notOffered = (operation: string, engine = "docdb") => ({
+      code: 254,
+      stdout: "",
+      stderr: `\naws: [ERROR]: An error occurred (InvalidParameterValue) when calling the ${operation} operation: Unrecognized engine name: ${engine}\n`
+    });
+    it.each([
+      [
+        "another engine name RDS doesn't know",
+        "describe-db-instances",
+        true,
+        notOffered("DescribeDBInstances", "bogus")
+      ],
+      [
+        "an engine name that only starts with docdb",
+        "describe-db-clusters",
+        true,
+        notOffered("DescribeDBClusters", "docdb-elastic")
+      ],
+      [
+        "another InvalidParameterValue",
+        "describe-db-cluster-snapshots",
+        true,
+        refused("InvalidParameterValue", "DescribeDBClusterSnapshots")
+      ],
+      [
+        "AccessDenied",
+        "describe-db-instances",
+        true,
+        refused("AccessDenied", "DescribeDBInstances")
+      ],
+      [
+        "the docdb answer to RDS's own read, which has no engine filter",
+        "describe-db-instances",
+        false,
+        notOffered("DescribeDBInstances")
+      ],
+      [
+        "the docdb answer to the subnet group read",
+        "describe-db-subnet-groups",
+        false,
+        notOffered("DescribeDBSubnetGroups")
+      ]
+    ] as const)(
+      "deletes nothing when RDS answers %s",
+      async (_case, verb, filtered, answer) => {
+        const s = await deployed();
+        s.appDelete.set(SECOND_ENV, "leave");
+        intercept(s, (args) =>
+          (
+            args[0] === "rds" &&
+            args[1] === verb &&
+            args.includes(SECOND.region) &&
+            args.includes("Name=engine,Values=docdb") === filtered
+          ) ?
+            answer
+          : null
+        );
+        const before = retryInputs(s, OLD);
+        expect((await runSweep(s)).failures).toEqual([
+          `Recipe resource sweep stopped without deleting further: aws rds ${verb}: ${answer.stderr.trim()}`
+        ]);
+        expect(recipeWrites(s)).toEqual([]);
+        expect(retryInputs(s, OLD)).toEqual(before);
+      }
+    );
   });
 });
