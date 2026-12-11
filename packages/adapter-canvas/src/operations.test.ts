@@ -4373,14 +4373,20 @@ describe("startup reconciliation", () => {
       roleArn: "arn:aws:iam::123456789012:role/radius-deploy",
       trustSubjects: subjects,
       region: "us-west-2",
-      cluster: "store"
+      cluster: "store",
+      radiusEnvironmentDeleted: true
     });
     expect(toPersistedOperation(del).deleteRecovery).toMatchObject({
       roleArn: "arn:aws:iam::123456789012:role/radius-deploy",
       trustSubjects: subjects,
       region: "us-west-2",
-      cluster: "store"
+      cluster: "store",
+      radiusEnvironmentDeleted: true
     });
+    expect(
+      toPersistedOperation(newDeleteOp({ radiusEnvironmentDeleted: "true" }))
+        .deleteRecovery
+    ).not.toHaveProperty("radiusEnvironmentDeleted");
     expect(
       toPersistedOperation(newDeleteOp({ region: 1, cluster: null }))
         .deleteRecovery

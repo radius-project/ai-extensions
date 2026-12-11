@@ -911,7 +911,8 @@ describe("environments — delete-environment refusal ladder", () => {
             roleArn: "arn:aws:iam::123456789012:role/radius-deploy-o-r",
             trustSubjects: ["repo:o/r:environment:dev"],
             region: "us-west-2",
-            cluster: "shop"
+            cluster: "shop",
+            radiusEnvironmentDeleted: true
           }),
         createOperation,
         buildDeleteStages,
@@ -945,7 +946,8 @@ describe("environments — delete-environment refusal ladder", () => {
       roleArn: "arn:aws:iam::123456789012:role/radius-deploy-o-r",
       trustSubjects: ["repo:o/r:environment:dev"],
       region: "us-west-2",
-      cluster: "shop"
+      cluster: "shop",
+      radiusEnvironmentDeleted: true
     });
     expect(recording.status).toBe(202);
     expect(JSON.parse(recording.body).operationId).toBe("op-del-aws");
@@ -992,7 +994,8 @@ describe("environments — delete-environment refusal ladder", () => {
       provider: "aws",
       roleArn: "",
       region: "",
-      cluster: ""
+      cluster: "",
+      radiusEnvironmentDeleted: false
     });
   });
 

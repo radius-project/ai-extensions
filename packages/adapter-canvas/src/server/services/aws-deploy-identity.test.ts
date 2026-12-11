@@ -10,6 +10,7 @@ import {
 } from "@radius-project/core";
 import {
   CLUSTER_ACTIVE_WAIT_DELAYS_MS,
+  readAwsEnvironmentPolicy,
   removeAwsEnvironmentFromRole,
   repairAwsEnvironmentTrust,
   rollbackAwsSetupChanges,
@@ -4514,5 +4515,95 @@ describe("rollbackAwsSetupChanges and the app-roles policy", () => {
       `Kept policy ${APP_ROLES_POLICY} on IAM role ${ROLE}, because Radius couldn't delete policy ${POLICY} first.`
     );
     expect(deletedPolicies(aws)).toEqual([POLICY]);
+  });
+});
+
+describe("readAwsEnvironmentPolicy", () => {
+  const signedIn: Script = {
+    "--version": freeChecks["--version"],
+    "sts get-caller-identity": ok({ Account: ACCOUNT })
+  };
+  const read = (aws: ReturnType<typeof fakeAws>, roleArn = ROLE_ARN) =>
+    readAwsEnvironmentPolicy(
+      { roleArn, repoId: REPO_ID, environment: "dev" },
+      aws.ports
+    );
+
+  it("finds the environment's policy on the role", async () => {
+    const aws = fakeAws({
+      ...signedIn,
+      "iam get-role-policy": ok({ RoleName: ROLE, PolicyName: POLICY })
+    });
+    expect(await read(aws)).toEqual({ ok: true, present: true });
+    expect(aws.find("iam get-role-policy")).toEqual([
+      "iam",
+      "get-role-policy",
+      "--role-name",
+      ROLE,
+      "--policy-name",
+      POLICY,
+      "--output",
+      "json"
+    ]);
+  });
+
+  it.each([
+    [
+      "the policy",
+      "An error occurred (NoSuchEntity) when calling the GetRolePolicy operation: The role policy with name x cannot be found."
+    ],
+    [
+      "the role",
+      "An error occurred (NoSuchEntity) when calling the GetRolePolicy operation: The role with name x cannot be found."
+    ]
+  ])("reports no policy when IAM has no %s", async (_label, stderr) => {
+    const aws = fakeAws({ ...signedIn, "iam get-role-policy": fail(stderr) });
+    expect(await read(aws)).toEqual({ ok: true, present: false });
+  });
+
+  it("reports a read IAM refused", async () => {
+    const aws = fakeAws({
+      ...signedIn,
+      "iam get-role-policy": fail(
+        "An error occurred (AccessDenied) when calling the GetRolePolicy operation"
+      )
+    });
+    expect(await read(aws)).toEqual({
+      ok: false,
+      message: expect.stringMatching(
+        new RegExp(
+          `^Could not read policy ${POLICY} on IAM role ${ROLE} \\(.*AccessDenied`
+        )
+      )
+    });
+  });
+
+  it("reads nothing in another account", async () => {
+    const aws = fakeAws({
+      ...signedIn,
+      "sts get-caller-identity": ok({ Account: "210987654321" })
+    });
+    expect(await read(aws)).toEqual({
+      ok: false,
+      message: expect.stringContaining(
+        "Your AWS CLI session is signed in to account 210987654321"
+      )
+    });
+    expect(aws.find("iam get-role-policy")).toBeUndefined();
+  });
+
+  it.each([
+    ["not a role ARN", "radius-deploy-octo-shop"],
+    [
+      "outside the commercial partition",
+      `arn:aws-us-gov:iam::${ACCOUNT}:role/${ROLE}`
+    ]
+  ])("reads nothing for a role ARN %s", async (_label, roleArn) => {
+    const aws = fakeAws({});
+    expect(await read(aws, roleArn)).toEqual({
+      ok: false,
+      message: `"${roleArn}" is not an IAM role ARN in the commercial AWS partition.`
+    });
+    expect(aws.calls).toEqual([]);
   });
 });

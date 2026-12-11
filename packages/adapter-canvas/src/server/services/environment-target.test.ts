@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createEnvironmentProviderReader,
-  createEnvironmentTargetReader
+  createEnvironmentTargetReader,
+  createRadiusEnvironmentDeletedRecorder
 } from "./environment-target.js";
 
 const VARIABLES = [
@@ -71,7 +72,8 @@ describe("reading the environment a deletion targets", () => {
       roleArn: "arn:aws:iam::123456789012:role/deployer",
       trustSubjects: [],
       region: "us-west-2",
-      cluster: "shop"
+      cluster: "shop",
+      radiusEnvironmentDeleted: false
     });
     expect(run.mock.calls).toEqual([
       ["gh", VARIABLES, { timeout: 15000 }],
@@ -114,6 +116,22 @@ describe("reading the environment a deletion targets", () => {
     }
   );
 
+  it.each([
+    ["true", true],
+    ["false", false],
+    ["TRUE", false],
+    ["", false]
+  ])("reads RADIUS_ENVIRONMENT_DELETED %j as %j", async (value, deleted) => {
+    const run = answers(
+      "AWS_ROLE_ARN\tarn:aws:iam::123456789012:role/deployer",
+      `RADIUS_ENVIRONMENT_DELETED\t${value}`
+    );
+    expect(
+      (await createEnvironmentTargetReader(run)("octo/shop", "dev"))
+        .radiusEnvironmentDeleted
+    ).toBe(deleted);
+  });
+
   it("reads the repository ID for an Azure environment", async () => {
     const run = vi
       .fn()
@@ -130,7 +148,8 @@ describe("reading the environment a deletion targets", () => {
       roleArn: "",
       trustSubjects: [],
       region: "",
-      cluster: ""
+      cluster: "",
+      radiusEnvironmentDeleted: false
     });
     expect(run).toHaveBeenLastCalledWith(
       "gh",
@@ -164,7 +183,8 @@ describe("reading the environment a deletion targets", () => {
       roleArn: "",
       trustSubjects: [],
       region: "",
-      cluster: ""
+      cluster: "",
+      radiusEnvironmentDeleted: false
     });
     expect(run).toHaveBeenCalledOnce();
   });
@@ -177,5 +197,59 @@ describe("reading the environment a deletion targets", () => {
     await expect(
       createEnvironmentTargetReader(run)("octo/shop", "dev")
     ).rejects.toThrow("HTTP 403");
+  });
+});
+
+describe("recording that the Radius environment is deleted", () => {
+  const SET = [
+    "variable",
+    "set",
+    "RADIUS_ENVIRONMENT_DELETED",
+    "--body",
+    "true",
+    "--env",
+    "dev one",
+    "--repo",
+    "octo/shop"
+  ];
+  const record = (result: {
+    code?: string | number;
+    stdout?: string;
+    stderr?: string;
+  }) => {
+    const runGh = vi.fn(async () => result);
+    return {
+      runGh,
+      done: createRadiusEnvironmentDeletedRecorder(runGh)({
+        repo: "octo/shop",
+        environment: "dev one"
+      })
+    };
+  };
+
+  it.each([0, "0"])("sets the variable (exit %j)", async (code) => {
+    const { runGh, done } = record({ code });
+    await expect(done).resolves.toBe("recorded");
+    expect(runGh.mock.calls).toEqual([[SET]]);
+  });
+
+  it("needs no record once the GitHub environment is gone", async () => {
+    const { done } = record({
+      code: 1,
+      stderr:
+        'failed to set variable "RADIUS_ENVIRONMENT_DELETED": HTTP 404: Not Found'
+    });
+    await expect(done).resolves.toBe("environment_missing");
+  });
+
+  it.each([
+    [
+      { code: 1, stderr: "HTTP 403: Resource not accessible\n" },
+      "HTTP 403: Resource not accessible"
+    ],
+    [{ code: 1, stdout: "rate limited" }, "rate limited"],
+    [{ code: 1 }, "gh variable set failed"]
+  ])("throws GitHub's refusal %j", async (result, message) => {
+    await expect(record(result).done).rejects.toThrow(message);
   });
 });

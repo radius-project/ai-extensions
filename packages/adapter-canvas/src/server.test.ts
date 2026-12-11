@@ -1806,6 +1806,12 @@ describe("environment deletion session reporting coordinator", () => {
         deleteStatePackage: vi.fn(async () => {
           throw new Error("missing delete:packages");
         }),
+        recordRadiusEnvironmentDeleted: async () => {
+          throw new Error("unexpected deleted record");
+        },
+        readAwsEnvironmentPolicy: async () => {
+          throw new Error("unexpected AWS policy read");
+        },
         withCredentialProvenanceLock: (work) => work(),
         readCredentialProvenance: vi.fn(() => []),
         removeCredentialProvenance: vi.fn(async () => {}),

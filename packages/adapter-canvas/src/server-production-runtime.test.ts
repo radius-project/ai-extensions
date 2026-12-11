@@ -45,6 +45,8 @@ const deletionPorts: EnvironmentDeletionCoordinatorPorts = {
   readAzureIdentity: unexpectedDeletion,
   deleteGitHubEnvironment: unexpectedDeletion,
   deleteStatePackage: unexpectedDeletion,
+  recordRadiusEnvironmentDeleted: unexpectedDeletion,
+  readAwsEnvironmentPolicy: unexpectedDeletion,
   withCredentialProvenanceLock: (work) => work(),
   readCredentialProvenance: () => {
     throw new Error("Unexpected credential provenance read");

@@ -6329,6 +6329,7 @@ interface PersistedDeleteRecovery {
   region?: string;
   cluster?: string;
   repoId?: number;
+  radiusEnvironmentDeleted?: boolean;
   credentialConsumerRetirementReady?: boolean;
   azureDeleteTarget?: AzureEnvironmentDeleteTarget | null;
   azureDeleteDispatch?: AzureEnvironmentDeleteDispatch | null | false;
@@ -6362,6 +6363,9 @@ function persistedDeleteRecovery(request: any): PersistedDeleteRecovery | null {
       ) ?
         [...subjects]
       : null;
+  }
+  if (typeof request.radiusEnvironmentDeleted === "boolean") {
+    out.radiusEnvironmentDeleted = request.radiusEnvironmentDeleted;
   }
   if (typeof request.credentialConsumerRetirementReady === "boolean") {
     out.credentialConsumerRetirementReady =

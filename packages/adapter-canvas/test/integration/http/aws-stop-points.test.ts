@@ -32,6 +32,7 @@ import {
   REGION,
   REPO,
   ROLE,
+  runDelete,
   type AwsScenario
 } from "../../support/aws/scenarios.js";
 import {
@@ -525,5 +526,48 @@ describe("Retry deletion through the production runtime, confirming the reposito
     ).toEqual([]);
     expect(s.aws.snapshot()).toEqual(aws);
     expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+  });
+});
+
+describe("A deletion from another session through the production runtime, after one stopped part way", () => {
+  it("skips the workflow and finishes removing the environment's AWS access", async () => {
+    const s = await createAwsScenario("new");
+    await completedSetup(s, "succeeded");
+    const first = createDeleteOperation(s);
+    // The trust update fails after the policy is gone, as seen live.
+    s.aws.refuseOnce("iam update-assume-role-policy", "RequestTimeout");
+    await runDelete(s, first);
+    expect(first.state).toBe("failed_partial");
+    // Another session's deletion, read from the GitHub environment. Marked
+    // done so it sends nothing to GHCR, which no fake answers.
+    const again = createDeleteOperation(s, "op_delete_again");
+    expect(again.request.radiusEnvironmentDeleted).toBe(true);
+    setStageState(again, STAGE_DELETE_STATE_PACKAGE, "succeeded");
+    finish(again, "failed_partial");
+    await operations.persist();
+    await shim(s);
+    const extension = await startExtension(s, "panel-2");
+    const from = s.outside.calls.length;
+
+    await act(extension, again.operationId, "retry-deletion");
+    await vi.waitFor(
+      () => expect(operations.get(again.operationId)?.state).toBe("succeeded"),
+      { timeout: 15000 }
+    );
+    await settled(extension, again.operationId);
+
+    const commands = s.outside.calls.slice(from).map((call) => call.command);
+    expect(commands).toEqual(
+      expect.arrayContaining(["iam get-role-policy", "gh variable set"])
+    );
+    expect(
+      commands.filter((command) => /workflow|actions\/runs/.test(command))
+    ).toEqual([]);
+    const role = s.aws.snapshot().roles[0];
+    expect(role?.inline).not.toContain(
+      awsEnvironmentPolicyName(s.github.repoId, ENVIRONMENT)
+    );
+    expect(JSON.stringify(role?.trust)).not.toContain(":environment:dev");
+    expect(s.github.environment(ENVIRONMENT)).toBeUndefined();
   });
 });

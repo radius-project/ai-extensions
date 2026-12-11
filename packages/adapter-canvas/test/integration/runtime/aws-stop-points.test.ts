@@ -8,6 +8,7 @@ import {
   projectOperationActions,
   provenOwnedCleanupTargets,
   requestStop,
+  STAGE_DELETE_RADIUS_ENV,
   unresolvedProviderMutations
 } from "../../../src/operations.js";
 import {
@@ -273,8 +274,10 @@ describe.each(["new", "reused"] as const)(
 async function cleanDeleteResult(role: SetupRole) {
   const s = await createAwsScenario(role);
   await completedSetup(s, "succeeded");
-  await runDelete(s, createDeleteOperation(s));
+  const op = createDeleteOperation(s);
+  await runDelete(s, op);
   const result = {
+    state: op.state,
     aws: withoutProvider(s.aws.snapshot()),
     github: s.github.snapshot()
   };
@@ -350,6 +353,109 @@ describe.each(["new", "reused"] as const)(
         expect(recordedLocks()).toEqual(new Set());
       }
     );
+  }
+);
+
+// A deletion's journal stays in the session that started it. Another session
+// starts a new deletion from what the GitHub environment shows, and while
+// that environment is there it must finish, wherever the first one stopped.
+// A lock the first deletion left is not this one's, so it waits until Remove
+// lock is offered, and the person removes it.
+async function deleteFromAnotherSession(
+  s: AwsScenario
+): Promise<ReturnType<typeof createDeleteOperation>> {
+  s.onSleep = async () => {
+    const wait = operations.get("op_delete_again")?.context?.awsLockWait;
+    if (wait?.removable) {
+      await removeAwsDeployIdentityLock(wait, s.outside.runAws);
+    }
+  };
+  const again = createDeleteOperation(s, "op_delete_again");
+  await runDelete(s, again);
+  s.onSleep = null;
+  return again;
+}
+
+describe.each(["new", "reused"] as const)(
+  "environment delete of an environment on a %s role, crashed at each outside call, then deleted from another session",
+  (role) => {
+    it.each(deletePoints[role])(
+      "$at $command ($kind)",
+      async ({ at, kind }) => {
+        const s = await createAwsScenario(role);
+        await completedSetup(s, "succeeded");
+        const op = createDeleteOperation(s);
+        await operations.persist();
+        s.outside.arm(at, kind);
+        expect(await s.outside.until(() => runDelete(s, op))).toBe("crashed");
+        await restart(s.outside);
+
+        // Once the GitHub environment is gone, no other session can start a
+        // deletion; the first one's Retry deletion finishes it.
+        const elsewhere = Boolean(s.github.environment(ENVIRONMENT));
+        if (elsewhere) {
+          const again = await deleteFromAnotherSession(s);
+          expect(again.failure).toBeNull();
+          expect(again.state).toBe(cleanDelete[role].state);
+          expect(withoutProvider(s.aws.snapshot())).toEqual(
+            cleanDelete[role].aws
+          );
+          expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+        }
+
+        // The first session's Retry deletion still ends in the same place,
+        // once its own workflow had finished. Before that, it would run the
+        // workflow again for an environment that is already gone.
+        const restored = operations.get(op.operationId);
+        const workflowDone =
+          restored.stages.find(
+            (stage: { id: string }) => stage.id === STAGE_DELETE_RADIUS_ENV
+          )?.state === "succeeded";
+        if (elsewhere && !workflowDone) return;
+        s.onSleep = async () => {
+          const wait = operations.get(op.operationId)?.context?.awsLockWait;
+          if (wait) await removeAwsDeployIdentityLock(wait, s.outside.runAws);
+        };
+        await runDelete(s, restored);
+        expect(restored.failure).toBeNull();
+        expect(withoutProvider(s.aws.snapshot())).toEqual(
+          cleanDelete[role].aws
+        );
+        expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+        expect(recordedLocks()).toEqual(new Set());
+      }
+    );
+  }
+);
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role whose trust update failed after the policy was removed",
+  (role) => {
+    it("finishes when deleted again from another session", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      // As seen live: the CLI timed out and the update never reached IAM.
+      s.aws.refuseOnce("iam update-assume-role-policy", "RequestTimeout");
+      await runDelete(s, op);
+      expect(op.state).toBe("failed_partial");
+      expect(op.failure?.code).toBe("aws-role-access-delete-failed");
+      expect(s.aws.role(ROLE)?.inline.has(SETUP_POLICY)).toBe(false);
+      expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+      const workflows = () =>
+        s.outside.calls.filter(
+          (call) => call.command === "dispatch delete-environment workflow"
+        ).length;
+      const dispatched = workflows();
+
+      const again = await deleteFromAnotherSession(s);
+
+      expect(again.failure).toBeNull();
+      expect(again.state).toBe(cleanDelete[role].state);
+      expect(workflows()).toBe(dispatched);
+      expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
+      expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+    });
   }
 );
 

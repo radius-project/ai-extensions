@@ -5,6 +5,11 @@ import {
   type ClassifiedProvider
 } from "../../provider-classification.js";
 
+// Set to "true" on an AWS environment's GitHub environment once its deletion
+// has deleted the Radius environment, right before it removes the
+// environment's AWS access. Deleting the GitHub environment removes it.
+export const RADIUS_ENVIRONMENT_DELETED_VARIABLE = "RADIUS_ENVIRONMENT_DELETED";
+
 // What environment deletion needs to know about a GitHub environment: its
 // provider, and the identity cleanup targets for it.
 export interface EnvironmentTarget {
@@ -23,6 +28,9 @@ export interface EnvironmentTarget {
   // environment that did not record it.
   region: string;
   cluster: string;
+  // AWS only: an earlier deletion deleted the Radius environment and may
+  // have started removing its AWS access.
+  radiusEnvironmentDeleted?: boolean;
 }
 
 // Null when `value` is not a JSON list of subjects.
@@ -127,7 +135,46 @@ export function createEnvironmentTargetReader(
           []
         : readTrustSubjects(vars[AWS_TRUST_SUBJECTS_VARIABLE]),
       region: vars.AWS_REGION || "",
-      cluster: vars.AWS_EKS_CLUSTER_NAME || ""
+      cluster: vars.AWS_EKS_CLUSTER_NAME || "",
+      radiusEnvironmentDeleted:
+        vars[RADIUS_ENVIRONMENT_DELETED_VARIABLE] === "true"
     };
+  };
+}
+
+export type EnvironmentVariableCommandRunner = (args: string[]) => Promise<{
+  code?: string | number;
+  stdout?: string;
+  stderr?: string;
+}>;
+
+/**
+ * Records on the GitHub environment that its Radius environment is deleted.
+ * A GitHub environment that is gone needs no record, because no deletion can
+ * start for it. Throws on any other refusal, so the deletion stops before any
+ * AWS change.
+ */
+export function createRadiusEnvironmentDeletedRecorder(
+  runGh: EnvironmentVariableCommandRunner
+): (input: {
+  repo: string;
+  environment: string;
+}) => Promise<"recorded" | "environment_missing"> {
+  return async ({ repo, environment }) => {
+    const result = await runGh([
+      "variable",
+      "set",
+      RADIUS_ENVIRONMENT_DELETED_VARIABLE,
+      "--body",
+      "true",
+      "--env",
+      environment,
+      "--repo",
+      repo
+    ]);
+    if (result.code === 0 || result.code === "0") return "recorded";
+    const detail = (result.stderr || result.stdout || "").trim();
+    if (/HTTP 404/.test(detail)) return "environment_missing";
+    throw new Error(detail || "gh variable set failed");
   };
 }
