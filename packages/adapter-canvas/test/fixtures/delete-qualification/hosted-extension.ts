@@ -1,24 +1,15 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { joinSession } from "@github/copilot-sdk/extension";
-import {
-  createApplicationDeleteRecovery,
-  createDeploymentMutationClaims
-} from "@radius-project/adapter-shared";
 import { getGitHubIdentity, redactGhCredentials } from "../../../src/gh.js";
-import {
-  createApplicationDeleteConfirmation,
-  refuseOnNativeApprovalFailure
-} from "../../../src/runtime/application-delete-confirmation.js";
-import { createApplicationDeleteTools } from "../../../src/runtime/application-delete-tools.js";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
+import {
+  createProductionApplicationDelete,
+  createProductionApplicationDeleteRecovery
+} from "../../../src/runtime/production-application-delete.js";
 import { createProductionGitHubAccountContext } from "../../../src/runtime/production-github-account-context.js";
-import { deploymentLookupFor } from "../../../src/server/services/deployment-lookup-wiring.js";
 
 const git = promisify(execFile);
 const workspace = await realpath(
@@ -80,19 +71,11 @@ async function assertWorkspace() {
 await assertWorkspace();
 
 const owner = createEnvironmentExecutionOwner();
-const account = createProductionGitHubAccountContext();
-const recovery = createApplicationDeleteRecovery(
-  createDeploymentMutationClaims(
-    join(
-      process.env.USERPROFILE || homedir(),
-      ".copilot",
-      "radius",
-      "deployment-claims"
-    )
-  )
-);
 let session: Awaited<ReturnType<typeof joinSession>> | undefined;
-const tools = createApplicationDeleteTools({
+const tools = createProductionApplicationDelete({
+  owner,
+  account: createProductionGitHubAccountContext(),
+  recovery: createProductionApplicationDeleteRecovery(),
   async resolveTarget() {
     await assertWorkspace();
     return target;
@@ -107,24 +90,14 @@ const tools = createApplicationDeleteTools({
     }
     return displayLogin;
   },
-  createExecutor: (login) => account.coordinator.createReadOnlyExecutor(login),
-  isShuttingDown: owner.isShuttingDown,
-  onExecutionShutdown: owner.onShutdown,
-  resolveDeploymentWith: (execute, redact) =>
-    deploymentLookupFor(execute, redact).resolveEnvDeployment,
-  confirm: createApplicationDeleteConfirmation({
+  approval: {
     supportsElicitation: () => session?.capabilities.ui?.elicitation === true,
     elicit: (params) => {
       if (!session)
         throw new Error("The qualification session has not joined.");
       return session.ui.elicitation(params);
     }
-  }),
-  awsEnabled: false,
-  now: Date.now,
-  id: randomUUID,
-  recovery,
-  reportError: (error) => console.error(redactGhCredentials(String(error)))
+  }
 });
 
 function context(invocation: { toolCallId: string; signal?: AbortSignal }) {
@@ -192,20 +165,18 @@ session = await joinSession({
         }
         const { deploymentId, runUrl, runAttempt, force } = args;
         return runInvocation(() =>
-          refuseOnNativeApprovalFailure(
-            tools.delete(
-              {
-                ...target,
-                selection: {
-                  deploymentId,
-                  runUrl,
-                  runAttempt,
-                  provider: "azure"
-                },
-                force
+          tools.delete(
+            {
+              ...target,
+              selection: {
+                deploymentId,
+                runUrl,
+                runAttempt,
+                provider: "azure"
               },
-              context(invocation)
-            )
+              force
+            },
+            context(invocation)
           )
         );
       }
