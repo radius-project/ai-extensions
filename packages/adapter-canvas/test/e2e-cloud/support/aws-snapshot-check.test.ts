@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACCOUNT,
   MAIN,
   MAIN_VPC,
   recipeTags
@@ -11,7 +12,10 @@ import {
 } from "../../support/aws/journey-scenario.js";
 import { RDS_SNAPSHOT_NOT_FOUND } from "../../support/aws/recorded-errors.js";
 import { AWS_ENVIRONMENT_NAME_PREFIX } from "./fixture-repository.js";
-import { checkAndDeleteFinalSnapshot } from "./aws-snapshot-check.js";
+import {
+  checkAndDeleteDocDbFinalSnapshot,
+  checkAndDeleteFinalSnapshot
+} from "./aws-snapshot-check.js";
 import { AWS_SNAPSHOT_TAGS_SETTLE_MS } from "./aws-timeout-budget.js";
 
 const ENVIRONMENT = "radtest-aws-run1-main";
@@ -117,7 +121,7 @@ describe("checkAndDeleteFinalSnapshot", () => {
     const result = await check(world);
     expect(result.snapshot).toBeNull();
     expect(result.failures).toEqual([
-      `No final snapshot of ${WHERE} carries the app's tags. Cloud Control takes one when it deletes the instance, and the MySQL recipe copies the app's tags to it. rds-snapshot-second is from it, but has radapp.io/application=${TAGS["radapp.io/application"]}, radapp.io/environment=${otherTags[1]?.Value}, radapp.io/resource=${TAGS["radapp.io/resource"]}.`
+      `No final snapshot of ${WHERE} carries the app's tags. Cloud Control takes one when it deletes the instance, and the RDS recipes copy the app's tags to it. rds-snapshot-second is from it, but has radapp.io/application=${TAGS["radapp.io/application"]}, radapp.io/environment=${otherTags[1]?.Value}, radapp.io/resource=${TAGS["radapp.io/resource"]}.`
     ]);
     addSnapshot(world);
     expect(await check(world)).toEqual({ snapshot: SNAPSHOT, failures: [] });
@@ -148,7 +152,7 @@ describe("checkAndDeleteFinalSnapshot", () => {
 
   it("fails when there is none", async () => {
     expect((await check(createJourneyWorld())).failures).toEqual([
-      `No final snapshot of ${WHERE} carries the app's tags. Cloud Control takes one when it deletes the instance, and the MySQL recipe copies the app's tags to it.`
+      `No final snapshot of ${WHERE} carries the app's tags. Cloud Control takes one when it deletes the instance, and the RDS recipes copy the app's tags to it.`
     ]);
   });
 
@@ -256,5 +260,148 @@ describe("checkAndDeleteFinalSnapshot", () => {
     ).rejects.toThrow(
       "The snapshot check needs the app's radapp.io/environment, radapp.io/resource tag values."
     );
+  });
+});
+
+describe("checkAndDeleteDocDbFinalSnapshot", () => {
+  const CLUSTER = "mongo-run1main";
+  const CLUSTER_SNAPSHOT = `${CLUSTER}-final-20261117-042300`;
+  const DOCDB_SCOPE = {
+    ...SCOPE,
+    accountId: ACCOUNT,
+    securityGroupIds: new Set<string>()
+  };
+  const CLUSTER_WHERE = `DocumentDB cluster ${CLUSTER} in ${MAIN.region}`;
+
+  function addClusterSnapshot(
+    world: JourneyWorld,
+    overrides: Partial<{
+      id: string;
+      clusterId: string;
+      status: string;
+      tags: Array<{ Key: string; Value: string }>;
+    }> = {}
+  ) {
+    world.aws.rds.addClusterSnapshot({
+      id: CLUSTER_SNAPSHOT,
+      region: MAIN.region,
+      clusterId: CLUSTER,
+      vpcId: MAIN_VPC,
+      tags: recipeTags(ENVIRONMENT),
+      ...overrides
+    });
+  }
+
+  function checkCluster(world: JourneyWorld, ports = world.ports) {
+    return checkAndDeleteDocDbFinalSnapshot(ports, {
+      scope: DOCDB_SCOPE,
+      clusterId: CLUSTER,
+      tags: TAGS
+    });
+  }
+
+  function clusterSnapshots(world: JourneyWorld): string[] {
+    return [...world.aws.rds.clusterSnapshots.values()].map((item) => item.id);
+  }
+
+  it("finds the cluster's one tagged final snapshot, deletes it with aws docdb, and confirms it is gone", async () => {
+    const world = createJourneyWorld();
+    world.aws.rds.creatingReads = 2;
+    addClusterSnapshot(world, { status: "creating" });
+    expect(await checkCluster(world)).toEqual({
+      snapshot: CLUSTER_SNAPSHOT,
+      failures: []
+    });
+    expect(clusterSnapshots(world)).toEqual([]);
+    expect(awsWrites(world)).toEqual(["docdb delete-db-cluster-snapshot"]);
+  });
+
+  it("finds none when the snapshot is untagged or another environment's, and deletes nothing", async () => {
+    const untagged = createJourneyWorld();
+    addClusterSnapshot(untagged, { tags: [] });
+    expect((await checkCluster(untagged)).failures).toEqual([
+      `No final snapshot of ${CLUSTER_WHERE} carries the app's tags. Radius takes one when it deletes the cluster, and the MongoDB recipe copies the app's tags to it.`
+    ]);
+
+    const other = createJourneyWorld();
+    const otherTags = recipeTags("radtest-aws-run1-second");
+    addClusterSnapshot(other, { tags: otherTags });
+    addClusterSnapshot(other, {
+      id: "mongo-elsewhere-final-20261117-042300",
+      clusterId: "mongo-elsewhere"
+    });
+    expect((await checkCluster(other)).failures).toEqual([
+      `No final snapshot of ${CLUSTER_WHERE} carries the app's tags. Radius takes one when it deletes the cluster, and the MongoDB recipe copies the app's tags to it. ${CLUSTER_SNAPSHOT} is from it, but has radapp.io/application=${TAGS["radapp.io/application"]}, radapp.io/environment=${otherTags[1]?.Value}, radapp.io/resource=${TAGS["radapp.io/resource"]}.`
+    ]);
+    expect([...awsWrites(untagged), ...awsWrites(other)]).toEqual([]);
+  });
+
+  it("fails a snapshot that is never available, without deleting it", async () => {
+    const world = createJourneyWorld();
+    world.aws.rds.creatingReads = 1_000;
+    addClusterSnapshot(world, { status: "creating" });
+    expect((await checkCluster(world)).failures).toEqual([
+      `Final snapshot ${CLUSTER_SNAPSHOT} of ${CLUSTER_WHERE} was still being created after 20 minutes.`
+    ]);
+    expect(awsWrites(world)).toEqual([]);
+  });
+
+  it("accepts a snapshot something else already deleted, or is deleting", async () => {
+    const gone = createJourneyWorld();
+    addClusterSnapshot(gone);
+    gone.aws.refuseOnce(
+      "docdb delete-db-cluster-snapshot",
+      "DBClusterSnapshotNotFoundFault"
+    );
+    const goneRun = gone.ports.runAws;
+    const removing = {
+      ...gone.ports,
+      runAws: async (args: string[]) => {
+        if (args[1] === "delete-db-cluster-snapshot")
+          gone.aws.rds.clusterSnapshots.clear();
+        return goneRun(args);
+      }
+    };
+    expect(await checkCluster(gone, removing)).toEqual({
+      snapshot: CLUSTER_SNAPSHOT,
+      failures: []
+    });
+
+    const deleting = createJourneyWorld();
+    addClusterSnapshot(deleting);
+    deleting.aws.refuseOnce(
+      "docdb delete-db-cluster-snapshot",
+      "InvalidDBClusterSnapshotStateFault"
+    );
+    const deletingRun = deleting.ports.runAws;
+    const racing = {
+      ...deleting.ports,
+      runAws: async (args: string[]) => {
+        if (args[1] === "delete-db-cluster-snapshot")
+          for (const snapshot of deleting.aws.rds.clusterSnapshots.values())
+            snapshot.status = "deleting";
+        return deletingRun(args);
+      }
+    };
+    expect(await checkCluster(deleting, racing)).toEqual({
+      snapshot: CLUSTER_SNAPSHOT,
+      failures: []
+    });
+    expect(clusterSnapshots(deleting)).toEqual([]);
+  });
+
+  it("fails a refused delete while the snapshot is still available", async () => {
+    const world = createJourneyWorld();
+    addClusterSnapshot(world);
+    world.aws.refuseOnce(
+      "docdb delete-db-cluster-snapshot",
+      "InvalidDBClusterSnapshotStateFault"
+    );
+    expect((await checkCluster(world)).failures[0]).toMatch(
+      new RegExp(
+        `^Deleting final snapshot ${CLUSTER_SNAPSHOT} of ${CLUSTER_WHERE} failed: .*\\(InvalidDBClusterSnapshotStateFault\\)`
+      )
+    );
+    expect(clusterSnapshots(world)).toEqual([CLUSTER_SNAPSHOT]);
   });
 });

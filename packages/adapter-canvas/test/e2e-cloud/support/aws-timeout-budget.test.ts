@@ -1,32 +1,64 @@
 import { describe, expect, it } from "vitest";
+import { PROBE_POOL_CAPS } from "./aws-connection-probe.js";
+import { AWS_JOURNEY_PROFILES } from "./aws-journey-profile.js";
 import {
   AWS_APP_DELETE_TIMEOUT_MS,
+  AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
   AWS_CONNECTION_CHECK_SERVICES,
   AWS_HOOK_TIMEOUT_MS,
+  AWS_IAM_PROBE_RUN_TIMEOUT_MS,
   AWS_NODE_GROUP_START_TIMEOUT_MS,
   AWS_PROBE_CONNECT_TIMEOUT_SECONDS,
   AWS_PROBE_RUN_TIMEOUT_MS,
   AWS_PROBE_START_TIMEOUT_MS,
-  AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS,
+  AWS_RECIPE_APP_DELETE_TIMEOUT_MS,
+  AWS_RECIPE_STAGE_TIMEOUTS_MS,
+  AWS_RETRIED_APP_DELETE_TIMEOUT_MS,
+  AWS_S3_CASE_TIMEOUTS_MS,
   AWS_SETTLE_MS,
   AWS_STAGE_TIMEOUTS_MS,
-  AWS_SUITE_TIMEOUT_MS,
-  AWS_TEARDOWN_RUN_WAIT_MS
+  AWS_TEARDOWN_RUN_WAIT_MS,
+  awsAppDeleteTimeoutMs,
+  awsSerialTestTimeoutBudgetMs,
+  awsStageTimeouts,
+  awsSuiteTimeoutMs
 } from "./aws-timeout-budget.js";
 import { CLOUD_INSTALLATION_TOKEN_LIFETIME_MS } from "./cloud-timeout-budget.js";
 
+const MINUTE_MS = 60_000;
+
 describe("AWS Cloud E2E time budget", () => {
-  it("has a limit for the nine stages and the token check, and they fit the AWS suite with its teardown", () => {
-    expect(Object.keys(AWS_STAGE_TIMEOUTS_MS)).toHaveLength(10);
-    expect(AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS).toBe(
-      Object.values(AWS_STAGE_TIMEOUTS_MS).reduce((sum, item) => sum + item, 0)
-    );
-    expect(AWS_SUITE_TIMEOUT_MS).toBe(
-      AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS + AWS_HOOK_TIMEOUT_MS
-    );
-    // The design's AWS share of the 360-minute job on the harness.
-    expect(AWS_SUITE_TIMEOUT_MS).toBeLessThanOrEqual(180 * 60_000);
+  it("selects each profile's stage limits", () => {
+    expect(awsStageTimeouts("baseline")).toBe(AWS_STAGE_TIMEOUTS_MS);
+    expect(awsStageTimeouts("recipes")).toBe(AWS_RECIPE_STAGE_TIMEOUTS_MS);
+    expect(awsStageTimeouts("s3-case")).toBe(AWS_S3_CASE_TIMEOUTS_MS);
   });
+
+  it("has the same stages with and without the recipe stage, and adds the blocked delete only for the S3 case", () => {
+    const stages = Object.keys(AWS_STAGE_TIMEOUTS_MS);
+    expect(stages).toHaveLength(10);
+    expect(Object.keys(AWS_RECIPE_STAGE_TIMEOUTS_MS)).toEqual(stages);
+    expect(Object.keys(AWS_S3_CASE_TIMEOUTS_MS)).toEqual([
+      ...stages.slice(0, stages.indexOf("deleteApplication")),
+      "deleteBlockedByBucket",
+      ...stages.slice(stages.indexOf("deleteApplication"))
+    ]);
+  });
+
+  it.each(AWS_JOURNEY_PROFILES)(
+    "sums the %s stages and the teardown into the suite, within the design's AWS share",
+    (profile) => {
+      const stages = Object.values(awsStageTimeouts(profile));
+      expect(awsSerialTestTimeoutBudgetMs(profile)).toBe(
+        stages.reduce((sum, item) => sum + item, 0)
+      );
+      expect(awsSuiteTimeoutMs(profile)).toBe(
+        awsSerialTestTimeoutBudgetMs(profile) + AWS_HOOK_TIMEOUT_MS
+      );
+      // The design's AWS share of the 360-minute job on the harness.
+      expect(awsSuiteTimeoutMs(profile)).toBeLessThanOrEqual(200 * MINUTE_MS);
+    }
+  );
 
   it("lets teardown wait out a whole app delete and still release inside its hook", () => {
     // An app delete took 12.2 minutes at most.
@@ -36,31 +68,92 @@ describe("AWS Cloud E2E time budget", () => {
     );
   });
 
-  it("keeps each stage inside one GitHub App token's lifetime", () => {
-    for (const limit of Object.values(AWS_STAGE_TIMEOUTS_MS))
-      expect(limit).toBeLessThanOrEqual(CLOUD_INSTALLATION_TOKEN_LIFETIME_MS);
-  });
+  it.each(AWS_JOURNEY_PROFILES)(
+    "keeps each %s stage inside one GitHub App token's lifetime",
+    (profile) => {
+      for (const limit of Object.values(awsStageTimeouts(profile)))
+        expect(limit).toBeLessThanOrEqual(CLOUD_INSTALLATION_TOKEN_LIFETIME_MS);
+    }
+  );
 
-  it("fits the app delete workflow and the snapshot checks in the app delete stage", () => {
-    expect(AWS_APP_DELETE_TIMEOUT_MS).toBeLessThan(
-      AWS_STAGE_TIMEOUTS_MS.deleteApplication
+  it.each([
+    ["baseline", AWS_APP_DELETE_TIMEOUT_MS, AWS_STAGE_TIMEOUTS_MS],
+    ["recipes", AWS_RECIPE_APP_DELETE_TIMEOUT_MS, AWS_RECIPE_STAGE_TIMEOUTS_MS],
+    ["s3-case", AWS_RETRIED_APP_DELETE_TIMEOUT_MS, AWS_S3_CASE_TIMEOUTS_MS]
+  ] as const)(
+    "fits the %s app delete workflow and the snapshot checks in the app delete stage",
+    (profile, workflow, stages) => {
+      expect(awsAppDeleteTimeoutMs(profile)).toBe(workflow);
+      expect(workflow).toBeLessThan(stages.deleteApplication);
+    }
+  );
+
+  it("waits out OpenSearch's 16-minute delete and the workflow's start in the recipe stage's app delete", () => {
+    expect(AWS_RECIPE_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
+      20 * MINUTE_MS
     );
   });
 
-  it("fits the node group start and the preflight's settle wait in the preflight stage", () => {
-    expect(AWS_NODE_GROUP_START_TIMEOUT_MS + AWS_SETTLE_MS).toBeLessThan(
-      AWS_STAGE_TIMEOUTS_MS.preflight
+  it("lets the S3 case's blocked delete outlast Radius's retries and still check and empty the bucket", () => {
+    // 21 attempts took 41 minutes, and the workflow needs about 4 to start
+    // and save its state.
+    expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
+      45 * MINUTE_MS
+    );
+    expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeLessThan(
+      AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket
     );
   });
 
-  it("fits a default and an isolated probe for each service in the connection check", () => {
+  it.each(AWS_JOURNEY_PROFILES)(
+    "fits the node group start and the preflight's settle wait in the %s preflight stage",
+    (profile) => {
+      expect(AWS_NODE_GROUP_START_TIMEOUT_MS + AWS_SETTLE_MS).toBeLessThan(
+        awsStageTimeouts(profile).preflight
+      );
+    }
+  );
+
+  // The longest a pool's probes can take. A Job starts as soon as one of the
+  // pool's slots is free, so the i-th Job starts within floor(i / cap) of the
+  // longest Job's time, and the last one ends within ceil(n / cap) of it.
+  function poolMs(jobsMs: readonly number[], cap: number): number {
+    return jobsMs.length === 0 ?
+        0
+      : Math.ceil(jobsMs.length / cap) * Math.max(...jobsMs);
+  }
+  const TCP_PROBE_MS = AWS_PROBE_START_TIMEOUT_MS + AWS_PROBE_RUN_TIMEOUT_MS;
+  const AWS_PROBE_MS =
+    AWS_PROBE_START_TIMEOUT_MS + AWS_IAM_PROBE_RUN_TIMEOUT_MS;
+
+  it("gives each probe's connect less than its run time", () => {
     expect(AWS_PROBE_CONNECT_TIMEOUT_SECONDS * 1000).toBeLessThan(
       AWS_PROBE_RUN_TIMEOUT_MS
     );
-    expect(
-      AWS_CONNECTION_CHECK_SERVICES *
-        2 *
-        (AWS_PROBE_START_TIMEOUT_MS + AWS_PROBE_RUN_TIMEOUT_MS)
-    ).toBeLessThanOrEqual(AWS_STAGE_TIMEOUTS_MS.connectionCheck);
   });
+
+  it.each([
+    // The baseline's two MySQL databases, without the app role probes.
+    ["baseline", AWS_CONNECTION_CHECK_SERVICES, 0],
+    // MySQL x2, PostgreSQL, SQL Server, Redis, MongoDB, RabbitMQ, and Search,
+    // plus the app role and deny-all Jobs on the default pool.
+    ["recipes", 8, 2],
+    ["s3-case", 8, 2]
+  ] as const)(
+    "fits the %s connection check's waves of probes, at most the cap on each pool",
+    (profile, services, awsJobs) => {
+      const tcp = Array.from({ length: services }, () => TCP_PROBE_MS);
+      const longest = Math.max(
+        poolMs(
+          [...tcp, ...Array.from({ length: awsJobs }, () => AWS_PROBE_MS)],
+          PROBE_POOL_CAPS.default
+        ),
+        poolMs(tcp, PROBE_POOL_CAPS.isolated)
+      );
+      // A minute is left for the deletes and the reads around the probes.
+      expect(longest + MINUTE_MS).toBeLessThanOrEqual(
+        awsStageTimeouts(profile).connectionCheck
+      );
+    }
+  );
 });

@@ -178,6 +178,7 @@ import {
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
   fixtureProjectName,
   isFixtureRepositoryProvisioned,
+  otherFixtureBaselines,
   resolveFixtureClusterTarget,
   resolveFixtureLocation
 } from "./support/fixture-repository.js";
@@ -585,7 +586,10 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       githubRunId: process.env.GITHUB_RUN_ID,
       repository: cloudRun.fixture.repository,
       baselineSha: cloudRun.fixture.baselineSha,
-      otherBaselineShas: [cloudRun.fixture.awsBaselineSha],
+      otherBaselineShas: otherFixtureBaselines(
+        cloudRun.fixture,
+        cloudRun.fixture.baselineSha
+      ),
       ports
     });
     fixture.registerNamespaceCleanupTarget(

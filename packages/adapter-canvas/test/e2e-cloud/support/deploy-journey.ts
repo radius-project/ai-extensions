@@ -486,30 +486,97 @@ export function classifyDeploymentDeletion(
   return { state: "deleting", status: presence.status };
 }
 
+/**
+ * A `delete-failed` row stays from an earlier delete until GitHub records
+ * the run of this one, so with `runId`, only a failure of that run settles
+ * the wait. Any other is still deleting.
+ */
+export function classifyDeleteRunDeletion(
+  deletion: DeploymentDeletion,
+  runId: string | undefined
+): DeploymentDeletion {
+  if (deletion.state !== "failed" || runId === undefined) return deletion;
+  return /\/actions\/runs\/(\d+)(?:\/|$)/.exec(deletion.runUrl)?.[1] === runId ?
+      deletion
+    : {
+        state: "deleting",
+        status: `${deletion.status} (from an earlier run, not ${runId})`
+      };
+}
+
 export function isDeploymentDeletionSettled(
   deletion: DeploymentDeletion
 ): boolean {
   return deletion.state !== "deleting";
 }
 
-/** Fails a settled wait with the status and run that explain it. */
-export function requireDeploymentDeleted(
+/**
+ * Fails a settled wait that didn't end the way the caller expects, with the
+ * status and run that explain it: the row gone, or a `delete-failed` row.
+ */
+export function requireDeploymentDeletion(
   deletion: DeploymentDeletion | undefined,
+  expected: "deleted" | "failed",
   application: string,
   environment: string
 ): void {
   const subject = `The delete of deployment "${application}" in environment "${environment}"`;
   if (!deletion)
     throw new Error(`${subject} was never observed in the deployment listing.`);
-  if (deletion.state === "deleted") return;
+  if (deletion.state === expected) return;
   if (deletion.state === "failed")
     throw new Error(
       `${subject} failed: the deployment listing reports status "${deletion.status}". ` +
         `Workflow run: ${deletion.runUrl || "<the listing reported no run URL>"}`
     );
+  if (deletion.state === "deleted")
+    throw new Error(
+      `${subject} succeeded, but it was expected to fail and leave a "${DELETE_FAILED_STATUS}" row.`
+    );
   throw new Error(
     `${subject} had not settled: the deployment listing still reports status "${deletion.status || "<empty>"}".`
   );
+}
+
+/** What the page did around one delete that would mean it was forced. */
+export interface DeleteForceEvidence {
+  // The canvas asked whether to force the delete instead of confirming it.
+  readonly forcePromptShown: boolean;
+  // The bodies of the POSTs to /api/delete-deployment.
+  readonly requestBodies: readonly unknown[];
+  // How often the page read a forced delete's result.
+  readonly forcedResultReads: number;
+}
+
+/**
+ * Throws when a delete was forced or about to be. The journey never forces
+ * a delete: a forced delete drops Radius's records of resources that may
+ * still exist, and the cleanup workflow removes what an ordinary delete
+ * left.
+ */
+export function refuseForcedDelete(
+  evidence: DeleteForceEvidence,
+  application: string,
+  environment: string
+): void {
+  const subject = `the delete of deployment "${application}" in environment "${environment}"`;
+  const problems = [
+    ...(evidence.forcePromptShown ?
+      [
+        `The canvas offered to force ${subject} instead of confirming an ordinary delete.`
+      ]
+    : []),
+    ...(evidence.requestBodies.some((body) => asRecord(body)?.force === true) ?
+      [`The canvas sent ${subject} as a forced delete.`]
+    : []),
+    ...(evidence.forcedResultReads > 0 ?
+      [`The canvas read a forced delete's result for ${subject}.`]
+    : [])
+  ];
+  if (problems.length > 0)
+    throw new Error(
+      `${problems.join(" ")} The journey never forces a delete; the Cloud E2E cleanup workflow removes what is left.`
+    );
 }
 
 // The canvas caches the listing for 15 seconds and drops the cache when a
@@ -570,19 +637,24 @@ export async function waitForDeploymentDeletion(
     readonly environment: string;
     readonly timeoutMs: number;
     readonly intervalMs?: number;
+    // The delete's workflow run, when the row may show an earlier failure.
+    readonly runId?: string;
   }
 ): Promise<DeploymentDeletion> {
   const intervalMs = input.intervalMs ?? DELETION_POLL_INTERVAL_MS;
   const deadline = port.now() + input.timeoutMs;
   const read = async (fresh: boolean) =>
-    classifyDeploymentDeletion(
-      classifyDeploymentPresence(
-        readDeploymentRows(
-          await port.readListing(fresh, Math.max(1, deadline - port.now()))
-        ),
-        input.application,
-        input.environment
-      )
+    classifyDeleteRunDeletion(
+      classifyDeploymentDeletion(
+        classifyDeploymentPresence(
+          readDeploymentRows(
+            await port.readListing(fresh, Math.max(1, deadline - port.now()))
+          ),
+          input.application,
+          input.environment
+        )
+      ),
+      input.runId
     );
   let last: DeploymentDeletion | undefined;
   for (;;) {

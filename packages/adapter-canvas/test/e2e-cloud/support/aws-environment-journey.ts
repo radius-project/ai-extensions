@@ -17,6 +17,10 @@ import {
   type AwsCleanupConfig,
   type AwsRdsScope
 } from "./aws-cloud-cleanup.js";
+import {
+  selectDocDbClusters,
+  type AwsRecipeScope
+} from "./aws-recipe-services.js";
 import type { AwsLiveEnvironment } from "./aws-footprint.js";
 import {
   asRecord,
@@ -33,7 +37,7 @@ import {
 
 // What the AWS Cloud E2E spec reads and decides that the support modules of
 // each check don't already cover: its configuration, an environment's GitHub
-// variables, and the recipe's database.
+// variables, and the recipes' databases.
 
 /**
  * The workflows an AWS environment's lifecycle needs on the default branch:
@@ -190,7 +194,7 @@ export interface RecipeDatabase {
 }
 
 /**
- * The available DB instances the MySQL recipe made for `environment`, one per
+ * The available DB instances the RDS recipes made for `environment`, one per
  * Radius resource in `resources`, in that order, with their endpoints and
  * tags. Throws unless each resource has exactly one available instance and
  * no other instance belongs to the environment.
@@ -216,25 +220,17 @@ export async function readRecipeDatabases(
       .map(asRecord)
       .map((item) => [text(item?.DBInstanceIdentifier), item] as const)
   );
-  const tagsOf = (id: string) => {
-    const tags: Record<string, string> = {};
-    for (const tag of list(raw.get(id)?.TagList).map(asRecord))
-      tags[text(tag?.Key)] = text(tag?.Value);
-    return tags;
-  };
-  // The recipe tags each instance with its Radius resource's ID, which ends
-  // with the resource's name.
-  const resourceOf = (id: string) =>
-    (tagsOf(id)["radapp.io/resource"] ?? "").split("/").at(-1) ?? "";
+  const tagsOf = (id: string) => tagRecord(raw.get(id)?.TagList);
+  const resourceOf = (id: string) => resourceName(tagsOf(id));
   if (ours.length !== resources.length)
     throw new Error(
-      `Expected ${resources.length} MySQL recipe DB instances ${where}, one each for ${resources.join(" and ")}, found ${ours.length}${ours.length > 0 ? `: ${ours.map((item) => item.id).join(", ")}` : ""}.`
+      `Expected ${resources.length} RDS recipe DB instances ${where}, one each for ${resources.join(", ")}, found ${ours.length}${ours.length > 0 ? `: ${ours.map((item) => item.id).join(", ")}` : ""}.`
     );
   return resources.map((resource) => {
     const matches = ours.filter((item) => resourceOf(item.id) === resource);
     if (matches.length !== 1)
       throw new Error(
-        `Expected one MySQL recipe DB instance ${where} for ${resource}, found ${matches.length}.`
+        `Expected one RDS recipe DB instance ${where} for ${resource}, found ${matches.length}.`
       );
     const [instance] = matches;
     if (instance.status !== "available")
@@ -250,4 +246,77 @@ export async function readRecipeDatabases(
       );
     return { resource, id: instance.id, host, port, tags: tagsOf(instance.id) };
   });
+}
+
+// The recipes tag each AWS resource with its Radius resource's ID, which ends
+// with the resource's name.
+function resourceName(tags: Readonly<Record<string, string>>): string {
+  return (tags["radapp.io/resource"] ?? "").split("/").at(-1) ?? "";
+}
+
+function tagRecord(value: unknown): Record<string, string> {
+  const tags: Record<string, string> = {};
+  for (const tag of list(value).map(asRecord))
+    tags[text(tag?.Key)] = text(tag?.Value);
+  return tags;
+}
+
+export interface RecipeDocDbCluster {
+  readonly id: string;
+  readonly tags: Readonly<Record<string, string>>;
+}
+
+/**
+ * The available DocumentDB cluster the MongoDB recipe made for `resource` in
+ * `environment`, with its tags. Throws unless the environment has exactly
+ * one recipe cluster and it is that resource's.
+ */
+export async function readRecipeDocDbCluster(
+  ports: Pick<AwsJourneyPorts, "runAws">,
+  scope: AwsRecipeScope,
+  environment: string,
+  resource: string
+): Promise<RecipeDocDbCluster> {
+  const region = ["--region", scope.region];
+  const groups = await readAws(ports, [
+    "rds",
+    "describe-db-subnet-groups",
+    ...region
+  ]);
+  const payload = await readAws(ports, [
+    "rds",
+    "describe-db-clusters",
+    ...region,
+    "--filters",
+    "Name=engine,Values=docdb"
+  ]);
+  const ours = selectDocDbClusters(
+    payload,
+    scope,
+    new Map(
+      list(asRecord(groups)?.DBSubnetGroups)
+        .map(asRecord)
+        .map((item) => [text(item?.DBSubnetGroupName), text(item?.VpcId)])
+    )
+  ).filter((item) => item.environment === environment.toLowerCase());
+  const where = `in ${scope.region} for environment ${environment}`;
+  const [cluster, ...extra] = ours;
+  if (!cluster || extra.length > 0)
+    throw new Error(
+      `Expected one MongoDB recipe DocumentDB cluster ${where}, for ${resource}, found ${ours.length}${ours.length > 0 ? `: ${ours.map((item) => item.id).join(", ")}` : ""}.`
+    );
+  const tags = tagRecord(
+    list(asRecord(payload)?.DBClusters)
+      .map(asRecord)
+      .find((item) => text(item?.DBClusterIdentifier) === cluster.id)?.TagList
+  );
+  if (resourceName(tags) !== resource)
+    throw new Error(
+      `DocumentDB cluster ${cluster.id} ${where} belongs to ${resourceName(tags) || "no Radius resource"}, not ${resource}.`
+    );
+  if (cluster.status !== "available")
+    throw new Error(
+      `DocumentDB cluster ${cluster.id} for ${resource} ${where} is ${cluster.status}, not available.`
+    );
+  return { id: cluster.id, tags };
 }
