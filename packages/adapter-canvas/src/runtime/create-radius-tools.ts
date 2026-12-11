@@ -62,6 +62,7 @@ export function createRadiusTools(
   const deployment = createDeploymentTools({
     runtime: deps.deployment,
     readModel: deps.readDeploymentModel,
+    readModelOnGitHub: deps.readDeploymentModelOnGitHub,
     workspace: async () => {
       const context = await deps.workspace.detectWorkspaceContext(
         deps.session.get()

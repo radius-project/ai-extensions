@@ -329,9 +329,9 @@ describe("deployment HTTP request adapter", () => {
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
     });
 
-    it("fails closed when the record cannot be read", async () => {
+    it("fails closed when the record of a GitHub model cannot be read", async () => {
       const h = harness();
-      const model = files({ stage: "model" });
+      const model = files({ stage: "model" }, false);
       h.dependencies.readModelForSelection.mockImplementation(
         async (entry, repo, branch, path) =>
           path === ".radius/app.bicep" ?
@@ -344,6 +344,27 @@ describe("deployment HTTP request adapter", () => {
       });
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
       expectNoDeployment(h);
+    });
+
+    it("reads a worktree model's record from the worktree only", async () => {
+      const h = harness();
+      const local = files({});
+      h.dependencies.readModelForSelection.mockImplementation(
+        async (entry, repo, branch, path, options) =>
+          path === ".radius/app.bicep" ? local(entry, repo, branch, path)
+          : options?.workspaceOnly ? { status: "missing" }
+          : { status: "unavailable", error: "GitHub unavailable" }
+      );
+      expect(await deploy(h)).toMatchObject({ status: 200 });
+      expect(h.dependencies.readModelForSelection).toHaveBeenCalledWith(
+        expect.anything(),
+        "acme/widgets",
+        "feature",
+        ".radius/app.origin.json",
+        { workspaceOnly: true }
+      );
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      h.finished.resolve();
     });
 
     it("refuses a ready worktree model while GitHub has an earlier model", async () => {

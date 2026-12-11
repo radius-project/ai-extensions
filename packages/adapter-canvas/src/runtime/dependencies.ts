@@ -348,6 +348,7 @@ export interface RadiusExtensionDependencies {
   rad: RadDependencies;
   deployment: DeploymentRuntime;
   readDeploymentModel: DeploymentToolsPorts["readModel"];
+  readDeploymentModelOnGitHub: DeploymentToolsPorts["readModelOnGitHub"];
   sourceRefs: SourceRefsDependencies;
   publishTargets: PublishTargetsDependencies;
   hostCallbacks: HostCallbackDependencies;

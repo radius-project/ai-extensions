@@ -368,6 +368,9 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       content: "fixture managed model",
       fromWorkspace: true
     })),
+    readDeploymentModelOnGitHub: vi.fn(async () => ({
+      status: "missing" as const
+    })),
     environment: {
       start: vi.fn(async () => {
         throw new Error("Environment setup was not scripted.");

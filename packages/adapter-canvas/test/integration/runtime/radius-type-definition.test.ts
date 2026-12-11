@@ -2347,6 +2347,147 @@ describe("command boundary", () => {
     );
   });
 
+  it("prints each schema shape and Recipe state in a type card", () => {
+    const object = (properties: object) => ({ type: "object", properties });
+    let deep: object = object({ leaf: { type: "string" } });
+    for (const name of ["l6", "l5", "l4", "l3", "l2"])
+      deep = object({ [name]: deep });
+    const available = { status: "available", source: "src", format: "bicep" };
+    const card = (type: string, recipe: object, schema: object = {}) => ({
+      type,
+      apiVersion: "v1",
+      schema,
+      recipe
+    });
+    const cards: string = resolver.formatTypeCards(
+      {
+        resources: [
+          card(
+            "Radius.Test/shapes",
+            { status: "notFound", message: "No Recipe." },
+            object({
+              properties: object({
+                note: { type: "string", description: `${"x".repeat(210)}.` },
+                anything: true,
+                untyped: { description: "No type." },
+                mode: { const: "fixed" },
+                either: { oneOf: [{ type: "string" }, { type: "integer" }] },
+                tags: {
+                  type: "array",
+                  items: object({ key: { type: "string" } })
+                },
+                route: {
+                  type: "object",
+                  discriminator: "kind",
+                  variants: {
+                    http: object({ port: { type: "integer" } }),
+                    tcp: { type: "object" }
+                  }
+                },
+                store: {
+                  ...object({ kind: { type: "string" } }),
+                  required: ["kind"],
+                  discriminator: "kind",
+                  variants: {
+                    disk: object({
+                      kind: { type: "string" },
+                      size: { type: "integer" }
+                    })
+                  }
+                },
+                deep
+              })
+            })
+          ),
+          card("Radius.Test/failed", {
+            status: "available",
+            recipePack: "p",
+            implementation: { status: "unavailable", message: "HTTP 404" }
+          }),
+          card("Radius.Test/unknown", {
+            status: "available",
+            implementation: { status: "unavailable" }
+          }),
+          card("Radius.Test/noTemplate", {
+            status: "available",
+            implementation: { ...available, template: "not an object" }
+          }),
+          card("Radius.Test/empty", {
+            status: "available",
+            implementation: {
+              ...available,
+              template: {
+                parameters: {},
+                outputs: { result: { value: { values: {} } } }
+              }
+            }
+          }),
+          card("Radius.Test/noParameters", {
+            status: "available",
+            implementation: { ...available, template: { outputs: {} } }
+          })
+        ],
+        notFound: []
+      },
+      "/tmp/radius-types-test/types.json"
+    );
+
+    expect(cards).toBe(
+      [
+        "Radius.Test/shapes@v1",
+        "  properties: object",
+        `    note: string - ${"x".repeat(197)}...`,
+        "    anything: unknown",
+        "    untyped: unknown - No type.",
+        "    mode: 'fixed'",
+        "    either: string | integer",
+        "    tags: object[]",
+        "      key: string",
+        "    route: object, by kind: 'http' | 'tcp'",
+        "      when kind is 'http':",
+        "        port: integer",
+        "      when kind is 'tcp':",
+        "    store: object, by kind: 'disk'",
+        "      kind: string (required)",
+        "      when kind is 'disk':",
+        "        size: integer",
+        "    deep: object",
+        "      l2: object",
+        "        l3: object",
+        "          l4: object",
+        "            l5: object",
+        "              l6: object",
+        "                ... (deeper properties are in the saved JSON)",
+        "  Recipe: notFound - No Recipe.",
+        "",
+        "Radius.Test/failed@v1",
+        "  Recipe: available in the p pack",
+        "  implementation: unavailable - HTTP 404",
+        "",
+        "Radius.Test/unknown@v1",
+        "  Recipe: available",
+        "  implementation: unavailable",
+        "",
+        "Radius.Test/noTemplate@v1",
+        "  Recipe: available",
+        "  implementation: src (bicep)",
+        "",
+        "Radius.Test/empty@v1",
+        "  Recipe: available",
+        "  implementation: src (bicep)",
+        "    parameters: none",
+        "    values: none",
+        "",
+        "Radius.Test/noParameters@v1",
+        "  Recipe: available",
+        "  implementation: src (bicep)",
+        "",
+        `${SAVED_LINE}/tmp/radius-types-test/types.json`,
+        ""
+      ].join("\n")
+    );
+  });
+
   it("starts a run from the published model files with --begin", async () => {
     const radiusDir = path.join(temporaryDirectory(), ".radius");
     fs.mkdirSync(radiusDir);

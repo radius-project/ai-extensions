@@ -6,19 +6,15 @@ import type {
   DeploymentState,
   DeploymentStartInput
 } from "@radius-project/core";
-import {
-  APP_ORIGIN_REPO_PATH,
-  STAGE_MODEL_PATH,
-  deployStages,
-  parseAppOrigin
-} from "@radius-project/core/modeling";
 import type { CanvasState } from "../../shared.js";
 import { assertDeployDependencies } from "./deploy-service-dependencies.js";
 import type { PlannedGraphRecoveryService } from "./deploy-planned-graph.js";
-import type { DeployModelSource } from "./deploy-model-source.js";
-import { hashAppBicep } from "../../app-bicep-hash.js";
 import {
-  preparationSkills,
+  checkDeployModel,
+  type DeployModelSource
+} from "./deploy-model-source.js";
+import {
+  preparationNeeds,
   type DeploymentPreparation
 } from "../../deploy-tools.js";
 
@@ -33,14 +29,16 @@ export interface DeployRequestDependencies {
     entry: DeployRequestInstanceEntry,
     repo: string,
     branch: string,
-    appFile: string
+    appFile: string,
+    options?: { workspaceOnly?: boolean }
   ): Promise<DeployModelSource>;
   // The same read from GitHub only, which is what the workflow deploys.
   readModelOnGitHub(
     entry: DeployRequestInstanceEntry,
     repo: string,
     branch: string,
-    appFile: string
+    appFile: string,
+    options?: { workspaceOnly?: boolean }
   ): Promise<DeployModelSource>;
   readInstanceEntry(instanceId: string): DeployRequestInstanceEntry | undefined;
   readDeploymentDefaults(
@@ -75,25 +73,6 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-// The stages that a stage model still needs before it deploys to `provider`,
-// and whether its record names a stage and still describes the model.
-async function modelStages(
-  model: string,
-  provider: string,
-  read: (path: string) => Promise<DeployModelSource>
-) {
-  const record = await read(APP_ORIGIN_REPO_PATH);
-  if (record.status === "unavailable") throw new Error(record.error);
-  const origin = record.status === "available" ? record.content : null;
-  const parsed = parseAppOrigin(origin);
-  return {
-    staged:
-      parsed?.stage !== undefined &&
-      parsed.appBicepHash === hashAppBicep(model),
-    stages: deployStages({ model, origin }, provider, hashAppBicep)
-  };
-}
-
 /** HTTP parsing and view subscription only; the shared runtime admits work. */
 export function createDeployRequestService(
   dependencies: DeployRequestDependencies
@@ -121,8 +100,8 @@ export function createDeployRequestService(
     fromWorkspace: boolean,
     current: () => boolean
   ): Promise<string> => {
-    const { repo, branch, provider } = preparation.target;
-    const needs = `The application model needs ${preparationSkills(preparation)} for ${provider} before it can deploy. Nothing was deployed.`;
+    const { repo, branch } = preparation.target;
+    const needs = preparationNeeds(preparation);
     const next = "commit and push .radius/, then click Deploy again.";
     if (!fromWorkspace)
       return `${needs} Open a Copilot session on branch \`${branch}\` of ${repo}, run them, ${next}`;
@@ -225,55 +204,38 @@ export function createDeployRequestService(
                 resolve: async (target) => {
                   const reader =
                     (read: DeployRequestDependencies["readModelOnGitHub"]) =>
-                    (path: string) =>
+                    (
+                      path: string,
+                      ...options: [{ workspaceOnly?: boolean }?]
+                    ) =>
                       read(
                         { state: selectionState },
                         target.repo,
                         target.branch,
-                        path
+                        path,
+                        ...options
                       );
-                  const fromSelection = reader(
-                    dependencies.readModelForSelection
-                  );
-                  const selected = await fromSelection(STAGE_MODEL_PATH);
-                  if (selected.status === "unavailable")
-                    throw new Error(selected.error);
-                  if (selected.status !== "available" || !selected.content)
-                    return "app.bicep";
-                  const { staged, stages } = await modelStages(
-                    selected.content,
+                  const check = await checkDeployModel(
                     target.provider,
-                    fromSelection
+                    reader(dependencies.readModelForSelection),
+                    reader(dependencies.readModelOnGitHub)
                   );
-                  if (stages.length > 0) {
-                    const preparation = { target, stages };
+                  if (check.kind === "stages") {
+                    const preparation = { target, stages: check.stages };
                     refusal = () =>
                       prepare(
                         preparation,
-                        selected.fromWorkspace,
+                        check.fromWorkspace,
                         selectionCurrent
                       );
                     throw new Error("The model needs more modeling stages.");
                   }
-                  // The workflow deploys GitHub, so a ready worktree model is
-                  // not enough until GitHub has the same model.
-                  if (selected.fromWorkspace && staged) {
-                    const published = await reader(
-                      dependencies.readModelOnGitHub
-                    )(STAGE_MODEL_PATH);
-                    if (published.status === "unavailable")
-                      throw new Error(published.error);
-                    if (
-                      published.status !== "available" ||
-                      hashAppBicep(published.content) !==
-                        hashAppBicep(selected.content)
-                    ) {
-                      refusal = async () =>
-                        `The model in this workspace is ready, but branch \`${target.branch}\` on GitHub does not have it yet. Commit and push .radius/, then click Deploy again. Nothing was deployed.`;
-                      throw new Error("The ready model is not on GitHub.");
-                    }
+                  if (check.kind === "not-on-github") {
+                    refusal = async () =>
+                      `The model in this workspace is ready, but branch \`${target.branch}\` on GitHub does not have it yet. Commit and push .radius/, then click Deploy again. Nothing was deployed.`;
+                    throw new Error("The ready model is not on GitHub.");
                   }
-                  return STAGE_MODEL_PATH;
+                  return check.path;
                 },
                 isCurrent: selectionCurrent
               }

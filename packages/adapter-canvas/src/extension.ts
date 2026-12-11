@@ -150,12 +150,18 @@ const deploymentRuntime = createProductionDeploymentRuntime({
   reserveMutation: reserveDeploymentMutation
 });
 const graphSources = createGraphSourceBindings(graphSourceOptions(cliExec));
+const readDeploymentModelFile = createDeploymentRepository({
+  execute: cliExec,
+  redactDiagnostic: redactGhCredentials
+}).readFileResult;
 const readDeploymentModel = createDeployModelSource({
   readWorkspace: fetchWorkspaceFile,
-  readRepository: createDeploymentRepository({
-    execute: cliExec,
-    redactDiagnostic: redactGhCredentials
-  }).readFileResult,
+  readRepository: readDeploymentModelFile,
+  redactDiagnostic: redactGhCredentials
+});
+const readDeploymentModelOnGitHub = createDeployModelSource({
+  readWorkspace: async () => null,
+  readRepository: readDeploymentModelFile,
   redactDiagnostic: redactGhCredentials
 });
 deploymentRuntime.subscribeDispatch(invalidateDeployListCache);
@@ -213,6 +219,7 @@ const dependencies: RadiusExtensionDependencies = {
   session: sessionHolder,
   deployment: deploymentRuntime,
   readDeploymentModel,
+  readDeploymentModelOnGitHub,
   executionOwner,
   environment: createEnvironmentTools({
     ...environment,

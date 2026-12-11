@@ -1756,17 +1756,23 @@ export class CanvasHarness {
     this.originalEnv = input.originalEnv;
     this.originalFetch = input.originalFetch;
     this.serverModule = input.serverModule;
+    const readRepository = createDeploymentRepository({
+      execute: input.ghModule.cliExec,
+      redactDiagnostic: input.ghModule.redactGhCredentials
+    }).readFileResult;
     const readModel = createDeployModelSource({
       readWorkspace: fetchWorkspaceFile,
-      readRepository: createDeploymentRepository({
-        execute: input.ghModule.cliExec,
-        redactDiagnostic: input.ghModule.redactGhCredentials
-      }).readFileResult,
+      readRepository,
       redactDiagnostic: input.ghModule.redactGhCredentials
     });
     this.deploymentTools = createDeploymentTools({
       runtime: input.serverModule.deploymentRuntime,
       readModel,
+      readModelOnGitHub: createDeployModelSource({
+        readWorkspace: async () => null,
+        readRepository,
+        redactDiagnostic: input.ghModule.redactGhCredentials
+      }),
       workspace: async () => ({
         repo: REPOSITORY,
         branch: WORKTREE_BRANCH,

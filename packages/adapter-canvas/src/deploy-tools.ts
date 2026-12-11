@@ -117,6 +117,10 @@ export function preparationSkills(preparation: DeploymentPreparation): string {
   return preparation.stages.map((stage) => STAGE_SKILL[stage]).join(", then ");
 }
 
+export function preparationNeeds(preparation: DeploymentPreparation): string {
+  return `The application model needs ${preparationSkills(preparation)} for ${preparation.target.provider} before it can deploy. Nothing was deployed.`;
+}
+
 // The prompt that the Deploy button queues when the model in the session's
 // worktree needs the later modeling stages. It only prepares the model: the
 // user commits, pushes, and clicks Deploy again.
