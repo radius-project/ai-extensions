@@ -403,19 +403,22 @@ export function createDeploymentAbandonmentService(
           };
         }
 
+        // The marker stops history where it lands, so it goes on the newest
+        // record, past any run that failed before changing anything.
+        const marked = current.deleteAnchor ?? current;
         const args = [
           "api",
           "--method",
           "POST",
           `/repos/${repo}/deployments/${encodeURIComponent(
-            current.deploymentId
+            marked.deploymentId
           )}/statuses`,
           "-f",
           "state=inactive",
           "-f",
           `description=${ABANDONED_DEPLOYMENT_DESCRIPTION}`
         ];
-        if (current.runUrl) args.push("-f", `log_url=${current.runUrl}`);
+        if (marked.runUrl) args.push("-f", `log_url=${marked.runUrl}`);
         try {
           await dependencies.ghOrThrow(args);
         } catch (error) {

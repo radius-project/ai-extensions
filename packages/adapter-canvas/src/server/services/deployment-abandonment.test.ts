@@ -749,6 +749,40 @@ describe("createDeploymentAbandonmentService", () => {
     expect(state).toEqual({ deployAttempt, deployStatus: "failed" });
   });
 
+  it("marks the newest record past a delete that failed before changing anything", async () => {
+    const ghOrThrow = vi.fn<(args: string[]) => Promise<string>>(() =>
+      Promise.resolve("")
+    );
+    const stopped = "https://github.com/octo/todolist/actions/runs/9";
+    await expect(
+      abandon({
+        resolveEnvDeployment: () =>
+          Promise.resolve({
+            ...row("delete-failed"),
+            preflightFailure: { workflow: "delete", runUrl: stopped },
+            deleteAnchor: {
+              deploymentId: "dep-new",
+              runUrl: stopped,
+              runAttempt: 1
+            }
+          }),
+        ghOrThrow
+      })
+    ).resolves.toMatchObject({ status: 200 });
+    expect(ghOrThrow).toHaveBeenCalledExactlyOnceWith([
+      "api",
+      "--method",
+      "POST",
+      "/repos/octo/todolist/deployments/dep-new/statuses",
+      "-f",
+      "state=inactive",
+      "-f",
+      "description=Tracking abandoned in Radius Canvas; cloud resources were not deleted.",
+      "-f",
+      `log_url=${stopped}`
+    ]);
+  });
+
   it("omits a blank run URL from the inactive status request", async () => {
     const ghOrThrow = vi.fn<(args: string[]) => Promise<string>>(() =>
       Promise.resolve("")
