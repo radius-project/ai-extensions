@@ -1,5 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -1320,10 +1327,11 @@ describe.skipIf(process.platform === "win32")("the AWS probe scripts", () => {
       env: { PATH: bin, STATE: state, TMPDIR: work },
       encoding: "utf8"
     });
-    const read = (name: string) =>
-      spawnSync("/bin/cat", [path.join(state, name)], {
-        encoding: "utf8"
-      }).stdout;
+    // A file the fakes never wrote, such as a deleted object, reads as empty.
+    const read = (name: string) => {
+      const file = path.join(state, name);
+      return existsSync(file) ? readFileSync(file, "utf8") : "";
+    };
     return {
       lines: run.stdout.trim().split("\n"),
       aws: read("aws-calls").trim().split("\n"),
