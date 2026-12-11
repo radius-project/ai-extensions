@@ -280,10 +280,31 @@ expect_result "${COMMANDS_RESULT}" command_failed 1 "a failed token refresh befo
 export RESOURCE_TYPE="application" RESOURCE_NAME="todo" FORCE_DELETE="false"
 readonly DELETE_RESULT="rad-delete-result.json"
 
-status="$(RADIUS_AWS_ROLE_ARN="" run_step delete-resource)"
-[[ "${status}" == "0" ]] || fail "a delete without a deploy role: expected success, got ${status}"
-expect_calls "rad app delete todo --yes" "a delete without a deploy role"
-expect_result "${DELETE_RESULT}" succeeded 0 "a delete without a deploy role"
+status="$(RADIUS_AWS_ROLE_ARN="" RADIUS_AWS_EKS_CLUSTER_NAME="" RADIUS_AWS_REGION="" run_step delete-resource)"
+[[ "${status}" == "0" ]] || fail "a delete without AWS inputs: expected success, got ${status}"
+expect_calls "rad app delete todo --yes" "a delete without AWS inputs"
+expect_result "${DELETE_RESULT}" succeeded 0 "a delete without AWS inputs"
+
+# Partial AWS inputs would leave a token to expire mid-delete, so the delete
+# stops before it refreshes anything or runs rad.
+for partial in "role=" "cluster=" "region=" "role= cluster=" "cluster= region=" "role= region="; do
+    role="${ROLE}" cluster="demo-cluster" region="us-west-2"
+    for unset in ${partial}; do
+        case "${unset}" in
+            role=) role="" ;;
+            cluster=) cluster="" ;;
+            region=) region="" ;;
+        esac
+    done
+    context="a delete with AWS inputs missing ${partial}"
+    status="$(RADIUS_AWS_ROLE_ARN="${role}" RADIUS_AWS_EKS_CLUSTER_NAME="${cluster}" \
+        RADIUS_AWS_REGION="${region}" run_step delete-resource)"
+    [[ "${status}" == "1" ]] || fail "${context}: expected exit 1, got ${status}"
+    expect_calls "" "${context}"
+    expect_result "${DELETE_RESULT}" failed 1 "${context}"
+    grep -q '^::error::aws-role-arn, aws-eks-cluster-name, and aws-region must be set together' \
+        "${STEP_LOG}" || fail "${context}: expected an error naming the inputs"
+done
 
 status="$(RADIUS_AWS_ROLE_ARN="${ROLE}" WAIT_FOR_WATCHER=1 run_step delete-resource)"
 [[ "${status}" == "0" ]] || fail "a delete with a deploy role: expected success, got ${status}"

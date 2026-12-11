@@ -139,6 +139,59 @@ describe("deriveConcreteResource", () => {
       )
     ).toMatchObject({ type: "AWS.EKS/Cluster", provider: "aws" });
   });
+
+  // The planned graph labels each AWS node with this service name.
+  it.each([
+    [
+      "mysqldatabases",
+      "AWS.RDS/DBInstance",
+      "Amazon RDS for MySQL",
+      "dbInstance"
+    ],
+    [
+      "postgresqldatabases",
+      "AWS.RDS/DBInstance",
+      "Amazon RDS for PostgreSQL",
+      "dbInstance"
+    ],
+    [
+      "sqlserverdatabases",
+      "AWS.RDS/DBInstance",
+      "Amazon RDS for SQL Server",
+      "dbInstance"
+    ],
+    [
+      "rediscaches",
+      "AWS.ElastiCache/ServerlessCache",
+      "Amazon ElastiCache",
+      "serverlessCache"
+    ],
+    ["mongodatabases", "AWS.DocDB/DBCluster", "Amazon DocumentDB", "dbCluster"],
+    ["rabbitmq", "AWS.AmazonMQ/Broker", "Amazon MQ", "broker"],
+    ["objectstorage", "AWS.S3/Bucket", "Amazon S3", "bucket"],
+    [
+      "search",
+      "AWS.OpenSearchService/Domain",
+      "Amazon OpenSearch Service",
+      "domain"
+    ],
+    [
+      "models",
+      "AWS.Bedrock/FoundationModel",
+      "Amazon Bedrock",
+      "foundationModel"
+    ]
+  ])(
+    "names the AWS service the %s recipe deploys",
+    (recipe, type, displayType, name) => {
+      expect(
+        deriveConcreteResource(
+          `ghcr.io/radius-project/aws-eks-recipes/${recipe}:900d7f49d5883cfd158b6846a64cdb670e22c966`,
+          "aws"
+        )
+      ).toEqual({ name, type, displayType, provider: "aws", apiVersion: "" });
+    }
+  );
 });
 
 describe("recipePackPathForProvider", () => {
@@ -409,7 +462,15 @@ describe("committed recipe-pack snapshots", () => {
   };
 
   const AWS_EXPECTED: Record<string, string> = {
+    "Radius.Data/mongoDatabases": "AWS.DocDB/DBCluster",
     "Radius.Data/mySqlDatabases": "AWS.RDS/DBInstance",
+    "Radius.Data/postgreSqlDatabases": "AWS.RDS/DBInstance",
+    "Radius.Data/sqlServerDatabases": "AWS.RDS/DBInstance",
+    "Radius.Data/redisCaches": "AWS.ElastiCache/ServerlessCache",
+    "Radius.AI/search": "AWS.OpenSearchService/Domain",
+    "Radius.AI/models": "AWS.Bedrock/FoundationModel",
+    "Radius.Storage/objectStorage": "AWS.S3/Bucket",
+    "Radius.Messaging/rabbitMQ": "AWS.AmazonMQ/Broker",
     "Radius.Compute/containers": "AWS.EKS/Cluster",
     "Radius.Compute/persistentVolumes": "core/PersistentVolumeClaim",
     "Radius.Security/secrets": "core/Secret",

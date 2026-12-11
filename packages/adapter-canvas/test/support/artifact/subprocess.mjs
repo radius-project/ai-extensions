@@ -1,12 +1,14 @@
 import childProcess from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   artifactCloseCount,
   assertArtifactPublication,
+  assertArtifactRecipePublication,
   renderArtifactPage,
   runArtifactReadiness
 } from "./sdk-stub.mjs";
@@ -29,20 +31,24 @@ const originalSpawnSync = childProcess.spawnSync;
 let renderingPage = false;
 let checkingReadiness = false;
 let checkingPublication = false;
+let checkingRecipePublication = false;
+let recipeDockerConfig;
+const recipeTarget = "br:ghcr.io/fixture/app/recipe:1";
 const readinessCalls = [];
 const readinessMode =
   process.env.RADIUS_ARTIFACT_SHUTDOWN?.startsWith("readiness");
 let activeLogin = "fixture-account";
 
-if (readinessMode) {
-  for (const key of [
-    "GH_TOKEN",
-    "GITHUB_TOKEN",
-    "GH_PACKAGES_TOKEN",
-    "GH_HOST"
-  ])
-    delete process.env[key];
-}
+for (const key of [
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GH_PACKAGES_TOKEN",
+  "GH_ENTERPRISE_TOKEN",
+  "GITHUB_ENTERPRISE_TOKEN",
+  "GH_HOST",
+  "DOCKER_CONFIG"
+])
+  delete process.env[key];
 
 function loopbackUrl(input) {
   try {
@@ -131,12 +137,91 @@ childProcess.spawn = (...args) => {
         args[2]
       );
     }
+    const recipeArgs = [
+      "bicep",
+      "publish",
+      "--file",
+      join(radius, "recipe.bicep"),
+      "--target",
+      recipeTarget
+    ];
+    if (
+      checkingRecipePublication &&
+      JSON.stringify(args[1]) === JSON.stringify(recipeArgs) &&
+      args[2]?.cwd === radius
+    ) {
+      const config = args[2].env?.DOCKER_CONFIG;
+      if (
+        typeof config !== "string" ||
+        dirname(config) !== workspace ||
+        !basename(config).startsWith("radius-ghcr-")
+      )
+        return blocked("recipe-docker-config", "not a fixture-local config");
+      const auth = JSON.parse(readFileSync(join(config, "config.json"), "utf8"))
+        .auths?.["ghcr.io"]?.auth;
+      const expectedAuth = Buffer.from(
+        "fixture-account:opaque-artifact-fixture"
+      ).toString("base64");
+      if (auth !== expectedAuth)
+        return blocked("recipe-docker-config", "wrong fixture credential");
+      recipeDockerConfig = config;
+      return originalSpawn(
+        process.execPath,
+        ["-e", "process.exit(0)"],
+        args[2]
+      );
+    }
   }
   return blocked("subprocess-spawn", String(args[0] ?? ""));
 };
 childProcess.execFile = (...args) => {
   const command = String(args[0] ?? "");
   const commandArgs = args[1];
+  if (checkingRecipePublication) {
+    const callback = args.at(-1);
+    if (
+      command === "git" &&
+      isDeepStrictEqual(commandArgs, [
+        "-C",
+        process.env.RADIUS_ARTIFACT_WORKSPACE,
+        "remote",
+        "get-url",
+        "origin"
+      ]) &&
+      typeof callback === "function"
+    ) {
+      queueMicrotask(() =>
+        callback(null, "https://github.com/fixture/app.git", "")
+      );
+      return {};
+    }
+    if (/(?:^|[\\/])gh(?:\.exe)?$/i.test(command)) {
+      const responses = [
+        [
+          ["auth", "token", "--hostname", "github.com"],
+          "opaque-artifact-fixture"
+        ],
+        [
+          ["api", "--hostname", "github.com", "user", "--jq", ".login"],
+          "fixture-account"
+        ]
+      ];
+      const match = responses.find(([expected]) =>
+        isDeepStrictEqual(commandArgs, expected)
+      );
+      if (!match || typeof callback !== "function")
+        return blocked("publication-command", JSON.stringify(commandArgs));
+      const env = args[2]?.env;
+      if (
+        !env ||
+        Object.hasOwn(env, "GH_TOKEN") ||
+        Object.hasOwn(env, "GITHUB_TOKEN")
+      )
+        return blocked("publication-command", "GitHub token was not stripped");
+      queueMicrotask(() => callback(null, match[1], ""));
+      return {};
+    }
+  }
   if (
     (renderingPage || checkingReadiness || checkingPublication) &&
     command === "git" &&
@@ -237,8 +322,19 @@ if (!artifact) throw new Error("RADIUS_ARTIFACT_PATH is required");
 await import(pathToFileURL(artifact).href);
 checkingPublication = true;
 try {
-  await assertArtifactPublication();
+  await assertArtifactPublication(recipeTarget);
+  checkingRecipePublication = true;
+  process.env.GH_TOKEN = "ambient-artifact-fixture";
+  process.env.GITHUB_TOKEN = "ambient-artifact-fixture";
+  await assertArtifactRecipePublication(recipeTarget);
+  if (!recipeDockerConfig || existsSync(recipeDockerConfig))
+    throw new Error(
+      "The packaged recipe publisher did not clean up its Docker config."
+    );
 } finally {
+  delete process.env.GH_TOKEN;
+  delete process.env.GITHUB_TOKEN;
+  checkingRecipePublication = false;
   checkingPublication = false;
 }
 process.on("message", async (message) => {

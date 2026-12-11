@@ -857,7 +857,10 @@ function delayedDeleteWorkflow(
   const readRun = vi.fn(async () => ({
     status: "completed",
     conclusion: outcome,
-    steps: []
+    steps:
+      outcome === "failure" ?
+        [{ name: "Verify EKS Access", conclusion: "failure" }]
+      : []
   }));
   const run = createRadiusEnvironmentWorkflowDeletion({
     workflowFiles: ["delete-environment.yml"],
@@ -906,7 +909,11 @@ describe("the async delete route through its background runner", () => {
   const unrecoverable =
     "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1";
   it.each([
-    ["failure", undefined, 'finished with conclusion "failure"'],
+    [
+      "failure",
+      undefined,
+      `finished with conclusion "failure". Failed step: Verify EKS Access. Workflow run: https://github.com/${REPO}/actions/runs/42`
+    ],
     ["missing", undefined, "its run could not be found"],
     [
       "failure",

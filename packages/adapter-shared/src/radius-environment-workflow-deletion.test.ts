@@ -11,6 +11,8 @@ import {
 } from "./radius-environment-workflow-deletion.js";
 
 const REPO = "octo/shop";
+const runLink = (id: number) =>
+  ` Workflow run: https://github.com/${REPO}/actions/runs/${id}`;
 const FILES = [
   "delete-environment.yml",
   "delete-environment-azure.yml",
@@ -413,7 +415,8 @@ describe("deleting a Radius environment through its workflow", () => {
     expect(await h.run()).toEqual({
       outcome: "failed",
       detail:
-        "The delete-environment workflow did not complete within 30 minutes."
+        "The delete-environment workflow did not complete within 30 minutes." +
+        runLink(7)
     });
     expect(clock).toBe(1_000_000 + 30 * 60 * 1000);
     expect(h.dependencies.findWorkflowRun).toHaveBeenCalledTimes(1);
@@ -433,7 +436,8 @@ describe("deleting a Radius environment through its workflow", () => {
     expect(await h.run()).toEqual({
       outcome: "failed",
       detail:
-        "The delete-environment workflow did not complete within 30 minutes."
+        "The delete-environment workflow did not complete within 30 minutes." +
+        runLink(7)
     });
     expect(h.dependencies.getRunDetail).not.toHaveBeenCalled();
     expect(h.sleeps).toEqual([]);
@@ -476,7 +480,8 @@ describe("deleting a Radius environment through its workflow", () => {
     expect(await h.run()).toEqual({
       outcome: "failed",
       detail:
-        'The delete-environment workflow finished with conclusion "cancelled".'
+        'The delete-environment workflow finished with conclusion "cancelled".' +
+        runLink(99)
     });
   });
 
@@ -491,7 +496,8 @@ describe("deleting a Radius environment through its workflow", () => {
     expect(await h.run()).toEqual({
       outcome: "failed",
       detail:
-        "The delete-environment workflow did not complete within 30 minutes."
+        "The delete-environment workflow did not complete within 30 minutes." +
+        runLink(99)
     });
     expect(h.sleeps.reduce((total, ms) => total + ms, 0)).toBe(30 * 60 * 1000);
   });
@@ -509,7 +515,9 @@ describe("deleting a Radius environment through its workflow", () => {
     const GENERIC = {
       outcome: "failed",
       detail:
-        'The delete-environment workflow finished with conclusion "failure".'
+        'The delete-environment workflow finished with conclusion "failure".' +
+        " Failed step: Delete Radius resource." +
+        runLink(99)
     };
     const result = (overrides: Record<string, unknown> = {}) => ({
       "rad-delete-result.json": JSON.stringify({
@@ -542,7 +550,7 @@ describe("deleting a Radius environment through its workflow", () => {
 
       expect(outcome).toEqual({
         outcome: "failed",
-        detail: `Radius didn't delete environment "dev" because it can't confirm which resources a failed recipe deployment created, so they may still exist. These recipe deployments are affected: ${deployment}. Check your cloud provider for resources those deployments created and remove them by hand. Radius Canvas doesn't offer force delete for environments. Redeploying the failed resource so its recipe succeeds clears this, and the environment delete can then go through.`
+        detail: `Radius didn't delete environment "dev" because it can't confirm which resources a failed recipe deployment created, so they may still exist. These recipe deployments are affected: ${deployment}. Check your cloud provider for resources those deployments created and remove them by hand. Radius Canvas doesn't offer force delete for environments. Redeploying the failed resource so its recipe succeeds clears this, and the environment delete can then go through.${runLink(99)}`
       });
       expect(listWorkflowArtifacts).toHaveBeenCalledWith(
         REPO,

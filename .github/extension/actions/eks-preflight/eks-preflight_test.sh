@@ -356,4 +356,34 @@ setup\." \
 expect_error EKS_ENDPOINT_UNREACHABLE "kubectl could not connect to \
 'radius-cluster' while checking permissions: Unable to connect" CAN_I=error
 
+# A delete asks for the delete verb on the same resources.
+status="$(run EKS_PREFLIGHT_OPERATION=delete)"
+[[ "${status}" == 0 ]] || fail "expected a delete check to pass"
+grep -q "Kubernetes permissions a delete needs\.$" "${OUTPUT}" ||
+    fail "missing delete success line"
+[[ "$(grep -c 'kubectl .* auth can-i delete ' "${CALLS}")" == 8 ]] ||
+    fail "expected eight delete permission checks"
+if grep -q 'auth can-i create ' "${CALLS}"; then
+    fail "a delete asked for create permissions"
+fi
+expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' would refuse \
+these requests from the deploy role with 403 Forbidden: delete secrets \
+--all-namespaces\. Rerun environment setup\." \
+    EKS_PREFLIGHT_OPERATION=delete CAN_I="delete secrets --all-namespaces"
+
+for operation in "" Delete create; do
+    status="$(run EKS_PREFLIGHT_OPERATION="${operation}")"
+    if [[ -z "${operation}" ]]; then
+        [[ "${status}" == 0 ]] || fail "expected an empty operation to deploy"
+        grep -q 'auth can-i create namespaces$' "${CALLS}" ||
+            fail "an empty operation did not check create permissions"
+        continue
+    fi
+    [[ "${status}" == 2 ]] ||
+        fail "expected operation '${operation}' to be rejected, got ${status}"
+    grep -q "EKS_PREFLIGHT_OPERATION must be 'deploy' or 'delete'" \
+        "${OUTPUT}" || fail "missing message for operation '${operation}'"
+    [[ ! -s "${CALLS}" ]] || fail "operation '${operation}' called a tool"
+done
+
 echo "eks-preflight tests passed"

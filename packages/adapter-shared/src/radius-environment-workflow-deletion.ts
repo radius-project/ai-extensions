@@ -258,7 +258,10 @@ export function createRadiusEnvironmentWorkflowDeletion(
             Number(runId),
             reads
           );
-          return refused ? { ...outcome, detail: refused } : outcome;
+          return {
+            ...outcome,
+            detail: withRunLink(refused ?? outcome.detail, repo, runId)
+          };
         }
       }
       if (onHeartbeat) {
@@ -277,10 +280,22 @@ export function createRadiusEnvironmentWorkflowDeletion(
       outcome: "failed",
       detail:
         runId ?
-          "The delete-environment workflow did not complete within 30 minutes."
+          withRunLink(
+            "The delete-environment workflow did not complete within 30 minutes.",
+            repo,
+            runId
+          )
         : "The delete-environment workflow was dispatched but its run could not be found to confirm completion."
     };
   };
+}
+
+function withRunLink(
+  detail: string,
+  repo: string,
+  runId: number | string
+): string {
+  return `${detail} Workflow run: https://github.com/${repo}/actions/runs/${runId}`;
 }
 
 // The run already failed, so naming why is worth only a short wait.
