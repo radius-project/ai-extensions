@@ -4,6 +4,7 @@ import {
   awsDetail,
   awsError,
   ENVIRONMENT_TAG,
+  parseAwsJson,
   RADIUS_CREATION_TAG,
   readAws,
   readAwsIfFound,
@@ -232,6 +233,26 @@ function inRegion(scope: AwsRecipeScope, ...rest: string[]): string[] {
 }
 
 const DOCDB_ENGINE = ["--filters", "Name=engine,Values=docdb"];
+// DocumentDB isn't offered in every Region. There, RDS refuses the docdb
+// engine filter with exactly this error, which means the Region has none.
+const DOCDB_NOT_OFFERED =
+  /\(InvalidParameterValue\) when calling the DescribeDB(?:Instances|Clusters|ClusterSnapshots) operation: Unrecognized engine name: docdb$/m;
+
+// A DocumentDB list read: `field` empty in a Region without DocumentDB. Any
+// other failure, including another InvalidParameterValue, throws.
+async function readDocDbList(
+  ports: AwsRunPorts,
+  scope: AwsRecipeScope,
+  verb: string,
+  field: string,
+  ...rest: string[]
+): Promise<unknown> {
+  const args = ["rds", verb, ...inRegion(scope, ...rest, ...DOCDB_ENGINE)];
+  const result = await ports.runAws([...args, "--output", "json"]);
+  if (!succeeded(result) && DOCDB_NOT_OFFERED.test(result.stderr))
+    return { [field]: [] };
+  return parseAwsJson(result, args);
+}
 
 async function readDocDb(
   ports: AwsRunPorts,
@@ -247,11 +268,7 @@ async function readDocDb(
   >
 > {
   const instances = selectDocDbInstances(
-    await readAws(ports, [
-      "rds",
-      "describe-db-instances",
-      ...inRegion(scope, ...DOCDB_ENGINE)
-    ]),
+    await readDocDbList(ports, scope, "describe-db-instances", "DBInstances"),
     scope
   );
   const groupsPayload = requireList(
@@ -269,11 +286,12 @@ async function readDocDb(
       text(item?.VpcId)
     ])
   );
-  const clustersPayload = await readAws(ports, [
-    "rds",
+  const clustersPayload = await readDocDbList(
+    ports,
+    scope,
     "describe-db-clusters",
-    ...inRegion(scope, ...DOCDB_ENGINE)
-  ]);
+    "DBClusters"
+  );
   const clusters = selectDocDbClusters(clustersPayload, scope, subnetGroupVpcs);
   // A group a cluster outside the sweep's scope uses is not the suite's.
   const ours = new Set(clusters.map((item) => item.id));
@@ -319,11 +337,14 @@ async function readDocDb(
 
 async function readDocDbSnapshots(ports: AwsRunPorts, scope: AwsRecipeScope) {
   return selectDocDbClusterSnapshots(
-    await readAws(ports, [
-      "rds",
+    await readDocDbList(
+      ports,
+      scope,
       "describe-db-cluster-snapshots",
-      ...inRegion(scope, "--snapshot-type", "manual", ...DOCDB_ENGINE)
-    ]),
+      "DBClusterSnapshots",
+      "--snapshot-type",
+      "manual"
+    ),
     scope
   );
 }

@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Fails unless the signed-in AWS role is in ENVIRONMENT_ACCOUNT_ID
-# (vars.AWS_ACCOUNT_ID). The delete workflows run the same check inline, and
-# scripts/aws-account-check_test.sh holds every copy to the same messages.
+# (vars.AWS_ACCOUNT_ID). Every AWS workflow runs it through the
+# aws-account-check action; scripts/aws-account-check_test.sh tests it.
 #
 # Environment: ENVIRONMENT_ACCOUNT_ID, plus the role's AWS credentials and
 # Region.
