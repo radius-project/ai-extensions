@@ -24,6 +24,7 @@ import type { GitHubJsonPayload } from "../../../src/azure-oidc.js";
 import {
   buildDeleteStages,
   createOperation,
+  finish,
   recordGitHubEnvironment,
   toClientView,
   STAGE_DELETE_RADIUS_ENV,
@@ -934,7 +935,7 @@ describe("the async delete route through its background runner", () => {
       });
       const deletions = trackDeletions();
       let operation: DeletionOperation | undefined;
-      let task: Promise<void> | undefined;
+      let task: ReturnType<typeof runEnvironmentDeletion> | undefined;
       const harness = await start(listingScript("7\tdev"), {
         discoverEnvironmentTarget: async () => ({
           provider: "azure",
@@ -997,10 +998,60 @@ describe("the async delete route through its background runner", () => {
     }
   );
 
+  it.each([true, false])(
+    "persists the guarded Azure locator before scheduling deletion (RF-06, persisted=%s)",
+    async (persisted) => {
+      const observed: string[] = [];
+      let accepted: { request?: unknown } | undefined;
+      const harness = await start(listingScript("7\tdev"), {
+        guardedAzureDeleteAdmission: "enabled",
+        discoverEnvironmentTarget: async () => ({
+          provider: "azure",
+          clientId: "app-xyz",
+          tenantId: "tenant-1",
+          repoId: 7
+        }),
+        createOperation,
+        buildDeleteStages,
+        finish,
+        startOperation: (operation) => {
+          accepted = operation;
+          return { ok: true, operation };
+        },
+        toClientView,
+        persistOperations: async () => {
+          observed.push("locator");
+          expect(accepted?.request).toMatchObject({
+            repo: REPO,
+            environment: "dev",
+            provider: "azure",
+            guardedAzureDelete: true
+          });
+          if (!persisted) throw new Error("storage unavailable");
+        },
+        scheduleEnvironmentOperation: () => {
+          observed.push("runner");
+          return true;
+        }
+      });
+      const response = await fetch(
+        `${harness.baseUrl}/api/delete-environment`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ repo: REPO, environment: "dev" })
+        }
+      );
+      expect(response.status).toBe(persisted ? 202 : 500);
+      expect(observed).toEqual(persisted ? ["locator", "runner"] : ["locator"]);
+    }
+  );
+
   it("schedules AWS deletion using the saved trust subjects, never the request's", async () => {
     let captured: unknown;
     const harness = await start(listingScript("7\tdev"), {
       awsEnabled: true,
+      guardedAzureDeleteAdmission: "enabled",
       discoverEnvironmentTarget: awsTarget(
         `AWS_ROLE_ARN\tarn:aws:iam::123456789012:role/picked\nAWS_TRUST_SUBJECTS\t["repo:old/name:environment:dev"]`
       ),
@@ -1030,6 +1081,7 @@ describe("the async delete route through its background runner", () => {
       provider: "aws",
       trustSubjects: ["repo:old/name:environment:dev"]
     });
+    expect(captured).not.toHaveProperty("guardedAzureDelete");
   });
 
   /** A deferred the test resolves once the scheduled runner has finished. */

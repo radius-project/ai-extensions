@@ -386,7 +386,9 @@ describe("runEnvironmentDeletion — environment still has deployed applications
       deleteGitHubEnvironment
     });
 
-    await runEnvironmentDeletion(op, ports);
+    await expect(runEnvironmentDeletion(op, ports)).resolves.toBe(
+      "blocked-by-apps"
+    );
 
     // Terminal action-required state carrying the app-first guidance.
     expect(op.state).toBe("action_required");
@@ -1765,7 +1767,7 @@ describe("runEnvironmentDeletion — credential provenance gate (#331)", () => {
       ); // stage 4 review list non-empty → app left in place
     // Default makePorts returns no provenance.
     const ports = makePorts({ runAz });
-    await runEnvironmentDeletion(op, ports);
+    await expect(runEnvironmentDeletion(op, ports)).resolves.toBe("completed");
     expect(stage(op, STAGE_DELETE_CREDENTIAL)).toBe("warning");
     const retained = op.steps.find(
       (s: { warning?: { code?: string; message?: string } }) =>

@@ -29,6 +29,8 @@ import {
   finishSucceeded,
   dismissOperation,
   hasWarnings,
+  hasUnverifiedLegacyAzureDelete,
+  isUnverifiedLegacyAzureDeleteForTarget,
   hasUnfinishedCleanupAuthority,
   isTerminalState,
   requestStop,
@@ -1878,6 +1880,89 @@ function newDeleteOp(requestOverrides = {}) {
   };
   return op;
 }
+
+describe("unverified legacy Azure deletion fences", () => {
+  it("retains a dismissed, unresolved record past normal retention", () => {
+    const op = newDeleteOp();
+    const registry = createRegistry({
+      clock: () => Date.parse(op.startedAt) + 365 * 24 * 60 * 60 * 1000
+    });
+    expect(registry.start(op).ok).toBe(true);
+    finish(op, "succeeded_with_warnings");
+    dismissOperation(op);
+    expect(op.dismissedAt).toEqual(expect.any(String));
+    expect(registry.snapshot().operations).toContainEqual(
+      expect.objectContaining({ operationId: op.operationId })
+    );
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(op, "Contoso/Store", "DEV", 43)
+    ).toBe(true);
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(op, "contoso/renamed", "dev", 42)
+    ).toBe(true);
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(op, "other/store", "dev", 43)
+    ).toBe(false);
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(op, op.repo, "other", 42)
+    ).toBe(false);
+    const saved = toPersistedOperation(op);
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(
+        saved,
+        "contoso/renamed",
+        "dev",
+        42
+      )
+    ).toBe(true);
+    delete saved.deleteRecovery;
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(saved, op.repo, "dev", 42)
+    ).toBe(true);
+    expect(
+      isUnverifiedLegacyAzureDeleteForTarget(saved, "other/store", "dev", 42)
+    ).toBe(false);
+  });
+
+  it("does not fence guarded, locally coordinated, or known-settled records", () => {
+    const completed = newDeleteOp();
+    setStageState(completed, STAGE_DELETE_STATE_PACKAGE, "succeeded");
+    finish(completed, "succeeded_with_warnings");
+    const blocked = newDeleteOp();
+    finish(blocked, "action_required", {
+      terminal: { code: "environment-has-applications" }
+    });
+    const coordinated = newDeleteOp({ legacyAzureDeleteUsesClaim: true });
+    finish(coordinated, "failed");
+    for (const op of [
+      completed,
+      blocked,
+      fromPersistedOperation(toPersistedOperation(coordinated)),
+      newDeleteOp({ guardedAzureDelete: true })
+    ]) {
+      expect(hasUnverifiedLegacyAzureDelete(op)).toBe(false);
+    }
+  });
+
+  it("does not fence a legacy deletion that failed before registration", () => {
+    const op = newDeleteOp();
+    finish(op, "failed", {
+      failure: { code: "operation-registration-persist-failed" }
+    });
+    expect(hasUnverifiedLegacyAzureDelete(op)).toBe(false);
+  });
+
+  it("does not let a scheduling failure hide a previous uncertain deletion", () => {
+    const op = newDeleteOp();
+    finish(op, "failed_partial", {
+      failure: { code: "radius-env-delete-failed" }
+    });
+    beginRetryAttempt(op, "deletion");
+    applyDeletionRetry(op);
+    finish(op, "failed", { failure: { code: "operation-scheduling-failed" } });
+    expect(hasUnverifiedLegacyAzureDelete(op)).toBe(true);
+  });
+});
 
 describe("canonical environment identity", () => {
   it("keeps operation identity stable while canonicalizing downstream requests", () => {

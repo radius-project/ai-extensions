@@ -19,6 +19,7 @@ import {
 import type { DeletionOperation } from "./environment-deletion.js";
 import { BARE_GH_COMMAND_PRESENTATION } from "../../gh-command-display.js";
 import {
+  bindAzureEnvironmentCleanup,
   runBoundAzureEnvironmentDeletion,
   runJournaledAzureEnvironmentDelete
 } from "./azure-environment-delete-journal.js";
@@ -183,6 +184,64 @@ describe("Canvas Azure environment delete journal", () => {
     } satisfies Parameters<typeof runBoundAzureEnvironmentDeletion>[1];
     return ports;
   }
+
+  it("does not accept an unreadable environment lookup or a permission-masked 404 as absence", async () => {
+    const ports = boundFixture();
+    const binding = {
+      assertRepository: vi.fn(async () => {}),
+      assertEnvironment: vi.fn(async () => {})
+    };
+    const cleanup = bindAzureEnvironmentCleanup(
+      target,
+      binding,
+      ports.github,
+      ports.package,
+      ports.ownership.assertOwner
+    );
+    ports.github.runGh.mockResolvedValueOnce({
+      code: 1,
+      stderr: "gh: HTTP 403 Forbidden"
+    });
+    await expect(cleanup.deleteGitHubEnvironment(target)).rejects.toThrow(
+      "did not confirm the environment identity"
+    );
+    expect(ports.github.runGh).toHaveBeenCalledTimes(1);
+    ports.github.runGh
+      .mockResolvedValueOnce({ code: 1, stderr: "gh: HTTP 404 Not Found" })
+      .mockResolvedValueOnce({ code: 1, stderr: "gh: HTTP 403 Forbidden" });
+    await expect(cleanup.deleteGitHubEnvironment(target)).rejects.toThrow(
+      "did not confirm the environment is gone"
+    );
+    expect(binding.assertEnvironment).not.toHaveBeenCalled();
+    expect(ports.github.invalidateEnvListCache).not.toHaveBeenCalled();
+    expect(ports.package.deletePackage).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the environment identity after verifying credential retirement and before deletion", async () => {
+    const ports = boundFixture();
+    let replaced = false;
+    const cleanup = bindAzureEnvironmentCleanup(
+      target,
+      {
+        assertRepository: async () => {},
+        assertEnvironment: async () => {
+          if (replaced) throw new Error("Environment was replaced.");
+        }
+      },
+      ports.github,
+      ports.package,
+      ports.ownership.assertOwner
+    );
+    ports.github.runGh.mockResolvedValueOnce({ code: 0 });
+    await expect(
+      cleanup.deleteGitHubEnvironment(target, async () => {
+        replaced = true;
+      })
+    ).rejects.toThrow("Environment was replaced.");
+    expect(ports.github.runGh).toHaveBeenCalledTimes(1);
+    expect(ports.github.invalidateEnvListCache).not.toHaveBeenCalled();
+    expect(ports.package.deletePackage).not.toHaveBeenCalled();
+  });
 
   function packageRetry() {
     const op = operation();

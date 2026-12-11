@@ -115,36 +115,13 @@ export async function runBoundAzureEnvironmentDeletion(
   }
   const { runner, github, ownership } = ports;
   const binding = bindAzureEnvironmentDelete(target, github);
-  async function assertEnvironmentAbsent(repo: string, environment: string) {
-    const absence = await confirmGitHubEnvironmentAbsent(
-      repo,
-      environment,
-      github
-    );
-    if (!absence.absent) {
-      throw new Error(
-        "GitHub did not confirm the environment is gone. Check whether it still exists and that the recorded account can list environments."
-      );
-    }
-  }
-  const deleteStatePackage = createStatePackageDeletion({
-    ...ports.package,
-    async getCredentials(options) {
-      const credentials = await ports.package.getCredentials(options);
-      if (
-        !credentials.token ||
-        credentials.username.toLowerCase() !== target.login.toLowerCase() ||
-        (await ports.package.verifyIdentity(credentials)).toLowerCase() !==
-          target.login.toLowerCase()
-      ) {
-        throw new Error(
-          "GitHub Packages is not authenticated as the recorded deletion account."
-        );
-      }
-      ownership.assertOwner();
-      return credentials;
-    }
-  });
+  const cleanup = bindAzureEnvironmentCleanup(
+    target,
+    binding,
+    github,
+    ports.package,
+    ownership.assertOwner
+  );
   ownership.assertOwner();
   await runEnvironmentDeletion(op, {
     ...runner,
@@ -183,7 +160,60 @@ export async function runBoundAzureEnvironmentDeletion(
       ownership.assertOwner();
       await runner.clearEnvironmentCredentialProvenance(repoId, environment);
     },
-    deleteGitHubEnvironment: async ({ repo, environment }) => {
+    deleteGitHubEnvironment: cleanup.deleteGitHubEnvironment,
+    deleteStatePackage: cleanup.deleteStatePackage
+  });
+}
+
+export function bindAzureEnvironmentCleanup(
+  target: { login: string },
+  binding: Pick<
+    ReturnType<typeof bindAzureEnvironmentDelete>,
+    "assertRepository" | "assertEnvironment"
+  >,
+  github: GitHubEnvironmentDeletionPorts,
+  packages: StatePackageDeletionDependencies & {
+    verifyIdentity(credentials: GhPackageCredentials): Promise<string>;
+  },
+  assertOwner: () => void
+) {
+  async function assertEnvironmentAbsent(repo: string, environment: string) {
+    const absence = await confirmGitHubEnvironmentAbsent(
+      repo,
+      environment,
+      github
+    );
+    if (!absence.absent) {
+      throw new Error(
+        "GitHub did not confirm the environment is gone. Check whether it still exists and that the recorded account can list environments."
+      );
+    }
+  }
+  const deleteStatePackage = createStatePackageDeletion({
+    ...packages,
+    async getCredentials(options) {
+      const credentials = await packages.getCredentials(options);
+      if (
+        !credentials.token ||
+        credentials.username.toLowerCase() !== target.login.toLowerCase() ||
+        (await packages.verifyIdentity(credentials)).toLowerCase() !==
+          target.login.toLowerCase()
+      ) {
+        throw new Error(
+          "GitHub Packages is not authenticated as the recorded deletion account."
+        );
+      }
+      assertOwner();
+      return credentials;
+    }
+  });
+  const cleanup: Pick<EnvironmentDeletionPorts, "deleteStatePackage"> & {
+    deleteGitHubEnvironment(
+      input: Parameters<EnvironmentDeletionPorts["deleteGitHubEnvironment"]>[0],
+      beforeDelete?: () => Promise<void>
+    ): ReturnType<EnvironmentDeletionPorts["deleteGitHubEnvironment"]>;
+  } = {
+    deleteGitHubEnvironment: async ({ repo, environment }, beforeDelete) => {
       await binding.assertRepository();
       const live = await github.runGh([
         "api",
@@ -198,19 +228,24 @@ export async function runBoundAzureEnvironmentDeletion(
       }
       if (!readable) {
         await assertEnvironmentAbsent(repo, environment);
-        ownership.assertOwner();
+        assertOwner();
         github.invalidateEnvListCache(repo);
         return { outcome: "not_found" };
       }
       await binding.assertEnvironment();
-      ownership.assertOwner();
+      if (beforeDelete) {
+        await beforeDelete();
+        await binding.assertEnvironment();
+      }
+      assertOwner();
       return deleteGitHubEnvironmentIdempotent(repo, environment, github);
     },
     deleteStatePackage: async ({ repo, environment }) => {
       await binding.assertRepository();
       await assertEnvironmentAbsent(repo, environment);
-      ownership.assertOwner();
+      assertOwner();
       return deleteStatePackage({ repo, environment });
     }
-  });
+  };
+  return { ...cleanup, assertEnvironmentAbsent };
 }

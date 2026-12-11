@@ -43,6 +43,9 @@ export interface OperationsStatusDependencies {
   latestAny(): unknown;
   get(operationId: string): unknown;
   toClientView(record: unknown): unknown;
+  readGuardedDeleteStatus?(
+    record: unknown
+  ): Promise<GuardedAzureDeleteCanvasStatus>;
   productVersion(): string;
   now(): number;
 }
@@ -92,28 +95,73 @@ export const DISMISS_OPERATION_ROUTE = "/api/operations/:operationId/dismiss";
 // canvas reloads on navigation and a reload mid-operation is a routine
 // event here, not an edge case — a plain GET is trivially resumable and
 // a reconnecting EventSource is not.
+function writeOperationRead(
+  context: CanvasRequestContext,
+  dependencies: OperationsStatusDependencies,
+  record: unknown,
+  latest: boolean
+): void | Promise<void> {
+  const write = (guardedAzureDelete?: GuardedAzureDeleteCanvasStatus) => {
+    const projection = record && dependencies.toClientView(record);
+    context.response.setHeader("Content-Type", "application/json");
+    context.response.setHeader("Cache-Control", "no-store");
+    context.response.writeHead(record || latest ? 200 : 404);
+    context.response.end(
+      JSON.stringify(
+        record ?
+          {
+            operation:
+              guardedAzureDelete ?
+                projectGuardedAzureDeleteView(projection, guardedAzureDelete)
+              : projection,
+            ...(guardedAzureDelete ? { guardedAzureDelete } : {})
+          }
+        : latest ? { operation: null }
+        : { error: "Unknown operation." }
+      )
+    );
+  };
+  if (guardedAzureDeleteLocator(record).kind !== "legacy")
+    return readExactDeleteStatus(
+      dependencies.readGuardedDeleteStatus,
+      record
+    ).then(write);
+  write();
+}
+
+async function readExactDeleteStatus(
+  read: OperationsStatusDependencies["readGuardedDeleteStatus"],
+  record: unknown
+): Promise<NonNullable<GuardedAzureDeleteCanvasStatus>> {
+  try {
+    const status = await read?.(record);
+    if (status) return status;
+  } catch {
+    // A projection is not a fallback for unavailable journal evidence.
+  }
+  return {
+    kind: "unavailable",
+    retry: false,
+    guidance:
+      "The selected account could not verify the exact Azure deletion. Do not retry in legacy Radius."
+  };
+}
+
 export function handleLatestOperation(
   context: CanvasRequestContext,
   dependencies: OperationsStatusDependencies
-): void {
+): void | Promise<void> {
   const repo = context.url.searchParams.get("repo") || "";
   // No repo in hand means "the operation that matters right now": the status
   // chip renders on every page and only some pages know their repository.
   const record = repo ? dependencies.latest(repo) : dependencies.latestAny();
-  context.response.setHeader("Content-Type", "application/json");
-  context.response.setHeader("Cache-Control", "no-store");
-  context.response.writeHead(200);
-  context.response.end(
-    JSON.stringify({
-      operation: record ? dependencies.toClientView(record) : null
-    })
-  );
+  return writeOperationRead(context, dependencies, record, true);
 }
 
 export function handleOperationById(
   context: CanvasRequestContext,
   dependencies: OperationsStatusDependencies
-): void {
+): void | Promise<void> {
   // `decodeURIComponent` throws a URIError on a malformed escape such as
   // `/api/operations/%`, which Node's URL parser leaves intact in the pathname.
   // The throw propagates out of the handler exactly as it did from the legacy
@@ -126,16 +174,7 @@ export function handleOperationById(
     context.pathname.slice(OPERATIONS_PREFIX.length)
   );
   const record = dependencies.get(operationId);
-  context.response.setHeader("Content-Type", "application/json");
-  context.response.setHeader("Cache-Control", "no-store");
-  context.response.writeHead(record ? 200 : 404);
-  context.response.end(
-    JSON.stringify(
-      record ?
-        { operation: dependencies.toClientView(record) }
-      : { error: "Unknown operation." }
-    )
-  );
+  return writeOperationRead(context, dependencies, record, false);
 }
 
 function sendDiagnosticJson(
@@ -365,6 +404,7 @@ export async function handleAbandonOperation(
   const operation = dependencies.getOperation(operationId);
   if (
     !operation ||
+    guardedAzureDeleteLocator(operation).kind !== "legacy" ||
     operation.state !== dependencies.inputRequiredState ||
     operation.executionActive ||
     dependencies.isTerminalState(operation.state)
@@ -394,7 +434,8 @@ export async function handleAbandonOperation(
 
 export async function handleDismissOperation(
   context: CanvasRequestContext,
-  dependencies: OperationActionDependencies
+  dependencies: OperationActionDependencies,
+  readGuardedDeleteStatus?: OperationsStatusDependencies["readGuardedDeleteStatus"]
 ): Promise<void> {
   const parameters = requiredTemplateParameters(
     DISMISS_OPERATION_ROUTE,
@@ -402,7 +443,15 @@ export async function handleDismissOperation(
   );
   const operationId = decodeURIComponent(parameters.operationId);
   const operation = dependencies.getOperation(operationId);
-  if (!operation || !dependencies.canDismissOperation(operation)) {
+  const locator = guardedAzureDeleteLocator(operation);
+  const mayDismiss =
+    operation &&
+    (locator.kind === "legacy" ||
+      (locator.kind === "guarded" &&
+        (await readExactDeleteStatus(readGuardedDeleteStatus, operation))
+          .kind === "completed")) &&
+    dependencies.canDismissOperation(operation);
+  if (!operation || !mayDismiss) {
     jsonError(context, operation ? 409 : 404, {
       error:
         operation ?
@@ -454,6 +503,15 @@ export function createOperationsStatusRoutes(
     "POST /api/operations/:operationId/abandon": (context) =>
       handleAbandonOperation(context, actionDependencies),
     "POST /api/operations/:operationId/dismiss": (context) =>
-      handleDismissOperation(context, actionDependencies)
+      handleDismissOperation(
+        context,
+        actionDependencies,
+        dependencies.readGuardedDeleteStatus
+      )
   };
 }
+import {
+  guardedAzureDeleteLocator,
+  projectGuardedAzureDeleteView,
+  type GuardedAzureDeleteCanvasStatus
+} from "../../runtime/guarded-azure-delete-canvas.js";

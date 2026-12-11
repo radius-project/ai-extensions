@@ -3400,6 +3400,37 @@ test.describe("Radius Canvas in Chromium", () => {
     expect(canvas.externalRequests).toEqual([]);
   });
 
+  test.describe("guarded Azure environment deletion", () => {
+    test.use({ guardedAzureDelete: true });
+
+    test("restores the original Azure operation without offering to resend after reload (J-08) @safety", async ({
+      page,
+      canvas
+    }) => {
+      await setScenarioWithoutActiveDeployment(canvas);
+      const operationId = await canvas.seedGuardedAzureDelete();
+      await gotoCanvas(page, canvas, "environment");
+      await waitForOperationState(page, operationId, "running");
+      const panel = page.locator("#env-progress-panel");
+      await expect(panel).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Retry Deletion" })
+      ).toHaveCount(0);
+      await gotoCanvas(page, canvas, "environment");
+      await waitForOperationState(page, operationId, "running");
+      await expect(panel).toBeVisible();
+      await expect(
+        page.getByRole("button", { name: "Retry Deletion" })
+      ).toHaveCount(0);
+      expect(
+        canvas.requests.some(
+          ({ method, path }) =>
+            method === "POST" && path.includes("delete-environment")
+        )
+      ).toBe(false);
+    });
+  });
+
   test("deletes an Azure environment through the tracked operation and keeps a dismissed panel gone across a reload @safety", async ({
     page,
     canvas

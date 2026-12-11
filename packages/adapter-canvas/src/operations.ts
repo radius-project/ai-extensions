@@ -980,7 +980,9 @@ export function readOperationControl(value: any): OperationControlRecord {
         completedAt: isoOrNull(entry.completedAt),
         outcome: isoOrNull(entry.outcome),
         ...(isWorkflowCancellationTarget(entry.workflowCancellation) ?
-          { workflowCancellation: structuredClone(entry.workflowCancellation) }
+          {
+            workflowCancellation: structuredClone(entry.workflowCancellation)
+          }
         : {})
       });
     }
@@ -2704,6 +2706,48 @@ export function matchDeleteOperationEnvironment(
     ) ?
       operation
     : null;
+}
+
+export function hasUnverifiedLegacyAzureDelete(op: any): boolean {
+  const saved = op?.request ?? op?.deleteRecovery;
+  return (
+    op?.kind === OPERATION_KIND_DELETE &&
+    op.provider === "azure" &&
+    !Object.hasOwn(saved ?? {}, "guardedAzureDelete") &&
+    saved?.legacyAzureDeleteUsesClaim !== true &&
+    op.state !== "succeeded" &&
+    !(
+      op.state === "failed" &&
+      op.failure?.code === "operation-registration-persist-failed"
+    ) &&
+    !(
+      op.state === "succeeded_with_warnings" &&
+      op.stages?.some(
+        (stage: { id: string; state: string }) =>
+          stage.id === STAGE_DELETE_STATE_PACKAGE && stage.state === "succeeded"
+      )
+    ) &&
+    !(
+      op.state === "action_required" &&
+      op.terminal?.code === "environment-has-applications"
+    )
+  );
+}
+
+export function isUnverifiedLegacyAzureDeleteForTarget(
+  op: any,
+  repo: string,
+  environment: string,
+  repoId: number | undefined
+): boolean {
+  const saved = op?.request ?? op?.deleteRecovery;
+  return (
+    hasUnverifiedLegacyAzureDelete(op) &&
+    normalizeIdentityPart(op.environment) ===
+      normalizeIdentityPart(environment) &&
+    (normalizeIdentityPart(op.repo) === normalizeIdentityPart(repo) ||
+      (typeof repoId === "number" && saved?.repoId === repoId))
+  );
 }
 
 /** The stable key for one cleanup-capable artifact, or "" when unidentifiable. */
@@ -6319,6 +6363,8 @@ const PERSISTED_OPERATION_KEYS = new Set([
 // app-registration stages depend on, or the AWS role, trust subjects, and
 // cluster its role cleanup depends on. We persist only these typed fields.
 interface PersistedDeleteRecovery {
+  guardedAzureDelete?: true | "unreadable";
+  legacyAzureDeleteUsesClaim?: true;
   repo?: string;
   environment?: string;
   provider?: string;
@@ -6337,6 +6383,13 @@ interface PersistedDeleteRecovery {
 function persistedDeleteRecovery(request: any): PersistedDeleteRecovery | null {
   if (!request || typeof request !== "object") return null;
   const out: PersistedDeleteRecovery = {};
+  if (Object.hasOwn(request, "guardedAzureDelete")) {
+    out.guardedAzureDelete =
+      request.guardedAzureDelete === true ? true : "unreadable";
+  }
+  if (request.legacyAzureDeleteUsesClaim === true) {
+    out.legacyAzureDeleteUsesClaim = true;
+  }
   for (const key of [
     "repo",
     "environment",
@@ -6534,6 +6587,14 @@ export function fromPersistedOperation(value: any): any {
 
 export function reconcileRestoredOperation(op: any): any {
   if (!op) return op;
+  if (
+    op.deleteRecovery &&
+    typeof op.deleteRecovery === "object" &&
+    Object.hasOwn(op.deleteRecovery, "guardedAzureDelete")
+  ) {
+    op.executionActive = false;
+    return op;
+  }
   if (op.verification?.acquisitionProvisional === true) {
     delete op.verification.acquisitionProvisional;
     delete op.verification.acquisitionProvisionalToken;
@@ -6789,7 +6850,11 @@ export function createRegistry({
       // Cleanup authority is a repository lock, not display history. Retaining
       // it is what lets a restart recover the old operation and prevents age or
       // count pruning from silently authorizing a second setup.
-      if (hasUnfinishedCleanupAuthority(op)) continue;
+      if (
+        hasUnfinishedCleanupAuthority(op) ||
+        hasUnverifiedLegacyAzureDelete(op)
+      )
+        continue;
       const age = now - new Date(op.endedAt || op.startedAt).getTime();
       if (age > RETAIN_TERMINAL_MS) {
         byId.delete(id);

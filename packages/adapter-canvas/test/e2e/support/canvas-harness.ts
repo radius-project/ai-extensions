@@ -494,6 +494,7 @@ interface CanvasHarnessOptions {
   mode?: CanvasHarnessMode;
   /** The developer-only AWS switch. Off by default, as users run. */
   awsEnabled?: boolean;
+  guardedAzureDelete?: boolean;
   /**
    * Cloud mode only: an absolute path to a real clone to run against, disjoint
    * from the checkout running the suite. The caller owns its lifecycle; the
@@ -1892,9 +1893,11 @@ export class CanvasHarness {
       const { bindDeploymentMutationReservation } =
         await import("../../../src/server/services/guarded-application-delete.js");
       ghModule = await import("../../../src/gh.js");
-      const applicationDeleteRecovery = createApplicationDeleteRecovery(
-        createDeploymentMutationClaims(path.join(rootParent, "mutation-claims"))
+      const mutationClaims = createDeploymentMutationClaims(
+        path.join(rootParent, "mutation-claims")
       );
+      const applicationDeleteRecovery =
+        createApplicationDeleteRecovery(mutationClaims);
       const reserveDeploymentMutation = bindDeploymentMutationReservation({
         recovery: applicationDeleteRecovery,
         prepareCredential: ghModule.primeGhIdentity,
@@ -1919,6 +1922,41 @@ export class CanvasHarness {
           return environmentOperationRunner;
         }
       });
+      const guardedAzureDelete =
+        options.guardedAzureDelete ?
+          await (async () => {
+            const { createProductionAzureEnvironmentDelete } =
+              await import("../../../src/runtime/production-azure-environment-delete.js");
+            const { successfulSelectedGhExecutor } =
+              await import("../../support/server/selected-gh.js");
+            const login = "fixture-user";
+            return createProductionAzureEnvironmentDelete({
+              admission: "disabled",
+              claims: mutationClaims,
+              selectedLogin: async () => login,
+              assertCurrent: () => {},
+              createExecutor: async () =>
+                successfulSelectedGhExecutor({
+                  login,
+                  async run(args) {
+                    if (args[0] !== "api")
+                      throw new Error("Unexpected guarded command.");
+                    const data =
+                      args[1] === "/user" ? { login, id: 17 }
+                      : args[1] === `/repos/${REPOSITORY}` ?
+                        { full_name: REPOSITORY, id: 5, default_branch: "main" }
+                      : null;
+                    if (!data) throw new Error("Unexpected guarded API call.");
+                    return {
+                      code: 0,
+                      stdout: JSON.stringify(data),
+                      stderr: ""
+                    };
+                  }
+                })
+            });
+          })()
+        : undefined;
       serverModule = {
         ...production,
         ...production.createProductionCanvasServerRuntime({
@@ -1927,6 +1965,7 @@ export class CanvasHarness {
           applicationDeleteRecovery,
           reserveDeploymentMutation,
           accountContext,
+          guardedAzureDelete,
           awsEnabled: options.awsEnabled ?? false,
           deploymentRuntime,
           serverDependencies: {
@@ -2214,6 +2253,67 @@ export class CanvasHarness {
     await operationModule.operations.persist();
     this.seededOperationIds.add(restored.operationId);
     return restored.operationId;
+  }
+
+  async seedGuardedAzureDelete() {
+    const operationModule = await import("../../../src/operations.js");
+    const { createDeploymentMutationClaims } =
+      await import("@radius-project/adapter-shared");
+    const environment = "fixture-environment";
+    const operation = operationModule.createOperation({
+      kind: "delete",
+      provider: "azure",
+      repo: REPOSITORY,
+      environment,
+      stages: operationModule.buildDeleteStages({ includeAzureCleanup: true })
+    });
+    operation.request = {
+      repo: REPOSITORY,
+      environment,
+      provider: "azure",
+      guardedAzureDelete: true
+    };
+    operationModule.operations.start(operation);
+    this.seededOperationIds.add(operation.operationId);
+    await operationModule.operations.persist();
+    const claims = createDeploymentMutationClaims(
+      path.join(this.rootDir, "mutation-claims")
+    );
+    const acquired = claims.reserveAzureDelete(
+      {
+        host: "github.com",
+        repository: REPOSITORY,
+        repositoryId: 5,
+        environment,
+        environmentId: 11,
+        accountId: 17,
+        login: "fixture-user",
+        operationId: "attempt",
+        tenantId: "tenant",
+        clientId: "client",
+        subscriptionId: "subscription",
+        resourceGroup: "group",
+        cluster: "cluster",
+        registry: "ghcr.io/fixture/state",
+        archive: "radius-state",
+        workflowId: 22,
+        workflowRevision: "a".repeat(40),
+        workflowChainDigest: "b".repeat(64)
+      },
+      { visibleOperationId: operation.operationId }
+    );
+    if (acquired.kind !== "acquired")
+      throw new Error("Cannot seed guarded Azure deletion.");
+    try {
+      acquired.owner.record({
+        kind: "possible-send",
+        correlationId: "env-delete-01234567-89ab-4cde-8f01-23456789abcd"
+      });
+      acquired.owner.record({ kind: "receipt", runId: 99, attempt: 1 });
+    } finally {
+      acquired.owner.close();
+    }
+    return operation.operationId;
   }
 
   /**
@@ -2623,15 +2723,18 @@ export class CanvasHarness {
 
 export const test = base.extend<{
   awsEnabled: boolean;
+  guardedAzureDelete: boolean;
   canvas: CanvasHarness;
 }>({
   // Opt in per describe block with `test.use({ awsEnabled: true })`.
   awsEnabled: [false, { option: true }],
-  canvas: async ({ page, awsEnabled }, use, testInfo) => {
+  guardedAzureDelete: [false, { option: true }],
+  canvas: async ({ page, awsEnabled, guardedAzureDelete }, use, testInfo) => {
     const canvas = await CanvasHarness.create({
       page,
       title: testInfo.title,
-      awsEnabled
+      awsEnabled,
+      guardedAzureDelete
     });
     try {
       await use(canvas);

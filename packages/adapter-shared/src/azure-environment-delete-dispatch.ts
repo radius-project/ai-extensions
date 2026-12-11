@@ -198,8 +198,12 @@ function runTitle(environment: string, correlationId: string): string {
 
 function matchesRun(
   run: Record<string, unknown>,
-  target: AzureEnvironmentDeleteTarget,
-  evidence: AzureEnvironmentDeleteDispatch
+  target: Pick<
+    AzureEnvironmentDeleteTarget,
+    "repoId" | "environment" | "login"
+  >,
+  evidence: Pick<AzureEnvironmentDeleteDispatch, "workflow" | "correlationId">,
+  accountId?: number
 ): boolean {
   return (
     positiveId(run.id) &&
@@ -214,9 +218,98 @@ function matchesRun(
     object(run.repository).id === target.repoId &&
     String(object(run.actor).login ?? "").toLowerCase() ===
       target.login.toLowerCase() &&
+    (accountId === undefined || object(run.actor).id === accountId) &&
     typeof run.created_at === "string" &&
     Number.isFinite(Date.parse(run.created_at))
   );
+}
+
+export function matchesGuardedAzureEnvironmentDeleteRun(
+  value: unknown,
+  runId: number,
+  target: Pick<
+    AzureEnvironmentDeleteTarget,
+    "repoId" | "environment" | "login"
+  >,
+  evidence: Pick<AzureEnvironmentDeleteDispatch, "workflow" | "correlationId">,
+  accountId: number
+): boolean {
+  const run = object(value);
+  return run.id === runId && matchesRun(run, target, evidence, accountId);
+}
+
+export async function findAzureEnvironmentDeleteRun(
+  target: Pick<
+    AzureEnvironmentDeleteTarget,
+    "repo" | "repoId" | "environment" | "login"
+  >,
+  evidence: Pick<AzureEnvironmentDeleteDispatch, "workflow" | "correlationId">,
+  ports: Pick<
+    AzureEnvironmentDeleteDispatchPorts,
+    "readGitHub" | "assertOwner"
+  >,
+  accountId?: number
+): Promise<number | null> {
+  const base = `/repos/${target.repo}/actions`;
+  const pageSize = 100;
+  const maxPages = 10;
+  let candidate: number | undefined;
+  let total: number | undefined;
+  const seen = new Set<number>();
+  for (let page = 1; page <= maxPages; page += 1) {
+    ports.assertOwner();
+    const response = object(
+      await ports.readGitHub(
+        `${base}/workflows/${evidence.workflow.id}/runs?event=workflow_dispatch&per_page=${pageSize}&page=${page}`
+      )
+    );
+    const runs = response.workflow_runs;
+    const count = response.total_count;
+    if (
+      !Array.isArray(runs) ||
+      runs.length > pageSize ||
+      typeof count !== "number" ||
+      !Number.isSafeInteger(count) ||
+      count < 0
+    ) {
+      throw new Error(
+        "GitHub returned invalid environment delete run evidence."
+      );
+    }
+    if (total !== undefined && count !== total) return null;
+    total = count;
+    for (const value of runs) {
+      const run = object(value);
+      if (accountId !== undefined) {
+        if (!positiveId(run.id) || seen.has(run.id)) return null;
+        seen.add(run.id);
+      }
+      if (!matchesRun(run, target, evidence, accountId)) continue;
+      if (candidate !== undefined || !positiveId(run.id)) return null;
+      candidate = run.id;
+    }
+    if (
+      runs.length < pageSize ||
+      (accountId !== undefined && seen.size === total)
+    ) {
+      if (
+        (page - 1) * pageSize + runs.length !== total ||
+        candidate === undefined
+      )
+        return null;
+      if (accountId !== undefined) {
+        ports.assertOwner();
+        const run = object(await ports.readGitHub(`${base}/runs/${candidate}`));
+        if (
+          run.id !== candidate ||
+          !matchesRun(run, target, evidence, accountId)
+        )
+          return null;
+      }
+      return candidate;
+    }
+  }
+  return null;
 }
 
 export async function runAzureEnvironmentDeleteDispatch(
@@ -360,51 +453,9 @@ export async function runAzureEnvironmentDeleteDispatch(
     const proof: AzureEnvironmentDeleteDispatch = pending;
     let runId = proof.runId;
     if (!runId) {
-      // Match the fresh dispatch nonce and the bound workflow identity.
-      // GitHub's clock and the local journal clock are not comparable.
-      const pageSize = 100;
-      const maxPages = 10;
-      let candidate: number | undefined;
-      let total: number | undefined;
-      for (let page = 1; page <= maxPages; page += 1) {
-        ports.assertOwner();
-        const response = object(
-          await ports.readGitHub(
-            `${base}/workflows/${proof.workflow.id}/runs?event=workflow_dispatch&per_page=${pageSize}&page=${page}`
-          )
-        );
-        const runs = response.workflow_runs;
-        const count = response.total_count;
-        if (
-          !Array.isArray(runs) ||
-          runs.length > pageSize ||
-          typeof count !== "number" ||
-          !Number.isSafeInteger(count) ||
-          count < 0
-        ) {
-          throw new Error(
-            "GitHub returned invalid environment delete run evidence."
-          );
-        }
-        if (total !== undefined && count !== total) break;
-        total = count;
-        const matches = runs
-          .map(object)
-          .filter((run) => matchesRun(run, target, proof));
-        if (matches.length > 0) {
-          if (
-            candidate !== undefined ||
-            matches.length !== 1 ||
-            !positiveId(matches[0].id)
-          )
-            break;
-          candidate = matches[0].id;
-        }
-        if (runs.length < pageSize) {
-          if ((page - 1) * pageSize + runs.length === total) runId = candidate;
-          break;
-        }
-      }
+      runId =
+        (await findAzureEnvironmentDeleteRun(target, proof, ports)) ??
+        undefined;
     }
     if (runId) {
       const run = object(await ports.readGitHub(runPath(runId)));

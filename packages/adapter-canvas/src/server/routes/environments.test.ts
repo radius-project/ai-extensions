@@ -631,69 +631,94 @@ describe("environments — delete-environment refusal ladder", () => {
     expect(body.error).toContain("boom");
   });
 
-  it("clean pass: starts a delete operation and 202s with the client view", async () => {
-    const op: DeleteOperationRecord = {
-      operationId: "op-del-1",
-      currentStage: "delete-radius-env"
-    };
-    const createOperation = vi.fn(() => op);
-    const buildDeleteStages = vi.fn(() => [{ id: "s", state: "pending" }]);
-    const startOperation = vi.fn(() => ({ ok: true as const, operation: op }));
-    const persistOperations = vi.fn(() => Promise.resolve());
-    const toClientView = vi.fn(() => ({ operationId: "op-del-1", view: true }));
-    const scheduleEnvironmentOperation = vi.fn(() => true);
-    const discoverEnvironmentTarget = vi.fn(() =>
-      Promise.resolve({
+  it.each(["legacy", "coordinated", "guarded"] as const)(
+    "starts an eligible %s delete and persists its request before scheduling",
+    async (mode) => {
+      const op: DeleteOperationRecord = {
+        operationId: "op-del-1",
+        currentStage: "delete-radius-env"
+      };
+      const createOperation = vi.fn(() => op);
+      const buildDeleteStages = vi.fn(() => [{ id: "s", state: "pending" }]);
+      const startOperation = vi.fn(() => ({
+        ok: true as const,
+        operation: op
+      }));
+      const persistOperations = vi.fn(() => Promise.resolve());
+      const toClientView = vi.fn(() => ({
+        operationId: "op-del-1",
+        view: true
+      }));
+      const scheduleEnvironmentOperation = vi.fn(() => true);
+      const discoverEnvironmentTarget = vi.fn(() =>
+        Promise.resolve({
+          provider: "azure",
+          clientId: "app-123",
+          tenantId: "tenant-1",
+          repoId: 7
+        })
+      );
+      const unverifiedLegacyAzureDelete = vi.fn(() => undefined);
+      const { recording, ctx } = context(
+        "POST",
+        "/api/delete-environment",
+        JSON.stringify({ repo: "o/r", environment: "dev" })
+      );
+      await handleDeleteEnvironment(
+        ctx,
+        deps({
+          readInstanceEntry: () => entryWith(),
+          resolveRepoAppName: () => Promise.resolve("app"),
+          resolveEnvDeployment: () => Promise.resolve(null),
+          discoverEnvironmentTarget,
+          unverifiedLegacyAzureDelete:
+            mode === "legacy" ? undefined : unverifiedLegacyAzureDelete,
+          guardedAzureDeleteAdmission:
+            mode === "guarded" ? "enabled" : "disabled",
+          createOperation,
+          buildDeleteStages,
+          startOperation,
+          persistOperations,
+          toClientView,
+          scheduleEnvironmentOperation
+        })
+      );
+      expect(buildDeleteStages).toHaveBeenCalledWith({
+        includeAzureCleanup: true,
+        includeAwsCleanup: false
+      });
+      expect(op.request).toEqual({
+        repo: "o/r",
+        environment: "dev",
         provider: "azure",
         clientId: "app-123",
         tenantId: "tenant-1",
-        repoId: 7
-      })
-    );
-    const { recording, ctx } = context(
-      "POST",
-      "/api/delete-environment",
-      JSON.stringify({ repo: "o/r", environment: "dev" })
-    );
-    await handleDeleteEnvironment(
-      ctx,
-      deps({
-        readInstanceEntry: () => entryWith(),
-        resolveRepoAppName: () => Promise.resolve("app"),
-        resolveEnvDeployment: () => Promise.resolve(null),
-        discoverEnvironmentTarget,
-        createOperation,
-        buildDeleteStages,
-        startOperation,
-        persistOperations,
-        toClientView,
-        scheduleEnvironmentOperation
-      })
-    );
-    expect(buildDeleteStages).toHaveBeenCalledWith({
-      includeAzureCleanup: true,
-      includeAwsCleanup: false
-    });
-    expect(op.request).toEqual({
-      repo: "o/r",
-      environment: "dev",
-      provider: "azure",
-      clientId: "app-123",
-      tenantId: "tenant-1",
-      repoId: 7
-    });
-    expect(startOperation).toHaveBeenCalledWith(op);
-    expect(persistOperations).toHaveBeenCalledOnce();
-    expect(recording.status).toBe(202);
-    expect(recording.headers["Location"]).toBe("/api/operations/op-del-1");
-    const body = JSON.parse(recording.body);
-    expect(body.operationId).toBe("op-del-1");
-    expect(body.operation).toEqual({ operationId: "op-del-1", view: true });
-    expect(scheduleEnvironmentOperation).toHaveBeenCalledWith(
-      ctx.instanceId,
-      op
-    );
-  });
+        repoId: 7,
+        ...(mode === "coordinated" ? { legacyAzureDeleteUsesClaim: true } : {}),
+        ...(mode === "guarded" ? { guardedAzureDelete: true } : {})
+      });
+      expect(startOperation).toHaveBeenCalledWith(op);
+      expect(persistOperations).toHaveBeenCalledOnce();
+      if (mode !== "legacy")
+        expect(unverifiedLegacyAzureDelete).toHaveBeenCalledWith(
+          "o/r",
+          "dev",
+          7
+        );
+      expect(persistOperations.mock.invocationCallOrder[0]).toBeLessThan(
+        scheduleEnvironmentOperation.mock.invocationCallOrder[0]
+      );
+      expect(recording.status).toBe(202);
+      expect(recording.headers["Location"]).toBe("/api/operations/op-del-1");
+      const body = JSON.parse(recording.body);
+      expect(body.operationId).toBe("op-del-1");
+      expect(body.operation).toEqual({ operationId: "op-del-1", view: true });
+      expect(scheduleEnvironmentOperation).toHaveBeenCalledWith(
+        ctx.instanceId,
+        op
+      );
+    }
+  );
 
   it("records a scheduling failure even when its corrective save fails", async () => {
     const op: DeleteOperationRecord = {

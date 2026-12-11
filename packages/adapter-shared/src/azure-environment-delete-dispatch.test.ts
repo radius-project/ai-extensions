@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { DELETE_ENV_GUARD_STEP_NAME } from "@radius-project/core";
 import {
+  findAzureEnvironmentDeleteRun,
   readAzureEnvironmentDeleteDispatch,
   runAzureEnvironmentDeleteDispatch,
   type AzureEnvironmentDeleteDispatch,
@@ -110,6 +111,51 @@ function setup() {
   } satisfies AzureEnvironmentDeleteDispatchPorts;
   return { ports, saved: () => saved };
 }
+
+describe("guarded Azure receipt recovery", () => {
+  const accountId = 17;
+  const candidate = { ...run, actor: { id: accountId, login: target.login } };
+
+  it("re-reads a candidate and rejects an attempt changed after listing", async () => {
+    const readGitHub = vi
+      .fn<(path: string) => Promise<unknown>>()
+      .mockResolvedValueOnce({ total_count: 1, workflow_runs: [candidate] })
+      .mockResolvedValueOnce({ ...candidate, run_attempt: 2 });
+    await expect(
+      findAzureEnvironmentDeleteRun(
+        target,
+        prepared,
+        { readGitHub, assertOwner: () => {} },
+        accountId
+      )
+    ).resolves.toBeNull();
+    expect(readGitHub.mock.calls[1]).toEqual([
+      `/repos/${target.repo}/actions/runs/${candidate.id}`
+    ]);
+  });
+
+  it.each([
+    [
+      "duplicate IDs",
+      { total_count: 2, workflow_runs: [candidate, candidate] }
+    ],
+    ["incomplete listing", { total_count: 2, workflow_runs: [candidate] }]
+  ] as const)(
+    "does not adopt a run from a listing with %s",
+    async (_, listing) => {
+      const readGitHub = vi.fn(async () => listing);
+      await expect(
+        findAzureEnvironmentDeleteRun(
+          target,
+          prepared,
+          { readGitHub, assertOwner: () => {} },
+          accountId
+        )
+      ).resolves.toBeNull();
+      expect(readGitHub).toHaveBeenCalledTimes(1);
+    }
+  );
+});
 
 describe("Azure environment delete dispatch", () => {
   it("saves bound intent before sending, uses the Azure provider pin, then saves the receipt before reading", async () => {

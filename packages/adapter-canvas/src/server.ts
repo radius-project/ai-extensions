@@ -142,11 +142,20 @@ import {
   toClientView,
   createOperation,
   buildDeleteStages,
+  finish,
+  setStageState,
   OPERATION_KIND_DELETE,
+  isUnverifiedLegacyAzureDeleteForTarget,
   matchDeleteOperationEnvironment,
   providerMutationRecord,
   settleProviderMutation
 } from "./operations.js";
+import {
+  createGuardedAzureDeleteCanvas,
+  guardedAzureDeleteLocator,
+  type GuardedAzureDeleteCanvasRuntime
+} from "./runtime/guarded-azure-delete-canvas.js";
+import { runWithLegacyAzureEnvironmentClaim } from "./server/services/legacy-azure-environment-claim.js";
 
 import {
   prepareSourceRefResources,
@@ -1591,6 +1600,10 @@ export function createInstanceRequestCoordinator(
     createExecution: ProductionEnvironmentBinding["createExecution"];
     operationControl: OperationControlService;
     servers: ReadonlyMap<string, CanvasServerEntry>;
+    guardedAzureDelete?: ReturnType<typeof createGuardedAzureDeleteCanvas>;
+    reserveLegacyAzureDelete?: Parameters<
+      typeof runWithLegacyAzureEnvironmentClaim
+    >[2];
   }
 ) {
   const { awsEnabled } = dependencies;
@@ -1602,6 +1615,7 @@ export function createInstanceRequestCoordinator(
   const attachment = dependencies.executionOwner.attach(instanceId);
   const deletionAttachment =
     dependencies.executionOwner.attachDeletion(instanceId);
+  const freshLegacyDeletes = new Set<string>();
   const scope: typeof attachment = {
     ...attachment,
     schedule(operationId, task) {
@@ -1624,8 +1638,8 @@ export function createInstanceRequestCoordinator(
         entry.state.verifyRunUrl = verifyRunUrl;
       }
     },
-    runDeletion: (operation) =>
-      runEnvironmentDeletion(operation, {
+    runDeletion: async (operation) => {
+      const ports: EnvironmentDeletionPorts = {
         ...environmentDeletionPorts,
         reportStatePackageDeletionFailure: async (input) => {
           const result = await invokeSessionPrompt(
@@ -1639,10 +1653,71 @@ export function createInstanceRequestCoordinator(
             );
           }
         }
-      })
+      };
+      if (
+        operation.provider !== "azure" ||
+        !dependencies.reserveLegacyAzureDelete
+      ) {
+        await runEnvironmentDeletion(operation, ports);
+        return;
+      }
+      if (!freshLegacyDeletes.delete(operation.operationId)) {
+        throw new Error(
+          "Ownership of the earlier legacy Azure deletion cannot be proven. Inspect the original action and resources; Radius will not replay it."
+        );
+      }
+      await runWithLegacyAzureEnvironmentClaim(
+        operation,
+        ports,
+        dependencies.reserveLegacyAzureDelete,
+        (owned) => runEnvironmentDeletion(operation, owned)
+      );
+    }
   });
   const serverOwnedToken = randomUUID();
   const browserMutationNonce = randomUUID();
+
+  function scheduleGuardedDelete(
+    operationId: string,
+    action: "start" | "retry" | "recover"
+  ): boolean {
+    const guarded = dependencies.guardedAzureDelete;
+    if (
+      !guarded ||
+      !attachment.isCurrent() ||
+      deletionAttachment.isShuttingDown() ||
+      deletionAttachment.hasTask(operationId)
+    )
+      return false;
+    deletionAttachment.schedule(operationId, {
+      async run() {
+        if (deletionAttachment.isShuttingDown()) return;
+        const operation = operations.get(operationId);
+        const result = await guarded.execute(action, operation);
+        if (
+          result.kind === "completed" &&
+          operation &&
+          operation.state !== "succeeded"
+        ) {
+          for (const stage of operation.stages)
+            setStageState(operation, stage.id, "succeeded");
+          operation.state = "running";
+          operation.failure = null;
+          finish(operation, "succeeded", { announce: action !== "recover" });
+          await operations.persist();
+        }
+      },
+      async failed(error) {
+        console.error(
+          "[radius] guarded Azure deletion could not be reconciled:",
+          redactGhCredentials(errorMessage(error))
+        );
+      },
+      settling: () => undefined,
+      settled: () => undefined
+    });
+    return true;
+  }
 
   function startRecoveredTasks(): void {
     for (const op of operations.all()) startRecoveredTask(op.operationId);
@@ -1651,6 +1726,12 @@ export function createInstanceRequestCoordinator(
   function startRecoveredTask(operationId: string): void {
     const op = operations.get(operationId);
     if (!op) return;
+    const locator = guardedAzureDeleteLocator(op);
+    if (locator.kind !== "legacy") {
+      if (locator.kind === "guarded")
+        scheduleGuardedDelete(operationId, "recover");
+      return;
+    }
     if (op.kind === "delete") {
       if (!attachment.isCurrent() || deletionAttachment.isShuttingDown())
         return;
@@ -1735,7 +1816,16 @@ export function createInstanceRequestCoordinator(
     isServerOwned,
     validateBrowserMutation,
     detach: attachment.detach,
-    scheduleEnvironmentOperation: execution.scheduleEnvironmentOperation,
+    scheduleGuardedDelete,
+    scheduleEnvironmentOperation(operation: { operationId: string }) {
+      const saved = operations.get(operation.operationId);
+      if (guardedAzureDeleteLocator(saved).kind !== "legacy")
+        return scheduleGuardedDelete(operation.operationId, "start");
+      const scheduled = execution.scheduleEnvironmentOperation(operation);
+      if (scheduled && saved?.provider === "azure")
+        freshLegacyDeletes.add(operation.operationId);
+      return scheduled;
+    },
     scheduleCommandTask: execution.scheduleCommandTask
   };
 }
@@ -1782,6 +1872,10 @@ export interface ProductionCanvasServerRuntimeOptions {
   deploymentRuntime: DeploymentRuntime;
   accountContext: EnvironmentAccountContext;
   environmentDeletionPorts?: EnvironmentDeletionCoordinatorPorts;
+  guardedAzureDelete?: GuardedAzureDeleteCanvasRuntime;
+  reserveLegacyAzureDelete?: Parameters<
+    typeof runWithLegacyAzureEnvironmentClaim
+  >[2];
   applicationDeleteRecovery: Parameters<
     typeof createApplicationDeleteBinding
   >[0]["recovery"];
@@ -1807,6 +1901,9 @@ export interface ProductionCanvasServerRuntimeOptions {
 export function createProductionCanvasServerRuntime(
   options: ProductionCanvasServerRuntimeOptions
 ) {
+  const guardedAzureDelete =
+    options.guardedAzureDelete &&
+    createGuardedAzureDeleteCanvas(options.guardedAzureDelete);
   let authoringLifecycle:
     | Parameters<HostCallbackDependencies["setAuthoringLifecycle"]>[0]
     | undefined;
@@ -1979,11 +2076,24 @@ export function createProductionCanvasServerRuntime(
   // Composition root for the migrated `operations-status` family. Reads, creates,
   // and resumable actions each receive only the registry, mutation, persistence,
   // projection, and per-instance scheduling seams they invoke.
-  const operationResume: OperationResumeService = (
+  const operationResume: OperationResumeService = async (
     input,
     readInput,
     publish
   ) => {
+    if (
+      guardedAzureDeleteLocator(operations.get(input.operationId)).kind !==
+      "legacy"
+    ) {
+      const result = {
+        status: 409,
+        body: {
+          error: "Guarded Azure deletion cannot use setup recovery controls."
+        }
+      };
+      publish?.(result);
+      return result;
+    }
     if (input.instanceId === undefined && input.isCurrent && input.schedule) {
       return environment.resume(input, readInput, publish);
     }
@@ -2016,6 +2126,7 @@ export function createProductionCanvasServerRuntime(
       latestAny: () => operations.latestAny(),
       get: (operationId) => operations.get(operationId),
       toClientView: (record: any) => toClientView(record, { awsEnabled }),
+      readGuardedDeleteStatus: guardedAzureDelete?.status,
       productVersion: resolveGeneratorVersion,
       now: () => Date.now()
     },
@@ -2028,9 +2139,68 @@ export function createProductionCanvasServerRuntime(
     environment.start
   );
 
-  const operationControl: OperationControlService = (input, publish) => {
-    if (operations.get(input.operationId)?.kind !== "delete")
+  const operationControl: OperationControlService = async (input, publish) => {
+    const operation = operations.get(input.operationId);
+    const locator = guardedAzureDeleteLocator(operation);
+    if (locator.kind !== "legacy") {
+      const coordinator =
+        input.instanceId && instanceRequestCoordinators.get(input.instanceId);
+      const controlIsCurrent = () =>
+        Boolean(
+          coordinator &&
+          input.instanceId &&
+          instanceRequestCoordinators.get(input.instanceId) === coordinator &&
+          (input.isCurrent?.() ?? true)
+        );
+      const status =
+        (
+          locator.kind === "guarded" &&
+          guardedAzureDelete?.admission === "enabled" &&
+          input.command === "retry" &&
+          input.retryKind === "deletion" &&
+          !input.abandon &&
+          controlIsCurrent()
+        ) ?
+          await guardedAzureDelete.status(operation)
+        : null;
+      const scheduled =
+        status &&
+        "retry" in status &&
+        status.retry &&
+        controlIsCurrent() &&
+        coordinator &&
+        coordinator.scheduleGuardedDelete(input.operationId, "retry");
+      const result =
+        scheduled ?
+          {
+            status: 202,
+            body: { operation: toClientView(operation, { awsEnabled }) }
+          }
+        : {
+            status: 409,
+            body: {
+              code: "guarded-azure-deletion",
+              error:
+                "Inspect the exact guarded Azure deletion. Legacy operation controls cannot be used."
+            }
+          };
+      publish?.(result);
+      return result;
+    }
+    if (operation?.kind !== "delete")
       return environment.control(input, publish);
+    if (operation.provider === "azure" && options.reserveLegacyAzureDelete) {
+      const result = {
+        status: 409,
+        body: {
+          code: "legacy-azure-deletion-unverified",
+          error:
+            "Inspect the exact legacy Azure deletion. Its effects cannot be proven safe to replay."
+        }
+      };
+      publish?.(result);
+      return result;
+    }
     const original =
       input.instanceId === undefined ?
         undefined
@@ -2339,9 +2509,27 @@ export function createProductionCanvasServerRuntime(
     appParams,
     resolveRepoAppName: (repo, branch) => resolveRepoAppName(repo, branch),
     resolveEnvDeployment: (repo, environment, appName) =>
-      resolveEnvDeployment(repo, environment, appName),
+      resolveEnvDeployment(repo, environment, appName, cliExecPort),
     logError: (message) => console.error(message),
-    discoverEnvironmentTarget: createEnvironmentTargetReader(runCommand),
+    discoverEnvironmentTarget: createEnvironmentTargetReader(
+      (command, args, options) =>
+        runCommand(command, args, options, cliExecPort)
+    ),
+    guardedAzureDeleteAdmission: guardedAzureDelete?.admission,
+    unverifiedLegacyAzureDelete:
+      options.reserveLegacyAzureDelete ?
+        (repo, environment, repoId) =>
+          operations
+            .all()
+            .find((op: unknown) =>
+              isUnverifiedLegacyAzureDeleteForTarget(
+                op,
+                repo,
+                environment,
+                repoId
+              )
+            )
+      : undefined,
     activeDeleteOperation: (repo, environment) => {
       return matchDeleteOperationEnvironment(
         operations.running(repo),
@@ -2465,6 +2653,8 @@ export function createProductionCanvasServerRuntime(
               createExecution: environment.createExecution,
               operationControl: (input, publish) =>
                 operationControl({ ...input, instanceId: undefined }, publish),
+              guardedAzureDelete,
+              reserveLegacyAzureDelete: options.reserveLegacyAzureDelete,
               servers: instances
             }
           );

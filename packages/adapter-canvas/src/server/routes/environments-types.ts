@@ -118,6 +118,12 @@ export interface EnvironmentsDependencies extends VerificationStatusDependencies
     repo: string,
     environment: string
   ): Promise<import("@radius-project/core").EnvironmentDeleteTarget>;
+  guardedAzureDeleteAdmission?: "disabled" | "enabled";
+  unverifiedLegacyAzureDelete?(
+    repo: string,
+    environment: string,
+    repoId: number | undefined
+  ): DeleteOperationRecord | undefined;
   // Async delete-operation lifecycle (issue #303). Shares the create flow's
   // OperationRecord registry, persistence, and server-owned task scheduler.
   activeDeleteOperation(
