@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { FakeAws, isFakeAwsWrite } from "./fake-aws.js";
+import { RDS_DOCDB_NOT_OFFERED } from "./recorded-errors.js";
 
 const REGION = "us-east-2";
+const DOCDB_FILTER = "Name=engine,Values=docdb";
 const TAGS = [{ Key: "radapp.io/environment", Value: "env-id" }];
 
 function aws() {
@@ -382,6 +384,80 @@ describe("FakeRds", () => {
         "--skip-final-snapshot"
       ]).stderr
     ).toContain("(DBInstanceNotFound)");
+  });
+
+  it("answers a DocumentDB read in a Region without DocumentDB as RDS does", () => {
+    const fake = aws();
+    const west = (verb: string, ...args: string[]) =>
+      fake.run(["rds", verb, "--region", "us-west-1", ...args]);
+    expect(west("describe-db-instances", "--filters", DOCDB_FILTER)).toEqual({
+      code: RDS_DOCDB_NOT_OFFERED.code,
+      stdout: RDS_DOCDB_NOT_OFFERED.stdout,
+      stderr: RDS_DOCDB_NOT_OFFERED.stderr
+    });
+    for (const [verb, operation, ...args] of [
+      ["describe-db-clusters", "DescribeDBClusters"],
+      [
+        "describe-db-cluster-snapshots",
+        "DescribeDBClusterSnapshots",
+        "--snapshot-type",
+        "manual"
+      ],
+      ["describe-db-instances", "DescribeDBInstances"]
+    ] as const)
+      expect(
+        west(verb, ...args, "--filters", "Name=engine,Values=mysql,docdb")
+          .stderr
+      ).toBe(
+        `\naws: [ERROR]: An error occurred (InvalidParameterValue) when calling the ${operation} operation: Unrecognized engine name: docdb\n`
+      );
+    // Without the docdb filter, and where DocumentDB is offered, it answers.
+    expect(json(west("describe-db-instances").stdout).DBInstances).toEqual([]);
+    expect(
+      json(
+        west("describe-db-clusters", "--filters", "Name=engine,Values=mysql")
+          .stdout
+      ).DBClusters
+    ).toEqual([]);
+    expect(
+      json(rds(fake, "describe-db-clusters", "--filters", DOCDB_FILTER).stdout)
+        .DBClusters
+    ).toEqual([]);
+  });
+
+  it("refuses to hold DocumentDB in a Region without it", () => {
+    const fake = aws();
+    const west = { region: "us-west-1", vpcId: "vpc-2", tags: TAGS };
+    expect(() =>
+      fake.rds.addDocDbDatabase({ ...west, name: "mongo-abc" })
+    ).toThrow("DocumentDB isn't offered in us-west-1");
+    expect(() =>
+      fake.rds.addClusterSnapshot({ ...west, id: "mongo-abc-final" })
+    ).toThrow("DocumentDB isn't offered in us-west-1");
+    expect(() =>
+      fake.rds.addInstance({
+        ...west,
+        id: "mongo-abc",
+        subnetGroup: "mongo-abc",
+        parameterGroup: "default.docdb5.0",
+        engine: "docdb"
+      })
+    ).toThrow("DocumentDB isn't offered in us-west-1");
+    fake.rds.addInstance({
+      ...west,
+      id: "postgresql-abc",
+      subnetGroup: "postgresql-abc",
+      parameterGroup: "postgresql-abc",
+      engine: "postgres"
+    });
+    expect(fake.rds.snapshot()).toMatchObject({
+      instances: [
+        { region: REGION, id: "mysql-abc" },
+        { region: "us-west-1", id: "postgresql-abc" }
+      ],
+      clusters: [],
+      clusterSnapshots: []
+    });
   });
 });
 
