@@ -1,3 +1,4 @@
+import { DELETE_FAILED_STATUS } from "@radius-project/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -11,7 +12,6 @@ import {
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
-import { DELETE_FAILED_STATUS } from "../../../src/server/services/delete-conflict.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
 import {
   azureLifecycleWorkflows,

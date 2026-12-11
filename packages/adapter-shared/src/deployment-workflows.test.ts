@@ -106,8 +106,15 @@ describe("deployment workflow production bindings", () => {
       expect(
         providerWorkflow.getIn([...steps, preflight, "with", "force-delete"])
       ).toBe("${{ inputs.force }}");
-      expect(providerWorkflow.getIn([...steps, preflight + 1, "name"])).toBe(
-        credentialStep
+      const names = (
+        providerWorkflow.toJS() as {
+          jobs: { delete: { steps: { name: string }[] } };
+        }
+      ).jobs.delete.steps.map((step) => step.name);
+      // Only the offline AWS input check may sit between the identity
+      // preflight and the sign-in.
+      expect(names.slice(preflight + 1, names.indexOf(credentialStep))).toEqual(
+        provider === "azure" ? [] : ["Check AWS delete inputs"]
       );
     }
   );
@@ -171,6 +178,15 @@ describe("deployment workflow production bindings", () => {
       error: "must not run teardown"
     },
     {
+      name: "teardown gated only on control-plane setup",
+      path: ["jobs", "run", "steps", 3],
+      value: {
+        uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
+        if: "${{ always() && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
+      },
+      error: "must not run teardown"
+    },
+    {
       name: "missing Radius model-aware command runner",
       path: ["jobs", "run", "steps", 2, "uses"],
       value: "another/action@fixture",
@@ -199,6 +215,32 @@ describe("deployment workflow production bindings", () => {
       ).rejects.toThrow(error);
     }
   );
+
+  it.each([
+    "${{ always() && steps.identity.outcome == 'success' }}",
+    "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
+  ])("accepts teardown gated on the identity preflight: %s", async (gate) => {
+    const h = fixture();
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+    const source = h.files.get(key);
+    if (!source) throw new Error("Missing fixture workflow");
+    const document = parseDocument(source);
+    document.setIn(["jobs", "run", "steps", 3], {
+      uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
+      if: gate
+    });
+    h.files.set(key, document.toString());
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).resolves.toBeUndefined();
+  });
 
   it.each(
     [

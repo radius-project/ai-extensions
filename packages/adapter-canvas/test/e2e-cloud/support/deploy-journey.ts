@@ -16,6 +16,7 @@
 //   deployment tears down the Radius application *while leaving the GitHub
 //   Environment and its credentials intact*. Asserting that cloud state is gone
 //   would be stage four written by mistake, and it would pass.
+import { DELETE_FAILED_STATUS } from "@radius-project/core";
 import {
   DELETE_APP_DISPATCHER_FILE,
   DELETE_AWS_FILE,
@@ -27,7 +28,6 @@ import {
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE
 } from "../../../src/infra.js";
-import { DELETE_FAILED_STATUS } from "../../../src/server/services/delete-conflict.js";
 import { RADIUS_WORKLOAD_KINDS } from "./radius-workload-kinds.js";
 import { REQUIRED_DEFAULT_BRANCH_WORKFLOWS } from "./create-environment-journey.js";
 import {

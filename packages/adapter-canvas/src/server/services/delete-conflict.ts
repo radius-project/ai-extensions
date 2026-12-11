@@ -46,9 +46,6 @@ import {
 
 export { DELETE_RESULT_ARTIFACT, DELETE_RESULT_FILE };
 
-/** The deployment status a failed delete run is reported under. */
-export { DELETE_FAILED_STATUS };
-
 export type DeleteConflictProbe =
   | {
       state: "conflict";

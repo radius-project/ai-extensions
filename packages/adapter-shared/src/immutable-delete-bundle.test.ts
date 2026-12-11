@@ -282,6 +282,7 @@ describe("unregistered immutable application deletion", () => {
     });
     expect(request.verifyApproval).toHaveBeenCalledWith({
       accountId: 17,
+      repositoryId: 64,
       correlationId: "dep-one",
       target: request.target,
       identity: expect.objectContaining({
@@ -319,6 +320,111 @@ describe("unregistered immutable application deletion", () => {
     expect(request.github.verifyIdentity).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [1, undefined],
+    [1, { artifactId: 0, digest: "a".repeat(64) }],
+    [1, { artifactId: 7, digest: "not-a-digest" }],
+    [2, { artifactId: 7, digest: "a".repeat(64) }]
+  ] as const)(
+    "refuses force for unsafe attempt or proof (%j, %j)",
+    async (runAttempt, forceProof) => {
+      const { request, send } = await execution();
+      const failed = { ...deployment, status: "delete-failed", runAttempt };
+      request.github.resolveDeployment.mockResolvedValue(failed);
+      const verifyApproval = vi.fn(async () => true);
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          selection: failed,
+          force: true,
+          forceAuthorization: {
+            probeConflict: async () => ({ state: "conflict", forceProof }),
+            verifyApproval
+          }
+        })
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("verifiable conflict artifact")
+      });
+      expect(request.verifyApproval).not.toHaveBeenCalled();
+      expect(verifyApproval).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["artifact ID", { artifactId: 8 }],
+    ["digest", { digest: "b".repeat(64) }]
+  ] as const)(
+    "refuses force when only the conflict %s changes after approval",
+    async (_field, change) => {
+      const { request, send } = await execution();
+      const failed = { ...deployment, status: "delete-failed" };
+      request.github.resolveDeployment.mockResolvedValue(failed);
+      const originalProof = { artifactId: 7, digest: "a".repeat(64) };
+      const probeConflict = vi
+        .fn(async () => ({
+          state: "conflict" as const,
+          forceProof: { ...originalProof, ...change }
+        }))
+        .mockResolvedValueOnce({
+          state: "conflict",
+          forceProof: originalProof
+        });
+      const verifyApproval = vi.fn(async () => true);
+
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          selection: failed,
+          force: true,
+          forceAuthorization: { probeConflict, verifyApproval }
+        })
+      ).rejects.toThrow("or its force evidence changed");
+      const approved = expect.objectContaining({
+        identity: expect.objectContaining({ forceProof: originalProof })
+      });
+      expect(request.verifyApproval).toHaveBeenCalledExactlyOnceWith(approved);
+      expect(verifyApproval).toHaveBeenCalledExactlyOnceWith(approved);
+      expect(probeConflict).toHaveBeenCalledTimes(2);
+      expect(probeConflict.mock.invocationCallOrder[1]).toBeGreaterThan(
+        verifyApproval.mock.invocationCallOrder[0]
+      );
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["approved_force_proof", "approved-force-proof"])(
+    "does not ask for force approval when the verified bundle lacks %s",
+    async (missingInput) => {
+      const { request, send } = await execution();
+      const file = request.github.file;
+      const verifyApproval = vi.fn(async () => true);
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          force: true,
+          github: {
+            ...request.github,
+            async file(...args) {
+              const content = await file(...args);
+              return content?.replaceAll(missingInput, "legacy-proof") ?? null;
+            }
+          },
+          forceAuthorization: {
+            probeConflict: async () => {
+              throw new Error("Must not probe an incompatible bundle.");
+            },
+            verifyApproval
+          }
+        })
+      ).rejects.toThrow("does not support guarded force deletion");
+      expect(request.verifyApproval).not.toHaveBeenCalled();
+      expect(verifyApproval).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
 
   it("uses the combined bundle for an admitted AWS deployment", async () => {
     const { request, send } = await execution(true);

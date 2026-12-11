@@ -25,10 +25,25 @@ describe("classifyCompletedDeleteEnvRun", () => {
       { name: DELETE_ENV_GUARD_STEP_NAME, conclusion: "success" },
       { name: "Delete Radius resource", conclusion: "failure" }
     ]);
-    expect(result.outcome).toBe("failed");
-    if (result.outcome === "failed") {
-      expect(result.detail).toContain('conclusion "failure"');
-    }
+    expect(result).toEqual({
+      outcome: "failed",
+      detail:
+        'The delete-environment workflow finished with conclusion "failure". Failed step: Delete Radius resource.'
+    });
+  });
+
+  it("names each failed step once, so a preflight failure says what to fix", () => {
+    const result = classifyCompletedDeleteEnvRun("failure", [
+      { name: "Check AWS delete inputs", conclusion: "failure" },
+      { name: "Set up control plane", conclusion: "skipped" },
+      { name: "Verify EKS Access", conclusion: "cancelled" },
+      { conclusion: "failure" },
+      { name: "Check AWS delete inputs", conclusion: "failure" },
+      { name: "Teardown", conclusion: "failure" }
+    ]);
+    expect(result.outcome === "failed" && result.detail).toBe(
+      'The delete-environment workflow finished with conclusion "failure". Failed step: Check AWS delete inputs, Teardown.'
+    );
   });
 
   it("does not treat a skipped guard step as apps_present", () => {
@@ -40,9 +55,10 @@ describe("classifyCompletedDeleteEnvRun", () => {
 
   it("labels an unknown conclusion when none is provided", () => {
     const result = classifyCompletedDeleteEnvRun(null, []);
-    expect(result.outcome).toBe("failed");
-    if (result.outcome === "failed") {
-      expect(result.detail).toContain('conclusion "unknown"');
-    }
+    expect(result).toEqual({
+      outcome: "failed",
+      detail:
+        'The delete-environment workflow finished with conclusion "unknown".'
+    });
   });
 });

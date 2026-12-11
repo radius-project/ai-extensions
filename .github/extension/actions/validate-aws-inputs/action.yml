@@ -1,12 +1,13 @@
 # yaml-language-server: $schema=https://www.schemastore.org/github-action.json
 ---
-# Offline checks of the AWS settings an AWS workflow reads, before it signs in
-# or changes anything. Each bad or empty variable becomes a coded error that
-# names the variable and the fix. The checks run from a script file so the job
+# Offline checks of the AWS settings an AWS workflow reads, and of the deploy's
+# recipe pack, command override, and parameters secret, before it signs in or
+# changes anything. Each bad or empty value becomes a coded error that names
+# it and the fix. The checks run from a script file so the job
 # log, which Canvas scans to classify a failed verify run, shows only what the
 # script prints.
 name: Radius - Validate AWS inputs
-description: Check the AWS environment variables an AWS workflow needs, without calling AWS.
+description: Check the AWS environment variables and deploy inputs an AWS workflow needs, without calling AWS.
 
 inputs:
   role-arn:
@@ -37,6 +38,30 @@ inputs:
     description: Set to "true" to check app-boundary-arn against this repository and account-id.
     required: false
     default: "false"
+  recipe-pack-url:
+    description: URL of the pinned aws-eks recipe pack the workflow deploys.
+    required: false
+    default: ""
+  recipe-pack-ref:
+    description: The 40-character commit recipe-pack-url reads the pack from.
+    required: false
+    default: ""
+  require-recipe-pack:
+    description: Set to "true" to check recipe-pack-url and recipe-pack-ref.
+    required: false
+    default: "false"
+  rad-commands:
+    description: >-
+      The deploy's rad command override. Empty passes; otherwise it must be one
+      allowed rad command or one JSON array of them.
+    required: false
+    default: ""
+  deploy-params:
+    description: >-
+      The RADIUS_DEPLOY_PARAMS secret. Empty passes; otherwise it must be exactly
+      one JSON object. Its value is never printed.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -52,4 +77,9 @@ runs:
         REQUIRE_SUBNET_IDS: ${{ inputs.require-subnet-ids }}
         AWS_APP_BOUNDARY_ARN: ${{ inputs.app-boundary-arn }}
         REQUIRE_APP_BOUNDARY_ARN: ${{ inputs.require-app-boundary-arn }}
+        RECIPE_PACK_URL: ${{ inputs.recipe-pack-url }}
+        RECIPE_PACK_REF: ${{ inputs.recipe-pack-ref }}
+        REQUIRE_RECIPE_PACK: ${{ inputs.require-recipe-pack }}
+        RAD_COMMANDS: ${{ inputs.rad-commands }}
+        RADIUS_DEPLOY_PARAMS: ${{ inputs.deploy-params }}
       run: bash "$GITHUB_ACTION_PATH/validate-aws-inputs.sh"
