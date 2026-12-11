@@ -716,6 +716,32 @@ describe("connections kept from the published model", () => {
       /could not be compiled to compare its connections/u
     );
   });
+
+  it("compares a connection to one instance of a resource loop", () => {
+    const caches = {
+      ...radiusResource("Radius.Data/redisCaches@2025-08-01-preview", {}),
+      copy: { name: "caches", count: 2 }
+    };
+    const looped = (index: number) => ({
+      caches,
+      web: {
+        ...containerEnv({}),
+        dependsOn: [`[format('caches[{0}]', ${index})]`]
+      }
+    });
+
+    assert.equal(runAgainstBaseline(looped(0), looped(0)).status, 0);
+    const result = runAgainstBaseline(looped(1), looped(0));
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /connection-lost: web: the published model connects web to caches\[0\]/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ caches: \{ source: caches\[0\]\.id/u
+    );
+  });
 });
 
 describe("managed Secret connection sources", () => {

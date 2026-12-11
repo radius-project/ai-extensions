@@ -807,10 +807,15 @@ function checkConnectionSources(
   return failed;
 }
 
+// A `dependsOn` entry for one instance of a resource loop, such as
+// `[format('caches[{0}]', 0)]`.
+const LOOP_INSTANCE =
+  /^\[format\('([A-Za-z_][A-Za-z0-9_]*)\[\{0\}\]', (.+)\)\]$/u;
+
 // The connections in a compiled template: each `dependsOn` pair between two
 // resources other than secrets and the application. Bicep lists only direct
 // references there, so a workload that reaches a database only through a
-// secret has no pair for it.
+// secret has no pair for it. A pair to a loop instance keeps its index.
 function connectionPairs(template) {
   const resources =
     isPlainObject(template?.resources) ? template.resources : {};
@@ -822,8 +827,15 @@ function connectionPairs(template) {
   for (const [from, resource] of Object.entries(resources)) {
     if (!counts(resource?.type) || !Array.isArray(resource.dependsOn)) continue;
     for (const to of resource.dependsOn) {
-      if (typeof to === "string" && counts(resources[to]?.type))
-        pairs.set(`${from}\u0000${to}`, [from, to]);
+      if (typeof to !== "string") continue;
+      const loop = LOOP_INSTANCE.exec(to);
+      const target = loop?.[1] ?? to;
+      if (counts(resources[target]?.type))
+        pairs.set(`${from}\u0000${to}`, {
+          from,
+          target,
+          reference: loop ? `${target}[${loop[2]}]` : to
+        });
     }
   }
   return pairs;
@@ -834,10 +846,10 @@ function connectionPairs(template) {
 function checkLostConnections(template, baseline, app) {
   const kept = connectionPairs(template);
   let failed = false;
-  for (const [key, [from, to]] of connectionPairs(baseline)) {
+  for (const [key, { from, target, reference }] of connectionPairs(baseline)) {
     if (kept.has(key)) continue;
     report(
-      `${app}: error connection-lost: ${from}: the published model connects ${from} to ${to}, and this model does not. A reference through a secret does not keep a connection. Add \`connections: { ${to}: { source: ${to}.id, disableDefaultEnvVars: true } }\` to ${from}, or reference ${to}'s properties in ${from}'s own settings.`
+      `${app}: error connection-lost: ${from}: the published model connects ${from} to ${reference}, and this model does not. A reference through a secret does not keep a connection. Add \`connections: { ${target}: { source: ${reference}.id, disableDefaultEnvVars: true } }\` to ${from}, or reference ${reference}'s properties in ${from}'s own settings.`
     );
     failed = true;
   }
