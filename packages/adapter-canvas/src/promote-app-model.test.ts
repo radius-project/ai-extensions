@@ -1050,18 +1050,19 @@ describe("publish", () => {
     for (const file of CUSTOM_TYPE_STAGED_FILES) {
       fs.writeFileSync(path.join(stagingDir, file), "artifact");
     }
-    fs.writeFileSync(
-      path.join(stagingDir, "custom-recipe-pack.bicep"),
-      "pack\n"
-    );
+    // One model carries a pack per cloud.
+    const packs = ["custom-recipe-pack.bicep", "custom-recipe-pack-aws.bicep"];
+    for (const pack of packs) {
+      fs.writeFileSync(path.join(stagingDir, pack), "pack\n");
+    }
 
     expect(run(target.root, ["--staging", stagingDir]).status).toBe(0);
-    for (const file of [
-      ...CUSTOM_TYPE_STAGED_FILES,
-      "custom-recipe-pack.bicep"
-    ]) {
+    for (const file of [...CUSTOM_TYPE_STAGED_FILES, ...packs]) {
       expect(fs.existsSync(path.join(target.radiusDir, file))).toBe(true);
     }
+    expect(stagedInGit(target.root)).toEqual(
+      expect.arrayContaining(packs.map((pack) => `.radius/${pack}`))
+    );
     // Run bookkeeping is never published.
     expect(fs.existsSync(path.join(target.radiusDir, STAGING_RUN_RECORD))).toBe(
       false

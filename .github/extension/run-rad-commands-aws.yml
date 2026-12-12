@@ -464,6 +464,10 @@ jobs:
         with:
           environment: ${{ inputs.environment }}
           app-file: ${{ env.APP_FILE }}
+          provider: aws
+          # The same cluster and subnets as the aws-eks provider pack.
+          eks-cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
 
       - name: Ensure routes Gateway infrastructure
         uses: radius-project/ai-extensions/.github/extension/actions/manage-routes-gateway@{{RADIUS_REF}}
