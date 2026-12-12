@@ -17,6 +17,10 @@ import {
 } from "@radius-project/core";
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 import {
+  findDeployParamSecretCollision,
+  provisionDeployParamSecrets
+} from "./deployment-param-secrets.js";
+import {
   needsWorkflowScope,
   shouldRetryWithKeyringCredential,
   WorkflowReadInterruptedError,
@@ -320,99 +324,6 @@ export function createDeployDispatchService(
       : { result: first, credentialSource: firstCredentialSource };
   };
 
-  // Ensure the environment carries the secret params the deployed app.bicep
-  // needs (an @secure() password, say). The workflow can ONLY read these from
-  // the RADIUS_DEPLOY_PARAMS secret — unlike the public rad commands they
-  // cannot be passed inline as a dispatch input — so if the secret is absent
-  // the deploy fails for a missing required parameter. Env creation seeds it,
-  // but that step is skipped when app.bicep is not present yet, so reconcile
-  // here. An existing secret is left untouched so an auto-generated value stays
-  // stable across redeploys (it cannot be read back to compare).
-  const provisionSecretParams = async (
-    repo: string,
-    environment: string,
-    secretParams: Record<string, string>,
-    log: (message: string) => void,
-    assertCurrent: () => void
-  ): Promise<string | null> => {
-    const deployParamsPresent = async (): Promise<boolean> => {
-      const r = await dependencies.runGh([
-        "api",
-        `/repos/${repo}/environments/${encodeURIComponent(
-          environment
-        )}/secrets`,
-        "--jq",
-        ".secrets[].name"
-      ]);
-      return (r.stdout || "")
-        .split("\n")
-        .map((s) => s.trim())
-        .includes("RADIUS_DEPLOY_PARAMS");
-    };
-    const present = await deployParamsPresent();
-    assertCurrent();
-    if (present) return null;
-    const names = Object.keys(secretParams).join(", ");
-    log(
-      'Provisioning RADIUS_DEPLOY_PARAMS for "' +
-        environment +
-        '" (' +
-        names +
-        ")..."
-    );
-    const setArgs = [
-      "secret",
-      "set",
-      "RADIUS_DEPLOY_PARAMS",
-      "--env",
-      environment,
-      "--repo",
-      repo
-    ];
-    const payload = JSON.stringify(secretParams);
-    // No credential fallback here. Writing a repository secret as whichever
-    // account happens to be active machine-wide is a silent identity change for
-    // a credential-bearing write, and the failures a secret write actually
-    // produces ("Resource not accessible…", 403, 404) never identify a missing
-    // `workflow` scope, so a retry could not be justified by the diagnostic
-    // either. The real error is surfaced with the account guidance instead.
-    assertCurrent();
-    const setRes = await dependencies.runGhWithStdin(setArgs, payload);
-    assertCurrent();
-    if (setRes.code !== 0) {
-      const env = dependencies.readProcessEnv();
-      const accountHint =
-        env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() ?
-          " The Copilot session token may not be allowed to write this repository's environment secrets; pick the GitHub account to act as in the Create Environment dialog, then retry."
-        : "";
-      const failure =
-        'Could not provision RADIUS_DEPLOY_PARAMS on environment "' +
-        environment +
-        '": ' +
-        (redactCredentials(setRes.stderr || "").trim() || "unknown error") +
-        ". The deploy would fail for a missing required parameter (" +
-        names +
-        "), so it was not started." +
-        accountHint;
-      log("❌ " + failure);
-      return failure;
-    }
-    const verified = await deployParamsPresent();
-    assertCurrent();
-    if (!verified) {
-      const failure =
-        'RADIUS_DEPLOY_PARAMS was accepted but is not present on environment "' +
-        environment +
-        '". The deploy would fail for a missing required parameter (' +
-        names +
-        "), so it was not started.";
-      log("❌ " + failure);
-      return failure;
-    }
-    log('✅ RADIUS_DEPLOY_PARAMS is set on "' + environment + '".');
-    return null;
-  };
-
   const prepareRadCommands = async (
     request: DeployDispatchRequest,
     environment: string,
@@ -430,6 +341,13 @@ export function createDeployDispatchService(
     if (!bicepSource?.trim())
       throw new Error("The selected model is missing or empty.");
     const parsed = dependencies.appParams(bicepSource);
+    const collision = findDeployParamSecretCollision(
+      parsed.filter((param) => param.secure).map((param) => param.name)
+    );
+    if (collision)
+      throw new Error(
+        `The secure parameters "${collision.parameters[0]}" and "${collision.parameters[1]}" both use the environment secret ${collision.secret}, because GitHub secret names ignore case. Rename one of them.`
+      );
     const resolved = dependencies.resolveDeployParams(parsed);
     const { public: publicParams, secret: secretParams } =
       dependencies.partitionParams(parsed, resolved);
@@ -1026,13 +944,16 @@ export function createDeployDispatchService(
       }
       if (Object.keys(secretParams).length > 0) {
         try {
-          const secretError = await provisionSecretParams(
+          // The workflow reads secure parameters only from environment
+          // secrets, never from dispatch inputs, so a missing one would fail
+          // the deploy.
+          const secretError = await provisionDeployParamSecrets(dependencies, {
             repo,
-            envForDeploy,
+            environment: envForDeploy,
             secretParams,
             log,
-            () => assertDispatchCurrent(request)
-          );
+            assertCurrent: () => assertDispatchCurrent(request)
+          });
           assertDispatchCurrent(request);
           if (secretError) {
             failPreflight("model-preflight-failed", secretError);

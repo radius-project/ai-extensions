@@ -53,8 +53,10 @@ deploy_params_has_key() {
 
 reset_discovery() {
     DECLARED_APP_PARAMS=()
+    DECLARED_SECURE_APP_PARAMS=()
     DECLARED_APP_PARAMS_LOADED=false
     GENERATED_APP_PARAMS=()
+    SECRET_APP_PARAMS=()
     DEPLOY_ARGS=()
     : >"${BICEP_CALLS}"
 }
@@ -74,6 +76,18 @@ run_generated_params_case() {
     append_generated_app_params
     if ((${#GENERATED_APP_PARAMS[@]} > 0)); then
         DEPLOY_ARGS+=("${GENERATED_APP_PARAMS[@]}")
+    fi
+}
+
+run_secret_params_case() {
+    local parameters="$1"
+
+    reset_discovery
+    write_template "${parameters}"
+    load_declared_app_params "${APP_FILE}"
+    append_param_secret_params
+    if ((${#SECRET_APP_PARAMS[@]} > 0)); then
+        DEPLOY_ARGS+=("${SECRET_APP_PARAMS[@]}")
     fi
 }
 
@@ -229,7 +243,58 @@ PATH="${original_path}"
 [[ "${DECLARED_APP_PARAMS_LOADED}" == "false" ]] ||
     fail "failed parameter extraction must not populate the parameter cache"
 
+# Each RADIUS_PARAM_* secret goes to the declared secure parameter whose name
+# matches without case. One the template doesn't declare (another app's, or a
+# parameter the model dropped) is not passed, since rad deploy rejects it.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_MONGODBPASSWORD":"m0ngo","RADIUS_PARAM_POSTGRESPASSWORD":"p=g w\"x","RADIUS_PARAM_REMOVED":"old","RADIUS_PARAM_PORT":"1"}'
+run_secret_params_case \
+    '{"mongoDbPassword":{"type":"securestring"},"postgresPassword":{"type":"secureString"},"port":{"type":"int"}}'
+assert_param_present "mongoDbPassword=m0ngo"
+assert_param_present 'postgresPassword=p=g w"x'
+assert_param_absent "removed=old"
+assert_param_absent "REMOVED=old"
+# A parameter that is no longer secure is inlined by the extension instead.
+assert_param_absent "port=1"
+[[ "${#DEPLOY_ARGS[@]}" == "4" ]] ||
+    fail "expected exactly two secret parameters, got ${DEPLOY_ARGS[*]}"
+
+# A key in RADIUS_DEPLOY_PARAMS wins, so a value an earlier deploy used never
+# changes.
+DEPLOY_PARAMS_JSON='{"mongodbpassword":"legacy"}'
+run_secret_params_case '{"mongoDbPassword":{"type":"securestring"}}'
+assert_param_absent "mongoDbPassword=m0ngo"
+DEPLOY_PARAMS_JSON=""
+
+# The workflow's own parameters are never replaced by a parameter secret.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_REGISTRYPASSWORD":"stolen","RADIUS_PARAM_IMAGE":"evil"}'
+run_secret_params_case \
+    '{"registryPassword":{"type":"securestring"},"image":{"type":"securestring"}}'
+[[ "${#DEPLOY_ARGS[@]}" == "0" ]] ||
+    fail "expected no secret parameters for workflow-supplied names"
+
+# No collected secrets: nothing to add.
+PARAM_SECRETS_JSON=""
+run_secret_params_case '{"mongoDbPassword":{"type":"securestring"}}'
+[[ "${#DEPLOY_ARGS[@]}" == "0" ]] ||
+    fail "expected no secret parameters without collected secrets"
+
+# Two secure parameters that differ only by case would share one secret, so the
+# deploy stops instead of passing one parameter's value to the other.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_PW":"one"}'
+reset_discovery
+write_template '{"pw":{"type":"securestring"},"PW":{"type":"securestring"}}'
+load_declared_app_params "${APP_FILE}"
+if append_param_secret_params 2>"${TEST_ROOT}/collision.err"; then
+    fail "expected a case collision to stop the deploy"
+fi
+grep -q "both use the environment secret RADIUS_PARAM_PW" \
+    "${TEST_ROOT}/collision.err" ||
+    fail "expected the collision error to name the shared secret"
+PARAM_SECRETS_JSON=""
+
 action_file="${SCRIPT_DIR}/action.yml"
+[[ "$(grep -c 'append_param_secret_params' "${action_file}")" == "2" ]] ||
+    fail "expected both deploy paths to pass parameter secrets"
 [[ "$(grep -c 'append_generated_app_params' "${action_file}")" == "2" ]] ||
     fail "expected both deploy paths to use generated parameter filtering"
 

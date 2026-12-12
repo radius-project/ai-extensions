@@ -1,0 +1,419 @@
+import { describe, expect, it } from "vitest";
+import {
+  DEPLOY_PARAM_LOCK_POLL_MS,
+  DEPLOY_PARAM_LOCK_STALE_MS,
+  DEPLOY_PARAM_LOCK_WAIT_MS,
+  deployParamSecretName,
+  findDeployParamSecretCollision,
+  provisionDeployParamSecrets
+} from "./deployment-param-secrets.js";
+import { createGitHubEnvironmentFake } from "../test/support/github-environment.js";
+
+const LOCK = "RADIUS_PARAM_LOCK";
+
+function setup(
+  github: ReturnType<typeof createGitHubEnvironmentFake>,
+  options: { id?: string; assertCurrent?: () => void } = {}
+) {
+  const logs: string[] = [];
+  const sleeps: number[] = [];
+  const provision = (secretParams: Record<string, string>) =>
+    provisionDeployParamSecrets(
+      {
+        id: () => options.id ?? "token-a",
+        runGh: github.runGh,
+        runGhWithStdin: github.runGhWithStdin,
+        readProcessEnv: () => ({}),
+        sleep: (ms) => {
+          sleeps.push(ms);
+          return Promise.resolve();
+        }
+      },
+      {
+        repo: "acme/widgets",
+        environment: "dev",
+        secretParams,
+        log: (message) => logs.push(message),
+        assertCurrent: options.assertCurrent ?? (() => {})
+      }
+    );
+  return { logs, sleeps, provision };
+}
+
+const secretWrites = (github: ReturnType<typeof createGitHubEnvironmentFake>) =>
+  github.calls.filter((args) => args[0] === "secret").map((args) => args[2]);
+
+describe("deploy parameter secret names", () => {
+  it("uses the upper-case parameter name, as GitHub stores it", () => {
+    expect(deployParamSecretName("mongoDbPassword")).toBe(
+      "RADIUS_PARAM_MONGODBPASSWORD"
+    );
+  });
+
+  it("reports secure parameters that differ only by case", () => {
+    expect(
+      findDeployParamSecretCollision([
+        "a",
+        "mongoDbPassword",
+        "mongodbPassword"
+      ])
+    ).toEqual({
+      secret: "RADIUS_PARAM_MONGODBPASSWORD",
+      parameters: ["mongoDbPassword", "mongodbPassword"]
+    });
+    expect(findDeployParamSecretCollision(["a", "b", "a"])).toBeNull();
+  });
+});
+
+describe("provisioning deploy parameter secrets", () => {
+  it("does nothing when every parameter is stored", async () => {
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_DBPASSWORD: "kept" }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "new" })).toBeNull();
+    expect(github.calls).toHaveLength(1);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("kept");
+  });
+
+  it("lists up to the environment's 100 secrets, not GitHub's default page of 30", async () => {
+    const stored = Object.fromEntries(
+      Array.from({ length: 60 }, (_, index) => [`A${index}`, "x"])
+    );
+    const github = createGitHubEnvironmentFake({
+      secrets: { ...stored, RADIUS_PARAM_DBPASSWORD: "kept" }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "new" })).toBeNull();
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("kept");
+  });
+
+  it("lets only one of two concurrent deploys create a parameter", async () => {
+    const github = createGitHubEnvironmentFake();
+    const first = setup(github, { id: "token-a" });
+    const second = setup(github, { id: "token-b" });
+
+    const results = await Promise.all([
+      first.provision({ dbPassword: "from-a" }),
+      second.provision({ dbPassword: "from-b" })
+    ]);
+
+    expect(results).toEqual([null, null]);
+    expect(secretWrites(github)).toEqual(["RADIUS_PARAM_DBPASSWORD"]);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("from-a");
+    expect(second.logs).toContain(
+      'Waiting for another deploy to "dev" to finish creating parameter secrets...'
+    );
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("creates what another deploy left missing once its lock is released", async () => {
+    // The other deploy held the lock for a different parameter and released it
+    // between our create attempt and our read of the holder.
+    let released = false;
+    const github = createGitHubEnvironmentFake({
+      variables: { [LOCK]: "token-other" },
+      intercept: (args) => {
+        if (!released && args[2] === "POST") {
+          released = true;
+          github.variables.delete(LOCK);
+          return {
+            code: 1,
+            stdout: "",
+            stderr: "gh: Already exists - Variable already exists (HTTP 409)"
+          };
+        }
+        return undefined;
+      }
+    });
+    const { provision, sleeps } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(sleeps).toEqual([]);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("generated");
+  });
+
+  it("stops when the lock keeps disappearing before it can be read", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[2] === "POST" ?
+          {
+            code: 1,
+            stdout: "",
+            stderr: "gh: Already exists - Variable already exists (HTTP 409)"
+          }
+        : undefined
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      'Could not create RADIUS_PARAM_LOCK on environment "dev": gh: Already exists - Variable already exists (HTTP 409).'
+    );
+    expect(github.calls.filter((args) => args[2] === "POST")).toHaveLength(3);
+  });
+
+  it("stores nothing when another deploy finished just before this one took the lock", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (args[2] === "POST")
+          github.secrets.set("RADIUS_PARAM_DBPASSWORD", "from-other");
+        return undefined;
+      }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(secretWrites(github)).toEqual([]);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("from-other");
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("continues when another deploy removed the stale lock first", async () => {
+    const github = createGitHubEnvironmentFake({
+      variables: { [LOCK]: "token-dead" },
+      intercept: (args) => {
+        if (args[2] !== "DELETE" || github.variables.get(LOCK) !== "token-dead")
+          return undefined;
+        github.variables.delete(LOCK);
+        return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
+      }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("generated");
+  });
+
+  it("takes over a lock left by a deploy that stopped before storing", async () => {
+    const github = createGitHubEnvironmentFake({
+      variables: { [LOCK]: "token-dead" }
+    });
+    const { provision, sleeps, logs } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(sleeps).toHaveLength(
+      DEPLOY_PARAM_LOCK_STALE_MS / DEPLOY_PARAM_LOCK_POLL_MS
+    );
+    expect(logs.some((line) => line.includes("Taking it over"))).toBe(true);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("generated");
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("gives up with guidance when another deploy keeps the lock busy", async () => {
+    let refreshes = 0;
+    const github = createGitHubEnvironmentFake({
+      variables: { [LOCK]: "busy-0" },
+      intercept: (args) => {
+        if (args[0] === "api" && args[1].endsWith(`/variables/${LOCK}`))
+          github.variables.set(LOCK, `busy-${++refreshes}`);
+        return undefined;
+      }
+    });
+    const { provision, sleeps } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      'Another deploy to "dev" is still creating parameter secrets. Try again in a few minutes.'
+    );
+    expect(sleeps).toHaveLength(
+      DEPLOY_PARAM_LOCK_WAIT_MS / DEPLOY_PARAM_LOCK_POLL_MS
+    );
+    expect(secretWrites(github)).toEqual([]);
+  });
+
+  it("holds the lock when a timed-out create landed", async () => {
+    let timedOut = false;
+    const github = createGitHubEnvironmentFake({
+      intercept: async (args) => {
+        if (timedOut || args[2] !== "POST") return undefined;
+        timedOut = true;
+        await github.runGh(args);
+        return { code: 1, stdout: "", stderr: "", timedOut: true };
+      }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("generated");
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("stops when the lock can't be created", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[2] === "POST" ?
+          { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" }
+        : undefined
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      'Could not create RADIUS_PARAM_LOCK on environment "dev": gh: Forbidden (HTTP 403).'
+    );
+    expect(secretWrites(github)).toEqual([]);
+  });
+
+  it("stops when the lock can't be read", async () => {
+    const github = createGitHubEnvironmentFake({
+      variables: { [LOCK]: "token-other" },
+      intercept: (args) =>
+        args[0] === "api" && args[1].endsWith(`/variables/${LOCK}`) ?
+          { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 500)" }
+        : undefined
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      'Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500).'
+    );
+  });
+
+  it("stops when a stale lock can't be removed", async () => {
+    const github = createGitHubEnvironmentFake({
+      variables: { [LOCK]: "token-dead" },
+      intercept: (args) =>
+        args[2] === "DELETE" ?
+          { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" }
+        : undefined
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      'Could not remove the stale RADIUS_PARAM_LOCK on environment "dev": gh: Forbidden (HTTP 403).'
+    );
+  });
+
+  it("never writes after another deploy took the lock over", async () => {
+    let holderReads = 0;
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        // The read right before the write finds another holder.
+        if (args[0] === "api" && args[1].endsWith(`/variables/${LOCK}`))
+          if (++holderReads === 1) github.variables.set(LOCK, "token-b");
+        return undefined;
+      }
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      'Another deploy took over RADIUS_PARAM_LOCK on environment "dev" before RADIUS_PARAM_DBPASSWORD was created.'
+    );
+    expect(secretWrites(github)).toEqual([]);
+    // The lock belongs to the other deploy now, so it stays.
+    expect(github.variables.get(LOCK)).toBe("token-b");
+  });
+
+  it("skips a parameter another deploy stored while this one held the lock", async () => {
+    let stored = false;
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (
+          !stored &&
+          args[0] === "api" &&
+          args[1].endsWith(`/variables/${LOCK}`)
+        ) {
+          stored = true;
+          github.secrets.set("RADIUS_PARAM_DBPASSWORD", "from-other");
+        }
+        return undefined;
+      }
+    });
+    const { provision } = setup(github);
+
+    expect(
+      await provision({ dbPassword: "generated", apiKey: "key" })
+    ).toBeNull();
+    expect(secretWrites(github)).toEqual(["RADIUS_PARAM_APIKEY"]);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("from-other");
+  });
+
+  it("regenerates on the next deploy when a write failed before storing", async () => {
+    let fail = true;
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        fail && args[0] === "secret" ?
+          { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 500)" }
+        : undefined
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "first" })).toContain(
+      'Could not create RADIUS_PARAM_DBPASSWORD on environment "dev"'
+    );
+    expect(github.variables.size).toBe(0);
+    fail = false;
+    expect(await provision({ dbPassword: "second" })).toBeNull();
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("second");
+  });
+
+  it("releases the lock when the deploy is cancelled while holding it", async () => {
+    let cancelled = false;
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (args[0] === "secret") cancelled = true;
+        return undefined;
+      }
+    });
+    const { provision } = setup(github, {
+      assertCurrent: () => {
+        if (cancelled) throw new Error("cancelled");
+      }
+    });
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      "cancelled"
+    );
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("warns when the lock can't be released", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[2] === "DELETE" ?
+          { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" }
+        : undefined
+    });
+    const { provision, logs } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(logs).toContain(
+      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": gh: Forbidden (HTTP 403). A later deploy takes it over after 120 seconds.'
+    );
+  });
+
+  it("warns when releasing the lock fails unexpectedly", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (args[2] === "DELETE") throw "connection reset";
+        return undefined;
+      }
+    });
+    const { provision, logs } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(logs).toContain(
+      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": connection reset'
+    );
+  });
+
+  it("warns when the lock can't be read for release", async () => {
+    let reads = 0;
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        (
+          args[0] === "api" &&
+          args[1].endsWith(`/variables/${LOCK}`) &&
+          ++reads === 2
+        ) ?
+          { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 500)" }
+        : undefined
+    });
+    const { provision, logs } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(logs).toContain(
+      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500).'
+    );
+  });
+});

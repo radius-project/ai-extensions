@@ -14,6 +14,7 @@ import type {
   GitHubJsonResponse,
   GitHubJsonRunner
 } from "@radius-project/core/platforms";
+import { createGitHubEnvironmentFake } from "../test/support/github-environment.js";
 
 const OK: DeployCommandResult = { code: 0, stdout: "", stderr: "" };
 
@@ -1364,15 +1365,19 @@ describe("deploy dispatch rad commands and secrets", () => {
 
   it("reports a thrown secret operation as preflight failure, not remote uncertainty", async () => {
     const { input, state } = request();
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (args[0] === "secret") throw new Error("secret unavailable");
+        return undefined;
+      }
+    });
     const service = createDeployDispatchService(
       dependencies({
+        ...github,
         partitionParams: () => ({
           public: {},
           secret: { password: "generated" }
-        }),
-        runGhWithStdin: async () => {
-          throw new Error("secret unavailable");
-        }
+        })
       })
     );
     expect(await service.prepareAndDispatch(input)).toEqual({
@@ -1380,6 +1385,7 @@ describe("deploy dispatch rad commands and secrets", () => {
     });
     expect(state.deployErrorKind).toBe("model-preflight-failed");
     expect(state.deployError).toContain("secret unavailable");
+    expect(github.variables.size).toBe(0);
   });
 
   it("computes the rad commands from the branch's app.bicep and records the app name", async () => {
@@ -1485,48 +1491,14 @@ describe("deploy dispatch rad commands and secrets", () => {
     expect(gh.calls).toEqual([]);
   });
 
-  it("leaves an existing RADIUS_DEPLOY_PARAMS secret untouched", async () => {
+  it("never replaces a stored parameter secret", async () => {
     const { input } = request();
-    const gh = recordingGh([
-      { code: 0, stdout: "OTHER\nRADIUS_DEPLOY_PARAMS\n", stderr: "" }
-    ]);
-    const service = createDeployDispatchService(
-      dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
-        appParams: () => [SECRET_PARAM],
-        partitionParams: () => ({
-          public: {},
-          secret: { dbPassword: "generated" }
-        }),
-        runGhWithStdin: () => {
-          throw new Error("an existing secret must not be overwritten");
-        }
-      })
-    );
-
-    expect(await service.prepareAndDispatch(input)).toMatchObject({
-      dispatched: true
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_DBPASSWORD: "kept" }
     });
-    expect(gh.calls[0].args).toEqual([
-      "api",
-      "/repos/acme/widgets/environments/production/secrets",
-      "--jq",
-      ".secrets[].name"
-    ]);
-  });
-
-  it("provisions the secret when the environment has none", async () => {
-    const { input, logs } = request();
-    const gh = recordingGh([
-      OK,
-      OK,
-      { code: 0, stdout: "RADIUS_DEPLOY_PARAMS", stderr: "" }
-    ]);
     const service = createDeployDispatchService(
       dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        ...github,
         appParams: () => [SECRET_PARAM],
         partitionParams: () => ({
           public: {},
@@ -1538,39 +1510,116 @@ describe("deploy dispatch rad commands and secrets", () => {
     expect(await service.prepareAndDispatch(input)).toMatchObject({
       dispatched: true
     });
-    expect(gh.calls[1]).toEqual({
-      args: [
-        "secret",
-        "set",
-        "RADIUS_DEPLOY_PARAMS",
-        "--env",
-        "production",
-        "--repo",
-        "acme/widgets"
-      ],
-      stdin: '{"dbPassword":"generated"}',
-      env: undefined
-    });
-    expect(logs).toContain(
-      'Provisioning RADIUS_DEPLOY_PARAMS for "production" (dbPassword)...'
-    );
-    expect(logs).toContain('✅ RADIUS_DEPLOY_PARAMS is set on "production".');
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("kept");
+    expect(github.calls.some((args) => args[0] === "secret")).toBe(false);
+    expect(github.variables.size).toBe(0);
   });
 
-  it("does not rewrite the secret as the machine-wide account when the first write is refused", async () => {
-    // Writing a repository secret as whichever account is merely active is a
-    // silent identity change for a credential-bearing write, so the refusal is
-    // surfaced with account guidance instead of retried.
-    const { input, state } = request();
-    const gh = recordingGh([
-      OK,
-      { code: 1, stderr: "HTTP 403: Resource not accessible", stdout: "" }
-    ]);
+  it("adds a new secure parameter to an environment that already has others", async () => {
+    // #1472: an environment deployed before a model added a password (MongoDB,
+    // say) has to get the new parameter, without the stored ones changing.
+    const { input, logs } = request();
+    const github = createGitHubEnvironmentFake({
+      secrets: {
+        RADIUS_DEPLOY_PARAMS: '{"postgresPassword":"legacy"}',
+        RADIUS_PARAM_POSTGRESPASSWORD: "kept"
+      }
+    });
     const service = createDeployDispatchService(
       dependencies({
-        ...gh,
-        readProcessEnv: () => ({ GH_TOKEN: "t", PATH: "/usr/bin" }),
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        ...github,
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { postgresPassword: "regenerated", mongoDbPassword: "new" }
+        })
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toMatchObject({
+      dispatched: true
+    });
+    expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_DEPLOY_PARAMS: '{"postgresPassword":"legacy"}',
+      RADIUS_PARAM_POSTGRESPASSWORD: "kept",
+      RADIUS_PARAM_MONGODBPASSWORD: "new"
+    });
+    const order = github.calls.map((args) => args.slice(0, 3).join(" "));
+    expect(
+      order.indexOf("secret set RADIUS_PARAM_MONGODBPASSWORD")
+    ).toBeLessThan(order.findIndex((call) => call.startsWith("workflow run")));
+    expect(github.variables.size).toBe(0);
+    expect(logs).toContain(
+      'Creating parameter secrets on "production" (mongoDbPassword)...'
+    );
+    expect(logs).toContain('✅ Parameter secrets are set on "production".');
+  });
+
+  it("provisions each secret parameter when the environment has none", async () => {
+    const { input } = request();
+    const github = createGitHubEnvironmentFake();
+    const service = createDeployDispatchService(
+      dependencies({
+        ...github,
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { dbPassword: "generated" }
+        })
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toMatchObject({
+      dispatched: true
+    });
+    expect(github.calls).toContainEqual([
+      "secret",
+      "set",
+      "RADIUS_PARAM_DBPASSWORD",
+      "--env",
+      "production",
+      "--repo",
+      "acme/widgets"
+    ]);
+    expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_PARAM_DBPASSWORD: "generated"
+    });
+  });
+
+  it("refuses two secure parameters that would share one secret", async () => {
+    const { input, state } = request();
+    const github = createGitHubEnvironmentFake();
+    const service = createDeployDispatchService(
+      dependencies({
+        ...github,
+        appParams: () => [
+          { ...SECRET_PARAM, name: "mongoDbPassword" },
+          { ...SECRET_PARAM, name: "mongodbPassword" }
+        ]
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toEqual({
+      dispatched: false
+    });
+    expect(state.deployErrorKind).toBe("model-preflight-failed");
+    expect(state.deployError).toContain(
+      'The secure parameters "mongoDbPassword" and "mongodbPassword" both use the environment secret RADIUS_PARAM_MONGODBPASSWORD'
+    );
+    expect(github.calls).toEqual([]);
+  });
+
+  it("refuses to write when the stored secrets can't be listed", async () => {
+    const { input, state } = request();
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "api" && args[1].includes("/secrets") ?
+          { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 502)" }
+        : undefined
+    });
+    const service = createDeployDispatchService(
+      dependencies({
+        ...github,
         appParams: () => [SECRET_PARAM],
         partitionParams: () => ({
           public: {},
@@ -1582,7 +1631,42 @@ describe("deploy dispatch rad commands and secrets", () => {
     expect(await service.prepareAndDispatch(input)).toEqual({
       dispatched: false
     });
-    expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
+    expect(state.deployError).toContain(
+      'Could not list the secrets on environment "production": gh: Server Error (HTTP 502).'
+    );
+    expect(github.calls.some((args) => args[0] === "secret")).toBe(false);
+    expect(github.calls.some((args) => args[0] === "workflow")).toBe(false);
+  });
+
+  it("does not rewrite the secret as the machine-wide account when the first write is refused", async () => {
+    // Writing a repository secret as whichever account is merely active is a
+    // silent identity change for a credential-bearing write, so the refusal is
+    // surfaced with account guidance instead of retried.
+    const { input, state } = request();
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ?
+          { code: 1, stderr: "HTTP 403: Resource not accessible", stdout: "" }
+        : undefined
+    });
+    const service = createDeployDispatchService(
+      dependencies({
+        ...github,
+        readProcessEnv: () => ({ GH_TOKEN: "t", PATH: "/usr/bin" }),
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { dbPassword: "generated" }
+        })
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toEqual({
+      dispatched: false
+    });
+    expect(github.calls.filter((args) => args[0] === "secret")).toHaveLength(1);
+    expect(github.calls.some((args) => args[0] === "workflow")).toBe(false);
+    expect(github.variables.size).toBe(0);
     expect(state.deployError).toContain("HTTP 403: Resource not accessible");
     expect(state.deployError).toContain(
       "pick the GitHub account to act as in the Create Environment dialog"
@@ -1591,14 +1675,15 @@ describe("deploy dispatch rad commands and secrets", () => {
 
   it("refuses to start a run whose secret write failed", async () => {
     const { input, state, logs } = request();
-    const gh = recordingGh([
-      OK,
-      { code: 1, stderr: "  forbidden  ", stdout: "" }
-    ]);
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ?
+          { code: 1, stderr: "  forbidden  ", stdout: "" }
+        : undefined
+    });
     const service = createDeployDispatchService(
       dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        ...github,
         appParams: () => [SECRET_PARAM],
         partitionParams: () => ({
           public: {},
@@ -1612,21 +1697,20 @@ describe("deploy dispatch rad commands and secrets", () => {
     });
     expect(state.deployStatus).toBe("failed");
     expect(state.deployError).toContain(
-      'Could not provision RADIUS_DEPLOY_PARAMS on environment "production": forbidden'
+      'Could not create RADIUS_PARAM_DBPASSWORD on environment "production": forbidden'
     );
     expect(state.deployError).toContain("so it was not started");
-    // The failure is recorded, but the dispatch itself never happens.
-    expect(gh.calls.map((call) => call.args[0])).toEqual(["api", "secret"]);
+    expect(state.deployError).not.toContain("Copilot session token");
+    expect(github.calls.some((args) => args[0] === "workflow")).toBe(false);
     expect(logs.some((line) => line.startsWith("❌"))).toBe(true);
   });
 
   it("does not provision secrets when command construction throws", async () => {
     const { input, state } = request();
-    const gh = recordingGh([OK, { code: 1, stderr: "forbidden", stdout: "" }]);
+    const github = createGitHubEnvironmentFake();
     const service = createDeployDispatchService(
       dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        ...github,
         appParams: () => [SECRET_PARAM],
         partitionParams: () => ({
           public: {},
@@ -1645,16 +1729,18 @@ describe("deploy dispatch rad commands and secrets", () => {
     expect(state.deployStatus).toBe("failed");
     expect(state.deployError).toContain("invalid application name");
     expect(state.deployErrorKind).toBe("model-preflight-failed");
-    expect(gh.calls).toEqual([]);
+    expect(github.calls).toEqual([]);
   });
 
   it("reports an unknown error when the secret write gives no reason", async () => {
     const { input, state } = request();
-    const gh = recordingGh([OK, { code: 1, stderr: "", stdout: "" }]);
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ? { code: 1, stderr: "", stdout: "" } : undefined
+    });
     const service = createDeployDispatchService(
       dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        ...github,
         appParams: () => [SECRET_PARAM],
         partitionParams: () => ({
           public: {},
@@ -1670,11 +1756,12 @@ describe("deploy dispatch rad commands and secrets", () => {
 
   it("refuses when the accepted secret is still not present", async () => {
     const { input, state } = request();
-    const gh = recordingGh([OK, OK, { code: 0, stdout: "OTHER", stderr: "" }]);
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => (args[0] === "secret" ? OK : undefined)
+    });
     const service = createDeployDispatchService(
       dependencies({
-        ...gh,
-        fetchFileForSelection: () => Promise.resolve("bicep source"),
+        ...github,
         appParams: () => [SECRET_PARAM],
         partitionParams: () => ({
           public: {},
@@ -1687,8 +1774,9 @@ describe("deploy dispatch rad commands and secrets", () => {
       dispatched: false
     });
     expect(state.deployError).toContain(
-      "RADIUS_DEPLOY_PARAMS was accepted but is not present"
+      'RADIUS_PARAM_DBPASSWORD was accepted but is not present on environment "production"'
     );
+    expect(github.variables.size).toBe(0);
   });
 });
 
