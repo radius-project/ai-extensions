@@ -194,6 +194,8 @@ describe("shared deployment without a frontend", () => {
         "app_file=.radius/app.bicep",
         "-f",
         "correlation_id=dep-execution",
+        "-f",
+        "expected_provider=aws",
         "--repo",
         "example/app",
         "-f",

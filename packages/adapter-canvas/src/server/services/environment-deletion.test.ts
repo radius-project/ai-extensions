@@ -2237,9 +2237,11 @@ describe("runEnvironmentDeletion — heartbeat", () => {
   });
 });
 
-// The GitHub environment changed to AWS after delete admitted it as Azure. The
-// run's outcome comes from the real dispatcher's provider detection, given the
-// inputs Radius dispatched and the variables the environment now has.
+// The GitHub environment no longer names only the provider delete admitted:
+// it changed to AWS after an Azure admission, or an AWS environment's
+// repository also has AZURE_CLIENT_ID. The run's outcome comes from the real
+// dispatcher's provider detection, given the inputs Radius dispatched and the
+// variables the run sees.
 describe.skipIf(process.platform === "win32")(
   "runEnvironmentDeletion — provider drift after admission",
   () => {
@@ -2249,7 +2251,16 @@ describe.skipIf(process.platform === "win32")(
         "utf8"
       );
 
-    async function detect(dispatcher: string, args: readonly string[]) {
+    // Runs the dispatcher's real detect step and returns the provider job it
+    // selects, or null when the step fails the run.
+    async function detect(
+      dispatcher: string,
+      args: readonly string[],
+      vars: { AZURE_CLIENT_ID: string; AWS_ROLE_ARN: string } = {
+        AZURE_CLIENT_ID: "",
+        AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/drifted"
+      }
+    ): Promise<string | null> {
       const script: string = parse(dispatcher).jobs.detect.steps[0].run;
       const directory = await mkdtemp(join(tmpdir(), "radius-drift-"));
       try {
@@ -2264,15 +2275,77 @@ describe.skipIf(process.platform === "win32")(
           env: {
             PATH: process.env.PATH,
             EXPECTED_PROVIDER: input("expected_provider"),
-            AZURE_CLIENT_ID: "",
-            AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/drifted",
+            ...vars,
             GITHUB_OUTPUT: "output"
           }
         });
-        return run.status === 0;
+        if (run.status !== 0) return null;
+        const output = await readFile(join(directory, "output"), "utf8");
+        return /^provider=(\w+)$/mu.exec(output)?.[1] ?? null;
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
+    }
+
+    // A delete whose run outcome is decided by the real dispatcher's detect
+    // step: the run succeeds when the step selects any provider job.
+    function deletionThroughDispatcher(
+      workflows: Record<string, string>,
+      committed: Record<string, string>,
+      vars?: Parameters<typeof detect>[2]
+    ) {
+      const seen: { args: string[]; selected: string | null } = {
+        args: [],
+        selected: null
+      };
+      const deleteRadiusEnvironment = createRadiusEnvironmentWorkflowDeletion({
+        workflowFiles: [
+          "delete-environment.yml",
+          "delete-environment-azure.yml",
+          "delete-environment-aws.yml"
+        ],
+        ensureWorkflowsCurrent: async () => ({ created: [] }),
+        generateDeleteWorkflow: async () => workflows,
+        getDefaultBranch: async () => "main",
+        fetchFileFromRepo: async (_repo, path) =>
+          committed[path.split("/").pop() ?? ""] ?? null,
+        runGh: async (args) => {
+          seen.args = args;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        processEnv: {},
+        findWorkflowRun: async () => "99",
+        getRunDetail: async () => {
+          seen.selected = await detect(
+            committed["delete-environment.yml"],
+            seen.args,
+            vars
+          );
+          const passed = seen.selected !== null;
+          return {
+            status: "completed",
+            conclusion: passed ? "success" : "failure",
+            steps: [
+              {
+                name: "Determine provider from environment variables",
+                conclusion: passed ? "success" : "failure"
+              }
+            ]
+          };
+        },
+        // Provider detection fails before anything is deleted, so the run
+        // uploads no delete result.
+        listWorkflowArtifacts: async () => [],
+        downloadWorkflowArtifact: async () => {
+          throw new Error("Unexpected artifact download");
+        },
+        sleep: async () => {},
+        now: () => 1_000_000,
+        random: () => 0.5,
+        errorMessage: (error) =>
+          error instanceof Error ? error.message : String(error)
+      });
+      return { deleteRadiusEnvironment, seen };
     }
 
     it.each(["AWS-aware", "pre-AWS"] as const)(
@@ -2284,53 +2357,9 @@ describe.skipIf(process.platform === "win32")(
         });
         const committed =
           set === "pre-AWS" ? azureOnlyDeleteWorkflows(generated) : generated;
-        let dispatched: string[] = [];
-        const deleteRadiusEnvironment = createRadiusEnvironmentWorkflowDeletion(
-          {
-            workflowFiles: [
-              "delete-environment.yml",
-              "delete-environment-azure.yml",
-              "delete-environment-aws.yml"
-            ],
-            ensureWorkflowsCurrent: async () => ({ created: [] }),
-            generateDeleteWorkflow: async () => generated,
-            getDefaultBranch: async () => "main",
-            fetchFileFromRepo: async (_repo, path) =>
-              committed[path.split("/").pop() ?? ""] ?? null,
-            runGh: async (args) => {
-              dispatched = args;
-              return { code: 0, stdout: "", stderr: "" };
-            },
-            processEnv: {},
-            findWorkflowRun: async () => "99",
-            getRunDetail: async () => {
-              const passed = await detect(
-                committed["delete-environment.yml"],
-                dispatched
-              );
-              return {
-                status: "completed",
-                conclusion: passed ? "success" : "failure",
-                steps: [
-                  {
-                    name: "Determine provider from environment variables",
-                    conclusion: passed ? "success" : "failure"
-                  }
-                ]
-              };
-            },
-            // Provider detection fails before anything is deleted, so the run
-            // uploads no delete result.
-            listWorkflowArtifacts: async () => [],
-            downloadWorkflowArtifact: async () => {
-              throw new Error("Unexpected artifact download");
-            },
-            sleep: async () => {},
-            now: () => 1_000_000,
-            random: () => 0.5,
-            errorMessage: (error) =>
-              error instanceof Error ? error.message : String(error)
-          }
+        const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
+          generated,
+          committed
         );
         const op = makeOp();
         const runAz = vi.fn(async (_args: string[]) => ok("[]"));
@@ -2354,8 +2383,93 @@ describe.skipIf(process.platform === "win32")(
         expect(runAz.mock.calls.some(([args]) => args.includes("delete"))).toBe(
           false
         );
-        expect(dispatched).toContain("expected_provider=azure");
+        expect(seen.args).toContain("expected_provider=azure");
       }
     );
+
+    function awsOp() {
+      const op = createOperation({
+        provider: "aws",
+        repo: "octo/app",
+        environment: "dev",
+        kind: OPERATION_KIND_DELETE,
+        stages: buildDeleteStages({
+          includeAzureCleanup: false,
+          includeAwsCleanup: true
+        })
+      });
+      op.request = {
+        repo: "octo/app",
+        repoId: 42,
+        environment: "dev",
+        provider: "aws",
+        roleArn: "arn:aws:iam::123456789012:role/radius-deploy-octo-app",
+        region: "us-west-2",
+        cluster: "shop"
+      };
+      return op;
+    }
+
+    // Repository variables show through to the environment's jobs, so the
+    // dispatcher sees AZURE_CLIENT_ID for an environment saved as AWS.
+    it("stops before any cleanup when an AWS environment's repository also has AZURE_CLIENT_ID", async () => {
+      const generated = await generateDeleteWorkflow("dev", {
+        includeAws: true,
+        fetchTemplate: readTemplate
+      });
+      const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
+        generated,
+        generated,
+        {
+          AZURE_CLIENT_ID: "repo-level-client-id",
+          AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/radius-deploy-octo-app"
+        }
+      );
+      const op = awsOp();
+      const removeAwsEnvironmentAccess = vi.fn();
+      const deleteGitHubEnvironment = vi.fn();
+      const deleteStatePackage = vi.fn();
+      const ports = makePorts({
+        deleteRadiusEnvironment,
+        removeAwsEnvironmentAccess,
+        deleteGitHubEnvironment,
+        deleteStatePackage
+      });
+
+      await runEnvironmentDeletion(op, ports);
+
+      expect(seen.args).toContain("expected_provider=aws");
+      expect(seen.selected).toBeNull();
+      expect(stage(op, STAGE_DELETE_RADIUS_ENV)).toBe("failed");
+      expect(op.state).toBe("failed_partial");
+      expect(removeAwsEnvironmentAccess).not.toHaveBeenCalled();
+      expect(deleteGitHubEnvironment).not.toHaveBeenCalled();
+      expect(deleteStatePackage).not.toHaveBeenCalled();
+    });
+
+    it("runs the AWS job for an AWS environment", async () => {
+      const generated = await generateDeleteWorkflow("dev", {
+        includeAws: true,
+        fetchTemplate: readTemplate
+      });
+      const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
+        generated,
+        generated,
+        {
+          AZURE_CLIENT_ID: "",
+          AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/radius-deploy-octo-app"
+        }
+      );
+
+      expect(
+        await deleteRadiusEnvironment({
+          repo: "octo/app",
+          environment: "dev",
+          provider: "aws"
+        })
+      ).toEqual({ outcome: "deleted" });
+      expect(seen.args).toContain("expected_provider=aws");
+      expect(seen.selected).toBe("aws");
+    });
   }
 );

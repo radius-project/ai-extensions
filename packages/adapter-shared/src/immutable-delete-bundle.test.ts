@@ -918,6 +918,45 @@ describe("immutable delete bundle", () => {
     }
   });
 
+  it("rechecks the AWS execution job after provider detection", async () => {
+    const { workflows } = await fixture(true);
+    const dispatcher = parse(workflows["delete-environment.yml"]);
+    const provider = parse(workflows["delete-environment-aws.yml"]);
+    const guard = provider.jobs.delete.steps[0];
+    expect(dispatcher.jobs.aws.with.expected_provider).toBe(
+      "${{ inputs.expected_provider }}"
+    );
+    expect(provider.on.workflow_call.inputs.expected_provider).toMatchObject({
+      type: "string",
+      required: false,
+      default: ""
+    });
+    expect(guard.env).toEqual({
+      AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
+      AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
+      EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
+    });
+    if (process.platform !== "win32") {
+      for (const [expected, azure, aws, status] of [
+        ["aws", "", "configured", 0],
+        ["aws", "repo-level", "configured", 1],
+        ["aws", "", "", 1],
+        ["azure", "", "configured", 1],
+        ["", "configured", "configured", 0]
+      ] as const) {
+        const run = spawnSync("bash", ["-e", "-c", guard.run], {
+          encoding: "utf8",
+          env: {
+            EXPECTED_PROVIDER: expected,
+            AZURE_CLIENT_ID: azure,
+            AWS_ROLE_ARN: aws
+          }
+        });
+        expect(run.status, run.stderr).toBe(status);
+      }
+    }
+  });
+
   it("refuses a default that cannot safely be emitted into a workflow expression", async () => {
     const ports = await fixture();
     await expect(
@@ -1166,7 +1205,11 @@ describe.skipIf(process.platform === "win32")(
       ["azure", "", "configured", null],
       ["azure", "configured", "configured", null],
       ["azure", "", "", null],
-      ["aws", "", "configured", null],
+      ["aws", "", "configured", "aws"],
+      ["aws", "configured", "configured", null],
+      ["aws", "configured", "", null],
+      ["aws", "", "", null],
+      ["gcp", "configured", "", null],
       ["", "", "configured", "aws"],
       ["", "configured", "configured", "azure"],
       ["", "", "", null]

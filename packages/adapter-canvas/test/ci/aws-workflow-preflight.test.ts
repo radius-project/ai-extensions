@@ -505,3 +505,59 @@ describe("delete-aws.yml", () => {
     expect(deleting).toBeLessThanOrEqual(55);
   });
 });
+
+// A repository-level AZURE_CLIENT_ID shows through to an AWS environment's
+// jobs. The AWS checks stop the run and tell the user how to fix it.
+const MOVE_AZURE_CLIENT_ID =
+  "::error::AZURE_CLIENT_ID is set for this AWS environment, usually as a repository variable. Move AZURE_CLIENT_ID off the repository and onto each Azure GitHub environment, where Radius Canvas sets it, then retry.";
+const MISSING_AWS_ROLE_ARN =
+  "::error::AWS_ROLE_ARN is not set on this GitHub environment, so it does not match the approved AWS provider.";
+
+describe.skipIf(process.platform === "win32").each([
+  ["run-rad-commands.yml", "detect"],
+  ["delete-environment.yml", "detect"],
+  [ENV_DELETE, "delete"]
+])("%s AWS provider check", (file, job) => {
+  async function check(vars: {
+    AZURE_CLIENT_ID: string;
+    AWS_ROLE_ARN: string;
+  }) {
+    const workflow = parse(
+      await readFile(path.join(extension, file), "utf8")
+    ) as { jobs: Record<string, Job> };
+    const script = workflow.jobs[job].steps[0].run;
+    if (!script) throw new Error(`${file} has no provider check`);
+    const root = await mkdtemp(path.join(tmpdir(), "radius-provider-check-"));
+    try {
+      await writeFile(path.join(root, "output"), "");
+      return spawnSync("bash", ["--noprofile", "--norc", "-e", "-c", script], {
+        cwd: root,
+        env: {
+          PATH: process.env.PATH,
+          EXPECTED_PROVIDER: "aws",
+          GITHUB_OUTPUT: "output",
+          ...vars
+        },
+        encoding: "utf8",
+        timeout: 10_000
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("tells the user to move a repository AZURE_CLIENT_ID onto the Azure environments", async () => {
+    const result = await check({
+      AZURE_CLIENT_ID: "repo-level-client-id",
+      AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/radius-deploy"
+    });
+    expect(result.status).toBe(1);
+    expect(result.stdout.trim()).toBe(MOVE_AZURE_CLIENT_ID);
+  });
+
+  it("names the missing AWS_ROLE_ARN", async () => {
+    const result = await check({ AZURE_CLIENT_ID: "", AWS_ROLE_ARN: "" });
+    expect(result.status).toBe(1);
+    expect(result.stdout.trim()).toBe(MISSING_AWS_ROLE_ARN);
+  });
+});

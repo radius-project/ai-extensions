@@ -400,6 +400,32 @@ jobs:
       - name: Prepare live deployment progress
         uses: radius-project/ai-extensions/.github/extension/actions/deploy-progress/artifact-uploader@{{RADIUS_REF}}
 
+      # The only step that reads the whole secrets context, which also carries
+      # the cloud and GitHub credentials, so this step runs no action, rad, or
+      # bicep.
+      # jq keeps only the RADIUS_PARAM_* secrets that deploy creates for the
+      # app's @secure() parameters and writes them to a file that "Run rad
+      # commands" reads and deletes. It may fail to start when the secrets
+      # together exceed the runner's 128 KiB limit for one environment value;
+      # the deploy then runs without them and warns.
+      - name: Collect application parameter secrets
+        id: param-secrets
+        continue-on-error: true
+        env:
+          RADIUS_SECRETS: ${{ toJSON(secrets) }}
+        run: |
+          set -euo pipefail
+          file="${RUNNER_TEMP}/radius-param-secrets.json"
+          umask 077
+          if ! printf '%s' "$RADIUS_SECRETS" | jq -c '
+              with_entries(.key |= ascii_upcase
+                | select(.key | test("^RADIUS_PARAM_[A-Z0-9_]+$"))
+                | select(.value | type == "string"))' >"$file" 2>/dev/null; then
+            echo "::error::Could not read the RADIUS_PARAM_* secrets." >&2
+            exit 1
+          fi
+          echo "file=${file}" >>"$GITHUB_OUTPUT"
+
       - name: Run rad commands
         uses: radius-project/ai-extensions/.github/extension/actions/run-rad-commands@{{RADIUS_REF}}
         with:
@@ -409,6 +435,7 @@ jobs:
           namespace: ${{ vars.KUBERNETES_NAMESPACE || 'default' }}
           rad-commands: ${{ inputs.rad_commands || vars.RADIUS_RAD_COMMANDS }}
           deploy-params: ${{ secrets.RADIUS_DEPLOY_PARAMS }}
+          param-secrets-file: ${{ steps.param-secrets.outputs.file }}
           registry-username: ${{ github.actor }}
           registry-password: ${{ secrets.GITHUB_TOKEN }}
           build-arch-mode: ${{ env.TARGET_CLUSTER_ARCH_MODE }}

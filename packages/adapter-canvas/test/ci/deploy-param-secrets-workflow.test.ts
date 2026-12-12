@@ -1,0 +1,299 @@
+// The deploy workflows read the RADIUS_PARAM_* secrets that deploy creates for
+// an app's @secure() parameters. GitHub can't look a secret up by a computed
+// name, so one step reads the whole secrets context with toJSON(secrets). That
+// context also holds the cloud and GitHub credentials, so the step must stay
+// small: no action, no rad or bicep, and nothing else in the extension
+// workflows may read the whole context. The step and the action that consumes
+// its file are also run here for real.
+import { spawnSync } from "node:child_process";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync
+} from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { parse } from "yaml";
+
+const EXTENSION = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../../../../.github/extension"
+);
+const ACTION_DIRECTORY = path.join(EXTENSION, "actions", "run-rad-commands");
+const PROVIDER_WORKFLOWS = [
+  "run-rad-commands-aws.yml",
+  "run-rad-commands-azure.yml"
+];
+const COLLECT_STEP = "Collect application parameter secrets";
+const WHOLE_SECRETS_CONTEXT =
+  /toJSON\s*\(\s*secrets\s*\)|\$\{\{\s*secrets\s*\}\}/gi;
+
+interface Step {
+  readonly name?: string;
+  readonly id?: string;
+  readonly uses?: string;
+  readonly run?: string;
+  readonly env?: Record<string, string>;
+  readonly with?: Record<string, string>;
+  readonly "continue-on-error"?: boolean;
+}
+
+function yamlFiles(directory: string): string[] {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(directory, entry.name);
+    if (entry.isDirectory())
+      return entry.name === "node_modules" ? [] : yamlFiles(full);
+    return /\.ya?ml$/.test(entry.name) ? [full] : [];
+  });
+}
+
+function jobSteps(file: string): Step[] {
+  const parsed = parse(readFileSync(path.join(EXTENSION, file), "utf8")) as {
+    jobs: Record<string, { steps?: Step[] }>;
+  };
+  return Object.values(parsed.jobs).flatMap((job) => job.steps ?? []);
+}
+
+const directories: string[] = [];
+afterEach(() => {
+  for (const directory of directories.splice(0))
+    rmSync(directory, { recursive: true, force: true });
+});
+function temporaryDirectory(): string {
+  const directory = mkdtempSync(path.join(tmpdir(), "radius-param-secrets-"));
+  directories.push(directory);
+  return directory;
+}
+
+function runBash(
+  script: string,
+  env: Record<string, string>,
+  cwd: string
+): { status: number | null; stdout: string; stderr: string } {
+  const file = path.join(cwd, "step.sh");
+  writeFileSync(file, script);
+  const result = spawnSync(
+    "bash",
+    ["--noprofile", "--norc", "-eo", "pipefail", file],
+    { cwd, env: { PATH: process.env.PATH ?? "", HOME: cwd, ...env } }
+  );
+  return {
+    status: result.status,
+    stdout: result.stdout.toString(),
+    stderr: result.stderr.toString()
+  };
+}
+
+describe("reading the whole secrets context", () => {
+  it("happens only in each provider workflow's collect step", () => {
+    const readers = yamlFiles(EXTENSION).flatMap((file) => {
+      const source = readFileSync(file, "utf8");
+      return (source.match(WHOLE_SECRETS_CONTEXT) ?? []).map(() =>
+        path.relative(EXTENSION, file)
+      );
+    });
+    expect(readers.sort()).toEqual(PROVIDER_WORKFLOWS);
+
+    for (const workflow of PROVIDER_WORKFLOWS) {
+      const steps = jobSteps(workflow);
+      const holders = steps.filter((step) =>
+        JSON.stringify(step).match(WHOLE_SECRETS_CONTEXT)
+      );
+      expect(holders.map((step) => step.name)).toEqual([COLLECT_STEP]);
+      const collect = holders[0];
+      expect(collect.uses).toBeUndefined();
+      // A secrets context too large to start the step must not block deploys
+      // that don't use parameter secrets.
+      expect(collect["continue-on-error"]).toBe(true);
+      expect(collect.env).toEqual({ RADIUS_SECRETS: "${{ toJSON(secrets) }}" });
+      expect(collect.run).not.toMatch(/\b(rad|bicep|node|npx|curl|gh)\b/);
+      // The file it writes is consumed, and deleted, by the very next step.
+      const next = steps[steps.indexOf(collect) + 1];
+      expect(next.name).toBe("Run rad commands");
+      expect(next.with?.["param-secrets-file"]).toBe(
+        "${{ steps.param-secrets.outputs.file }}"
+      );
+    }
+  });
+
+  it("detects any other reader", () => {
+    expect("env:\n  X: ${{ toJson( secrets ) }}").toMatch(
+      WHOLE_SECRETS_CONTEXT
+    );
+    expect("env:\n  X: ${{ secrets }}").toMatch(WHOLE_SECRETS_CONTEXT);
+    expect("X: ${{ secrets.RADIUS_DEPLOY_PARAMS }}").not.toMatch(
+      WHOLE_SECRETS_CONTEXT
+    );
+  });
+});
+
+describe("the collect step", () => {
+  it.each(PROVIDER_WORKFLOWS)(
+    "keeps only RADIUS_PARAM_* secrets in %s",
+    (workflow) => {
+      const collect = jobSteps(workflow).find(
+        (step) => step.name === COLLECT_STEP
+      );
+      const runnerTemp = temporaryDirectory();
+      const output = path.join(runnerTemp, "output");
+      writeFileSync(output, "");
+      const result = runBash(
+        collect?.run ?? "",
+        {
+          RADIUS_SECRETS: JSON.stringify({
+            github_token: "ghs_token",
+            AWS_ROLE_ARN: "arn:aws:iam::1:role/x",
+            RADIUS_DEPLOY_PARAMS: '{"a":"b"}',
+            RADIUS_PARAM_MONGODBPASSWORD: 'p@ss "word"',
+            radius_param_apikey: "key",
+            RADIUS_PARAMS: "not-a-parameter"
+          }),
+          RUNNER_TEMP: runnerTemp,
+          GITHUB_OUTPUT: output
+        },
+        runnerTemp
+      );
+
+      expect(result.status).toBe(0);
+      const file = path.join(runnerTemp, "radius-param-secrets.json");
+      expect(readFileSync(output, "utf8")).toBe(`file=${file}\n`);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({
+        RADIUS_PARAM_MONGODBPASSWORD: 'p@ss "word"',
+        RADIUS_PARAM_APIKEY: "key"
+      });
+      if (process.platform !== "win32")
+        expect(statSync(file).mode & 0o777).toBe(0o600);
+    }
+  );
+});
+
+describe("run-rad-commands with parameter secrets", () => {
+  const action = parse(
+    readFileSync(path.join(ACTION_DIRECTORY, "action.yml"), "utf8")
+  ) as { runs: { steps: Step[] } };
+  const step = action.runs.steps.find((s) => s.name === "Run rad commands");
+
+  function deploy(
+    radCommands: string,
+    collected = true,
+    parameters: Record<string, unknown> = {
+      mongoDbPassword: { type: "securestring" },
+      postgresPassword: { type: "securestring" }
+    }
+  ) {
+    const root = temporaryDirectory();
+    const bin = path.join(root, "bin");
+    mkdirSync(bin);
+    mkdirSync(path.join(root, "models"));
+    writeFileSync(path.join(root, "models", "app.bicep"), "// model");
+    writeFileSync(
+      path.join(bin, "rad"),
+      '#!/bin/bash\nprintf "%s\\n" "$@" >>"$RAD_ARGS"\necho "rad $*"\n'
+    );
+    writeFileSync(
+      path.join(bin, "bicep"),
+      '#!/bin/bash\nprintf \'%s\' "$TEMPLATE" >"$4"\n'
+    );
+    chmodSync(path.join(bin, "rad"), 0o755);
+    chmodSync(path.join(bin, "bicep"), 0o755);
+    const secretsFile = path.join(root, "radius-param-secrets.json");
+    writeFileSync(
+      secretsFile,
+      JSON.stringify({
+        RADIUS_PARAM_MONGODBPASSWORD: "s3cret-mongo",
+        RADIUS_PARAM_POSTGRESPASSWORD: "unused-new",
+        RADIUS_PARAM_OTHERAPP: "other-app"
+      })
+    );
+    const inputs: Record<string, string> = {
+      environment: "dev",
+      "app-file": "models/app.bicep",
+      "rad-commands": radCommands,
+      "deploy-params": '{"postgresPassword":"legacy-pw"}',
+      "param-secrets-file": collected ? secretsFile : "",
+      "registry-username": "octocat",
+      "registry-password": "ghs_token"
+    };
+    const env = Object.fromEntries(
+      Object.entries(step?.env ?? {}).map(([name, value]) => [
+        name,
+        inputs[/inputs\.([\w-]+)/.exec(value)?.[1] ?? ""] ?? ""
+      ])
+    );
+    const output = path.join(root, "radius-output");
+    const result = runBash(
+      (step?.run ?? "").replaceAll("/tmp/radius-output", output),
+      {
+        ...env,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        GITHUB_ACTION_PATH: ACTION_DIRECTORY,
+        BICEP_BIN: path.join(bin, "bicep"),
+        RAD_ARGS: path.join(root, "rad-args"),
+        TEMPLATE: JSON.stringify({ parameters })
+      },
+      root
+    );
+    return {
+      result,
+      secretsFile,
+      args:
+        existsSync(path.join(root, "rad-args")) ?
+          readFileSync(path.join(root, "rad-args"), "utf8").split("\n")
+        : [],
+      artifact: readFileSync(
+        path.join(output, "rad-commands-result.json"),
+        "utf8"
+      )
+    };
+  }
+
+  it.each([
+    ["the default deploy", ""],
+    ["a requested deploy command", '["deploy models/app.bicep -e dev"]']
+  ])(
+    "passes each declared parameter once, keeps stored values, and deletes the file in %s",
+    (_label, radCommands) => {
+      const { result, secretsFile, args, artifact } = deploy(radCommands);
+
+      expect(result.status, result.stderr).toBe(0);
+      expect(args).toContain("mongoDbPassword=s3cret-mongo");
+      expect(args).toContain("postgresPassword=legacy-pw");
+      expect(args.join("\n")).not.toContain("unused-new");
+      expect(args.join("\n")).not.toContain("other-app");
+      expect(existsSync(secretsFile)).toBe(false);
+      expect(artifact).not.toContain("s3cret-mongo");
+      expect(artifact).not.toContain("legacy-pw");
+      expect(result.stdout).toContain("::add-mask::s3cret-mongo");
+    }
+  );
+
+  it("still deploys when the secrets weren't collected but none is needed", () => {
+    const { result, args } = deploy("", false, {
+      postgresPassword: { type: "securestring" }
+    });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(
+      "::warning::The RADIUS_PARAM_* secrets were not collected."
+    );
+    expect(args).toContain("postgresPassword=legacy-pw");
+  });
+
+  it("stops before rad when the secrets weren't collected and one is needed", () => {
+    const { result, args } = deploy("", false);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "the secure parameters mongoDbPassword would deploy without their stored values"
+    );
+    expect(args).toEqual([]);
+  });
+});

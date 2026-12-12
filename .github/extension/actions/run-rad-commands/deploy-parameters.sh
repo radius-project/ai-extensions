@@ -4,14 +4,21 @@
 # compatible extension-generated values to a rad deploy argument array.
 
 declare -a DECLARED_APP_PARAMS=()
+declare -a DECLARED_SECURE_APP_PARAMS=()
 DECLARED_APP_PARAMS_LOADED=false
 declare -a GENERATED_APP_PARAMS=()
+declare -a SECRET_APP_PARAMS=()
+
+# Parameters the workflow supplies itself. A RADIUS_PARAM_* secret never
+# replaces them.
+readonly WORKFLOW_SUPPLIED_APP_PARAMS=" environment application image registryusername registrypassword platforms "
 
 load_declared_app_params() {
     local app_file="$1"
     local bicep_bin="${BICEP_BIN:-${BICEP:-${HOME}/.rad/bin/bicep}}"
     local compiled_template
     local declared_parameters
+    local declared_secure_parameters
 
     if [[ "${DECLARED_APP_PARAMS_LOADED}" == "true" ]]; then
         return 0
@@ -70,12 +77,28 @@ load_declared_app_params() {
         return 1
     fi
 
+    if ! declared_secure_parameters="$(
+        jq -r '(.parameters // {}) | to_entries[]
+            | select((.value.type // "") | ascii_downcase | startswith("secure"))
+            | .key' "${compiled_template}"
+    )"; then
+        rm -f "${compiled_template}"
+        echo "::error::Failed to read parameters from compiled template." >&2
+        return 1
+    fi
+
     DECLARED_APP_PARAMS=()
     while IFS= read -r parameter; do
         if [[ -n "${parameter}" ]]; then
             DECLARED_APP_PARAMS+=("${parameter}")
         fi
     done <<<"${declared_parameters}"
+    DECLARED_SECURE_APP_PARAMS=()
+    while IFS= read -r parameter; do
+        if [[ -n "${parameter}" ]]; then
+            DECLARED_SECURE_APP_PARAMS+=("${parameter}")
+        fi
+    done <<<"${declared_secure_parameters}"
     rm -f "${compiled_template}"
     DECLARED_APP_PARAMS_LOADED=true
 }
@@ -126,5 +149,59 @@ append_generated_app_params() {
         GENERATED_APP_PARAMS+=(
             --parameters "platforms=${RADIUS_EFFECTIVE_BUILD_PLATFORMS}"
         )
+    fi
+}
+
+# True when RADIUS_DEPLOY_PARAMS (DEPLOY_PARAMS_JSON) has the parameter, ignoring
+# case as ARM does.
+deploy_params_supply() {
+    [[ -n "${DEPLOY_PARAMS_JSON:-}" ]] || return 1
+    printf '%s' "${DEPLOY_PARAMS_JSON}" |
+        jq -e --arg k "$1" \
+            'keys | map(ascii_downcase) | index($k | ascii_downcase) != null' \
+            >/dev/null 2>&1
+}
+
+# Appends each RADIUS_PARAM_<NAME> secret (in PARAM_SECRETS_JSON) whose name
+# matches a secure parameter the template declares. Deploy creates one of these
+# for every generated @secure() parameter. GitHub secret names are upper case,
+# so the match ignores case. A key in RADIUS_DEPLOY_PARAMS wins, so a value an
+# earlier deploy used never changes. When the secrets could not be collected
+# (PARAM_SECRETS_COLLECTED=false), a secure parameter RADIUS_DEPLOY_PARAMS
+# doesn't supply stops the deploy, since a stored value would be skipped.
+append_param_secret_params() {
+    local parameter secret lower other value
+    local -a uncovered=()
+    local -A seen=()
+
+    SECRET_APP_PARAMS=()
+
+    for parameter in "${DECLARED_SECURE_APP_PARAMS[@]-}"; do
+        [[ -n "${parameter}" ]] || continue
+        lower="$(printf '%s' "${parameter}" | tr '[:upper:]' '[:lower:]')"
+        [[ "${WORKFLOW_SUPPLIED_APP_PARAMS}" == *" ${lower} "* ]] && continue
+        if [[ "${PARAM_SECRETS_COLLECTED:-true}" != "true" ]]; then
+            deploy_params_supply "${parameter}" || uncovered+=("${parameter}")
+            continue
+        fi
+        [[ -n "${PARAM_SECRETS_JSON:-}" ]] || continue
+        secret="RADIUS_PARAM_$(printf '%s' "${parameter}" | tr '[:lower:]' '[:upper:]')"
+        printf '%s' "${PARAM_SECRETS_JSON}" |
+            jq -e --arg k "${secret}" 'has($k)' >/dev/null 2>&1 || continue
+        other="${seen[${secret}]:-}"
+        if [[ -n "${other}" ]]; then
+            echo "::error::The secure parameters ${other} and ${parameter} both use the environment secret ${secret}, because GitHub secret names ignore case. Rename one of them." >&2
+            return 1
+        fi
+        seen[${secret}]="${parameter}"
+        deploy_params_supply "${parameter}" && continue
+        value="$(printf '%s' "${PARAM_SECRETS_JSON}" |
+            jq -r --arg k "${secret}" '.[$k]')"
+        SECRET_APP_PARAMS+=(--parameters "${parameter}=${value}")
+    done
+
+    if ((${#uncovered[@]} > 0)); then
+        echo "::error::The RADIUS_PARAM_* secrets were not collected, so the secure parameters ${uncovered[*]} would deploy without their stored values. See the \"Collect application parameter secrets\" step, then rerun the deploy." >&2
+        return 1
     fi
 }

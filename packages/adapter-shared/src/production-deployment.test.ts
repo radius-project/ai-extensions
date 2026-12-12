@@ -29,6 +29,11 @@ import {
   type ProductionDeploymentPorts
 } from "./index.js";
 import type { DeploymentGraphRecovery } from "./deployment-monitor.js";
+import type { DeployCommandResult } from "./deployment-dispatch.js";
+import {
+  createGitHubEnvironmentFake,
+  type GitHubEnvironmentFake
+} from "../test/support/github-environment.js";
 
 type Runtime = ReturnType<typeof createProductionDeploymentRuntime>;
 const runtimes: Runtime[] = [];
@@ -47,6 +52,7 @@ function fixture(
     models?: Readonly<Record<string, string>>;
     conclusions?: Readonly<Record<string, "success" | "failure">>;
     live?: boolean;
+    github?: GitHubEnvironmentFake;
   } = {}
 ) {
   const calls: string[][] = [];
@@ -74,6 +80,35 @@ function fixture(
     callback
   ) => {
     calls.push(args);
+    const github = options.github;
+    const parameterSecretCall =
+      command === "gh" &&
+      ((args[0] === "secret" && args[1] === "set") ||
+        (args[0] === "api" &&
+          /\/environments\/[^/]+\/(secrets|variables(\/RADIUS_PARAM_LOCK)?)(\?|$)/.test(
+            args[1] === "-X" ? args[3] : args[1]
+          ) &&
+          !args[1].endsWith("/variables?per_page=100")));
+    if (github && parameterSecretCall) {
+      const finish = (result: DeployCommandResult) =>
+        callback(
+          result.code === 0 ?
+            null
+          : Object.assign(new Error(result.stderr), { code: result.code }),
+          result.stdout,
+          result.stderr
+        );
+      if (args[0] === "secret")
+        return {
+          stdin: {
+            end: (value?: string) => {
+              void github.runGhWithStdin(args, value ?? "").then(finish);
+            }
+          }
+        };
+      void github.runGh(args).then(finish);
+      return {};
+    }
     const endpoint = args[1];
     const requestedRunId = Number(
       endpoint.match(/\/actions\/runs\/(\d+)/)?.[1] ?? runId
@@ -364,6 +399,7 @@ describe("shared production deployment composition", () => {
         azure: boundary === "azure",
         ...(boundary === "stdin" ?
           {
+            github: createGitHubEnvironmentFake(),
             models: {
               ".radius/app.bicep":
                 "@secure()\nparam password string\nresource app 'Radius.Core/applications@2025-08-01-preview' = {\n name: 'modeled-app'\n}"
@@ -387,10 +423,6 @@ describe("shared production deployment composition", () => {
             boundary === "stdout" ? "private diagnostic" : "",
             boundary === "stdout" ? "" : "private diagnostic"
           );
-          return {};
-        }
-        if (boundary === "stdin" && args[1]?.endsWith("/secrets")) {
-          callback(null, "", "");
           return {};
         }
         h.ports.execute(command, args, options, callback);
@@ -1141,6 +1173,68 @@ describe("shared production deployment composition", () => {
         .every((args) => args.includes("app_file=models/repeat.bicep"))
     ).toBe(true);
     expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it("adds a model's new secure parameter to an environment deployed before it", async () => {
+    // #1472. Through the real parser, generator, partition, and gh bindings.
+    const github = createGitHubEnvironmentFake({
+      secrets: {
+        RADIUS_DEPLOY_PARAMS: '{"postgresPassword":"legacy"}',
+        RADIUS_PARAM_POSTGRESPASSWORD: "stored"
+      }
+    });
+    const { runtime, calls } = fixture({
+      dispatch: "success",
+      github,
+      models: {
+        "models/mongo.bicep": [
+          "@secure()",
+          "param postgresPassword string",
+          "@secure()",
+          "param mongoDbPassword string",
+          "@secure()",
+          "param apiKey string = 'from-default'",
+          "resource app 'Radius.Core/applications@2025-08-01-preview' = {",
+          "  name: 'modeled-app'",
+          "}"
+        ].join("\n")
+      }
+    });
+
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev",
+      appFile: "models/mongo.bicep"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect([...github.secrets.keys()].sort()).toEqual([
+      "RADIUS_DEPLOY_PARAMS",
+      "RADIUS_PARAM_MONGODBPASSWORD",
+      "RADIUS_PARAM_POSTGRESPASSWORD"
+    ]);
+    expect(github.secrets.get("RADIUS_DEPLOY_PARAMS")).toBe(
+      '{"postgresPassword":"legacy"}'
+    );
+    expect(github.secrets.get("RADIUS_PARAM_POSTGRESPASSWORD")).toBe("stored");
+    // Amazon DocumentDB's master password rule: 8 to 99 characters, and no
+    // '/', '@', '"', or space.
+    expect(github.secrets.get("RADIUS_PARAM_MONGODBPASSWORD")).toMatch(
+      /^[^/@" ]{8,99}$/
+    );
+    expect(github.variables.size).toBe(0);
+    const written = calls.findIndex((args) => args[0] === "secret");
+    expect(written).toBeGreaterThan(-1);
+    expect(written).toBeLessThan(
+      calls.findIndex((args) => args[0] === "workflow")
+    );
+    const dispatched = calls.find((args) => args[0] === "workflow") ?? [];
+    expect(dispatched.join(" ")).not.toContain(
+      github.secrets.get("RADIUS_PARAM_MONGODBPASSWORD")
+    );
   });
 
   it("observes a confirmed failure without dispatching or requesting another repair", async () => {
