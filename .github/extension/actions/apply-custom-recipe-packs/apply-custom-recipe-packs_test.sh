@@ -434,8 +434,9 @@ $(cat "${ACTION_LOG}")"
 [[ ! -s "${RAD_CALLS}" ]] ||
     fail "Azure deploy of an AWS-only pack: expected no rad calls"
 
-# A required parameter the deploy cannot supply fails before the deploy, with
-# its name. An empty value counts as not supplied.
+# Only a supplied value whose parameter the pack declares is passed, matched
+# without case as rad does, and an empty value is not passed. rad deploy then
+# reports a required parameter that is still missing.
 reset_case
 rm -f "${RECIPE_PACK_BICEP}"
 touch "${AWS_RECIPE_PACK_BICEP}"
@@ -443,25 +444,24 @@ PROVIDER=aws
 EKS_CLUSTER_NAME=dev-cluster
 SUBNET_IDS=""
 single_pack_template_with_parameters '{
-  "eksClusterName": { "type": "string" },
-  "subnetIds": { "type": "string" },
-  "vpcId": { "type": "string" }
+  "EKSClusterName": { "type": "string" },
+  "subnetIds": { "type": "string" }
 }'
 run_action
-assert_failure "AWS pack with parameters the deploy cannot supply"
-grep -qF "requires parameters that the AWS deploy does not supply: subnetIds, vpcId. Parameters it supplies: eksClusterName." "${ACTION_LOG}" ||
-    fail "expected the missing-parameter error
-$(cat "${ACTION_LOG}")"
-assert_call_absent "deploy "
+assert_success "AWS pack with an empty subnet value"
+grep -qxF "deploy ${AWS_RECIPE_PACK_BICEP} --environment ${ENVIRONMENT} --parameters eksClusterName=dev-cluster" "${RAD_CALLS}" ||
+    fail "expected only the declared, non-empty value
+$(cat "${RAD_CALLS}")"
 
+# rad deploy fills in a declared `environment` parameter from --environment, so
+# a pack that declares one still deploys with no parameters.
 reset_case
-single_pack_template_with_parameters '{ "eksClusterName": { "type": "string" } }'
+single_pack_template_with_parameters '{ "environment": { "type": "string" } }'
 run_action
-assert_failure "Azure pack with a required parameter"
-grep -qF "requires parameters that the Azure deploy does not supply: eksClusterName. Parameters it supplies: none." "${ACTION_LOG}" ||
-    fail "expected the Azure missing-parameter error
-$(cat "${ACTION_LOG}")"
-assert_call_absent "deploy "
+assert_success "Azure pack with an environment parameter"
+grep -qxF "deploy ${RECIPE_PACK_BICEP} --environment ${ENVIRONMENT}" "${RAD_CALLS}" ||
+    fail "expected the environment left to rad
+$(cat "${RAD_CALLS}")"
 
 reset_case
 PROVIDER=gcp

@@ -182,29 +182,16 @@ runs:
           end
         ' "${COMPILED_TEMPLATE}")
 
-        # Pass only the parameters the pack declares, and fail here, with the
-        # names, when it requires one the deploy cannot supply. A parameter with
-        # a default or a nullable type (`string?`) is optional.
+        # Pass each supplied value whose parameter the pack declares, matched
+        # without case as rad does. rad deploy reports any required parameter
+        # that is still missing, and fills in `environment` itself.
         SUPPLIED_PARAMETERS=$(
           jq -c 'with_entries(select(.value != ""))' <<<"${SUPPLIED_PARAMETERS}"
         )
-        MISSING_PARAMETERS=$(jq -r --argjson supplied "${SUPPLIED_PARAMETERS}" '
-          [(.parameters // {}) | to_entries[] |
-            select(.value | has("defaultValue") or .nullable == true | not) |
-            .key | select(. as $name | $supplied | has($name) | not)] |
-          join(", ")
-        ' "${COMPILED_TEMPLATE}")
-        if [[ -n "${MISSING_PARAMETERS}" ]]; then
-          SUPPORTED=$(jq -r 'keys | join(", ") | if . == "" then "none" else . end' \
-            <<<"${SUPPLIED_PARAMETERS}")
-          echo "::error::${RECIPE_PACK_BICEP} requires parameters that the ${CLOUD_NAME}" \
-            "deploy does not supply: ${MISSING_PARAMETERS}. Parameters it supplies:" \
-            "${SUPPORTED}. Give the others a default value in the pack." >&2
-          exit 1
-        fi
         PARAMETER_ASSIGNMENTS=$(jq -r --argjson supplied "${SUPPLIED_PARAMETERS}" '
-          (.parameters // {}) as $declared |
-          $supplied | to_entries[] | select(.key as $name | $declared | has($name)) |
+          [(.parameters // {}) | keys[] | ascii_downcase] as $declared |
+          $supplied | to_entries[] |
+          select((.key | ascii_downcase) as $name | any($declared[]; . == $name)) |
           "\(.key)=\(.value)"
         ' "${COMPILED_TEMPLATE}")
         PACK_PARAMETERS=()
