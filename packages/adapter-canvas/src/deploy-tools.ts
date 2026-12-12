@@ -1,6 +1,11 @@
 // Pure helpers behind the radius_deploy / radius_deploy_status tools, kept out of
 // extension.ts so they can be tested without the SDK or a live canvas server.
 
+import type { DeploymentTarget } from "@radius-project/core";
+import {
+  STAGE_MODEL_PATH,
+  type DeployPreparationStage
+} from "@radius-project/core/modeling";
 import {
   fenceDeployDiagnostic,
   DEPLOY_DIAGNOSTIC_NOTE
@@ -92,5 +97,50 @@ export function summarizeDeployStatus(
     ...(diagnostic ?
       { diagnosticNote: DEPLOY_DIAGNOSTIC_NOTE, diagnostic }
     : {})
+  };
+}
+
+const STAGE_SKILL = {
+  plan: "radius-app-plan",
+  complete: "radius-app-complete"
+} as const satisfies Record<DeployPreparationStage, string>;
+
+// The modeling stages that the model on the session's branch needs before the
+// Deploy button can deploy it to the target's provider.
+export interface DeploymentPreparation {
+  target: Readonly<DeploymentTarget>;
+  // In the order to run them.
+  stages: readonly DeployPreparationStage[];
+}
+
+export function preparationSkills(preparation: DeploymentPreparation): string {
+  return preparation.stages.map((stage) => STAGE_SKILL[stage]).join(", then ");
+}
+
+export function preparationNeeds(preparation: DeploymentPreparation): string {
+  return `The application model needs ${preparationSkills(preparation)} for ${preparation.target.provider} before it can deploy. Nothing was deployed.`;
+}
+
+// The prompt that the Deploy button queues when the model in the session's
+// worktree needs the later modeling stages. It only prepares the model: the
+// user commits, pushes, and clicks Deploy again.
+export function deployPreparationPrompt(
+  preparation: DeploymentPreparation,
+  nodeCommand: string | null
+): { prompt: string; displayPrompt: string } {
+  const { repo, branch, environment, provider } = preparation.target;
+  const skills = preparationSkills(preparation);
+  const steps = [
+    `In this session's workspace, run \`git branch --show-current\`. If it does not print \`${branch}\`, tell the user that the workspace is on another branch, and stop.`,
+    `Run these skills on \`${STAGE_MODEL_PATH}\` in order, each with \`--provider ${provider}\`: ${skills}. Before each one, read \`.radius/app.origin.json\`, and skip the skill when the record already has its \`stage\`, or \`"complete"\`, with \`"provider": "${provider}"\`. ` +
+      (nodeCommand ?
+        `Run each skill script with ${JSON.stringify(nodeCommand)} in place of \`node\`; quote it, and in PowerShell start the command with \`&\`. Never install Node.js.`
+      : "Radius could not find a Node.js runtime for the skill scripts. Stop and ask the user how to run Node.js; never install it.") +
+      " If a stage fails or stops, tell the user which stage stopped and why, and stop.",
+    "Tell the user that the prepared model is in `.radius/` in the workspace and that nothing was deployed. Ask them to commit and push `.radius/`, and then click Deploy again. Do not commit, push, or call radius_deploy."
+  ];
+  return {
+    prompt: `The user clicked Deploy in the Radius canvas for branch \`${branch}\` of ${repo} and environment \`${environment}\`. The application model needs ${skills} before it can deploy, and nothing was deployed. Do these steps once:\n\n${steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}`,
+    displayPrompt: `Preparing the Radius model on branch \`${branch}\` for environment \`${environment}\`.`
   };
 }

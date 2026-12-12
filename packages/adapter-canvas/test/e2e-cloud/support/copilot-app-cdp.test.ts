@@ -328,6 +328,18 @@ describe("canvasPageUrl", () => {
     ).toBe("http://127.0.0.1:4100/?token=abc&page=deploying");
   });
 
+  it("sets the page's own query values, replacing stale ones", () => {
+    expect(
+      canvasPageUrl(
+        "http://127.0.0.1:4100/?token=abc&page=deploying&environment=old",
+        "deployed",
+        { environment: "radtest-aws-run1-main", application: "cloud-e2e" }
+      )
+    ).toBe(
+      "http://127.0.0.1:4100/?token=abc&page=deployed&environment=radtest-aws-run1-main&application=cloud-e2e"
+    );
+  });
+
   it("refuses a URL that is not on loopback", () => {
     expect(() => canvasPageUrl("https://example.com/", "graph")).toThrow(
       /not on a loopback URL/

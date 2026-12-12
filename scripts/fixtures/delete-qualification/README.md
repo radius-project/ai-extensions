@@ -108,6 +108,8 @@ Feed the sanitized deployment records into the existing claim reconciliation and
 
 ## Record the results
 
+The hosted application-delete harness uses the same production recovery binding as Canvas and deploy. Run it only in the disposable fixture workspace, from an interactive Copilot turn: Autopilot can cancel the native approval prompt. The older no-op probes below and a declined hosted prompt do not qualify a live delete. Follow the [Stage 7 recovery gate](../../../docs/design/2026-12-stage-7-application-delete-recovery.md) for live cases, separate approvals, exact-run recovery, and owner sign-off before registration.
+
 Add the results to the Stage 6 migration inventory. The delete tool stays unregistered until Copilot approval, protected-tag dispatch, and safe recovery after rejection are all proven. Each production deployment repository also needs a verified bundle for its trusted source revision and an environment policy that allows its immutable tag.
 
 Neither check tests a real cloud deletion or a forced deletion from chat.

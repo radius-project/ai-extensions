@@ -1,7 +1,7 @@
 // Handoff prompts for authoring and refreshing .radius/app.bicep.
 //
 // With the recipe-pack refactor, .radius/app.bicep is authored exclusively by
-// the radius-app-bicep skill (the agent) — this adapter never fabricates bicep.
+// the Radius modeling skills (the agent) — this adapter never fabricates bicep.
 // But the application-graph views require that file to exist AND to still
 // describe the branch it sits on. This module owns the wording used to ask the
 // agent for that work.
@@ -39,14 +39,15 @@ import type { AppModelStatus } from "./graph-context.js";
 
 interface DeployRepairDetails {
   appFile?: string;
+  provider?: string;
   error?: string;
   deployRunUrl?: string;
   attemptId?: string;
 }
 
 // Shared instruction lines for the three modeling handoff prompts below. The
-// radius-app-bicep skill owns the full authoring workflow (namespaces, types,
-// structure, and writing the file to the working tree), so these hooks only
+// radius-app-model skill owns the Stage 1 workflow (types, structure, and
+// writing the file to the working tree), so these hooks only
 // point the agent at that skill and state the graph's data source. They never
 // restate the skill's steps, so they cannot drift from it or short-circuit it
 // (for example, stopping before the model is written).
@@ -58,17 +59,17 @@ interface DeployRepairDetails {
 // the extension was reconnecting (#1243).
 function skillHandoffInstruction(skillHandoff: string): string {
   return [
-    "Author the application model with the radius-app-bicep skill, and follow that skill through to the end; it writes and stages .radius/app.bicep in the working tree.",
+    "Author the application model with the radius-app-model skill, and follow that skill through to the end; it writes and stages .radius/app.bicep in the working tree.",
     "Load the skill, or read SKILL.md from skillBase; no other tool is needed to start it. Use this handoff from the Canvas:",
     skillHandoff
   ].join("\n");
 }
 const RECIPE_PACK_NOTE =
-  "Recipes are supplied by recipe packs, not by inline per-type recipes fabricated in app.bicep or in the graph. When no built-in type fits, the radius-app-bicep skill generates a custom resource type together with a recipe pack for it; follow the skill rather than inventing a singleton recipe here.";
+  "Recipes are supplied by recipe packs, not by inline per-type recipes fabricated in app.bicep or in the graph. When no built-in type fits, the radius-app-model skill defines a custom resource type and the radius-app-plan skill adds its Recipe; follow those skills rather than inventing a singleton recipe here.";
 // Canvas supplies no Environment contract; the user's request can still name
-// a target whose Recipe and registration checks must remain in force (#962).
+// a target whose checks must remain in force (#962). Stage 1 needs none.
 const ENVIRONMENT_INDEPENDENT_NOTE =
-  "This Canvas handoff supplies no deployment Environment contract. If the user names a target Environment or supplies its contract, follow the skill's named-Environment checks for Recipe behavior and registration; do not bypass them. Only when no Environment is named and no contract is supplied, model against the managed-default Azure Recipe profile that the radius-app-bicep skill resolves, and leave registration checks to deployment readiness. Azure Recipe evidence does not establish AWS Recipe behavior. In that no-target case, missing Environment-registration evidence is not a permanent modeling failure.";
+  "This Canvas handoff supplies no deployment Environment contract. If the user names a target Environment or supplies its contract, do not treat it as absent: keep it for the radius-app-plan and radius-app-complete stages and do not bypass any check that applies to it. Only when no Environment is named and no contract is supplied, model without one: the radius-app-model stage is platform-neutral and leaves Recipe and registration checks to the later stages and deployment readiness. Azure Recipe evidence does not establish AWS Recipe behavior. In that no-target case, missing Environment-registration evidence is not a permanent modeling failure.";
 
 // Turns a branches array (which may contain undefined/empty entries meaning
 // "the default branch for the current state") into a human-readable phrase
@@ -182,7 +183,7 @@ function failureReportInstruction(
     : `instanceId \`${instanceId}\`, repo \`${repo}\`, attemptToken \`${attemptToken}\`, the actionable failure summary, and branch set to each branch it could not model (${branches
         .map((branch) => `\`${branch}\``)
         .join(", ")}) — one call per branch`;
-  return `If the radius-app-bicep skill classifies this attempt as a permanent failure and leaves the application definition missing or blank, call radius_report_modeling_failure with ${callArguments}. Do not report transient failures, cancellations, or a run that wrote a nonblank model.`;
+  return `If the radius-app-model skill classifies this attempt as a permanent failure and leaves the application definition missing or blank, call radius_report_modeling_failure with ${callArguments}. Do not report transient failures, cancellations, or a run that wrote a nonblank model.`;
 }
 
 // Prompt sent to the agent when a Radius graph canvas is opened but no
@@ -280,7 +281,7 @@ export function appModelRefreshPrompt(
     status.freshness.reason,
     "",
     `Refresh it. ${skillHandoffInstruction(skillHandoff)}`,
-    "Regenerate from the current source rather than editing the existing file, and tell the user the graph they are looking at predates the refresh so they know to reopen it.",
+    "Bring the model up to date with the current source, starting from the existing model as the skill describes, and tell the user the graph they are looking at predates the refresh so they know to reopen it.",
     "The model is on the current workspace branch, so writing the working tree is enough. Do not commit or push it as part of the refresh.",
     "",
     RECIPE_PACK_NOTE,
@@ -370,7 +371,7 @@ export function appModelStaleNotice(
 }
 
 // Log line for a modeling handoff the Canvas could not build, for example
-// because the radius-app-bicep skill files are missing. Nothing is sent to the
+// because the radius-app-model skill files are missing. Nothing is sent to the
 // agent in that case, so this is the only place the user sees the reason.
 export function appModelSkillHandoffFailureNotice(detail: string): string {
   return `Radius could not start application modeling. ${detail}`;
@@ -401,7 +402,8 @@ export function deployRepairHandoffPrompt(
     error = "",
     deployRunUrl = "",
     attemptId = "",
-    appFile
+    appFile,
+    provider
   }: DeployRepairDetails = {}
 ): string {
   const where = repo ? ` of ${repo}` : "";
@@ -423,7 +425,8 @@ export function deployRepairHandoffPrompt(
     `- A modeling or schema failure points at ${model} — ${modelFailureSummaryList()}. Repair these.`,
     `- An infrastructure or environment failure (${infrastructureFailureSummaryList()}) is not caused by the app model. Do not repair the model for these: report the failure and the workflow run URL to the user, and do not redeploy.`,
     "",
-    `For a modeling or schema failure: use the radius-app-bicep skill. Repair ${model} in place; do not regenerate or substitute a different application model.`,
+    `For a modeling or schema failure: use the skill that owns the failing part: radius-app-model for resources, connections, types, images, and ports; radius-app-plan for values that Azure limits; radius-app-complete for settings, credentials, and secrets. Repair ${model} in place; do not regenerate or substitute a different application model.`,
+    `Run each of these skills with ${provider ? `\`--provider ${provider}\`, the provider of this deploy` : "`--provider` set to the provider of this deploy"}. After a repair with radius-app-model or radius-app-plan, if \`.radius/app.origin.json\` names a stage, run the later stages again: radius-app-plan if the provider is azure and you repaired with radius-app-model, then radius-app-complete.`,
     `Then commit the repaired ${model} and push it to ${branchName} before redeploying. The deploy runs on GitHub Actions against that branch as it exists on GitHub, so a fix left only in the local worktree is not deployed — the workflow would check out and redeploy the unchanged file. If you cannot push to that branch (for example it is protected), stop and tell the user, or open a pull request; do not redeploy an unchanged branch.`,
     "Once the fix is pushed, redeploy by calling the radius_deploy tool, and poll the radius_deploy_status tool until the deploy reaches a terminal state.",
     attemptId ?

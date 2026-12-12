@@ -32,7 +32,7 @@ const normalizer = await import(pathToFileURL(modulePath).href);
 const fixtureTypes = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
 
 describe("compact model-facing schemas", () => {
-  it("returns canonical inputs and outputs in one recursive schema", () => {
+  it("returns canonical inputs and outputs, with their descriptions, in one recursive schema", () => {
     const schema = normalizer.buildSchema(fixtureTypes, 14);
     const properties = schema.properties.properties.properties;
 
@@ -52,16 +52,29 @@ describe("compact model-facing schemas", () => {
       "password",
       "username"
     ]);
-    expect(properties.application).toEqual({ type: "string" });
+    expect(properties.application).toEqual({
+      type: "string",
+      description: "(Optional) The Radius Application ID."
+    });
     expect(properties.password).toEqual({
       type: "string",
-      sensitive: true
+      sensitive: true,
+      description: "The administrator password."
     });
-    expect(properties.host).toEqual({ type: "string", readOnly: true });
-    expect(properties.port).toEqual({ type: "string", readOnly: true });
+    expect(properties.host).toEqual({
+      type: "string",
+      readOnly: true,
+      description: "The host name used to connect to the database."
+    });
+    expect(properties.port).toEqual({
+      type: "string",
+      readOnly: true,
+      description: "The port number used to connect to the database."
+    });
     expect(properties.size).toEqual({
       type: "string",
-      enum: ["L", "M", "S"]
+      enum: ["L", "M", "S"],
+      description: "The database size."
     });
   });
 
@@ -415,6 +428,31 @@ describe("compact model-facing schemas", () => {
     });
   });
 
+  it("merges a variant property that differs from the base only in its description", () => {
+    const schema = normalizer.normalizeTypeReference({ $ref: "#/0" }, [
+      {
+        $type: "DiscriminatedObjectType",
+        discriminator: "kind",
+        baseProperties: {
+          value: { flags: 0, type: { $ref: "#/2" }, description: "Base." }
+        },
+        elements: { selected: { $ref: "#/1" } }
+      },
+      {
+        $type: "ObjectType",
+        properties: {
+          value: { flags: 0, type: { $ref: "#/2" }, description: "Variant." }
+        }
+      },
+      { $type: "StringType" }
+    ]);
+
+    expect(schema.variants.selected.properties.value).toEqual({
+      type: "string",
+      description: "Variant."
+    });
+  });
+
   it("rejects malformed resource roots and envelopes", () => {
     expect(() => normalizer.buildSchema({}, 0)).toThrow(/JSON array/u);
     expect(() => normalizer.buildSchema([], 0)).toThrow(/missing generated/u);
@@ -475,7 +513,7 @@ describe("compact model-facing schemas", () => {
   it("emits no compiler internals or redundant model-facing metadata", () => {
     const serialized = JSON.stringify(normalizer.buildSchema(fixtureTypes, 14));
     expect(serialized).not.toMatch(
-      /\$ref|"flags"|ObjectType|ResourceType|description|functions|readable|writable/u
+      /\$ref|"flags"|ObjectType|ResourceType|functions|readable|writable/u
     );
     expect(serialized).toContain('"required":["name","properties"]');
   });

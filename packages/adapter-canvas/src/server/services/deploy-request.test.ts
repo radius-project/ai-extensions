@@ -5,11 +5,16 @@ import {
 } from "@radius-project/adapter-shared";
 import { createTestDeploymentRuntime } from "../../../test/support/server/deployment-runtime.js";
 import { createDeferred } from "../../../test/support/browser/fakes.js";
-import { createDeployRequestService } from "./deploy-request.js";
+import {
+  createDeployRequestService,
+  type DeployRequestDependencies
+} from "./deploy-request.js";
 import type { PlannedGraphRecoveryService } from "./deploy-planned-graph.js";
 import { createDeploymentViews } from "./deployment-views.js";
 import type { CanvasState } from "../../shared.js";
 import type { DeployModelSource } from "./deploy-model-source.js";
+import type { DeploymentPreparation } from "../../deploy-tools.js";
+import { hashAppBicep } from "../../app-bicep-hash.js";
 
 const runtimes: DeploymentRuntime[] = [];
 afterEach(async () => {
@@ -45,12 +50,15 @@ function harness(state: CanvasState = {}) {
     plannedGraph: {
       recover: vi.fn<PlannedGraphRecoveryService["recover"]>(async () => null)
     },
-    readModelForSelection: vi.fn<() => Promise<DeployModelSource>>(
-      async () => ({
-        status: "available",
-        content: "model",
-        fromWorkspace: true
-      })
+    readModelForSelection: vi.fn<
+      DeployRequestDependencies["readModelForSelection"]
+    >(async () => ({
+      status: "available",
+      content: "model",
+      fromWorkspace: true
+    })),
+    readModelOnGitHub: vi.fn<DeployRequestDependencies["readModelOnGitHub"]>(
+      async () => ({ status: "missing" })
     ),
     runtime: { ...runtime, start },
     readInstanceEntry: () => entry,
@@ -58,7 +66,12 @@ function harness(state: CanvasState = {}) {
     attach,
     reportError: vi.fn(),
     errorMessage: (error: unknown) =>
-      error instanceof Error ? error.message : String(error)
+      error instanceof Error ? error.message : String(error),
+    queuePreparation: vi.fn(
+      async (
+        _preparation: DeploymentPreparation
+      ): Promise<{ status: number; error?: string }> => ({ status: 200 })
+    )
   };
   return {
     runtime,
@@ -156,12 +169,283 @@ describe("deployment HTTP request adapter", () => {
     h.finished.resolve();
   });
 
+  describe("a model that needs the later modeling stages", () => {
+    const MODEL =
+      "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
+    const needs =
+      "This app is not ready to deploy to Azure yet, so nothing was deployed.";
+    const ask = "plan my app for Azure and make it ready to deploy";
+    const next =
+      "commit and push the changes in .radius/, and select Deploy again.";
+    // The model and its origin record from one source.
+    function files(
+      record: Record<string, string> | undefined,
+      fromWorkspace = true,
+      content = MODEL
+    ) {
+      const origin = JSON.stringify({
+        generatedAt: "2026-12-01T00:00:00Z",
+        sourceCommit: "a".repeat(40),
+        appBicepHash: hashAppBicep(MODEL),
+        ...record
+      });
+      return async (
+        _entry: unknown,
+        _repo: string,
+        _branch: string,
+        path: string
+      ): Promise<DeployModelSource> => ({
+        status: "available",
+        content: path === ".radius/app.bicep" ? content : origin,
+        fromWorkspace
+      });
+    }
+    async function deploy(h: ReturnType<typeof harness>) {
+      return h.service.deploy({
+        instanceId: "panel",
+        body: body({ provider: "azure" })
+      });
+    }
+    // Nothing was admitted, so no deployment exists or holds the target.
+    function expectNoDeployment(h: ReturnType<typeof harness>) {
+      expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+      expect(h.runtime.owner.hasActiveWork()).toBe(false);
+      expect(h.attach).not.toHaveBeenCalled();
+    }
+
+    it("queues one prompt for a worktree model and deploys nothing", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "model" })
+      );
+      expect(await deploy(h)).toEqual({
+        status: 409,
+        body: {
+          error: `${needs} Copilot is planning it for Azure and making it ready to deploy in the chat. When Copilot finishes, ${next}`,
+          severity: "info"
+        }
+      });
+      expect(h.dependencies.queuePreparation).toHaveBeenCalledOnce();
+      expect(h.dependencies.queuePreparation.mock.calls[0][0]).toMatchObject({
+        target: {
+          repo: "acme/widgets",
+          branch: "feature",
+          environment: "production",
+          provider: "azure"
+        },
+        stages: ["plan", "complete"]
+      });
+      expectNoDeployment(h);
+    });
+
+    it("names the stages without a prompt for a model read from GitHub", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "model" }, false)
+      );
+      expect(await deploy(h)).toEqual({
+        status: 409,
+        body: {
+          error: `${needs} Open a Copilot session on branch feature of acme/widgets, ask Copilot to "${ask}", then ${next}`,
+          severity: "info"
+        }
+      });
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      expectNoDeployment(h);
+    });
+
+    it("reports a prompt that the session did not accept", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "model" })
+      );
+      h.dependencies.queuePreparation.mockResolvedValue({
+        status: 503,
+        error: "Could not reach the Copilot session to run this command."
+      });
+      expect(await deploy(h)).toEqual({
+        status: 409,
+        body: {
+          error: `${needs} Radius could not ask Copilot to do this. Could not reach the Copilot session to run this command. In the chat, ask Copilot to "${ask}", then ${next}`
+        }
+      });
+      expectNoDeployment(h);
+    });
+
+    it("leaves a provider that is not enabled to the runtime", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "model" })
+      );
+      expect(
+        await h.service.deploy({
+          instanceId: "panel",
+          body: body({ provider: "aws" })
+        })
+      ).toEqual({
+        status: 400,
+        body: { error: "The requested deployment provider is not enabled." }
+      });
+      expect(h.dependencies.readModelForSelection).not.toHaveBeenCalled();
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+    });
+
+    it("leaves a target that another operation holds to the runtime", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "model" })
+      );
+      h.runtime.owner.reserve(
+        { repo: "acme/widgets", environment: "production" },
+        "delete"
+      );
+      expect(await deploy(h)).toEqual({
+        status: 409,
+        body: {
+          error:
+            "Another deployment operation for this repository and environment is in progress."
+        }
+      });
+      expect(h.dependencies.readModelForSelection).not.toHaveBeenCalled();
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+    });
+
+    it("queues no prompt when the Canvas context changes during the check", async () => {
+      const h = harness({ contextBranch: "feature" });
+      const read = createDeferred<void>();
+      const stageModel = files({ stage: "model" });
+      h.dependencies.readModelForSelection.mockImplementation(
+        async (entry, repo, branch, path) => {
+          await read.promise;
+          return stageModel(entry, repo, branch, path);
+        }
+      );
+      const result = deploy(h);
+      await vi.waitFor(() =>
+        expect(h.dependencies.readModelForSelection).toHaveBeenCalled()
+      );
+      h.state.contextBranch = "other";
+      read.resolve();
+      expect(await result).toEqual({
+        status: 409,
+        body: { error: "The model selection changed. Nothing was deployed." }
+      });
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+    });
+
+    it("fails closed when the record of a GitHub model cannot be read", async () => {
+      const h = harness();
+      const model = files({ stage: "model" }, false);
+      h.dependencies.readModelForSelection.mockImplementation(
+        async (entry, repo, branch, path) =>
+          path === ".radius/app.bicep" ?
+            model(entry, repo, branch, path)
+          : { status: "unavailable", error: "GitHub unavailable" }
+      );
+      expect(await deploy(h)).toMatchObject({
+        status: 503,
+        body: { error: expect.stringContaining("GitHub unavailable") }
+      });
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      expectNoDeployment(h);
+    });
+
+    it("reads a worktree model's record from the worktree only", async () => {
+      const h = harness();
+      const local = files({});
+      h.dependencies.readModelForSelection.mockImplementation(
+        async (entry, repo, branch, path, options) =>
+          path === ".radius/app.bicep" ? local(entry, repo, branch, path)
+          : options?.workspaceOnly ? { status: "missing" }
+          : { status: "unavailable", error: "GitHub unavailable" }
+      );
+      expect(await deploy(h)).toMatchObject({ status: 200 });
+      expect(h.dependencies.readModelForSelection).toHaveBeenCalledWith(
+        expect.anything(),
+        "acme/widgets",
+        "feature",
+        ".radius/app.origin.json",
+        { workspaceOnly: true }
+      );
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      h.finished.resolve();
+    });
+
+    it("refuses a ready worktree model while GitHub has an earlier model", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "complete", provider: "azure" })
+      );
+      h.dependencies.readModelOnGitHub.mockImplementation(
+        files({ stage: "model" }, false, "earlier model")
+      );
+      expect(await deploy(h)).toEqual({
+        status: 409,
+        body: {
+          error:
+            "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Commit and push the changes in .radius/, then select Deploy again. Nothing was deployed.",
+          severity: "info"
+        }
+      });
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      expectNoDeployment(h);
+    });
+
+    it("refuses a ready worktree model while GitHub has no model", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "complete", provider: "azure" })
+      );
+      expect(await deploy(h)).toMatchObject({
+        status: 409,
+        body: {
+          error: expect.stringContaining("does not have these changes yet")
+        }
+      });
+      expect(h.dependencies.readModelOnGitHub).toHaveBeenCalledOnce();
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      expectNoDeployment(h);
+    });
+
+    it("deploys a ready worktree model that GitHub has", async () => {
+      const h = harness();
+      const ready = files({ stage: "complete", provider: "azure" });
+      h.dependencies.readModelForSelection.mockImplementation(ready);
+      h.dependencies.readModelOnGitHub.mockImplementation(
+        files({ stage: "complete", provider: "azure" }, false)
+      );
+      expect(await deploy(h)).toMatchObject({ status: 200 });
+      h.finished.resolve();
+    });
+
+    it("deploys a model whose record has no stage, without reading GitHub", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(files({}));
+      expect(await deploy(h)).toMatchObject({ status: 200 });
+      expect(h.dependencies.readModelOnGitHub).not.toHaveBeenCalled();
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      h.finished.resolve();
+    });
+
+    it("deploys a model that its stage record no longer describes", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "model" }, true, `${MODEL}// edited\n`)
+      );
+      expect(await deploy(h)).toMatchObject({ status: 200 });
+      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      h.finished.resolve();
+    });
+  });
+
   it.each([
     "readInstanceEntry",
     "attach",
     "errorMessage",
     "reportError",
-    "readModelForSelection"
+    "readModelForSelection",
+    "readModelOnGitHub",
+    "queuePreparation"
   ] as const)("requires the %s binding", (key) => {
     const h = harness();
     Object.defineProperty(h.dependencies, key, { value: undefined });

@@ -19,6 +19,7 @@ function fixture(overrides: Partial<DeploymentRepairDependencies> = {}) {
   };
   const request: DeploymentRepairRequest = {
     appFile: "models/custom.bicep",
+    provider: "aws",
     state,
     attemptId: "loop",
     generation: 1,
@@ -79,6 +80,7 @@ describe("explicit deployment repair coordination", () => {
     expect(JSON.stringify(f.deliveries)).not.toContain("synthetic-value");
     expect(f.deliveries[0]).toMatchObject({
       appFile: "models/custom.bicep",
+      provider: "aws",
       attemptId: "loop",
       branch: "feature"
     });

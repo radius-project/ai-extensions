@@ -1,11 +1,17 @@
 // The AWS Cloud E2E suite's time limits, in one place so the local run's
 // measurements change only this file. The comments give the local run's
 // measured time; each limit leaves room for AWS being slower, within the
-// suite's 180 minutes.
+// suite's 200 minutes.
+//
+// Each journey profile (support/aws-journey-profile.ts) has its own stage
+// limits: the baseline's two MySQL databases, the recipe stage's every
+// aws-eks recipe service, and the recipe stage plus the S3 case.
+
+import type { AwsJourneyProfile } from "./aws-journey-profile.js";
 
 const MINUTE_MS = 60_000;
 
-/** The AWS journey's stages, in the order they run. */
+/** The baseline's stages, in the order they run. */
 export const AWS_STAGE_TIMEOUTS_MS = {
   // 1.7 to 2.0 minutes with no version update. Holds the whole node group
   // start (AWS_NODE_GROUP_START_TIMEOUT_MS) and the preflight's settle wait;
@@ -18,7 +24,7 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   // database is a second RDS create after the client.
   deploy: 45 * MINUTE_MS,
   // 0.9 minutes for two databases, four probes. Each probe may take 2
-  // minutes to start and run, one at a time.
+  // minutes to start and run; they run at the same time.
   connectionCheck: 8 * MINUTE_MS,
   // 12.2 minutes with one database: the app delete, the RDS deletes it waits
   // on, then the snapshot deletes.
@@ -33,12 +39,104 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   tokenRefresh: 1 * MINUTE_MS
 } as const;
 
-export const AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS = Object.values(
-  AWS_STAGE_TIMEOUTS_MS
-).reduce((total, limit) => total + limit, 0);
+/**
+ * The recipe stage's stages, in the order they run. Until a run with the
+ * recipe stage measures them, the new limits come from each recipe's own
+ * measured create and delete.
+ */
+export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
+  preflight: AWS_STAGE_TIMEOUTS_MS.preflight,
+  createMainEnvironment: AWS_STAGE_TIMEOUTS_MS.createMainEnvironment,
+  createSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment,
+  // 28.5 to 28.9 minutes with the two databases, which stay the longest
+  // chain: database, client, second database. The new services deploy beside
+  // it, the slowest being SQL Server and OpenSearch at 21 minutes, then the
+  // container connected to all of them.
+  deploy: 42 * MINUTE_MS,
+  // The probes run at the same time rather than one after another.
+  connectionCheck: 6 * MINUTE_MS,
+  // Radius deletes the app's resources in parallel, so the longest delete
+  // sets the time: OpenSearch's 16 minutes, then each database's final
+  // snapshot check.
+  deleteApplication: 34 * MINUTE_MS,
+  deleteSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
+  // 4.7 and 5.7 minutes.
+  deleteMainEnvironment: 10 * MINUTE_MS,
+  leftovers: AWS_STAGE_TIMEOUTS_MS.leftovers,
+  tokenRefresh: AWS_STAGE_TIMEOUTS_MS.tokenRefresh
+} as const;
+
+/** The S3 case's stages, in the order they run. */
+export const AWS_S3_CASE_TIMEOUTS_MS = {
+  preflight: AWS_RECIPE_STAGE_TIMEOUTS_MS.preflight,
+  createMainEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.createMainEnvironment,
+  createSecondEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.createSecondEnvironment,
+  deploy: AWS_RECIPE_STAGE_TIMEOUTS_MS.deploy,
+  connectionCheck: AWS_RECIPE_STAGE_TIMEOUTS_MS.connectionCheck,
+  // Radius tries to delete a bucket with objects 21 times, 60 seconds apart,
+  // and fails after about 41 minutes (radius-project/radius#14106). It
+  // deletes the app's other resources in parallel in that time.
+  deleteBlockedByBucket: 52 * MINUTE_MS,
+  // The retried delete removes only the emptied bucket, then the stage
+  // checks each database's final snapshot.
+  deleteApplication: 12 * MINUTE_MS,
+  deleteSecondEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
+  deleteMainEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteMainEnvironment,
+  leftovers: AWS_RECIPE_STAGE_TIMEOUTS_MS.leftovers,
+  tokenRefresh: AWS_RECIPE_STAGE_TIMEOUTS_MS.tokenRefresh
+} as const;
+
+/** One profile's stage limits. */
+export function awsStageTimeouts(
+  profile: AwsJourneyProfile
+):
+  | typeof AWS_STAGE_TIMEOUTS_MS
+  | typeof AWS_RECIPE_STAGE_TIMEOUTS_MS
+  | typeof AWS_S3_CASE_TIMEOUTS_MS {
+  if (profile === "s3-case") return AWS_S3_CASE_TIMEOUTS_MS;
+  return profile === "recipes" ?
+      AWS_RECIPE_STAGE_TIMEOUTS_MS
+    : AWS_STAGE_TIMEOUTS_MS;
+}
+
+/** The sum of one profile's stage limits. */
+export function awsSerialTestTimeoutBudgetMs(
+  profile: AwsJourneyProfile
+): number {
+  return Object.values(awsStageTimeouts(profile)).reduce(
+    (total, limit) => total + limit,
+    0
+  );
+}
 
 // The app delete workflow took 11.2 and 11.3 minutes with one database.
 export const AWS_APP_DELETE_TIMEOUT_MS = 20 * MINUTE_MS;
+// With the recipe stage: OpenSearch's 16-minute delete, plus the workflow's
+// 4 minutes to start and save its state.
+export const AWS_RECIPE_APP_DELETE_TIMEOUT_MS = 26 * MINUTE_MS;
+// In the S3 case, the delete that fails: Radius's 41 minutes of retries,
+// plus the workflow's 4 minutes.
+export const AWS_BLOCKED_APP_DELETE_TIMEOUT_MS = 48 * MINUTE_MS;
+// In the S3 case, the retry: a minute for the emptied bucket, plus the
+// workflow's 4 minutes.
+export const AWS_RETRIED_APP_DELETE_TIMEOUT_MS = 8 * MINUTE_MS;
+
+// The SQL Server and RabbitMQ recipes each run a Pod that Radius doesn't wait
+// for. Both start well before the deploy ends, so they get a short wait.
+export const AWS_RECIPE_POD_WAIT_MS = 2 * MINUTE_MS;
+export const AWS_RECIPE_POD_POLL_MS = 10_000;
+
+/**
+ * How long the app delete stage waits for the delete itself: the baseline's,
+ * the recipe stage's, or in the S3 case, the retry after the bucket is
+ * emptied.
+ */
+export function awsAppDeleteTimeoutMs(profile: AwsJourneyProfile): number {
+  if (profile === "s3-case") return AWS_RETRIED_APP_DELETE_TIMEOUT_MS;
+  return profile === "recipes" ?
+      AWS_RECIPE_APP_DELETE_TIMEOUT_MS
+    : AWS_APP_DELETE_TIMEOUT_MS;
+}
 
 // The fixture's managed services the connection check probes: its two
 // databases.
@@ -53,13 +151,14 @@ export const AWS_HOOK_TIMEOUT_MS = 20 * MINUTE_MS;
 // cancelled part way leaves its resource "Updating" in the saved state, and
 // every later change to it gets a 409. A whole app delete took 11 to 12.2
 // minutes, so this lets one that just started finish, and leaves the rest of
-// the hook for the release. A deploy takes 28 minutes, so one still running
-// is left to the cleanup workflow.
+// the hook for the release. A deploy takes 28 minutes, and the S3 case's
+// blocked delete 46, so one still running is left to the cleanup workflow.
 export const AWS_TEARDOWN_RUN_WAIT_MS = 15 * MINUTE_MS;
 
 /** The AWS suite's share of the Cloud E2E job on the default harness. */
-export const AWS_SUITE_TIMEOUT_MS =
-  AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS + AWS_HOOK_TIMEOUT_MS;
+export function awsSuiteTimeoutMs(profile: AwsJourneyProfile): number {
+  return awsSerialTestTimeoutBudgetMs(profile) + AWS_HOOK_TIMEOUT_MS;
+}
 
 // Node groups: an update at zero nodes, then the scale-up until the pool's
 // nodes are Ready.
@@ -85,10 +184,14 @@ export const AWS_SNAPSHOT_TAGS_SETTLE_MS = 5 * MINUTE_MS;
 export const AWS_SNAPSHOT_GONE_TIMEOUT_MS = 10 * MINUTE_MS;
 export const AWS_RDS_POLL_MS = 30_000;
 
-// Connection probes run one at a time: each may take this long to start,
-// then this long to finish. The TCP connect gives up after its own timeout,
-// which is what the isolated probe expects.
+// Connection probes run at the same time, a few per node pool: each may take
+// this long to start, then this long to finish. The TCP connect gives up
+// after its own timeout, which is what the isolated probe expects.
 export const AWS_PROBE_START_TIMEOUT_MS = 90_000;
 export const AWS_PROBE_RUN_TIMEOUT_MS = 30_000;
+// The app role probe makes seven AWS CLI calls and two signed curl calls,
+// each a second or two. Each AWS CLI call gets 5 seconds to connect and 15
+// to answer.
+export const AWS_IAM_PROBE_RUN_TIMEOUT_MS = 60_000;
 export const AWS_PROBE_CONNECT_TIMEOUT_SECONDS = 10;
 export const AWS_PROBE_POLL_MS = 5_000;

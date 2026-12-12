@@ -26,7 +26,9 @@ Radius stores answer timestamps under `~/.copilot/radius/plugin-update-responses
 
 | Skill                 | Use it when you want to…                                                                                                      |
 |-----------------------|-------------------------------------------------------------------------------------------------------------------------------|
-| `radius-app-bicep`    | Generate or update the `.radius/app.bicep` manifest from a repo's contents.                                                   |
+| `radius-app-model`    | Model a repo's contents as a Radius application graph in `.radius/app.bicep`.                                                 |
+| `radius-app-plan`     | Plan the model for Azure: Recipes, custom type Recipes, and values that Azure limits.                                         |
+| `radius-app-complete` | Make the model ready to deploy: settings, credentials, secrets, and build platforms.                                          |
 | `radius-app-graph`    | Build, refresh, or diff the Radius application graph.                                                                         |
 | `radius-environment`  | Create and verify an AWS/Azure deploy environment and its OIDC trust.                                                         |
 | `radius-deploy`       | Deploy (or troubleshoot) an app via the generated GitHub Actions workflow.                                                    |
