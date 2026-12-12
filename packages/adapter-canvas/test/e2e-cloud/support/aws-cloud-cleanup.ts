@@ -1525,7 +1525,7 @@ const ANY_AGE = "9999-12-31T23:59:59Z";
 
 async function readWorkloads(
   config: AwsCleanupConfig,
-  ports: AwsCleanupPorts,
+  ports: Pick<AwsCleanupPorts, "kubernetes">,
   cluster: AwsCleanupCluster,
   cutoff: string
 ): Promise<LeakedClusterWorkload[]> {
@@ -2084,6 +2084,11 @@ async function deleteAppRole(
   return false;
 }
 
+type FootprintPorts = Pick<
+  AwsCleanupPorts,
+  "runAws" | "kubernetes" | "sleep" | "now"
+>;
+
 /**
  * What is left of each AWS test environment, by environment name, and the
  * recipe resources AWS lists but whose ownership it didn't answer for, which
@@ -2091,7 +2096,7 @@ async function deleteAppRole(
  */
 async function readFootprintByEnvironment(
   config: AwsCleanupConfig,
-  ports: AwsCleanupPorts,
+  ports: FootprintPorts,
   scopes: readonly AwsRecipeScope[],
   app: AwsAppScope,
   // What the sweep just deleted, which IAM may still list.
@@ -2140,7 +2145,7 @@ async function readFootprintByEnvironment(
  */
 async function settledFootprint(
   config: AwsCleanupConfig,
-  ports: AwsCleanupPorts,
+  ports: FootprintPorts,
   scopes: readonly AwsRecipeScope[],
   app: AwsAppScope,
   names: readonly string[]
@@ -2169,6 +2174,34 @@ async function settledFootprint(
     return names.every((name) => !left.has(name));
   });
   return left;
+}
+
+/**
+ * What AWS and both clusters list of one AWS test environment: its recipe
+ * resources, app roles, Pod Identity associations, and workloads, read again
+ * until they list nothing of it, or for at most LEFTOVER_SETTLE_MS. These are
+ * the reads that let the sweep remove an environment whose app delete failed,
+ * so the journey's "created nothing" checks ask the same question.
+ */
+export async function readEnvironmentFootprint(
+  config: AwsCleanupConfig,
+  ports: FootprintPorts,
+  repositoryId: number,
+  environment: string
+): Promise<string[]> {
+  const name = environment.toLowerCase();
+  const left = await settledFootprint(
+    config,
+    ports,
+    await rdsScopes(config, ports),
+    {
+      accountId: config.accountId,
+      repositoryId,
+      prefix: config.environmentPrefix
+    },
+    [name]
+  );
+  return left.get(name) ?? [];
 }
 
 function readTarget(
