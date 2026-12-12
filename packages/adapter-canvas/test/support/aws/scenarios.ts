@@ -1,12 +1,14 @@
 import { createTestMutationClaims } from "../server/mutation-claims.js";
 import {
+  acceptedGitHubSubjects,
   applySetupProviderConfiguration,
   AWS_EKS_CLUSTER_ADMIN_POLICY_ARN,
   buildAwsAppBoundaryPolicy,
   buildAwsAppRolesPolicy,
   buildAwsAppRolesPolicyName,
   buildGitHubTrustPolicy,
-  isSetupExecutionInterrupted
+  isSetupExecutionInterrupted,
+  parsePolicyDocument
 } from "@radius-project/core";
 import {
   addLegacyStep,
@@ -44,12 +46,18 @@ import { removeAwsDeployIdentityLock } from "../../../src/server/services/aws-de
 import { runEnvironmentDeletion } from "../../../src/server/services/environment-deletion.js";
 import { createAwsTrustRepairService } from "../../../src/server/services/aws-trust-repair.js";
 import { honorStopBoundary } from "../../../src/server/services/operation-stop-boundary.js";
-import { createEnvironmentTargetReader } from "../../../src/server/services/environment-target.js";
+import {
+  createEnvironmentTargetReader,
+  createRadiusEnvironmentDeletedReader,
+  createRadiusEnvironmentDeletedRecorder
+} from "../../../src/server/services/environment-target.js";
+import { readAwsEnvironmentPolicy } from "../../../src/server/services/aws-deploy-identity.js";
 import type { EnvironmentOperationRecord } from "../../../src/server/services/environment-operation.js";
 import { createWorkflowScopeGhRunner } from "../../../src/server/services/create-environment-gh-runner.js";
 import { successfulSelectedGhExecutor } from "../server/selected-gh.js";
 import { FakeAws } from "./fake-aws.js";
 import { FakeGitHub } from "./fake-github.js";
+import { evaluateIam } from "./iam-policy-evaluator.js";
 import { freshStore, MemoryDisk, OutsideWorld } from "./stop-points.js";
 
 // The AWS operations the stop-point tests drive: setup through Configure
@@ -482,6 +490,56 @@ export function createDeleteOperation(
   return op;
 }
 
+/**
+ * Why the delete workflow would fail before it changes anything, as the real
+ * one does, or null when it can run. It signs in to the environment's role,
+ * which needs the role to trust one of the environment's subjects. Its EKS
+ * preflight then needs `eks:DescribeCluster` on the cluster from the role's
+ * policies, and the role's access entry on the cluster for Kubernetes.
+ */
+export function deleteWorkflowProblem(scenario: AwsScenario): string | null {
+  const variables = scenario.github.environment(ENVIRONMENT)?.variables;
+  const roleArn = variables?.get("AWS_ROLE_ARN") ?? "";
+  const role = [...scenario.aws.roles.values()].find(
+    (candidate) => candidate.Arn === roleArn
+  );
+  const subjects = JSON.parse(
+    variables?.get("AWS_TRUST_SUBJECTS") ?? "[]"
+  ) as string[];
+  const accepted =
+    role ?
+      acceptedGitHubSubjects(
+        parsePolicyDocument(role.AssumeRolePolicyDocument),
+        ACCOUNT
+      )
+    : [];
+  if (!role || !subjects.some((subject) => accepted.includes(subject))) {
+    return "Configure AWS Credentials (OIDC): Not authorized to perform sts:AssumeRoleWithWebIdentity";
+  }
+  const describe = evaluateIam(
+    {
+      action: "eks:DescribeCluster",
+      resource: `arn:aws:eks:${REGION}:${ACCOUNT}:cluster/${CLUSTER}`,
+      context: { "aws:RequestedRegion": REGION }
+    },
+    [
+      ...role.inline.values(),
+      ...role.attached.map((arn) => scenario.aws.policies.get(arn)?.document)
+    ],
+    role.boundary ?
+      scenario.aws.policies.get(role.boundary)?.document
+    : undefined
+  );
+  if (describe !== "allowed") {
+    return `Verify EKS Access: An error occurred (AccessDeniedException) when calling the DescribeCluster operation: ${roleArn} is not authorized to perform: eks:DescribeCluster`;
+  }
+  const cluster = scenario.aws.clusters.get(`${REGION}:${CLUSTER}`);
+  if (!cluster?.entries.has(roleArn)) {
+    return "Verify EKS Access: error: You must be logged in to the server (Unauthorized)";
+  }
+  return null;
+}
+
 export async function runDelete(
   scenario: AwsScenario,
   op: Operation
@@ -489,15 +547,21 @@ export async function runDelete(
   const { outside } = scenario;
   await runEnvironmentDeletion(op as never, {
     deleteRadiusEnvironment: () =>
-      outside.outside("dispatch delete-environment workflow", true, () => ({
-        outcome: "deleted" as const
-      })),
+      outside.outside("dispatch delete-environment workflow", true, () => {
+        const problem = deleteWorkflowProblem(scenario);
+        return problem ?
+            { outcome: "failed" as const, detail: problem }
+          : { outcome: "deleted" as const };
+      }),
     runAz: unexpected("az"),
     withCredentialProvenanceLock: (work) => work(),
     deleteGitHubEnvironment: (input) =>
       outside.outside(`DELETE environment ${input.environment}`, true, () => ({
         outcome: scenario.github.deleteEnvironment(input.environment)
       })),
+    // Always deleted, even when an earlier run already deleted it. A real
+    // retry then gets a 404, which ghcr.ts accepts only when the token lists
+    // read:packages (#1466).
     deleteStatePackage: () =>
       outside.outside("DELETE state package", true, () => "deleted" as const),
     reportStatePackageDeletionFailure: unexpected("package failure report"),
@@ -518,6 +582,14 @@ export async function runDelete(
     removeAwsEnvironmentAccess: scenario.access.remove,
     removeAwsDeployIdentityLock: (lock) =>
       removeAwsDeployIdentityLock(lock, outside.runAws),
+    recordRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedRecorder(
+      (args) => outside.gh(args)
+    ),
+    readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
+      outside.readGitHubJson
+    ),
+    readAwsEnvironmentPolicy: (input) =>
+      readAwsEnvironmentPolicy(input, { runAws: outside.runAws }),
     persist: () => operations.persist(),
     errorMessage
   });
