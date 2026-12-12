@@ -145,6 +145,25 @@ describe("probeDeleteConflict", () => {
     ]);
   });
 
+  it("reads force evidence from the newest run past one that changed nothing", async () => {
+    const { calls, run } = probe({
+      resolveEnvDeployment: async () =>
+        failedDeployment({
+          deleteAnchor: {
+            deploymentId: "18",
+            runUrl: "https://github.com/octo/app/actions/runs/4300",
+            runAttempt: 1
+          }
+        }),
+      listArtifacts: async (repo, runId) => {
+        calls.listed.push({ repo, runId });
+        return [];
+      }
+    });
+    await expect(run()).resolves.toMatchObject({ state: "unknown" });
+    expect(calls.listed).toEqual([{ repo: "octo/app", runId: 4300 }]);
+  });
+
   it("reports that the failing attempt had already been forced", async () => {
     const { run } = probe({
       downloadArtifact: async () =>

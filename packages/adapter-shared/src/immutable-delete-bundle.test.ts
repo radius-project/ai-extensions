@@ -17,6 +17,7 @@ import {
   renderDeleteWorkflowBundle
 } from "./delete-workflow-templates.js";
 import { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
+import type { DeploymentRow } from "@radius-project/core";
 import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
 import { createApplicationDeleteRecovery } from "./application-delete-recovery.js";
 import { createDeploymentDeferred } from "../test/support/deployment.js";
@@ -157,7 +158,7 @@ describe("unregistered immutable application deletion", () => {
         },
         verifyIdentity,
         resolveDeployment: vi.fn(
-          async (): Promise<typeof deployment | null> => deployment
+          async (): Promise<DeploymentRow | null> => deployment
         ),
         send,
         redact: (value: string) => value
@@ -233,6 +234,39 @@ describe("unregistered immutable application deletion", () => {
       runId: 99
     });
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("refuses when the newest record behind a restored row moves before dispatch", async () => {
+    const { request, send } = await execution();
+    const restored: DeploymentRow = {
+      ...deployment,
+      deploymentId: "6",
+      runUrl: `https://github.com/${repo}/actions/runs/11`,
+      deleteAnchor: {
+        deploymentId: "7",
+        runUrl: deployment.runUrl,
+        runAttempt: 1
+      }
+    };
+    request.selection = {
+      ...deployment,
+      deploymentId: restored.deploymentId,
+      runUrl: restored.runUrl
+    };
+    request.github.resolveDeployment
+      .mockResolvedValueOnce(restored)
+      .mockResolvedValue({
+        ...restored,
+        deleteAnchor: {
+          deploymentId: "8",
+          runUrl: deployment.runUrl,
+          runAttempt: 1
+        }
+      });
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "could not be revalidated"
+    );
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("reconciles an earlier delete after the deployment and bundle are gone", async () => {

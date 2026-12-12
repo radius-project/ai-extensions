@@ -139,24 +139,45 @@ interface DeleteTarget {
   forced: boolean;
   runUrl: string;
   previousDeploymentId?: string;
+  previousPreflightRunUrl?: string;
 }
 
 // A row can still show the previous delete's failure until GitHub records this
 // run, and a forced delete is only offered on such a row. Only a failure tied
 // to this delete stops the poll: its run, or failing that, a record newer than
-// the one the user deleted. Without either, keep polling.
-function isThisDeleteFailure(
+// the one the user deleted. Without either, keep polling. A delete that failed
+// before it changed anything leaves the row in place with a note naming its run.
+function deleteFailure(
   row: DeploymentRecord,
   target: DeleteTarget
-): boolean {
-  if (row.status !== DELETE_FAILED_STATUS) return false;
-  if (target.runUrl.startsWith("https://"))
-    return row.runUrl.toLowerCase() === target.runUrl.toLowerCase();
-  return (
+): "failed" | "stopped" | null {
+  const failedRun = row.status === DELETE_FAILED_STATUS ? row.runUrl : "";
+  const stoppedRun =
+    row.preflightFailure?.workflow === "delete" ?
+      row.preflightFailure.runUrl
+    : "";
+  if (target.runUrl.startsWith("https://")) {
+    const runUrl = target.runUrl.toLowerCase();
+    return (
+      failedRun.toLowerCase() === runUrl ? "failed"
+      : stoppedRun.toLowerCase() === runUrl ? "stopped"
+      : null
+    );
+  }
+  if (
+    row.status === DELETE_FAILED_STATUS &&
     !!target.previousDeploymentId &&
     !!row.deploymentId &&
     row.deploymentId !== target.previousDeploymentId
-  );
+  )
+    return "failed";
+  return (
+      stoppedRun &&
+        target.previousPreflightRunUrl !== undefined &&
+        stoppedRun !== target.previousPreflightRunUrl
+    ) ?
+      "stopped"
+    : null;
 }
 
 interface DeploymentOverride {
@@ -396,6 +417,15 @@ function renderDeploymentRow(
       `<a class="rad-monitor-link" href="${escapeBrowserHtml(deployedHref)}" title="Monitor the deployed application graph">Monitor Graph</a>`
     : row.synthetic ? "<span>Waiting for workflow evidence.</span>"
     : `<span>${escapeBrowserHtml(row.identity?.state === "unavailable" ? row.identity.reason : "Application identity is unavailable.")}</span>`;
+  const preflight = row.preflightFailure;
+  const preflightNote =
+    preflight ?
+      `<span class="rad-deploy-note">The last ${preflight.workflow} failed before it changed anything.${
+        /^https:\/\/github\.com\//.test(preflight.runUrl) ?
+          ` <a href="${escapeBrowserHtml(preflight.runUrl)}" target="_blank" rel="noopener noreferrer" title="View the failed workflow run on GitHub">View failed run</a>`
+        : ""
+      }</span>`
+    : "";
   const workflowCell =
     /^https:\/\/github\.com\//.test(row.runUrl) ?
       `<a class="rad-deploy-applink" href="${escapeBrowserHtml(row.runUrl)}" target="_blank" rel="noopener noreferrer" title="View workflow run on GitHub">${ARROW_SVG}View Run</a>`
@@ -415,7 +445,7 @@ function renderDeploymentRow(
       : "Application identity unavailable"
     }</td>` +
     `<td>${envName}</td>` +
-    `<td>${statusHtml}</td>` +
+    `<td>${statusHtml}${preflightNote}</td>` +
     `<td>${monitorCell}</td>` +
     `<td>${workflowCell}</td>` +
     `<td class="rad-table__actions"><button class="rad-btn rad-btn--danger-outline js-del-dep"${deleteDisabled} data-env="${envName}" data-app="${appName}" style="margin:0;">Delete Deployment</button>${
@@ -1168,7 +1198,8 @@ export function initializeDeployingPage(
           environment,
           forced: force,
           runUrl,
-          previousDeploymentId: expected?.deploymentId
+          previousDeploymentId: expected?.deploymentId,
+          previousPreflightRunUrl: selected.preflightFailure?.runUrl ?? ""
         });
       })
       .catch(() => {
@@ -1262,12 +1293,13 @@ export function initializeDeployingPage(
           });
           return;
         }
-        if (isThisDeleteFailure(row, target)) {
+        const failure = deleteFailure(row, target);
+        if (failure) {
           finish();
           renderDeployments();
           showInline(
             "error",
-            `${target.forced ? "Force deleting" : "Deleting"} deployment of ${names} failed. Check the delete workflow run for details.${runLink}`,
+            `${target.forced ? "Force deleting" : "Deleting"} deployment of ${names} failed${failure === "stopped" ? " before it changed anything. The application is still deployed" : ""}. Check the delete workflow run for details.${runLink}`,
             true
           );
           return;

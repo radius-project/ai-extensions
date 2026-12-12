@@ -23,7 +23,8 @@ import { redactGhCredentials } from "../../gh.js";
 import {
   projectSafeApplicationGraph,
   admitApplicationDelete,
-  type AdmittedApplicationDelete
+  type AdmittedApplicationDelete,
+  type ConfirmedApplicationDelete
 } from "@radius-project/core";
 
 // What the webview needs to decide whether to keep polling after a failed
@@ -106,7 +107,8 @@ export interface DeploymentsDependencies {
     execute(
       target: DeleteConflictRequest,
       identity: AdmittedApplicationDelete,
-      force: boolean
+      force: boolean,
+      confirmed: ConfirmedApplicationDelete
     ): ReturnType<typeof executeGuardedApplicationDelete>;
     discover(
       target: DeleteConflictRequest,
@@ -756,20 +758,16 @@ export async function handleDeleteDeployment(
     }
     // Backstop the UI with GitHub's persisted state too. This covers a
     // deployment started from another canvas instance or browser session.
-    const admission = await admitApplicationDelete(
-      target,
-      {
-        deploymentId: data.deploymentId,
-        runUrl: data.runUrl,
-        runAttempt: data.runAttempt,
-        provider: data.provider
-      },
-      force,
-      {
-        resolveDeployment: selected.resolveDeployment,
-        probeConflict: selected.probeConflict
-      }
-    );
+    const confirmed = {
+      deploymentId: data.deploymentId,
+      runUrl: data.runUrl,
+      runAttempt: data.runAttempt,
+      provider: data.provider
+    };
+    const admission = await admitApplicationDelete(target, confirmed, force, {
+      resolveDeployment: selected.resolveDeployment,
+      probeConflict: selected.probeConflict
+    });
     if (admission.kind !== "admitted") {
       releaseReservation();
       const { status, error } = deleteAdmissionResponse(admission);
@@ -777,7 +775,12 @@ export async function handleDeleteDeployment(
       return;
     }
 
-    const execution = await selected.execute(target, admission.identity, force);
+    const execution = await selected.execute(
+      target,
+      admission.identity,
+      force,
+      confirmed
+    );
     if (execution.kind === "refused") {
       releaseReservation();
       respond(400, { error: execution.error });

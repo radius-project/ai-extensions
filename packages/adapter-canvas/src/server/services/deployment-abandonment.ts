@@ -316,30 +316,41 @@ export function createDeploymentAbandonmentService(
               }
             };
           }
-          const marker = cleanupMarker(recovery);
+          // Newer runs that failed before changing anything are marked with
+          // their own exact markers, so none of them is shown afterwards.
+          const runs = [
+            { ...recovery, runUrl: current.runUrl },
+            ...(recovery.preflightRuns ?? []).map((run) => ({
+              ...run,
+              runUrl: `https://github.com/${repo}/actions/runs/${run.runId}`
+            }))
+          ];
           try {
-            for (const id of recovery.deploymentIds) {
-              const description = await dependencies.ghOrThrow([
-                "api",
-                `/repos/${repo}/deployments/${encodeURIComponent(id)}/statuses?per_page=1`,
-                "--jq",
-                '.[0].description // ""'
-              ]);
-              if (description === marker) continue;
-              await dependencies.ghOrThrow([
-                "api",
-                "--method",
-                "POST",
-                `/repos/${repo}/deployments/${encodeURIComponent(id)}/statuses`,
-                "-f",
-                "state=inactive",
-                "-F",
-                "auto_inactive=false",
-                "-f",
-                `description=${marker}`,
-                "-f",
-                `log_url=${current.runUrl}`
-              ]);
+            for (const run of runs) {
+              const marker = cleanupMarker(run);
+              for (const id of run.deploymentIds) {
+                const description = await dependencies.ghOrThrow([
+                  "api",
+                  `/repos/${repo}/deployments/${encodeURIComponent(id)}/statuses?per_page=1`,
+                  "--jq",
+                  '.[0].description // ""'
+                ]);
+                if (description === marker) continue;
+                await dependencies.ghOrThrow([
+                  "api",
+                  "--method",
+                  "POST",
+                  `/repos/${repo}/deployments/${encodeURIComponent(id)}/statuses`,
+                  "-f",
+                  "state=inactive",
+                  "-F",
+                  "auto_inactive=false",
+                  "-f",
+                  `description=${marker}`,
+                  "-f",
+                  `log_url=${run.runUrl}`
+                ]);
+              }
             }
             const next = await dependencies.resolveEnvDeployment(
               repo,
@@ -347,7 +358,8 @@ export function createDeploymentAbandonmentService(
               application
             );
             dependencies.invalidateDeployListCache(repo);
-            if (next && deploymentRunId(repo, next.runUrl) === recovery.runId)
+            const nextRun = next && deploymentRunId(repo, next.runUrl);
+            if (nextRun && runs.some((run) => run.runId === nextRun))
               return {
                 status: 502,
                 body: {
@@ -403,19 +415,22 @@ export function createDeploymentAbandonmentService(
           };
         }
 
+        // The marker stops history where it lands, so it goes on the newest
+        // record, past any run that failed before changing anything.
+        const marked = current.deleteAnchor ?? current;
         const args = [
           "api",
           "--method",
           "POST",
           `/repos/${repo}/deployments/${encodeURIComponent(
-            current.deploymentId
+            marked.deploymentId
           )}/statuses`,
           "-f",
           "state=inactive",
           "-f",
           `description=${ABANDONED_DEPLOYMENT_DESCRIPTION}`
         ];
-        if (current.runUrl) args.push("-f", `log_url=${current.runUrl}`);
+        if (marked.runUrl) args.push("-f", `log_url=${marked.runUrl}`);
         try {
           await dependencies.ghOrThrow(args);
         } catch (error) {
