@@ -62,7 +62,8 @@ export function createDeploymentWorkflows(
   async function verifyAppFileInput(
     repo: string,
     branch: string,
-    environment: string
+    environment: string,
+    provider = ""
   ): Promise<void> {
     const readWorkflow = async (file: string) => {
       const source = await ports.readFile(
@@ -100,9 +101,6 @@ export function createDeploymentWorkflows(
       return workflow;
     };
     const dispatcher = await readWorkflow(DEPLOY_DISPATCHER_FILE);
-    let savedProvider: Promise<WorkflowEnvironmentProvider> | undefined;
-    const environmentProvider = () =>
-      (savedProvider ??= ports.environmentProvider(repo, environment));
     const dispatchInputs = workflowRecord(
       workflowRecord(workflowRecord(dispatcher.on).workflow_dispatch).inputs
     );
@@ -118,17 +116,17 @@ export function createDeploymentWorkflows(
     )
       throw new Error(correlationError);
     // An AWS deploy sends expected_provider, and GitHub rejects an input the
-    // dispatcher doesn't declare. A dispatcher from before the input still
-    // deploys Azure.
+    // dispatcher doesn't declare. Azure deploys don't send it, so a dispatcher
+    // from before the input still deploys Azure.
     const providerInput = dispatchInputs.expected_provider;
     if (
+      provider === "aws" &&
       !(
         typeof providerInput === "object" &&
         providerInput !== null &&
         "type" in providerInput &&
         providerInput.type === "string"
-      ) &&
-      (await environmentProvider()) === "aws"
+      )
     )
       throw new Error(
         "The dispatcher must accept the string expected_provider input to deploy to AWS. Update the Radius workflows."
@@ -146,7 +144,7 @@ export function createDeploymentWorkflows(
       if (
         !routes.length &&
         file === DEPLOY_AWS_FILE &&
-        (await environmentProvider()) !== "aws"
+        (await ports.environmentProvider(repo, environment)) !== "aws"
       )
         continue;
       if (

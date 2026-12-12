@@ -485,16 +485,15 @@ describe("deployment workflow production bindings", () => {
 
   // An AWS deploy sends expected_provider, which GitHub rejects unless the
   // dispatcher declares it.
-  async function withoutProviderInput(stripAws: boolean) {
-    const h = stripAws ? await azureOnlyBranch() : fixture(true);
-    if (!stripAws)
-      await h.workflows.ensureCurrent(
-        "owner/app",
-        "dev",
-        "azure",
-        h.workflows.files,
-        "topic"
-      );
+  async function withoutProviderInput(aws: boolean) {
+    const h = fixture(aws);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
     const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
     h.files.set(
       dispatcher,
@@ -508,25 +507,24 @@ describe("deployment workflow production bindings", () => {
     return h;
   }
 
-  it("refuses an AWS environment whose dispatcher has no expected_provider input", async () => {
-    const h = await withoutProviderInput(false);
-    h.ports.environmentProvider.mockResolvedValue("aws");
+  it("refuses an AWS deploy whose dispatcher has no expected_provider input", async () => {
+    const h = await withoutProviderInput(true);
     await expect(
-      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "aws")
     ).rejects.toThrow(
       "The dispatcher must accept the string expected_provider input to deploy to AWS."
     );
   });
 
   it.each([false, true])(
-    "keeps deploying Azure from a dispatcher without expected_provider (AWS job stripped %s)",
-    async (stripAws) => {
-      const h = await withoutProviderInput(stripAws);
+    "keeps deploying Azure from a dispatcher without expected_provider, without reading the provider (AWS %s)",
+    async (aws) => {
+      const h = await withoutProviderInput(aws);
+      h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
       await expect(
-        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
       ).resolves.toBeUndefined();
-      // Read once, even when the AWS route check needs it too.
-      expect(h.ports.environmentProvider).toHaveBeenCalledTimes(1);
+      expect(h.ports.environmentProvider).not.toHaveBeenCalled();
     }
   );
 

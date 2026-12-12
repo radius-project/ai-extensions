@@ -2578,15 +2578,22 @@ describe.skipIf(process.platform === "win32")(
       const { input } = request();
       input.provider = provider;
       const gh = recordingGh();
+      const verified: string[] = [];
       const service = createDeployDispatchService(
         dependencies({
           ...gh,
-          ...(provider === "azure" ? azurePreflight() : {})
+          ...(provider === "azure" ? azurePreflight() : {}),
+          verifyAppFileInput: (_repo, _branch, _environment, checked) => {
+            verified.push(checked);
+            return Promise.resolve();
+          }
         })
       );
       expect(await service.prepareAndDispatch(input)).toMatchObject({
         dispatched: true
       });
+      // The dispatcher is checked for the input this provider sends.
+      expect(verified).toEqual([provider]);
       const dispatch = gh.calls.find((call) => call.args[1] === "run");
       if (!dispatch) throw new Error("No deploy was dispatched.");
       return dispatch.args;
