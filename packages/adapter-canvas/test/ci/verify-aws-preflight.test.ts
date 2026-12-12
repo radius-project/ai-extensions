@@ -28,7 +28,9 @@ const repository = fileURLToPath(new URL("../../../../", import.meta.url));
 const extension = path.join(repository, ".github/extension");
 
 interface WorkflowStep {
+  id?: string;
   name?: string;
+  if?: string;
   uses?: string;
   run?: string;
   with?: Record<string, string>;
@@ -67,6 +69,16 @@ if (tool === "aws") {
   const command = args.slice(args.indexOf("json") + 1);
   const call = command.slice(0, 2).join(" ");
   if (call === "eks describe-cluster") {
+    // DESCRIBE_FAILS lists the describe-cluster calls, counted from 1, that
+    // fail as AccessDenied, to model a brief failure.
+    if (env.DESCRIBE_FAILS) {
+      const fs = require("node:fs");
+      const counter = path.join(env.STATE_DIR, "describe-calls");
+      const count = (fs.existsSync(counter) ? Number(fs.readFileSync(counter, "utf8")) : 0) + 1;
+      fs.writeFileSync(counter, String(count));
+      if (env.DESCRIBE_FAILS.split(",").includes(String(count)))
+        awsError("(AccessDeniedException) when calling the DescribeCluster operation: User: arn:aws:sts::111122223333:assumed-role/deploy/run is not authorized to perform: eks:DescribeCluster on resource: arn:aws:eks:us-east-2:111122223333:cluster/radius-cluster");
+    }
     if (env.DESCRIBE === "not-found")
       awsError("(ResourceNotFoundException) when calling the DescribeCluster operation: No cluster found for name: radius-cluster.");
     if (env.DESCRIBE === "denied")
@@ -186,14 +198,22 @@ afterAll(async () => {
 interface Run {
   failedStep?: string;
   log: string;
+  ran: string[];
 }
 
-// Runs the preflight steps in verify-aws.yml order, stopping at the first
-// failure the way a job does.
+const ACTION_STEP = new RegExp(`/actions/(${ACTIONS.join("|")})@`);
+const OUTPUT_CONDITION =
+  /^\$\{\{ steps\.([a-z-]+)\.outputs\.([a-z-]+) == '([^']*)' \}\}$/;
+
+// Runs the preflight steps in verify-aws.yml order, skipping a step whose
+// `if:` compares an earlier step's output, and stopping at the first failure
+// the way a job does.
 async function runPreflight(scenario: Record<string, string>): Promise<Run> {
   const { steps } = await verifySteps();
-  const env = {
+  const state = await mkdtemp(path.join(tmpdir(), "radius-verify-state-"));
+  const base = {
     PATH: `${bin}${path.delimiter}${process.env.PATH || ""}`,
+    STATE_DIR: state,
     AWS_ROLE_ARN: "arn:aws:iam::111122223333:role/radius-deploy",
     AWS_ACCOUNT_ID: "111122223333",
     AWS_REGION: "us-east-2",
@@ -206,25 +226,56 @@ async function runPreflight(scenario: Record<string, string>): Promise<Run> {
     GITHUB_REPOSITORY_ID: "42",
     ...scenario
   };
+  const outputs = new Map<string, Map<string, string>>();
+  const ran: string[] = [];
   let log = "";
-  for (const action of ACTIONS) {
-    const step = steps.find((candidate) =>
-      candidate.uses?.includes(`/actions/${action}@`)
-    );
-    if (!step?.name) throw new Error(`verify-aws.yml does not run ${action}`);
-    const result = spawnSync(
-      "bash",
-      [path.join(extension, "actions", action, `${action}.sh`)],
-      { cwd: repository, env, encoding: "utf8", timeout: 10_000 }
-    );
-    expect(result.error).toBeUndefined();
-    log += asJobLog(`${result.stdout}${result.stderr}`);
-    if (result.status !== 0) return { failedStep: step.name, log };
+  try {
+    for (const [index, step] of steps.entries()) {
+      const action = ACTION_STEP.exec(step.uses ?? "")?.[1];
+      if (!action || !step.name) continue;
+      if (step.if !== undefined) {
+        const condition = OUTPUT_CONDITION.exec(step.if);
+        if (!condition) throw new Error(`Unsupported if: ${step.if}`);
+        const [, id, output, expected] = condition;
+        if (outputs.get(id)?.get(output) !== expected) continue;
+      }
+      const outputFile = path.join(state, `output-${index}`);
+      await writeFile(outputFile, "");
+      const result = spawnSync(
+        "bash",
+        [path.join(extension, "actions", action, `${action}.sh`)],
+        {
+          cwd: repository,
+          env: {
+            ...base,
+            REQUIRE_CLUSTER: step.with?.["require-cluster"] ?? "false",
+            GITHUB_OUTPUT: outputFile
+          },
+          encoding: "utf8",
+          timeout: 10_000
+        }
+      );
+      expect(result.error).toBeUndefined();
+      ran.push(step.name);
+      log += asJobLog(`${result.stdout}${result.stderr}`);
+      if (step.id) {
+        const values = new Map<string, string>();
+        for (const line of (await readFile(outputFile, "utf8")).split("\n")) {
+          const separator = line.indexOf("=");
+          if (separator > 0)
+            values.set(line.slice(0, separator), line.slice(separator + 1));
+        }
+        outputs.set(step.id, values);
+      }
+      if (result.status !== 0) return { failedStep: step.name, log, ran };
+    }
+    return { log, ran };
+  } finally {
+    await rm(state, { recursive: true, force: true });
   }
-  return { log };
 }
 
-function classify(run: Run) {
+function classify(run: Pick<Run, "failedStep" | "log">) {
   return classifyVerifyFailure({
     failedSteps: run.failedStep ? [{ name: run.failedStep }] : [],
     log: run.log,
@@ -246,6 +297,7 @@ describe.skipIf(process.platform === "win32")(
         "Check the deploy role's AWS account",
         "Verify AWS subnets",
         "Verify EKS Access",
+        "Recheck AWS subnets",
         "Verify GHCR package push permission",
         "Summary"
       ]);
@@ -298,9 +350,44 @@ describe.skipIf(process.platform === "win32")(
         );
     });
 
+    it("rechecks the subnets after Verify EKS Access when a brief cluster read failure skipped them", async () => {
+      const run = await runPreflight({ DESCRIBE_FAILS: "1" });
+      expect(run.failedStep).toBeUndefined();
+      expect(run.ran).toEqual([
+        "Check AWS environment variables",
+        "Verify AWS subnets",
+        "Verify EKS Access",
+        "Recheck AWS subnets"
+      ]);
+      expect(run.log).toContain("##[notice]Subnets were not checked");
+      expect(run.log).toMatch(/Subnets subnet-0a1 subnet-0b1 are in vpc-1/);
+    });
+
+    it.each([
+      [
+        "two subnets in one zone",
+        { DESCRIBE_FAILS: "1", SUBNETS: "shared" },
+        "[AWS_SUBNET_SHARED_ZONE]"
+      ],
+      [
+        "a cluster it still can't read",
+        { DESCRIBE_FAILS: "1,3" },
+        "[AWS_API_ERROR] eks:DescribeCluster for 'radius-cluster' failed"
+      ]
+    ])(
+      "fails the recheck closed, never as a skippable cause, for %s",
+      async (_label, scenario, code) => {
+        const run = await runPreflight(scenario);
+        expect(run.failedStep).toBe("Recheck AWS subnets");
+        expect(run.log).toContain(code);
+        expect(classify(run)).toEqual({ category: "generic" });
+      }
+    );
+
     it("passes without printing words Canvas reads as a failure cause", async () => {
       const run = await runPreflight({});
       expect(run.failedStep).toBeUndefined();
+      expect(run.ran).not.toContain("Recheck AWS subnets");
       expect(
         classify({ failedStep: "Verify EKS Access", log: run.log })
       ).toEqual({ category: "generic" });

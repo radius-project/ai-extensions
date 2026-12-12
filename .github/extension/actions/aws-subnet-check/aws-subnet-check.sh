@@ -11,7 +11,9 @@
 # Environment: AWS_REGION, AWS_EKS_CLUSTER_NAME, RADIUS_SUBNET_IDS (all
 # validated by validate-aws-inputs first), and REQUIRE_CLUSTER: "true" fails
 # when the cluster can't be read instead of leaving that to the EKS check.
-# Needs aws and jq.
+# When GITHUB_OUTPUT is set, writes checked=true after a full check and
+# checked=false when the cluster couldn't be read, so verify can check again
+# after the EKS check passes. Needs aws and jq.
 
 set -euo pipefail
 
@@ -39,6 +41,12 @@ aws_read() {
 subnet_problem() {
     annotate error "$1" "$2" "$3 ${FIX}"
     problems=$((problems + 1))
+}
+
+set_checked() {
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        echo "checked=$1" >>"${GITHUB_OUTPUT}"
+    fi
 }
 
 api_error() {
@@ -77,6 +85,7 @@ main() {
         fi
         echo "::notice::Subnets were not checked because EKS cluster \
 '${AWS_EKS_CLUSTER_NAME}' could not be read. Verify EKS Access reports why."
+        set_checked false
         return 0
     fi
 
@@ -159,6 +168,7 @@ Availability Zone."
     fi
     echo "Subnets $(tr ',' ' ' <<<"${RADIUS_SUBNET_IDS}") are in ${vpc}, one \
 in each of $(joined <<<"${standard}")."
+    set_checked true
 }
 
 main

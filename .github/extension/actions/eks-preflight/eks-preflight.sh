@@ -229,10 +229,15 @@ write_kubeconfig() {
         }' >"${WORK}/kubeconfig"
 }
 
-# kubectl's own error line, without the API discovery noise before it.
+# kubectl's own error line, without the API discovery noise before it. If no
+# line has kubectl's usual prefix, the whole error is shown instead.
 kubectl_error() {
-    grep -m 1 -E '^(Error from server|error:)' "${WORK}/err" | head -c 300 |
-        sed 's/\.$//'
+    local line
+    line="$(grep -m 1 -E '^(Error from server|error:)' "${WORK}/err" || true)"
+    if [[ -z "${line}" ]]; then
+        line="$(error_text)"
+    fi
+    printf '%s' "${line}" | head -c 300 | sed -E 's/[. ]+$//'
 }
 
 # Stops when the API server refused the request rather than being out of

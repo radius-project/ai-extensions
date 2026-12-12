@@ -131,6 +131,13 @@ case "$1 $2" in
 \"/version\"" >&2
                 exit 1
                 ;;
+            forbidden-unprefixed)
+                echo "W1211 10:02:41.118205 51234 request.go:700] the \
+server answered (Forbidden): User \
+\"arn:aws:sts::111122223333:assumed-role/deploy/run\" cannot get path \
+\"/version\"." >&2
+                exit 1
+                ;;
         esac
         ;;
     "auth can-i")
@@ -326,6 +333,13 @@ expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' refused the \
 deploy role with 403 Forbidden when it asked for the server version: Error \
 from server \(Forbidden\): forbidden: User .* cannot get path \"/version\"\. \
 Rerun environment setup\." KUBECTL_VERSION=forbidden
+# Without kubectl's usual "Error from server" or "error:" line, the message
+# still carries the whole error instead of an empty quote.
+expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' refused the \
+deploy role with 403 Forbidden when it asked for the server version: W1211 \
+10:02:41\.118205 51234 request\.go:700\] the server answered \(Forbidden\): \
+User .* cannot get path \"/version\"\. Rerun environment setup\." \
+    KUBECTL_VERSION=forbidden-unprefixed
 expect_error EKS_UNAUTHORIZED "The API server of 'radius-cluster' answered \
 401 Unauthorized to the deploy role's token when it checked its permissions\." \
     CAN_I=unauthorized
