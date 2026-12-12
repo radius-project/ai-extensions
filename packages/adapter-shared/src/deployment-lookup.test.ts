@@ -1619,6 +1619,24 @@ describe("runs that failed before changing anything", () => {
     expect(await h.list()).toEqual({ deployment: null, incomplete: false });
   });
 
+  it("clears every failed run in one cleanup when nothing older is deployed", async () => {
+    const records = { "11": stopped(51), "10": stopped(50) };
+    const h = resolver(["11", "10"], records);
+    const recovery = (await h.resolve())?.recovery;
+    if (!recovery?.preflightRuns) throw new Error("Missing preflight runs");
+    expect(recovery).toMatchObject({ runId: 51, deploymentIds: ["11"] });
+    expect(recovery.preflightRuns).toEqual([
+      expect.objectContaining({ runId: 50, deploymentIds: ["10"] })
+    ]);
+    for (const run of [recovery, ...recovery.preflightRuns])
+      for (const id of run.deploymentIds) {
+        const record = records[id as keyof typeof records];
+        record.state = "inactive";
+        record.description = cleanupMarker(run);
+      }
+    expect(await h.resolve()).toBeNull();
+  });
+
   it("keeps a failed run hidden when an earlier build marked its cleanup", async () => {
     const records = { "10": stopped(50), "8": healthy };
     const marked = resolver(["10"], { "10": stopped(50) });

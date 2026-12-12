@@ -364,13 +364,27 @@ async function readEnvironmentDeployment(
       stopped.record.runId === undefined ?
         undefined
       : stoppedRecoveries.get(stopped.record.runId);
+    if (!recovery) return finish(own, stopped.record);
+    const others = [...stoppedRecoveries.values()].filter(
+      (other) => other.runId !== recovery.runId
+    );
     return finish(
-      recovery ? withRecovery(own, { ...recovery }) : own,
+      withRecovery(own, {
+        ...recovery,
+        ...(others.length ? { preflightRuns: preflightRunsOf(others) } : {})
+      }),
       stopped.record
     );
   };
   type Recovery = NonNullable<DeploymentRow["recovery"]>;
   const stoppedRecoveries = new Map<number, Recovery>();
+  const preflightRunsOf = (runs: readonly Recovery[]) =>
+    runs.map(({ runId, runAttempt, revision, deploymentIds }) => ({
+      runId,
+      runAttempt,
+      revision,
+      deploymentIds
+    }));
   const withRecovery = (
     deployment: DeploymentRow,
     recovery: Recovery
@@ -557,14 +571,9 @@ async function readEnvironmentDeployment(
       // Cleanup of this row also marks the runs above it that changed
       // nothing, so none of them becomes the current row afterwards.
       if (stoppedRecoveries.size)
-        recovery.preflightRuns = [...stoppedRecoveries.values()].map(
-          ({ runId: id, runAttempt, revision, deploymentIds }) => ({
-            runId: id,
-            runAttempt,
-            revision,
-            deploymentIds
-          })
-        );
+        recovery.preflightRuns = preflightRunsOf([
+          ...stoppedRecoveries.values()
+        ]);
     }
     return settle(deployment, record);
   }
