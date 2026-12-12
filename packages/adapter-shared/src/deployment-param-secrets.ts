@@ -204,7 +204,9 @@ export async function provisionDeployParamSecrets(
   // cancelled right after GitHub created the lock still removes it.
   const token = dependencies.id();
   // Set when a write timed out: GitHub may still apply it, so the lock stays
-  // and no other deploy can write a different value meanwhile.
+  // and no other deploy can write a different value meanwhile. GitHub ends any
+  // REST request after 10 seconds, so a minute later it has settled:
+  // https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
   let keepLock = false;
   try {
     if (!(await acquire(token))) return null;
