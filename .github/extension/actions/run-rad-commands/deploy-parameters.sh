@@ -9,9 +9,9 @@ DECLARED_APP_PARAMS_LOADED=false
 declare -a GENERATED_APP_PARAMS=()
 declare -a SECRET_APP_PARAMS=()
 
-# Parameters the workflow supplies itself. A RADIUS_PARAM_* secret never
-# replaces them.
-readonly WORKFLOW_SUPPLIED_APP_PARAMS=" environment application image registryusername registrypassword platforms "
+# Parameters rad deploy supplies itself, by exact name, as the extension's
+# WORKFLOW_MANAGED_PARAMS does. A RADIUS_PARAM_* secret never replaces them.
+readonly RAD_SUPPLIED_APP_PARAMS=" environment application "
 
 load_declared_app_params() {
     local app_file="$1"
@@ -152,6 +152,18 @@ append_generated_app_params() {
     fi
 }
 
+# True when append_generated_app_params already passes the parameter. It
+# matches names exactly, like the extension, which generates a value for
+# `RegistryPassword` but not for `registryPassword`.
+generated_app_params_supply() {
+    local argument
+
+    for argument in "${GENERATED_APP_PARAMS[@]-}"; do
+        [[ "${argument}" == "$1="* ]] && return 0
+    done
+    return 1
+}
+
 # True when RADIUS_DEPLOY_PARAMS (DEPLOY_PARAMS_JSON) has the parameter, ignoring
 # case as ARM does.
 deploy_params_supply() {
@@ -169,8 +181,9 @@ deploy_params_supply() {
 # earlier deploy used never changes. When the secrets could not be collected
 # (PARAM_SECRETS_COLLECTED=false), a secure parameter RADIUS_DEPLOY_PARAMS
 # doesn't supply stops the deploy, since a stored value would be skipped.
+# Call it after append_generated_app_params, whose parameters it skips.
 append_param_secret_params() {
-    local parameter secret lower other value
+    local parameter secret other value
     local -a uncovered=()
     local -A seen=()
 
@@ -178,8 +191,8 @@ append_param_secret_params() {
 
     for parameter in "${DECLARED_SECURE_APP_PARAMS[@]-}"; do
         [[ -n "${parameter}" ]] || continue
-        lower="$(printf '%s' "${parameter}" | tr '[:upper:]' '[:lower:]')"
-        [[ "${WORKFLOW_SUPPLIED_APP_PARAMS}" == *" ${lower} "* ]] && continue
+        [[ "${RAD_SUPPLIED_APP_PARAMS}" == *" ${parameter} "* ]] && continue
+        generated_app_params_supply "${parameter}" && continue
         if [[ "${PARAM_SECRETS_COLLECTED:-true}" != "true" ]]; then
             deploy_params_supply "${parameter}" || uncovered+=("${parameter}")
             continue
@@ -195,8 +208,11 @@ append_param_secret_params() {
         fi
         seen[${secret}]="${parameter}"
         deploy_params_supply "${parameter}" && continue
+        # The sentinel keeps trailing newlines, which command substitution
+        # would strip from the stored value.
         value="$(printf '%s' "${PARAM_SECRETS_JSON}" |
-            jq -r --arg k "${secret}" '.[$k]')"
+            jq -j --arg k "${secret}" '.[$k]' && printf '.')"
+        value="${value%.}"
         SECRET_APP_PARAMS+=(--parameters "${parameter}=${value}")
     done
 

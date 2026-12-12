@@ -85,6 +85,7 @@ run_secret_params_case() {
     reset_discovery
     write_template "${parameters}"
     load_declared_app_params "${APP_FILE}"
+    append_generated_app_params
     append_param_secret_params
     if ((${#SECRET_APP_PARAMS[@]} > 0)); then
         DEPLOY_ARGS+=("${SECRET_APP_PARAMS[@]}")
@@ -265,12 +266,31 @@ run_secret_params_case '{"mongoDbPassword":{"type":"securestring"}}'
 assert_param_absent "mongoDbPassword=m0ngo"
 DEPLOY_PARAMS_JSON=""
 
-# The workflow's own parameters are never replaced by a parameter secret.
-PARAM_SECRETS_JSON='{"RADIUS_PARAM_REGISTRYPASSWORD":"stolen","RADIUS_PARAM_IMAGE":"evil"}'
+# A parameter the workflow passes itself is never replaced by a parameter
+# secret, and neither are the ones rad deploy injects.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_REGISTRYPASSWORD":"stolen","RADIUS_PARAM_IMAGE":"evil","RADIUS_PARAM_ENVIRONMENT":"x"}'
 run_secret_params_case \
-    '{"registryPassword":{"type":"securestring"},"image":{"type":"securestring"}}'
+    '{"registryPassword":{"type":"securestring"},"image":{"type":"securestring"},"environment":{"type":"securestring"}}'
 [[ "${#DEPLOY_ARGS[@]}" == "0" ]] ||
-    fail "expected no secret parameters for workflow-supplied names"
+    fail "expected no secret parameters for workflow-supplied names, got ${DEPLOY_ARGS[*]}"
+
+# The workflow matches names exactly, like the extension, which generates and
+# stores a value for `RegistryPassword`. That value is passed.
+run_secret_params_case '{"RegistryPassword":{"type":"securestring"}}'
+assert_param_present "RegistryPassword=stolen"
+[[ "${#DEPLOY_ARGS[@]}" == "2" ]] ||
+    fail "expected only the stored RegistryPassword, got ${DEPLOY_ARGS[*]}"
+
+# A value the workflow doesn't compute here, such as `platforms` with no
+# computed list, comes from its secret.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_PLATFORMS":"linux/arm64"}'
+run_secret_params_case '{"platforms":{"type":"securestring"}}'
+assert_param_present "platforms=linux/arm64"
+
+# Stored values reach rad exactly, trailing newlines included.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_PEM":"line1\nline2\n\n"}'
+run_secret_params_case '{"pem":{"type":"securestring"}}'
+assert_param_present $'pem=line1\nline2\n\n'
 
 # No collected secrets: nothing to add.
 PARAM_SECRETS_JSON=""
