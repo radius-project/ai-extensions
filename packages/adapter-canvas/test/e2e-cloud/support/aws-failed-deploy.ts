@@ -4,6 +4,7 @@ import {
   parseJsonObject,
   type CloudCommandPort
 } from "./cloud-command-port.js";
+import { GH_GIT_CREDENTIAL_ARGS } from "./github-fixture.js";
 
 // The failed-deploy stages' rules. The stages deploy a model whose one secret
 // Kubernetes rejects to the second environment, then its fix, then delete the
@@ -211,7 +212,7 @@ export async function syncCloneToCommit(
       await commands.runGit(args, input.workspacePath),
       `git ${args.join(" ")}`
     ).stdout.trim();
-  await git(["fetch", "origin", input.branch]);
+  await git([...GH_GIT_CREDENTIAL_ARGS, "fetch", "origin", input.branch]);
   const fetched = (await git(["rev-parse", "FETCH_HEAD"])).toLowerCase();
   if (fetched !== input.committed.commit)
     throw new Error(

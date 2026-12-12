@@ -9,6 +9,7 @@ import {
 } from "./aws-failed-deploy.js";
 import { createFakeCloudCommands } from "./fake-cloud-commands.js";
 import { FakeGitData, type FakeGitStop } from "./fake-git-data.js";
+import { GH_GIT_CREDENTIAL_ARGS } from "./github-fixture.js";
 
 const REPO = "radius-project/ai-extensions-fixture";
 
@@ -248,8 +249,9 @@ describe("syncCloneToCommit", () => {
   function clone(options: { fetched?: string; tree?: string; fetch?: number }) {
     return createFakeCloudCommands([
       {
+        // The fixture is private, and the clone keeps no credential helper.
         tool: "git",
-        match: ["fetch", "origin", "main"],
+        match: [...GH_GIT_CREDENTIAL_ARGS, "fetch", "origin", "main"],
         respond: { code: options.fetch ?? 0, stderr: "fatal: unable to access" }
       },
       {
@@ -270,7 +272,7 @@ describe("syncCloneToCommit", () => {
     const fake = clone({});
     await syncCloneToCommit(fake.port, INPUT);
     expect(fake.commandLines("git")).toEqual([
-      "fetch origin main",
+      `${GH_GIT_CREDENTIAL_ARGS.join(" ")} fetch origin main`,
       "rev-parse FETCH_HEAD",
       `reset --hard ${COMMIT}`,
       "rev-parse HEAD:.radius"
