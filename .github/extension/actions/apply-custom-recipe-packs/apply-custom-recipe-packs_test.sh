@@ -22,6 +22,7 @@ readonly ACTION_LOG="${TEST_ROOT}/action.log"
 readonly APP_DIR="${TEST_ROOT}/app"
 readonly APP_FILE="${APP_DIR}/app.bicep"
 readonly RECIPE_PACK_BICEP="${APP_DIR}/custom-recipe-pack.bicep"
+readonly AWS_RECIPE_PACK_BICEP="${APP_DIR}/custom-recipe-pack-aws.bicep"
 readonly CUSTOM_TYPES_YAML="${APP_DIR}/custom-types.yaml"
 readonly COMPILED_FIXTURE="${TEST_ROOT}/compiled.json"
 readonly ENVIRONMENT="test-environment"
@@ -148,8 +149,27 @@ EOF
 
 write_compiled_template() {
     local resources="$1"
-    jq -nc --argjson resources "${resources}" \
-        '{resources:$resources}' >"${COMPILED_FIXTURE}"
+    local parameters="${2:-{\}}"
+    jq -nc --argjson resources "${resources}" --argjson parameters "${parameters}" \
+        '{parameters:$parameters, resources:$resources}' >"${COMPILED_FIXTURE}"
+}
+
+# The parameters the aws-eks pack declares for its networked Recipes, plus one
+# with a default that the deploy leaves alone.
+readonly AWS_PACK_PARAMETERS='{
+  "eksClusterName": { "type": "string" },
+  "subnetIds": { "type": "string" },
+  "cacheSize": { "type": "int", "defaultValue": 1 }
+}'
+
+single_pack_template_with_parameters() {
+    write_compiled_template '{
+      "custom": {
+        "import": "radius",
+        "type": "Radius.Core/recipePacks@2025-08-01-preview",
+        "properties": { "name": "custom", "properties": { "recipes": {} } }
+      }
+    }' "$1"
 }
 
 single_pack_template() {
@@ -165,7 +185,7 @@ single_pack_template() {
 reset_case() {
     mkdir -p "${APP_DIR}"
     touch "${APP_FILE}" "${RECIPE_PACK_BICEP}"
-    rm -f "${CUSTOM_TYPES_YAML}"
+    rm -f "${CUSTOM_TYPES_YAML}" "${AWS_RECIPE_PACK_BICEP}"
     : >"${RAD_CALLS}"
     single_pack_template
 
@@ -181,6 +201,10 @@ reset_case() {
     RAD_SHOW_EMPTY_ID=false
     RAD_ENV_SHOW_SHOULD_FAIL=false
     RAD_ENV_UPDATE_SHOULD_FAIL=false
+    PROVIDER=azure
+    EKS_CLUSTER_NAME=""
+    SUBNET_IDS=""
+    export PROVIDER EKS_CLUSTER_NAME SUBNET_IDS
     export ENV_RESOURCE_JSON ENV_TRAILING_JSON BICEP_SHOULD_FAIL
     export RAD_TYPE_CREATE_SHOULD_FAIL RAD_DEPLOY_SHOULD_FAIL
     export RAD_SHOW_SHOULD_FAIL RAD_SHOW_EMPTY_ID
@@ -246,6 +270,8 @@ write_stubs
 reset_case
 run_action
 assert_success "first deploy"
+assert_call_present "deploy ${RECIPE_PACK_BICEP} --environment ${ENVIRONMENT}"
+assert_call_absent "--parameters"
 assert_call_present "recipe-pack show custom -o json"
 assert_call_absent "recipe-pack list"
 assert_update_packs "${DEFAULT_PACK_ID},${CUSTOM_PACK_ID}"
@@ -329,6 +355,121 @@ run_action
 assert_success "array-shaped compiled template"
 assert_call_present "recipe-pack show custom -o json"
 assert_update_packs "${DEFAULT_PACK_ID},${CUSTOM_PACK_ID}"
+# AWS deploys its own pack with the cluster and subnets the aws-eks provider
+# pack gets, and only the parameters the pack declares.
+reset_case
+rm -f "${RECIPE_PACK_BICEP}"
+touch "${AWS_RECIPE_PACK_BICEP}" "${CUSTOM_TYPES_YAML}"
+PROVIDER=aws
+EKS_CLUSTER_NAME=dev-cluster
+SUBNET_IDS=subnet-0a1,subnet-0b2
+single_pack_template_with_parameters "${AWS_PACK_PARAMETERS}"
+run_action
+assert_success "AWS pack"
+assert_call_present "resource-type create --from-file ${CUSTOM_TYPES_YAML}"
+grep -qxF "deploy ${AWS_RECIPE_PACK_BICEP} --environment ${ENVIRONMENT} --parameters eksClusterName=dev-cluster --parameters subnetIds=subnet-0a1,subnet-0b2" "${RAD_CALLS}" ||
+    fail "AWS pack: expected the AWS pack deployed with the cluster and subnets
+$(cat "${RAD_CALLS}")"
+assert_update_packs "${DEFAULT_PACK_ID},${CUSTOM_PACK_ID}"
+
+# One model carries both packs, and each deploy attaches only its own cloud's.
+reset_case
+touch "${AWS_RECIPE_PACK_BICEP}"
+PROVIDER=aws
+EKS_CLUSTER_NAME=dev-cluster
+SUBNET_IDS=subnet-0a1,subnet-0b2
+single_pack_template_with_parameters "${AWS_PACK_PARAMETERS}"
+run_action
+assert_success "AWS deploy of a model with both packs"
+assert_call_present "deploy ${AWS_RECIPE_PACK_BICEP} "
+assert_call_absent "deploy ${RECIPE_PACK_BICEP} "
+
+reset_case
+touch "${AWS_RECIPE_PACK_BICEP}"
+run_action
+assert_success "Azure deploy of a model with both packs"
+grep -qxF "deploy ${RECIPE_PACK_BICEP} --environment ${ENVIRONMENT}" "${RAD_CALLS}" ||
+    fail "Azure deploy of a model with both packs: expected only the Azure pack
+$(cat "${RAD_CALLS}")"
+assert_call_absent "deploy ${AWS_RECIPE_PACK_BICEP}"
+
+# A pack with no networked Recipe declares no parameters and gets none.
+reset_case
+rm -f "${RECIPE_PACK_BICEP}"
+touch "${AWS_RECIPE_PACK_BICEP}"
+PROVIDER=aws
+EKS_CLUSTER_NAME=dev-cluster
+SUBNET_IDS=subnet-0a1,subnet-0b2
+run_action
+assert_success "AWS pack without parameters"
+grep -qxF "deploy ${AWS_RECIPE_PACK_BICEP} --environment ${ENVIRONMENT}" "${RAD_CALLS}" ||
+    fail "AWS pack without parameters: expected no --parameters
+$(cat "${RAD_CALLS}")"
+
+# A pack for the other cloud only fails before anything is registered, so the
+# app deploy does not fail later at a custom resource that has no Recipe.
+reset_case
+touch "${CUSTOM_TYPES_YAML}"
+PROVIDER=aws
+EKS_CLUSTER_NAME=dev-cluster
+SUBNET_IDS=subnet-0a1,subnet-0b2
+run_action
+assert_failure "AWS deploy of an Azure-only pack"
+grep -qF "${RECIPE_PACK_BICEP} has Recipes for Azure only, and this AWS environment needs ${AWS_RECIPE_PACK_BICEP}." "${ACTION_LOG}" ||
+    fail "AWS deploy of an Azure-only pack: expected the missing-pack error
+$(cat "${ACTION_LOG}")"
+[[ ! -s "${RAD_CALLS}" ]] ||
+    fail "AWS deploy of an Azure-only pack: expected no rad calls
+$(cat "${RAD_CALLS}")"
+
+reset_case
+rm -f "${RECIPE_PACK_BICEP}"
+touch "${AWS_RECIPE_PACK_BICEP}" "${CUSTOM_TYPES_YAML}"
+run_action
+assert_failure "Azure deploy of an AWS-only pack"
+grep -qF "${AWS_RECIPE_PACK_BICEP} has Recipes for AWS only, and this Azure environment needs ${RECIPE_PACK_BICEP}." "${ACTION_LOG}" ||
+    fail "Azure deploy of an AWS-only pack: expected the missing-pack error
+$(cat "${ACTION_LOG}")"
+[[ ! -s "${RAD_CALLS}" ]] ||
+    fail "Azure deploy of an AWS-only pack: expected no rad calls"
+
+# A required parameter the deploy cannot supply fails before the deploy, with
+# its name. An empty value counts as not supplied.
+reset_case
+rm -f "${RECIPE_PACK_BICEP}"
+touch "${AWS_RECIPE_PACK_BICEP}"
+PROVIDER=aws
+EKS_CLUSTER_NAME=dev-cluster
+SUBNET_IDS=""
+single_pack_template_with_parameters '{
+  "eksClusterName": { "type": "string" },
+  "subnetIds": { "type": "string" },
+  "vpcId": { "type": "string" }
+}'
+run_action
+assert_failure "AWS pack with parameters the deploy cannot supply"
+grep -qF "requires parameters that the AWS deploy does not supply: subnetIds, vpcId. Parameters it supplies: eksClusterName." "${ACTION_LOG}" ||
+    fail "expected the missing-parameter error
+$(cat "${ACTION_LOG}")"
+assert_call_absent "deploy "
+
+reset_case
+single_pack_template_with_parameters '{ "eksClusterName": { "type": "string" } }'
+run_action
+assert_failure "Azure pack with a required parameter"
+grep -qF "requires parameters that the Azure deploy does not supply: eksClusterName. Parameters it supplies: none." "${ACTION_LOG}" ||
+    fail "expected the Azure missing-parameter error
+$(cat "${ACTION_LOG}")"
+assert_call_absent "deploy "
+
+reset_case
+PROVIDER=gcp
+run_action
+assert_failure "unknown provider"
+grep -qF "Unknown provider 'gcp'" "${ACTION_LOG}" ||
+    fail "expected the unknown-provider error"
+[[ ! -s "${RAD_CALLS}" ]] || fail "unknown provider: expected no rad calls"
+
 reset_case
 rm -f "${RECIPE_PACK_BICEP}"
 touch "${CUSTOM_TYPES_YAML}"

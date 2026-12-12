@@ -7,13 +7,17 @@
 # types, this:
 #   1. registers those types from `.radius/custom-types.yaml` via
 #      `rad resource-type create --from-file` (skipped when the file is absent), and
-#   2. discovers the non-existing pack names authored by
-#      `.radius/custom-recipe-pack.bicep`, deploys it, then attaches those exact
+#   2. discovers the non-existing pack names authored by the environment's own
+#      cloud pack (`.radius/custom-recipe-pack.bicep` for Azure,
+#      `.radius/custom-recipe-pack-aws.bicep` for AWS), deploys it with the
+#      parameters the deploy supplies for that cloud, then attaches those exact
 #      packs to the environment -- preserving
 #      the environment's existing recipe packs (e.g. the default provider pack)
 #      without pulling in unrelated packs the control plane may know about (skipped
 #      when the file is absent).
 # When neither file exists the action is a no-op, leaving the default pack in place.
+# A pack for another cloud is never deployed. When it is the only pack, the
+# action fails before any change, because the custom types have no Recipe here.
 name: Radius - Apply custom recipe packs
 description: Register the repo's custom resource types and recipe pack (if present) and attach the authored pack to the environment alongside its existing packs.
 
@@ -22,8 +26,19 @@ inputs:
     description: Radius environment name to update with the full recipe pack list.
     required: true
   app-file:
-    description: Application bicep file. Its directory (e.g. .radius/) is searched for custom-types.yaml and custom-recipe-pack.bicep.
+    description: Application bicep file. Its directory (e.g. .radius/) is searched for custom-types.yaml and the custom recipe pack files.
     required: true
+  provider:
+    description: Cloud of the environment, `azure` or `aws`. Selects the custom recipe pack file and the parameters passed to it.
+    required: true
+  eks-cluster-name:
+    description: AWS only. EKS cluster name, passed to the pack's `eksClusterName` parameter when the pack declares it.
+    required: false
+    default: ""
+  subnet-ids:
+    description: AWS only. Comma-separated subnet IDs, passed to the pack's `subnetIds` parameter when the pack declares it.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -33,6 +48,9 @@ runs:
       env:
         ENVIRONMENT: ${{ inputs.environment }}
         APP_FILE: ${{ inputs.app-file }}
+        PROVIDER: ${{ inputs.provider }}
+        EKS_CLUSTER_NAME: ${{ inputs.eks-cluster-name }}
+        SUBNET_IDS: ${{ inputs.subnet-ids }}
       run: |
         set -euo pipefail
 
@@ -42,7 +60,48 @@ runs:
         # resolves the config nearest the .bicep file.
         APP_DIR=$(dirname "${APP_FILE}")
         CUSTOM_TYPES_YAML="${APP_DIR}/custom-types.yaml"
-        RECIPE_PACK_BICEP="${APP_DIR}/custom-recipe-pack.bicep"
+
+        # Each cloud has its own pack, because a Recipe deploys one cloud's
+        # resources. Azure keeps the original name, so a model published before
+        # AWS packs existed still deploys on Azure unchanged. The AWS pack gets
+        # the same cluster and subnets as the aws-eks provider pack.
+        case "${PROVIDER}" in
+          azure)
+            RECIPE_PACK_FILE="custom-recipe-pack.bicep"
+            OTHER_PACK_FILE="custom-recipe-pack-aws.bicep"
+            CLOUD_NAME="Azure"
+            OTHER_CLOUD_NAME="AWS"
+            SUPPLIED_PARAMETERS='{}'
+            ;;
+          aws)
+            RECIPE_PACK_FILE="custom-recipe-pack-aws.bicep"
+            OTHER_PACK_FILE="custom-recipe-pack.bicep"
+            CLOUD_NAME="AWS"
+            OTHER_CLOUD_NAME="Azure"
+            SUPPLIED_PARAMETERS=$(
+              jq -nc \
+                --arg eksClusterName "${EKS_CLUSTER_NAME}" \
+                --arg subnetIds "${SUBNET_IDS}" \
+                '$ARGS.named'
+            )
+            ;;
+          *)
+            echo "::error::Unknown provider '${PROVIDER}'. Use azure or aws." >&2
+            exit 1
+            ;;
+        esac
+        RECIPE_PACK_BICEP="${APP_DIR}/${RECIPE_PACK_FILE}"
+        OTHER_PACK_BICEP="${APP_DIR}/${OTHER_PACK_FILE}"
+
+        # A pack for the other cloud means the custom types need a Recipe, and
+        # its Recipes cannot run here. Fail before registering anything rather
+        # than let the app deploy fail later at the custom resource.
+        if [[ ! -f "${RECIPE_PACK_BICEP}" && -f "${OTHER_PACK_BICEP}" ]]; then
+          echo "::error::${OTHER_PACK_BICEP} has Recipes for ${OTHER_CLOUD_NAME} only," \
+            "and this ${CLOUD_NAME} environment needs ${RECIPE_PACK_BICEP}." \
+            "Model the app for ${CLOUD_NAME}, commit and push .radius/, and deploy again." >&2
+          exit 1
+        fi
 
         # 1. Register custom resource types with Radius. --from-file registers every
         # type defined in the manifest. Must run before deploying the recipe pack,
@@ -123,12 +182,44 @@ runs:
           end
         ' "${COMPILED_TEMPLATE}")
 
+        # Pass only the parameters the pack declares, and fail here, with the
+        # names, when it requires one the deploy cannot supply.
+        SUPPLIED_PARAMETERS=$(
+          jq -c 'with_entries(select(.value != ""))' <<<"${SUPPLIED_PARAMETERS}"
+        )
+        MISSING_PARAMETERS=$(jq -r --argjson supplied "${SUPPLIED_PARAMETERS}" '
+          [(.parameters // {}) | to_entries[] |
+            select(.value | has("defaultValue") | not) |
+            .key | select(. as $name | $supplied | has($name) | not)] |
+          join(", ")
+        ' "${COMPILED_TEMPLATE}")
+        if [[ -n "${MISSING_PARAMETERS}" ]]; then
+          SUPPORTED=$(jq -r 'keys | join(", ") | if . == "" then "none" else . end' \
+            <<<"${SUPPLIED_PARAMETERS}")
+          echo "::error::${RECIPE_PACK_BICEP} requires parameters that the ${CLOUD_NAME}" \
+            "deploy does not supply: ${MISSING_PARAMETERS}. Parameters it supplies:" \
+            "${SUPPORTED}. Give the others a default value in the pack." >&2
+          exit 1
+        fi
+        PARAMETER_ASSIGNMENTS=$(jq -r --argjson supplied "${SUPPLIED_PARAMETERS}" '
+          (.parameters // {}) as $declared |
+          $supplied | to_entries[] | select(.key as $name | $declared | has($name)) |
+          "\(.key)=\(.value)"
+        ' "${COMPILED_TEMPLATE}")
+        PACK_PARAMETERS=()
+        while IFS= read -r assignment; do
+          if [[ -n "${assignment}" ]]; then
+            PACK_PARAMETERS+=(--parameters "${assignment}")
+          fi
+        done <<<"${PARAMETER_ASSIGNMENTS}"
+
         # Pass --environment explicitly: the recipe pack bicep only creates a
         # Radius.Core/recipePacks resource (no environment), so rad deploy would
         # otherwise require a default environment to be set. The environment was
         # created by the preceding step.
         echo "Deploying custom recipe pack from ${RECIPE_PACK_BICEP}..."
-        rad deploy "${RECIPE_PACK_BICEP}" --environment "${ENVIRONMENT}"
+        rad deploy "${RECIPE_PACK_BICEP}" --environment "${ENVIRONMENT}" \
+          "${PACK_PARAMETERS[@]}"
 
         # Use the same exact-name resolver and preserving union as provider packs.
         # Composite actions cannot invoke another action from a run block, so call

@@ -230,19 +230,29 @@ function requiredStagedFiles(present) {
     : [...REQUIRED_STAGED_FILES];
 }
 
-// A custom type brings artifacts beyond the required set — the recipe pack, and
-// an authored recipe when no Azure Verified Module fits — and leaving those
-// behind would publish a model whose supporting files never arrived.
+// The custom recipe pack of each cloud: Azure's keeps the original name, so
+// models published before AWS packs existed keep deploying on Azure. The deploy
+// attaches only its own cloud's pack.
+const CUSTOM_RECIPE_PACK_FILES = [
+  "custom-recipe-pack.bicep",
+  "custom-recipe-pack-aws.bicep"
+];
+
+// A Recipe the agent authored and publishes to a registry, `<type>-recipe.bicep`.
+export function isAuthoredRecipe(name) {
+  return /^(?:[a-z0-9-]+|[a-z][A-Za-z0-9]*)-recipe\.bicep$/u.test(name);
+}
+
+// A custom type brings artifacts beyond the required set — a recipe pack per
+// cloud, and an authored recipe when no Azure Verified Module fits — and leaving
+// those behind would publish a model whose supporting files never arrived.
 //
 // They are matched by an explicit pattern rather than "everything else in the
 // directory". The staging directory is written by an agent, so a note, a scratch
 // file, or a credential dropped there must not be published into the repository
 // and staged in git on the strength of merely being present.
 export function isPublishableExtraArtifact(name) {
-  return (
-    name === "custom-recipe-pack.bicep" ||
-    /^(?:[a-z0-9-]+|[a-z][A-Za-z0-9]*)-recipe\.bicep$/u.test(name)
-  );
+  return CUSTOM_RECIPE_PACK_FILES.includes(name) || isAuthoredRecipe(name);
 }
 
 function publishableFiles(present, required) {
