@@ -155,11 +155,12 @@ write_compiled_template() {
 }
 
 # The parameters the aws-eks pack declares for its networked Recipes, plus one
-# with a default that the deploy leaves alone.
+# with a default and one nullable (`string?`), which the deploy leaves alone.
 readonly AWS_PACK_PARAMETERS='{
   "eksClusterName": { "type": "string" },
   "subnetIds": { "type": "string" },
-  "cacheSize": { "type": "int", "defaultValue": 1 }
+  "cacheSize": { "type": "int", "defaultValue": 1 },
+  "cacheEngine": { "type": "string", "nullable": true }
 }'
 
 single_pack_template_with_parameters() {

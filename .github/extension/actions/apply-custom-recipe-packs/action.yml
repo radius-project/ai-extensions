@@ -183,13 +183,14 @@ runs:
         ' "${COMPILED_TEMPLATE}")
 
         # Pass only the parameters the pack declares, and fail here, with the
-        # names, when it requires one the deploy cannot supply.
+        # names, when it requires one the deploy cannot supply. A parameter with
+        # a default or a nullable type (`string?`) is optional.
         SUPPLIED_PARAMETERS=$(
           jq -c 'with_entries(select(.value != ""))' <<<"${SUPPLIED_PARAMETERS}"
         )
         MISSING_PARAMETERS=$(jq -r --argjson supplied "${SUPPLIED_PARAMETERS}" '
           [(.parameters // {}) | to_entries[] |
-            select(.value | has("defaultValue") | not) |
+            select(.value | has("defaultValue") or .nullable == true | not) |
             .key | select(. as $name | $supplied | has($name) | not)] |
           join(", ")
         ' "${COMPILED_TEMPLATE}")
