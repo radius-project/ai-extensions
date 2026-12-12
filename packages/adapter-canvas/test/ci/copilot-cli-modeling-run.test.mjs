@@ -16,12 +16,13 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import {
-  DATASET_PROMPT,
+  PROVIDERS,
   RUN_TIME_LIMIT_MS,
   STAGE_SKILLS,
   cliVersionOf,
   collectEvidence,
   copilotArgs,
+  datasetPrompt,
   ifMissing,
   isInside,
   modelingEnvironment,
@@ -58,6 +59,8 @@ const origin = (model, stage = "complete", provider = "azure") =>
 /** The three stage skills, as the session records the plugin's skills. */
 const PLUGIN_SKILLS = STAGE_SKILLS.map((skill) => `radius:${skill}`);
 
+const PROMPT = datasetPrompt("azure");
+
 const temporaryDirectories = [];
 
 async function temporaryDirectory() {
@@ -85,7 +88,9 @@ describe("run options", () => {
     "--work-dir",
     "/t/work",
     "--output-dir",
-    "/t/out"
+    "/t/out",
+    "--provider",
+    "azure"
   ];
 
   const env = { COPILOT_GITHUB_TOKEN: "ghs_x" };
@@ -94,6 +99,7 @@ describe("run options", () => {
     expect(parseRunOptions(argv, env)).toMatchObject({
       model: undefined,
       reasoningEffort: undefined,
+      provider: "azure",
       token: "ghs_x"
     });
     expect(
@@ -119,6 +125,13 @@ describe("run options", () => {
       /separate/
     ],
     ["a missing case", argv.slice(2), env, /--case/],
+    ["a missing provider", argv.slice(0, -2), env, /--provider/],
+    [
+      "an unknown provider",
+      [...argv.slice(0, -1), "gcp"],
+      env,
+      /--provider must be one of azure, aws/
+    ],
     ["an unknown option", [...argv, "--prompt", "x"], env, /--prompt/]
   ])("rejects %s", (_name, args, runEnv, message) => {
     expect(() => parseRunOptions(args, runEnv)).toThrow(message);
@@ -163,13 +176,14 @@ describe("run options", () => {
   it("runs the CLI with the app's session settings", () => {
     expect(
       copilotArgs({
+        prompt: PROMPT,
         model: "model-a",
         reasoningEffort: "medium",
         logDir: "/t/logs"
       })
     ).toEqual([
       "--prompt",
-      DATASET_PROMPT,
+      PROMPT,
       "--model",
       "model-a",
       "--reasoning-effort",
@@ -183,6 +197,7 @@ describe("run options", () => {
       "/t/logs"
     ]);
     const defaults = copilotArgs({
+      prompt: PROMPT,
       model: undefined,
       reasoningEffort: undefined,
       logDir: "/t/logs"
@@ -213,7 +228,7 @@ describe("run options", () => {
     repo: "https://github.com/sosedoff/pgweb",
     commit: "c".repeat(40),
     samplePath: undefined,
-    prompt: DATASET_PROMPT,
+    prompt: PROMPT,
     cliVersion: "1.0.99-2",
     requestedModel: "model-a",
     requestedReasoningEffort: "medium",
@@ -239,7 +254,7 @@ describe("run options", () => {
   it("renders the step summary with the CLI version, model, and app.bicep", () => {
     const markdown = summaryMarkdown(summary, "extension radius\n");
     expect(markdown).toContain("| Result | succeeded |");
-    expect(markdown).toContain(`| Prompt | ${DATASET_PROMPT} |`);
+    expect(markdown).toContain(`| Prompt | ${PROMPT} |`);
     expect(markdown).toContain("| Copilot CLI | 1.0.99-2 |");
     expect(markdown).toContain("| Requested model | model-a |");
     expect(markdown).toContain("| Requested reasoning effort | medium |");
@@ -300,7 +315,11 @@ describe("the pass rule", () => {
   // The origin hash covers the normalized model, so line endings and trailing
   // spaces do not change it.
   const appBicep = "extension radius  \r\nparam environment string\r\n";
-  const published = { appBicep, appOrigin: origin(appBicep) };
+  const published = {
+    appBicep,
+    appOrigin: origin(appBicep),
+    provider: "azure"
+  };
 
   it("passes when the plugin's stage skills load and Complete publishes for Azure", () => {
     expect(
@@ -351,7 +370,12 @@ describe("the pass rule", () => {
     ]
   ])("fails when app.origin.json records %s", (_name, appOrigin, records) => {
     expect(
-      outcomeFailure({ session: session(PLUGIN_SKILLS), appBicep, appOrigin })
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS),
+        appBicep,
+        appOrigin,
+        provider: "azure"
+      })
     ).toBe(
       `.radius/app.origin.json records ${records}, not complete for azure.`
     );
@@ -362,7 +386,8 @@ describe("the pass rule", () => {
       outcomeFailure({
         session: session(PLUGIN_SKILLS),
         appBicep: " \n",
-        appOrigin: origin(" \n")
+        appOrigin: origin(" \n"),
+        provider: "azure"
       })
     ).toBe("The agent wrote an empty .radius/app.bicep.");
   });
@@ -374,7 +399,12 @@ describe("the pass rule", () => {
     ["describes another model", origin("extension other")]
   ])("fails when app.origin.json %s", (_name, appOrigin) => {
     expect(
-      outcomeFailure({ session: session(PLUGIN_SKILLS), appBicep, appOrigin })
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS),
+        appBicep,
+        appOrigin,
+        provider: "azure"
+      })
     ).toBe(
       "The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so no modeling stage skill published it."
     );
@@ -396,7 +426,8 @@ describe("the pass rule", () => {
         outcomeFailure({
           session: summary,
           appBicep: undefined,
-          appOrigin: undefined
+          appOrigin: undefined,
+          provider: "azure"
         })
       ).toBe("The agent finished without writing .radius/app.bicep.");
     }
@@ -530,7 +561,7 @@ describe("the run output", () => {
         failure: `stopped at ${SECRET}`,
         repo: "https://github.com/sosedoff/pgweb",
         commit: "c".repeat(40),
-        prompt: DATASET_PROMPT,
+        prompt: PROMPT,
         models: [],
         skills: [],
         tools: {},
@@ -669,6 +700,7 @@ describe.skipIf(process.platform === "win32")("a modeling run", () => {
         caseFile,
         pluginDir,
         workDir: path.join(root, "work"),
+        provider: "azure",
         outputDir: path.join(root, "out"),
         model: "model-a",
         reasoningEffort: "medium",
@@ -826,8 +858,10 @@ describe("the Copilot CLI Modeling workflow", () => {
       "${{ inputs.model || matrix.model }}"
     );
 
-    for (const entry of workflow.jobs.model.strategy.matrix.include)
+    for (const entry of workflow.jobs.model.strategy.matrix.include) {
       expect(entry.model).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+      expect(Object.keys(PROVIDERS)).toContain(entry.provider);
+    }
   });
 
   it("passes the reasoning effort explicitly, and a manual run can choose any CLI level", async () => {
@@ -851,12 +885,27 @@ describe("the Copilot CLI Modeling workflow", () => {
     ).toContain('--reasoning-effort "$REASONING_EFFORT"');
   });
 
-  it("runs every case in its own job, and one failure does not cancel another", async () => {
-    const strategy = (await load()).jobs.model.strategy;
+  it("runs every case for each provider in its own job, and one failure does not cancel another", async () => {
+    const workflow = await load();
+    const { strategy } = workflow.jobs.model;
     expect(strategy["fail-fast"]).toBe(false);
-    expect(strategy.matrix.include.map((entry) => entry.case).sort()).toEqual(
-      (await readdir(CASES_DIR)).sort()
+    const cases = (await readdir(CASES_DIR)).sort();
+    for (const provider of Object.keys(PROVIDERS))
+      expect(
+        strategy.matrix.include
+          .filter((entry) => entry.provider === provider)
+          .map((entry) => entry.case)
+          .sort()
+      ).toEqual(cases);
+    expect(strategy.matrix.include).toHaveLength(
+      cases.length * Object.keys(PROVIDERS).length
     );
+    const modeling = step(
+      workflow.jobs.model,
+      "Model the sample with Copilot CLI"
+    );
+    expect(modeling.env.PROVIDER).toBe("${{ matrix.provider }}");
+    expect(modeling.run).toContain('--provider "$PROVIDER"');
   });
 
   it("restores no dependency cache, because the agent runs sample code with every permission", async () => {
@@ -936,6 +985,7 @@ describe("the Copilot CLI Modeling workflow", () => {
 
     expect(upload?.if).toBe("always()");
     expect(upload?.with?.name).toContain("${{ matrix.case }}");
+    expect(upload?.with?.name).toContain("${{ matrix.provider }}");
     const install = step(job, "Install Copilot CLI")["timeout-minutes"];
     const modeling = step(job, "Model the sample with Copilot CLI")[
       "timeout-minutes"

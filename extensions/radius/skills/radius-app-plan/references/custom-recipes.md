@@ -4,10 +4,10 @@ The provider's Recipe pack has no Recipe for a custom type (`Radius.Resources/*`
 
 ## Choose the Recipe
 
-1. **Use an Azure Verified Module (AVM) when one deploys the service exactly.** It needs no code and no publishing. Pin a version, and take its parameter and output names from that version:
+1. **For Azure, use an Azure Verified Module (AVM) when one deploys the service exactly.** It needs no code and no publishing. Pin a version, and take its parameter and output names from that version:
    - First, look for the module path, such as `avm/res/service-bus/namespace`, in the provider's Recipe pack: `recipe-packs/<pack>/<pack>.bicep` in `radius-project/resource-types-contrib`. The `recipe.recipePack` that `show-radius-type.mjs` prints for a predefined type names the pack. A pack entry gives a tested version, parameter names, required settings, and output names. Change only the `{{context...}}` values and the output keys to your type's properties.
    - Otherwise, read `main.bicep` at the version's tag: `https://raw.githubusercontent.com/Azure/bicep-registry-modules/avm/res/<service>/<resource>/<x.y.z>/avm/res/<service>/<resource>/main.bicep`. Do not take names from the README or the main branch. A deployment fails when an output name does not exist in the pinned version.
-2. **Write a Recipe only when no module fits.** See [Authored Recipe](#authored-recipe).
+2. **Write a Recipe when no module fits, and always for AWS.** See [Authored Recipe](#authored-recipe).
 
 ## The pack
 
@@ -73,6 +73,8 @@ output result object = {
   }
 }
 ```
+
+For AWS, add `extension aws` and deploy AWS resource types, as the AWS Recipes under `<Namespace>/<type>/recipes/aws/bicep/` in `radius-project/resource-types-contrib` do. The run's `bicepconfig.json` registers the `aws` extension.
 
 `values` and `secrets` use the type's property names, so its pack entry needs no `outputs`. The entry's `source` is `ghcr.io/<owner>/<repo>/recipes/<type>:<version>`, in lowercase.
 

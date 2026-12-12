@@ -1589,16 +1589,26 @@ function compileModel(app) {
   });
 }
 
+function checkProviderValues(providerValueProblems, template, app, provider) {
+  const problems = providerValueProblems(template, provider);
+  for (const problem of problems) {
+    report(`${app}: error provider-value: ${problem}`);
+  }
+  return problems.length > 0;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
-async function check(app, staged, baseline = null) {
+async function check(app, staged, baseline = null, provider = null) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
   // reports the check as unavailable (exit 2) instead of failing to load
   // (exit 1), without leaving a compile running.
   const securityRuleModule = await import("./bicep-security-rules.mjs");
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
+  const providerRules =
+    provider === null ? null : await import("./provider-value-rules.mjs");
   try {
     await prepareGhcrBicep(app);
   } catch (error) {
@@ -1725,6 +1735,14 @@ async function check(app, staged, baseline = null) {
     app,
     resolvedTypes
   );
+  const providerValue =
+    providerRules !== null &&
+    checkProviderValues(
+      providerRules.providerValueProblems,
+      template,
+      app,
+      provider
+    );
   return (
       securityRuleDisabled ||
         compilerFailed ||
@@ -1735,7 +1753,8 @@ async function check(app, staged, baseline = null) {
         incompatibleAggregateSecretAlias ||
         usernameCopy ||
         lostConnection ||
-        misplacedSecureParameter
+        misplacedSecureParameter ||
+        providerValue
     ) ?
       EXIT_MODEL_INVALID
     : EXIT_SUCCESS;
@@ -1757,13 +1776,24 @@ async function main() {
     }
     baseline = path.resolve(value);
   }
+  // The provider whose value rules the model must meet. Without it, no
+  // provider rule is checked.
+  const providerFlag = process.argv.indexOf("--provider");
+  let provider = null;
+  if (providerFlag !== -1) {
+    provider = process.argv[providerFlag + 1];
+    if (provider !== "azure" && provider !== "aws") {
+      console.error("--provider must be azure or aws.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false, baseline);
+    return await check(app, false, baseline, provider);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1789,7 +1819,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true, baseline);
+  const status = await check(app, true, baseline, provider);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.
