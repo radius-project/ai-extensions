@@ -793,6 +793,28 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     };
   }
 
+  // Swaps in another model, then opens the canvas on it, so the canvas reads
+  // that model from the start. If either fails, the baseline model goes back;
+  // after that, the stage's own cleanup puts it back.
+  async function openCanvasOnModel(
+    cloudCanvas: CloudCanvas,
+    title: string,
+    sourceSha: string,
+    message: string,
+    restore: () => Promise<void>
+  ): Promise<CloudCanvasSession> {
+    try {
+      await useModelFrom(sourceSha, message);
+      return await openCanvas(cloudCanvas, title, "deploying");
+    } catch (error) {
+      await runCleanupSteps(
+        [{ label: "restore the AWS baseline model", run: restore }],
+        error
+      );
+      throw error;
+    }
+  }
+
   // The failed deploy's secret, as the deployed graph shows it.
   async function expectFailedDeployStatus(
     page: CloudCanvasSession["target"],
@@ -1045,14 +1067,12 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     const observer = workflowObserver(cloud.repository);
     const stageRunIds = new Set<string>();
     const restore = baselineModelRestore();
-    await useModelFrom(
-      cloudRun.fixture.awsFailedDeploySha,
-      FAILED_MODEL_MESSAGE
-    );
-    const canvas = await openCanvas(
+    const canvas = await openCanvasOnModel(
       cloudCanvas,
       "aws-failed-deploy",
-      "deploying"
+      cloudRun.fixture.awsFailedDeploySha,
+      FAILED_MODEL_MESSAGE,
+      restore
     );
     await withCanvas(
       canvas,
@@ -1128,11 +1148,12 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     const observer = workflowObserver(cloud.repository);
     const stageRunIds = new Set<string>();
     const restore = baselineModelRestore();
-    await useModelFrom(cloudRun.fixture.awsFixedDeploySha, FIXED_MODEL_MESSAGE);
-    const canvas = await openCanvas(
+    const canvas = await openCanvasOnModel(
       cloudCanvas,
       "aws-fixed-deploy",
-      "deploying"
+      cloudRun.fixture.awsFixedDeploySha,
+      FIXED_MODEL_MESSAGE,
+      restore
     );
     await withCanvas(
       canvas,

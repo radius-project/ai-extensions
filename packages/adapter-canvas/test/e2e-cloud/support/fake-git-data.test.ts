@@ -120,6 +120,33 @@ describe("FakeGitData", () => {
     expect(git.branches.get("main")).toBe(unrelated);
   });
 
+  // GitHub checks body types, so the flag gh sends a value with matters.
+  it.each([
+    ["a force sent as a string", "-f", "force=false", "PATCH"],
+    ["a tree mode sent as a number", "-F", "tree[][mode]=040000", "POST"]
+  ])("refuses %s with 422", async (_label, flag, field, method) => {
+    const { git, root, head } = world();
+    const child = git.addCommit(root, [head]);
+    const model = git.trees.get(root)?.[1]?.sha ?? "";
+    const args =
+      method === "PATCH" ?
+        [`${API}/refs/heads/main`, "-f", `sha=${child}`, flag, field]
+      : [
+          `${API}/trees`,
+          "-f",
+          "tree[][path]=.radius",
+          flag,
+          field,
+          "-f",
+          "tree[][type]=tree",
+          "-f",
+          `tree[][sha]=${model}`
+        ];
+    const result = await git.runGh(["api", "--method", method, ...args]);
+    expect(result.stderr).toContain("(HTTP 422)");
+    expect(git.branches.get("main")).toBe(head);
+  });
+
   it("answers 404 for what it doesn't have", async () => {
     const { git } = world();
     for (const path of ["ref/heads/other", `commits/${"9".repeat(40)}`])

@@ -11,10 +11,13 @@ import type { CloudCommandResult } from "./cloud-command-port.js";
 //   tree. https://docs.github.com/rest/git/trees#create-a-tree
 // - POST git/commits: the tree and every parent must exist.
 //   https://docs.github.com/rest/git/commits#create-a-commit
-// - PATCH git/refs/heads/<branch>: `force` is false when left out, and then
-//   the new commit must have the branch's commit as an ancestor, or it's 422
-//   "Update is not a fast forward".
+// - PATCH git/refs/heads/<branch>: `force` is a boolean, false when left
+//   out, and then the new commit must have the branch's commit as an
+//   ancestor, or it's 422 "Update is not a fast forward".
 //   https://docs.github.com/rest/git/refs#update-a-reference
+//
+// GitHub checks the body's types, so `-f` values stay strings and `-F`
+// values are typed as gh types them: true, false, null, and integers.
 //
 // A test can make any one call fail before GitHub applies it, or lose its
 // answer after GitHub applied it, to stop the swap at each write.
@@ -143,23 +146,30 @@ export class FakeGitData {
     const entries = new Map(
       (base ?? []).map((entry) => [entry.path, entry] as const)
     );
-    for (const item of body.tree ?? []) {
-      if (typeof item === "string") return unprocessable("Invalid tree info");
-      const entry = item as Partial<FakeTreeEntry>;
+    for (const item of Array.isArray(body.tree) ? body.tree : []) {
+      if (typeof item !== "object" || item === null)
+        return unprocessable("Invalid tree info");
+      // The mode must be the string "040000"; `-F` would send a number.
       if (
-        entry.type !== "tree" ||
-        entry.mode !== "040000" ||
-        !this.trees.has(entry.sha ?? "")
+        item.type !== "tree" ||
+        item.mode !== "040000" ||
+        typeof item.path !== "string" ||
+        !this.trees.has(String(item.sha))
       )
         return unprocessable("Invalid tree info");
-      entries.set(entry.path ?? "", entry as FakeTreeEntry);
+      entries.set(item.path, {
+        path: item.path,
+        mode: item.mode,
+        type: item.type,
+        sha: String(item.sha)
+      });
     }
     return created({ sha: this.addTree([...entries.values()]) });
   }
 
   private createCommit(body: Fields): CloudCommandResult {
-    const tree = String(body.tree ?? "");
-    const parents = (body.parents ?? []).map(String);
+    const tree = typeof body.tree === "string" ? body.tree : "";
+    const parents = Array.isArray(body.parents) ? body.parents.map(String) : [];
     if (!this.trees.has(tree) || parents.some((p) => !this.commits.has(p)))
       return unprocessable("Tree SHA does not exist");
     return created({
@@ -175,17 +185,28 @@ export class FakeGitData {
     if (!head) return unprocessable("Reference does not exist");
     if (!this.commits.has(target))
       return unprocessable("Object does not exist");
-    if (body.force !== "true" && !this.isAncestor(head, target))
+    if (body.force !== undefined && typeof body.force !== "boolean")
+      return unprocessable("Invalid request: force is not a boolean");
+    if (body.force !== true && !this.isAncestor(head, target))
       return unprocessable("Update is not a fast forward");
     this.branches.set(branch, target);
     return ok({ object: { sha: target } });
   }
 }
 
-interface Fields {
-  [key: string]: string | Array<string | Record<string, string>> | undefined;
-  tree?: Array<string | Record<string, string>>;
-  parents?: string[];
+type FieldValue = string | number | boolean | null;
+
+type Fields = Record<
+  string,
+  FieldValue | Array<FieldValue | Record<string, FieldValue>> | undefined
+>;
+
+// A `-F` value as gh types it; `-f` values stay strings.
+function typed(value: string): FieldValue {
+  if (value === "true") return true;
+  if (value === "false") return false;
+  if (value === "null") return null;
+  return /^-?\d+$/.test(value) ? Number(value) : value;
 }
 
 // gh's field syntax: `key=value`, `key[]=value` for an array, and
@@ -197,16 +218,19 @@ function readFields(args: readonly string[]): Fields {
     if (args[i] !== "-f" && args[i] !== "-F")
       throw new Error(`Unexpected gh argument ${args[i]}`);
     const [key, ...value] = (args[i + 1] ?? "").split("=");
-    const joined = value.join("=");
+    const raw = value.join("=");
+    const joined = args[i] === "-F" ? typed(raw) : raw;
     const nested = /^([^[]+)\[\]\[([^\]]+)\]$/.exec(key ?? "");
     const array = /^([^[]+)\[\]$/.exec(key ?? "");
     if (nested) {
-      const items = (fields[nested[1]] ??= []) as Array<Record<string, string>>;
+      const items = (fields[nested[1]] ??= []) as Array<
+        Record<string, FieldValue>
+      >;
       const last = items.at(-1);
       if (!last || nested[2] in last) items.push({ [nested[2]]: joined });
       else last[nested[2]] = joined;
     } else if (array) {
-      ((fields[array[1]] ??= []) as string[]).push(joined);
+      ((fields[array[1]] ??= []) as FieldValue[]).push(joined);
     } else fields[key ?? ""] = joined;
   }
   return fields;
