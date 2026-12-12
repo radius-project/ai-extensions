@@ -65,8 +65,12 @@ jobs:
           # Repository variables show through here too, so an AWS environment
           # in a repository with AZURE_CLIENT_ID would otherwise pick Azure.
           if [ "$EXPECTED_PROVIDER" = aws ]; then
-            if [ -z "$AWS_ROLE_ARN" ] || [ -n "$AZURE_CLIENT_ID" ]; then
-              echo "The GitHub Environment does not match the approved AWS provider. It needs AWS_ROLE_ARN and no AZURE_CLIENT_ID, including at the repository level." >&2
+            if [ -n "$AZURE_CLIENT_ID" ]; then
+              echo "::error::AZURE_CLIENT_ID is set for this AWS environment, usually as a repository variable. Move AZURE_CLIENT_ID off the repository and onto each Azure GitHub environment, where Radius Canvas sets it, then retry."
+              exit 1
+            fi
+            if [ -z "$AWS_ROLE_ARN" ]; then
+              echo "::error::AWS_ROLE_ARN is not set on this GitHub environment, so it does not match the approved AWS provider."
               exit 1
             fi
           elif [ -n "$EXPECTED_PROVIDER" ]; then
