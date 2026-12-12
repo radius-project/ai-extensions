@@ -132,7 +132,8 @@ export interface DeployDispatchDependencies {
   verifyAppFileInput(
     repo: string,
     branch: string,
-    environment: string
+    environment: string,
+    provider: string
   ): Promise<void>;
   // Suspends for `ms` so a dispatch can wait out GitHub's workflow
   // registration delay (#767: a just-authored/updated workflow file 404s on
@@ -863,6 +864,9 @@ export function createDeployDispatchService(
         "app_file=" + request.appFile,
         "-f",
         "correlation_id=" + correlationId,
+        // Binds an AWS deploy to AWS. The dispatcher otherwise picks Azure
+        // first, including from a repository-level AZURE_CLIENT_ID.
+        ...(provider === "aws" ? ["-f", "expected_provider=aws"] : []),
         "--repo",
         repo
       ];
@@ -932,7 +936,12 @@ export function createDeployDispatchService(
           deployRef
         );
         assertDispatchCurrent(request);
-        await dependencies.verifyAppFileInput(repo, deployRef, envForDeploy);
+        await dependencies.verifyAppFileInput(
+          repo,
+          deployRef,
+          envForDeploy,
+          provider
+        );
         assertDispatchCurrent(request);
       } catch (error) {
         assertDispatchCurrent(request);

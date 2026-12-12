@@ -483,6 +483,51 @@ describe("deployment workflow production bindings", () => {
     expect(h.ports.environmentProvider).not.toHaveBeenCalled();
   });
 
+  // An AWS deploy sends expected_provider, which GitHub rejects unless the
+  // dispatcher declares it.
+  async function withoutProviderInput(aws: boolean) {
+    const h = fixture(aws);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    h.files.set(
+      dispatcher,
+      (h.files.get(dispatcher) ?? "").replace(
+        "      expected_provider:\n        type: string\n        required: false\n        default: ''\n",
+        ""
+      )
+    );
+    expect(h.files.get(dispatcher)).not.toContain("expected_provider");
+    h.ports.environmentProvider.mockClear();
+    return h;
+  }
+
+  it("refuses an AWS deploy whose dispatcher has no expected_provider input", async () => {
+    const h = await withoutProviderInput(true);
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "aws")
+    ).rejects.toThrow(
+      "The dispatcher must accept the string expected_provider input to deploy to AWS."
+    );
+  });
+
+  it.each([false, true])(
+    "keeps deploying Azure from a dispatcher without expected_provider, without reading the provider (AWS %s)",
+    async (aws) => {
+      const h = await withoutProviderInput(aws);
+      h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toBeUndefined();
+      expect(h.ports.environmentProvider).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([false, true])(
     "verifies every enabled provider on the selected branch (AWS %s)",
     async (aws) => {

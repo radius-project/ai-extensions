@@ -1,3 +1,8 @@
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import {
   buildFederatedCredentialListArgs,
@@ -629,6 +634,8 @@ describe("deploy dispatch environment and branch preflight", () => {
       "app_file=.radius/app.bicep",
       "-f",
       "correlation_id=dep-execution",
+      "-f",
+      "expected_provider=aws",
       "--repo",
       "acme/widgets",
       "-f",
@@ -848,13 +855,20 @@ describe("deploy dispatch environment and branch preflight", () => {
         "repo:acme@101/widgets@202:environment:production"
       ]
     });
+    const gh = recordingGh();
     const service = createDeployDispatchService(
-      dependencies({ ...recordingGh(), ...preflight })
+      dependencies({ ...gh, ...preflight })
     );
 
     expect(await service.prepareAndDispatch(input)).toMatchObject({
       dispatched: true
     });
+    // Azure deploys stay unbound, so dispatchers from before the input work.
+    const dispatch = gh.calls.find((call) => call.args[1] === "run");
+    expect(dispatch?.args).toContain("correlation_id=dep-execution");
+    expect(
+      dispatch?.args.some((arg) => arg.startsWith("expected_provider="))
+    ).toBe(false);
   });
 
   it("lists immutable-form subjects as near matches when the credential is missing", async () => {
@@ -2584,6 +2598,8 @@ describe("deploy dispatch workflow publication and dispatch", () => {
           "app_file=.radius/app.bicep",
           "-f",
           "correlation_id=dep-execution",
+          "-f",
+          "expected_provider=aws",
           "--repo",
           "acme/widgets",
           "-f",
@@ -2603,3 +2619,108 @@ describe("deploy dispatch workflow publication and dispatch", () => {
     );
   });
 });
+
+// The dispatcher picks Azure first, and repository variables show through to
+// the environment's jobs. Runs the real run-rad-commands.yml detect step with
+// the inputs a deploy dispatches.
+describe.skipIf(process.platform === "win32")(
+  "deploy dispatch through the real dispatcher's provider detection",
+  () => {
+    async function selectedProvider(
+      args: readonly string[],
+      vars: { AZURE_CLIENT_ID: string; AWS_ROLE_ARN: string }
+    ): Promise<string | null> {
+      const dispatcher = await readFile(
+        new URL(
+          "../../../.github/extension/run-rad-commands.yml",
+          import.meta.url
+        ),
+        "utf8"
+      );
+      const script: string = parse(dispatcher).jobs.detect.steps[0].run;
+      const directory = await mkdtemp(join(tmpdir(), "radius-deploy-"));
+      try {
+        await writeFile(join(directory, "output"), "");
+        const run = spawnSync("bash", ["-c", script], {
+          cwd: directory,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            EXPECTED_PROVIDER:
+              args
+                .find((arg) => arg.startsWith("expected_provider="))
+                ?.slice("expected_provider=".length) ?? "",
+            ...vars,
+            GITHUB_OUTPUT: "output"
+          }
+        });
+        if (run.status !== 0) return null;
+        const output = await readFile(join(directory, "output"), "utf8");
+        return /^provider=(\w+)$/mu.exec(output)?.[1] ?? null;
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+
+    async function dispatchedArgs(provider: string): Promise<string[]> {
+      const { input } = request();
+      input.provider = provider;
+      const gh = recordingGh();
+      const verified: string[] = [];
+      const service = createDeployDispatchService(
+        dependencies({
+          ...gh,
+          ...(provider === "azure" ? azurePreflight() : {}),
+          verifyAppFileInput: (_repo, _branch, _environment, checked) => {
+            verified.push(checked);
+            return Promise.resolve();
+          }
+        })
+      );
+      expect(await service.prepareAndDispatch(input)).toMatchObject({
+        dispatched: true
+      });
+      // The dispatcher is checked for the input this provider sends.
+      expect(verified).toEqual([provider]);
+      const dispatch = gh.calls.find((call) => call.args[1] === "run");
+      if (!dispatch) throw new Error("No deploy was dispatched.");
+      return dispatch.args;
+    }
+
+    const AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/radius-deploy";
+
+    it.each([
+      ["AWS", "aws", { AZURE_CLIENT_ID: "", AWS_ROLE_ARN }, "aws"],
+      [
+        "AWS in a repository with AZURE_CLIENT_ID",
+        "aws",
+        { AZURE_CLIENT_ID: "repo-level", AWS_ROLE_ARN },
+        null
+      ],
+      [
+        "AWS that lost AWS_ROLE_ARN",
+        "aws",
+        { AZURE_CLIENT_ID: "", AWS_ROLE_ARN: "" },
+        null
+      ],
+      [
+        "Azure",
+        "azure",
+        { AZURE_CLIENT_ID: "client", AWS_ROLE_ARN: "" },
+        "azure"
+      ],
+      [
+        "Azure in a repository with AWS_ROLE_ARN",
+        "azure",
+        { AZURE_CLIENT_ID: "client", AWS_ROLE_ARN },
+        "azure"
+      ]
+    ] as const)(
+      "deploys %s to the right provider job or stops",
+      async (_label, provider, vars, expected) => {
+        const args = await dispatchedArgs(provider);
+        expect(await selectedProvider(args, vars)).toBe(expected);
+      }
+    );
+  }
+);

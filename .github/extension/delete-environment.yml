@@ -34,7 +34,7 @@ on:
         required: false
         default: ''
       expected_provider:
-        description: 'Expected provider for a guarded Azure delete (leave empty for Canvas)'
+        description: 'Expected provider (azure or aws). The run fails if the GitHub Environment does not match it'
         required: false
         default: ''
 
@@ -62,7 +62,18 @@ jobs:
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
           EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
         run: |
-          if [ -n "$EXPECTED_PROVIDER" ]; then
+          # Repository variables show through here too, so an AWS environment
+          # in a repository with AZURE_CLIENT_ID would otherwise pick Azure.
+          if [ "$EXPECTED_PROVIDER" = aws ]; then
+            if [ -n "$AZURE_CLIENT_ID" ]; then
+              echo "::error::AZURE_CLIENT_ID is set for this AWS environment, usually as a repository variable. Move AZURE_CLIENT_ID off the repository and onto each Azure GitHub environment, where Radius Canvas sets it, then retry."
+              exit 1
+            fi
+            if [ -z "$AWS_ROLE_ARN" ]; then
+              echo "::error::AWS_ROLE_ARN is not set on this GitHub environment, so it does not match the approved AWS provider."
+              exit 1
+            fi
+          elif [ -n "$EXPECTED_PROVIDER" ]; then
             if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
               echo "The GitHub Environment does not match the approved Azure provider." >&2
               exit 1
@@ -96,6 +107,7 @@ jobs:
     if: ${{ needs.detect.outputs.provider == 'aws' }}
     uses: ./.github/workflows/delete-environment-aws.yml
     with:
+      expected_provider: ${{ inputs.expected_provider }}
       environment: ${{ inputs.environment || '{{ENV}}' }}
       resource_type: environment
       name: ${{ inputs.environment_name || inputs.environment || '{{ENV}}' }}

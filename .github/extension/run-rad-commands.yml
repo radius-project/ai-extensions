@@ -37,6 +37,11 @@ on:
         type: string
         required: false
         default: unknown
+      expected_provider:
+        description: 'Expected provider (azure or aws). The run fails if the GitHub Environment does not match it'
+        type: string
+        required: false
+        default: ''
       rad_commands:
         # The Repo Radius dispatch contract. A single rad CLI command string, or a
         # JSON-encoded array of command strings run in order, with the `rad` prefix
@@ -75,7 +80,25 @@ jobs:
           # before any of them and holds the same permissions.
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
         run: |
+          # Repository variables show through here too, so an AWS environment
+          # in a repository with AZURE_CLIENT_ID would otherwise pick Azure.
+          if [ "$EXPECTED_PROVIDER" = aws ]; then
+            if [ -n "$AZURE_CLIENT_ID" ]; then
+              echo "::error::AZURE_CLIENT_ID is set for this AWS environment, usually as a repository variable. Move AZURE_CLIENT_ID off the repository and onto each Azure GitHub environment, where Radius Canvas sets it, then retry."
+              exit 1
+            fi
+            if [ -z "$AWS_ROLE_ARN" ]; then
+              echo "::error::AWS_ROLE_ARN is not set on this GitHub environment, so it does not match the approved AWS provider."
+              exit 1
+            fi
+          elif [ -n "$EXPECTED_PROVIDER" ]; then
+            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+              echo "The GitHub Environment does not match the approved Azure provider." >&2
+              exit 1
+            fi
+          fi
           if [ -n "$AZURE_CLIENT_ID" ]; then
             echo "provider=azure" >> "$GITHUB_OUTPUT"
           elif [ -n "$AWS_ROLE_ARN" ]; then
