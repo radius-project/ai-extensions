@@ -13,6 +13,14 @@ describe("deployment parameter generation", () => {
     expect(autogenValue(type)).toMatch(expected);
   });
 
+  // The MongoDB Recipes pass a generated @secure() password to Amazon
+  // DocumentDB, which takes 8 to 99 printable ASCII characters without /, @,
+  // ", or spaces (radius-project/radius#14107).
+  it("generates a password that Amazon DocumentDB accepts", () => {
+    for (let attempt = 0; attempt < 100; attempt++)
+      expect(autogenValue("string")).toMatch(/^[!#-.0-?A-~]{8,99}$/u);
+  });
+
   it("binds generation for missing values without replacing user values", () => {
     const parameters = parseBicepParams("param value string");
     expect(resolveDeployParams(parameters).value).toMatch(
