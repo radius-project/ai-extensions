@@ -52,6 +52,10 @@ on:
         type: string
         required: false
         default: ''
+      expected_provider:
+        type: string
+        required: false
+        default: ''
   workflow_run:
     workflows: [verify]
 jobs:

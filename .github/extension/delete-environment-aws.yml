@@ -32,6 +32,11 @@ on:
         description: 'Name of the application or environment to delete'
         type: string
         required: true
+      expected_provider:
+        description: 'Expected provider for a guarded AWS delete (empty skips the check)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   id-token: write
@@ -75,6 +80,19 @@ jobs:
       # fallback to the runner's control-plane cluster.
       RADIUS_TARGET_KUBECONFIG: ${{ github.workspace }}/.radius-target-kubeconfig
     steps:
+      - name: Recheck approved AWS provider
+        env:
+          AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
+        run: |
+          if [ -n "$EXPECTED_PROVIDER" ]; then
+            if [ "$EXPECTED_PROVIDER" != aws ] || [ -z "$AWS_ROLE_ARN" ] || [ -n "$AZURE_CLIENT_ID" ]; then
+              echo "The GitHub Environment does not match the approved AWS provider." >&2
+              exit 1
+            fi
+          fi
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 

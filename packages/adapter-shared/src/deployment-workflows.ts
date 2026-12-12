@@ -100,6 +100,9 @@ export function createDeploymentWorkflows(
       return workflow;
     };
     const dispatcher = await readWorkflow(DEPLOY_DISPATCHER_FILE);
+    let savedProvider: Promise<WorkflowEnvironmentProvider> | undefined;
+    const environmentProvider = () =>
+      (savedProvider ??= ports.environmentProvider(repo, environment));
     const dispatchInputs = workflowRecord(
       workflowRecord(workflowRecord(dispatcher.on).workflow_dispatch).inputs
     );
@@ -114,6 +117,22 @@ export function createDeploymentWorkflows(
         "string"
     )
       throw new Error(correlationError);
+    // An AWS deploy sends expected_provider, and GitHub rejects an input the
+    // dispatcher doesn't declare. A dispatcher from before the input still
+    // deploys Azure.
+    const providerInput = dispatchInputs.expected_provider;
+    if (
+      !(
+        typeof providerInput === "object" &&
+        providerInput !== null &&
+        "type" in providerInput &&
+        providerInput.type === "string"
+      ) &&
+      (await environmentProvider()) === "aws"
+    )
+      throw new Error(
+        "The dispatcher must accept the string expected_provider input to deploy to AWS. Update the Radius workflows."
+      );
     const jobs = Object.values(workflowRecord(dispatcher.jobs)).map((value) =>
       workflowRecord(value)
     );
@@ -127,7 +146,7 @@ export function createDeploymentWorkflows(
       if (
         !routes.length &&
         file === DEPLOY_AWS_FILE &&
-        (await ports.environmentProvider(repo, environment)) !== "aws"
+        (await environmentProvider()) !== "aws"
       )
         continue;
       if (

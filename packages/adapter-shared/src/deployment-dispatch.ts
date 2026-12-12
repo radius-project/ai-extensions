@@ -945,6 +945,9 @@ export function createDeployDispatchService(
         "app_file=" + request.appFile,
         "-f",
         "correlation_id=" + correlationId,
+        // Binds an AWS deploy to AWS. The dispatcher otherwise picks Azure
+        // first, including from a repository-level AZURE_CLIENT_ID.
+        ...(provider === "aws" ? ["-f", "expected_provider=aws"] : []),
         "--repo",
         repo
       ];

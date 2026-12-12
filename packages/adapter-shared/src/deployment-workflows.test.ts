@@ -483,6 +483,53 @@ describe("deployment workflow production bindings", () => {
     expect(h.ports.environmentProvider).not.toHaveBeenCalled();
   });
 
+  // An AWS deploy sends expected_provider, which GitHub rejects unless the
+  // dispatcher declares it.
+  async function withoutProviderInput(stripAws: boolean) {
+    const h = stripAws ? await azureOnlyBranch() : fixture(true);
+    if (!stripAws)
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    h.files.set(
+      dispatcher,
+      (h.files.get(dispatcher) ?? "").replace(
+        "      expected_provider:\n        type: string\n        required: false\n        default: ''\n",
+        ""
+      )
+    );
+    expect(h.files.get(dispatcher)).not.toContain("expected_provider");
+    h.ports.environmentProvider.mockClear();
+    return h;
+  }
+
+  it("refuses an AWS environment whose dispatcher has no expected_provider input", async () => {
+    const h = await withoutProviderInput(false);
+    h.ports.environmentProvider.mockResolvedValue("aws");
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).rejects.toThrow(
+      "The dispatcher must accept the string expected_provider input to deploy to AWS."
+    );
+  });
+
+  it.each([false, true])(
+    "keeps deploying Azure from a dispatcher without expected_provider (AWS job stripped %s)",
+    async (stripAws) => {
+      const h = await withoutProviderInput(stripAws);
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+      ).resolves.toBeUndefined();
+      // Read once, even when the AWS route check needs it too.
+      expect(h.ports.environmentProvider).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it.each([false, true])(
     "verifies every enabled provider on the selected branch (AWS %s)",
     async (aws) => {
