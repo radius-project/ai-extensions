@@ -49,6 +49,7 @@ describe("deployStages", () => {
       "complete"
     ]);
     expect(stages(MODEL, record({ stage: "model" }), "aws")).toEqual([
+      "plan",
       "complete"
     ]);
   });
@@ -69,9 +70,10 @@ describe("stagesBeforeDeploy", () => {
     ["plan", "azure", "azure", ["complete"]],
     ["complete", "azure", "azure", []],
     ["complete", "aws", "azure", ["plan", "complete"]],
-    ["model", undefined, "aws", ["complete"]],
-    ["plan", "azure", "aws", ["complete"]],
-    ["complete", "azure", "aws", ["complete"]],
+    ["model", undefined, "aws", ["plan", "complete"]],
+    ["plan", "azure", "aws", ["plan", "complete"]],
+    ["complete", "azure", "aws", ["plan", "complete"]],
+    ["plan", "aws", "aws", ["complete"]],
     ["complete", "aws", "aws", []],
     ["complete", undefined, "azure", ["plan", "complete"]]
   ] as const)(

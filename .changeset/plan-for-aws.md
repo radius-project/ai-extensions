@@ -1,0 +1,5 @@
+---
+"radius": minor
+---
+
+**Added:** `radius-app-plan` plans the app model for AWS. It checks each resource type against the `aws-eks` Recipe pack of the Radius release, and changes values that AWS rejects, such as a reserved database name, when the app's source allows another value. A type that the pack lacks is named first in the reply. `show-radius-type.mjs` takes `--provider aws`, and registers the `aws` Bicep extension for a Recipe that a custom type needs on AWS. Deploy to an AWS environment now runs `radius-app-plan` and then `radius-app-complete`, as Deploy to Azure does.

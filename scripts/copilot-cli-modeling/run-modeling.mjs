@@ -1,7 +1,7 @@
 // Runs Copilot CLI on one case from `cases/` with the Radius plugin built
-// from this checkout. It asks for a model that is ready to deploy to Azure,
-// and checks that the agent runs the three modeling stage skills and that the
-// last one publishes `.radius/app.bicep` for Azure.
+// from this checkout. It asks for a model that is ready to deploy to one
+// provider, and checks that the agent runs the three modeling stage skills
+// and that the last one publishes `.radius/app.bicep` for that provider.
 //
 // The CLI runs with the settings that the GitHub Copilot app uses: the CLI
 // version that the app bundles, Autopilot, and all permissions allowed. See
@@ -39,12 +39,13 @@ import { summarizeSessionEvents } from "./session.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
-/** The dataset prompt. The run sends it as is, and nothing more. */
-export const DATASET_PROMPT =
-  "Model my app as a Radius application and make it ready to deploy to Azure";
+/** The providers that a run can ask for, with the name the prompt uses. */
+export const PROVIDERS = { azure: "Azure", aws: "AWS" };
 
-/** The provider that the prompt asks for. */
-export const PROVIDER = "azure";
+/** The dataset prompt for `provider`. The run sends it, and nothing more. */
+export function datasetPrompt(provider) {
+  return `Model my app as a Radius application and make it ready to deploy to ${PROVIDERS[provider]}`;
+}
 
 /** The variable that Copilot CLI reads its GitHub token from. */
 export const TOKEN_VARIABLE = "COPILOT_GITHUB_TOKEN";
@@ -94,6 +95,7 @@ export function parseRunOptions(argv, env) {
       "plugin-dir": { type: "string" },
       "work-dir": { type: "string" },
       "output-dir": { type: "string" },
+      provider: { type: "string" },
       model: { type: "string" },
       "reasoning-effort": { type: "string" }
     },
@@ -119,6 +121,12 @@ export function parseRunOptions(argv, env) {
     throw new Error(
       "--output-dir and --work-dir must be separate directories."
     );
+  const provider = values.provider ?? "";
+
+  if (!Object.hasOwn(PROVIDERS, provider))
+    throw new Error(
+      `--provider must be one of ${Object.keys(PROVIDERS).join(", ")}.`
+    );
   const token = env[TOKEN_VARIABLE] ?? "";
 
   if (!token.trim())
@@ -128,6 +136,7 @@ export function parseRunOptions(argv, env) {
 
   return {
     caseFile,
+    provider,
     pluginDir: path.resolve(
       values["plugin-dir"] ?? path.join(repoRoot, ".artifacts", "radius")
     ),
@@ -192,8 +201,9 @@ function appBicepHash(appBicep) {
  * @param appOrigin The text of `.radius/app.origin.json`, if it exists. Each
  *   stage skill writes it with the model's hash, its stage, and its provider
  *   when it publishes the model, and only after the model passes its check.
+ * @param provider The provider that the run asked for.
  */
-export function outcomeFailure({ session, appBicep, appOrigin }) {
+export function outcomeFailure({ session, appBicep, appOrigin, provider }) {
   if (session?.state.kind === "failed")
     return `The session failed: ${session.state.error}`;
 
@@ -216,16 +226,16 @@ export function outcomeFailure({ session, appBicep, appOrigin }) {
   if (missing !== undefined)
     return `The agent did not load the ${missing} skill from the ${PLUGIN_NAME} plugin.`;
 
-  return origin.stage === "complete" && origin.provider === PROVIDER ?
+  return origin.stage === "complete" && origin.provider === provider ?
       undefined
-    : `.radius/app.origin.json records stage ${String(origin.stage ?? "none")} for ${String(origin.provider ?? "no provider")}, not complete for ${PROVIDER}.`;
+    : `.radius/app.origin.json records stage ${String(origin.stage ?? "none")} for ${String(origin.provider ?? "no provider")}, not complete for ${provider}.`;
 }
 
 /** The Copilot CLI arguments for the modeling session. */
-export function copilotArgs({ model, reasoningEffort, logDir }) {
+export function copilotArgs({ prompt, model, reasoningEffort, logDir }) {
   return [
     "--prompt",
-    DATASET_PROMPT,
+    prompt,
     ...(model === undefined ? [] : ["--model", model]),
     ...(reasoningEffort === undefined ?
       []
@@ -507,6 +517,7 @@ async function prepareSample(sample, checkoutDir, env, timeoutMs) {
 
 export async function runModeling(options) {
   const startedAt = Date.now();
+  const prompt = datasetPrompt(options.provider);
   const runTimeLimitMs = options.runTimeLimitMs ?? RUN_TIME_LIMIT_MS;
   const secrets = [options.token];
   const sample = parseCaseYaml(await fs.readFile(options.caseFile, "utf8"));
@@ -564,7 +575,7 @@ export async function runModeling(options) {
     await copilot(["plugin", "marketplace", "add", marketplaceDir]);
     await copilot(["plugin", "install", PLUGIN_SOURCE]);
     log(`Installed ${PLUGIN_SOURCE}.`);
-    log(`Sending the prompt: ${DATASET_PROMPT}`);
+    log(`Sending the prompt: ${prompt}`);
 
     // Only the session gets the token. --secret-env-vars keeps it out of the
     // agent's shell and MCP server environments.
@@ -574,6 +585,7 @@ export async function runModeling(options) {
 
     const session = await runSession(
       copilotArgs({
+        prompt,
         model: options.model,
         reasoningEffort: options.reasoningEffort,
         logDir
@@ -626,7 +638,7 @@ export async function runModeling(options) {
     failure ??=
       `The run refused to read ${evidence.refused.join(", ")}. Evidence ` +
       "must be a regular file, not a symbolic link or a file under one.";
-  failure ??= outcomeFailure(evidence);
+  failure ??= outcomeFailure({ ...evidence, provider: options.provider });
   const { sessionId, session, appBicep } = evidence;
 
   const summary = {
@@ -636,7 +648,8 @@ export async function runModeling(options) {
     repo: sample.repo,
     commit: sample.commit,
     samplePath: sample.path,
-    prompt: DATASET_PROMPT,
+    provider: options.provider,
+    prompt,
     cliVersion,
     requestedModel: options.model,
     requestedReasoningEffort: options.reasoningEffort,

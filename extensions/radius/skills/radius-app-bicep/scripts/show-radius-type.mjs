@@ -56,9 +56,10 @@ export {
 } from "./radius-type-schema.mjs";
 import {
   extractRecipeDefinition,
-  parseAzureRecipePackPin,
+  parseRecipePackPin,
   parseResourceTypeCommit,
-  validateAzureRecipePack
+  recipePackLabel,
+  validateRecipePack
 } from "./radius-recipe-pack.mjs";
 
 export {
@@ -96,7 +97,7 @@ const RESOLVED_TYPES_CONTRACT_VERSION = 1;
 const RETRY_DELAY_MS = 300;
 const MAX_RETRY_DELAY_MS = 5_000;
 const USAGE =
-  "Usage: show-radius-type.mjs (--staging <directory> | --begin) [--no-recipes] Radius.<namespace>/<type>[@<api-version>] [...]";
+  "Usage: show-radius-type.mjs (--staging <directory> | --begin) (--provider azure|aws | --no-recipes) Radius.<namespace>/<type>[@<api-version>] [...]";
 // The published files that a new run starts from. Each stage writes its own
 // origin record, so app.origin.json stays behind.
 const MODEL_FILES = [
@@ -146,11 +147,16 @@ function parseArguments(args) {
   let stagingDir;
   let begin = false;
   let recipes = true;
+  let provider;
   const selectors = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (arg === "--begin" && !begin) {
       begin = true;
+    } else if (arg === "--provider" && provider === undefined) {
+      provider = args[index + 1];
+      if (provider !== "azure" && provider !== "aws") throw usageError();
+      index += 1;
     } else if (arg === "--no-recipes") {
       recipes = false;
     } else if (arg === "--staging") {
@@ -172,7 +178,19 @@ function parseArguments(args) {
   }
   if (begin === (stagingDir !== undefined) || selectors.length === 0)
     throw usageError();
-  return { help: false, stagingDir, begin, recipes, selectors };
+  // Recipes differ by provider, so a Recipe lookup never assumes one.
+  if (recipes && provider === undefined)
+    throw usageError(
+      `--provider azure|aws is required unless --no-recipes is set.\n${USAGE}`
+    );
+  return {
+    help: false,
+    stagingDir,
+    begin,
+    recipes,
+    provider,
+    selectors
+  };
 }
 
 export function deriveExtensionReference(release) {
@@ -313,7 +331,23 @@ function mayMoveRadiusPin(configured, extension, saved, source) {
   );
 }
 
-export async function writeStagedBicepConfig(stagingInput, extension) {
+const RADIUS_GHCR_EXTENSION = "br:ghcr.io/radius-project/bicep-types-radius:";
+const AWS_GHCR_EXTENSION = "br:ghcr.io/radius-project/bicep-types-aws:";
+
+// The AWS Bicep extension that a Recipe for AWS declares with `extension aws`.
+// Radius publishes it beside the Radius extension, with the same tag. A Radius
+// release whose extension is not on GHCR has no AWS extension.
+function awsExtensionFor(extension) {
+  return extension.startsWith(RADIUS_GHCR_EXTENSION) ?
+      AWS_GHCR_EXTENSION + extension.slice(RADIUS_GHCR_EXTENSION.length)
+    : undefined;
+}
+
+export async function writeStagedBicepConfig(
+  stagingInput,
+  extension,
+  provider = "azure"
+) {
   const stagingDir = validateStagingDirectory(stagingInput);
   const staged = path.join(stagingDir, "bicepconfig.json");
   const current = path.join(path.dirname(stagingDir), "bicepconfig.json");
@@ -360,6 +394,10 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
     ) ?
       extension
     : configured;
+  const aws =
+    provider === "aws" && extensions.aws === undefined ?
+      awsExtensionFor(extension)
+    : undefined;
 
   const output = {
     ...config,
@@ -370,7 +408,8 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
     },
     extensions: {
       ...extensions,
-      radius: radius || extension
+      radius: radius || extension,
+      ...(aws === undefined ? {} : { aws })
     }
   };
   await fsp.writeFile(
@@ -862,19 +901,21 @@ async function loadCachedText(
   return { text, validationResult };
 }
 
-async function loadManagedAzureRecipePack(releaseCommit, options) {
+async function loadManagedRecipePack(releaseCommit, provider, options) {
+  const label = recipePackLabel(provider);
+  // The Azure entry keeps its original name, so existing caches stay valid.
   const { text: defaults, validationResult: pin } = await loadCachedText(
-    `${MANAGED_RECIPES_CACHE_PATH}/defaults.json`,
+    `${MANAGED_RECIPES_CACHE_PATH}/defaults${provider === "azure" ? "" : `-${provider}`}.json`,
     releaseCommit,
     `${GENERATED_ROOT}/${releaseCommit}/${RADIUS_DEFAULTS_PATH}`,
-    parseAzureRecipePackPin,
+    (text) => parseRecipePackPin(text, provider),
     options
   );
   const { text: source } = await loadCachedText(
     `${MANAGED_RECIPES_CACHE_PATH}/${pin.name}/${pin.commit}/${path.posix.basename(pin.path, ".bicep")}.json`,
     releaseCommit,
     `https://raw.githubusercontent.com/${pin.repository}/${pin.commit}/${pin.path}`,
-    validateAzureRecipePack,
+    (text) => validateRecipePack(text, label),
     options
   );
   return {
@@ -974,14 +1015,21 @@ export async function resolveRadiusTypes(selectors, options = {}) {
       });
     }
 
+    const provider = options.provider ?? "azure";
+    const label = recipePackLabel(provider);
     if (resources.length > 0 && options.recipes !== false) {
       try {
-        const pack = await loadManagedAzureRecipePack(identity.commit, options);
+        const pack = await loadManagedRecipePack(
+          identity.commit,
+          provider,
+          options
+        );
         for (const resource of resources) {
           try {
             const definition = extractRecipeDefinition(
               pack.source,
-              resource.type
+              resource.type,
+              label
             );
             resource.recipe =
               definition === undefined ?
@@ -992,7 +1040,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                   repository: pack.repository,
                   commit: pack.commit,
                   path: pack.path,
-                  message: `The managed Azure Recipe pack does not contain a Recipe definition for "${resource.type}".`
+                  message: `The managed ${label} Recipe pack does not contain a Recipe definition for "${resource.type}".`
                 }
               : {
                   status: "available",
@@ -1008,7 +1056,8 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                     {
                       ...options,
                       resolveKubeRecipeCommit: () =>
-                        parseResourceTypeCommit(pack.defaults, resource.type)
+                        parseResourceTypeCommit(pack.defaults, resource.type),
+                      resolveAwsRecipeCommit: () => pack.commit
                     }
                   )
                 };
@@ -1025,7 +1074,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
             };
             const warn = options.warn ?? ((text) => console.error(text));
             warn(
-              `Warning: could not resolve the managed Azure Recipe for ${resource.type}: ${detail}`
+              `Warning: could not resolve the managed ${label} Recipe for ${resource.type}: ${detail}`
             );
           }
         }
@@ -1034,13 +1083,13 @@ export async function resolveRadiusTypes(selectors, options = {}) {
         const recipe = {
           status: "unavailable",
           provenance: "managed-release-default",
-          recipePack: "azure",
+          recipePack: provider === "azure" ? "azure" : "aws-eks",
           message: detail
         };
         for (const resource of resources) resource.recipe = recipe;
         const warn = options.warn ?? ((text) => console.error(text));
         warn(
-          `Warning: could not resolve the managed Azure Recipe pack: ${detail}`
+          `Warning: could not resolve the managed ${label} Recipe pack: ${detail}`
         );
       }
     }
@@ -1286,14 +1335,15 @@ export async function main(
     const stagingDir = validateStagingDirectory(stagingInput);
     const contract = await resolve(parsed.selectors, {
       warn: (text) => stderr.write(`${text}\n`),
-      recipes: parsed.recipes
+      recipes: parsed.recipes,
+      provider: parsed.provider
     });
     const output = `${JSON.stringify({
       contractVersion: contract.contractVersion,
       resources: contract.resources,
       notFound: contract.notFound
     })}\n`;
-    await writeConfig(stagingDir, contract.extension);
+    await writeConfig(stagingDir, contract.extension, parsed.provider);
     await writeResolvedTypes(stagingDir, contract.resources);
     const savedFile = await saveContract(output);
     stdout.write(
