@@ -13,10 +13,15 @@ import chromiumConfig from "../../playwright.config.js";
 import reliabilityConfig from "../../vitest.reliability.config.js";
 import vitestConfig from "../../vitest.config.js";
 import {
+  AWS_RECIPE_STAGE_ENV,
+  AWS_S3_CASE_ENV,
+  resolveAwsJourneyProfile
+} from "./support/aws-journey-profile.js";
+import {
   AWS_HOOK_TIMEOUT_MS,
-  AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS,
-  AWS_STAGE_TIMEOUTS_MS,
-  AWS_SUITE_TIMEOUT_MS
+  awsSerialTestTimeoutBudgetMs,
+  awsStageTimeouts,
+  awsSuiteTimeoutMs
 } from "./support/aws-timeout-budget.js";
 import {
   CLOUD_HOOK_TEARDOWN_HEADROOM_MS,
@@ -76,7 +81,10 @@ describe("the cloud Playwright config", () => {
   it("allows far longer than the Chromium tier for a real cloud round trip", () => {
     const chromiumTimeout = chromiumConfig.timeout ?? 0;
     expect(cloudConfig.timeout).toBeGreaterThan(chromiumTimeout);
-    expect(cloudConfig.timeout).toBeGreaterThanOrEqual(30 * 60 * 1000);
+    // The per-test default also bounds the hooks, so it covers teardown.
+    expect(cloudConfig.timeout).toBeGreaterThanOrEqual(
+      CLOUD_HOOK_TEARDOWN_HEADROOM_MS
+    );
     expect(cloudConfig.expect?.timeout).toBeGreaterThan(0);
   });
 
@@ -205,8 +213,14 @@ describe("the cloud Playwright config for AWS", () => {
     vi.resetModules();
   });
 
-  async function loadConfig(cloud: string): Promise<typeof cloudConfig> {
+  async function loadConfig(
+    cloud: string,
+    recipeStage = "",
+    s3Case = ""
+  ): Promise<typeof cloudConfig> {
     vi.stubEnv(CLOUD_E2E_CLOUD_ENV, cloud);
+    vi.stubEnv(AWS_RECIPE_STAGE_ENV, recipeStage);
+    vi.stubEnv(AWS_S3_CASE_ENV, s3Case);
     vi.resetModules();
     return (await import("../../playwright.cloud.config.js")).default;
   }
@@ -214,7 +228,9 @@ describe("the cloud Playwright config for AWS", () => {
   it("collects only the AWS journey, with its own budget and output", async () => {
     const config = await loadConfig("aws");
     expect(config.testMatch).toBe("**/aws-environment.cloud.spec.ts");
-    expect(config.globalTimeout).toBe(AWS_SUITE_TIMEOUT_MS);
+    expect(config.globalTimeout).toBe(
+      awsSuiteTimeoutMs(resolveAwsJourneyProfile({}))
+    );
     expect(config.outputDir).toBe("test-results/cloud-aws");
     expect(
       (config.reporter as [string, unknown][]).find(
@@ -228,18 +244,47 @@ describe("the cloud Playwright config for AWS", () => {
     expect(config.globalSetup).toBe(chromiumConfig.globalSetup);
   });
 
-  it("keeps every AWS stage and its teardown inside one renewed token", async () => {
-    const config = await loadConfig("aws");
-    expect(config.timeout).toBe(
-      Math.max(...Object.values(AWS_STAGE_TIMEOUTS_MS), AWS_HOOK_TIMEOUT_MS)
-    );
-    expect(config.timeout).toBeLessThan(
-      CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
-    );
-    expect(AWS_SUITE_TIMEOUT_MS - AWS_SERIAL_TEST_TIMEOUT_BUDGET_MS).toBe(
-      AWS_HOOK_TIMEOUT_MS
-    );
+  it.each([
+    ["off", "off", "baseline"],
+    ["on", "off", "recipes"],
+    ["on", "on", "s3-case"]
+  ] as const)(
+    "takes the budget of the profile the run asks for (recipe stage %s, S3 case %s)",
+    async (recipeStage, s3Case, profile) => {
+      const config = await loadConfig("aws", recipeStage, s3Case);
+      expect(config.globalTimeout).toBe(awsSuiteTimeoutMs(profile));
+      expect(config.timeout).toBe(
+        Math.max(
+          ...Object.values(awsStageTimeouts(profile)),
+          AWS_HOOK_TIMEOUT_MS
+        )
+      );
+      expect(config.timeout).toBeLessThan(
+        CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
+      );
+      expect(
+        awsSuiteTimeoutMs(profile) - awsSerialTestTimeoutBudgetMs(profile)
+      ).toBe(AWS_HOOK_TIMEOUT_MS);
+    }
+  );
+
+  it("keeps the Azure budget whatever the AWS profile", async () => {
+    const config = await loadConfig("azure", "on", "on");
+    expect(config.globalTimeout).toBe(CLOUD_SUITE_TIMEOUT_MS);
   });
+
+  it.each([
+    ["true", "", AWS_RECIPE_STAGE_ENV],
+    ["on", "yes", AWS_S3_CASE_ENV],
+    ["off", "on", AWS_S3_CASE_ENV]
+  ])(
+    "fails to load for recipe stage %j and S3 case %j instead of running another profile",
+    async (recipeStage, s3Case, named) => {
+      await expect(loadConfig("aws", recipeStage, s3Case)).rejects.toThrow(
+        named
+      );
+    }
+  );
 
   it("fails to load for an unknown cloud instead of running the wrong journey", async () => {
     await expect(loadConfig("gcp")).rejects.toThrow(CLOUD_E2E_CLOUD_ENV);

@@ -230,7 +230,8 @@ describe("deployment delivery through registered SDK handlers", () => {
           error: "Model failed",
           deployRunUrl: "",
           appFile: "models/custom.bicep",
-          attemptId: invocation.attemptId
+          attemptId: invocation.attemptId,
+          provider: "azure"
         })
       );
     } finally {
@@ -262,7 +263,8 @@ describe("deployment delivery through registered SDK handlers", () => {
             deployRepairHandoffMessage("acme/app", "feature", {
               ...evidence,
               appFile: "models/custom.bicep",
-              attemptId: invocation.attemptId
+              attemptId: invocation.attemptId,
+              provider: "azure"
             })
           : deployFailureNoticeMessage("acme/app", "feature", evidence)
         );

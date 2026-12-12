@@ -352,7 +352,7 @@ export function discardedFilesMessage(
   if (discarded.length === 0) return "";
   return (
     `Not published: ${discarded.join(", ")}. Only the files listed in the ` +
-    "radius-app-bicep skill are published, and anything else in the staging " +
+    "Radius modeling skills are published, and anything else in the staging " +
     "directory is discarded with it. If one of these belongs to the " +
     "application model, the published model is missing it: rename it to a " +
     "listed name and re-run modeling."

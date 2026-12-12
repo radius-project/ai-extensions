@@ -23,6 +23,7 @@ export interface DeploymentFailureNotice {
 export interface DeploymentRepairHandoff extends DeploymentFailureNotice {
   attemptId: string;
   appFile: string;
+  provider: string;
 }
 
 export interface DeploymentRepairDependencies {
@@ -40,6 +41,7 @@ export interface DeploymentRepairDependencies {
 
 export interface DeploymentRepairRequest extends DeploymentDeliveryIdentity {
   appFile: string;
+  provider: string;
   state: DeploymentState;
   repo: string;
   branch: string;
@@ -109,7 +111,12 @@ export function createDeploymentRepairCoordinator(
         instanceId: request.instanceId || ""
       };
       if (delivery.kind === "repair") {
-        await delivery.send({ ...notice, attemptId, appFile: request.appFile });
+        await delivery.send({
+          ...notice,
+          attemptId,
+          appFile: request.appFile,
+          provider: request.provider
+        });
       } else {
         await delivery.send(notice);
       }

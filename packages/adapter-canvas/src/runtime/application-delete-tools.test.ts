@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ElicitationParams } from "@github/copilot-sdk";
 import { renderImmutableDeleteBundle } from "@radius-project/adapter-shared";
 import { expect, it, vi } from "vitest";
 import {
@@ -14,6 +15,10 @@ import {
   row,
   target
 } from "../../test/support/server/application-delete-fixture.js";
+import {
+  createApplicationDeleteConfirmation,
+  refuseOnNativeApprovalFailure
+} from "./application-delete-confirmation.js";
 import { createApplicationDeleteTools } from "./application-delete-tools.js";
 import { createSelectedDeleteRecoveryGitHub } from "../server/services/guarded-application-delete.js";
 
@@ -643,7 +648,10 @@ it("keeps the claim when reconciliation is cancelled during the final account lo
     });
     ports.createExecutor = createExecutor;
     await expect(
-      tools.status(target, { ...context, signal: new AbortController().signal })
+      tools.status(target, {
+        ...context,
+        signal: new AbortController().signal
+      })
     ).resolves.toMatchObject({
       run: { id: 99, terminal: true },
       settled: false
@@ -737,5 +745,192 @@ it("retains a lost receipt until the original account reconciles its exact run w
     ).resolves.toMatchObject({ settled: true });
     expect(send).toHaveBeenCalledOnce();
     expect(confirm).toHaveBeenCalledOnce();
+  });
+});
+
+function nativeHost(
+  respondWith: (params: ElicitationParams) => unknown,
+  supported = true
+) {
+  const elicit = vi.fn(async (params: ElicitationParams) =>
+    respondWith(params)
+  );
+  return {
+    elicit,
+    confirm: createApplicationDeleteConfirmation({
+      supportsElicitation: () => supported,
+      elicit
+    })
+  };
+}
+
+it.each([
+  ["host cancel", { action: "cancel" }, "cancelled"],
+  ["decline", { action: "decline" }, "declined"],
+  [
+    "unchecked approval",
+    { action: "accept", content: { approve: false } },
+    "declined"
+  ],
+  ["missing approval", { action: "accept", content: {} }, "malformed"],
+  ["missing content", { action: "accept" }, "malformed"],
+  ["array content", { action: "accept", content: [] }, "malformed"],
+  [
+    "non-boolean approval",
+    { action: "accept", content: { approve: "true" } },
+    "malformed"
+  ],
+  ["unknown action", { action: "dismiss" }, "malformed"],
+  ["empty response", undefined, "malformed"],
+  ["unavailable elicitation", null, "unavailable"]
+] as const)(
+  "returns a stage-named hosted refusal without dispatch on %s",
+  async (_scenario, response, reason) => {
+    await setup(async ({ ports, context, send }) => {
+      const host = nativeHost(() => response, response !== null);
+      ports.confirm = host.confirm;
+      const tools = createApplicationDeleteTools(ports);
+      const result = await refuseOnNativeApprovalFailure(
+        tools.delete(request, context)
+      );
+      expect(result).toEqual({
+        kind: "refused",
+        stage: "native-approval",
+        phase: "delete",
+        reason,
+        error: expect.stringMatching(/No delete was dispatched\.$/u)
+      });
+      if (reason === "cancelled")
+        expect(result).toMatchObject({
+          error: expect.stringContaining("autopilot mode")
+        });
+      expect(host.elicit).toHaveBeenCalledTimes(response === null ? 0 : 1);
+      expect(send).not.toHaveBeenCalled();
+      await expect(tools.status(target, context)).resolves.toBeNull();
+    });
+  }
+);
+
+it("dispatches once only after an explicit native approval of the exact form", async () => {
+  await setup(async ({ ports, context, send }) => {
+    const host = nativeHost(() => ({
+      action: "accept",
+      content: { approve: true }
+    }));
+    ports.confirm = host.confirm;
+    await expect(
+      refuseOnNativeApprovalFailure(
+        createApplicationDeleteTools(ports).delete(request, context)
+      )
+    ).resolves.toMatchObject({ kind: "accepted", runId: 99 });
+    expect(host.elicit).toHaveBeenCalledOnce();
+    expect(host.elicit.mock.calls[0][0]).toMatchObject({
+      message: expect.stringMatching(/^Approve application deletion\?\n/u),
+      requestedSchema: {
+        type: "object",
+        properties: { approve: { type: "boolean", title: "Approve deletion" } },
+        required: ["approve"]
+      }
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(host.elicit.mock.invocationCallOrder[0]).toBeLessThan(
+      send.mock.invocationCallOrder[0]
+    );
+  });
+});
+
+it("identifies a refused force prompt after ordinary approval without dispatching", async () => {
+  await setup(async ({ ports, context, setRow, send }) => {
+    setRow({ ...row, status: "delete-failed" });
+    const host = nativeHost(({ message }) =>
+      message.startsWith("Approve application deletion?\n") ?
+        { action: "accept", content: { approve: true } }
+      : { action: "decline" }
+    );
+    ports.confirm = host.confirm;
+    const tools = createApplicationDeleteTools(ports);
+
+    await expect(
+      refuseOnNativeApprovalFailure(
+        tools.delete({ ...request, force: true }, context)
+      )
+    ).resolves.toMatchObject({
+      kind: "refused",
+      stage: "native-approval",
+      phase: "force",
+      reason: "declined",
+      error:
+        "The force deletion was declined in the native approval prompt. No delete was dispatched."
+    });
+    expect(host.elicit.mock.calls.map(([{ message }]) => message)).toEqual([
+      expect.stringMatching(/^Approve application deletion\?\n/u),
+      expect.stringMatching(/^Approve force deletion\?\n/u)
+    ]);
+    expect(send).not.toHaveBeenCalled();
+    await expect(tools.status(target, context)).resolves.toBeNull();
+  });
+});
+
+it.each([
+  ["tool cancellation", "Cancelled"],
+  ["host elicitation failure", "Host prompt failed."]
+] as const)(
+  "propagates %s unchanged without dispatch",
+  async (scenario, message) => {
+    await setup(async ({ ports, context, abort, send }) => {
+      const host = nativeHost(() => {
+        if (scenario === "tool cancellation") {
+          abort.abort(new Error(message));
+          return { action: "cancel" };
+        }
+        throw new Error(message);
+      });
+      ports.confirm = host.confirm;
+      const tools = createApplicationDeleteTools(ports);
+      await expect(
+        refuseOnNativeApprovalFailure(tools.delete(request, context))
+      ).rejects.toThrow(message);
+      expect(send).not.toHaveBeenCalled();
+      await expect(
+        tools.status(target, {
+          ...context,
+          signal: new AbortController().signal
+        })
+      ).resolves.toBeNull();
+    });
+  }
+);
+
+it("passes an uncertain hosted dispatch through and retains its claim", async () => {
+  await setup(async ({ ports, context, send }) => {
+    ports.confirm = nativeHost(() => ({
+      action: "accept",
+      content: { approve: true }
+    })).confirm;
+    send.mockImplementationOnce(() => {
+      throw new Error("Response lost.");
+    });
+    const createExecutor = ports.createExecutor;
+    ports.createExecutor = async (login) => {
+      const executor = await createExecutor(login);
+      return {
+        ...executor,
+        async run(args, options) {
+          if (args[1]?.includes("/actions/workflows/21/runs?"))
+            throw new Error("Run history unavailable.");
+          return executor.run(args, options);
+        }
+      };
+    };
+    const tools = createApplicationDeleteTools(ports);
+    await expect(
+      refuseOnNativeApprovalFailure(tools.delete(request, context))
+    ).resolves.toMatchObject({
+      kind: "uncertain",
+      correlationId: "dep-fixture"
+    });
+    expect(send).toHaveBeenCalledOnce();
+    ports.createExecutor = createExecutor;
+    await expect(tools.status(target, context)).resolves.not.toBeNull();
   });
 });

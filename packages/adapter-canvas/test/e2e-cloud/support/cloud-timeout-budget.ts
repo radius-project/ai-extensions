@@ -7,15 +7,18 @@ export const CLOUD_INSTALLATION_TOKEN_LIFETIME_MS = 60 * MINUTE_MS;
 export const CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS = 59 * MINUTE_MS;
 export const CLOUD_HOOK_TEARDOWN_HEADROOM_MS = 25 * MINUTE_MS;
 
-// Each stage's limit is about three times its longest time in passing runs
-// (Nov 2026): create 3.1 minutes, deploy 13.1, the live-delete refusal under a
-// minute, the deployment delete 8.8, the environment delete 5.7, each refused
-// create under a minute, and the re-create 2.3. The whole suite then fits the
-// Azure share of the job, which also runs the AWS suite.
-export const CREATE_OPERATION_TIMEOUT_MS = 7 * MINUTE_MS;
+// Each stage's limit is about twice its longest time in eight passing
+// nightly runs (Dec 4 to 10, 2026): create 3.5 minutes, deploy 14.3, the
+// live-delete refusal under a minute, the deployment delete 9.0, the
+// environment delete 6.1, each refused create under a minute, and the
+// re-create 3.2. The whole suite then fits the Azure share of the job, which
+// also runs the AWS suite with its recipe stage.
+export const CREATE_OPERATION_TIMEOUT_MS = 5 * MINUTE_MS;
 export const CREATE_TEST_TIMEOUT_MS =
   CREATE_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
 
+// Also bounds the fixture's cleanup of a leftover app delete, so it stays
+// above the longest deployment delete.
 export const DELETE_OPERATION_TIMEOUT_MS = 12 * MINUTE_MS;
 export const DELETE_POSTCONDITION_TIMEOUT_MS = 2 * MINUTE_MS;
 // The environment row may take one window to appear before deletion and one
@@ -25,10 +28,10 @@ export const DELETE_TEST_TIMEOUT_MS =
   2 * DELETE_POSTCONDITION_TIMEOUT_MS +
   2 * MINUTE_MS;
 
-export const DEPLOYMENT_OPERATION_TIMEOUT_MS = 35 * MINUTE_MS;
+export const DEPLOYMENT_OPERATION_TIMEOUT_MS = 23 * MINUTE_MS;
 export const DEPLOYMENT_TEST_TIMEOUT_MS =
   DEPLOYMENT_OPERATION_TIMEOUT_MS + 5 * MINUTE_MS;
-export const DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS = 24 * MINUTE_MS;
+export const DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS = 16 * MINUTE_MS;
 export const DEPLOYMENT_DELETE_TEST_TIMEOUT_MS =
   DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
 export const DELETE_REFUSAL_TEST_TIMEOUT_MS = 3 * MINUTE_MS;

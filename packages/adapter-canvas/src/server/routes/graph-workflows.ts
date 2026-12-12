@@ -82,7 +82,7 @@ const MISSING_ENTRY_PAYLOAD = {
   error: "Canvas server state is unavailable."
 } as const;
 const GENERATING_APP_BICEP_MESSAGE =
-  "Copilot is generating .radius/app.bicep with the Radius app-bicep skill.";
+  "Copilot is generating .radius/app.bicep with the Radius app-model skill.";
 const AUTHORING_STOPPED =
   "Application modeling stopped. Select Refresh to try again.";
 
@@ -985,7 +985,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         addEvent(
           "creating_model",
           "running",
-          "Copilot is creating .radius/app.bicep with the Radius app-bicep skill."
+          "Copilot is creating .radius/app.bicep with the Radius app-model skill."
         );
         const outcome = await appBicepHandoffOutcome(
           entry,
@@ -1357,7 +1357,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         addEvent(
           "creating_model",
           "running",
-          "Copilot is creating .radius/app.bicep with the Radius app-bicep skill."
+          "Copilot is creating .radius/app.bicep with the Radius app-model skill."
         );
         const outcome = await appBicepHandoffOutcome(
           entry,
@@ -1748,7 +1748,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       delete state.diffModelingFailed;
 
       // Fetch the committed/persisted app.bicep on each branch. app.bicep
-      // generation is owned by the Radius app-bicep skill, so branches without
+      // generation is owned by the Radius app-model skill, so branches without
       // one simply contribute nothing to the diff (added/removed).
       addEvent(
         "checking_model",
@@ -1813,7 +1813,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         addEvent(
           "creating_model",
           "running",
-          "Copilot is creating .radius/app.bicep with the Radius app-bicep skill."
+          "Copilot is creating .radius/app.bicep with the Radius app-model skill."
         );
         // A permanent failure on EITHER side ends the diff's wait. Both sides
         // are missing to have reached here, and both models are produced by the
