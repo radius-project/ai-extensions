@@ -14,10 +14,11 @@ export const DEPLOY_PARAM_SECRET_PREFIX = "RADIUS_PARAM_";
 // parameter secrets. GitHub answers 409 when the variable already exists.
 export const DEPLOY_PARAM_LOCK_VARIABLE = "RADIUS_PARAM_LOCK";
 
-// A deploy that holds the lock finishes in seconds. One left unchanged this
-// long belongs to a deploy that stopped, so it is taken over.
-export const DEPLOY_PARAM_LOCK_STALE_MS = 120_000;
-export const DEPLOY_PARAM_LOCK_WAIT_MS = 180_000;
+// A deploy that holds the lock finishes in seconds. A lock held longer
+// belongs to a deploy that stopped. It is never taken over automatically:
+// GitHub has no compare-and-delete, so two deploys taking over the same lock
+// could both write.
+export const DEPLOY_PARAM_LOCK_WAIT_MS = 120_000;
 export const DEPLOY_PARAM_LOCK_POLL_MS = 5_000;
 
 // GitHub stores secret names in upper case, so the name ignores the
@@ -84,6 +85,13 @@ export async function provisionDeployParamSecrets(
     secret: deployParamSecretName(parameter)
   }));
 
+  const accountHint = (): string => {
+    const env = dependencies.readProcessEnv();
+    return env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() ?
+        " The Copilot session token may not be allowed to write this repository's environment secrets and variables; pick the GitHub account to act as in the Create Environment dialog, then retry."
+      : "";
+  };
+
   const call = async (args: string[]): Promise<DeployCommandResult> => {
     const result = await dependencies.runGh(args);
     assertCurrent();
@@ -101,7 +109,7 @@ export async function provisionDeployParamSecrets(
     ]);
     if (result.code !== 0)
       throw new Error(
-        `Could not list the secrets on environment "${environment}": ${reason(result)}.`
+        `Could not list the secrets on environment "${environment}": ${reason(result)}. Retry the deploy.`
       );
     const present = new Set(
       result.stdout
@@ -119,18 +127,15 @@ export async function provisionDeployParamSecrets(
     if (result.code === 0) return result.stdout.trim();
     if (/HTTP 404/.test(result.stderr)) return null;
     throw new Error(
-      `Could not read ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(result)}.`
+      `Could not read ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(result)}. Retry the deploy.`
     );
   };
   const lockHolder = () => readLock(call);
 
-  // Resolves to our token once we hold the lock, or null when another deploy
+  // Resolves to true once we hold the lock, or false when another deploy
   // stored every missing parameter while we waited.
-  const acquire = async (): Promise<string | null> => {
-    const token = dependencies.id();
+  const acquire = async (token: string): Promise<boolean> => {
     let waited = 0;
-    let holder: string | null = null;
-    let heldFor = 0;
     let freeRetries = 3;
     let announced = false;
     for (;;) {
@@ -144,39 +149,21 @@ export async function provisionDeployParamSecrets(
         "-f",
         `value=${token}`
       ]);
-      if (created.code === 0) return token;
+      if (created.code === 0) return true;
       // A timed-out create may still have landed.
       const current = await lockHolder();
-      if (current === token) return token;
+      if (current === token) return true;
       if (current === null) {
         if (!/HTTP 409/.test(created.stderr) || --freeRetries <= 0)
           throw new Error(
-            `Could not create ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(created)}.`
+            `Could not create ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(created)}.${accountHint()}`
           );
         continue;
       }
-      if ((await missing()).length === 0) return null;
-      if (current === holder) heldFor += DEPLOY_PARAM_LOCK_POLL_MS;
-      else {
-        holder = current;
-        heldFor = 0;
-      }
-      if (heldFor >= DEPLOY_PARAM_LOCK_STALE_MS) {
-        log(
-          `⚠ ${DEPLOY_PARAM_LOCK_VARIABLE} on "${environment}" has not changed in ${DEPLOY_PARAM_LOCK_STALE_MS / 1000} seconds, so the deploy that set it stopped. Taking it over.`
-        );
-        const removed = await call(["api", "-X", "DELETE", lockPath]);
-        if (removed.code !== 0 && !/HTTP 404/.test(removed.stderr))
-          throw new Error(
-            `Could not remove the stale ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(removed)}.`
-          );
-        holder = null;
-        heldFor = 0;
-        continue;
-      }
+      if ((await missing()).length === 0) return false;
       if (waited >= DEPLOY_PARAM_LOCK_WAIT_MS)
         throw new Error(
-          `Another deploy to "${environment}" is still creating parameter secrets. Try again in a few minutes. If no other deploy is running, delete the ${DEPLOY_PARAM_LOCK_VARIABLE} variable on the environment.`
+          `Another deploy to "${environment}" has been creating parameter secrets for over ${DEPLOY_PARAM_LOCK_WAIT_MS / 60_000} minutes. If no other deploy to "${environment}" is running, delete the ${DEPLOY_PARAM_LOCK_VARIABLE} variable in the environment's settings, then retry.`
         );
       if (!announced) {
         log(
@@ -203,7 +190,7 @@ export async function provisionDeployParamSecrets(
       ]);
       if (removed.code !== 0)
         log(
-          `⚠ Could not remove ${DEPLOY_PARAM_LOCK_VARIABLE} on "${environment}": ${reason(removed)}. A later deploy takes it over after ${DEPLOY_PARAM_LOCK_STALE_MS / 1000} seconds.`
+          `⚠ Could not remove ${DEPLOY_PARAM_LOCK_VARIABLE} on "${environment}": ${reason(removed)}. Delete it in the environment's settings, or later deploys that add a parameter will wait for it.`
         );
     } catch (error) {
       log(
@@ -213,9 +200,11 @@ export async function provisionDeployParamSecrets(
   };
 
   if ((await missing()).length === 0) return null;
-  const token = await acquire();
-  if (token === null) return null;
+  // Created before the first attempt and released in `finally`, so a deploy
+  // cancelled right after GitHub created the lock still removes it.
+  const token = dependencies.id();
   try {
+    if (!(await acquire(token))) return null;
     const pending = await missing();
     if (pending.length === 0) return null;
     log(
@@ -228,7 +217,7 @@ export async function provisionDeployParamSecrets(
       // or raced another one never replaces a stored value.
       if ((await lockHolder()) !== token)
         throw new Error(
-          `Another deploy took over ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}" before ${secret} was created.`
+          `${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}" changed owner before ${secret} was created. Retry the deploy.`
         );
       if (!(await missing()).some((entry) => entry.secret === secret)) continue;
       const written = await dependencies.runGhWithStdin(
@@ -236,18 +225,12 @@ export async function provisionDeployParamSecrets(
         request.secretParams[parameter]
       );
       assertCurrent();
-      if (written.code !== 0) {
-        const env = dependencies.readProcessEnv();
-        const accountHint =
-          env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() ?
-            " The Copilot session token may not be allowed to write this repository's environment secrets; pick the GitHub account to act as in the Create Environment dialog, then retry."
-          : "";
+      if (written.code !== 0)
         return (
           `Could not create ${secret} on environment "${environment}": ${reason(written)}. ` +
           `The deploy would fail for a missing required parameter (${parameter}), so it was not started.` +
-          accountHint
+          accountHint()
         );
-      }
     }
     const absent = await missing();
     if (absent.length > 0)

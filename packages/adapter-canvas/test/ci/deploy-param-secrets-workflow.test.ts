@@ -43,6 +43,7 @@ interface Step {
   readonly run?: string;
   readonly env?: Record<string, string>;
   readonly with?: Record<string, string>;
+  readonly "continue-on-error"?: boolean;
 }
 
 function yamlFiles(directory: string): string[] {
@@ -109,6 +110,9 @@ describe("reading the whole secrets context", () => {
       expect(holders.map((step) => step.name)).toEqual([COLLECT_STEP]);
       const collect = holders[0];
       expect(collect.uses).toBeUndefined();
+      // A secrets context too large to start the step must not block deploys
+      // that don't use parameter secrets.
+      expect(collect["continue-on-error"]).toBe(true);
       expect(collect.env).toEqual({ RADIUS_SECRETS: "${{ toJSON(secrets) }}" });
       expect(collect.run).not.toMatch(/\b(rad|bicep|node|npx|curl|gh)\b/);
       // The file it writes is consumed, and deleted, by the very next step.
@@ -177,7 +181,7 @@ describe("run-rad-commands with parameter secrets", () => {
   ) as { runs: { steps: Step[] } };
   const step = action.runs.steps.find((s) => s.name === "Run rad commands");
 
-  function deploy(radCommands: string) {
+  function deploy(radCommands: string, collected = true) {
     const root = temporaryDirectory();
     const bin = path.join(root, "bin");
     mkdirSync(bin);
@@ -207,7 +211,7 @@ describe("run-rad-commands with parameter secrets", () => {
       "app-file": "models/app.bicep",
       "rad-commands": radCommands,
       "deploy-params": '{"postgresPassword":"legacy-pw"}',
-      "param-secrets-file": secretsFile,
+      "param-secrets-file": collected ? secretsFile : "",
       "registry-username": "octocat",
       "registry-password": "ghs_token"
     };
@@ -268,4 +272,15 @@ describe("run-rad-commands with parameter secrets", () => {
       expect(result.stdout).toContain("::add-mask::s3cret-mongo");
     }
   );
+
+  it("warns and deploys with stored values when the secrets were not collected", () => {
+    const { result, args } = deploy("", false);
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain(
+      "::warning::The RADIUS_PARAM_* secrets were not collected"
+    );
+    expect(args).toContain("postgresPassword=legacy-pw");
+    expect(args.join("\n")).not.toContain("mongoDbPassword=");
+  });
 });

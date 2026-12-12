@@ -6,7 +6,7 @@ import type { DeployCommandResult } from "../../src/deployment-dispatch.js";
 // - names are stored upper case and compared without case;
 // - a secret or variable name has only letters, digits, and underscores, does
 //   not start with a digit or GITHUB_, else 422;
-// - an environment holds at most 100 secrets, else 422;
+// - an environment holds at most 100 secrets and 100 variables, else 422;
 // - creating a variable that exists is 409; reading or deleting a missing one
 //   is 404;
 // - listing secrets returns at most `per_page` names, 30 when it is omitted.
@@ -16,6 +16,7 @@ const ENVIRONMENT_PATH =
   /^\/repos\/[^/]+\/[^/]+\/environments\/[^/]+\/(secrets|variables)(?:\/([^/?]+))?(?:\?(.*))?$/;
 const VALID_NAME = /^(?!GITHUB_)[A-Z_][A-Z0-9_]*$/;
 const MAX_ENVIRONMENT_SECRETS = 100;
+const MAX_ENVIRONMENT_VARIABLES = 100;
 
 const ok = (stdout = ""): DeployCommandResult => ({
   code: 0,
@@ -95,6 +96,8 @@ export function createGitHubEnvironmentFake(
       if (!VALID_NAME.test(created)) return failure("Invalid name", 422);
       if (variables.has(created))
         return failure("Already exists - Variable already exists", 409);
+      if (variables.size >= MAX_ENVIRONMENT_VARIABLES)
+        return failure("Variable limit reached", 422);
       variables.set(created, field(args, "value") ?? "");
       return ok();
     }

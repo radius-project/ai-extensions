@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   DEPLOY_PARAM_LOCK_POLL_MS,
-  DEPLOY_PARAM_LOCK_STALE_MS,
   DEPLOY_PARAM_LOCK_WAIT_MS,
   deployParamSecretName,
   findDeployParamSecretCollision,
@@ -170,57 +169,55 @@ describe("provisioning deploy parameter secrets", () => {
     expect(github.variables.size).toBe(0);
   });
 
-  it("continues when another deploy removed the stale lock first", async () => {
-    const github = createGitHubEnvironmentFake({
-      variables: { [LOCK]: "token-dead" },
-      intercept: (args) => {
-        if (args[2] !== "DELETE" || github.variables.get(LOCK) !== "token-dead")
-          return undefined;
-        github.variables.delete(LOCK);
-        return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
-      }
-    });
-    const { provision } = setup(github);
-
-    expect(await provision({ dbPassword: "generated" })).toBeNull();
-    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("generated");
-  });
-
-  it("takes over a lock left by a deploy that stopped before storing", async () => {
+  it("never takes over a lock left by a deploy that stopped", async () => {
+    // GitHub can't delete a variable only if it still has a given value, so
+    // two deploys taking over the same lock could both write.
     const github = createGitHubEnvironmentFake({
       variables: { [LOCK]: "token-dead" }
-    });
-    const { provision, sleeps, logs } = setup(github);
-
-    expect(await provision({ dbPassword: "generated" })).toBeNull();
-    expect(sleeps).toHaveLength(
-      DEPLOY_PARAM_LOCK_STALE_MS / DEPLOY_PARAM_LOCK_POLL_MS
-    );
-    expect(logs.some((line) => line.includes("Taking it over"))).toBe(true);
-    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("generated");
-    expect(github.variables.size).toBe(0);
-  });
-
-  it("gives up with guidance when another deploy keeps the lock busy", async () => {
-    let refreshes = 0;
-    const github = createGitHubEnvironmentFake({
-      variables: { [LOCK]: "busy-0" },
-      intercept: (args) => {
-        if (args[0] === "api" && args[1].endsWith(`/variables/${LOCK}`))
-          github.variables.set(LOCK, `busy-${++refreshes}`);
-        return undefined;
-      }
     });
     const { provision, sleeps } = setup(github);
 
     await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
-      'Another deploy to "dev" is still creating parameter secrets. Try again in a few minutes.'
+      'Another deploy to "dev" has been creating parameter secrets for over 2 minutes. If no other deploy to "dev" is running, delete the RADIUS_PARAM_LOCK variable in the environment\'s settings, then retry.'
     );
     expect(sleeps).toHaveLength(
       DEPLOY_PARAM_LOCK_WAIT_MS / DEPLOY_PARAM_LOCK_POLL_MS
     );
+    expect(github.calls.some((args) => args[2] === "DELETE")).toBe(false);
+    expect(github.variables.get(LOCK)).toBe("token-dead");
     expect(secretWrites(github)).toEqual([]);
   });
+
+  it.each([
+    ["after GitHub confirmed the lock", false],
+    ["after a timed-out create that landed", true]
+  ])(
+    "removes the lock when the deploy is cancelled %s",
+    async (_label, timedOut) => {
+      let cancelled = false;
+      const github = createGitHubEnvironmentFake({
+        intercept: async (args) => {
+          if (args[2] !== "POST" || cancelled) return undefined;
+          cancelled = true;
+          await github.runGh(args);
+          return timedOut ?
+              { code: 1, stdout: "", stderr: "", timedOut: true }
+            : { code: 0, stdout: "", stderr: "" };
+        }
+      });
+      const { provision } = setup(github, {
+        assertCurrent: () => {
+          if (cancelled) throw new Error("cancelled");
+        }
+      });
+
+      await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+        "cancelled"
+      );
+      expect(github.variables.size).toBe(0);
+      expect(secretWrites(github)).toEqual([]);
+    }
+  );
 
   it("holds the lock when a timed-out create landed", async () => {
     let timedOut = false;
@@ -265,22 +262,7 @@ describe("provisioning deploy parameter secrets", () => {
     const { provision } = setup(github);
 
     await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
-      'Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500).'
-    );
-  });
-
-  it("stops when a stale lock can't be removed", async () => {
-    const github = createGitHubEnvironmentFake({
-      variables: { [LOCK]: "token-dead" },
-      intercept: (args) =>
-        args[2] === "DELETE" ?
-          { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" }
-        : undefined
-    });
-    const { provision } = setup(github);
-
-    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
-      'Could not remove the stale RADIUS_PARAM_LOCK on environment "dev": gh: Forbidden (HTTP 403).'
+      'Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500). Retry the deploy.'
     );
   });
 
@@ -297,7 +279,7 @@ describe("provisioning deploy parameter secrets", () => {
     const { provision } = setup(github);
 
     await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
-      'Another deploy took over RADIUS_PARAM_LOCK on environment "dev" before RADIUS_PARAM_DBPASSWORD was created.'
+      'RADIUS_PARAM_LOCK on environment "dev" changed owner before RADIUS_PARAM_DBPASSWORD was created. Retry the deploy.'
     );
     expect(secretWrites(github)).toEqual([]);
     // The lock belongs to the other deploy now, so it stays.
@@ -378,7 +360,7 @@ describe("provisioning deploy parameter secrets", () => {
 
     expect(await provision({ dbPassword: "generated" })).toBeNull();
     expect(logs).toContain(
-      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": gh: Forbidden (HTTP 403). A later deploy takes it over after 120 seconds.'
+      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": gh: Forbidden (HTTP 403). Delete it in the environment\'s settings, or later deploys that add a parameter will wait for it.'
     );
   });
 
@@ -413,7 +395,7 @@ describe("provisioning deploy parameter secrets", () => {
 
     expect(await provision({ dbPassword: "generated" })).toBeNull();
     expect(logs).toContain(
-      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500).'
+      '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500). Retry the deploy.'
     );
   });
 });

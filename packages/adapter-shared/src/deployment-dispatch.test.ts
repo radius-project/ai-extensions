@@ -1632,7 +1632,7 @@ describe("deploy dispatch rad commands and secrets", () => {
       dispatched: false
     });
     expect(state.deployError).toContain(
-      'Could not list the secrets on environment "production": gh: Server Error (HTTP 502).'
+      'Could not list the secrets on environment "production": gh: Server Error (HTTP 502). Retry the deploy.'
     );
     expect(github.calls.some((args) => args[0] === "secret")).toBe(false);
     expect(github.calls.some((args) => args[0] === "workflow")).toBe(false);

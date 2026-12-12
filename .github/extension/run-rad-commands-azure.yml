@@ -405,9 +405,12 @@ jobs:
       # bicep.
       # jq keeps only the RADIUS_PARAM_* secrets that deploy creates for the
       # app's @secure() parameters and writes them to a file that "Run rad
-      # commands" reads and deletes.
+      # commands" reads and deletes. It may fail to start when the secrets
+      # together exceed the runner's 128 KiB limit for one environment value;
+      # the deploy then runs without them and warns.
       - name: Collect application parameter secrets
         id: param-secrets
+        continue-on-error: true
         env:
           RADIUS_SECRETS: ${{ toJSON(secrets) }}
         run: |
