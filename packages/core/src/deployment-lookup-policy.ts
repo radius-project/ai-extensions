@@ -42,6 +42,13 @@ export interface DeploymentRow {
     deploymentIds: string[];
     confirmation: string;
     canMarkCleanupComplete: boolean;
+    /** Newer runs that changed nothing; cleanup of this row marks them too. */
+    preflightRuns?: Array<{
+      runId: number;
+      runAttempt: number;
+      revision: string;
+      deploymentIds: string[];
+    }>;
   };
 }
 

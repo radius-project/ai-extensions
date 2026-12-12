@@ -356,9 +356,37 @@ async function readEnvironmentDeployment(
         },
         record
       );
-    // Nothing older is deployed, so the failed run is all there is to show.
+    // Nothing older is deployed, so the failed run is shown as it was before
+    // runs were skipped, with its own cleanup evidence.
     const own = await decide(stopped.record);
-    return finish(own === "skip" ? null : own, stopped.record);
+    if (own === "skip" || !own) return finish(null, stopped.record);
+    const recovery =
+      stopped.record.runId === undefined ?
+        undefined
+      : stoppedRecoveries.get(stopped.record.runId);
+    return finish(
+      recovery ? withRecovery(own, { ...recovery }) : own,
+      stopped.record
+    );
+  };
+  type Recovery = NonNullable<DeploymentRow["recovery"]>;
+  const stoppedRecoveries = new Map<number, Recovery>();
+  const withRecovery = (
+    deployment: DeploymentRow,
+    recovery: Recovery
+  ): DeploymentRow => {
+    recovery.confirmation = cleanupConfirmation(
+      repo,
+      environment,
+      recovery.runId,
+      recovery.runAttempt,
+      deployment.app
+    );
+    recovery.canMarkCleanupComplete &&=
+      deployment.identity?.state !== "unavailable" ||
+      deployment.identity.readFailed !== true;
+    deployment.recovery = recovery;
+    return deployment;
   };
   const resolved = new Map<string, Promise<DeploymentRecord>>();
   const readRecord = (id: string): Promise<DeploymentRecord> => {
@@ -464,7 +492,6 @@ async function readEnvironmentDeployment(
   for (const record of records) {
     const runId = deploymentRunId(repo, record.runUrl);
     if (runId && skipped.has(runId)) continue;
-    if (await skipStopped(record)) continue;
     const group =
       runId ?
         records.filter(
@@ -488,7 +515,7 @@ async function readEnvironmentDeployment(
         "The workflow run changed while resolving deployment history. Refresh and retry."
       );
     const attempt = record.runAttempt;
-    const recovery =
+    const recovery: Recovery | undefined =
       (
         runId !== null &&
         attempt !== undefined &&
@@ -517,20 +544,27 @@ async function readEnvironmentDeployment(
       skipped.add(recovery.runId);
       continue;
     }
+    // Checked after cleanup markers, so a run already marked stays hidden.
+    if (await skipStopped(record)) {
+      if (runId) skipped.add(runId);
+      if (recovery) stoppedRecoveries.set(recovery.runId, recovery);
+      continue;
+    }
     const deployment = await decide(record);
     if (deployment === "skip") continue;
     if (deployment && recovery) {
-      recovery.confirmation = cleanupConfirmation(
-        repo,
-        environment,
-        recovery.runId,
-        recovery.runAttempt,
-        deployment.app
-      );
-      recovery.canMarkCleanupComplete &&=
-        deployment.identity?.state !== "unavailable" ||
-        deployment.identity.readFailed !== true;
-      deployment.recovery = recovery;
+      withRecovery(deployment, recovery);
+      // Cleanup of this row also marks the runs above it that changed
+      // nothing, so none of them becomes the current row afterwards.
+      if (stoppedRecoveries.size)
+        recovery.preflightRuns = [...stoppedRecoveries.values()].map(
+          ({ runId: id, runAttempt, revision, deploymentIds }) => ({
+            runId: id,
+            runAttempt,
+            revision,
+            deploymentIds
+          })
+        );
     }
     return settle(deployment, record);
   }

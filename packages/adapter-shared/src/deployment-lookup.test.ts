@@ -1594,8 +1594,70 @@ describe("runs that failed before changing anything", () => {
         expect(result?.preflightFailure).toBeUndefined();
         expect(result?.deleteAnchor).toBeUndefined();
       }
+      // Cleanup details need the run's recovery evidence, as before.
+      expect(resolved?.recovery).toMatchObject({
+        runId: 50,
+        runAttempt: 1,
+        deploymentIds: ["10"],
+        canMarkCleanupComplete: true,
+        confirmation: "radius-app/dev"
+      });
     }
   );
+
+  it("clears a lone failed run once its own cleanup is marked", async () => {
+    const records = { "10": stopped(50), "9": stopped(50) };
+    const h = resolver(["10", "9"], records);
+    const recovery = (await h.resolve())?.recovery;
+    if (!recovery) throw new Error("Missing recovery");
+    expect(recovery.deploymentIds).toEqual(["10", "9"]);
+    for (const id of ["10", "9"] as const) {
+      records[id].state = "inactive";
+      records[id].description = cleanupMarker(recovery);
+    }
+    expect(await h.resolve()).toBeNull();
+    expect(await h.list()).toEqual({ deployment: null, incomplete: false });
+  });
+
+  it("keeps a failed run hidden when an earlier build marked its cleanup", async () => {
+    const records = { "10": stopped(50), "8": healthy };
+    const marked = resolver(["10"], { "10": stopped(50) });
+    const recovery = (await marked.resolve())?.recovery;
+    if (!recovery) throw new Error("Missing recovery");
+    records["10"].state = "inactive";
+    records["10"].description = cleanupMarker(recovery);
+    const h = resolver(["10", "8"], records);
+    for (const result of [(await h.list()).deployment, await h.resolve()]) {
+      expect(result).toMatchObject({ deploymentId: "8", status: "success" });
+      expect(result?.preflightFailure).toBeUndefined();
+      expect(result?.deleteAnchor).toBeUndefined();
+    }
+  });
+
+  it("lets cleanup of the restored row also mark the runs above it", async () => {
+    const records = {
+      "11": stopped(51, { runPath: DELETE_WORKFLOW }),
+      "10": stopped(50),
+      "9": stopped(50),
+      "8": run(40)
+    };
+    const h = resolver(["11", "10", "9", "8"], records);
+    const recovery = (await h.resolve())?.recovery;
+    if (!recovery?.preflightRuns) throw new Error("Missing preflight runs");
+    expect(recovery).toMatchObject({ runId: 40, deploymentIds: ["8"] });
+    expect(recovery.preflightRuns).toEqual([
+      expect.objectContaining({ runId: 51, deploymentIds: ["11"] }),
+      expect.objectContaining({ runId: 50, deploymentIds: ["10", "9"] })
+    ]);
+    for (const run of [recovery, ...recovery.preflightRuns])
+      for (const id of run.deploymentIds) {
+        const record = records[id as keyof typeof records];
+        record.state = "inactive";
+        record.description = cleanupMarker(run);
+      }
+    expect(await h.resolve()).toBeNull();
+    expect(await h.list()).toEqual({ deployment: null, incomplete: false });
+  });
 
   it("shows the failed run when the first history page holds nothing else", async () => {
     // Only a full page reports more history; fill it with one run's records.

@@ -283,6 +283,75 @@ describe("createDeploymentAbandonmentService", () => {
     expect(writes).toEqual(["3", "2", "2"]);
   });
 
+  it.each([false, true])(
+    "marks the runs above a restored row with their own markers (stopped run still shown: %s)",
+    async (stillShown) => {
+      const preflightRun = {
+        runId: 50,
+        runAttempt: 2,
+        revision: "b".repeat(64),
+        deploymentIds: ["10", "9"]
+      };
+      const recovery = {
+        runId: 42,
+        runAttempt: 1,
+        revision: "a".repeat(64),
+        deploymentIds: ["3"],
+        confirmation: "todolist/dev",
+        canMarkCleanupComplete: true,
+        preflightRuns: [preflightRun]
+      };
+      const current: DeploymentRow = {
+        ...row("failed"),
+        runUrl: `https://github.com/${PAYLOAD.repo}/actions/runs/42`,
+        recovery
+      };
+      const writes: string[][] = [];
+      let reads = 0;
+      const result = await abandon(
+        {
+          resolveEnvDeployment: async () =>
+            ++reads === 1 ? current
+            : stillShown ?
+              {
+                ...row("failed"),
+                runUrl: `https://github.com/${PAYLOAD.repo}/actions/runs/50`
+              }
+            : null,
+          ghOrThrow: async (args) => {
+            if (args.includes("POST")) writes.push(args);
+            return "";
+          }
+        },
+        {
+          ...PAYLOAD,
+          ...recovery,
+          deploymentId: current.deploymentId,
+          runUrl: current.runUrl
+        }
+      );
+      expect(result.status).toBe(stillShown ? 502 : 200);
+      expect(
+        writes.map((args) => [
+          args.find((arg) => arg.includes("/deployments/")),
+          args.find((arg) => arg.startsWith("description=")),
+          args.find((arg) => arg.startsWith("log_url="))
+        ])
+      ).toEqual([
+        [
+          `/repos/${PAYLOAD.repo}/deployments/3/statuses`,
+          `description=${cleanupMarker(recovery)}`,
+          `log_url=${current.runUrl}`
+        ],
+        ...["10", "9"].map((id) => [
+          `/repos/${PAYLOAD.repo}/deployments/${id}/statuses`,
+          `description=${cleanupMarker(preflightRun)}`,
+          `log_url=https://github.com/${PAYLOAD.repo}/actions/runs/50`
+        ])
+      ]);
+    }
+  );
+
   it.each([
     "still tracked",
     "pending rerun",
