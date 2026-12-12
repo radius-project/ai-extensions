@@ -1,6 +1,7 @@
 // Runs Copilot CLI on one case from `cases/` with the Radius plugin built
-// from this checkout. It sends the dataset prompt and checks that the agent
-// loads the `radius-app-model` skill and publishes `.radius/app.bicep`.
+// from this checkout. It asks for a model that is ready to deploy to Azure,
+// and checks that the agent runs the three modeling stage skills and that the
+// last one publishes `.radius/app.bicep` for Azure.
 //
 // The CLI runs with the settings that the GitHub Copilot app uses: the CLI
 // version that the app bundles, Autopilot, and all permissions allowed. See
@@ -39,13 +40,21 @@ import { summarizeSessionEvents } from "./session.mjs";
 const repoRoot = path.resolve(import.meta.dirname, "../..");
 
 /** The dataset prompt. The run sends it as is, and nothing more. */
-export const DATASET_PROMPT = "Model my app as a Radius application";
+export const DATASET_PROMPT =
+  "Model my app as a Radius application and make it ready to deploy to Azure";
+
+/** The provider that the prompt asks for. */
+export const PROVIDER = "azure";
 
 /** The variable that Copilot CLI reads its GitHub token from. */
 export const TOKEN_VARIABLE = "COPILOT_GITHUB_TOKEN";
 
-/** The plugin skill that models the app. A passing run must load it. */
-export const MODELING_SKILL = "radius-app-model";
+/** The plugin skills of the three modeling stages. A passing run loads each. */
+export const STAGE_SKILLS = [
+  "radius-app-model",
+  "radius-app-plan",
+  "radius-app-complete"
+];
 
 /**
  * The time from the start of the run to the end of the session, including
@@ -180,8 +189,9 @@ function appBicepHash(appBicep) {
  * @param session The summary of the session events, or `undefined` when the
  *   run found none.
  * @param appBicep The text of `.radius/app.bicep`, if it exists.
- * @param appOrigin The text of `.radius/app.origin.json`, if it exists. The
- *   skill writes it with the model's hash when it publishes the model.
+ * @param appOrigin The text of `.radius/app.origin.json`, if it exists. Each
+ *   stage skill writes it with the model's hash, its stage, and its provider
+ *   when it publishes the model, and only after the model passes its check.
  */
 export function outcomeFailure({ session, appBicep, appOrigin }) {
   if (session?.state.kind === "failed")
@@ -195,14 +205,20 @@ export function outcomeFailure({ session, appBicep, appOrigin }) {
   const origin = appOrigin === undefined ? undefined : parseJson(appOrigin);
 
   if (!isJsonObject(origin) || origin.appBicepHash !== appBicepHash(appBicep))
-    return `The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so the ${MODELING_SKILL} skill did not publish it.`;
+    return "The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so no modeling stage skill published it.";
 
   if (session === undefined)
-    return `The run found no session events, so it cannot tell whether the agent loaded the ${MODELING_SKILL} skill.`;
+    return "The run found no session events, so it cannot tell whether the agent loaded the modeling stage skills.";
+  const missing = STAGE_SKILLS.find(
+    (skill) => !session.skills.includes(`${PLUGIN_NAME}:${skill}`)
+  );
 
-  return session.skills.includes(`${PLUGIN_NAME}:${MODELING_SKILL}`) ?
+  if (missing !== undefined)
+    return `The agent did not load the ${missing} skill from the ${PLUGIN_NAME} plugin.`;
+
+  return origin.stage === "complete" && origin.provider === PROVIDER ?
       undefined
-    : `The agent wrote .radius/app.bicep without loading the ${MODELING_SKILL} skill from the ${PLUGIN_NAME} plugin.`;
+    : `.radius/app.origin.json records stage ${String(origin.stage ?? "none")} for ${String(origin.provider ?? "no provider")}, not complete for ${PROVIDER}.`;
 }
 
 /** The Copilot CLI arguments for the modeling session. */
