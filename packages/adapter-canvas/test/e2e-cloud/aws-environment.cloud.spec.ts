@@ -11,6 +11,17 @@
 //     policy simulator allows the deploy role in the main region only.
 //  3. Create the second environment, on the second cluster. The simulator
 //     now allows both regions.
+//     3a. Deploy a model whose one secret Kubernetes rejects to the second
+//         environment. The run fails on that key, the deployed graph shows
+//         the secret as failed, and nothing of the environment is in AWS or
+//         on its cluster.
+//     3b. Deploy the fixed model to it. It succeeds and its Secret is there.
+//         Then an ordinary delete, never a forced one, removes the app,
+//         which Radius allows only because the successful redeploy cleared
+//         the failed deploy's pending recipe deployment
+//         (radius-project/radius#13841). Nothing of it is left.
+//     Each model is committed onto the fixture's default branch for its
+//     deploy, and the profile's baseline model is put back after it.
 //  4. Deploy the fixture's app to the main environment. Its client container
 //     is ready only after a TLS query to the first RDS database succeeded,
 //     and its app role and Pod Identity association are in place. A second
@@ -34,7 +45,7 @@
 //         and the object, and the canvas offers Retry Delete. The stage then
 //         empties the bucket.
 //     6b. Retry the delete, as an ordinary delete, with stage 6's checks.
-//  7. Delete the second environment, which was never deployed to. Its access
+//  7. Delete the second environment, whose app stage 3b deleted. Its access
 //     is gone, the main environment still verifies, and the simulator denies
 //     the second region.
 //  8. Delete the main environment.
@@ -46,14 +57,9 @@
 //
 // The journey profile (support/aws-journey-profile.ts) picks the baseline,
 // the recipe stage, or the recipe stage with the S3 case. The S3 case runs
-// only when dispatched by hand. The run never forces a delete: when stage 6a
-// or 6b fails, the later stages skip and the Cloud E2E cleanup workflow
-// removes what is left.
-//
-// The design's failed deploy is out until #1301: Radius can't delete an app
-// whose recipe failed once its control plane is restored, so the failed app
-// would block both environment deletes. The failed-deploy commits stay on
-// the fixture's baselines/aws branch for when the stage comes back.
+// only when dispatched by hand, and skips stages 3a and 3b. The run never
+// forces a delete: when a delete stage fails, the later stages skip and the
+// Cloud E2E cleanup workflow removes what is left.
 //
 // Only the harness host runs it for now. The spec deploys the fixture's
 // committed model; the Copilot app host's modeling stage comes later.
@@ -74,6 +80,7 @@ import {
 import {
   deleteOwnedNamespace,
   findAwsLeftovers,
+  readEnvironmentFootprint,
   readRdsFootprint,
   rdsLabels,
   rdsScopes,
@@ -88,6 +95,13 @@ import {
   judgeBlockedDeleteRun
 } from "./support/aws-bucket-case.js";
 import { createAwsCleanupPorts } from "./support/aws-cloud-cleanup-main.js";
+import {
+  commitDirectoryFrom,
+  deployedResourceStatus,
+  FAILED_DEPLOY_RESOURCE,
+  judgeFailedDeployRun,
+  syncCloneToCommit
+} from "./support/aws-failed-deploy.js";
 import {
   createKubectlCleanupKubernetes,
   runCommand,
@@ -112,6 +126,7 @@ import { createKubectlJourneyKubernetes } from "./support/aws-journey-ports.js";
 import type { AwsJourneyPorts } from "./support/aws-journey-support.js";
 import { readAwsRunVersions } from "./support/aws-node-groups.js";
 import {
+  awsRunsFailedDeploy,
   resolveAwsJourneyProfile,
   type AwsJourneyProfile
 } from "./support/aws-journey-profile.js";
@@ -151,6 +166,7 @@ import {
 } from "./support/aws-snapshot-check.js";
 import {
   AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
+  AWS_FAILED_DEPLOY_TIMEOUTS_MS,
   AWS_RECIPE_POD_WAIT_MS,
   AWS_S3_CASE_TIMEOUTS_MS,
   AWS_TEARDOWN_RUN_WAIT_MS,
@@ -212,6 +228,7 @@ import {
   workflowFallbackBranchPrefix
 } from "./support/create-environment-journey.js";
 import {
+  createTolerantProbe,
   describeDeployFailure,
   describeProblems,
   findDeployedApplicationProblems,
@@ -228,6 +245,7 @@ import {
   FIXTURE_APPLICATION_NAME,
   FIXTURE_AWS_LATE_WRITE_SECRET,
   FIXTURE_KUBERNETES_NAMESPACE,
+  FIXTURE_RADIUS_DIRECTORY,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
   isContinuousIntegration,
   isFixtureRepositoryProvisioned,
@@ -257,6 +275,11 @@ const PROFILE_NAMES = ["cloud-e2e-aws-main", "cloud-e2e-aws-second"] as const;
 const PROBE_IMAGE =
   "public.ecr.aws/docker/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
 const VERIFY_WORKFLOW = "radius-verify-credentials.yml";
+const FAILED_MODEL_MESSAGE = "Cloud E2E: deploy the failed-deploy model";
+const FIXED_MODEL_MESSAGE = "Cloud E2E: deploy the fixed failed-deploy model";
+const BASELINE_MODEL_MESSAGE = "Cloud E2E: restore the AWS baseline model";
+const FAILED_DEPLOY_SKIP =
+  "The S3 case skips the failed deploy, so its blocked delete fits in the job.";
 const BUTTON_TIMEOUT_MS = 5 * 60 * 1000;
 const POSTCONDITION_TIMEOUT_MS = 2 * 60 * 1000;
 const CHECK_POLL_MS = 15_000;
@@ -736,6 +759,127 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     return scope;
   }
 
+  // Commits another model onto the fixture's default branch, which the deploy
+  // workflow reads, and brings the clone the canvas reads it from to that
+  // commit.
+  async function useModelFrom(sourceSha: string, message: string) {
+    const { cloud } = requireRun();
+    const committed = await commitDirectoryFrom(ports.commands, {
+      repository: cloud.repository,
+      branch: cloud.defaultBranch,
+      sourceSha,
+      directory: FIXTURE_RADIUS_DIRECTORY,
+      message
+    });
+    await syncCloneToCommit(ports.commands, {
+      workspacePath: cloud.workspacePath,
+      branch: cloud.defaultBranch,
+      directory: FIXTURE_RADIUS_DIRECTORY,
+      committed
+    });
+  }
+
+  // Puts the profile's baseline model back, once, whether the stage passed or
+  // not, so a later stage never deploys the failed-deploy models.
+  function baselineModelRestore(): () => Promise<void> {
+    let restored = false;
+    return async () => {
+      if (restored) return;
+      await useModelFrom(
+        requireRun().cloud.baselineSha,
+        BASELINE_MODEL_MESSAGE
+      );
+      restored = true;
+    };
+  }
+
+  // The failed deploy's secret, as the deployed graph shows it.
+  async function expectFailedDeployStatus(
+    page: CloudCanvasSession["target"],
+    environment: string,
+    application: string,
+    status: "failed" | "success"
+  ): Promise<void> {
+    const { cloud } = requireRun();
+    const graphPath = `/api/deployed-graph?repo=${encodeURIComponent(cloud.repository)}&environment=${encodeURIComponent(environment)}&application=${encodeURIComponent(application)}`;
+    const probe = createTolerantProbe(async () =>
+      deployedResourceStatus(
+        await readCanvasJson(page, graphPath),
+        FAILED_DEPLOY_RESOURCE
+      )
+    );
+    try {
+      await expect
+        .poll(probe.read, { timeout: 2 * MINUTE_MS, intervals: [5_000] })
+        .toBe(status);
+    } catch (error) {
+      throw probe.explain(error);
+    }
+  }
+
+  // A workflow run's conclusion and log, once GitHub reports it completed.
+  async function readFinishedRun(runId: string) {
+    const { cloud } = requireRun();
+    const view = async () =>
+      (await runGhJson(
+        ports.commands,
+        [
+          "run",
+          "view",
+          runId,
+          "--repo",
+          cloud.repository,
+          "--json",
+          "status,conclusion"
+        ],
+        `gh run view ${runId}`
+      )) as { conclusion?: string };
+    await expect
+      .poll(async () => readWorkflowRunStatus(await view()), {
+        timeout: 2 * MINUTE_MS,
+        intervals: [10_000]
+      })
+      .toBe("completed");
+    const log = expectSuccess(
+      await ports.commands.runGh([
+        "run",
+        "view",
+        runId,
+        "--repo",
+        cloud.repository,
+        "--log"
+      ]),
+      `gh run view ${runId} --log`
+    ).stdout;
+    return { conclusion: (await view()).conclusion ?? "", log };
+  }
+
+  // Nothing of the environment in AWS or on its cluster: what the cleanup
+  // reads before it removes an environment whose app delete failed, and the
+  // app's Secrets in every namespace, which nothing labels with the
+  // environment.
+  async function expectNothingOf(
+    environment: string,
+    cluster: AwsCleanupCluster,
+    heading: string
+  ): Promise<void> {
+    const { cloud, config } = requireRun();
+    const left = [
+      ...(await readEnvironmentFootprint(
+        config.cleanup,
+        awsPorts,
+        cloud.repositoryId,
+        environment
+      )),
+      ...(await settle(
+        async () =>
+          (await readAppSecrets(cluster)).map((name) => `Secret ${name}`),
+        2 * MINUTE_MS
+      ))
+    ];
+    expect(left, describeProblems(heading, left)).toEqual([]);
+  }
+
   async function readWorkloads(cluster: AwsCleanupCluster) {
     const payload = (await kubernetes.listWorkloads(cluster)) as {
       items?: Array<{ metadata?: { namespace?: string } }>;
@@ -889,6 +1033,183 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     );
     await expectFootprint();
     await expectRegionScope(testInfo);
+  });
+
+  test("shows a deploy that Kubernetes rejects as failed, and it creates nothing in AWS or on the cluster", async ({
+    cloudCanvas
+  }, testInfo) => {
+    test.skip(!awsRunsFailedDeploy(profile), FAILED_DEPLOY_SKIP);
+    testInfo.setTimeout(AWS_FAILED_DEPLOY_TIMEOUTS_MS.failedDeploy);
+    const { cloud, config } = requireRun();
+    const environment = cloud.environmentNames[1];
+    const observer = workflowObserver(cloud.repository);
+    const stageRunIds = new Set<string>();
+    const restore = baselineModelRestore();
+    await useModelFrom(
+      cloudRun.fixture.awsFailedDeploySha,
+      FAILED_MODEL_MESSAGE
+    );
+    const canvas = await openCanvas(
+      cloudCanvas,
+      "aws-failed-deploy",
+      "deploying"
+    );
+    await withCanvas(
+      canvas,
+      async ({ target: page }) => {
+        await canvas.goto("deploying");
+        const application = await readApplication(page);
+        const finished = await deployThroughCanvas(page, {
+          repository: cloud.repository,
+          application,
+          environment,
+          branch: cloud.defaultBranch,
+          selectBranch: false,
+          runs,
+          stageRunIds,
+          observer,
+          timeoutMs: AWS_FAILED_DEPLOY_TIMEOUTS_MS.failedDeploy - 3 * MINUTE_MS
+        });
+        expect(
+          finished.succeeded,
+          "The failed-deploy model deployed, but Kubernetes should reject its secret's key."
+        ).toBe(false);
+        const [runId] = stageRunIds;
+        if (runId === undefined)
+          throw new Error(
+            `The failed deploy reported no workflow run: ${describeDeployFailure(finished, finished.logs)}`
+          );
+        const failed = judgeFailedDeployRun({
+          runId,
+          ...(await readFinishedRun(runId))
+        });
+        expect(
+          failed,
+          describeProblems(
+            "The deploy didn't fail on the rejected key:",
+            failed
+          )
+        ).toEqual([]);
+        await expectFailedDeployStatus(
+          page,
+          environment,
+          application,
+          "failed"
+        );
+        await restore();
+      },
+      [
+        { label: "restore the AWS baseline model", run: restore },
+        {
+          label: "attach failed-deploy workflow observations",
+          run: () =>
+            testInfo.attach("failed-deploy-workflow-observations.json", {
+              body: observer.serialize(),
+              contentType: "application/json"
+            })
+        }
+      ]
+    );
+    await expectNothingOf(
+      environment,
+      config.cleanup.clusters[1],
+      "The failed deploy created:"
+    );
+  });
+
+  test("redeploys the fixed app without new credentials, and an ordinary delete then leaves nothing of it", async ({
+    cloudCanvas
+  }, testInfo) => {
+    test.skip(!awsRunsFailedDeploy(profile), FAILED_DEPLOY_SKIP);
+    testInfo.setTimeout(AWS_FAILED_DEPLOY_TIMEOUTS_MS.fixedRedeployAndDelete);
+    const { cloud, config } = requireRun();
+    const environment = cloud.environmentNames[1];
+    const second = config.cleanup.clusters[1];
+    const observer = workflowObserver(cloud.repository);
+    const stageRunIds = new Set<string>();
+    const restore = baselineModelRestore();
+    await useModelFrom(cloudRun.fixture.awsFixedDeploySha, FIXED_MODEL_MESSAGE);
+    const canvas = await openCanvas(
+      cloudCanvas,
+      "aws-fixed-deploy",
+      "deploying"
+    );
+    await withCanvas(
+      canvas,
+      async ({ target: page }) => {
+        await canvas.goto("deploying");
+        const application = await readApplication(page);
+        const finished = await deployThroughCanvas(page, {
+          repository: cloud.repository,
+          application,
+          environment,
+          branch: cloud.defaultBranch,
+          selectBranch: false,
+          runs,
+          stageRunIds,
+          observer,
+          timeoutMs: 7 * MINUTE_MS
+        });
+        expect(
+          finished.succeeded,
+          describeDeployFailure(finished, finished.logs)
+        ).toBe(true);
+        await waitForDeploymentListed(page, {
+          repository: cloud.repository,
+          application,
+          environment,
+          timeoutMs: 2 * MINUTE_MS
+        });
+        await expectFailedDeployStatus(
+          page,
+          environment,
+          application,
+          "success"
+        );
+        // The delete below proves the Secret goes, so first prove the read
+        // finds it, and nothing else, on the second cluster.
+        const expectedSecrets = [
+          `${FIXTURE_KUBERNETES_NAMESPACE}/${FAILED_DEPLOY_RESOURCE}`
+        ];
+        let secrets: string[] = [];
+        await settle(async () => {
+          secrets = await readAppSecrets(second);
+          return secrets.join() === expectedSecrets.join() ? [] : ["waiting"];
+        }, 2 * MINUTE_MS);
+        expect(
+          secrets,
+          `The fixed deploy's Secrets on cluster ${second.name} are wrong.`
+        ).toEqual(expectedSecrets);
+
+        await restore();
+        // The Deployments page lists the redeploy afresh.
+        await canvas.goto("deploying");
+        // An ordinary delete. Radius refuses one while the failed deploy's
+        // pending recipe deployment is there, and the helper fails the stage
+        // if the canvas offers or sends force.
+        await deleteDeploymentThroughCanvas(page, {
+          commands: ports.commands,
+          repository: cloud.repository,
+          application: FIXTURE_APPLICATION_NAME,
+          environment,
+          runs,
+          buttonTimeoutMs: BUTTON_TIMEOUT_MS,
+          timeoutMs: 7 * MINUTE_MS
+        });
+      },
+      [
+        { label: "restore the AWS baseline model", run: restore },
+        {
+          label: "attach fixed-deploy workflow observations",
+          run: () =>
+            testInfo.attach("fixed-deploy-workflow-observations.json", {
+              body: observer.serialize(),
+              contentType: "application/json"
+            })
+        }
+      ]
+    );
+    await expectNothingOf(environment, second, "The ordinary delete left:");
   });
 
   test("deploys the app to the main environment, where its client reaches RDS and has its Pod Identity role", async ({

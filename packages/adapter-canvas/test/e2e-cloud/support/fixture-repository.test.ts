@@ -11,6 +11,8 @@ import {
   findUnprovisionedFixtureFields,
   FIXTURE_APPLICATION_NAME,
   FIXTURE_AWS_BASELINE_SHA,
+  FIXTURE_AWS_FAILED_DEPLOY_SHA,
+  FIXTURE_AWS_FIXED_DEPLOY_SHA,
   FIXTURE_AWS_RECIPES_BASELINE_SHA,
   FIXTURE_BASELINE_SHA,
   FIXTURE_KUBERNETES_NAMESPACE,
@@ -37,14 +39,16 @@ import {
 } from "./fixture-repository.js";
 
 describe("pinned baseline constants", () => {
-  it("pins three different 40-character commits", () => {
+  it("pins five different 40-character commits", () => {
     const pins = [
       FIXTURE_BASELINE_SHA,
       FIXTURE_AWS_BASELINE_SHA,
-      FIXTURE_AWS_RECIPES_BASELINE_SHA
+      FIXTURE_AWS_RECIPES_BASELINE_SHA,
+      FIXTURE_AWS_FAILED_DEPLOY_SHA,
+      FIXTURE_AWS_FIXED_DEPLOY_SHA
     ];
     for (const sha of pins) expect(sha).toMatch(/^[0-9a-f]{40}$/);
-    expect(new Set(pins).size).toBe(3);
+    expect(new Set(pins).size).toBe(5);
   });
 
   it("selects the pinned commits in the shared repository by default", () => {
@@ -52,6 +56,8 @@ describe("pinned baseline constants", () => {
       repository: FIXTURE_REPOSITORY,
       baselineSha: FIXTURE_BASELINE_SHA,
       awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
+      awsFailedDeploySha: FIXTURE_AWS_FAILED_DEPLOY_SHA,
+      awsFixedDeploySha: FIXTURE_AWS_FIXED_DEPLOY_SHA,
       overridden: false
     });
   });
@@ -389,6 +395,8 @@ describe("selectAwsBaselineSha", () => {
     repository: "octo-cat/copy",
     baselineSha: "a".repeat(40),
     awsBaselineSha: "b".repeat(40),
+    awsFailedDeploySha: "d".repeat(40),
+    awsFixedDeploySha: "e".repeat(40),
     overridden: true
   };
 
@@ -471,6 +479,8 @@ describe("otherFixtureBaselines", () => {
       repository: "octo-cat/copy",
       baselineSha: "a".repeat(40),
       awsBaselineSha: "b".repeat(40),
+      awsFailedDeploySha: "d".repeat(40),
+      awsFixedDeploySha: "e".repeat(40),
       overridden: true
     };
     expect(otherFixtureBaselines(copy, "B".repeat(40), RECIPES)).toEqual([
@@ -483,7 +493,9 @@ describe("resolveFixtureSelection", () => {
   const OVERRIDE = {
     RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY: "octo-cat/my.fixture_copy",
     RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA: "A".repeat(40),
-    RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "b".repeat(40)
+    RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "b".repeat(40),
+    RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "d".repeat(40),
+    RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA: "E".repeat(40)
   };
 
   it("uses the pinned fixture when no override is set", () => {
@@ -504,7 +516,7 @@ describe("resolveFixtureSelection", () => {
     ).toBe(PINNED_FIXTURE);
   });
 
-  it("selects a developer's copy when all three are set", () => {
+  it("selects a developer's copy when all five are set", () => {
     expect(
       resolveFixtureSelection({
         ...OVERRIDE,
@@ -514,6 +526,8 @@ describe("resolveFixtureSelection", () => {
       repository: "octo-cat/my.fixture_copy",
       baselineSha: "a".repeat(40),
       awsBaselineSha: "b".repeat(40),
+      awsFailedDeploySha: "d".repeat(40),
+      awsFixedDeploySha: "e".repeat(40),
       overridden: true
     });
   });
@@ -582,13 +596,23 @@ describe("resolveFixtureSelection", () => {
     );
   });
 
-  it("refuses the same commit for the two baselines", () => {
-    expect(() =>
-      resolveFixtureSelection({
-        ...OVERRIDE,
-        RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "A".repeat(40)
-      })
-    ).toThrow("must name two different commits");
+  it.each([
+    [
+      "the two baselines",
+      { RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "A".repeat(40) }
+    ],
+    [
+      "the AWS baseline and the failed deploy",
+      { RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "B".repeat(40) }
+    ],
+    [
+      "the failed deploy and its fix",
+      { RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA: "d".repeat(40) }
+    ]
+  ])("refuses the same commit for %s", (_label, patch) => {
+    expect(() => resolveFixtureSelection({ ...OVERRIDE, ...patch })).toThrow(
+      "must name four different commits"
+    );
   });
 });
 

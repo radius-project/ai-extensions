@@ -11,6 +11,19 @@ import type { AwsJourneyProfile } from "./aws-journey-profile.js";
 
 const MINUTE_MS = 60_000;
 
+/**
+ * The failed-deploy stages, on the second environment after it is created.
+ * A deploy or delete workflow takes about 5 minutes to start its control
+ * plane and save its state; the secret itself takes seconds.
+ */
+export const AWS_FAILED_DEPLOY_TIMEOUTS_MS = {
+  // One deploy that fails, two model swaps, and reads of AWS and the cluster.
+  failedDeploy: 10 * MINUTE_MS,
+  // The fixed redeploy, two model swaps, an ordinary delete, and the reads
+  // that show it removed the Secret and left nothing in AWS.
+  fixedRedeployAndDelete: 18 * MINUTE_MS
+} as const;
+
 /** The baseline's stages, in the order they run. */
 export const AWS_STAGE_TIMEOUTS_MS = {
   // 1.7 to 2.0 minutes with no version update. Holds the whole node group
@@ -20,12 +33,13 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   // 1.9 to 2.0 minutes each.
   createMainEnvironment: 6 * MINUTE_MS,
   createSecondEnvironment: 6 * MINUTE_MS,
+  ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
   // 12.6 minutes with one database, most of it the RDS create. The second
   // database is a second RDS create after the client.
   deploy: 45 * MINUTE_MS,
-  // 0.9 minutes for two databases, four probes. Each probe may take 2
-  // minutes to start and run; they run at the same time.
-  connectionCheck: 8 * MINUTE_MS,
+  // 0.9 to 1.0 minutes for two databases, four probes. Each probe may take
+  // 2 minutes to start and run; they run at the same time.
+  connectionCheck: 6 * MINUTE_MS,
   // 12.2 minutes with one database: the app delete, the RDS deletes it waits
   // on, then the snapshot deletes.
   deleteApplication: 28 * MINUTE_MS,
@@ -48,6 +62,7 @@ export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
   preflight: AWS_STAGE_TIMEOUTS_MS.preflight,
   createMainEnvironment: AWS_STAGE_TIMEOUTS_MS.createMainEnvironment,
   createSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment,
+  ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
   // 28.5 to 28.9 minutes with the two databases, which stay the longest
   // chain: database, client, second database. The new services deploy beside
   // it, the slowest being SQL Server and OpenSearch at 21 minutes, then the
@@ -66,7 +81,11 @@ export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
   tokenRefresh: AWS_STAGE_TIMEOUTS_MS.tokenRefresh
 } as const;
 
-/** The S3 case's stages, in the order they run. */
+/**
+ * The S3 case's stages, in the order they run. It skips the failed-deploy
+ * stages: it runs only when dispatched by hand, and its blocked delete leaves
+ * no room for them in the job.
+ */
 export const AWS_S3_CASE_TIMEOUTS_MS = {
   preflight: AWS_RECIPE_STAGE_TIMEOUTS_MS.preflight,
   createMainEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.createMainEnvironment,
