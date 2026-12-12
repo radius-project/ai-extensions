@@ -1399,7 +1399,8 @@ describe("deploy dispatch rad commands and secrets", () => {
     });
     expect(state.deployErrorKind).toBe("model-preflight-failed");
     expect(state.deployError).toContain("secret unavailable");
-    expect(github.variables.size).toBe(0);
+    // The write may have been sent, so the lock stays.
+    expect(github.variables.get("RADIUS_PARAM_LOCK")).toBe("execution");
   });
 
   it("computes the rad commands from the branch's app.bicep and records the app name", async () => {
@@ -1692,7 +1693,11 @@ describe("deploy dispatch rad commands and secrets", () => {
     const github = createGitHubEnvironmentFake({
       intercept: (args) =>
         args[0] === "secret" ?
-          { code: 1, stderr: "  forbidden  ", stdout: "" }
+          {
+            code: 1,
+            stderr: "  HTTP 403: forbidden (https://api.github.com/x)  ",
+            stdout: ""
+          }
         : undefined
     });
     const service = createDeployDispatchService(
@@ -1711,7 +1716,7 @@ describe("deploy dispatch rad commands and secrets", () => {
     });
     expect(state.deployStatus).toBe("failed");
     expect(state.deployError).toContain(
-      'Could not create RADIUS_PARAM_DBPASSWORD on environment "production": forbidden'
+      'Could not create RADIUS_PARAM_DBPASSWORD on environment "production": HTTP 403: forbidden (https://api.github.com/x).'
     );
     expect(state.deployError).toContain("so it was not started");
     expect(state.deployError).not.toContain("Copilot session token");
@@ -1788,9 +1793,9 @@ describe("deploy dispatch rad commands and secrets", () => {
       dispatched: false
     });
     expect(state.deployError).toContain(
-      'RADIUS_PARAM_DBPASSWORD was accepted but is not present on environment "production"'
+      'Creating RADIUS_PARAM_DBPASSWORD on environment "production" did not finish cleanly (GitHub accepted the write but does not list the secret yet)'
     );
-    expect(github.variables.size).toBe(0);
+    expect(github.variables.get("RADIUS_PARAM_LOCK")).toBe("execution");
   });
 });
 

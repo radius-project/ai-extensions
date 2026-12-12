@@ -67,6 +67,9 @@ export interface DeployParamSecretRequest {
   assertCurrent(): void;
 }
 
+// gh reports an HTTP error as "HTTP <status>: …" (cli/go-gh pkg/api/errors.go).
+const REJECTED = /\bHTTP 4\d\d\b/;
+
 const reason = (result: DeployCommandResult): string =>
   redactCredentials(result.stderr).trim() || "unknown error";
 
@@ -91,6 +94,15 @@ export async function provisionDeployParamSecrets(
         " The Copilot session token may not be allowed to write this repository's environment secrets and variables; pick the GitHub account to act as in the Create Environment dialog, then retry."
       : "";
   };
+
+  // Leaves the lock set: GitHub may still store the value, and another deploy
+  // must not store a different one meanwhile. GitHub ends any REST request
+  // after 10 seconds, so a minute later it has settled:
+  // https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
+  const uncertain = (secrets: string, cause: string): string =>
+    `Creating ${secrets} on environment "${environment}" did not finish cleanly (${cause}), so it may still be stored. ` +
+    `${DEPLOY_PARAM_LOCK_VARIABLE} stays set so no other deploy stores a different value. ` +
+    `Wait a minute, delete the ${DEPLOY_PARAM_LOCK_VARIABLE} variable in the environment's settings, then retry.`;
 
   const call = async (args: string[]): Promise<DeployCommandResult> => {
     const result = await dependencies.runGh(args);
@@ -203,10 +215,7 @@ export async function provisionDeployParamSecrets(
   // Created before the first attempt and released in `finally`, so a deploy
   // cancelled right after GitHub created the lock still removes it.
   const token = dependencies.id();
-  // Set when a write timed out: GitHub may still apply it, so the lock stays
-  // and no other deploy can write a different value meanwhile. GitHub ends any
-  // REST request after 10 seconds, so a minute later it has settled:
-  // https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
+  // Set when a write's outcome is unknown. See `uncertain`.
   let keepLock = false;
   try {
     if (!(await acquire(token))) return null;
@@ -225,16 +234,23 @@ export async function provisionDeployParamSecrets(
           `${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}" changed owner before ${secret} was created. Retry the deploy.`
         );
       if (!(await missing()).some((entry) => entry.secret === secret)) continue;
-      const written = await dependencies.runGhWithStdin(
-        ["secret", "set", secret, "--env", environment, "--repo", repo],
-        request.secretParams[parameter]
-      );
-      if (written.timedOut) {
+      let written: DeployCommandResult;
+      try {
+        written = await dependencies.runGhWithStdin(
+          ["secret", "set", secret, "--env", environment, "--repo", repo],
+          request.secretParams[parameter]
+        );
+      } catch (error) {
         keepLock = true;
-        return (
-          `Creating ${secret} on environment "${environment}" timed out, so it may still be stored. ` +
-          `${DEPLOY_PARAM_LOCK_VARIABLE} stays set so no other deploy stores a different value. ` +
-          `Wait a minute, delete the ${DEPLOY_PARAM_LOCK_VARIABLE} variable in the environment's settings, then retry.`
+        throw error;
+      }
+      // Only a 4xx answer proves GitHub refused the write. A timeout, a 5xx,
+      // or a dropped connection leaves it unknown, so the lock stays.
+      if (written.code !== 0 && !REJECTED.test(written.stderr)) {
+        keepLock = true;
+        return uncertain(
+          secret,
+          written.timedOut ? "timed out" : reason(written)
         );
       }
       assertCurrent();
@@ -246,13 +262,14 @@ export async function provisionDeployParamSecrets(
         );
     }
     const absent = await missing();
-    if (absent.length > 0)
-      return (
-        `${absent.map(({ secret }) => secret).join(", ")} was accepted but is not present on environment "${environment}". ` +
-        `The deploy would fail for a missing required parameter (${absent
-          .map(({ parameter }) => parameter)
-          .join(", ")}), so it was not started.`
+    if (absent.length > 0) {
+      // GitHub accepted these writes, so they may still appear.
+      keepLock = true;
+      return uncertain(
+        absent.map(({ secret }) => secret).join(", "),
+        "GitHub accepted the write but does not list the secret yet"
       );
+    }
     log(`✅ Parameter secrets are set on "${environment}".`);
     return null;
   } finally {

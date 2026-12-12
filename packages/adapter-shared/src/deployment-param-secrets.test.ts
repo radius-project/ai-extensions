@@ -315,7 +315,12 @@ describe("provisioning deploy parameter secrets", () => {
     const github = createGitHubEnvironmentFake({
       intercept: (args) =>
         fail && args[0] === "secret" ?
-          { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 500)" }
+          {
+            code: 1,
+            stdout: "",
+            stderr:
+              'failed to set secret "RADIUS_PARAM_DBPASSWORD": HTTP 422: Validation Failed (https://api.github.com/x)'
+          }
         : undefined
     });
     const { provision } = setup(github);
@@ -329,24 +334,86 @@ describe("provisioning deploy parameter secrets", () => {
     expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("second");
   });
 
-  it("keeps the lock when a secret write timed out, so a late write can't replace another deploy's value", async () => {
-    const github = createGitHubEnvironmentFake({
-      intercept: (args) =>
-        args[0] === "secret" ?
-          { code: 1, stdout: "", stderr: "", timedOut: true }
-        : undefined
-    });
-    const first = setup(github, { id: "token-a" });
-    const second = setup(github, { id: "token-b" });
+  it.each([
+    [
+      "a timeout",
+      { code: 1, stdout: "", stderr: "", timedOut: true },
+      "timed out"
+    ],
+    [
+      "a dropped connection",
+      {
+        code: 1,
+        stdout: "",
+        stderr:
+          'failed to set secret "RADIUS_PARAM_DBPASSWORD": Put "https://api.github.com/x": read tcp: connection reset by peer'
+      },
+      "connection reset by peer"
+    ],
+    [
+      "a server error",
+      {
+        code: 1,
+        stdout: "",
+        stderr:
+          'failed to set secret "RADIUS_PARAM_DBPASSWORD": HTTP 502: Server Error (https://api.github.com/x)'
+      },
+      "502: Server Error"
+    ],
+    [
+      "an exit with no reason",
+      { code: 1, stdout: "", stderr: "" },
+      "unknown error"
+    ]
+  ])(
+    "keeps the lock after %s, so a late write can't replace another deploy's value",
+    async (_label, result, cause) => {
+      const github = createGitHubEnvironmentFake({
+        intercept: (args) => (args[0] === "secret" ? result : undefined)
+      });
+      const first = setup(github, { id: "token-a" });
+      const second = setup(github, { id: "token-b" });
 
-    expect(await first.provision({ dbPassword: "from-a" })).toContain(
-      'Creating RADIUS_PARAM_DBPASSWORD on environment "dev" timed out, so it may still be stored.'
+      const failure = await first.provision({ dbPassword: "from-a" });
+      expect(failure).toContain(
+        'Creating RADIUS_PARAM_DBPASSWORD on environment "dev" did not finish cleanly ('
+      );
+      expect(failure).toContain(cause);
+      expect(failure).toContain("delete the RADIUS_PARAM_LOCK variable");
+      expect(github.variables.get(LOCK)).toBe("token-a");
+      await expect(second.provision({ dbPassword: "from-b" })).rejects.toThrow(
+        "delete the RADIUS_PARAM_LOCK variable"
+      );
+      expect(secretWrites(github)).toEqual(["RADIUS_PARAM_DBPASSWORD"]);
+    }
+  );
+
+  it("keeps the lock when the write call itself throws", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (args[0] === "secret") throw new Error("spawn failed");
+        return undefined;
+      }
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      "spawn failed"
     );
     expect(github.variables.get(LOCK)).toBe("token-a");
-    await expect(second.provision({ dbPassword: "from-b" })).rejects.toThrow(
-      "delete the RADIUS_PARAM_LOCK variable"
+  });
+
+  it("keeps the lock when an accepted write isn't listed yet", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ? { code: 0, stdout: "", stderr: "" } : undefined
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toContain(
+      "did not finish cleanly (GitHub accepted the write but does not list the secret yet)"
     );
-    expect(secretWrites(github)).toEqual(["RADIUS_PARAM_DBPASSWORD"]);
+    expect(github.variables.get(LOCK)).toBe("token-a");
   });
 
   it("releases the lock when the deploy is cancelled while holding it", async () => {
