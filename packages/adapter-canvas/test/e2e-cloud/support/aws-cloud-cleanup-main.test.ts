@@ -64,7 +64,25 @@ function cli(account = ACCOUNT) {
     const line = `${command} ${args.join(" ")}`;
     if (line.startsWith("aws sts")) return OK({ Account: account });
     if (line.startsWith("aws eks describe-cluster"))
-      return OK({ cluster: { resourcesVpcConfig: { vpcId: "vpc-1" } } });
+      return OK({
+        cluster: {
+          resourcesVpcConfig: {
+            vpcId: "vpc-1",
+            clusterSecurityGroupId: "sg-1"
+          }
+        }
+      });
+    if (line.startsWith("aws rds describe-db-clusters"))
+      return OK({ DBClusters: [] });
+    if (line.startsWith("aws rds describe-db-cluster-snapshots"))
+      return OK({ DBClusterSnapshots: [] });
+    if (line.startsWith("aws elasticache describe-serverless-caches"))
+      return OK({ ServerlessCaches: [] });
+    if (line.startsWith("aws opensearch list-domain-names"))
+      return OK({ DomainNames: [] });
+    if (line.startsWith("aws mq list-brokers"))
+      return OK({ BrokerSummaries: [] });
+    if (line.startsWith("aws s3api list-buckets")) return OK({ Buckets: [] });
     if (line.startsWith("aws rds describe-db-instances"))
       return OK({ DBInstances: [] });
     if (line.startsWith("aws rds describe-db-subnet-groups"))

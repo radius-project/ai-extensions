@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 let joinCount = 0;
@@ -38,7 +38,7 @@ const REQUIRED_SKILL_FILES = [
   "scripts/bicep-security-rules.mjs",
   "scripts/prepare-ghcr-bicep.mjs",
   "scripts/write-app-origin.mjs",
-  "references/source-code-references.md"
+  "references/example.bicep"
 ];
 const LEGACY_INLINED_HEADING =
   "# radius-app-bicep skill (bundled with the Radius extension)";
@@ -99,7 +99,7 @@ export async function joinSession(declaration) {
   return session();
 }
 
-export async function assertArtifactPublicationRefusals() {
+export async function assertArtifactPublication(recipeTarget) {
   const completeAuthoring = joinedDeclaration?.tools.find(
     (tool) => tool.name === "radius_complete_app_authoring"
   );
@@ -109,12 +109,24 @@ export async function assertArtifactPublicationRefusals() {
   const publishRecipe = joinedDeclaration?.tools.find(
     (tool) => tool.name === "radius_publish_recipe"
   );
+  const radius = join(process.env.RADIUS_ARTIFACT_WORKSPACE, ".radius");
+  mkdirSync(radius, { recursive: true });
+  writeFileSync(join(radius, "recipe.bicep"), "// Controlled recipe fixture\n");
   const compilationRefusal = await compileExtension?.handler({
     stagingDir: ".radius/not-a-staging-directory"
   });
   const publicationRefusal = await publishRecipe?.handler({
-    target: "br:example.invalid/fixture/app/recipe:1"
+    file: ".radius/recipe.bicep",
+    target: recipeTarget
   });
+  if (
+    publicationRefusal !==
+    "Cannot determine the repository being modeled; open the repository workspace before publishing a recipe."
+  ) {
+    throw new Error(
+      `The packaged publisher did not refuse a workspace without a repository: ${publicationRefusal}`
+    );
+  }
   const staleCompletion = await completeAuthoring?.handler({
     requestToken: "expired-artifact-fixture",
     outcome: "complete"
@@ -127,14 +139,37 @@ export async function assertArtifactPublicationRefusals() {
     !String(staleCompilation).includes("Unknown or expired") ||
     !String(compilationRefusal).startsWith(
       "⚠️ Could not publish the custom-type extension:"
-    ) ||
-    !/Cannot determine the repository being modeled|The recipe target must be br:ghcr\.io/.test(
-      String(publicationRefusal)
     )
   ) {
     throw new Error(
       "The packaged publication tools did not refuse invalid inputs."
     );
+  }
+  writeFileSync(join(radius, "custom-types.yaml"), "controlled manifest");
+  const output = join(radius, "custom-types.tgz");
+  const compiled = await compileExtension.handler({});
+  if (
+    !String(compiled).startsWith(
+      `Published custom-type extension to ${output}.`
+    ) ||
+    readFileSync(output, "utf8") !== "controlled extension output"
+  ) {
+    throw new Error(
+      `The packaged standalone compiler did not publish: ${compiled}`
+    );
+  }
+}
+
+export async function assertArtifactRecipePublication(recipeTarget) {
+  const publishRecipe = joinedDeclaration?.tools.find(
+    (tool) => tool.name === "radius_publish_recipe"
+  );
+  const published = await publishRecipe?.handler({
+    file: ".radius/recipe.bicep",
+    target: recipeTarget
+  });
+  if (!String(published).startsWith(`Published recipe to ${recipeTarget}.`)) {
+    throw new Error(`The packaged standalone publisher failed: ${published}`);
   }
 }
 

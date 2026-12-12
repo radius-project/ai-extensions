@@ -77,10 +77,10 @@ describe("real Headlamp qualification contracts", () => {
       ).toBeUndefined();
   });
 
-  it("qualifies Headlamp with the React Flow version graph-react ships", () => {
+  it("qualifies Headlamp with the React Flow version react-graph ships", () => {
     expect(
       TOOL_VERSIONS["@xyflow/react"],
-      "The Headlamp fixture must use graph-react's @xyflow/react pin. Update scripts/fixtures/headlamp/package.json and TOOL_VERSIONS; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md."
+      "The Headlamp fixture must use react-graph's @xyflow/react pin. Update scripts/fixtures/headlamp/package.json and TOOL_VERSIONS; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md."
     ).toBe(pinnedFlowVersion());
   });
 
@@ -104,7 +104,7 @@ describe("real Headlamp qualification contracts", () => {
 
   it("makes the negative CSS case by removing only the actual public CSS import", () => {
     const source =
-      'import "@radius-project/graph-react/styles.css";\nrenderRealGraph();';
+      'import "@radius-project/react-graph/styles.css";\nrenderRealGraph();';
     expect(withoutCandidateStyles(source)).toBe("\nrenderRealGraph();");
     expect(() => withoutCandidateStyles("renderRealGraph();")).toThrow(
       "one candidate CSS import"

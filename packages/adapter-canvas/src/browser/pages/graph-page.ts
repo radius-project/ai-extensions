@@ -4,7 +4,7 @@ import { clearGraphProgress, createGraphProgress } from "../graph/progress.js";
 import {
   githubRepositoryUrl,
   parseGraphResources
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import {
   isRecord,
@@ -26,7 +26,7 @@ import type { BrowserTeardown, ScopeTimer } from "../lifecycle.js";
 import type {
   GraphOptions,
   GraphResource
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import type { GraphController } from "../graph/surface.js";
 import type { AbortHandle, BrowserContext } from "../ports.js";
 import { readPageState } from "./state.js";
@@ -463,7 +463,7 @@ export function initializeGraphPage(
         if (readBoolean(payload, "needsAppBicep")) {
           showStatus(
             context,
-            "Copilot is generating .radius/app.bicep with the Radius app-bicep skill…",
+            "Copilot is generating .radius/app.bicep with the Radius app-model skill…",
             "info"
           );
           retry = entry.after(graphRetryDelayMs(loadRetryAttempt++), () => {
@@ -617,7 +617,7 @@ export function initializeGraphPage(
             // answer on the error path below.
             showStatus(
               context,
-              "Copilot is rebuilding the application graph from .radius/app.bicep with the Radius app-bicep skill.",
+              "Copilot is rebuilding the application graph from .radius/app.bicep with the Radius app-model skill.",
               "info"
             );
             retry = entry.after(

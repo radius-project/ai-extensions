@@ -7,7 +7,7 @@ This pnpm monorepo builds Radius application modeling, graph visualization, and 
 - `packages/core` owns UI-agnostic product logic behind typed ports. It must not depend on adapters, the Copilot SDK, HTTP implementations, or the DOM.
 - `packages/adapter-shared` owns reusable Node adapter behavior.
 - `packages/adapter-canvas` owns Copilot SDK wiring, loopback HTTP, pages, and browser behavior.
-- `packages/graph-react` owns browser-safe React graph presentation. Follow the dependency rules in [radius-code-quality](skills/radius-code-quality/SKILL.md).
+- `packages/react-graph` owns browser-safe React graph presentation. Follow the dependency rules in [radius-code-quality](skills/radius-code-quality/SKILL.md).
 - `extensions/radius` contains the extension manifest and shipped agent skills. `.github/skills` contains contributor skills, not shipped product skills.
 - `.github/extension` contains workflows shipped to users; `.github/workflows` runs repository CI. Both require careful review of credentials, permissions, and untrusted inputs.
 

@@ -91,6 +91,7 @@ export async function fixture(
     executor: SelectedGhExecutor;
     stop: () => void;
     unsubscribe: ReturnType<typeof vi.fn>;
+    workflows: Readonly<Record<string, string>>;
   }) => Promise<void>
 ) {
   const generated = await generateDeleteWorkflow(
@@ -173,5 +174,12 @@ export async function fixture(
     id: () => "fixture",
     sleep: async () => {}
   };
-  await test({ ports, run, executor, stop: () => stop(), unsubscribe });
+  await test({
+    ports,
+    run,
+    executor,
+    stop: () => stop(),
+    unsubscribe,
+    workflows: generated
+  });
 }

@@ -34,12 +34,11 @@ const representativeTypes = [
   "Radius.Data/redisCaches",
   "Radius.AI/models"
 ] as const;
-// The "Provisioned service usernames" section of the radius-app-bicep skill's
-// references/secrets-handling.md depends on these upstream contract facts.
-// The resolved schema keeps no property descriptions, so the RabbitMQ check
-// asserts that username is readable and not sensitive instead of matching the
-// "exposed as a read-only connection value" description.
-const GUIDANCE = "Provisioned service usernames in secrets-handling.md";
+// The username rules in the radius-app-model and radius-app-complete skills
+// depend on these upstream contract facts.
+// The RabbitMQ check asserts the flags behind its username description,
+// "exposed as a read-only connection value": readable and not sensitive.
+const GUIDANCE = "The modeling skills' username rules";
 const usernameTypes = [
   "Radius.Messaging/rabbitMQ",
   "Radius.Data/mySqlDatabases",

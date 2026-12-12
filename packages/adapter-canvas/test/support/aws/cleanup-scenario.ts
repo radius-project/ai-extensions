@@ -17,6 +17,7 @@ import {
 } from "../../../src/aws-deploy-role-name.js";
 import { resolveOidcSubject } from "../../../src/azure-oidc.js";
 import { FIXTURE_AWS_SECRET_NAMES } from "../../e2e-cloud/support/fixture-repository.js";
+import { RECIPE_PREFIX } from "../../e2e-cloud/support/aws-recipe-names.js";
 import { RADIUS_CLEANUP_KINDS } from "../../e2e-cloud/support/radius-workload-kinds.js";
 import {
   ApplicationDeleteFailed,
@@ -158,8 +159,48 @@ export function recipeTags(environment: string) {
   ];
 }
 
+/** The cluster security group the fake EKS reports, which recipes attach. */
+export function clusterSecurityGroup(cluster: { name: string }): string {
+  return `sg-cluster-${cluster.name}`;
+}
+
 export function databaseName(environment: string): string {
-  return `mysql-${environment.slice(PREFIX.length).replace(/[^a-z0-9]/g, "")}`;
+  return `${RECIPE_PREFIX.mysql}${environment.slice(PREFIX.length).replace(/[^a-z0-9]/g, "")}`;
+}
+
+// The 13-character uniqueString the recipes put in their names, here made
+// from the environment's name.
+function recipeHash(environment: string): string {
+  return environment
+    .slice(PREFIX.length)
+    .replace(/[^a-z0-9]/g, "")
+    .padEnd(13, "0")
+    .slice(0, 13);
+}
+
+/**
+ * The names the other aws-eks recipes give an environment's resources:
+ * PostgreSQL and SQL Server on RDS, MongoDB on DocumentDB, Redis on
+ * ElastiCache Serverless, search on OpenSearch, RabbitMQ on Amazon MQ, and
+ * object storage on S3.
+ */
+export function serviceNames(environment: string, region: string) {
+  const hash = recipeHash(environment);
+  const prefix = RECIPE_PREFIX;
+  return {
+    postgresql: `${prefix.postgresql}${hash}`,
+    sqlserver: `${prefix.sqlserver}${hash}`,
+    mongo: `${prefix.mongo}${hash}`,
+    redis: `${prefix.redis}${hash}`,
+    search: `${prefix.search}${hash}`,
+    rabbitmq: `${prefix.rabbitmq}${hash}`,
+    bucket: `${prefix.objectstorage}${hash}-${ACCOUNT}-${region}-an`
+  };
+}
+
+/** The final cluster snapshot Radius takes when it deletes a DocumentDB cluster. */
+export function docdbFinalSnapshot(cluster: string): string {
+  return `${cluster}-final-20261114-022300`;
 }
 
 /** Both databases the fixture app deploys: the first, then the late one. */
@@ -363,6 +404,66 @@ function kubernetesPort(scenario: CleanupScenario): AwsCleanupKubernetes {
   };
 }
 
+// What the other aws-eks recipes create for one deploy: PostgreSQL and SQL
+// Server on RDS, and the services below. DocumentDB isn't
+// offered in the second cluster's region, so the MongoDB recipe only runs on
+// the main cluster.
+function addRecipeServices(
+  scenario: CleanupScenario,
+  environment: string,
+  cluster: { region: string; name: string },
+  vpc: string,
+  bucketObjects: number
+): void {
+  const names = serviceNames(environment, cluster.region);
+  const tags = recipeTags(environment);
+  const securityGroup = clusterSecurityGroup(cluster);
+  for (const [name, engine] of [
+    [names.postgresql, "postgres"],
+    [names.sqlserver, "sqlserver-ex"]
+  ] as const)
+    scenario.aws.rds.addRecipeDatabase({
+      name,
+      region: cluster.region,
+      vpcId: vpc,
+      tags,
+      engine
+    });
+  if (cluster.region === MAIN.region)
+    scenario.aws.rds.addDocDbDatabase({
+      name: names.mongo,
+      region: cluster.region,
+      vpcId: vpc,
+      tags
+    });
+  scenario.aws.elasticache.addCache({
+    name: names.redis,
+    region: cluster.region,
+    securityGroupIds: [securityGroup],
+    tags
+  });
+  scenario.aws.opensearch.addDomain({
+    name: names.search,
+    region: cluster.region,
+    vpcId: vpc,
+    tags
+  });
+  scenario.aws.mq.addBroker({
+    name: names.rabbitmq,
+    region: cluster.region,
+    securityGroups: [securityGroup],
+    tags: Object.fromEntries(tags.map((tag) => [tag.Key, tag.Value]))
+  });
+  scenario.aws.s3.addBucket({
+    name: names.bucket,
+    region: cluster.region,
+    tags,
+    objects: bucketObjects,
+    deleteMarkers: bucketObjects > 0 ? 1 : 0,
+    uploads: bucketObjects > 0 ? 1 : 0
+  });
+}
+
 /**
  * What delete-application.yml does for an environment: Cloud Control deletes
  * the database with a final snapshot that carries its tags, and the
@@ -396,6 +497,8 @@ function deleteApplication(
     rds.subnetGroups.delete(`${region}:${name}`);
     rds.parameterGroups.delete(`${region}:${name}`);
   }
+  const bucketKept =
+    leave ? false : deleteRecipeServices(scenario, environment, region);
   const appRole = scenario.aws.role(appRoleName(environment));
   if (appRole && !leave) {
     const podIdentity = scenario.aws.clusters.get(
@@ -420,6 +523,64 @@ function deleteApplication(
     for (const item of scenario.kube.objects(key))
       if (isRecipeSecret(item) && item.terminating === undefined)
         scenario.kube.delete(key, item.kind, item.name, item.namespace);
+  // Cloud Control can't delete a bucket that has objects, so the delete
+  // fails, as radius-project/radius#14106 describes.
+  if (bucketKept)
+    throw new ApplicationDeleteFailed(
+      "delete-application.yml run 9 ended failure: BucketNotEmpty."
+    );
+}
+
+// What Radius deletes of the other recipes' resources: DocumentDB takes a
+// final cluster snapshot with the cluster's tags, still being created when
+// the delete ends. Answers whether it had to keep a bucket with objects.
+function deleteRecipeServices(
+  scenario: CleanupScenario,
+  environment: string,
+  region: string
+): boolean {
+  const names = serviceNames(environment, region);
+  const { rds, elasticache, opensearch, mq, s3 } = scenario.aws;
+  for (const name of [names.postgresql, names.sqlserver]) {
+    const instance = rds.instances.get(`${region}:${name}`);
+    if (!instance) continue;
+    rds.addSnapshot({
+      id: `rds-snapshot-${name}`,
+      region,
+      instanceId: name,
+      vpcId: instance.vpcId,
+      tags: instance.tags,
+      status: "creating",
+      tagReads: rds.copiedTagReads
+    });
+    rds.instances.delete(`${region}:${name}`);
+    rds.subnetGroups.delete(`${region}:${name}`);
+    rds.parameterGroups.delete(`${region}:${name}`);
+  }
+  const cluster = rds.clusters.get(`${region}:${names.mongo}`);
+  if (cluster) {
+    rds.addClusterSnapshot({
+      id: docdbFinalSnapshot(names.mongo),
+      region,
+      clusterId: names.mongo,
+      vpcId: rds.subnetGroups.get(`${region}:${names.mongo}`)?.vpcId ?? "",
+      tags: cluster.tags,
+      status: "creating",
+      tagReads: rds.copiedTagReads
+    });
+    rds.instances.delete(`${region}:${names.mongo}`);
+    rds.clusters.delete(`${region}:${names.mongo}`);
+    rds.subnetGroups.delete(`${region}:${names.mongo}`);
+  }
+  elasticache.caches.delete(`${region}:${names.redis}`);
+  opensearch.domains.delete(`${region}:${names.search}`);
+  for (const [id, broker] of mq.brokers)
+    if (broker.region === region && broker.name === names.rabbitmq)
+      mq.brokers.delete(id);
+  const bucket = s3.buckets.get(names.bucket);
+  if (bucket && bucket.versions.length + bucket.uploads.length > 0) return true;
+  s3.buckets.delete(names.bucket);
+  return false;
 }
 
 // A new process's ports: nothing a crashed run cached carries over.
@@ -540,6 +701,8 @@ export interface AwsEnvironmentOptions {
   // Deployed: a database, its workloads and recipe Secrets, a deployment
   // record, and state.
   readonly deployed?: boolean;
+  // Objects the app wrote to its bucket, which the app delete can't delete.
+  readonly bucketObjects?: number;
   // A role outside the app path that still uses the environment's app
   // boundary. The sweep doesn't own it, so IAM keeps refusing to delete the
   // boundary.
@@ -621,6 +784,7 @@ export async function addAwsEnvironment(
       vpcId: vpc,
       tags: recipeTags(name)
     });
+  addRecipeServices(scenario, name, cluster, vpc, options.bucketObjects ?? 0);
   const appRole = addAppRole(scenario, name);
   scenario.aws.addPodIdentityAssociation(cluster.region, cluster.name, {
     namespace: NAMESPACE,
@@ -907,6 +1071,24 @@ export function appResources(
     ...[...rds.snapshots.values()]
       .filter((item) => tagged(item.tags))
       .map((item) => `snapshot ${item.id}`),
+    ...[...rds.clusters.values()]
+      .filter((item) => tagged(item.tags))
+      .map((item) => `DocumentDB cluster ${item.id}`),
+    ...[...rds.clusterSnapshots.values()]
+      .filter((item) => tagged(item.tags))
+      .map((item) => `cluster snapshot ${item.id}`),
+    ...[...scenario.aws.elasticache.caches.values()]
+      .filter((item) => tagged(item.tags))
+      .map((item) => `cache ${item.name}`),
+    ...[...scenario.aws.opensearch.domains.values()]
+      .filter((item) => tagged(item.tags))
+      .map((item) => `domain ${item.name}`),
+    ...[...scenario.aws.mq.brokers.values()]
+      .filter((item) => tagged(tagList(item.tags)))
+      .map((item) => `broker ${item.name}`),
+    ...[...scenario.aws.s3.buckets.values()]
+      .filter((item) => tagged(item.tags))
+      .map((item) => `bucket ${item.name}`),
     ...[...scenario.aws.roles.values()]
       .filter((item) => item.Arn.startsWith(folder) && tagged(item.Tags))
       .map((item) => `app role ${item.RoleName}`),

@@ -104,6 +104,24 @@ describe("createKubectlJourneyKubernetes", () => {
     ]);
   });
 
+  it("lists a namespace's pods by selector", async () => {
+    const { calls, port } = harness((command) =>
+      command === "kubectl" ? { stdout: '{"items":[]}' } : {}
+    );
+    expect(
+      await port.listPods(MAIN, "default", "radapp.io/resource in (a,b)")
+    ).toEqual({ items: [] });
+    expect(calls.at(-1)).toBe(
+      `kubectl --kubeconfig ${MAIN_CONFIG} get pods --namespace default --selector radapp.io/resource in (a,b) --output json --request-timeout=60s`
+    );
+    const forbidden = harness((command) =>
+      command === "kubectl" ? KUBECTL_FORBIDDEN : {}
+    ).port;
+    await expect(forbidden.listPods(MAIN, "default", "a=b")).rejects.toThrow(
+      `Listing pods a=b on ${MAIN.name}: Error from server (Forbidden)`
+    );
+  });
+
   it("throws what kubectl said, or that it didn't answer JSON", async () => {
     const failing = harness((command) =>
       command === "kubectl" ? KUBECTL_NOT_FOUND : {}

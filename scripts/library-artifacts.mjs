@@ -7,7 +7,7 @@ const publicExports = {
     "./domain": "./dist/domain/index",
     "./package.json": "./package.json"
   },
-  "@radius-project/graph-react": {
+  "@radius-project/react-graph": {
     ".": "./dist/index",
     "./brand": "./dist/brand",
     "./base.css": "./dist/base.css",
@@ -21,7 +21,7 @@ const legacyTypeExports = {
     graph: ["dist/graph/index.d.ts"],
     domain: ["dist/domain/index.d.ts"]
   },
-  "@radius-project/graph-react": {
+  "@radius-project/react-graph": {
     brand: ["dist/brand.d.ts"]
   }
 };
@@ -57,13 +57,13 @@ export function validateLibraryManifest(manifest, name, coreVersion) {
       });
     }
   }
-  if (name === "@radius-project/graph-react") {
+  if (name === "@radius-project/react-graph") {
     assert.equal(manifest.dependencies["@radius-project/core"], coreVersion);
     assert.equal(manifest.dependencies.dagre, undefined);
     assert.equal(
       manifest.dependencies["@xyflow/react"],
       pinnedFlowVersion(),
-      "Packed graph-react must depend on the exact @xyflow/react pinned in packages/graph-react/package.json; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md."
+      "Packed react-graph must depend on the exact @xyflow/react pinned in packages/react-graph/package.json; see the React Flow steps in docs/eng/DEPENDENCY_UPDATES.md."
     );
     assert.equal(manifest.dependencies.react, undefined);
     assert.equal(manifest.dependencies["react-dom"], undefined);
@@ -76,7 +76,7 @@ export function validateLibraryManifest(manifest, name, coreVersion) {
 }
 
 export function libraryExternalImports(directory) {
-  assert.ok(directory === "core" || directory === "graph-react");
+  assert.ok(directory === "core" || directory === "react-graph");
   return directory === "core" ?
       []
     : [
@@ -97,7 +97,7 @@ export function validateBuildBoundary(metafile, directory) {
     const vendor = path.match(
       /(?:^|\/)node_modules\/(?:dagre|graphlib|lodash)\//
     );
-    if (directory === "graph-react" && vendor) {
+    if (directory === "react-graph" && vendor) {
       bundledRoots.add(path.slice(0, vendor.index + vendor[0].length - 1));
     } else {
       assert.match(path, /^src\//);

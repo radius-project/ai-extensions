@@ -16,7 +16,7 @@ name: Headlamp Compatibility
 # packages/adapter-canvas/test/ci/library-artifacts.test.mjs, the harness
 # contracts in packages/adapter-canvas/test/ci/headlamp-contracts.test.mjs, the
 # scoped vendor stylesheet drift check, and the host-peer styling regression in
-# packages/graph-react/src/styling.browser.test.ts.
+# packages/react-graph/src/styling.browser.test.ts.
 
 on:
   # GitHub can disable scheduled workflows after 60 days without repository

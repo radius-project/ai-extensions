@@ -60,8 +60,9 @@ def extract_step(name):
 
 
 listing = extract_step("List applications in the environment")
+validate = extract_step("Validate application inventory")
 guard = extract_step("Guard - environment has no deployed applications")
-for script in (listing, guard):
+for script in (listing, validate, guard):
     subprocess.run(
         ["shellcheck", "--shell=bash", "-"], input=script, text=True, check=True
     )
@@ -137,9 +138,14 @@ with tempfile.TemporaryDirectory(prefix="delete-env-test-") as directory:
             assert header.startswith("app_names<<"), f"{name}: {contents}"
             delimiter = header.removeprefix("app_names<<")
             assert remainder == f"{names}\n{delimiter}\n", f"{name}: {contents}"
+            env = {**env, "APP_COUNT": str(count), "APP_NAMES": names}
+            subprocess.run(
+                ["bash", "-eo", "pipefail", "-s"], input=validate, env=env,
+                cwd=root, capture_output=True, text=True, timeout=10, check=True,
+            )
             checked = subprocess.run(
                 ["bash", "-eo", "pipefail", "-s"], input=guard,
-                env={**env, "APP_COUNT": str(count), "APP_NAMES": names},
+                env=env,
                 cwd=root, capture_output=True, text=True, timeout=10,
             )
             assert (checked.returncode == 0) == (count == 0), (
@@ -151,5 +157,21 @@ with tempfile.TemporaryDirectory(prefix="delete-env-test-") as directory:
         assert not (root / "unexpected").exists(), f"{name}: executed app name"
         print(f"PASS: {name}")
 
-print(f"Environment-delete listing and guard tests passed ({len(cases)} cases).")
+    invalid_counts = [None, "", "00", "-1", "zero", "0\n1"]
+    for count in invalid_counts:
+        env = {**os.environ, "RESOURCE_NAME": "test-environment", "APP_NAMES": ""}
+        env.pop("APP_COUNT", None)
+        if count is not None:
+            env["APP_COUNT"] = count
+        checked = subprocess.run(
+            ["bash", "-eo", "pipefail", "-s"], input=validate, env=env,
+            cwd=root, capture_output=True, text=True, timeout=10,
+        )
+        assert checked.returncode != 0, f"guard accepted {count!r}"
+        assert "No valid application count" in checked.stdout, (
+            f"{count!r}: {checked.stdout}{checked.stderr}"
+        )
+        print(f"PASS: invalid count {count!r}")
+
+print(f"Environment-delete listing and guard tests passed ({len(cases) + len(invalid_counts)} cases).")
 PYTHON

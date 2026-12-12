@@ -57,7 +57,7 @@ gh() {
       elif [[ "$*" == *"--json assets"* ]]; then
         echo graph-libraries.tar.gz
         echo radius-project-core.spdx.json
-        [[ -f missing-sbom ]] || echo radius-project-graph-react.spdx.json
+        [[ -f missing-sbom ]] || echo radius-project-react-graph.spdx.json
       fi ;;
     "release create")
       [[ -f tag ]] || return 1
@@ -66,7 +66,7 @@ gh() {
       [[ ! -f upload-fails ]] || return 1
       [[ -f "$RUNNER_TEMP/graph-libraries.tar.gz" ]]
       [[ -f .artifacts/npm-release/libraries/radius-project-core.spdx.json ]]
-      [[ -f .artifacts/npm-release/libraries/radius-project-graph-react.spdx.json ]]
+      [[ -f .artifacts/npm-release/libraries/radius-project-react-graph.spdx.json ]]
       touch uploaded ;;
     "release edit")
       [[ -f uploaded ]] || return 1
@@ -83,7 +83,7 @@ function run(stepName, state = []) {
   const candidate = join(root, ".artifacts", "npm-release", "libraries");
   mkdirSync(candidate, { recursive: true });
   writeFileSync(join(candidate, "radius-project-core.spdx.json"), "{}");
-  writeFileSync(join(candidate, "radius-project-graph-react.spdx.json"), "{}");
+  writeFileSync(join(candidate, "radius-project-react-graph.spdx.json"), "{}");
   writeFileSync(join(candidate, "release-plan.json"), "[]");
   for (const file of state) writeFileSync(join(root, file), "");
   const result = spawnSync(bash, ["--noprofile", "--norc", "-s"], {

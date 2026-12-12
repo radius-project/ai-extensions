@@ -1846,63 +1846,78 @@ describe("graphs-planning reads real-loopback HIT (RF-05)", () => {
     }
   );
 
-  it("does not publish display evidence or inventory if a different attempt owns the session when the inventory read completes", async () => {
-    let markReached = () => {};
-    const reached = new Promise<void>((resolve) => {
-      markReached = resolve;
-    });
-    let release = () => {};
-    const hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const progress: DeployProgress = {
-      schemaVersion: 1,
-      application: "store",
-      environment: "prod",
-      runId: 42,
-      sequence: 1,
-      state: "succeeded",
-      resources: [{ name: "db", type: "example/db" }]
-    };
-    const harness = start({
-      graph: async () => ({ status: "ok", graph: null }),
-      progress: async () => progress,
-      read: async () => {
-        markReached();
-        await hold;
-        return { status: "ok", progress };
+  it.each(["unchanged", "different run", "different attempt on the same run"])(
+    "fences deployed graph evidence during the inventory read: %s",
+    async (scenario) => {
+      let markReached = () => {};
+      const reached = new Promise<void>((resolve) => {
+        markReached = resolve;
+      });
+      let release = () => {};
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const progress: DeployProgress = {
+        schemaVersion: 1,
+        application: "store",
+        environment: "prod",
+        runId: 42,
+        sequence: 1,
+        state: "succeeded",
+        updatedAt: "2026-09-09T00:00:00Z",
+        resources: [{ name: "db", type: "example/db" }]
+      };
+      const harness = start({
+        graph: async () => ({ status: "ok", graph: null }),
+        progress: async () => progress,
+        read: async () => {
+          markReached();
+          await hold;
+          return { status: "ok", progress };
+        }
+      });
+      Object.assign(harness.state, {
+        deployStatus: "complete",
+        deployRunId: 42,
+        deployAttempt: { id: "attempt-1" },
+        deployAppName: "store",
+        deployEnvName: "prod"
+      });
+      const entry = await container!.getOrCreate("panel-a");
+      const request = fetch(
+        `${entry.baseUrl}/api/deployed-graph?repo=octo/app&application=store&environment=prod`
+      );
+      try {
+        await Promise.race([
+          reached,
+          request.then(() => {
+            throw new Error("The graph returned without reading inventory");
+          })
+        ]);
+        if (scenario === "different run") harness.state.deployRunId = 43;
+        if (scenario === "different attempt on the same run") {
+          Object.assign(harness.state, { deployAttempt: { id: "attempt-2" } });
+        }
+      } finally {
+        release();
       }
-    });
-    Object.assign(harness.state, {
-      deployStatus: "complete",
-      deployRunId: 42,
-      deployAppName: "store",
-      deployEnvName: "prod"
-    });
-    const entry = await container!.getOrCreate("panel-a");
-    const request = fetch(
-      `${entry.baseUrl}/api/deployed-graph?repo=octo/app&application=store&environment=prod`
-    );
-    try {
-      await Promise.race([
-        reached,
-        request.then(() => {
-          throw new Error("The graph returned without reading inventory");
-        })
-      ]);
-      harness.state.deployRunId = 43;
-    } finally {
-      release();
-    }
 
-    const response = await request;
-    expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({
-      application: "store",
-      updatedAt: null,
-      deletionInventory: null
-    });
-  });
+      const response = await request;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        application: "store",
+        updatedAt: scenario === "unchanged" ? progress.updatedAt : null,
+        deletionInventory:
+          scenario === "unchanged" ?
+            {
+              application: "store",
+              environment: "prod",
+              resources: progress.resources
+            }
+          : null
+      });
+    }
+  );
 
   it("serves typed graph progress events over a real socket", async () => {
     const harness = start();

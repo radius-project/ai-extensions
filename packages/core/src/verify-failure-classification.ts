@@ -17,6 +17,11 @@
 //   verify-aws.yml:   Configure AWS Credentials / Verify AWS Credentials /
 //     Verify EKS Access / Verify GHCR package push permission
 //
+// verify-aws.yml's "Check AWS environment variables", "Check the deploy role's
+// AWS account", and "Verify AWS subnets" steps match none of the patterns
+// below on purpose: a bad variable, account, or subnet set always stays
+// generic, so the user can't bypass it.
+//
 // A failed step name only tells us *where* verification stopped; it is never on
 // its own enough to conclude *why*. Because the bypassable categories
 // (permissions / cluster-unreachable / cloud-unreachable) let a user create the

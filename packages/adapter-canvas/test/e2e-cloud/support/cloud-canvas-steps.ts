@@ -7,8 +7,10 @@
 // Every workflow a click dispatches is recorded in a WorkflowRunLedger, so
 // teardown can wait for it, or leave the fixture alone when it couldn't find
 // the run.
-import { expect } from "@playwright/test";
+import { expect, type Request } from "@playwright/test";
+import { FORCED_DELETE_RESULT_PATH } from "../../../src/browser/force-delete.js";
 import { expectSuccess, type CloudCommandPort } from "./cloud-command-port.js";
+import { canvasPageUrl } from "./copilot-app-cdp.js";
 import { pageOf, type CanvasTarget } from "./copilot-app-ui.js";
 import {
   awaitRequestOrRefusal,
@@ -37,9 +39,11 @@ import {
   readDeployStatusSnapshot,
   readOptionalDispatchedWorkflowRunId,
   readWorkflowRunStatus,
+  refuseForcedDelete,
   repositoryListingPath,
-  requireDeploymentDeleted,
+  requireDeploymentDeletion,
   requireWorkflowRunId,
+  type DeploymentDeletion,
   type DeployStatusSnapshot
 } from "./deploy-journey.js";
 import {
@@ -52,6 +56,7 @@ export type WorkflowRunObserver = ReturnType<typeof createWorkflowRunObserver>;
 
 const WORKFLOW_QUIESCENCE_TIMEOUT_MS = 10 * 60 * 1000;
 const WORKFLOW_DISCOVERY_TIMEOUT_MS = 2 * 60 * 1000;
+const WORKFLOW_DISCOVERY_INTERVAL_MS = 2_000;
 
 /** The workflow runs this suite dispatched. */
 export interface WorkflowRunLedger {
@@ -214,27 +219,58 @@ export async function listWorkflowRunIds(
   );
 }
 
+/**
+ * GitHub's listings had no new run for the whole discovery window. Any other
+ * discovery failure, such as a listing that failed, several new runs, or a
+ * window cut short, says nothing about whether the dispatch made a run.
+ */
+export class WorkflowRunNotFoundError extends Error {}
+
 /** The run of `workflow` that wasn't in `before`, once GitHub lists it. */
 export async function discoverNewWorkflowRunId(
   commands: Pick<CloudCommandPort, "runGh">,
   repository: string,
   workflow: string,
   before: ReadonlySet<string>,
-  readRunIds = () => listWorkflowRunIds(commands, repository, workflow)
+  options: {
+    readonly readRunIds?: () => Promise<ReadonlySet<string>>;
+    readonly timeoutMs?: number;
+    readonly intervalMs?: number;
+    readonly now?: () => number;
+  } = {}
 ): Promise<string> {
+  const readRunIds =
+    options.readRunIds ??
+    (() => listWorkflowRunIds(commands, repository, workflow));
+  const timeoutMs = options.timeoutMs ?? WORKFLOW_DISCOVERY_TIMEOUT_MS;
+  const intervalMs = options.intervalMs ?? WORKFLOW_DISCOVERY_INTERVAL_MS;
+  const now = options.now ?? Date.now;
+  const started = now();
   let runId: string | undefined;
-  await expect
-    .poll(
-      async () => {
-        runId = findNewWorkflowRunId(before, await readRunIds());
-        return runId;
-      },
-      {
-        timeout: WORKFLOW_DISCOVERY_TIMEOUT_MS,
-        intervals: [2_000]
-      }
-    )
-    .not.toBeUndefined();
+  let lastReadFoundNone = false;
+  try {
+    await expect
+      .poll(
+        async () => {
+          lastReadFoundNone = false;
+          runId = findNewWorkflowRunId(before, await readRunIds());
+          lastReadFoundNone = runId === undefined;
+          return runId;
+        },
+        { timeout: timeoutMs, intervals: [intervalMs] }
+      )
+      .not.toBeUndefined();
+  } catch (error) {
+    // The poll stops at its last read before the timeout, so the window ran
+    // once it's within one interval of it. The test's own deadline can end
+    // the poll sooner.
+    if (!lastReadFoundNone || now() - started < timeoutMs - intervalMs)
+      throw error;
+    throw new WorkflowRunNotFoundError(
+      `The ${workflow} dispatch did not produce a discoverable workflow run.`,
+      { cause: error }
+    );
+  }
   if (!runId)
     throw new Error(
       `The ${workflow} dispatch did not produce a discoverable workflow run.`
@@ -355,10 +391,21 @@ export async function deployThroughCanvas(
     .toBe(true);
   const finished = await trackedSnapshot();
   observer.record("operation", finished);
-  await dispatch.track(() =>
-    requireWorkflowRunId(finished.runUrl, input.repository)
-  );
+  await trackFinishedDeploy(dispatch, finished, input.repository);
   return finished;
+}
+
+/**
+ * Owns a finished deploy's run. A failed deploy that reported no run stays
+ * untracked, so the caller fails on the deploy's own error.
+ */
+export async function trackFinishedDeploy(
+  dispatch: TrackedDispatch,
+  finished: DeployStatusSnapshot,
+  repository: string
+): Promise<void> {
+  if (!finished.succeeded && finished.runUrl === "") return;
+  await dispatch.track(() => requireWorkflowRunId(finished.runUrl, repository));
 }
 
 /** Waits until the Deployments listing shows the application's deployment. */
@@ -401,8 +448,10 @@ export async function waitForDeploymentListed(
 
 /**
  * Deletes one deployment from the Deployments page, through every
- * confirmation, and waits until the listing settles on its deletion. The
- * canvas must already be on the Deployments page.
+ * confirmation, and waits until the listing settles: on the deletion, or with
+ * `expect: "failed"`, on a `delete-failed` row. The canvas must already be on
+ * the Deployments page. A delete the canvas offers to force, or forces, fails
+ * the step; the journey never forces one. Answers the delete's workflow run.
  */
 export async function deleteDeploymentThroughCanvas(
   page: CanvasTarget,
@@ -414,71 +463,218 @@ export async function deleteDeploymentThroughCanvas(
     readonly runs: WorkflowRunLedger;
     readonly buttonTimeoutMs: number;
     readonly timeoutMs: number;
+    readonly expect?: "deleted" | "failed";
+  }
+): Promise<{ readonly runId: string; readonly deletion: DeploymentDeletion }> {
+  const { application, environment, repository, runs } = input;
+  const browser = pageOf(page);
+  let forcedResultReads = 0;
+  const countForcedResultReads = (request: Request) => {
+    if (new URL(request.url()).pathname === FORCED_DELETE_RESULT_PATH)
+      forcedResultReads += 1;
+  };
+  browser.on("request", countForcedResultReads);
+  try {
+    const deleteButton = page.locator(
+      `.js-del-dep[data-app="${application}"][data-env="${environment}"]`
+    );
+    await expect(deleteButton).toBeVisible({ timeout: input.buttonTimeoutMs });
+    await deleteButton.click();
+    // On a `delete-failed` row the canvas asks the server first, and offers
+    // to force only when it can prove a stuck resource.
+    const confirm = page.getByRole("button", {
+      name: "I want to delete this deployment"
+    });
+    const force = page.getByRole("button", {
+      name: "Force delete",
+      exact: true
+    });
+    await expect(confirm.or(force)).toBeVisible({
+      timeout: input.buttonTimeoutMs
+    });
+    refuseForcedDelete(
+      {
+        forcePromptShown: await force.isVisible(),
+        requestBodies: [],
+        forcedResultReads
+      },
+      application,
+      environment
+    );
+    await confirm.click();
+    await page
+      .getByRole("button", { name: /have read and understand/i })
+      .click();
+    await page
+      .locator("#del-confirm-input")
+      .fill(`${application}/${environment}`);
+    const runsBefore = await listWorkflowRunIds(
+      input.commands,
+      repository,
+      DELETE_DEPLOYMENT_WORKFLOW
+    );
+
+    const deleteResponse = browser.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/delete-deployment" &&
+        response.request().method() === "POST"
+    );
+    const dispatch = beginTrackedDispatch(runs);
+    await page.locator("#del-confirm-btn").click();
+    const response = await deleteResponse;
+    const payload = (await response.json()) as unknown;
+    expect(response.ok()).toBe(true);
+    const runId = await dispatch.track(
+      async () =>
+        readOptionalDispatchedWorkflowRunId(payload, repository) ??
+        (await discoverNewWorkflowRunId(
+          input.commands,
+          repository,
+          DELETE_DEPLOYMENT_WORKFLOW,
+          runsBefore
+        ))
+    );
+    refuseForcedDelete(
+      {
+        forcePromptShown: false,
+        requestBodies: [response.request().postDataJSON() as unknown],
+        forcedResultReads
+      },
+      application,
+      environment
+    );
+
+    // A `delete-failed` row never disappears, so the wait settles on it
+    // instead of running out the clock, and the failure names the run.
+    const deletion = await waitForDeploymentDeletion(
+      {
+        // The browser cancels its request at the limit; the Node side bounds
+        // the evaluate itself, in case the page stops answering.
+        readListing: (fresh, timeoutMs) =>
+          withReadTimeout(
+            () =>
+              readCanvasJson(
+                page,
+                repositoryListingPath(
+                  "/api/list-deployments",
+                  repository,
+                  fresh
+                ),
+                timeoutMs
+              ),
+            timeoutMs,
+            "the deployment listing"
+          ),
+        now: () => Date.now(),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      },
+      // A retry starts on the earlier delete's failed row.
+      { application, environment, timeoutMs: input.timeoutMs, runId }
+    );
+    requireDeploymentDeletion(
+      deletion,
+      input.expect ?? "deleted",
+      application,
+      environment
+    );
+    refuseForcedDelete(
+      { forcePromptShown: false, requestBodies: [], forcedResultReads },
+      application,
+      environment
+    );
+    return { runId, deletion };
+  } finally {
+    browser.off("request", countForcedResultReads);
+  }
+}
+
+/**
+ * Opens the deployed application's page and waits until it offers Retry
+ * Delete, which it does only for a deployment whose last delete failed.
+ */
+export async function expectRetryDeleteOffered(
+  page: CanvasTarget,
+  input: {
+    readonly application: string;
+    readonly environment: string;
+    readonly timeoutMs: number;
   }
 ): Promise<void> {
-  const { application, environment, repository, runs } = input;
-  const deleteButton = page.locator(
-    `.js-del-dep[data-app="${application}"][data-env="${environment}"]`
+  await page.goto(
+    canvasPageUrl(page.url(), "deployed", {
+      environment: input.environment,
+      application: input.application
+    }),
+    { waitUntil: "domcontentloaded" }
   );
-  await expect(deleteButton).toBeVisible({ timeout: input.buttonTimeoutMs });
-  await deleteButton.click();
-  await page
-    .getByRole("button", { name: "I want to delete this deployment" })
-    .click();
-  await page.getByRole("button", { name: /have read and understand/i }).click();
-  await page
-    .locator("#del-confirm-input")
-    .fill(`${application}/${environment}`);
-  const runsBefore = await listWorkflowRunIds(
-    input.commands,
-    repository,
-    DELETE_DEPLOYMENT_WORKFLOW
-  );
+  const button = page.locator("#deployed-delete-btn");
+  await expect(button).toHaveText("Retry Delete", {
+    timeout: input.timeoutMs
+  });
+  await expect(button).toBeEnabled();
+}
 
-  const deleteResponse = pageOf(page).waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/api/delete-deployment" &&
-      response.request().method() === "POST"
+/**
+ * Whether a failed delete-environment operation failed because GitHub
+ * answered the workflow dispatch with a server error. The product reports
+ * `gh workflow run`'s own error, which reads "could not create workflow
+ * dispatch event: HTTP 502: ...".
+ */
+export function isDispatchServerError(operationError: string): boolean {
+  return /could not create workflow dispatch event: HTTP 5\d\d\b/.test(
+    operationError
   );
-  const dispatch = beginTrackedDispatch(runs);
-  await page.locator("#del-confirm-btn").click();
-  const response = await deleteResponse;
-  const payload = (await response.json()) as unknown;
-  expect(response.ok()).toBe(true);
-  await dispatch.track(
-    async () =>
-      readOptionalDispatchedWorkflowRunId(payload, repository) ??
-      (await discoverNewWorkflowRunId(
-        input.commands,
-        repository,
-        DELETE_DEPLOYMENT_WORKFLOW,
-        runsBefore
-      ))
-  );
+}
 
-  // A `delete-failed` row never disappears, so the wait settles on it
-  // instead of running out the clock, and the failure names the run.
-  const deletion = await waitForDeploymentDeletion(
-    {
-      // The browser cancels its request at the limit; the Node side bounds
-      // the evaluate itself, in case the page stops answering.
-      readListing: (fresh, timeoutMs) =>
-        withReadTimeout(
-          () =>
-            readCanvasJson(
-              page,
-              repositoryListingPath("/api/list-deployments", repository, fresh),
-              timeoutMs
-            ),
-          timeoutMs,
-          "the deployment listing"
-        ),
-      now: () => Date.now(),
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-    },
-    { application, environment, timeoutMs: input.timeoutMs }
-  );
-  requireDeploymentDeleted(deletion, application, environment);
+/** One delete-environment operation, from the confirm click on. */
+export interface EnvironmentDeletionAttempt {
+  /** Waits until the operation is terminal. */
+  waitForOperation(): Promise<OperationSnapshot>;
+  /** Finds the run the dispatch made, against the snapshot before the click. */
+  findRun(): Promise<string>;
+  /** Clicks Retry Deletion and waits until the product accepts it. */
+  retry(): Promise<void>;
+}
+
+/**
+ * Settles a delete-environment operation and answers with its successful
+ * snapshot. A failed operation fails with the product's own error. When the
+ * dispatch got a GitHub server error and no run appeared, the deletion is
+ * retried once, as the product tells users to. The ledger owns any run found,
+ * and stays untracked otherwise. A retry that fails leaves it untracked too:
+ * one run found can't account for both dispatches.
+ */
+export async function settleEnvironmentDeletion(
+  dispatch: TrackedDispatch,
+  attempt: EnvironmentDeletionAttempt
+): Promise<OperationSnapshot> {
+  const failure = (finished: OperationSnapshot, retried: boolean) =>
+    `The delete-environment operation ended ${finished.state}${retried ? " after one retry" : ""}: ${finished.error || "no error was reported."}`;
+  const first = await attempt.waitForOperation();
+  if (first.state === "succeeded") {
+    await dispatch.track(() => attempt.findRun());
+    return first;
+  }
+  let discoveryError: unknown;
+  try {
+    await dispatch.track(() => attempt.findRun());
+  } catch (error) {
+    discoveryError = error;
+  }
+  if (
+    !(discoveryError instanceof WorkflowRunNotFoundError) ||
+    !isDispatchServerError(first.error)
+  )
+    throw new Error(
+      failure(first, false),
+      discoveryError === undefined ? undefined : { cause: discoveryError }
+    );
+
+  await attempt.retry();
+  const second = await attempt.waitForOperation();
+  if (second.state !== "succeeded") throw new Error(failure(second, true));
+  await dispatch.track(() => attempt.findRun());
+  return second;
 }
 
 /**
@@ -546,23 +742,50 @@ export async function deleteEnvironmentThroughCanvas(
 
   const operationId = readOperationId(payload);
   observer.record("dispatch", { operationId, status: response.status() });
-  const finished = readOperationSnapshot(
-    await waitForTerminalOperation(page, operationId, input.operationTimeoutMs)
-  );
-  observer.record("operation", finished);
-  await dispatch.track(() =>
-    discoverNewWorkflowRunId(
-      input.commands,
-      input.repository,
-      DELETE_ENVIRONMENT_WORKFLOW,
-      runsBefore,
-      () => observer.listRunIds(DELETE_ENVIRONMENT_WORKFLOW)
-    )
-  );
-  expect(
-    finished.state,
-    `The delete-environment operation ended ${finished.state}: ${finished.error || "no error was reported."}`
-  ).toBe("succeeded");
+  const finished = await settleEnvironmentDeletion(dispatch, {
+    waitForOperation: async () => {
+      const snapshot = readOperationSnapshot(
+        await waitForTerminalOperation(
+          page,
+          operationId,
+          input.operationTimeoutMs
+        )
+      );
+      observer.record("operation", snapshot);
+      return snapshot;
+    },
+    findRun: () =>
+      discoverNewWorkflowRunId(
+        input.commands,
+        input.repository,
+        DELETE_ENVIRONMENT_WORKFLOW,
+        runsBefore,
+        { readRunIds: () => observer.listRunIds(DELETE_ENVIRONMENT_WORKFLOW) }
+      ),
+    retry: async () => {
+      const retryPath = `/api/operations/${encodeURIComponent(operationId)}/retry/deletion`;
+      const retryResponse = pageOf(page).waitForResponse(
+        (candidate) =>
+          new URL(candidate.url()).pathname === retryPath &&
+          candidate.request().method() === "POST"
+      );
+      observer.record("dispatch", {
+        workflow: DELETE_ENVIRONMENT_WORKFLOW,
+        action: "retry",
+        operationId
+      });
+      await page.locator("#env-progress-command-retry-deletion").click();
+      const accepted = await retryResponse;
+      observer.record("dispatch", {
+        operationId,
+        retryStatus: accepted.status()
+      });
+      if (!accepted.ok())
+        throw new Error(
+          `The product refused to retry the deletion with HTTP ${accepted.status()}: ${(await accepted.text()).trim() || "<empty body>"}`
+        );
+    }
+  });
 
   // The browser must also observe the terminal operation and complete the
   // user-visible lifecycle rather than merely accepting the request.

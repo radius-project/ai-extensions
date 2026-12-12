@@ -1,7 +1,7 @@
-# eksctl config for the second Cloud E2E cluster, which has no nodes. Render
-# with envsubst, then:
-#   eksctl create cluster -f second-cluster.yaml --without-nodegroup --write-kubeconfig=false
-# See the AWS section of docs/eng/CLOUD_E2E_RUNBOOK.md.
+# eksctl config for the second Cloud E2E cluster, which has no nodes. Step 1
+# of the AWS setup in docs/eng/CLOUD_E2E_RUNBOOK.md renders it with envsubst,
+# adds a Kubernetes version in EKS standard support, and creates the cluster.
+# Don't pin a version here.
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 metadata:

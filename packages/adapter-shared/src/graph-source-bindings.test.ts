@@ -5,8 +5,10 @@ import {
   createGraphOrchestrator,
   type GraphSourceIdentity
 } from "@radius-project/core";
-import type { DeploymentCommandExecutor } from "./deployment-command-bindings.js";
-import { createGraphSourceBindings } from "./graph-source-bindings.js";
+import {
+  createGraphSourceBindings,
+  type DeploymentCommandExecutor
+} from "./index.js";
 
 const revision = "a".repeat(40);
 const repo = "owner/repository";
@@ -114,6 +116,48 @@ const local = (root: string) => ({
 });
 
 describe("graph source bindings", () => {
+  it("compiles and disposes an owned workspace graph snapshot without Canvas", async () => {
+    const root = await fixture();
+    const modelDir = path.join(root, ".radius");
+    const stagingRoot = path.join(root, "staging");
+    await fs.mkdir(modelDir);
+    await fs.writeFile(path.join(modelDir, "app.bicep"), "controlled model");
+    await fs.writeFile(path.join(modelDir, "bicepconfig.json"), "{}");
+    const { sources, calls } = harness(root);
+    const graph = createGraphOrchestrator({
+      stage: sources.stage,
+      compile: async (content, _path, { radArtifactsDir }) => {
+        expect(content).toBe("controlled model");
+        expect(
+          await fs.readFile(
+            path.join(radArtifactsDir, "bicepconfig.json"),
+            "utf8"
+          )
+        ).toBe("{}");
+        return ["controlled graph"];
+      },
+      diff: () => {
+        throw new Error("Unexpected comparison");
+      }
+    });
+    const prepared = await graph.prepare(await sources.read(local(root)));
+    try {
+      expect(prepared.selection.source.kind).toBe("workspace");
+      const staged = prepared.staged;
+      if (!staged?.owned) throw new Error("Expected an owned graph snapshot");
+      expect(await fs.readdir(stagingRoot)).toEqual([
+        path.basename(staged.dir)
+      ]);
+      expect(await graph.compilePrepared(prepared)).toEqual([
+        "controlled graph"
+      ]);
+    } finally {
+      await graph.disposePrepared(prepared);
+    }
+    expect(await fs.readdir(stagingRoot)).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
   it("rechecks the selected workspace branch before a later graph operation", async () => {
     const root = await fixture();
     const { sources, checkout } = harness(root);

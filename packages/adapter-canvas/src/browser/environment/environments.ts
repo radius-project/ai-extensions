@@ -1,4 +1,4 @@
-import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
+import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { requireSuccessfulJsonResponse } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { isRecord, readArray, readRecord, readString } from "../json.js";

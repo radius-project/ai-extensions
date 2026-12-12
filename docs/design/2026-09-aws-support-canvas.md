@@ -153,11 +153,11 @@ Section 4 reports what discovery found and offers a refresh. The selectors popul
 
 VPC and Subnets have no Azure counterpart, because AWS managed data and messaging services are VPC-bound where the Azure equivalents take no network input.
 
-- **VPC and Subnets are filled in from the cluster.** The cluster's VPC is selected, and its private subnets are checked — the selection that works for workloads reaching a managed service. Public subnets appear in the list but are left unchecked.
+- **VPC and Subnets are filled in from the cluster.** The cluster's VPC is selected, and one private subnet in each availability zone is checked (the one with the lowest ID): the selection that works for workloads reaching a managed service. Public subnets appear in the list but are left unchecked.
 - **Another VPC can be chosen**, and the form warns that reaching it needs peering or a transit gateway, which Radius does not create.
 - **Subnets are limited to the selected VPC**, and the list states each subnet's availability zone.
 - **Each subnet is labelled public or private**, derived from whether its route table reaches an internet gateway. A public subnet can still be selected, and selecting one warns that anything provisioned there is reachable from the internet.
-- **A selection must span at least two availability zones.** A single-zone selection is a field error on Subnets and keeps **Create Environment** disabled until a second zone is added. When the cluster's private subnets do not span two zones, the form says so and leaves the selection empty rather than guessing.
+- **A selection must span at least two availability zones, with one subnet in each.** A single-zone selection is a field error on Subnets and keeps **Create Environment** disabled until a second zone is added. So is a second subnet in a zone that already has one, because Amazon ElastiCache Serverless places a VPC endpoint in the subnets and a VPC endpoint takes one subnet per zone. When the cluster's private subnets do not span two zones, the form says so and leaves the selection empty rather than guessing.
 
 #### What happens when you click Create Environment
 

@@ -38,7 +38,10 @@ const EXPECTED_FUNCTIONS = [
   "admitApplicationDelete",
   "admitEnvironmentDelete",
   "classifyCompletedDeleteEnvRun",
+  "findDeleteResultArtifact",
   "evaluateDeleteConflictEvidence",
+  "evaluateEnvironmentDeleteFailure",
+  "evaluateForcedDeleteResult",
   "displayGhCommand",
   "extractAppName",
   "literalWorkflowApplication",
@@ -248,6 +251,7 @@ const EXPECTED_FUNCTIONS = [
   "parseAwsZoneTypes",
   "parseAwsSubnets",
   "awsSubnetZones",
+  "awsSubnetZonesWithSeveral",
   "defaultAwsSubnetSelection",
   "isAwsSetupNetworkInput",
   "buildRemediation",
@@ -263,6 +267,8 @@ const EXPECTED_FUNCTIONS = [
 
 const EXPECTED_VALUES = [
   "DELETE_FAILED_STATUS",
+  "DELETE_RESULT_ARTIFACT",
+  "DELETE_RESULT_FILE",
   "ABANDONED_DEPLOYMENT_DESCRIPTION",
   "BARE_GH_COMMAND_PRESENTATION",
   "DEPLOYMENT_MONITOR_LIMITS",

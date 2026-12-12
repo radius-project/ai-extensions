@@ -347,7 +347,7 @@ describe("cloneFixtureAtBaseline", () => {
       cloneFixtureAtBaseline(fake.ports, fixture, "radtest-canvas-x", unwind)
     ).rejects.toThrow(
       `The pinned baseline ${BASELINE} isn't in ${REPOSITORY}. ` +
-        `Push it to the branch that keeps it (${BRANCH} for the Azure baseline, baselines/aws for the AWS one) before running. Nothing was changed.`
+        `Push it to the branch that keeps it (${BRANCH} for the Azure baseline, baselines/aws for the AWS one, baselines/aws-recipes for the AWS recipes one) before running. Nothing was changed.`
     );
     expect(fake.commands.calls.map((call) => call.args.slice(0, 2))).toEqual([
       ["repo", "clone"],

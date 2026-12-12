@@ -55,8 +55,8 @@ const baseline = {
 
 describe("coverage summary", () => {
   it.each([
-    "/repo/packages/graph-react/src/graph.ts",
-    "C:\\repo\\packages\\graph-react\\src\\graph.ts"
+    "/repo/packages/react-graph/src/graph.ts",
+    "C:\\repo\\packages\\react-graph\\src\\graph.ts"
   ])(
     "reports the extracted graph with the real baseline for %s",
     (graphPath) => {
@@ -80,11 +80,11 @@ describe("coverage summary", () => {
         accepted
       );
 
-      expect(accepted.packages["graph-react"].branches).toBeGreaterThanOrEqual(
+      expect(accepted.packages["react-graph"].branches).toBeGreaterThanOrEqual(
         accepted.newlyExtracted.browser.branches
       );
-      expect(rows.find((row) => row.scope === "graph-react")).toEqual({
-        scope: "graph-react",
+      expect(rows.find((row) => row.scope === "react-graph")).toEqual({
+        scope: "react-graph",
         metrics: {
           statements: { current: 100, baseline: 100, delta: 0 },
           branches: { current: 99.5, baseline: 99.5, delta: 0 },
@@ -93,7 +93,7 @@ describe("coverage summary", () => {
         }
       });
       expect(formatCoverageMarkdown(rows)).toContain(
-        "| `graph-react` | 100.00% | +0.00 pp | 99.50% | +0.00 pp |"
+        "| `react-graph` | 100.00% | +0.00 pp | 99.50% | +0.00 pp |"
       );
     }
   );

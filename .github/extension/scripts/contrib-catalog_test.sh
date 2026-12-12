@@ -75,7 +75,7 @@ test_pins_the_aws_pack() {
     assert_pinned "${pack}" secrets "${SECURITY_REF}"
     # aws-eks recipes are pinned to the pack's commit by the AWS workflow.
     local artifact
-    for artifact in containers mysqldatabases; do
+    for artifact in containers mysqldatabases postgresqldatabases sqlserverdatabases rediscaches mongodatabases rabbitmq objectstorage search models; do
         grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/${artifact}:latest'" "${pack}" ||
             fail "the helper changed the aws-eks ${artifact} recipe"
     done

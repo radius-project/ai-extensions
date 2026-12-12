@@ -15,6 +15,9 @@
         "cloudformation:CancelResourceRequest",
         "cloudformation:DescribeType",
         "rds:*",
+        "elasticache:*",
+        "es:*",
+        "mq:*",
         "eks:DescribeCluster",
         "eks:ListClusters",
         "ec2:Describe*"
@@ -27,7 +30,7 @@
       }
     },
     {
-      "Sid": "EncryptRdsStorage",
+      "Sid": "EncryptRecipeStorage",
       "Effect": "Allow",
       "Action": ["kms:DescribeKey", "kms:CreateGrant"],
       "Resource": "*",
@@ -35,8 +38,49 @@
         "StringEquals": {
           "kms:ViaService": [
             "rds.${MAIN_REGION}.amazonaws.com",
-            "rds.${SECOND_REGION}.amazonaws.com"
+            "rds.${SECOND_REGION}.amazonaws.com",
+            "elasticache.${MAIN_REGION}.amazonaws.com",
+            "elasticache.${SECOND_REGION}.amazonaws.com",
+            "mq.${MAIN_REGION}.amazonaws.com",
+            "mq.${SECOND_REGION}.amazonaws.com"
           ]
+        }
+      }
+    },
+    {
+      "Sid": "RecipeNetworkInTestRegions",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:CreateNetworkInterface",
+        "ec2:CreateNetworkInterfacePermission",
+        "ec2:DeleteNetworkInterface",
+        "ec2:DeleteNetworkInterfacePermission",
+        "ec2:DetachNetworkInterface",
+        "ec2:ModifyNetworkInterfaceAttribute",
+        "ec2:CreateVpcEndpoint",
+        "ec2:DeleteVpcEndpoints",
+        "ec2:CreateTags"
+      ],
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": ["${MAIN_REGION}", "${SECOND_REGION}"]
+        }
+      }
+    },
+    {
+      "Sid": "RecipeBucketsInTestRegions",
+      "Effect": "Allow",
+      "Action": "s3:*",
+      "Resource": [
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${MAIN_REGION}-an",
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${MAIN_REGION}-an/*",
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${SECOND_REGION}-an",
+        "arn:aws:s3:::objectstorage-*-${ACCOUNT}-${SECOND_REGION}-an/*"
+      ],
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": ["${MAIN_REGION}", "${SECOND_REGION}"]
         }
       }
     },
@@ -121,7 +165,9 @@
       "Action": "iam:PassRole",
       "Resource": "arn:aws:iam::${ACCOUNT}:role/radius/apps/${FIXTURE_REPO_ID}/*",
       "Condition": {
-        "StringEquals": { "iam:PassedToService": "pods.eks.amazonaws.com" }
+        "StringEquals": {
+          "iam:PassedToService": "pods.eks.amazonaws.com"
+        }
       }
     },
     {
@@ -173,7 +219,9 @@
       "Action": "iam:PassRole",
       "Resource": "*",
       "Condition": {
-        "StringNotEquals": { "iam:PassedToService": "pods.eks.amazonaws.com" }
+        "StringNotEquals": {
+          "iam:PassedToService": "pods.eks.amazonaws.com"
+        }
       }
     },
     {

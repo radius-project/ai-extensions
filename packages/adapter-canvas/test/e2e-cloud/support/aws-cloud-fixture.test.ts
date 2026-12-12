@@ -491,6 +491,41 @@ describe("collectAwsPreflightFindings", () => {
       ]
     ],
     [
+      "an earlier run's serverless cache, and one being deleted whose tags AWS won't give",
+      (w) => {
+        const name = "radtest-aws-old-main";
+        for (const [cache, status] of [
+          ["redis-oldmain000000", "available"],
+          ["redis-deleting00000", "deleting"]
+        ] as const)
+          w.aws.elasticache.addCache({
+            name: cache,
+            region: MAIN.region,
+            securityGroupIds: [`sg-cluster-${MAIN.name}`],
+            tags: recipeTags(name),
+            status
+          });
+      },
+      [
+        `ElastiCache serverless cache redis-oldmain000000 (available) in ${MAIN.region} is left from an earlier run. ${CLEANUP}`,
+        `ElastiCache serverless cache redis-deleting00000 (deleting) in ${MAIN.region} is listed, but AWS didn't give its tags is left from an earlier run. ${CLEANUP}`
+      ]
+    ],
+    [
+      "an earlier run's serverless cache in the Region without DocumentDB",
+      (w) => {
+        w.aws.elasticache.addCache({
+          name: "redis-oldsecond00000",
+          region: SECOND.region,
+          securityGroupIds: [`sg-cluster-${SECOND.name}`],
+          tags: recipeTags("radtest-aws-old-second")
+        });
+      },
+      [
+        `ElastiCache serverless cache redis-oldsecond00000 (available) in ${SECOND.region} is left from an earlier run. ${CLEANUP}`
+      ]
+    ],
+    [
       "an earlier run's environment on the deploy role",
       (w) => {
         addLiveEnvironment(
@@ -605,6 +640,27 @@ describe("collectAwsPreflightFindings", () => {
       expect.stringMatching(
         /^Could not check what earlier runs left: aws rds describe-db-instances: .*AccessDenied/
       )
+    ]);
+  });
+
+  it("reports a DocumentDB read in the Region without DocumentDB that fails another way", async () => {
+    const w = world();
+    const run = w.aws.run.bind(w.aws);
+    w.aws.run = (args) =>
+      (
+        args[1] === "describe-db-clusters" &&
+        args.includes(SECOND.region) &&
+        args.includes("Name=engine,Values=docdb")
+      ) ?
+        {
+          code: 254,
+          stdout: "",
+          stderr:
+            "\naws: [ERROR]: An error occurred (InvalidParameterValue) when calling the DescribeDBClusters operation: Unrecognized engine name: bogus\n"
+        }
+      : run(args);
+    expect(await findings(w)).toEqual([
+      "Could not check what earlier runs left: aws rds describe-db-clusters: aws: [ERROR]: An error occurred (InvalidParameterValue) when calling the DescribeDBClusters operation: Unrecognized engine name: bogus"
     ]);
   });
 

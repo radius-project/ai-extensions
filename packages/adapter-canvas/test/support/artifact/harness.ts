@@ -3,6 +3,7 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   writeFileSync
 } from "node:fs";
@@ -97,7 +98,11 @@ export async function runArtifactSmoke(
   updateApproval: "approve" | "decline" | "unavailable" = "approve",
   profileDirectory?: string
 ): Promise<ArtifactSmokeResult> {
-  const root = mkdtempSync(join(tmpdir(), "radius-artifact-smoke-"));
+  // Native resolution expands Windows 8.3 aliases, matching the checkout
+  // identity the shipped extension derives for the strict subprocess checks.
+  const root = realpathSync.native(
+    mkdtempSync(join(tmpdir(), "radius-artifact-smoke-"))
+  );
   const fakeRad = join(root, process.platform === "win32" ? "rad.exe" : "rad");
   const fakeBicep = join(
     profileDirectory ?? root,
@@ -129,6 +134,9 @@ export async function runArtifactSmoke(
         RADIUS_ARTIFACT_UPDATE_APPROVAL: updateApproval,
         HOME: profileDirectory ?? root,
         USERPROFILE: profileDirectory ?? root,
+        TMPDIR: root,
+        TEMP: root,
+        TMP: root,
         RADIUS_ARTIFACT_PATH: resolve(artifactPath),
         RADIUS_ARTIFACT_ROOT: resolve(artifactRoot),
         RADIUS_ARTIFACT_WORKSPACE: root,

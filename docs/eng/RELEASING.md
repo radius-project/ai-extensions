@@ -27,11 +27,11 @@ A stable release publishes exactly one tag, `<plugin>@<version>`, and it points 
 | `plugins/*/`               | -                                | **The discovery anchor.** Plugin manifest and readme. |
 | `extensions/*/`            | the plugin name                  | **The shipped extension.** Package, skills, assets.   |
 | `packages/core/`           | `@radius-project/core`           | UI-agnostic product core and graph model library.     |
-| `packages/graph-react/`    | `@radius-project/graph-react`    | React graph renderer library.                         |
+| `packages/react-graph/`    | `@radius-project/react-graph`    | React graph renderer library.                         |
 | `packages/adapter-shared/` | `@radius-project/adapter-shared` | Shared adapter helpers.                               |
 | `packages/adapter-canvas/` | `@radius-project/adapter-canvas` | Copilot canvas adapter; builds the bundle.            |
 
-Today `plugins/` holds one entry, `radius`, paired with `extensions/radius/`. The split mirrors [`github/awesome-copilot`](https://github.com/github/awesome-copilot): `pnpm-workspace.yaml` lists `extensions/*` because that is where a plugin's `package.json` lives, while `plugins/` stays the directory the registry scans. The plugin and internal adapters stay private. `@radius-project/adapter-shared` and `@radius-project/adapter-canvas` are listed in `ignore` in [`.changeset/config.json`](../../.changeset/config.json), so their versions do not change during a release. The public graph libraries, `@radius-project/core` and `@radius-project/graph-react`, declare `publishConfig.access: public` and are versioned separately with `pnpm run version:libraries`.
+Today `plugins/` holds one entry, `radius`, paired with `extensions/radius/`. The split mirrors [`github/awesome-copilot`](https://github.com/github/awesome-copilot): `pnpm-workspace.yaml` lists `extensions/*` because that is where a plugin's `package.json` lives, while `plugins/` stays the directory the registry scans. The plugin and internal adapters stay private. `@radius-project/adapter-shared` and `@radius-project/adapter-canvas` are listed in `ignore` in [`.changeset/config.json`](../../.changeset/config.json), so their versions do not change during a release. The public graph libraries, `@radius-project/core` and `@radius-project/react-graph`, declare `publishConfig.access: public` and are versioned separately with `pnpm run version:libraries`.
 
 [`privatePackages.version`](https://changesets.dev/guide/config#privatepackages) is enabled so Changesets versions plugins it will never publish to a registry. `privatePackages.tag` is deliberately disabled: the generic Changesets tag command scans every eligible package and tags the source commit, while the plugin release workflow must create only the selected plugin's tag, on its artifact commit. The `ignore` list keeps the internal adapter workspaces inert.
 
@@ -47,7 +47,7 @@ Each plugin package owns a `build` script that assembles its own `.artifacts/<na
 | `plugins/<plugin>/plugin.json`                                    | Derived - `version`.                                                        |
 | `.github/plugin/marketplace.json` plugin entry                    | Derived; an edge publish retargets and restamps its generated catalog copy. |
 | `.github/plugin/marketplace.json` `metadata`                      | Independent marketplace version; plugin release commands preserve it.       |
-| `packages/core/package.json`, `packages/graph-react/package.json` | Bumped separately by `pnpm run version:libraries`.                          |
+| `packages/core/package.json`, `packages/react-graph/package.json` | Bumped separately by `pnpm run version:libraries`.                          |
 | Internal adapter `package.json` files                             | Not versioned - ignored by Changesets.                                      |
 
 `pnpm run version` remains the all-plugin local command. The release workflow uses `scripts/release-version.mjs`, which temporarily extends `.changeset/config.json`'s existing ignore list with every plugin outside the selected scope, invokes the Changesets CLI without `--ignore`, restores the original config bytes even when versioning fails, and then runs the same manifest synchronization. The temporary config is necessary because Changesets rejects CLI `--ignore` when the checked-in config already ignores internal packages. CI runs `pnpm run version:check`; `pnpm run version:sync` repairs drift across all plugins.
@@ -72,9 +72,11 @@ The non-blocking Changesets workflow creates or updates a pull request comment s
 
 ## Releasing npm graph libraries
 
-The [Release npm libraries workflow](../../.github/workflows/release-libraries.yml) is manual and accepts only `main`. It does not publish on a push or a plugin release. It keeps the existing public names: `@radius-project/core/graph` and `/domain` supply browser-safe contracts, and `@radius-project/graph-react` supplies the React renderer and CSS. The packed core root and graph-react `presentation` subpath remain private workspace APIs.
+The [Release npm libraries workflow](../../.github/workflows/release-libraries.yml) is manual and accepts only `main`. It does not publish on a push or a plugin release. `@radius-project/core/graph` and `/domain` supply browser-safe contracts, and `@radius-project/react-graph` supplies the React renderer and CSS. The core root and the renderer's `presentation` subpath remain workspace-only.
 
 Before the first run, an npm package owner must create or reserve both scoped packages and configure their [trusted publishers](https://docs.npmjs.com/trusted-publishers/). Use GitHub organization `radius-project`, repository `ai-extensions`, workflow filename `release-libraries.yml`, and environment `npm`. Allow direct `npm publish`, not only staged publishing. npm requires a package to exist before its trusted publisher can be configured; complete that one-time setup through the package owner's approved process. Do not add a long-lived npm token to this repository. Add required reviewers and a `main` branch rule to the GitHub `npm` environment. Configure each new trusted publisher shortly before its first release because unused configurations expire.
+
+Before the first release of `@radius-project/react-graph`, configure its trusted publisher under that exact name. The old renderer's configuration does not carry over; `@radius-project/core` needs no change for the rename.
 
 1. Merge library changes with a library-only Changeset.
 2. On a release branch, run `pnpm install --frozen-lockfile`, `pnpm run version:libraries`, and `pnpm install --lockfile-only`. Submit the changed library versions, changelogs, consumed Changesets, and lockfile as a signed release pull request. Do not run the plugin version command.

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   awsSubnetZones,
+  awsSubnetZonesWithSeveral,
   defaultAwsSubnetSelection,
   isAwsSetupNetworkInput,
   parseAwsSubnets,
@@ -357,6 +358,59 @@ describe("subnet selection", () => {
 
   it("does not count a standard subnet without a zone name", () => {
     expect(awsSubnetZones([subnet("subnet-a", "")], ["subnet-a"])).toEqual([]);
+  });
+
+  it("selects one private subnet per zone, the one with the lowest ID", () => {
+    const several = [
+      subnet("subnet-b2", "us-west-2b"),
+      subnet("subnet-a2", "us-west-2a"),
+      subnet("subnet-a1", "us-west-2a"),
+      subnet("subnet-b1", "us-west-2b"),
+      subnet("subnet-b3", "us-west-2b"),
+      subnet("subnet-a0", "us-west-2a", { routing: "public" }),
+      subnet("subnet-c0", "us-west-2c", { vpcId: "vpc-2" }),
+      subnet("subnet-00", "")
+    ];
+    expect(defaultAwsSubnetSelection(several, "vpc-1")).toEqual([
+      "subnet-a1",
+      "subnet-b1"
+    ]);
+  });
+
+  it("selects nothing when several private subnets share one zone", () => {
+    expect(
+      defaultAwsSubnetSelection(
+        [subnet("subnet-a1", "us-west-2a"), subnet("subnet-a2", "us-west-2a")],
+        "vpc-1"
+      )
+    ).toEqual([]);
+  });
+
+  it("lists the zones that hold more than one chosen subnet", () => {
+    const several = [
+      subnet("subnet-a1", "us-west-2a"),
+      subnet("subnet-a2", "us-west-2a"),
+      subnet("subnet-b1", "us-west-2b"),
+      subnet("subnet-c1", "us-west-2c"),
+      subnet("subnet-c2", "us-west-2c"),
+      subnet("subnet-x1", ""),
+      subnet("subnet-x2", "")
+    ];
+    expect(
+      awsSubnetZonesWithSeveral(several, [
+        "subnet-c2",
+        "subnet-c1",
+        "subnet-a1",
+        "subnet-a2",
+        "subnet-b1",
+        "subnet-x1",
+        "subnet-x2"
+      ])
+    ).toEqual(["us-west-2a", "us-west-2c"]);
+    expect(
+      awsSubnetZonesWithSeveral(several, ["subnet-a1", "subnet-b1"])
+    ).toEqual([]);
+    expect(awsSubnetZonesWithSeveral(several, [])).toEqual([]);
   });
 });
 

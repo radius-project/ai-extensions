@@ -1,4 +1,4 @@
-import type { RadiusGraphProps } from "@radius-project/graph-react";
+import type { RadiusGraphProps } from "@radius-project/react-graph";
 import type { GraphMount } from "../../../src/browser/graph/surface.js";
 
 export function createRecordingMount() {

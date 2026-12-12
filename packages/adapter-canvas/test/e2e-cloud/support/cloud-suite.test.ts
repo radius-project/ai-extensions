@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { AWS_JOURNEY_PROFILES } from "./aws-journey-profile.js";
 import {
   AWS_HOOK_TIMEOUT_MS,
-  AWS_STAGE_TIMEOUTS_MS,
-  AWS_SUITE_TIMEOUT_MS
+  awsStageTimeouts,
+  awsSuiteTimeoutMs
 } from "./aws-timeout-budget.js";
 import {
   CLOUD_E2E_CLOUD_ENV,
@@ -34,8 +35,8 @@ describe("resolveCloudE2ECloud", () => {
 
 describe("selectCloudSuite", () => {
   it("gives each cloud its own spec and output folders", () => {
-    const azure = selectCloudSuite("azure", "harness");
-    const aws = selectCloudSuite("aws", "harness");
+    const azure = selectCloudSuite("azure", "harness", "baseline");
+    const aws = selectCloudSuite("aws", "harness", "baseline");
     expect([azure.testMatch, aws.testMatch]).toEqual([
       "**/create-environment.cloud.spec.ts",
       "**/aws-environment.cloud.spec.ts"
@@ -44,18 +45,29 @@ describe("selectCloudSuite", () => {
     expect(azure.reportFolder).not.toBe(aws.reportFolder);
   });
 
-  it("uses the AWS budget for AWS, whatever the host, and the host's for Azure", () => {
-    expect(selectCloudSuite("aws", "harness").globalTimeout).toBe(
-      AWS_SUITE_TIMEOUT_MS
-    );
-    expect(selectCloudSuite("azure", "harness").globalTimeout).toBe(
-      CLOUD_SUITE_TIMEOUT_MS
-    );
-    expect(selectCloudSuite("azure", "copilot-app").globalTimeout).toBe(
-      COPILOT_APP_SUITE_TIMEOUT_MS
-    );
-    expect(selectCloudSuite("aws", "harness").timeout).toBe(
-      Math.max(...Object.values(AWS_STAGE_TIMEOUTS_MS), AWS_HOOK_TIMEOUT_MS)
-    );
-  });
+  it.each(AWS_JOURNEY_PROFILES)(
+    "uses the host's budget for Azure, whatever the AWS profile (%s)",
+    (profile) => {
+      expect(selectCloudSuite("azure", "harness", profile).globalTimeout).toBe(
+        CLOUD_SUITE_TIMEOUT_MS
+      );
+      expect(
+        selectCloudSuite("azure", "copilot-app", profile).globalTimeout
+      ).toBe(COPILOT_APP_SUITE_TIMEOUT_MS);
+    }
+  );
+
+  it.each(AWS_JOURNEY_PROFILES)(
+    "uses the AWS budget of the %s profile",
+    (profile) => {
+      const aws = selectCloudSuite("aws", "harness", profile);
+      expect(aws.globalTimeout).toBe(awsSuiteTimeoutMs(profile));
+      expect(aws.timeout).toBe(
+        Math.max(
+          ...Object.values(awsStageTimeouts(profile)),
+          AWS_HOOK_TIMEOUT_MS
+        )
+      );
+    }
+  );
 });

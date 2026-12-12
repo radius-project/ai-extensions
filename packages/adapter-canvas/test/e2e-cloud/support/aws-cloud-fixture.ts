@@ -19,10 +19,10 @@ import {
   awsDetail,
   awsError,
   RADIUS_TEST_REGION,
-  rdsLabels,
   rdsScopes,
   readAws,
-  readRdsFootprint,
+  readRecipeFootprint,
+  recipeLabels,
   readRecipeSecrets,
   recipeSecretLabel,
   recipeSecretSelector,
@@ -403,12 +403,14 @@ async function leftoverFindings(
   ports: AwsPreflightPorts
 ): Promise<string[]> {
   const findings: string[] = [];
-  for (const scope of await rdsScopes(config, ports))
-    for (const item of rdsLabels(
-      scope.region,
-      await readRdsFootprint(ports, scope)
-    ))
-      findings.push(`${item.label} is left from an earlier run. ${CLEANUP}`);
+  for (const scope of await rdsScopes(config, ports)) {
+    const footprint = await readRecipeFootprint(ports, scope);
+    for (const label of [
+      ...recipeLabels(scope.region, footprint).map((item) => item.label),
+      ...footprint.services.unresolved
+    ])
+      findings.push(`${label} is left from an earlier run. ${CLEANUP}`);
+  }
   for (const cluster of config.clusters) {
     const where = `on cluster ${clusterLabel(cluster)}`;
     for (const item of selectLeakedClusterWorkloads(

@@ -2,11 +2,12 @@
 // wizard's Infrastructure section. The VPC is the selected EKS cluster's VPC,
 // shown as text. Subnets is a checklist of that VPC's subnets that states each
 // subnet's availability zone and routing. Only subnets in standard zones can be
-// checked, and a selection must span two zones.
+// checked, and a selection must span two zones with one subnet in each.
 
 import {
   AWS_MINIMUM_SUBNET_ZONES,
   awsSubnetZones,
+  awsSubnetZonesWithSeveral,
   defaultAwsSubnetSelection,
   enableAccessEntriesCommand,
   type AwsCliErrorKind,
@@ -37,7 +38,12 @@ export const AWS_UNUSABLE_SUBNET_ERROR =
 export const AWS_SUBNET_ZONES_ERROR =
   "Select subnets in at least two availability zones.";
 export const AWS_SUBNET_NOTE =
-  "Two availability zones are required. Local Zone, Wavelength Zone, and Outpost subnets can't be selected.";
+  "Select one subnet in each of at least two availability zones. Local Zone, Wavelength Zone, and Outpost subnets can't be selected.";
+
+/** The error for a selection with more than one subnet in some zone. */
+export function awsSubnetSharedZoneError(zones: readonly string[]): string {
+  return `Select only one subnet in each availability zone. More than one is selected in ${zones.join(", ")}.`;
+}
 export const AWS_NO_PRIVATE_ZONES_NOTE =
   "The cluster's VPC doesn't have private subnets in two availability zones, so no subnets are selected. Select subnets in at least two zones.";
 export const AWS_PUBLIC_SUBNET_WARNING =
@@ -279,9 +285,11 @@ export function awsSubnetSelectionError(
       .map((subnet) => subnet.id)
   );
   if (selected.some((id) => !usable.has(id))) return AWS_UNUSABLE_SUBNET_ERROR;
-  return awsSubnetZones(subnets, selected).length >= AWS_MINIMUM_SUBNET_ZONES ?
-      ""
-    : AWS_SUBNET_ZONES_ERROR;
+  if (awsSubnetZones(subnets, selected).length < AWS_MINIMUM_SUBNET_ZONES) {
+    return AWS_SUBNET_ZONES_ERROR;
+  }
+  const shared = awsSubnetZonesWithSeveral(subnets, selected);
+  return shared.length === 0 ? "" : awsSubnetSharedZoneError(shared);
 }
 
 /**

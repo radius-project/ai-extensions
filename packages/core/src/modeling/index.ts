@@ -19,8 +19,15 @@ export type {
   AppModelFreshness,
   AppModelFreshnessInput,
   AppModelFreshnessStatus,
+  AppModelStage,
   AppOrigin
 } from "./app-origin.js";
+export {
+  STAGE_MODEL_PATH,
+  deployStages,
+  stagesBeforeDeploy
+} from "./deploy-preparation.js";
+export type { DeployPreparationStage } from "./deploy-preparation.js";
 
 export {
   CONCURRENT_EDIT_MESSAGE,

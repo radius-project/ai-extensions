@@ -209,12 +209,14 @@ describe("model authoring owner", () => {
 
   it("allows standalone publication in an unrelated worktree", async () => {
     const { owner, target } = fixture();
-    expect(() => owner.assertStandalone(target.workspace)).toThrow(
+    expect(() => owner.captureStandaloneWorkspace(target.workspace)).toThrow(
       "active managed Radius authoring request"
     );
-    expect(() => owner.assertStandalone("/other-worktree")).not.toThrow();
+    expect(() =>
+      owner.captureStandaloneWorkspace("/other-worktree")
+    ).not.toThrow();
     await owner.close();
-    expect(() => owner.assertStandalone(target.workspace)).toThrow(
+    expect(() => owner.captureStandaloneWorkspace(target.workspace)).toThrow(
       "Radius publication is shutting down"
     );
   });

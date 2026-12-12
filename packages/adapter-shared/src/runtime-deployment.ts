@@ -475,6 +475,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
                 publishDelivery(invocation, () =>
                   repair.coordinate({
                     appFile: invocation.target.appFile,
+                    provider: invocation.target.provider,
                     state,
                     attemptId: invocation.attemptId,
                     generation: invocation.generation,

@@ -70,6 +70,7 @@ export default defineConfig({
       "src/runtime/app-model-handoff.test.ts",
       "src/runtime/canvas-model-authoring.test.ts",
       "src/runtime/model-authoring-owner.test.ts",
+      "src/runtime/managed-model-publication.test.ts",
       "src/runtime/modeling-activity.test.ts",
       "src/runtime/create-radius-canvas.test.ts",
       "src/graph-source-options.test.ts",
@@ -113,6 +114,7 @@ export default defineConfig({
       "src/server/services/deploy-request.test.ts",
       "src/server/services/{deployment-views,deployment-abandonment,deployment-abandonment-view,deployment-cleanup-details,deployed-view-state}.test.ts",
       "src/server/routes/deployments.test.ts",
+      "src/runtime/application-delete-tools.test.ts",
       "src/server/services/application-delete-reconciliation.test.ts",
       "../adapter-shared/src/immutable-delete-bundle.test.ts",
       "../adapter-shared/src/application-delete-recovery.test.ts",
@@ -137,6 +139,8 @@ export default defineConfig({
       "test/e2e-cloud/support/workflow-run-observer.test.ts",
       "test/e2e-cloud/support/cloud-discovery-diagnostics.test.ts",
       "test/e2e-cloud/support/aws-cloud-cleanup{,-ports}.test.ts",
+      "test/e2e-cloud/support/aws-connection-probe.test.ts",
+      "test/e2e-cloud/support/{aws-snapshot-check,aws-recipe-stage}.test.ts",
       "test/e2e-cloud/support/{aws-run-teardown,cloud-canvas-steps,github-fixture}.test.ts",
       "test/integration/runtime/aws-cleanup-stop-points.test.ts",
       "test/ci/cloud-e2e-azure-cluster-sweep.test.ts",
@@ -164,8 +168,8 @@ export default defineConfig({
           name: "canvas-reliability"
         }
       },
-      "../graph-react/vitest.config.ts",
-      "../graph-react/vitest.component.config.ts"
+      "../react-graph/vitest.config.ts",
+      "../react-graph/vitest.component.config.ts"
     ]
   }
 });

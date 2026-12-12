@@ -315,7 +315,7 @@ async function hostScenario({
         fixture,
         "node_modules",
         "@radius-project",
-        "graph-react",
+        "react-graph",
         "dist",
         "styles.css"
       ),
@@ -623,7 +623,7 @@ async function qualify(root, seeds, output, { auditCss = false } = {}) {
       env,
       join(output, "library-build.log")
     );
-    for (const name of ["core", "graph-react"]) {
+    for (const name of ["core", "react-graph"]) {
       run(
         "pnpm",
         ["pack", "--pack-destination", candidates],
@@ -633,7 +633,7 @@ async function qualify(root, seeds, output, { auditCss = false } = {}) {
       );
     }
   }
-  for (const name of ["core", "graph-react"]) {
+  for (const name of ["core", "react-graph"]) {
     const files = readdirSync(candidates).filter(
       (file) =>
         file.startsWith(`radius-project-${name}-`) && file.endsWith(".tgz")
@@ -686,7 +686,7 @@ async function qualify(root, seeds, output, { auditCss = false } = {}) {
       fixture,
       "node_modules",
       "@radius-project",
-      "graph-react",
+      "react-graph",
       "package.json"
     )
   );
@@ -696,7 +696,7 @@ async function qualify(root, seeds, output, { auditCss = false } = {}) {
       fixture,
       "node_modules",
       "@radius-project",
-      "graph-react",
+      "react-graph",
       "package.json"
     )
   );

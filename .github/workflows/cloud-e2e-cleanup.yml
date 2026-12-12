@@ -1636,7 +1636,7 @@ jobs:
   # and each job's selectors take only its own cloud's names, so neither job
   # can delete the other's retry inputs. The sweep itself is TypeScript, in
   # aws-cloud-cleanup.ts: for each stale AWS environment it deletes the app,
-  # sweeps the MySQL recipe's RDS leftovers and the Radius workloads, checks
+  # sweeps the recipes' AWS leftovers and the Radius workloads, checks
   # nothing is left, and only then removes the environment's deploy-role
   # access (with the product's own removal code), records, state, and GitHub
   # environment. A failure keeps everything a retry needs.

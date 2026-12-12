@@ -274,7 +274,7 @@ Preserve the user-facing plugin entry points and authoring skill behavior while 
 
 #### Build & packaging
 
-Application/environment coordination remains workspace-only and bundled into the Radius plugin. Core's source root barrel is not a public npm coordination API: its packed exports are `/graph`, `/domain` and `/package.json`. Those graph/domain libraries and graph-react are separate release surfaces. This extraction introduces no new published coordination product, service or plugin.
+Application/environment coordination remains workspace-only and bundled into the Radius plugin. Core's source root barrel is not a public npm coordination API: its packed exports are `/graph`, `/domain` and `/package.json`. Those graph/domain libraries and react-graph are separate release surfaces. This extraction introduces no new published coordination product, service or plugin.
 
 #### Creating Environments and Applications
 

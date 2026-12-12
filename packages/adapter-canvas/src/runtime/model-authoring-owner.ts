@@ -4,12 +4,15 @@ import type {
   ObservedModelFile
 } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 
 export const AUTHORING_REVISION_POLL_MS = 5_000;
 
 export type AuthoringValidator = (
   appFile: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  workspace: string
 ) => Promise<void>;
 
 export interface AuthoringTarget {
@@ -27,6 +30,7 @@ export interface AuthoringEvents {
 interface AuthoringRequest {
   token: string;
   target: AuthoringTarget;
+  workspaceIdentity: string;
   staging: ManagedModelStaging;
   validate: AuthoringValidator;
   validation: AbortController;
@@ -43,11 +47,29 @@ interface AuthoringRequest {
   nextRevisionCheckAt?: number;
 }
 
-function sameCheckout(left: AuthoringTarget, right: AuthoringTarget): boolean {
+function workspaceIdentity(workspace: string): string {
+  const normalized = resolve(workspace);
+  try {
+    return realpathSync.native(normalized);
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      "code" in error &&
+      (error.code === "ENOENT" || error.code === "ENOTDIR")
+    )
+      return normalized;
+    throw error;
+  }
+}
+
+function sameCheckout(
+  request: AuthoringRequest,
+  target: AuthoringTarget
+): boolean {
   return (
-    left.repo === right.repo &&
-    left.branch === right.branch &&
-    left.workspace === right.workspace
+    request.target.repo === target.repo &&
+    request.target.branch === target.branch &&
+    request.workspaceIdentity === workspaceIdentity(target.workspace)
   );
 }
 
@@ -108,7 +130,7 @@ export function createModelAuthoringOwner(ports: {
       assertCurrent(request);
       if (
         !target ||
-        !sameCheckout(request.target, target) ||
+        !sameCheckout(request, target) ||
         target.sourceRevision !== request.target.sourceRevision
       ) {
         throw new Error("The authoring source or worktree changed.");
@@ -136,6 +158,18 @@ export function createModelAuthoringOwner(ports: {
     return request;
   }
 
+  function assertStandaloneWorkspace(identity: string | null | undefined) {
+    if (closed) throw new Error("Radius publication is shutting down.");
+    if (!identity) return;
+    for (const request of requests.values()) {
+      if (request.workspaceIdentity === identity && request.current()) {
+        throw new Error(
+          "This worktree has an active managed Radius authoring request; use its request token."
+        );
+      }
+    }
+  }
+
   return {
     begin(
       token: string,
@@ -151,17 +185,17 @@ export function createModelAuthoringOwner(ports: {
         throw new Error("Cannot establish a current Radius authoring source.");
       }
       if (requests.has(token)) throw new Error("Duplicate authoring request.");
+      const identity = workspaceIdentity(target.workspace);
+      const replaced = [...requests.values()].filter(
+        (request) => !request.promoted && request.workspaceIdentity === identity
+      );
       const staging =
-        observed ?
-          ports.staging(target.workspace, observed)
-        : ports.staging(target.workspace);
-      for (const request of requests.values()) {
-        if (request.target.workspace === target.workspace && !request.promoted)
-          settle(request);
-      }
+        observed ? ports.staging(identity, observed) : ports.staging(identity);
+      for (const request of replaced) settle(request);
       requests.set(token, {
         token,
         target: { ...target },
+        workspaceIdentity: identity,
         staging,
         validate,
         validation: new AbortController(),
@@ -185,17 +219,19 @@ export function createModelAuthoringOwner(ports: {
         request.nextRevisionCheckAt = now + AUTHORING_REVISION_POLL_MS;
       }
       const check = (request.revisionCheck ??= (async () => {
-        let target: AuthoringTarget | null;
+        let changed: boolean;
         try {
-          target = await ports.resolveTarget();
+          const target = await ports.resolveTarget();
+          changed =
+            !!target?.sourceRevision &&
+            target.sourceRevision !== request.target.sourceRevision &&
+            sameCheckout(request, target);
         } catch {
           ports.warnRevisionUnavailable();
           return;
         }
         if (
-          target?.sourceRevision &&
-          sameCheckout(request.target, target) &&
-          target.sourceRevision !== request.target.sourceRevision &&
+          changed &&
           requests.get(token) === request &&
           request.current() &&
           !request.finalizing
@@ -215,8 +251,9 @@ export function createModelAuthoringOwner(ports: {
       workspace: string | null | undefined
     ) {
       if (closed || !workspace) return undefined;
+      const identity = requests.size ? workspaceIdentity(workspace) : workspace;
       for (const request of requests.values()) {
-        if (request.promoted || request.target.workspace !== workspace)
+        if (request.promoted || request.workspaceIdentity !== identity)
           continue;
         if (!request.current()) {
           settle(request);
@@ -266,16 +303,12 @@ export function createModelAuthoringOwner(ports: {
       await Promise.allSettled(activeWork);
       return !unconfirmedExit;
     },
-    assertStandalone(workspace: string | null | undefined) {
-      if (closed) throw new Error("Radius publication is shutting down.");
-      for (const request of requests.values()) {
-        if (request.target.workspace === workspace && request.current()) {
-          throw new Error(
-            "This worktree has an active managed Radius authoring request; use its request token."
-          );
-        }
-      }
+    captureStandaloneWorkspace(workspace: string | null | undefined) {
+      const identity = workspace ? workspaceIdentity(workspace) : workspace;
+      assertStandaloneWorkspace(identity);
+      return identity;
     },
+    assertStandaloneWorkspace,
     async publish<T>(
       token: string,
       publicationKey: (
@@ -343,7 +376,12 @@ export function createModelAuthoringOwner(ports: {
             await assertCurrentTarget(request);
             assertCurrentBaseline(request);
             await request.staging.validate(
-              (appFile) => request.validate(appFile, request.validation.signal),
+              (appFile) =>
+                request.validate(
+                  appFile,
+                  request.validation.signal,
+                  request.workspaceIdentity
+                ),
               isRadProcessExitUnconfirmed
             );
             return await request.staging.promote(

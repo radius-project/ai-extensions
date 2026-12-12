@@ -11,7 +11,7 @@ export function confirmDialogMarkup(): string {
     <div id="env-confirm-message" style="font-size:13px; color:var(--rad-text-tertiary); line-height:1.5; white-space:pre-wrap;"></div>
     <div id="env-confirm-usage" style="display:none; margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--rad-warning-bg); border:1px solid var(--rad-warning);">
       <div id="env-confirm-usage-label" style="font-size:13px; color:var(--rad-text); line-height:1.4;"></div>
-      <ul id="env-confirm-usage-list" style="margin:6px 0 0; padding-left:20px; font-size:13px; color:var(--rad-text); line-height:1.5;"></ul>
+      <ul id="env-confirm-usage-list" style="margin:6px 0 0; padding-left:20px; font-size:13px; color:var(--rad-text); line-height:1.5; overflow-wrap:anywhere;"></ul>
     </div>
     <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:20px;">
       <button id="env-confirm-cancel" type="button" class="rad-btn rad-btn--neutral" style="margin:0;">Cancel</button>

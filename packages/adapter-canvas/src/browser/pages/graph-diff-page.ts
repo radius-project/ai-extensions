@@ -1,7 +1,7 @@
 import { requireBrowserFunction } from "../globals.js";
 import { asGraphController } from "../graph/surface.js";
 import { clearGraphProgress, createGraphProgress } from "../graph/progress.js";
-import { githubRepositoryUrl } from "@radius-project/graph-react/presentation";
+import { githubRepositoryUrl } from "@radius-project/react-graph/presentation";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { readArray, readBoolean, readNumber, readString } from "../json.js";
 import { populateApplications, populateDiffBranches } from "../repositories.js";
@@ -217,7 +217,7 @@ export function initializeGraphDiffPage(
         } else if (readBoolean(payload, "needsAppBicep")) {
           showStatus(
             context,
-            "Copilot is generating .radius/app.bicep with the Radius app-bicep skill… the diff will appear once it is saved.",
+            "Copilot is generating .radius/app.bicep with the Radius app-model skill… the diff will appear once it is saved.",
             "info"
           );
           // Nothing announces the model's arrival, so the diff only learns by

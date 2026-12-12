@@ -10,7 +10,7 @@ import { resolvePageRegistry, runBrowserEntry } from "../registry.js";
 import type {
   GraphOptions,
   GraphResource
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import type { GraphMount } from "../graph/surface.js";
 import type { BrowserTeardown } from "../lifecycle.js";
 import type { BrowserContext } from "../ports.js";

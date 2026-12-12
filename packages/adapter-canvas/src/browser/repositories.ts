@@ -11,7 +11,7 @@
 // than dispatched with an empty branch the server would resolve to the
 // repository default.
 
-import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
+import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { hasClassToken } from "./html.js";
 import {
   isRecord,

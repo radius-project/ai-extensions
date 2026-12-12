@@ -149,6 +149,10 @@ function normalizeProperty(property, types, active, context) {
   const schema = normalizeTypeReference(property.type, types, active, context);
   if (!flags.readable) schema.writeOnly = true;
   if (!flags.writable) schema.readOnly = true;
+  // Some rules exist only here, such as which data key a referenced secret
+  // must hold, so the description stays with the property.
+  if (typeof property.description === "string" && property.description.trim())
+    schema.description = property.description;
   return { required: flags.required, schema };
 }
 
@@ -197,6 +201,14 @@ function normalizeObject(node, types, active, context) {
   );
 }
 
+// A description is documentation, so a variant that only rewords a base
+// property's description does not redefine the property.
+function schemaShape(schema) {
+  return JSON.stringify(schema, (key, value) =>
+    key === "description" && typeof value === "string" ? undefined : value
+  );
+}
+
 function mergeObjectSchemas(base, variant, context) {
   const properties = {};
   const names = [
@@ -209,8 +221,8 @@ function mergeObjectSchemas(base, variant, context) {
     if (
       base.properties[name] !== undefined &&
       variant.properties[name] !== undefined &&
-      JSON.stringify(base.properties[name]) !==
-        JSON.stringify(variant.properties[name])
+      schemaShape(base.properties[name]) !==
+        schemaShape(variant.properties[name])
     ) {
       throw new Error(`${context} redefines property "${name}" incompatibly.`);
     }

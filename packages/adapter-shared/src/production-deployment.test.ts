@@ -1084,7 +1084,7 @@ describe("shared production deployment composition", () => {
   });
 
   it("dispatches and observes success through the same concrete bindings without Canvas", async () => {
-    const { runtime, calls, directories, diagnostics } = fixture({
+    const { runtime, calls, directories, diagnostics, sendRepair } = fixture({
       dispatch: "success",
       models: {
         "models/repeat.bicep":
@@ -1100,9 +1100,13 @@ describe("shared production deployment composition", () => {
       appFile: "models/repeat.bicep"
     });
     if (!result.ok) throw new Error(result.error);
+    const { observationId } = result.invocation;
     await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
     expect(diagnostics).not.toHaveBeenCalled();
-    expect(result.invocation.state).toMatchObject({
+    const commandCount = calls.length;
+    const observed = runtime.owner.lookup({ observationId });
+    if (observed.kind !== "found") throw new Error("Missing owned invocation");
+    expect(observed.invocation.state).toMatchObject({
       deployStatus: "complete",
       deployAppName: "modeled-app",
       deployRunId: 11,
@@ -1113,6 +1117,8 @@ describe("shared production deployment composition", () => {
         })
       ]
     });
+    expect(calls).toHaveLength(commandCount);
+    expect(sendRepair).not.toHaveBeenCalled();
     expect(events).toHaveBeenCalledExactlyOnceWith("owner/app");
     expect(calls.filter((args) => args[0] === "workflow")).toHaveLength(1);
     expect(directories.length).toBeGreaterThan(0);
@@ -1133,7 +1139,7 @@ describe("shared production deployment composition", () => {
     expect(events).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps confirmed failure repair authority separate from observation", async () => {
+  it("observes a confirmed failure without dispatching or requesting another repair", async () => {
     const { runtime, sendRepair, calls } = fixture({
       dispatch: "failure",
       models: {
@@ -1148,15 +1154,42 @@ describe("shared production deployment composition", () => {
       appFile: "models/repair.bicep"
     });
     if (!result.ok) throw new Error(result.error);
-    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
-    expect(result.invocation.state.deployStatus).toBe("failed");
-    expect(sendRepair).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(sendRepair).toHaveBeenCalledOnce();
+      expect(runtime.owner.hasActiveWork()).toBe(false);
+    });
+    const { observationId } = result.invocation;
+    expect(result.invocation.state).toMatchObject({
+      deployStatus: "failed",
+      deployRunId: 11
+    });
     expect(sendRepair).toHaveBeenCalledWith(
       expect.objectContaining({ appFile: "models/repair.bicep" })
     );
-    expect(
-      await runtime.start({ attemptId: result.invocation.observationId })
-    ).toMatchObject({ ok: false, status: 409 });
+    const commandCount = calls.length;
+    expect(calls.filter((args) => args[0] === "workflow")).toHaveLength(1);
+    for (let read = 0; read < 2; read++) {
+      expect(runtime.owner.lookup({ observationId })).toEqual({
+        kind: "found",
+        invocation: result.invocation
+      });
+    }
+    for (const invalid of [
+      "observation:unknown",
+      String(result.invocation.state.deployRunId)
+    ]) {
+      expect(runtime.owner.lookup({ observationId: invalid })).toEqual({
+        kind: "missing"
+      });
+    }
+    await nextTurn();
+    expect(runtime.owner.hasActiveWork()).toBe(false);
+    expect(calls).toHaveLength(commandCount);
+    expect(sendRepair).toHaveBeenCalledTimes(1);
+    expect(await runtime.start({ attemptId: observationId })).toMatchObject({
+      ok: false,
+      status: 409
+    });
     const repaired = await runtime.start({
       attemptId: result.invocation.attemptId
     });

@@ -1,4 +1,4 @@
-import { escapeBrowserHtml } from "@radius-project/graph-react/presentation";
+import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { ServerResponseError } from "../http.js";
 
 export function tableErrorRowMarkup(

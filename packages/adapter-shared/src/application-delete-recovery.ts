@@ -153,7 +153,12 @@ export async function observeRecordedDelete(
   pending: PendingDelete,
   github: GitHubReader,
   explicit?: ExplicitRunCandidate
-): Promise<{ id: number; terminal: boolean } | null> {
+): Promise<{
+  id: number;
+  terminal: boolean;
+  conclusion: string | null;
+  latestAttempt: number;
+} | null> {
   const { intent } = pending;
   const recoveryRunId = explicit?.runId;
   await github.verifyIdentity();
@@ -190,15 +195,14 @@ export async function observeRecordedDelete(
     run.display_title === title &&
     typeof run.head_sha === "string" &&
     /^[a-f0-9]{40}$/u.test(run.head_sha);
-  const terminal = (run: Record<string, unknown>) =>
-    typeof run.status === "string" &&
-    typeof run.conclusion === "string" &&
-    Boolean(
+  const conclusion = (run: Record<string, unknown>) =>
+    (typeof run.status === "string" &&
+      typeof run.conclusion === "string" &&
       confirmedWorkflowConclusion({
         status: run.status,
         conclusion: run.conclusion
-      })
-    );
+      })) ||
+    null;
   if (!latest || !isId(latest.run_attempt) || !matches(latest)) return null;
   const original =
     latest.run_attempt === 1 ?
@@ -250,9 +254,13 @@ export async function observeRecordedDelete(
       );
     if (createdAt < earliest || createdAt > latestAllowed) return null;
   }
+  const originalConclusion = conclusion(original);
   return {
     id: candidate,
-    terminal: terminal(original) && terminal(latest)
+    terminal: originalConclusion !== null && conclusion(latest) !== null,
+    // A rerun cannot replace the original dispatch's outcome.
+    conclusion: originalConclusion,
+    latestAttempt: latest.run_attempt
   };
 }
 
@@ -284,6 +292,8 @@ export function createApplicationDeleteRecovery(
     github: GitHubReader,
     candidate?: ExplicitRunCandidate & { application: string }
   ) {
+    // Mutation admission can clear a verified terminal run without requiring
+    // the original account. This only releases the claim; it cannot send a delete.
     const pending = claims.pendingDelete(target);
     if (!pending) return null;
     const run =
@@ -296,6 +306,41 @@ export function createApplicationDeleteRecovery(
 
   return {
     reconcile,
+    // Unlike automatic settlement, explicit status and reconciliation expose
+    // the pending run only to the original dispatch account.
+    async observeForAccount(
+      target: Target,
+      application: string,
+      github: OperatorGitHub,
+      runId: number | undefined,
+      now: () => number,
+      settle: boolean,
+      assertCurrent: () => void
+    ) {
+      const pending = claims.lookupPendingDelete(target);
+      if (!pending || pending.intent.application !== application) return null;
+      await github.verifyIdentity();
+      if ((await selectedAccountId(github)) !== pending.intent.accountId)
+        throw new Error(
+          "Only the original GitHub account may inspect or reconcile this delete."
+        );
+      const run = await observeRecordedDelete(
+        target,
+        pending,
+        github,
+        runId === undefined ? undefined : { runId, now }
+      );
+      await github.verifyIdentity();
+      if ((await selectedAccountId(github)) !== pending.intent.accountId)
+        throw new Error("The original GitHub account changed during recovery.");
+      assertCurrent();
+      return {
+        correlationId: pending.intent.correlationId,
+        run,
+        settled:
+          settle && run?.terminal === true && claims.settleDelete(pending)
+      };
+    },
     async inspectUnconfirmed(
       target: Target,
       application: string,

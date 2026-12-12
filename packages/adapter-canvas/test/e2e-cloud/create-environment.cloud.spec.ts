@@ -166,7 +166,7 @@ import {
   findDeleteEnvironmentRefusalProblems,
   findDeployedApplicationProblems,
   findSurvivingArtifactProblems,
-  REQUIRED_LIFECYCLE_WORKFLOWS,
+  AZURE_LIFECYCLE_WORKFLOWS,
   readApplicationNames,
   repositoryListingPath,
   requireSingleApplication
@@ -178,6 +178,7 @@ import {
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
   fixtureProjectName,
   isFixtureRepositoryProvisioned,
+  otherFixtureBaselines,
   resolveFixtureClusterTarget,
   resolveFixtureLocation
 } from "./support/fixture-repository.js";
@@ -581,7 +582,10 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
       githubRunId: process.env.GITHUB_RUN_ID,
       repository: cloudRun.fixture.repository,
       baselineSha: cloudRun.fixture.baselineSha,
-      otherBaselineShas: [cloudRun.fixture.awsBaselineSha],
+      otherBaselineShas: otherFixtureBaselines(
+        cloudRun.fixture,
+        cloudRun.fixture.baselineSha
+      ),
       ports
     });
     fixture.registerNamespaceCleanupTarget(
@@ -963,7 +967,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
           ),
           cloud.environmentName
         ),
-        requiredPaths: REQUIRED_LIFECYCLE_WORKFLOWS
+        requiredPaths: AZURE_LIFECYCLE_WORKFLOWS
       });
       expect(
         publication.outcome,

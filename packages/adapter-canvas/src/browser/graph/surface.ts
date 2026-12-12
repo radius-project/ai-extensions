@@ -1,12 +1,12 @@
 import type {
   MountedRadiusGraph,
   RadiusGraphProps
-} from "@radius-project/graph-react";
-import { safeExternalUrl } from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph";
+import { safeExternalUrl } from "@radius-project/react-graph/presentation";
 import type {
   GraphOptions,
   GraphResource
-} from "@radius-project/graph-react/presentation";
+} from "@radius-project/react-graph/presentation";
 import type { BrowserContext, DomElement } from "../ports.js";
 import { isCallable, isRecord } from "../json.js";
 
@@ -63,7 +63,7 @@ interface ActiveRender {
   host: DomElement;
 }
 
-/** Canvas owns roots and host I/O; graph-react owns all graph behavior and rendering. */
+/** Canvas owns roots and host I/O; react-graph owns all graph behavior and rendering. */
 export function createGraphSurface(
   context: BrowserContext,
   resolveMount: () => GraphMount | null

@@ -347,6 +347,12 @@ describe("in-memory browser compiler", () => {
     expect(
       graphInputs.some((input) => input.includes("/node_modules/reactflow/"))
     ).toBe(false);
+    expect(graphInputs).toContainEqual(
+      expect.stringMatching(/\/node_modules\/react\/compiler-runtime\.js$/)
+    );
+    expect(graphInputs).not.toContainEqual(
+      expect.stringContaining("/node_modules/react-compiler-runtime/")
+    );
   });
 
   // Also proves the compiler stays loadable by bare Node type stripping: it

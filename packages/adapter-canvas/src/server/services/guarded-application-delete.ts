@@ -60,20 +60,45 @@ export async function readDeleteRepository(
   return { id, branch: default_branch };
 }
 
+async function readDeleteApplicationRun(
+  repo: string,
+  runId: number,
+  read: (path: string) => Promise<unknown>
+): Promise<Record<string, unknown> | null> {
+  const run = data(await read(`/repos/${repo}/actions/runs/${runId}`));
+  const repository = data(run.repository);
+  return (
+      run.id === runId &&
+        typeof repository.full_name === "string" &&
+        repository.full_name.toLowerCase() === repo.toLowerCase() &&
+        run.event === "workflow_dispatch" &&
+        run.path === workflowPath
+    ) ?
+      run
+    : null;
+}
+
+/** The run is a dispatched Radius application delete in `repo`. */
+export async function assertDeleteApplicationRun(
+  repo: string,
+  runId: number,
+  read: (path: string) => Promise<unknown>
+): Promise<void> {
+  if (!(await readDeleteApplicationRun(repo, runId, read)))
+    throw new Error(
+      "The delete result does not come from a Radius application delete run."
+    );
+}
+
 export async function assertOriginalFailedDeleteRun(
   repo: string,
   runId: number,
   read: (path: string) => Promise<unknown>
 ): Promise<void> {
-  const run = data(await read(`/repos/${repo}/actions/runs/${runId}`));
-  const repository = data(run.repository);
+  const run = await readDeleteApplicationRun(repo, runId, read);
   if (
-    run.id !== runId ||
-    typeof repository.full_name !== "string" ||
-    repository.full_name.toLowerCase() !== repo.toLowerCase() ||
+    !run ||
     run.run_attempt !== 1 ||
-    run.event !== "workflow_dispatch" ||
-    run.path !== workflowPath ||
     typeof run.status !== "string" ||
     run.conclusion !== "failure" ||
     !confirmedWorkflowConclusion({
@@ -100,6 +125,16 @@ function createDeleteGitHubReads(
   };
   const readArgs = async (args: string[]) => decode(await run(args));
   const read = (path: string) => readArgs(["api", path]);
+  async function readRelease(path: string) {
+    const result = await run(["api", path]);
+    if (
+      result.code !== 0 &&
+      !result.timedOut &&
+      parseGhHttpStatus(result.stderr) === 404
+    )
+      return null;
+    return decode(result);
+  }
 
   async function file(repo: string, path: string, ref: string) {
     const result = await run([
@@ -162,14 +197,15 @@ function createDeleteGitHubReads(
       throw new Error("The delete workflow run cannot be identified uniquely.");
     return matches[0] ?? null;
   }
-  return { read, file, discover, run, decode };
+  return { read, readRelease, file, discover, run, decode };
 }
 
 export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
-  const { read, file, discover, run, decode } =
+  const { read, readRelease, file, discover, run, decode } =
     createDeleteGitHubReads(executor);
   return {
     read,
+    readRelease,
     file,
     discover,
     async readAccount() {
@@ -206,6 +242,7 @@ export function createSelectedDeleteRecoveryGitHub(
     login: executor.login,
     verifyIdentity: () => executor.verifyIdentity(),
     read: github.read,
+    readRelease: github.readRelease,
     readAccount: github.readAccount,
     file: async (...args: Parameters<typeof github.file>) =>
       (await github.file(...args))?.content ?? null

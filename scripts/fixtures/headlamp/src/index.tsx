@@ -1,11 +1,11 @@
 import { registerRoute } from "@kinvolk/headlamp-plugin/lib";
 import { useTheme } from "@mui/material";
 import { useState } from "react";
-import { RadiusGraph } from "@radius-project/graph-react";
-import type { GraphStyle } from "@radius-project/graph-react";
+import { RadiusGraph } from "@radius-project/react-graph";
+import type { GraphStyle } from "@radius-project/react-graph";
 import { normalizeLiveGraph } from "@radius-project/core/graph";
 import { parseResourceId } from "@radius-project/core/domain";
-import "@radius-project/graph-react/styles.css";
+import "@radius-project/react-graph/styles.css";
 import { Away, HeadlampFrame } from "./peer";
 
 const prefix =

@@ -58,7 +58,7 @@ if (values.inside) {
     )
       copy(file);
   }
-  for (const directory of ["core", "graph-react"])
+  for (const directory of ["core", "react-graph"])
     copy(join("packages", directory));
   for (const file of readdirSync(join(root, "scripts"))) {
     if (file.endsWith(".mjs")) copy(join("scripts", file));
