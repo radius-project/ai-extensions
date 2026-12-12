@@ -203,6 +203,9 @@ export async function provisionDeployParamSecrets(
   // Created before the first attempt and released in `finally`, so a deploy
   // cancelled right after GitHub created the lock still removes it.
   const token = dependencies.id();
+  // Set when a write timed out: GitHub may still apply it, so the lock stays
+  // and no other deploy can write a different value meanwhile.
+  let keepLock = false;
   try {
     if (!(await acquire(token))) return null;
     const pending = await missing();
@@ -224,6 +227,14 @@ export async function provisionDeployParamSecrets(
         ["secret", "set", secret, "--env", environment, "--repo", repo],
         request.secretParams[parameter]
       );
+      if (written.timedOut) {
+        keepLock = true;
+        return (
+          `Creating ${secret} on environment "${environment}" timed out, so it may still be stored. ` +
+          `${DEPLOY_PARAM_LOCK_VARIABLE} stays set so no other deploy stores a different value. ` +
+          `Wait a minute, delete the ${DEPLOY_PARAM_LOCK_VARIABLE} variable in the environment's settings, then retry.`
+        );
+      }
       assertCurrent();
       if (written.code !== 0)
         return (
@@ -243,6 +254,6 @@ export async function provisionDeployParamSecrets(
     log(`✅ Parameter secrets are set on "${environment}".`);
     return null;
   } finally {
-    await release(token);
+    if (!keepLock) await release(token);
   }
 }

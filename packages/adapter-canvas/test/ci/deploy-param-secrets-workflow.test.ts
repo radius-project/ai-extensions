@@ -181,7 +181,14 @@ describe("run-rad-commands with parameter secrets", () => {
   ) as { runs: { steps: Step[] } };
   const step = action.runs.steps.find((s) => s.name === "Run rad commands");
 
-  function deploy(radCommands: string, collected = true) {
+  function deploy(
+    radCommands: string,
+    collected = true,
+    parameters: Record<string, unknown> = {
+      mongoDbPassword: { type: "securestring" },
+      postgresPassword: { type: "securestring" }
+    }
+  ) {
     const root = temporaryDirectory();
     const bin = path.join(root, "bin");
     mkdirSync(bin);
@@ -230,12 +237,7 @@ describe("run-rad-commands with parameter secrets", () => {
         GITHUB_ACTION_PATH: ACTION_DIRECTORY,
         BICEP_BIN: path.join(bin, "bicep"),
         RAD_ARGS: path.join(root, "rad-args"),
-        TEMPLATE: JSON.stringify({
-          parameters: {
-            mongoDbPassword: { type: "securestring" },
-            postgresPassword: { type: "securestring" }
-          }
-        })
+        TEMPLATE: JSON.stringify({ parameters })
       },
       root
     );
@@ -273,14 +275,25 @@ describe("run-rad-commands with parameter secrets", () => {
     }
   );
 
-  it("warns and deploys with stored values when the secrets were not collected", () => {
-    const { result, args } = deploy("", false);
+  it("still deploys when the secrets weren't collected but none is needed", () => {
+    const { result, args } = deploy("", false, {
+      postgresPassword: { type: "securestring" }
+    });
 
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain(
-      "::warning::The RADIUS_PARAM_* secrets were not collected"
+      "::warning::The RADIUS_PARAM_* secrets were not collected."
     );
     expect(args).toContain("postgresPassword=legacy-pw");
-    expect(args.join("\n")).not.toContain("mongoDbPassword=");
+  });
+
+  it("stops before rad when the secrets weren't collected and one is needed", () => {
+    const { result, args } = deploy("", false);
+
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      "the secure parameters mongoDbPassword would deploy without their stored values"
+    );
+    expect(args).toEqual([]);
   });
 });

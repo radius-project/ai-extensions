@@ -329,6 +329,26 @@ describe("provisioning deploy parameter secrets", () => {
     expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("second");
   });
 
+  it("keeps the lock when a secret write timed out, so a late write can't replace another deploy's value", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ?
+          { code: 1, stdout: "", stderr: "", timedOut: true }
+        : undefined
+    });
+    const first = setup(github, { id: "token-a" });
+    const second = setup(github, { id: "token-b" });
+
+    expect(await first.provision({ dbPassword: "from-a" })).toContain(
+      'Creating RADIUS_PARAM_DBPASSWORD on environment "dev" timed out, so it may still be stored.'
+    );
+    expect(github.variables.get(LOCK)).toBe("token-a");
+    await expect(second.provision({ dbPassword: "from-b" })).rejects.toThrow(
+      "delete the RADIUS_PARAM_LOCK variable"
+    );
+    expect(secretWrites(github)).toEqual(["RADIUS_PARAM_DBPASSWORD"]);
+  });
+
   it("releases the lock when the deploy is cancelled while holding it", async () => {
     let cancelled = false;
     const github = createGitHubEnvironmentFake({

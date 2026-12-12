@@ -345,12 +345,16 @@ runs:
 
         # RADIUS_PARAM_* secrets collected by the provider workflow. Read once
         # and delete the file, so no later step can read it.
+        # If they weren't collected, a deploy that declares a secure parameter
+        # RADIUS_DEPLOY_PARAMS doesn't supply stops before rad runs.
         PARAM_SECRETS_JSON=""
+        PARAM_SECRETS_COLLECTED=false
         if [ -z "$RADIUS_PARAM_SECRETS_FILE" ]; then
-          echo "::warning::The RADIUS_PARAM_* secrets were not collected, so the secure parameters the extension stored are not passed. See the \"Collect application parameter secrets\" step."
+          echo "::warning::The RADIUS_PARAM_* secrets were not collected. See the \"Collect application parameter secrets\" step."
         elif [ -f "$RADIUS_PARAM_SECRETS_FILE" ]; then
           if jq -e 'type == "object" and all(.[]; type == "string")' "$RADIUS_PARAM_SECRETS_FILE" >/dev/null 2>&1; then
             PARAM_SECRETS_JSON="$(cat "$RADIUS_PARAM_SECRETS_FILE")"
+            PARAM_SECRETS_COLLECTED=true
           else
             echo "::error::The collected RADIUS_PARAM_* secrets are not a JSON object of strings; ignoring them." >&2
           fi

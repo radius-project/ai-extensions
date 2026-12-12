@@ -292,6 +292,27 @@ grep -q "both use the environment secret RADIUS_PARAM_PW" \
     fail "expected the collision error to name the shared secret"
 PARAM_SECRETS_JSON=""
 
+# Secrets that weren't collected stop a deploy that needs a stored value, but
+# not one whose secure parameters RADIUS_DEPLOY_PARAMS supplies.
+PARAM_SECRETS_COLLECTED=false
+DEPLOY_PARAMS_JSON='{"postgresPassword":"legacy"}'
+run_secret_params_case \
+    '{"postgresPassword":{"type":"securestring"},"registryPassword":{"type":"securestring"},"port":{"type":"int"}}'
+[[ "${#DEPLOY_ARGS[@]}" == "0" ]] ||
+    fail "expected no secret parameters when they weren't collected"
+reset_discovery
+write_template \
+    '{"postgresPassword":{"type":"securestring"},"dbPassword":{"type":"securestring","defaultValue":"[newGuid()]"}}'
+load_declared_app_params "${APP_FILE}"
+if append_param_secret_params 2>"${TEST_ROOT}/uncollected.err"; then
+    fail "expected uncollected secrets to stop a deploy that needs a stored value"
+fi
+grep -q "the secure parameters dbPassword would deploy without their stored values" \
+    "${TEST_ROOT}/uncollected.err" ||
+    fail "expected the error to name the parameter without a value"
+PARAM_SECRETS_COLLECTED=true
+DEPLOY_PARAMS_JSON=""
+
 action_file="${SCRIPT_DIR}/action.yml"
 [[ "$(grep -c 'append_param_secret_params' "${action_file}")" == "2" ]] ||
     fail "expected both deploy paths to pass parameter secrets"

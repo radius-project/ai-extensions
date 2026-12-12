@@ -152,22 +152,39 @@ append_generated_app_params() {
     fi
 }
 
+# True when RADIUS_DEPLOY_PARAMS (DEPLOY_PARAMS_JSON) has the parameter, ignoring
+# case as ARM does.
+deploy_params_supply() {
+    [[ -n "${DEPLOY_PARAMS_JSON:-}" ]] || return 1
+    printf '%s' "${DEPLOY_PARAMS_JSON}" |
+        jq -e --arg k "$1" \
+            'keys | map(ascii_downcase) | index($k | ascii_downcase) != null' \
+            >/dev/null 2>&1
+}
+
 # Appends each RADIUS_PARAM_<NAME> secret (in PARAM_SECRETS_JSON) whose name
 # matches a secure parameter the template declares. Deploy creates one of these
 # for every generated @secure() parameter. GitHub secret names are upper case,
-# so the match ignores case. A key in RADIUS_DEPLOY_PARAMS (DEPLOY_PARAMS_JSON)
-# wins, so a value an earlier deploy used never changes.
+# so the match ignores case. A key in RADIUS_DEPLOY_PARAMS wins, so a value an
+# earlier deploy used never changes. When the secrets could not be collected
+# (PARAM_SECRETS_COLLECTED=false), a secure parameter RADIUS_DEPLOY_PARAMS
+# doesn't supply stops the deploy, since a stored value would be skipped.
 append_param_secret_params() {
     local parameter secret lower other value
+    local -a uncovered=()
     local -A seen=()
 
     SECRET_APP_PARAMS=()
-    [[ -n "${PARAM_SECRETS_JSON:-}" ]] || return 0
 
     for parameter in "${DECLARED_SECURE_APP_PARAMS[@]-}"; do
         [[ -n "${parameter}" ]] || continue
         lower="$(printf '%s' "${parameter}" | tr '[:upper:]' '[:lower:]')"
         [[ "${WORKFLOW_SUPPLIED_APP_PARAMS}" == *" ${lower} "* ]] && continue
+        if [[ "${PARAM_SECRETS_COLLECTED:-true}" != "true" ]]; then
+            deploy_params_supply "${parameter}" || uncovered+=("${parameter}")
+            continue
+        fi
+        [[ -n "${PARAM_SECRETS_JSON:-}" ]] || continue
         secret="RADIUS_PARAM_$(printf '%s' "${parameter}" | tr '[:lower:]' '[:upper:]')"
         printf '%s' "${PARAM_SECRETS_JSON}" |
             jq -e --arg k "${secret}" 'has($k)' >/dev/null 2>&1 || continue
@@ -177,15 +194,14 @@ append_param_secret_params() {
             return 1
         fi
         seen[${secret}]="${parameter}"
-        if [[ -n "${DEPLOY_PARAMS_JSON:-}" ]] &&
-            printf '%s' "${DEPLOY_PARAMS_JSON}" |
-            jq -e --arg k "${lower}" \
-                'keys | map(ascii_downcase) | index($k) != null' \
-                >/dev/null 2>&1; then
-            continue
-        fi
+        deploy_params_supply "${parameter}" && continue
         value="$(printf '%s' "${PARAM_SECRETS_JSON}" |
             jq -r --arg k "${secret}" '.[$k]')"
         SECRET_APP_PARAMS+=(--parameters "${parameter}=${value}")
     done
+
+    if ((${#uncovered[@]} > 0)); then
+        echo "::error::The RADIUS_PARAM_* secrets were not collected, so the secure parameters ${uncovered[*]} would deploy without their stored values. See the \"Collect application parameter secrets\" step, then rerun the deploy." >&2
+        return 1
+    fi
 }
