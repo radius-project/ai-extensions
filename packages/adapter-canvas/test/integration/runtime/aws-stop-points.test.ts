@@ -407,7 +407,9 @@ describe.each(["new", "reused"] as const)(
 
         // The first session's Retry deletion still ends in the same place,
         // once its own workflow had finished. Before that, it would run the
-        // workflow again for an environment that is already gone.
+        // workflow again for an environment that is already gone. The fake
+        // state package always answers deleted; a real one already deleted
+        // answers 404, which ghcr.ts accepts only with read:packages (#1466).
         const restored = operations.get(op.operationId);
         const workflowDone =
           restored.stages.find(

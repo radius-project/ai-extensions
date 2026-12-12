@@ -559,6 +559,9 @@ export async function runDelete(
       outside.outside(`DELETE environment ${input.environment}`, true, () => ({
         outcome: scenario.github.deleteEnvironment(input.environment)
       })),
+    // Always deleted, even when an earlier run already deleted it. A real
+    // retry then gets a 404, which ghcr.ts accepts only when the token lists
+    // read:packages (#1466).
     deleteStatePackage: () =>
       outside.outside("DELETE state package", true, () => "deleted" as const),
     reportStatePackageDeletionFailure: unexpected("package failure report"),
