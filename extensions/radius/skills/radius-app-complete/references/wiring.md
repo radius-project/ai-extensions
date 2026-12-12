@@ -50,7 +50,7 @@ env: {
 
 The managed cloud databases require TLS by default. Turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them. A connection to a database does not pass its password to the container, so read it from your secret as above.
 
-MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows.
+MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows. If the check reports them missing, add them as it says.
 
 ## A service whose Recipe makes the credential
 
