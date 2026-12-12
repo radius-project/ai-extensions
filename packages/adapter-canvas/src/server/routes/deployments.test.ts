@@ -1818,6 +1818,12 @@ describe("deployments routes (SU-06)", () => {
       provider: identity.provider,
       deleteLogin: "fixture"
     };
+    const confirmed = {
+      deploymentId: identity.deploymentId,
+      runUrl: identity.runUrl,
+      runAttempt: identity.runAttempt,
+      provider: identity.provider
+    };
 
     function setup(
       input: {
@@ -1939,7 +1945,8 @@ describe("deployments routes (SU-06)", () => {
       expect(h.executor.execute).toHaveBeenCalledExactlyOnceWith(
         target,
         identity,
-        false
+        false,
+        confirmed
       );
       expect(h.executor.probeConflict).not.toHaveBeenCalled();
       expect(h.executor.discover).toHaveBeenCalledExactlyOnceWith(
@@ -2063,7 +2070,8 @@ describe("deployments routes (SU-06)", () => {
           expect(h.executor.execute).toHaveBeenCalledExactlyOnceWith(
             target,
             identity,
-            true
+            true,
+            confirmed
           );
         else expect(h.executor.execute).not.toHaveBeenCalled();
       }

@@ -64,6 +64,7 @@ const EXPECTED_FUNCTIONS = [
   "resolveDeploymentTarget",
   "resolveResourceStatus",
   "runStoppedBeforeChanges",
+  "sameAdmittedApplicationDelete",
   "preflightAttemptsToInspect",
   "selectDeploymentRecord",
   "selectLatestWorkflowRunId",

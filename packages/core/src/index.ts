@@ -34,7 +34,9 @@ export {
 } from "./workflow-preflight.js";
 export {
   admitApplicationDelete,
-  type AdmittedApplicationDelete
+  sameAdmittedApplicationDelete,
+  type AdmittedApplicationDelete,
+  type ConfirmedApplicationDelete
 } from "./application-delete-admission.js";
 export {
   DELETE_RESULT_ARTIFACT,

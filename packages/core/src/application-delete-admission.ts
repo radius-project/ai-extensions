@@ -21,6 +21,34 @@ export interface AdmittedApplicationDelete {
   forceProof?: { artifactId: number; digest: string };
 }
 
+/** The row the user confirmed in the listing. */
+export interface ConfirmedApplicationDelete {
+  deploymentId?: string;
+  runUrl?: string;
+  provider: string;
+  runAttempt: number;
+}
+
+/**
+ * True when a re-admission dispatches the same record, run, and force proof.
+ * A row restored past a run that changed nothing dispatches its anchor, which
+ * can move while the confirmed row stays the same.
+ */
+export function sameAdmittedApplicationDelete(
+  admitted: AdmittedApplicationDelete,
+  refreshed: AdmittedApplicationDelete
+): boolean {
+  return (
+    admitted.deploymentId === refreshed.deploymentId &&
+    admitted.runId === refreshed.runId &&
+    admitted.runAttempt === refreshed.runAttempt &&
+    admitted.runUrl === refreshed.runUrl &&
+    admitted.provider === refreshed.provider &&
+    admitted.forceProof?.artifactId === refreshed.forceProof?.artifactId &&
+    admitted.forceProof?.digest === refreshed.forceProof?.digest
+  );
+}
+
 type ApplicationDeleteAdmission =
   | { kind: "admitted"; identity: AdmittedApplicationDelete }
   | { kind: "state-unreadable" }
@@ -34,12 +62,7 @@ type ApplicationDeleteAdmission =
 
 export async function admitApplicationDelete(
   target: ApplicationDeleteTarget,
-  expected: {
-    deploymentId?: string;
-    runUrl?: string;
-    provider: string;
-    runAttempt: number;
-  },
+  expected: ConfirmedApplicationDelete,
   force: boolean,
   ports: {
     resolveDeployment(

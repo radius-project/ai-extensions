@@ -324,7 +324,7 @@ function start(
               listArtifacts: async () => artifacts,
               downloadArtifact: async () => artifactFiles
             }),
-          execute: async (target, identity, force) => {
+          execute: async (target, identity, force, _confirmed) => {
             workflowSyncs.push([
               target.repo,
               target.environment,

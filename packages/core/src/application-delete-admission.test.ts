@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { admitApplicationDelete } from "./application-delete-admission.js";
+import {
+  admitApplicationDelete,
+  sameAdmittedApplicationDelete
+} from "./application-delete-admission.js";
 import type { DeploymentRow } from "./deployment-lookup-policy.js";
 
 const target = { repo: "octo/todo", environment: "dev", application: "todo" };
@@ -321,5 +324,31 @@ describe("admitApplicationDelete", () => {
         }
       )
     ).resolves.toEqual({ kind: "conflict-unreadable", cause });
+  });
+});
+
+describe("sameAdmittedApplicationDelete", () => {
+  const admitted = {
+    deploymentId: "44",
+    runId: 9,
+    runAttempt: 1,
+    runUrl: "https://github.com/octo/todo/actions/runs/9",
+    provider: "azure",
+    forceProof: { artifactId: 3, digest: "a".repeat(64) }
+  };
+  it.each([
+    [{}, true],
+    [{ deploymentId: "45" }, false],
+    [{ runId: 10 }, false],
+    [{ runAttempt: 2 }, false],
+    [{ runUrl: "https://github.com/octo/todo/actions/runs/10" }, false],
+    [{ provider: "aws" }, false],
+    [{ forceProof: { artifactId: 4, digest: "a".repeat(64) } }, false],
+    [{ forceProof: { artifactId: 3, digest: "b".repeat(64) } }, false],
+    [{ forceProof: undefined }, false]
+  ])("compares %j => %s", (changed, same) => {
+    expect(
+      sameAdmittedApplicationDelete(admitted, { ...admitted, ...changed })
+    ).toBe(same);
   });
 });
