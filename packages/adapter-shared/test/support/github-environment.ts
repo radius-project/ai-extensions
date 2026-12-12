@@ -10,7 +10,8 @@ import type { DeployCommandResult } from "../../src/deployment-dispatch.js";
 // - creating a variable that exists is 409; reading or deleting a missing one
 //   is 404;
 // - listing secrets returns at most `per_page` names, 30 when it is omitted.
-// Any other command succeeds with empty output.
+// Environment secret and variable calls it doesn't model throw. Any other
+// command succeeds with empty output.
 
 const ENVIRONMENT_PATH =
   /^\/repos\/[^/]+\/[^/]+\/environments\/[^/]+\/(secrets|variables)(?:\/([^/?]+))?(?:\?(.*))?$/;
@@ -76,13 +77,16 @@ export function createGitHubEnvironmentFake(
 
   const api = (args: string[]): DeployCommandResult => {
     const method = args[1] === "-X" ? args[2] : "GET";
-    const path = method === "GET" ? args[1] : args[3];
+    const path = args[1] === "-X" ? args[3] : args[1];
+    const unsupported = () => {
+      throw new Error(`The fake does not model ${method} ${path}.`);
+    };
     const match = ENVIRONMENT_PATH.exec(path);
     if (!match) return ok();
     const [, collection, rawName, query] = match;
     const name = rawName ? decodeURIComponent(rawName).toUpperCase() : null;
     if (collection === "secrets") {
-      if (name || method !== "GET") return failure("Not Found", 404);
+      if (name || method !== "GET") return unsupported();
       const perPage = Number(
         new URLSearchParams(query ?? "").get("per_page") ?? 30
       );
@@ -91,7 +95,7 @@ export function createGitHubEnvironmentFake(
       );
     }
     if (!name) {
-      if (method !== "POST") return failure("Not Found", 404);
+      if (method !== "POST") return unsupported();
       const created = (field(args, "name") ?? "").toUpperCase();
       if (!VALID_NAME.test(created)) return failure("Invalid name", 422);
       if (variables.has(created))
@@ -101,6 +105,7 @@ export function createGitHubEnvironmentFake(
       variables.set(created, field(args, "value") ?? "");
       return ok();
     }
+    if (method !== "GET" && method !== "DELETE") return unsupported();
     if (!variables.has(name)) return failure("Not Found", 404);
     if (method === "DELETE") {
       variables.delete(name);
