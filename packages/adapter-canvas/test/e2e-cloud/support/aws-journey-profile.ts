@@ -42,6 +42,16 @@ function readSwitch(
   );
 }
 
+/**
+ * Whether the profile runs the failed-deploy stages: a deploy to the second
+ * environment that Kubernetes rejects, then its fix and an ordinary delete.
+ * The S3 case skips them, because its blocked delete leaves no room for them
+ * in the job; the nightly's profile runs them.
+ */
+export function awsRunsFailedDeploy(profile: AwsJourneyProfile): boolean {
+  return profile !== "s3-case";
+}
+
 /** The journey a run's environment asks for. */
 export function resolveAwsJourneyProfile(
   env: Readonly<Record<string, string | undefined>>

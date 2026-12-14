@@ -4,6 +4,8 @@ import { awsEnvironmentPolicyName } from "../../../src/aws-deploy-role-name.js";
 import {
   ACCOUNT,
   addAwsEnvironment,
+  addDeployRecord,
+  addFailedDeploySecret,
   addUntaggedAppRole,
   APP_NAMESPACE,
   APP_ROLES_POLICY,
@@ -53,6 +55,7 @@ import {
   findAwsLeftovers,
   LEFTOVER_SETTLE_MS,
   RDS_DELETE_TIMEOUT_MS,
+  readEnvironmentFootprint,
   readRecipeSecrets,
   recipeEnvironment,
   recipeSecretSelector,
@@ -2031,6 +2034,79 @@ describe("recipe Secrets", () => {
       expect(() => readRecipeSecrets(payload)).toThrow(message);
     }
   );
+});
+
+describe("what the failed-deploy stage leaves", () => {
+  // The failed deploy creates nothing, but Radius keeps its pending recipe
+  // deployment, so the product's app delete is refused
+  // (RecipeCleanupInventoryUnavailable) until a fixed redeploy clears it.
+  async function stoppedAfterFailedDeploy(): Promise<CleanupScenario> {
+    const s = createCleanupScenario();
+    await addAwsEnvironment(s, SECOND_ENV, { cluster: "second" });
+    addDeployRecord(s, SECOND_ENV);
+    s.appDelete.set(SECOND_ENV, "fail");
+    return s;
+  }
+
+  it("removes the environment whose app delete is refused, because nothing of it exists", async () => {
+    const s = await stoppedAfterFailedDeploy();
+    const report = await runSweep(s);
+
+    expect(report.failures).toEqual([deleteFailed(SECOND_ENV)]);
+    expect(report.warnings).toContain(wentOn(SECOND_ENV));
+    expect(retryInputs(s, SECOND_ENV)).toEqual([]);
+    expect(s.deployments).toEqual([]);
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+
+  it("deletes the fixed redeploy's Secret from the second cluster, then removes the environment", async () => {
+    const s = await stoppedAfterFailedDeploy();
+    addFailedDeploySecret(s, SECOND);
+    expect((await runVerify(s)).findings).toContain(
+      `Secret ${APP_NAMESPACE}/rejected on cluster ${SECOND.name}`
+    );
+
+    const report = await runSweep(s);
+    expect(report.failures).toEqual([deleteFailed(SECOND_ENV)]);
+    expect(report.done).toContain(
+      `Deleted 1 recipe Secrets on cluster ${SECOND.name} (${SECOND.region})`
+    );
+    expect(recipeSecrets(s)).toEqual([]);
+    expect(retryInputs(s, SECOND_ENV)).toEqual([]);
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+});
+
+describe("readEnvironmentFootprint", () => {
+  it("lists what AWS and the clusters have of one environment, and nothing of another", async () => {
+    const s = await twoEnvironments();
+    const config = cleanupConfig(s);
+
+    expect(
+      await readEnvironmentFootprint(config, s.ports, REPO_ID, SECOND_ENV)
+    ).toEqual([]);
+    expect(
+      await readEnvironmentFootprint(config, s.ports, REPO_ID, OLD)
+    ).toEqual(
+      expect.arrayContaining([
+        `RDS DB instance ${databaseName(OLD)} (available) in ${REGION}`,
+        `app role ${appRoleName(OLD)}`,
+        `Deployment ${NAMESPACE}/web on cluster ${MAIN.name}`
+      ])
+    );
+  });
+
+  it("finds the environment by its name in any case", async () => {
+    const s = await twoEnvironments();
+    expect(
+      await readEnvironmentFootprint(
+        cleanupConfig(s),
+        s.ports,
+        REPO_ID,
+        OLD.toUpperCase()
+      )
+    ).not.toEqual([]);
+  });
 });
 
 describe("findAwsLeftovers", () => {

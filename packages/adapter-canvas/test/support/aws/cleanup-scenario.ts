@@ -794,18 +794,7 @@ export async function addAwsEnvironment(
   });
   addRenderedContainer(scenario, clusterKey(cluster), name, created);
   addRecipeSecrets(scenario, clusterKey(cluster), created);
-  scenario.deployments.push({
-    id: 1000 + scenario.deployments.length,
-    environment: name,
-    created_at: created
-  });
-  const statePackage = statePackageName(REPO, name);
-  scenario.packages.set(statePackage, {
-    name: statePackage,
-    visibility: "private",
-    repository: REPO,
-    updated_at: created
-  });
+  addDeployRecord(scenario, name, created);
 }
 
 // The environment's app boundary, as setup creates it.
@@ -947,6 +936,47 @@ export function recipeSecrets(scenario: CleanupScenario): string[] {
         .map((item) => `${key} Secret ${item.namespace}/${item.name}`)
     )
     .sort();
+}
+
+/**
+ * What the failed-deploy stage leaves on an environment's cluster once its
+ * fixed redeploy succeeded: the `rejected` Secret, in the environment's
+ * namespace, with the recipe's two labels.
+ */
+export function addFailedDeploySecret(
+  scenario: CleanupScenario,
+  cluster: { region: string; name: string }
+): void {
+  scenario.kube.addWorkload(clusterKey(cluster), {
+    kind: "Secret",
+    name: "rejected",
+    namespace: APP_NAMESPACE,
+    labels: { app: APPLICATION, resource: "rejected" },
+    creationTimestamp: iso(scenario.clock.now - 30 * 3600 * 1000)
+  });
+}
+
+/**
+ * The GitHub deployment record and state package a deploy leaves, whether it
+ * succeeded or failed.
+ */
+export function addDeployRecord(
+  scenario: CleanupScenario,
+  environment: string,
+  created = iso(scenario.clock.now - 30 * 3600 * 1000)
+): void {
+  scenario.deployments.push({
+    id: 1000 + scenario.deployments.length,
+    environment,
+    created_at: created
+  });
+  const statePackage = statePackageName(REPO, environment);
+  scenario.packages.set(statePackage, {
+    name: statePackage,
+    visibility: "private",
+    repository: REPO,
+    updated_at: created
+  });
 }
 
 /**
