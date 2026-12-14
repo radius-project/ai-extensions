@@ -3,10 +3,13 @@
 name: Copilot CLI Modeling
 
 # Runs Copilot CLI with the Radius plugin built from this checkout. The CLI
-# uses the version and the settings of the GitHub Copilot app. For each case
-# in scripts/copilot-cli-modeling/cases, the run sends the dataset prompt and
-# passes when the agent loads the radius-app-model skill and the skill
-# publishes .radius/app.bicep. See scripts/copilot-cli-modeling/README.md.
+# uses the settings of the GitHub Copilot app, and its CLI version or the
+# newest one on npm. For each case in scripts/copilot-cli-modeling/cases, the
+# run asks for a model that is ready to deploy to Azure. It passes when the
+# agent runs the radius-app-model, radius-app-plan, and radius-app-complete
+# skills, radius-app-plan publishes for Azure, and radius-app-complete
+# publishes .radius/app.bicep for Azure last. See
+# scripts/copilot-cli-modeling/README.md.
 #
 # Daily and by hand only, never on a push or a pull request. The agent runs in
 # Autopilot on third-party sample code, and every run uses Copilot requests.
@@ -111,9 +114,9 @@ jobs:
         # the job timeout.
         timeout-minutes: 5
         env:
-          # The CLI version that GitHub Copilot app 1.1.30 bundles. See "Update
-          # the Copilot CLI" in the README.
-          CLI_PACKAGE: "@github/copilot@1.0.99-2"
+          # The newest CLI on npm. GitHub Copilot app 1.7.0 bundles 1.0.124-3,
+          # which is not on npm. See "Update the Copilot CLI" in the README.
+          CLI_PACKAGE: "@github/copilot@1.0.123-0"
         shell: bash
         run: |
           set -euo pipefail
