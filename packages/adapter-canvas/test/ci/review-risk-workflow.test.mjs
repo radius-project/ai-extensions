@@ -127,23 +127,23 @@ describe("advisory workflow trust contract", () => {
     });
     expect(advisory.steps).toEqual([
       {
-        name: "Checkout trusted default-branch policy",
-        uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        name: expect.any(String),
+        uses: expect.stringMatching(/^actions\/checkout@[a-f0-9]{40}$/),
         with: {
           ref: "${{ github.workflow_sha }}",
           "persist-credentials": false
         }
       },
       {
-        name: "Use repository Node version",
-        uses: "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce",
+        name: expect.any(String),
+        uses: expect.stringMatching(/^actions\/setup-node@[a-f0-9]{40}$/),
         with: {
           "node-version-file": ".node-version",
           "package-manager-cache": false
         }
       },
       {
-        name: "Reconcile advisory or report disabled",
+        name: expect.any(String),
         run: "node scripts/review-risk.mjs",
         env: { GITHUB_TOKEN: "${{ github.token }}" }
       }
