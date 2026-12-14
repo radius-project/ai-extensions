@@ -1118,7 +1118,7 @@ describe("P0-C built Radius extension artifact", () => {
         "radius-app-complete": [
           "Check exit 1: fix each problem and run the command again, up to 5 times.",
           "Check exit 2: it could not check, or the run used its repairs. Run `node <skill-dir>/scripts/promote-app-model.mjs --abort --staging <run>`, which leaves `.radius/` as it was, and report the problems that remain.",
-          "`node <skill-dir>/scripts/validate-bicep.mjs <run>/app.bicep --baseline .radius/app.bicep && node <skill-dir>/scripts/write-app-origin.mjs <run>/app.bicep --stage complete --provider <provider> --keep-source .radius/app.origin.json && node <skill-dir>/scripts/promote-app-model.mjs --staging <run>`"
+          "`node <skill-dir>/scripts/validate-bicep.mjs <run>/app.bicep --baseline .radius/app.bicep --provider <provider> --stage complete && node <skill-dir>/scripts/write-app-origin.mjs <run>/app.bicep --stage complete --provider <provider> --keep-source .radius/app.origin.json && node <skill-dir>/scripts/promote-app-model.mjs --staging <run>`"
         ]
       };
 

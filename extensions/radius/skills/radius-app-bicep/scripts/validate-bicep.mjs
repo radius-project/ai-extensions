@@ -862,7 +862,7 @@ function checkLostConnections(template, baseline, app) {
 // role denies every call. The types come from the `aws-eks` Recipes, the
 // resolved schemas, and the run's custom types. Returns null, after reporting,
 // when the custom types cannot be read.
-async function checkAwsIamConnections(template, app, resolvedTypes, rules) {
+function checkAwsIamConnections(template, app, resolvedTypes, rules) {
   const iamTypes = new Set([
     ...rules.AWS_EKS_IAM_POLICY_TYPES,
     ...rules.resolvedTypesWithAwsIamPolicy(resolvedTypes.types)
@@ -1773,7 +1773,7 @@ async function check(
   );
   let awsIamConnection = false;
   if (awsIamRules !== null) {
-    awsIamConnection = await checkAwsIamConnections(
+    awsIamConnection = checkAwsIamConnections(
       template,
       app,
       resolvedTypes,
