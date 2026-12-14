@@ -99,10 +99,30 @@ export interface MissingAwsIamConnection {
   target: string;
   // How the model names that resource: `bucket` or `buckets[1]`.
   reference: string;
+  // A connection name for it: `bucket` or `buckets1`.
+  connection: string;
+  // Whether the container uses every instance of a resource loop.
+  everyInstance: boolean;
 }
 
-// The `dependsOn` forms that a connection source covers. A source for one loop
-// instance also covers a dependency on the whole loop.
+function finding(
+  container: string,
+  target: string,
+  index: string | null,
+  everyInstance = false
+): MissingAwsIamConnection {
+  return {
+    container,
+    target,
+    reference: index === null ? target : `${target}[${index}]`,
+    connection:
+      index !== null && /^\d+$/u.test(index) ? `${target}${index}` : target,
+    everyInstance
+  };
+}
+
+// The `dependsOn` forms that a connection source covers: a resource, or one
+// instance of a resource loop.
 function connectedDependencies(container: JsonObject): Set<string> {
   const covered = new Set<string>();
   const properties =
@@ -120,10 +140,7 @@ function connectedDependencies(container: JsonObject): Set<string> {
       continue;
     }
     const loop = LOOP_INSTANCE.exec(`[${inner}]`);
-    if (loop !== null) {
-      covered.add(`[${inner}]`);
-      covered.add(loop[1]);
-    }
+    if (loop !== null) covered.add(`[${inner}]`);
   }
   return covered;
 }
@@ -157,14 +174,25 @@ export function missingAwsIamConnections(
       const loop = LOOP_INSTANCE.exec(dependency);
       const target = loop?.[1] ?? dependency;
       const targetResource = resources[target];
-      const type =
-        isObject(targetResource) ? typeName(targetResource.type) : null;
+      if (!isObject(targetResource)) continue;
+      const type = typeName(targetResource.type);
       if (type === null || !iamTypes.has(type)) continue;
-      missing.push({
-        container,
-        target,
-        reference: loop ? `${target}[${loop[2]}]` : target
-      });
+      if (loop === null && isObject(targetResource.copy)) {
+        // A dependency on a whole loop uses every instance, so each one needs
+        // its own connection.
+        const count = targetResource.copy.count;
+        const indexes =
+          Number.isInteger(count) ? [...Array(count as number).keys()] : [];
+        const uncovered = indexes.filter(
+          (index) => !covered.has(`[format('${target}[{0}]', ${index})]`)
+        );
+        if (Number.isInteger(count) && uncovered.length === 0) continue;
+        missing.push(
+          finding(container, target, String(uncovered[0] ?? 0), true)
+        );
+        continue;
+      }
+      missing.push(finding(container, target, loop?.[2] ?? null));
     }
   }
   return missing;

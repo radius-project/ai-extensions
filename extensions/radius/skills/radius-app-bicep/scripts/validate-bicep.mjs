@@ -882,9 +882,13 @@ function checkAwsIamConnections(template, app, resolvedTypes, rules) {
     }
   }
   const missing = rules.missingAwsIamConnections(template, iamTypes);
-  for (const { container, target, reference } of missing) {
+  for (const finding of missing) {
+    const { container, target, reference, connection } = finding;
+    const fix = `connections: { ${connection}: { source: ${reference}.id, disableDefaultEnvVars: true } }`;
     report(
-      `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`connections: { ${target}: { source: ${reference}.id, disableDefaultEnvVars: true } }\` to ${container}.`
+      finding.everyInstance ?
+        `${app}: error aws-iam-connection: ${container}: uses every instance of ${target}, which gets its AWS IAM access through the container's role, and ${container} has no connection to ${reference}, so the role denies calls to it. Add a connection for each instance, such as \`${fix}\`, to ${container}.`
+      : `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`${fix}\` to ${container}.`
     );
   }
   return missing.length > 0;

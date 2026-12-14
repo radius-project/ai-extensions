@@ -841,6 +841,33 @@ describe("AWS IAM connections", () => {
     assert.equal(connected.status, 0, connected.stderr);
   });
 
+  it("asks for a connection to each instance when a container uses a whole loop", () => {
+    const result = runWith(
+      {
+        buckets: {
+          ...radiusResource(bucketType, {}),
+          copy: { name: "buckets", count: 2 }
+        },
+        web: web(["buckets"], {
+          buckets0: {
+            source: "[reference(format('buckets[{0}]', 0)).id]"
+          }
+        })
+      },
+      awsComplete
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /web: uses every instance of buckets, .* no connection to buckets\[1\]/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ buckets1: \{ source: buckets\[1\]\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
   it("fails for a resolved type whose staged schema declares awsIamPolicy", () => {
     const result = runWith(
       { topic: radiusResource(topicType, {}), web: web(["topic"]) },

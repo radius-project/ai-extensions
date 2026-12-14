@@ -24,6 +24,16 @@ function container(
   };
 }
 
+function plain(container: string, target: string) {
+  return {
+    container,
+    target,
+    reference: target,
+    connection: target,
+    everyInstance: false
+  };
+}
+
 function model(resources: Record<string, unknown>): Record<string, unknown> {
   return {
     languageVersion: "2.0",
@@ -48,8 +58,8 @@ describe("missingAwsIamConnections", () => {
     });
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
-      { container: "web", target: "bucket", reference: "bucket" },
-      { container: "web", target: "queue", reference: "queue" }
+      plain("web", "bucket"),
+      plain("web", "queue")
     ]);
   });
 
@@ -76,18 +86,81 @@ describe("missingAwsIamConnections", () => {
     });
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
-      { container: "web", target: "buckets", reference: "buckets[0]" }
+      {
+        container: "web",
+        target: "buckets",
+        reference: "buckets[0]",
+        connection: "buckets0",
+        everyInstance: false
+      }
     ]);
   });
 
-  it("accepts a dependency on a whole loop when the container connects to one of its instances", () => {
-    const template = model({
+  it("requires a connection to each instance when the container uses a whole loop", () => {
+    const one = model({
       web: container(["buckets"], {
-        files: { source: "[reference(format('buckets[{0}]', 0)).id]" }
+        buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" }
+      })
+    });
+    const both = model({
+      web: container(["buckets"], {
+        buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" },
+        buckets1: { source: "[reference(format('buckets[{0}]', 1)).id]" }
       })
     });
 
-    expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([]);
+    expect(missingAwsIamConnections(one, IAM_TYPES)).toEqual([
+      {
+        container: "web",
+        target: "buckets",
+        reference: "buckets[1]",
+        connection: "buckets1",
+        everyInstance: true
+      }
+    ]);
+    expect(missingAwsIamConnections(both, IAM_TYPES)).toEqual([]);
+  });
+
+  it("reports a whole loop whose size the template does not fix, and accepts an empty one", () => {
+    const loop = (count: unknown) =>
+      model({
+        sized: {
+          type: "Radius.Storage/objectStorage@2025-08-01-preview",
+          copy: { name: "sized", count }
+        },
+        web: container(["sized"], {
+          sized0: { source: "[reference(format('sized[{0}]', 0)).id]" }
+        })
+      });
+
+    expect(
+      missingAwsIamConnections(loop("[length(parameters('names'))]"), IAM_TYPES)
+    ).toEqual([
+      {
+        container: "web",
+        target: "sized",
+        reference: "sized[0]",
+        connection: "sized0",
+        everyInstance: true
+      }
+    ]);
+    expect(missingAwsIamConnections(loop(0), IAM_TYPES)).toEqual([]);
+  });
+
+  it("names a connection to an instance whose index is an expression after the loop", () => {
+    const template = model({
+      web: container(["[format('buckets[{0}]', copyIndex())]"])
+    });
+
+    expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
+      {
+        container: "web",
+        target: "buckets",
+        reference: "buckets[copyIndex()]",
+        connection: "buckets",
+        everyInstance: false
+      }
+    ]);
   });
 
   it.each([
@@ -109,7 +182,7 @@ describe("missingAwsIamConnections", () => {
     });
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
-      { container: "web", target: "bucket", reference: "bucket" }
+      plain("web", "bucket")
     ]);
   });
 
@@ -131,7 +204,7 @@ describe("missingAwsIamConnections", () => {
     });
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
-      { container: "noEnvelope", target: "bucket", reference: "bucket" }
+      plain("noEnvelope", "bucket")
     ]);
   });
 
