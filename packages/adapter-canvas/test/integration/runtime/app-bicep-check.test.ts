@@ -845,7 +845,8 @@ describe("provider value rules", () => {
       ["models", "region"],
       ["models", "awsIamPolicy"],
       ["search", "awsIamPolicy"],
-      ["search", "region"]
+      ["search", "region"],
+      ["objectStorage", "protocol"]
     ])(
       "tells an Azure plan to remove the %s %s setting and complete for Azure",
       (type, property) => {
@@ -857,7 +858,7 @@ describe("provider value rules", () => {
         assert.match(
           result.stderr,
           new RegExp(
-            `error BCP053: The type "${type}Properties" does not contain property "${property}"\\..* Only the AWS Recipes return ${property}, so this model's settings were completed for AWS\\. Remove each setting that reads ${property}, then run radius-app-complete for Azure`,
+            `error BCP053: The type "${type}Properties" does not contain property "${property}"\\..* The Azure types do not have ${property}, which the AWS types do, so this model's settings were completed for AWS\\. Remove each setting that reads ${property}, then run radius-app-complete for Azure`,
             "u"
           )
         );
@@ -874,7 +875,12 @@ describe("provider value rules", () => {
       [
         "another property",
         ["--provider", "azure"],
-        missing("objectStorage", "protocol")
+        missing("objectStorage", "accountKey")
+      ],
+      [
+        "a property that only object storage has",
+        ["--provider", "azure"],
+        missing("models", "protocol")
       ],
       [
         "another type",
@@ -890,7 +896,7 @@ describe("provider value rules", () => {
       const result = runWithFindings(args, [finding]);
       assert.equal(result.status, 1);
       assert.match(result.stderr, /does not contain property/u);
-      assert.doesNotMatch(result.stderr, /Only the AWS Recipes return/u);
+      assert.doesNotMatch(result.stderr, /which the AWS types do/u);
     });
   });
 

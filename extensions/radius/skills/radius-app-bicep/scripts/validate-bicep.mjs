@@ -267,12 +267,12 @@ function report(message) {
   console.error(message);
 }
 
-// The AWS outputs are in the newer Radius types that AWS models compile
-// against, not in the release that Azure uses. A model completed for AWS reads
+// Outputs that the newer Radius types that AWS models compile against have,
+// and the release that Azure uses does not. A model completed for AWS can read
 // them in its settings, so planning it for Azure fails on them. The settings
 // belong to Stage 3, which rewrites them for Azure.
-const AWS_ONLY_OUTPUT =
-  /^The type "(?:objectStorage|models|search)Properties" does not contain property "(region|awsIamPolicy)"\./u;
+const AWS_TYPES_OUTPUT =
+  /^The type "(?:(?:objectStorage|models|search)Properties" does not contain property "(region|awsIamPolicy)|objectStorageProperties" does not contain property "(protocol))"\./u;
 
 // What to write instead, for the diagnostics that have one correct answer.
 //
@@ -295,12 +295,13 @@ const AWS_ONLY_OUTPUT =
 // a fact this function never checked, and would misattribute the cause for any
 // secure-annotated type that does not derive it from `x-radius-sensitive`.
 function repairHint(ruleId, text, provider) {
-  const awsOutput =
+  const match =
     ruleId === "BCP053" && provider === "azure" ?
-      AWS_ONLY_OUTPUT.exec(text)?.[1]
-    : undefined;
-  if (awsOutput !== undefined) {
-    return ` Only the AWS Recipes return ${awsOutput}, so this model's settings were completed for AWS. Remove each setting that reads ${awsOutput}, then run radius-app-complete for Azure, which wires those settings again from what the Azure Recipes return.`;
+      AWS_TYPES_OUTPUT.exec(text)
+    : null;
+  if (match !== null) {
+    const output = match[1] ?? match[2];
+    return ` The Azure types do not have ${output}, which the AWS types do, so this model's settings were completed for AWS. Remove each setting that reads ${output}, then run radius-app-complete for Azure, which wires those settings again from what the Azure Recipes return.`;
   }
   if (ruleId === "BCP037" && /\bcodeReference\b/u.test(text)) {
     return " For a Radius.Resources custom type, add the optional codeReference string property to custom-types.yaml and republish custom-types.tgz before compiling again.";

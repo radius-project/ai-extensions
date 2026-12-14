@@ -316,6 +316,8 @@ function savedRadiusVersion(radiusDir) {
 // moved back: moving it would put the model on older types for everyone else
 // on the branch.
 function mayMoveRadiusPin(configured, target, cliExtension, saved, source) {
+  // The CLI's own pin is the one modeling writes, so an AWS run may move it.
+  if (configured === cliExtension) return true;
   const pinVersion = radiusVersionFromExtensionRef(configured);
   const cliVersion = radiusVersionFromExtensionRef(cliExtension);
   const order = compareRadiusVersions(pinVersion, cliVersion);
@@ -749,8 +751,11 @@ function cacheFile(cacheRoot, commit, relativePath) {
   return path.join(cacheRoot, commit, ...relativePath.split("/"));
 }
 
+// `recipeCommit` is the release commit whose cache holds this run's Recipes.
+// An AWS run reads its types at another commit, so both are kept.
 async function pruneCachedCommits(
   currentCommit,
+  recipeCommit,
   { cacheRoot = defaultCacheRoot(), warn = (text) => console.error(text) } = {}
 ) {
   let entries;
@@ -778,7 +783,9 @@ async function pruneCachedCommits(
     if (
       !entry.isDirectory() ||
       !COMMIT_DIRECTORY.test(entry.name) ||
-      entry.name.toLowerCase() === currentCommit.toLowerCase()
+      [currentCommit, recipeCommit].some(
+        (active) => active.toLowerCase() === entry.name.toLowerCase()
+      )
     ) {
       continue;
     }
@@ -998,7 +1005,8 @@ export async function resolveRadiusTypes(selectors, options = {}) {
       validateGeneratedIndex,
       options
     );
-    if (index.cacheReady) await pruneCachedCommits(typesCommit, options);
+    if (index.cacheReady)
+      await pruneCachedCommits(typesCommit, identity.commit, options);
     const loadedTypes = new Map();
     const resources = [];
     const notFound = [];

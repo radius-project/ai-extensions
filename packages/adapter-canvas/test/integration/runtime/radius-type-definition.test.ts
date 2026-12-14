@@ -972,6 +972,39 @@ describe("network and cache behavior", () => {
     expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("keep");
   });
 
+  it("keeps the release cache that an AWS run reads its Recipes from", async () => {
+    const cacheRoot = temporaryDirectory();
+    seedCache(cacheRoot, AWS_RADIUS_TYPES.commit);
+    seedCache(cacheRoot);
+    const newer = path.join(cacheRoot, "a".repeat(40));
+    const older = path.join(cacheRoot, "b".repeat(40));
+    fs.mkdirSync(newer);
+    fs.mkdirSync(older);
+    fs.utimesSync(older, new Date(1_000), new Date(1_000));
+    fs.utimesSync(
+      path.join(cacheRoot, commit),
+      new Date(2_000),
+      new Date(2_000)
+    );
+
+    await resolver.resolveRadiusTypes(["Radius.Core/applications"], {
+      ...managedIdentityOptions(),
+      cacheRoot,
+      provider: "aws",
+      warn: () => {},
+      fetchImpl: async () => {
+        throw new Error("network should not be used");
+      }
+    });
+
+    expect(fs.existsSync(path.join(cacheRoot, commit))).toBe(true);
+    expect(fs.existsSync(path.join(cacheRoot, AWS_RADIUS_TYPES.commit))).toBe(
+      true
+    );
+    expect(fs.existsSync(newer)).toBe(true);
+    expect(fs.existsSync(older)).toBe(false);
+  });
+
   it("lets two managed Radius versions reuse the same cache", async () => {
     const cacheRoot = temporaryDirectory();
     const previousCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -3861,6 +3894,14 @@ describe("updating Radius-owned release pins", () => {
       expect(fs.readFileSync(current, "utf8")).toBe(currentText);
     }
   );
+
+  it("pins the AWS types over the edge CLI's own pin for an AWS run", async () => {
+    const { staging } = arrange({ pin: edge, origin: null });
+
+    await resolver.writeStagedBicepConfig(staging, edge, "aws");
+
+    expect(staged(staging)).toBe(awsPin);
+  });
 
   it("moves a saved AWS types pin back to the managed release for an Azure run", async () => {
     const { staging } = arrange({ pin: awsPin, origin: origin("edge") });
