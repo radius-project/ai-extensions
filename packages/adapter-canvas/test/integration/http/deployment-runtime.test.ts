@@ -946,7 +946,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(h.prompts).toHaveLength(1);
   });
 
-  it("names only radius-app-complete for AWS", async () => {
+  it("names radius-app-plan and radius-app-complete for AWS", async () => {
     const files = { model: MODEL, origin: record({ stage: "model" }) };
     const h = preparation({ awsEnabled: true, local: files });
     const entry = await h.panel();
@@ -957,9 +957,8 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(response.status).toBe(409);
     expect(h.prompts).toHaveLength(1);
     expect(h.prompts[0].prompt).toContain(
-      "each with `--provider aws`: radius-app-complete."
+      "each with `--provider aws`: radius-app-plan, then radius-app-complete."
     );
-    expect(h.prompts[0].prompt).not.toContain("radius-app-plan");
     expect(h.monitored).not.toHaveBeenCalled();
   });
 

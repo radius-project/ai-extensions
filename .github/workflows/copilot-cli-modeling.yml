@@ -4,11 +4,12 @@ name: Copilot CLI Modeling
 
 # Runs Copilot CLI with the Radius plugin built from this checkout. The CLI
 # uses the settings of the GitHub Copilot app, and its CLI version or the
-# newest one on npm. For each case in scripts/copilot-cli-modeling/cases, the
-# run asks for a model that is ready to deploy to Azure. It passes when the
-# agent runs the radius-app-model, radius-app-plan, and radius-app-complete
-# skills, radius-app-plan publishes for Azure, and radius-app-complete
-# publishes .radius/app.bicep for Azure last. See
+# newest one on npm. For each case in scripts/copilot-cli-modeling/cases and
+# each provider, the run asks for a model that is ready to deploy to that
+# provider. It passes when the agent runs the radius-app-model,
+# radius-app-plan, and radius-app-complete skills, radius-app-plan publishes
+# for that provider, and radius-app-complete publishes .radius/app.bicep for
+# that provider last. See
 # scripts/copilot-cli-modeling/README.md.
 #
 # Daily and by hand only, never on a push or a pull request. The agent runs in
@@ -48,7 +49,7 @@ env:
 
 jobs:
   model:
-    name: Model ${{ matrix.case }} with ${{ inputs.model || matrix.model }}
+    name: Model ${{ matrix.case }} for ${{ matrix.provider }} with ${{ inputs.model || matrix.model }}
     # Scheduled workflows keep running in forks that enable Actions. Those
     # runs would use the fork owner's Copilot requests.
     if: github.event_name == 'workflow_dispatch' || github.repository == 'radius-project/ai-extensions'
@@ -70,12 +71,20 @@ jobs:
       fail-fast: false
       matrix:
         # Directories under scripts/copilot-cli-modeling/cases, each with the
-        # model that scheduled runs use. Two small apps keep the daily run
-        # short.
+        # provider that the run prepares the model for and the model that
+        # scheduled runs use. Two small apps keep the daily run short.
         include:
           - case: mongo-express-mongo-express
+            provider: azure
             model: gpt-6.1-sol
           - case: sosedoff-pgweb
+            provider: azure
+            model: gpt-6-astra
+          - case: mongo-express-mongo-express
+            provider: aws
+            model: gpt-6.1-sol
+          - case: sosedoff-pgweb
+            provider: aws
             model: gpt-6-astra
     steps:
       - name: Checkout
@@ -130,6 +139,7 @@ jobs:
         env:
           COPILOT_GITHUB_TOKEN: ${{ github.token }}
           CASE: ${{ matrix.case }}
+          PROVIDER: ${{ matrix.provider }}
         shell: bash
         run: |
           set -euo pipefail
@@ -137,6 +147,7 @@ jobs:
             --case "scripts/copilot-cli-modeling/cases/$CASE/case.yaml" \
             --work-dir "$RUNNER_TEMP/copilot-cli-work" \
             --output-dir "$RUNNER_TEMP/copilot-cli-output" \
+            --provider "$PROVIDER" \
             --model "$MODEL" \
             --reasoning-effort "$REASONING_EFFORT"
 
@@ -144,7 +155,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: copilot-cli-modeling-${{ matrix.case }}
+          name: copilot-cli-modeling-${{ matrix.case }}-${{ matrix.provider }}
           path: ${{ runner.temp }}/copilot-cli-output
           if-no-files-found: warn
           retention-days: 14
