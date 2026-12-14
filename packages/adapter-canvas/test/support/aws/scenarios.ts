@@ -101,6 +101,9 @@ export interface AwsScenario {
   stopped: boolean;
   // Runs on every sleep, as a person acting while a run waits.
   onSleep: (() => Promise<void>) | null;
+  // An application is deployed to the environment, so the delete workflow's
+  // guard refuses once its preflight passes.
+  appsDeployed: boolean;
 }
 
 function errorMessage(error: unknown): string {
@@ -194,6 +197,7 @@ export async function createAwsScenario(
     clock,
     stopped: false,
     onSleep: null,
+    appsDeployed: false,
     executor: successfulSelectedGhExecutor({
       login: LOGIN,
       requiresKeyringSwitch: false,
@@ -549,8 +553,13 @@ export async function runDelete(
     deleteRadiusEnvironment: () =>
       outside.outside("dispatch delete-environment workflow", true, () => {
         const problem = deleteWorkflowProblem(scenario);
-        return problem ?
-            { outcome: "failed" as const, detail: problem }
+        if (problem) return { outcome: "failed" as const, detail: problem };
+        return scenario.appsDeployed ?
+            {
+              outcome: "apps_present" as const,
+              detail:
+                "Environment 'dev' still has 1 deployed application(s): shop."
+            }
           : { outcome: "deleted" as const };
       }),
     runAz: unexpected("az"),

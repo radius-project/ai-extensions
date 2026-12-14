@@ -4,10 +4,12 @@ import {
   applyDeletionRetry,
   beginRetryAttempt,
   configureOperationStore,
+  isTerminalState,
   operations,
   projectOperationActions,
   provenOwnedCleanupTargets,
   requestStop,
+  STAGE_DELETE_GITHUB_ENV,
   STAGE_DELETE_RADIUS_ENV,
   unresolvedProviderMutations
 } from "../../../src/operations.js";
@@ -47,6 +49,7 @@ import {
 } from "../../support/aws/checks.js";
 import {
   argument,
+  isLockRelease,
   restart,
   writeLabels,
   writesAfterStop,
@@ -702,7 +705,7 @@ describe.each(["new", "reused"] as const)(
       expect(again.steps.map((step: { label: string }) => step.label)).toEqual(
         expect.arrayContaining([
           "An earlier deletion already deleted the Radius environment and started removing its AWS access",
-          "The environment was set up again after this deletion skipped the delete workflow, so it runs the workflow"
+          "The environment was set up again since this deletion was recorded, so it runs the delete workflow again"
         ])
       );
       expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
@@ -810,6 +813,188 @@ describe.each(["new", "reused"] as const)(
       expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
       expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
     });
+  }
+);
+
+// Another session's setup, run to the end. A lock a stopped deletion left
+// is removed once Remove lock is offered, as the person would.
+async function setUpAgain(s: AwsScenario): Promise<void> {
+  if (!s.github.environment(ENVIRONMENT)) s.github.addEnvironment(ENVIRONMENT);
+  const setup = createSetupOperation(s, "op_setup_again");
+  s.onSleep = async () => {
+    const wait = operations.get(setup.operationId)?.context?.awsLockWait;
+    if (wait?.removable) {
+      await removeAwsDeployIdentityLock(wait, s.outside.runAws);
+    }
+  };
+  await runSetup(s, setup);
+  s.onSleep = null;
+  assertSetupFinished(s, setup);
+}
+
+// Retry deletion of `operationId`, as the person does after a stop or a
+// restart. A lock the deletion never saved is removed once offered.
+async function retryDeletion(s: AwsScenario, operationId: string) {
+  const op = operations.get(operationId);
+  if (isTerminalState(op.state)) {
+    beginRetryAttempt(op, "deletion");
+    applyDeletionRetry(op);
+  }
+  s.onSleep = async () => {
+    const wait = operations.get(operationId)?.context?.awsLockWait;
+    if (wait?.removable) {
+      await removeAwsDeployIdentityLock(wait, s.outside.runAws);
+    }
+  };
+  const from = s.outside.calls.length;
+  await runDelete(s, op);
+  s.onSleep = null;
+  return { op, calls: s.outside.calls.slice(from) };
+}
+
+const failGitHubDelete = (s: AwsScenario) =>
+  s.outside.armWhen(
+    (call) => call.command === `DELETE environment ${ENVIRONMENT}`,
+    "fail"
+  );
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role whose GitHub environment delete failed, then set up again before Retry deletion",
+  (role) => {
+    it("runs the workflow, and keeps the restored environment while apps are deployed, after it skipped the workflow", async () => {
+      const s = await createAwsScenario(role);
+      await stoppedAfterPolicy(s);
+      const again = createDeleteOperation(s, "op_delete_again");
+      const from = s.outside.calls.length;
+      failGitHubDelete(s);
+      await runDelete(s, again);
+      expect(again.failure?.stage).toBe(STAGE_DELETE_GITHUB_ENV);
+      expect(s.outside.calls.slice(from).filter(dispatched)).toHaveLength(0);
+
+      await setUpAgain(s);
+      const restored = withoutProvider(s.aws.snapshot());
+      s.appsDeployed = true;
+
+      const { op, calls } = await retryDeletion(s, again.operationId);
+
+      expect(calls.filter(dispatched)).toHaveLength(1);
+      expect(op.state).toBe("action_required");
+      expect(withoutProvider(s.aws.snapshot())).toEqual(restored);
+      expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+    });
+
+    it("runs the workflow again, and keeps the restored environment while apps are deployed, after its own workflow ran", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      failGitHubDelete(s);
+      await runDelete(s, op);
+      expect(op.failure?.stage).toBe(STAGE_DELETE_GITHUB_ENV);
+
+      await setUpAgain(s);
+      const restored = withoutProvider(s.aws.snapshot());
+      s.appsDeployed = true;
+
+      const { calls } = await retryDeletion(s, op.operationId);
+
+      expect(calls.filter(dispatched)).toHaveLength(1);
+      expect(op.state).toBe("action_required");
+      expect(withoutProvider(s.aws.snapshot())).toEqual(restored);
+      expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+    });
+  }
+);
+
+// Every way a delete stops part way: refused, or crashed before or after,
+// at each of its outside calls.
+const partialDeletePoints = {
+  new: await discover(
+    "new",
+    async (s) => {
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      return { run: () => runDelete(s, op) };
+    },
+    ["fail", "crash-before", "crash-after"]
+  ),
+  reused: await discover(
+    "reused",
+    async (s) => {
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      return { run: () => runDelete(s, op) };
+    },
+    ["fail", "crash-before", "crash-after"]
+  )
+};
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role stopped at each outside call, then set up again in another session before Retry deletion",
+  (role) => {
+    it.each(partialDeletePoints[role])(
+      "$at $command ($kind)",
+      async ({ at, kind }) => {
+        const s = await createAwsScenario(role);
+        await completedSetup(s, "succeeded");
+        const op = createDeleteOperation(s);
+        await operations.persist();
+        s.outside.arm(at, kind);
+        if ((await s.outside.until(() => runDelete(s, op))) === "crashed") {
+          await restart(s.outside);
+        }
+        const stopped = operations.get(op.operationId);
+        if (stopped.state === "succeeded") return;
+        // Known gap: a deletion that ran its workflow and stopped before it
+        // got as far as writing its record looks the same whether or not a
+        // setup ran since. Telling them apart needs a setup generation on
+        // the environment. Its Retry goes on to remove the role's access.
+        const points = partialDeletePoints[role];
+        const workflowAt = points.find(
+          (point) => point.command === "dispatch delete-environment workflow"
+        )?.at;
+        const recordAt = points.find(
+          (point) => point.command === "gh variable set"
+        )?.at;
+        if (workflowAt === undefined || recordAt === undefined) {
+          throw new Error("The delete ran no workflow or wrote no record.");
+        }
+        const unrecorded = at > workflowAt && at < recordAt;
+
+        await setUpAgain(s);
+        const restored = withoutProvider(s.aws.snapshot());
+        s.appsDeployed = true;
+
+        const { calls } = await retryDeletion(s, op.operationId);
+
+        if (unrecorded) {
+          expect(calls.filter(dispatched)).toHaveLength(0);
+          expect(calls.map((call) => call.command)).toContain(
+            "iam delete-role-policy"
+          );
+          return;
+        }
+        // Nothing the setup restored is removed without the workflow, whose
+        // check refuses while apps are deployed. A state package left by a
+        // deletion that already deleted the GitHub environment is deleted
+        // by name, which a setup since doesn't change.
+        expect(
+          writeLabels(
+            calls.filter(
+              (call) =>
+                !dispatched(call) &&
+                !isLockRelease(call) &&
+                call.command !== "DELETE state package" &&
+                !(
+                  call.command === "iam create-policy" &&
+                  argument(call, "--policy-name").startsWith("radius-lock-")
+                )
+            )
+          )
+        ).toEqual([]);
+        expect(withoutProvider(s.aws.snapshot())).toEqual(restored);
+        expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+      }
+    );
   }
 );
 
