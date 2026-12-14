@@ -128,14 +128,16 @@ describe("AWS Cloud E2E time budget", () => {
   });
 
   it("lets the S3 case's blocked delete outlast Radius's retries and still check and empty the bucket", () => {
-    // 21 attempts took 41 minutes, and the workflow needs about 4 to start
-    // and save its state.
+    // The blocked delete's workflow took 47.0 minutes in run 48949511319.
+    // The wait gives it 5 minutes more, and the stage keeps 3 after it for
+    // the Retry Delete check (up to 2) and the bucket's reads.
     expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
-      45 * MINUTE_MS
+      52 * MINUTE_MS
     );
-    expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeLessThan(
-      AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket
-    );
+    expect(
+      AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket -
+        AWS_BLOCKED_APP_DELETE_TIMEOUT_MS
+    ).toBeGreaterThanOrEqual(3 * MINUTE_MS);
   });
 
   it.each(AWS_JOURNEY_PROFILES)(

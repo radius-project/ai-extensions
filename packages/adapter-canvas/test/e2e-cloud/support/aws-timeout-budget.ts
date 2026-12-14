@@ -45,38 +45,39 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   deleteApplication: 28 * MINUTE_MS,
   // The second environment's delete workflow took 4.2 minutes.
   deleteSecondEnvironment: 10 * MINUTE_MS,
-  // Not yet measured; also removes what the deploy left on the cluster.
-  deleteMainEnvironment: 12 * MINUTE_MS,
-  // Scales the node groups to zero, then reads everything the run made.
-  leftovers: 6 * MINUTE_MS,
+  // 4.7 to 5.7 minutes; also removes what the deploy left on the cluster.
+  deleteMainEnvironment: 8 * MINUTE_MS,
+  // 0.8 to 1.1 minutes: scales the node groups to zero, then reads everything
+  // the run made, with up to 2 minutes for a read that lags a delete
+  // (LEFTOVER_SETTLE_MS).
+  leftovers: 4 * MINUTE_MS,
   // Reads what the deploy stage measured, so it never strands the app.
   tokenRefresh: 1 * MINUTE_MS
 } as const;
 
 /**
- * The recipe stage's stages, in the order they run. Until a run with the
- * recipe stage measures them, the new limits come from each recipe's own
- * measured create and delete.
+ * The recipe stage's stages, in the order they run. The measured times come
+ * from the dispatched runs 48875317528 (recipe stage) and 48949511319 (S3
+ * case).
  */
 export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
   preflight: AWS_STAGE_TIMEOUTS_MS.preflight,
   createMainEnvironment: AWS_STAGE_TIMEOUTS_MS.createMainEnvironment,
   createSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment,
   ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
-  // 28.5 to 28.9 minutes with the two databases, which stay the longest
-  // chain: database, client, second database. The new services deploy beside
-  // it, the slowest being SQL Server and OpenSearch at 21 minutes, then the
-  // container connected to all of them.
+  // 29.9 and 30.1 minutes. The two databases stay the longest chain:
+  // database, client, second database. The new services deploy beside it.
   deploy: 42 * MINUTE_MS,
-  // The probes run at the same time rather than one after another.
+  // 1.2 and 1.3 minutes. The probes run at the same time; the limit holds
+  // the worst case of two waves on each pool.
   connectionCheck: 6 * MINUTE_MS,
-  // Radius deletes the app's resources in parallel, so the longest delete
-  // sets the time: OpenSearch's 16 minutes, then each database's final
-  // snapshot check.
+  // 22.3 minutes. Radius deletes the app's resources in parallel, so the
+  // longest delete sets the time, then each database's final snapshot check.
   deleteApplication: 34 * MINUTE_MS,
+  // 6.4 and 6.5 minutes.
   deleteSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
-  // 4.7 and 5.7 minutes.
-  deleteMainEnvironment: 10 * MINUTE_MS,
+  // 5.0 and 5.2 minutes.
+  deleteMainEnvironment: AWS_STAGE_TIMEOUTS_MS.deleteMainEnvironment,
   leftovers: AWS_STAGE_TIMEOUTS_MS.leftovers,
   tokenRefresh: AWS_STAGE_TIMEOUTS_MS.tokenRefresh
 } as const;
@@ -92,12 +93,13 @@ export const AWS_S3_CASE_TIMEOUTS_MS = {
   createSecondEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.createSecondEnvironment,
   deploy: AWS_RECIPE_STAGE_TIMEOUTS_MS.deploy,
   connectionCheck: AWS_RECIPE_STAGE_TIMEOUTS_MS.connectionCheck,
-  // Radius tries to delete a bucket with objects 21 times, 60 seconds apart,
-  // and fails after about 41 minutes (radius-project/radius#14106). It
-  // deletes the app's other resources in parallel in that time.
-  deleteBlockedByBucket: 52 * MINUTE_MS,
-  // The retried delete removes only the emptied bucket, then the stage
-  // checks each database's final snapshot.
+  // 48.3 minutes. Radius tries to delete a bucket with objects 21 times, 60
+  // seconds apart, and fails after about 41 minutes
+  // (radius-project/radius#14106). It deletes the app's other resources in
+  // parallel in that time.
+  deleteBlockedByBucket: 57 * MINUTE_MS,
+  // 7.7 minutes. The retried delete removes only the emptied bucket, then the
+  // stage checks each database's final snapshot.
   deleteApplication: 12 * MINUTE_MS,
   deleteSecondEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
   deleteMainEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteMainEnvironment,
@@ -131,11 +133,13 @@ export function awsSerialTestTimeoutBudgetMs(
 // The app delete workflow took 11.2 and 11.3 minutes with one database.
 export const AWS_APP_DELETE_TIMEOUT_MS = 20 * MINUTE_MS;
 // With the recipe stage: OpenSearch's 16-minute delete, plus the workflow's
-// 4 minutes to start and save its state.
+// 4 minutes to start and save its state. Its workflow took 20.9 minutes.
 export const AWS_RECIPE_APP_DELETE_TIMEOUT_MS = 26 * MINUTE_MS;
-// In the S3 case, the delete that fails: Radius's 41 minutes of retries,
-// plus the workflow's 4 minutes.
-export const AWS_BLOCKED_APP_DELETE_TIMEOUT_MS = 48 * MINUTE_MS;
+// In the S3 case, the delete that fails: its workflow took 47.0 minutes,
+// Radius's 41 minutes of retries and the workflow's start and state save.
+// The stage keeps 3 minutes after it for the Retry Delete check and the
+// bucket's reads.
+export const AWS_BLOCKED_APP_DELETE_TIMEOUT_MS = 54 * MINUTE_MS;
 // In the S3 case, the retry: a minute for the emptied bucket, plus the
 // workflow's 4 minutes.
 export const AWS_RETRIED_APP_DELETE_TIMEOUT_MS = 8 * MINUTE_MS;
@@ -171,7 +175,7 @@ export const AWS_HOOK_TIMEOUT_MS = 20 * MINUTE_MS;
 // every later change to it gets a 409. A whole app delete took 11 to 12.2
 // minutes, so this lets one that just started finish, and leaves the rest of
 // the hook for the release. A deploy takes 28 minutes, and the S3 case's
-// blocked delete 46, so one still running is left to the cleanup workflow.
+// blocked delete 47, so one still running is left to the cleanup workflow.
 export const AWS_TEARDOWN_RUN_WAIT_MS = 15 * MINUTE_MS;
 
 /** The AWS suite's share of the Cloud E2E job on the default harness. */
