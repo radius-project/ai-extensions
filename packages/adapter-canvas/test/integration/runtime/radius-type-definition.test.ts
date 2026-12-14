@@ -1438,6 +1438,64 @@ describe("network and cache behavior", () => {
     expect(calls.some((url) => url.endsWith(`/${recipePackPath}`))).toBe(false);
   });
 
+  it("reads azure-aks-recipes at the azure-aks pack commit that the release pins", async () => {
+    const calls: string[] = [];
+    const packCommit = "e".repeat(40);
+    const azurePack = `resource azureAks 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'azure-aks'
+  properties: {
+    recipes: {
+      'Radius.Data/postgreSqlDatabases': {
+        kind: 'bicep'
+        source: 'ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest'
+      }
+    }
+  }
+}
+`;
+    // The Radius.Data entry keeps its own ref, so only the pack's ref can
+    // select the image tag.
+    const defaults = fixtureDefaults.replace(
+      `  - name: azure\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${resourceTypesContribCommit}\n`,
+      `  - name: azure-aks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${packCommit}\n`
+    );
+    expect(defaults).not.toBe(fixtureDefaults);
+    const sourceFetch = fixtureFetch(calls, { defaults });
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        fetchImpl: async (url: string) => {
+          if (url.endsWith(`/${packCommit}/${azureAksRecipePackPath}`)) {
+            calls.push(url);
+            return new Response(azurePack);
+          }
+          if (url.startsWith("https://ghcr.io/token?")) {
+            calls.push(url);
+            return Response.json({ token: "anonymous-fixture" });
+          }
+          return sourceFetch(url);
+        }
+      }
+    );
+
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      provenance: "managed-release-default",
+      recipePack: "azure-aks",
+      commit: packCommit,
+      path: azureAksRecipePackPath,
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("HTTP 404")
+      }
+    });
+    expect(calls.filter((url) => url.includes("/manifests/"))).toEqual([
+      `https://ghcr.io/v2/radius-project/azure-aks-recipes/postgresqldatabases/manifests/${packCommit}`
+    ]);
+  });
+
   it("reports the aws-eks pack as unavailable when the deploy's pin cannot be read", async () => {
     const warnings: string[] = [];
     const contract = await resolver.resolveRadiusTypes(

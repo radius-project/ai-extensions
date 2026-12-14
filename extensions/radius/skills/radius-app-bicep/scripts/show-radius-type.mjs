@@ -1077,7 +1077,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                       ...options,
                       resolveKubeRecipeCommit: () =>
                         parseResourceTypeCommit(pack.defaults, resource.type),
-                      resolveAwsRecipeCommit: () => pack.commit
+                      resolveRecipePackCommit: () => pack.commit
                     }
                   )
                 };
