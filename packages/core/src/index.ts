@@ -172,6 +172,7 @@ export {
 export {
   AWS_APP_BOUNDARY_ARN_VARIABLE,
   AWS_TRUST_SUBJECTS_VARIABLE,
+  RADIUS_ENVIRONMENT_DELETED_VARIABLE,
   applySetupProviderConfiguration,
   azureRoleScope,
   cloudCredentialsComplete,
