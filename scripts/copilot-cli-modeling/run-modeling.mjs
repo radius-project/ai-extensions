@@ -187,7 +187,8 @@ function appBicepHash(appBicep) {
  * Why the agent's work fails the check, or `undefined` when it passes.
  *
  * @param session The summary of the session events, or `undefined` when the
- *   run found none.
+ *   run found none. Its `publishes` show that Plan published, because
+ *   Complete overwrites `app.origin.json`.
  * @param appBicep The text of `.radius/app.bicep`, if it exists.
  * @param appOrigin The text of `.radius/app.origin.json`, if it exists. Each
  *   stage skill writes it with the model's hash, its stage, and its provider
@@ -215,6 +216,13 @@ export function outcomeFailure({ session, appBicep, appOrigin }) {
 
   if (missing !== undefined)
     return `The agent did not load the ${missing} skill from the ${PLUGIN_NAME} plugin.`;
+
+  if (
+    !session.publishes.some(
+      ({ stage, provider }) => stage === "plan" && provider === PROVIDER
+    )
+  )
+    return `radius-app-plan did not publish for ${PROVIDER}: no session command ran write-app-origin.mjs --stage plan --provider ${PROVIDER} and exited with code 0.`;
 
   return origin.stage === "complete" && origin.provider === PROVIDER ?
       undefined

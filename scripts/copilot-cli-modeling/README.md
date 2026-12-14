@@ -14,6 +14,7 @@ The [Copilot CLI Modeling](../../.github/workflows/copilot-cli-modeling.yml) wor
 6. It reads the session events. The run passes only if all of these are true:
    - The CLI exited with code 0 in 30 minutes, and the session did not fail.
    - The agent loaded the `radius-app-model`, `radius-app-plan`, and `radius-app-complete` skills from the `radius` plugin. A project skill with the same name does not count.
+   - A command in the session ran `write-app-origin.mjs --stage plan --provider azure` and exited with code 0. Plan publishes with one command that checks the model, writes its origin record, and promotes it, so this shows that Plan published. Complete overwrites the record, so `app.origin.json` cannot show it. The run reads the exit code from `shellExecution.exitCode` on the command's `tool.execution_complete` event, which the CLI marks as experimental.
    - `.radius/app.bicep` exists and is not empty.
    - `.radius/app.origin.json` records the hash of that `app.bicep`, `"stage": "complete"`, and `"provider": "azure"`. Each stage writes this record when it publishes a model, and only after the model passes the stage's check, so an `app.bicep` that the agent writes outside the skills, or a run that stops before Complete, fails.
    - The session events, `app.bicep`, and `app.origin.json` are regular files. The run does not read a symbolic link or a file under one.

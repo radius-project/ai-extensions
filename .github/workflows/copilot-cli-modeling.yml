@@ -7,7 +7,8 @@ name: Copilot CLI Modeling
 # newest one on npm. For each case in scripts/copilot-cli-modeling/cases, the
 # run asks for a model that is ready to deploy to Azure. It passes when the
 # agent runs the radius-app-model, radius-app-plan, and radius-app-complete
-# skills, and the last one publishes .radius/app.bicep for Azure. See
+# skills, radius-app-plan publishes for Azure, and radius-app-complete
+# publishes .radius/app.bicep for Azure last. See
 # scripts/copilot-cli-modeling/README.md.
 #
 # Daily and by hand only, never on a push or a pull request. The agent runs in
