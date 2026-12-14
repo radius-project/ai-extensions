@@ -1945,6 +1945,46 @@ describe("runEnvironmentDeletion — AWS", () => {
       expect(op.state).toBe("action_required");
     });
 
+    it("treats a workflow that found no Radius environment like one that deleted it, on a Retry and in the run that follows", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        deleteRadiusEnvironment: vi.fn(async () => ({
+          outcome: "not_found" as const
+        })),
+        removeAwsEnvironmentAccess: vi
+          .fn<EnvironmentDeletionPorts["removeAwsEnvironmentAccess"]>()
+          .mockResolvedValueOnce({ ok: false, message: "Lock busy." })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(op.context.awsDeletePastWorkflow).toBe(true);
+
+      const order: string[] = [];
+      ports.deleteRadiusEnvironment = vi.fn(async () => {
+        order.push("radius");
+        return { outcome: "not_found" as const };
+      });
+      ports.recordRadiusEnvironmentDeleted = vi.fn(async () => {
+        order.push("record");
+        return "recorded" as const;
+      });
+      ports.removeAwsEnvironmentAccess = removingUnderLock(nothing, order);
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+      // The recheck finds nothing recorded, the workflow runs again, and the
+      // hold right after it records without checking again.
+      expect(order).toEqual([
+        "lock",
+        "radius",
+        "lock",
+        "record",
+        "change",
+        "release"
+      ]);
+      expect(op.failure).toBeNull();
+      expect(op.state).toBe("succeeded");
+    });
+
     it("goes on deleting the GitHub environment on such a Retry while the record is there and the policy is gone", async () => {
       const op = makeAwsOp();
       setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
