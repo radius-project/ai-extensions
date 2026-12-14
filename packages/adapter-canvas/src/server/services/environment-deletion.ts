@@ -27,12 +27,20 @@
 // environment-owned resources, but an unconfirmed result remains a retryable
 // partial failure rather than being reported as success.
 //
+// An AWS deletion's journal lives in one session, but its role cleanup removes
+// what the delete workflow needs to run. So once it holds the deploy role's
+// lock, and before its first AWS change, it records on the GitHub environment
+// that the Radius environment is deleted. A deletion started later from any
+// session skips the workflow once that record is there and the role's
+// permission policy is gone.
+//
 // Only genuine I/O is injected; the pure operation-state mutators and the pure
 // Azure argv/parse helpers are imported directly so the runner stays unit-
 // testable against real OperationRecords with a handful of fakes.
 
 import {
   parseAwsRoleArn,
+  RADIUS_ENVIRONMENT_DELETED_VARIABLE,
   readRecordedAwsLock,
   stateRegistryForEnvironment,
   type RadiusEnvDeletionOutcome
@@ -169,6 +177,31 @@ export interface EnvironmentDeletionPorts {
         lockWarning?: string;
       })
     | { ok: false; message: string }
+  >;
+  // AWS only: record on the GitHub environment that the Radius environment
+  // is deleted, under the deploy role's lock and before the first change to
+  // its AWS access, so a deletion started later, from any session, can tell.
+  // A GitHub environment that is already gone needs no record. Throws when
+  // GitHub refuses.
+  recordRadiusEnvironmentDeleted(input: {
+    repo: string;
+    environment: string;
+  }): Promise<"recorded" | "environment_missing">;
+  // AWS only: whether the GitHub environment holds that record now. Throws
+  // when GitHub can't be read.
+  readRadiusEnvironmentDeleted(input: {
+    repo: string;
+    environment: string;
+  }): Promise<boolean>;
+  // AWS only: whether the deploy role still has the environment's permission
+  // policy, read in the role's account. Never changes anything.
+  readAwsEnvironmentPolicy(input: {
+    roleArn: string;
+    repoId: number;
+    environment: string;
+  }): Promise<
+    | { readonly ok: true; readonly present: boolean }
+    | { readonly ok: false; readonly message: string }
   >;
   // AWS only: remove exactly the lock a deletion recorded, by its policy ID,
   // when an earlier attempt finished its changes but not its release.
@@ -343,6 +376,38 @@ async function checkAwsDeletion(
   return { ok: true, trustSubjects };
 }
 
+// Stop before an AWS stage when its precondition can't be confirmed.
+async function stopUnconfirmedAws(
+  op: DeletionOperation,
+  ports: EnvironmentDeletionPorts,
+  stage: string,
+  problem: { code: string; message: string }
+): Promise<void> {
+  // An interrupted stage is reset to pending on restart but keeps its steps,
+  // so only a deletion with neither has changed nothing.
+  const untouched =
+    op.steps.length === 0 && op.stages.every((s) => s.state === "pending");
+  addStep(op, {
+    stage,
+    kind: "observation",
+    label:
+      "Could not confirm the environment's AWS configuration. Deletion stopped.",
+    state: "failed"
+  });
+  setStageState(op, stage, "failed");
+  finish(op, untouched ? "failed" : "failed_partial", {
+    failure: {
+      code: problem.code,
+      stage,
+      stepSeq: null,
+      message: problem.message,
+      classification: "user-fixable",
+      evidence: null
+    }
+  });
+  await ports.persist();
+}
+
 /**
  * Run (or resume) an environment-deletion operation to completion.
  *
@@ -358,6 +423,7 @@ export async function runEnvironmentDeletion(
   const provider = String(op.provider || "");
   const log = ports.log || (() => {});
 
+  const roleArn = String(op.request?.roleArn || "");
   let trustSubjects: string[] = [];
   const nextAwsStage =
     stageState(op, STAGE_DELETE_AWS_ROLE_ACCESS) === null ? undefined : (
@@ -366,32 +432,65 @@ export async function runEnvironmentDeletion(
   if (nextAwsStage) {
     const checked = await checkAwsDeletion(op, ports, repo);
     if (!checked.ok) {
-      // An interrupted stage is reset to pending on restart but keeps its
-      // steps, so only a deletion with neither has changed nothing.
-      const untouched =
-        op.steps.length === 0 && op.stages.every((s) => s.state === "pending");
-      addStep(op, {
-        stage: nextAwsStage,
-        kind: "observation",
-        label:
-          "Could not confirm the environment's AWS configuration. Deletion stopped.",
-        state: "failed"
-      });
-      setStageState(op, nextAwsStage, "failed");
-      finish(op, untouched ? "failed" : "failed_partial", {
-        failure: {
-          code: checked.code,
-          stage: nextAwsStage,
-          stepSeq: null,
-          message: checked.message,
-          classification: "user-fixable",
-          evidence: null
-        }
-      });
-      await ports.persist();
+      await stopUnconfirmedAws(op, ports, nextAwsStage, checked);
       return;
     }
     trustSubjects = checked.trustSubjects;
+  }
+
+  // A deletion that recorded the Radius environment deleted and then removed
+  // the role's permission policy has passed the point where the delete
+  // workflow can run: the workflow needs that policy, and the trust removed
+  // after it, to reach the cluster. A deletion started later, from any
+  // session, finishes the cleanup instead. It needs both signs, read now
+  // rather than when the deletion started: without the record, a missing
+  // policy could be someone else's change and the workflow's check for
+  // deployed applications must still run; with the policy still there,
+  // nothing was removed yet, or the environment was set up again since.
+  if (
+    stagePending(op, STAGE_DELETE_RADIUS_ENV) &&
+    stageState(op, STAGE_DELETE_AWS_ROLE_ACCESS) !== null
+  ) {
+    let recorded: boolean;
+    try {
+      recorded = await ports.readRadiusEnvironmentDeleted({
+        repo,
+        environment
+      });
+    } catch (error) {
+      await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, {
+        code: "radius-env-delete-record-unreadable",
+        message: `Could not read the GitHub environment's ${RADIUS_ENVIRONMENT_DELETED_VARIABLE} variable (${ports.errorMessage(error)}), so Radius couldn't tell whether an earlier deletion already deleted the Radius environment. Radius stopped before making further changes. Delete the environment again.`
+      });
+      return;
+    }
+    const policy =
+      recorded ?
+        await ports.readAwsEnvironmentPolicy({
+          roleArn,
+          repoId: Number(op.request?.repoId),
+          environment
+        })
+      : null;
+    if (policy && !policy.ok) {
+      await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, {
+        code: "aws-environment-policy-unreadable",
+        message: `An earlier deletion of this environment already deleted its Radius environment, but Radius couldn't check whether it also started removing the environment's AWS access. ${policy.message} Radius stopped before making further changes. Fix that, then delete the environment again.`
+      });
+      return;
+    }
+    if (policy && !policy.present) {
+      enterStage(op, STAGE_DELETE_RADIUS_ENV);
+      addStep(op, {
+        stage: STAGE_DELETE_RADIUS_ENV,
+        kind: "observation",
+        label:
+          "An earlier deletion already deleted the Radius environment and started removing its AWS access",
+        state: "succeeded"
+      });
+      setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
+      await ports.persist();
+    }
   }
 
   // Stage 1 — delete the Radius environment on the cluster.
@@ -514,7 +613,6 @@ export async function runEnvironmentDeletion(
   // lock. An AWS environment's GitHub delete runs under the deploy identity
   // lock instead, below. Other environments have nothing to retire, so their
   // GitHub delete needs no lock.
-  const roleArn = String(op.request?.roleArn || "");
   // The trust removal and the GitHub environment delete run under one hold of
   // the deploy identity lock. Repair reads the GitHub environment under that
   // lock, so if the lock were released between the two steps, Repair could
@@ -558,6 +656,9 @@ export async function runEnvironmentDeletion(
       failed: false,
       error: null
     };
+    // Set when GitHub refused the record. The removal then stops before any
+    // AWS change.
+    const unrecorded: { error: unknown } = { error: null };
     try {
       removal = await ports.removeAwsEnvironmentAccess({
         repo,
@@ -574,6 +675,15 @@ export async function runEnvironmentDeletion(
         onLocked: async (lock) => {
           setContext(op, { awsDeployIdentityLock: lock });
           await ports.persist();
+          // Under the lock, so a setup holding it can't set the record back
+          // to false between this write and the first AWS change.
+          if (!awsStagePending) return;
+          try {
+            await ports.recordRadiusEnvironmentDeleted({ repo, environment });
+          } catch (error) {
+            unrecorded.error = error;
+            throw error;
+          }
         },
         onReleased: () => {
           setContext(op, { awsDeployIdentityLock: null });
@@ -620,6 +730,28 @@ export async function runEnvironmentDeletion(
       removal = { ok: false as const, message: ports.errorMessage(error) };
     }
     setContext(op, { awsLockWait: null });
+    if (unrecorded.error !== null) {
+      addStep(op, {
+        stage: STAGE_DELETE_AWS_ROLE_ACCESS,
+        kind: "observation",
+        label:
+          "Could not record that the Radius environment is deleted. Cleanup stopped.",
+        state: "failed"
+      });
+      setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "failed");
+      finish(op, "failed_partial", {
+        failure: {
+          code: "radius-env-delete-unrecorded",
+          stage: STAGE_DELETE_AWS_ROLE_ACCESS,
+          stepSeq: null,
+          message: `Radius deleted the Radius environment, but GitHub refused to record that on the GitHub environment (${ports.errorMessage(unrecorded.error)}), so Radius changed nothing in AWS. Retry the deletion.`,
+          classification: "user-fixable",
+          evidence: null
+        }
+      });
+      await ports.persist();
+      return;
+    }
     if (!removal.ok) {
       addStep(op, {
         stage: STAGE_DELETE_AWS_ROLE_ACCESS,
