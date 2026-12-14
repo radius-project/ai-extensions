@@ -270,7 +270,8 @@ async function assembleDist(bundleInputs) {
   const resolverBuild = await esbuild.build({
     entryPoints: [
       radiusTypeResolver,
-      join(dirname(radiusTypeResolver), "prepare-ghcr-bicep.mjs")
+      join(dirname(radiusTypeResolver), "prepare-ghcr-bicep.mjs"),
+      join(dirname(radiusTypeResolver), "aws-iam-connections.mjs")
     ],
     outExtension: { ".js": ".mjs" },
     mainFields: ["module", "main"],

@@ -6,6 +6,7 @@ Each pattern shows one shape. Check the facts for your model with the type cards
 
 - A database whose credentials you choose
 - A service whose Recipe makes the credential
+- An AWS service that uses IAM access
 - A credential property that takes a secret resource
 - The app's own secrets
 - Another workload in the app
@@ -172,3 +173,20 @@ resource registryCreds 'Radius.Security/secrets@2025-08-01-preview' = {
 ```
 
 Add `dependsOn: [registryCreds]` to each `containerImages` resource.
+
+## An AWS service that uses IAM access
+
+On AWS, object storage, AI models, search, and each custom type that declares `awsIamPolicy` give the app access through its container's IAM role, not a key. The containers Recipe adds a resource's access to the role only when the container has a connection to it, so give each container that uses such a resource one, even when it also reads the resource's outputs:
+
+```bicep
+connections: {
+  orders: {
+    source: ordersQueue.id
+    disableDefaultEnvVars: true
+  }
+}
+```
+
+This keeps the Stage 1 connection; it does not add one. Remove the Stage 1 `dependsOn` entry for the resource, as for any reference. Without the connection the model deploys, and the app's calls fail with `AccessDenied`. The check fails on it as `aws-iam-connection`.
+
+The pods get credentials for the role through EKS Pod Identity, and the app's AWS SDK finds them through its default credentials. Set the resource's identifiers, such as a bucket or queue name, a URL, and its Region, from its outputs. Do not add an access key, a secret key, or a profile setting. If the app's code works only with keys that it reads from its own settings, name that gap in your reply.

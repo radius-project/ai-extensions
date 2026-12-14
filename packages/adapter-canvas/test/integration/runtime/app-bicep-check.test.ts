@@ -744,6 +744,177 @@ describe("connections kept from the published model", () => {
   });
 });
 
+describe("AWS IAM connections", () => {
+  const bucketType = "Radius.Storage/objectStorage@2025-08-01-preview";
+  const queueType = "Radius.Resources/queues@2025-08-01-preview";
+  const topicType = "Radius.Messaging/topics@2025-08-01-preview";
+  const awsComplete = ["--provider", "aws", "--stage", "complete"];
+  const customTypes = [
+    "namespace: Radius.Resources",
+    "types:",
+    "  queues:",
+    "    apiVersions:",
+    "      '2025-08-01-preview':",
+    "        schema:",
+    "          properties:",
+    "            awsIamPolicy: { type: string, readOnly: true }",
+    ""
+  ].join("\n");
+
+  function runWith(
+    model: object,
+    args: string[],
+    files: Record<string, string> = {},
+    prepare: (directory: string) => void = () => {}
+  ) {
+    const directory = temporaryDirectory();
+    const env = fakeBicep(directory, sarif([]), 0, template(model));
+    for (const [name, text] of Object.entries(files))
+      fs.writeFileSync(path.join(directory, name), text);
+    prepare(directory);
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, ...env }
+    });
+  }
+
+  function web(dependsOn: string[], connections?: object) {
+    return {
+      ...(connections === undefined ?
+        containerEnv({})
+      : containerConnections(connections)),
+      dependsOn
+    };
+  }
+
+  const bucket = radiusResource(bucketType, {});
+  const queue = radiusResource(queueType, {});
+
+  it("fails a model completed for AWS whose container only depends on its object storage", () => {
+    const result = runWith({ bucket, web: web(["bucket"]) }, awsComplete);
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error aws-iam-connection: web: uses bucket, which gets its AWS IAM access through the container's role/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ bucket: \{ source: bucket\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  it("fails for a custom type that declares awsIamPolicy, and passes once each use is connected", () => {
+    const files = { "custom-types.yaml": customTypes };
+    const missing = runWith(
+      {
+        bucket,
+        queue,
+        web: web(["bucket", "queue"], {
+          bucket: { source: "[reference('bucket').id]" }
+        })
+      },
+      awsComplete,
+      files
+    );
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /web: uses queue/u);
+    assert.doesNotMatch(missing.stderr, /web: uses bucket/u);
+
+    const connected = runWith(
+      {
+        bucket,
+        queue,
+        web: web(["bucket", "queue"], {
+          bucket: { source: "[reference('bucket').id]" },
+          queue: {
+            source: "[reference('queue').id]",
+            disableDefaultEnvVars: true
+          }
+        })
+      },
+      awsComplete,
+      files
+    );
+    assert.equal(connected.status, 0, connected.stderr);
+  });
+
+  it("fails for a resolved type whose staged schema declares awsIamPolicy", () => {
+    const result = runWith(
+      { topic: radiusResource(topicType, {}), web: web(["topic"]) },
+      awsComplete,
+      {},
+      (directory) => {
+        stagedRun(directory);
+        stagedResolvedTypes(
+          directory,
+          resolvedTypes({
+            [topicType]: { topic: false, awsIamPolicy: false }
+          })
+        );
+      }
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error aws-iam-connection: web: uses topic/u);
+  });
+
+  it.each([
+    { name: "no provider or stage", args: [] },
+    { name: "Azure", args: ["--provider", "azure", "--stage", "complete"] },
+    { name: "an AWS plan", args: ["--provider", "aws", "--stage", "plan"] },
+    { name: "AWS without a stage", args: ["--provider", "aws"] }
+  ])("does not require the connection for $name", ({ args }) => {
+    const result = runWith(
+      { bucket, queue, web: web(["bucket", "queue"]) },
+      args,
+      { "custom-types.yaml": customTypes }
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    {
+      flag: "--provider",
+      value: "gcp",
+      message: /--provider must be azure, aws\./u
+    },
+    {
+      flag: "--provider",
+      value: undefined,
+      message: /--provider must be azure, aws\./u
+    },
+    {
+      flag: "--stage",
+      value: "deploy",
+      message: /--stage must be model, plan, complete\./u
+    }
+  ])("refuses $flag $value before compiling", ({ flag, value, message }) => {
+    const result = runWith(
+      { bucket, web: web(["bucket"]) },
+      value === undefined ? [flag] : [flag, value]
+    );
+
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, message);
+  });
+
+  it("stops as unavailable when custom-types.yaml cannot be read", () => {
+    const result = runWith({ bucket, web: web(["bucket"]) }, awsComplete, {
+      "custom-types.yaml": "types: ["
+    });
+
+    assert.equal(result.status, 2);
+    assert.match(
+      result.stderr,
+      /error checker-unavailable: .*custom-types\.yaml could not be read to find the custom types that grant AWS IAM access: custom-types\.yaml is not valid YAML/u
+    );
+  });
+});
+
 describe("managed Secret connection sources", () => {
   const managedSecretName = "[reference('cache').properties.secrets.name]";
 

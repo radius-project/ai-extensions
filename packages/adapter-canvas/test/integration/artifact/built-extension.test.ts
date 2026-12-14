@@ -56,7 +56,11 @@ const SOURCE_SKILLS = join(REPO_ROOT, "extensions", "radius", "skills");
 // The modeling stage skills share these scripts. The folder is not a skill, so
 // the build copies its scripts into each stage skill and does not package it.
 const SOURCE_SCRIPTS = join(SOURCE_SKILLS, "radius-app-bicep", "scripts");
-const BUNDLED_SCRIPTS = ["show-radius-type.mjs", "prepare-ghcr-bicep.mjs"];
+const BUNDLED_SCRIPTS = [
+  "show-radius-type.mjs",
+  "prepare-ghcr-bicep.mjs",
+  "aws-iam-connections.mjs"
+];
 const MODELING_STAGE_SKILLS = [
   "radius-app-model",
   "radius-app-plan",
@@ -663,6 +667,28 @@ describe("P0-C built Radius extension artifact", () => {
         expectMatchingFile(join(scripts, file), join(copy, file));
     }
     expect(existsSync(join(DIST, "skills", "radius-app-bicep"))).toBe(false);
+  });
+
+  it("bundles the AWS IAM connection rule so the installed checker can load it", async () => {
+    const script = join(
+      DIST,
+      "skills",
+      "radius-app-complete",
+      "scripts",
+      "aws-iam-connections.mjs"
+    );
+    const source = readFileSync(script, "utf8");
+    expect(source).not.toContain("packages/adapter-shared");
+    for (const [, specifier] of source.matchAll(/\bfrom\s*"([^"]+)"/gu))
+      expect(specifier).toMatch(/^node:/u);
+    const rules = (await import(pathToFileURL(script).href)) as {
+      customTypesWithAwsIamPolicy(text: string): string[];
+    };
+    expect(
+      rules.customTypesWithAwsIamPolicy(
+        "namespace: Radius.Resources\ntypes:\n  queues:\n    apiVersions:\n      '2025-08-01-preview':\n        schema:\n          properties:\n            awsIamPolicy: { type: string, readOnly: true }\n"
+      )
+    ).toEqual(["Radius.Resources/queues"]);
   });
 
   it("keeps the SDK external and packages production modules and skill assets only", () => {
