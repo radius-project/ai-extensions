@@ -1093,7 +1093,7 @@ async function warnIfEnvironmentCreated(
         : "state-package-environment-unchecked",
       message:
         detail === null ?
-          `GitHub environment "${environment}" was created in ${repo} while Radius deleted "${statePackage}". If it is set up, set it up again to create a new state package.`
+          `GitHub environment "${environment}" was created in ${repo} while Radius deleted "${statePackage}". If that environment was set up, set it up again to create a new state package.`
         : `Radius deleted "${statePackage}", then couldn't read the GitHub environments of ${repo} (${detail}). If an environment named "${environment}" was set up during this deletion, set it up again to create a new state package.`,
       impact: "Deploys to that environment can fail until it is set up again."
     }
