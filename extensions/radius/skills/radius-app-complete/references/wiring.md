@@ -64,6 +64,8 @@ Do not invent a password for these services.
 
 On AWS, the object storage and AI model Recipes return the AWS Region of the S3 bucket or the Bedrock model as `region`. When the app reads a Region setting for its S3 or Bedrock client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. Azure Recipes do not return `region`.
 
+The AWS search Recipe does not return `region` yet. To sign OpenSearch requests, the app reads the `AWS_REGION` environment variable, which EKS sets to the cluster's Region, the domain's, so add no setting for it; if the app reads the Region only from another setting, name that as a gap.
+
 ## A credential property that takes a secret resource
 
 Some types take a `Radius.Security/secrets` resource ID for a credential, such as `password: brokerSecret.id`. The type card's description says so, and names the data key that the Recipe reads, such as `password` for `Radius.Messaging/rabbitMQ`. Give that property its own secret resource whose data key is exactly that key, with the value from a `@secure()` parameter, and read it in the container from the same secret and key. Never assign the `@secure()` parameter to the property itself: the Recipe reads the property as a resource ID.
