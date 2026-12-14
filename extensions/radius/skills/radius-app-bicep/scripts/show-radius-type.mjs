@@ -334,6 +334,7 @@ function mayMoveRadiusPin(configured, target, cliExtension, saved, source) {
     (pinVersion === "edge" || pinVersion === "latest") &&
     saved === pinVersion &&
     (compareRadiusVersions(cliVersion, cliVersion) !== null ||
+      (pinVersion === "edge" && cliVersion === "edge") ||
       (configured === `${RADIUS_EXTENSION_REGISTRY}:latest` &&
         cliExtension === radiusExtensionRefForRelease("edge")))
   ) {

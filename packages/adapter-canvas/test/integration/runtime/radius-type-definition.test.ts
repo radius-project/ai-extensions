@@ -3895,12 +3895,26 @@ describe("updating Radius-owned release pins", () => {
     }
   );
 
-  it("pins the AWS types over the edge CLI's own pin for an AWS run", async () => {
-    const { staging } = arrange({ pin: edge, origin: null });
+  it.each([
+    ["its own pin", edge, null],
+    ["a saved older AWS types pin", olderAwsPin, origin("edge")]
+  ])(
+    "pins the AWS types over %s with an edge CLI",
+    async (_label, pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
 
-    await resolver.writeStagedBicepConfig(staging, edge, "aws");
+      await resolver.writeStagedBicepConfig(staging, edge, "aws");
 
-    expect(staged(staging)).toBe(awsPin);
+      expect(staged(staging)).toBe(awsPin);
+    }
+  );
+
+  it("leaves an older AWS types pin the last run did not save for an edge CLI", async () => {
+    const { staging } = arrange({ pin: olderAwsPin, origin: null });
+
+    await expect(
+      resolver.writeStagedBicepConfig(staging, edge, "aws")
+    ).rejects.toThrow(/cannot be updated automatically/u);
   });
 
   it("moves a saved AWS types pin back to the managed release for an Azure run", async () => {
