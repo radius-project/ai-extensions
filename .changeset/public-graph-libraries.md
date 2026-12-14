@@ -3,4 +3,4 @@
 "@radius-project/react-graph": minor
 ---
 
-**Added:** Make the browser-safe graph contracts and React graph renderer available as public npm packages, with compiled JavaScript, TypeScript declarations, and graph stylesheets.
+**Added:** Make the browser-safe graph contracts and React graph renderer available as npm packages on GitHub Packages, with compiled JavaScript, TypeScript declarations, and graph stylesheets.

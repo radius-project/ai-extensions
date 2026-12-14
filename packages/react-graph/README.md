@@ -6,13 +6,19 @@ This implementation is an isolated candidate, **not a qualified dashboard replac
 
 ## React usage
 
-Install the graph package, `@radius-project/core`, and matching React/ReactDOM peers in the host. Import the stylesheet once. Keep graph and options references stable between unrelated host renders; replace the graph object when its data changes.
+Install the graph package, `@radius-project/core`, and matching React/ReactDOM peers in the host. The packages are published to the GitHub Packages npm registry, which requires authentication even for public packages: map the scope to the registry and supply a token that can read them (see [npm releases](../../docs/eng/RELEASING.md#releasing-npm-graph-libraries)). Import the stylesheet once. Keep graph and options references stable between unrelated host renders; replace the graph object when its data changes.
+
+```ini
+# .npmrc
+@radius-project:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```
 
 ```bash
 npm install @radius-project/react-graph @radius-project/core react react-dom
 ```
 
-Public npm packages contain compiled ESM, TypeScript declarations, and CSS. React and ReactDOM are peers; use matching supported versions in the host. The `presentation` subpath is workspace-only and is not exported by the npm package. See [npm releases](../../docs/eng/RELEASING.md#releasing-npm-graph-libraries) for the release checks and one-time trusted-publisher setup.
+Published packages contain compiled ESM, TypeScript declarations, and CSS. React and ReactDOM are peers; use matching supported versions in the host. The `presentation` subpath is workspace-only and is not exported by the published package. See [npm releases](../../docs/eng/RELEASING.md#releasing-npm-graph-libraries) for the release checks and one-time setup.
 
 ```tsx
 import { RadiusGraph } from "@radius-project/react-graph";
@@ -203,7 +209,7 @@ element.innerHTML = radiusBrandMarkSvg({ size: 26, title: "Radius" });
 
 ## Packaging and provenance
 
-The package exports JavaScript and declarations, bundled `styles.css` and `base.css`, and a `brand` subpath for the Radius mark. React and ReactDOM remain peers. Canvas bundles shared source into its existing self-contained browser artifact, ultimately `.artifacts/radius/com.github.copilot/extensions/radius/extension.mjs`; no package source is downloaded at runtime. Library release/version handling is separate from Copilot plugin discovery and release selection. No public registry publication is part of this implementation; both libraries stay `private` until a publish workflow exists.
+The package exports JavaScript and declarations, bundled `styles.css` and `base.css`, and a `brand` subpath for the Radius mark. React and ReactDOM remain peers. Canvas bundles shared source into its existing self-contained browser artifact, ultimately `.artifacts/radius/com.github.copilot/extensions/radius/extension.mjs`; no package source is downloaded at runtime. Library release/version handling is separate from Copilot plugin discovery and release selection. The manual [Release npm libraries workflow](../../.github/workflows/release-libraries.yml) publishes both libraries to the GitHub Packages npm registry, not to the public npm registry.
 
 The `presentation` subpath (graph building, layout, and details helpers used by the Canvas adapter) is workspace-only: it is not in the packed `exports` map, so those helpers can change without a semver commitment. `core/graph`, `core/domain`, and `react-graph/brand` also provide `typesVersions` mappings for classic TypeScript Node resolution. Modern NodeNext/Bundler consumers continue using the existing `exports` map. Consumers do not need path aliases to the source tree or a compiler upgrade to resolve these declarations.
 

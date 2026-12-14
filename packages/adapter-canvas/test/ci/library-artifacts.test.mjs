@@ -28,7 +28,7 @@ function manifest() {
     private: false,
     publishConfig: {
       access: "public",
-      registry: "https://registry.npmjs.org/"
+      registry: "https://npm.pkg.github.com/"
     },
     repository: {
       type: "git",
@@ -355,7 +355,7 @@ describe("packed library contracts", () => {
       private: false,
       publishConfig: {
         access: "public",
-        registry: "https://registry.npmjs.org/"
+        registry: "https://npm.pkg.github.com/"
       },
       repository: {
         type: "git",
@@ -429,6 +429,12 @@ describe("packed library contracts", () => {
       "wrong registry",
       (value) => {
         value.publishConfig.registry = "https://example.invalid/";
+      }
+    ],
+    [
+      "npmjs.org registry",
+      (value) => {
+        value.publishConfig.registry = "https://registry.npmjs.org/";
       }
     ],
     [

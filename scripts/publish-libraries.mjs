@@ -3,10 +3,9 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { libraryRegistry as registry } from "./libraries.mjs";
 import { libraryReleasePlan } from "./library-release.mjs";
 import { isMainModule } from "./module-entry.mjs";
-
-const registry = "https://registry.npmjs.org/";
 
 function command(args) {
   const result = spawnSync("npm", args, {
@@ -50,7 +49,6 @@ export function publishLibrary(release, bytes, path, run = command) {
     path,
     "--access",
     "public",
-    "--provenance",
     "--ignore-scripts",
     "--registry",
     registry
@@ -81,6 +79,8 @@ if (isMainModule(process.argv[1], import.meta.url)) {
   for (const release of plan) {
     const path = join(directory, "packages", release.tarball);
     publishLibrary(release, readFileSync(path), path);
-    console.log(`Verified ${release.name}@${release.version} on npm.`);
+    console.log(
+      `Verified ${release.name}@${release.version} on GitHub Packages.`
+    );
   }
 }

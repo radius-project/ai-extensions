@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { pinnedFlowVersion } from "./graph-vendor-styles.mjs";
+import { libraryRegistry } from "./libraries.mjs";
 
 const publicExports = {
   "@radius-project/core": {
@@ -32,7 +33,7 @@ export function validateLibraryManifest(manifest, name, coreVersion) {
   assert.ok(expected, `Unknown library: ${name}`);
   assert.equal(manifest.private, false, `${name} must be publishable`);
   assert.equal(manifest.publishConfig.access, "public");
-  assert.equal(manifest.publishConfig.registry, "https://registry.npmjs.org/");
+  assert.equal(manifest.publishConfig.registry, libraryRegistry);
   assert.deepEqual(manifest.repository, {
     type: "git",
     url: "git+https://github.com/radius-project/ai-extensions.git",

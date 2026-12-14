@@ -39,7 +39,7 @@
   },
   "publishConfig": {
     "access": "public",
-    "registry": "https://registry.npmjs.org/",
+    "registry": "https://npm.pkg.github.com/",
     "main": "./dist/graph/index.js",
     "types": "./dist/graph/index.d.ts",
     "exports": {

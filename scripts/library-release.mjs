@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isMainModule } from "./module-entry.mjs";
 import { repoRoot } from "./plugins.mjs";
-import { libraryPackages } from "./libraries.mjs";
+import { libraryPackages, libraryRegistry } from "./libraries.mjs";
 
 export function libraryReleasePlan(root = repoRoot) {
   const libraries = libraryPackages(root);
@@ -13,10 +13,7 @@ export function libraryReleasePlan(root = repoRoot) {
     assert.match(name, /^@radius-project\/[a-z][a-z0-9-]*$/);
     assert.match(version, /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/);
     assert.equal(manifest.private, false, `${name} is private.`);
-    assert.equal(
-      manifest.publishConfig.registry,
-      "https://registry.npmjs.org/"
-    );
+    assert.equal(manifest.publishConfig.registry, libraryRegistry);
     const changelog = readFileSync(join(directory, "CHANGELOG.md"), "utf8");
     const sections = changelog.split(/^## /m).slice(1);
     const section = sections.find(

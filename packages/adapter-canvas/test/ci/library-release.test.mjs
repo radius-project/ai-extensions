@@ -19,6 +19,7 @@ import { publishLibrary } from "../../../../scripts/publish-libraries.mjs";
 
 const temporary = [];
 const repository = fileURLToPath(new URL("../../../..", import.meta.url));
+const registry = "https://npm.pkg.github.com/";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "radius-library-release-"));
@@ -42,7 +43,7 @@ function library(
       private: false,
       publishConfig: {
         access: "public",
-        registry: "https://registry.npmjs.org/"
+        registry
       },
       ...overrides
     })
@@ -96,6 +97,16 @@ describe("npm release planning", () => {
     ["prerelease", { version: "1.2.3-rc.1" }, "match"],
     ["leading-zero version", { version: "01.2.3" }, "match"],
     ["unsafe name", { name: "../../outside" }, "match"],
+    [
+      "npmjs.org registry",
+      {
+        publishConfig: {
+          access: "public",
+          registry: "https://registry.npmjs.org/"
+        }
+      },
+      "strictly equal"
+    ],
     [
       "wrong registry",
       {
@@ -171,17 +182,16 @@ describe("npm tarball publication", () => {
         "dist.integrity",
         "--json",
         "--registry",
-        "https://registry.npmjs.org/"
+        registry
       ],
       [
         "publish",
         path,
         "--access",
         "public",
-        "--provenance",
         "--ignore-scripts",
         "--registry",
-        "https://registry.npmjs.org/"
+        registry
       ],
       [
         "view",
@@ -189,7 +199,7 @@ describe("npm tarball publication", () => {
         "dist.integrity",
         "--json",
         "--registry",
-        "https://registry.npmjs.org/"
+        registry
       ]
     ]);
   });
@@ -259,6 +269,9 @@ describe("npm tarball publication", () => {
 });
 
 describe("npm publish command startup", () => {
+  const publishToken = "synthetic-publish-token";
+  const readToken = "synthetic-read-only-token";
+
   function candidate() {
     const root = fixture();
     const scripts = join(root, "scripts");
@@ -307,6 +320,12 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   const args = process.argv.slice(1);
   args[0] = basename(args[0]);
   appendFileSync(join(root, "npm-calls.jsonl"), JSON.stringify(args) + "\\n");
+  const token = process.env.NODE_AUTH_TOKEN;
+  if (token !== "${publishToken}" && token !== "${readToken}") {
+    console.log(JSON.stringify({ error: { code: "E401" } }));
+    console.error("npm error code E401 Unable to authenticate");
+    process.exit(1);
+  }
   const statePath = join(root, "npm-state.json");
   const state = existsSync(statePath) ?
     JSON.parse(readFileSync(statePath, "utf8")) : {};
@@ -315,7 +334,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   ));
   if (args[0] === "view") {
     assert.deepEqual(args.slice(2), [
-      "dist.integrity", "--json", "--registry", "https://registry.npmjs.org/"
+      "dist.integrity", "--json", "--registry", "${registry}"
     ]);
     assert.ok(plan.some((release) =>
       args[1] === release.name + "@" + release.version
@@ -325,9 +344,12 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
   }
   assert.equal(args[0], "publish");
   assert.deepEqual(args.slice(2), [
-    "--access", "public", "--provenance", "--ignore-scripts",
-    "--registry", "https://registry.npmjs.org/"
+    "--access", "public", "--ignore-scripts", "--registry", "${registry}"
   ]);
+  if (token !== "${publishToken}") {
+    console.error("npm error code E403 permission_denied: write_package");
+    process.exit(1);
+  }
   const release = plan.find((release) => basename(args[1]) === release.tarball);
   assert.ok(release);
   state[release.name + "@" + release.version] =
@@ -341,7 +363,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
       root,
       directory,
       plan,
-      run() {
+      run({ token = publishToken } = {}) {
         return spawnSync(
           process.execPath,
           [join(scripts, "publish-libraries.mjs"), directory],
@@ -353,6 +375,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
               ...(process.platform === "win32" ?
                 { SystemRoot: process.env.SystemRoot }
               : {}),
+              ...(token ? { NODE_AUTH_TOKEN: token } : {}),
               PATH: bin,
               NODE_OPTIONS: `--import=${pathToFileURL(fake).href}`
             }
@@ -414,7 +437,7 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
           "dist.integrity",
           "--json",
           "--registry",
-          "https://registry.npmjs.org/"
+          registry
         ];
         return [
           query,
@@ -423,10 +446,9 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
             join(context.directory, "packages", release.tarball),
             "--access",
             "public",
-            "--provenance",
             "--ignore-scripts",
             "--registry",
-            "https://registry.npmjs.org/"
+            registry
           ],
           query
         ];
@@ -434,9 +456,47 @@ if (["npm", "npm.exe"].includes(basename(process.execPath))) {
     );
     for (const release of context.plan) {
       expect(result.stdout).toContain(
-        `Verified ${release.name}@${release.version} on npm.`
+        `Verified ${release.name}@${release.version} on GitHub Packages.`
       );
     }
+  });
+
+  it("stops before publishing when the registry rejects missing credentials", () => {
+    const context = candidate();
+    const [first] = context.plan;
+    const result = context.run({ token: null });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      `Cannot check ${first.name}@${first.version}`
+    );
+    expect(result.stderr).toContain("E401");
+    expect(context.calls()).toEqual([
+      [
+        "view",
+        `${first.name}@${first.version}`,
+        "dist.integrity",
+        "--json",
+        "--registry",
+        registry
+      ]
+    ]);
+  });
+
+  it("stops at the first package when the token cannot write packages", () => {
+    const context = candidate();
+    const [first] = context.plan;
+    const result = context.run({ token: readToken });
+    expect(result.error).toBeUndefined();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(
+      `Cannot publish ${first.name}@${first.version}`
+    );
+    expect(result.stderr).toContain("E403");
+    expect(context.calls().map(([command]) => command)).toEqual([
+      "view",
+      "publish"
+    ]);
   });
 });
 
@@ -495,22 +555,65 @@ describe("npm release workflow boundary", () => {
     ).toBe(true);
   });
 
-  it("grants OIDC only to the dependency-free protected publish job", () => {
+  it("grants package-write and attestation access only to the dependency-free protected publish job", () => {
     expect(candidate.permissions).toEqual({ contents: "read" });
     expect(publish.permissions).toEqual({
       contents: "write",
+      packages: "write",
+      attestations: "write",
       "id-token": "write"
     });
-    expect(publish.environment).toBe("npm");
+    expect(publish.environment).toBe("github-packages");
     const text = JSON.stringify(publish);
     expect(text).not.toMatch(
-      /NODE_AUTH_TOKEN|NPM_TOKEN|secrets\.|pnpm install|npm install/
+      /NPM_TOKEN|secrets\.|pnpm install|npm install|registry\.npmjs\.org|--provenance/
     );
+    const tokenScopes = [
+      ["workflow", workflow.env],
+      ...Object.entries(workflow.jobs).flatMap(([name, job]) => [
+        [name, job.env],
+        ...(job.steps ?? []).map((step) => [`${name}: ${step.name}`, step.env])
+      ])
+    ]
+      .filter(([, env]) => env && "NODE_AUTH_TOKEN" in env)
+      .map(([scope, env]) => [scope, env.NODE_AUTH_TOKEN]);
+    expect(tokenScopes).toEqual([
+      [
+        "publish: Publish the qualified tarballs to GitHub Packages",
+        "${{ github.token }}"
+      ]
+    ]);
+    const setup = publish.steps.find((step) =>
+      step.uses?.startsWith("actions/setup-node@")
+    );
+    expect(setup.with["registry-url"]).toBe("https://npm.pkg.github.com");
+    expect(setup.with.scope).toBe("@radius-project");
     expect(
       publish.steps.every(
         (step) => !step.uses || /@[a-f0-9]{40}$/.test(step.uses)
       )
     ).toBe(true);
+  });
+
+  it("attests the exact qualified tarballs from a verified source before the first package is published", () => {
+    const steps = publish.steps;
+    const verify = steps.findIndex(
+      (step) => step.name === "Require a verified release source"
+    );
+    const attest = steps.findIndex((step) =>
+      step.uses?.startsWith("actions/attest@")
+    );
+    const publication = steps.findIndex(
+      (step) =>
+        step.run ===
+        "node scripts/publish-libraries.mjs .artifacts/npm-release/libraries"
+    );
+    expect(verify).toBeGreaterThan(-1);
+    expect(attest).toBeGreaterThan(verify);
+    expect(attest).toBeLessThan(publication);
+    expect(steps[attest].with["subject-path"]).toBe(
+      ".artifacts/npm-release/libraries/packages/*.tgz"
+    );
   });
 
   it("verifies the source signature before publishing and creates the tag before its draft release", () => {
@@ -520,7 +623,7 @@ describe("npm release workflow boundary", () => {
     );
     const publication = steps.findIndex(
       (step) =>
-        step.name === "Publish the qualified tarballs with npm provenance"
+        step.name === "Publish the qualified tarballs to GitHub Packages"
     );
     expect(verify).toBeGreaterThan(-1);
     expect(verify).toBeLessThan(publication);
