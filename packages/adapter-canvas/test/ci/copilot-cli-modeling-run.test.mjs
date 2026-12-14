@@ -304,11 +304,17 @@ describe("run options", () => {
 });
 
 describe("the pass rule", () => {
-  const session = (skills, state = { kind: "completed" }) => ({
+  const planPublish = { stage: "plan", provider: "azure" };
+  const session = (
+    skills,
+    state = { kind: "completed" },
+    publishes = [planPublish]
+  ) => ({
     state,
     models: [],
     skills,
     tools: {},
+    publishes,
     finalReply: undefined
   });
 
@@ -353,6 +359,47 @@ describe("the pass rule", () => {
   ])("fails when the agent loads %s", (_name, skills, missing) => {
     expect(outcomeFailure({ session: session(skills), ...published })).toBe(
       `The agent did not load the ${missing} skill from the radius plugin.`
+    );
+  });
+
+  it.each([
+    ["no command", []],
+    ["a Plan for another provider", [{ stage: "plan", provider: "aws" }]],
+    [
+      "only Model and Complete",
+      [
+        { stage: "model", provider: undefined },
+        { stage: "complete", provider: "azure" }
+      ]
+    ]
+  ])("fails when Plan did not publish, with %s", (_name, publishes) => {
+    expect(
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS, undefined, publishes),
+        ...published
+      })
+    ).toBe(
+      "radius-app-plan did not publish for azure: no session command ran write-app-origin.mjs --stage plan --provider azure and exited with code 0."
+    );
+  });
+
+  it("checks the Plan publish for the run's provider", () => {
+    const aws = {
+      appBicep,
+      appOrigin: origin(appBicep, "complete", "aws"),
+      provider: "aws"
+    };
+
+    expect(
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS, undefined, [
+          { stage: "plan", provider: "aws" }
+        ]),
+        ...aws
+      })
+    ).toBeUndefined();
+    expect(outcomeFailure({ session: session(PLUGIN_SKILLS), ...aws })).toBe(
+      "radius-app-plan did not publish for aws: no session command ran write-app-origin.mjs --stage plan --provider aws and exited with code 0."
     );
   });
 
@@ -620,8 +667,14 @@ const sessionDir = path.join(process.env.HOME, ".copilot", "session-state", "s1"
 fs.mkdirSync(sessionDir, { recursive: true });
 fs.writeFileSync(
   path.join(sessionDir, "events.jsonl"),
-  ["radius-app-model", "radius-app-plan", "radius-app-complete"]
-    .map((name) => JSON.stringify({ type: "skill.invoked", data: { name, pluginName: "radius" } }) + "\\n")
+  [
+    ...["radius-app-model", "radius-app-plan", "radius-app-complete"].map(
+      (name) => ({ type: "skill.invoked", data: { name, pluginName: "radius" } })
+    ),
+    { type: "tool.execution_start", data: { toolName: "bash", toolCallId: "plan", arguments: { command: "node write-app-origin.mjs app.bicep --stage plan --provider azure" } } },
+    { type: "tool.execution_complete", data: { toolCallId: "plan", shellExecution: { exitCode: 0 } } }
+  ]
+    .map((event) => JSON.stringify(event) + "\\n")
     .join("")
 );
 console.log("token " + token);

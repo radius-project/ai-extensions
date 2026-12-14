@@ -196,7 +196,7 @@ jobs:
       - name: Setup Node.js
         if: steps.fixture.outputs.configured == 'true'
         timeout-minutes: 2
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: pnpm
@@ -249,7 +249,27 @@ jobs:
       - name: Install the Chromium browser
         if: steps.fixture.outputs.configured == 'true' && env.RADIUS_CLOUD_E2E_CANVAS_HOST == 'harness'
         timeout-minutes: 2
-        run: pnpm exec playwright install --with-deps chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Healthy installs take 18-27 s. Worst case: 2 x (40 + 5) s attempts, a 5 s apt wait, and a (10 + 5) s dpkg repair = 110 of 120 s.
+          attempts=2 cap=40 grace=5 settle=5 repair=10
+          for attempt in $(seq 1 "$attempts"); do
+            status=0
+            timeout -k "$grace" "$cap" pnpm exec playwright install --with-deps chromium || status=$?
+            if [[ $status -eq 0 ]]; then exit 0; fi
+            [[ $attempt -lt $attempts ]] || break
+            echo "::warning::Chromium install attempt $attempt failed (exit $status; 124 or 137 means it ran past ${cap}s). Retrying."
+            # A killed attempt can leave apt-get running or dpkg half-done. Packages it
+            # already downloaded stay cached, and Playwright re-downloads an incomplete browser.
+            for _ in $(seq 1 "$settle"); do
+              pgrep -x 'apt-get|dpkg' >/dev/null || break
+              sleep 1
+            done
+            sudo timeout -k "$grace" "$repair" dpkg --configure -a || echo "::warning::dpkg --configure -a failed; retrying the install anyway."
+          done
+          echo "::error::Chromium install failed after $attempts attempts (exit $status)."
+          exit 1
 
       # The Copilot app host drives the real desktop app, not a browser that
       # Playwright downloads. A user-scope install puts github.exe where the

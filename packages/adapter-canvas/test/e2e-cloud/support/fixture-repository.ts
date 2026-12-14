@@ -33,9 +33,23 @@ export const FIXTURE_BASELINE_SHA = "c4aebc8271ded56e6915926ae650238804aa16c5";
 export const FIXTURE_AWS_BASELINE_SHA =
   "242a5264feca97a85edf4499c87186cd43d5822d";
 /**
- * Keeps the AWS baseline reachable. Cleanup force-resets the default branch
- * to the Azure baseline, which would otherwise leave it unreferenced. The
- * branch also keeps the failed-deploy commits for the stage #1301 put on hold.
+ * The AWS failed deploy's model: one secret whose key Kubernetes rejects, and
+ * no AWS resources. Its value comes from a `@secure()` parameter, because the
+ * canvas refuses to graph a secret whose value is a literal. The failed-deploy
+ * stage deploys only its `.radius/` directory.
+ */
+export const FIXTURE_AWS_FAILED_DEPLOY_SHA =
+  "1ad2f44a941b1d00351ce26ff317fe19477f861d";
+/**
+ * The failed deploy's fix: the same secret with a key Kubernetes accepts, so
+ * the redeploy succeeds and an ordinary delete removes the app.
+ */
+export const FIXTURE_AWS_FIXED_DEPLOY_SHA =
+  "6b63239fe9a24734e48161b37e499096eab6ce1c";
+/**
+ * Keeps the AWS baseline and the two failed-deploy commits reachable.
+ * Cleanup force-resets the default branch to the Azure baseline, which would
+ * otherwise leave them unreferenced.
  */
 export const FIXTURE_AWS_BASELINES_BRANCH = "baselines/aws";
 /**
@@ -199,6 +213,8 @@ export interface FixtureSelection {
   readonly repository: string;
   readonly baselineSha: string;
   readonly awsBaselineSha: string;
+  readonly awsFailedDeploySha: string;
+  readonly awsFixedDeploySha: string;
   /** Whether a developer pointed the run at their own copy. */
   readonly overridden: boolean;
 }
@@ -208,17 +224,21 @@ export const PINNED_FIXTURE: FixtureSelection = {
   repository: FIXTURE_REPOSITORY,
   baselineSha: FIXTURE_BASELINE_SHA,
   awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
+  awsFailedDeploySha: FIXTURE_AWS_FAILED_DEPLOY_SHA,
+  awsFixedDeploySha: FIXTURE_AWS_FIXED_DEPLOY_SHA,
   overridden: false
 };
 
 /**
  * Point a local run at the developer's own fixture copy. A copy's commits are
- * not the pinned ones, so all three are set together or not at all.
+ * not the pinned ones, so all five are set together or not at all.
  */
 export const FIXTURE_OVERRIDE_VARIABLES = [
   "RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY",
   "RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA",
-  "RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA"
+  "RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA",
+  "RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA",
+  "RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA"
 ] as const;
 
 // GitHub owners are letters, digits, and hyphens; repository names also allow
@@ -244,9 +264,10 @@ export function isContinuousIntegration(
 export function resolveFixtureSelection(
   env: NodeJS.ProcessEnv = process.env
 ): FixtureSelection {
-  const [repository, baselineSha, awsBaselineSha] =
-    FIXTURE_OVERRIDE_VARIABLES.map((name) => env[name]?.trim() ?? "");
-  const values = [repository, baselineSha, awsBaselineSha];
+  const values = FIXTURE_OVERRIDE_VARIABLES.map(
+    (name) => env[name]?.trim() ?? ""
+  );
+  const [repository, ...shas] = values;
   const set = FIXTURE_OVERRIDE_VARIABLES.filter((_name, i) => values[i]);
   if (set.length === 0) return PINNED_FIXTURE;
   if (isContinuousIntegration(env))
@@ -262,22 +283,31 @@ export function resolveFixtureSelection(
     throw new Error(
       `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY must be owner/name; received "${repository}".`
     );
-  const shas = [baselineSha, awsBaselineSha];
   FIXTURE_OVERRIDE_VARIABLES.slice(1).forEach((name, i) => {
     if (!COMMIT_SHA_PATTERN.test(shas[i]))
       throw new Error(
         `${name} must be a full 40-character commit SHA; received "${shas[i]}".`
       );
   });
-  const normalized = shas.map((sha) => sha.toLowerCase());
-  if (new Set(normalized).size !== normalized.length)
+  const [baselineSha, awsBaselineSha, awsFailedDeploySha, awsFixedDeploySha] =
+    shas.map((sha) => sha.toLowerCase());
+  if (
+    new Set([
+      baselineSha,
+      awsBaselineSha,
+      awsFailedDeploySha,
+      awsFixedDeploySha
+    ]).size !== shas.length
+  )
     throw new Error(
-      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name two different commits.`
+      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name four different commits.`
     );
   return {
     repository,
-    baselineSha: normalized[0],
-    awsBaselineSha: normalized[1],
+    baselineSha,
+    awsBaselineSha,
+    awsFailedDeploySha,
+    awsFixedDeploySha,
     overridden: true
   };
 }
