@@ -171,4 +171,56 @@ describe.skipIf(!LIVE)("live generated Radius definition compatibility", () => {
       fs.rmSync(cacheRoot, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it("keeps the AWS reserved words the same as the AWS Recipes at the deploy's pin", async () => {
+    const { AWS_EKS_RECIPE_PACK, RECIPE_PACK_REPO } = await import(
+      pathToFileURL(
+        path.join(root, "packages/core/src/modeling/recipe-pack.ts")
+      ).href
+    );
+    const { AWS_RESERVED_WORDS } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/provider-value-rules.mjs"
+        )
+      ).href
+    );
+    const recipeFiles: Record<string, string> = {
+      mySqlDatabases: "aws-rds-mysql.bicep",
+      postgreSqlDatabases: "aws-rds-postgresql.bicep",
+      sqlServerDatabases: "aws-rds-sqlserver.bicep"
+    };
+
+    for (const [type, lists] of Object.entries(
+      AWS_RESERVED_WORDS as Record<string, Record<string, Set<string>>>
+    )) {
+      const url = `https://raw.githubusercontent.com/${RECIPE_PACK_REPO}/${AWS_EKS_RECIPE_PACK.ref}/Data/${type}/recipes/aws/bicep/${recipeFiles[type]}`;
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(30_000)
+      });
+      expect(response.status, url).toBe(200);
+      const recipe = await response.text();
+
+      for (const [variable, words] of Object.entries(lists)) {
+        // A word list is a ''' string that the Recipe splits on spaces, and a
+        // short list is an array of quoted words.
+        const block = new RegExp(
+          `^var ${variable} = (?:filter\\(split\\(replace\\(replace\\('''([^]*?)'''|\\[([^\\]]*)\\])`,
+          "mu"
+        ).exec(recipe);
+        expect(block, `${url} has no ${variable}`).not.toBeNull();
+        const upstream =
+          block?.[1] !== undefined ?
+            block[1].trim().split(/\s+/u)
+          : [...(block?.[2] ?? "").matchAll(/'([^']*)'/gu)].map(
+              (match) => match[1]
+            );
+        expect(
+          [...words].sort(),
+          `provider-value-rules.mjs copies ${variable} from ${url}`
+        ).toEqual([...new Set(upstream)].sort());
+      }
+    }
+  }, 120_000);
 });

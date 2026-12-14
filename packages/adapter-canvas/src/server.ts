@@ -108,12 +108,15 @@ import {
 } from "./azure-oidc.js";
 import { type AwsEnvironmentAccess } from "./server/services/aws-environment-access.js";
 import { removeAwsDeployIdentityLock } from "./server/services/aws-deploy-identity-lock.js";
+import { readAwsEnvironmentPolicy } from "./server/services/aws-deploy-identity.js";
 
 import { deleteGHCRStatePackage } from "./ghcr.js";
 import { resolveGeneratorVersion } from "./generator-version.js";
 import {
   createEnvironmentProviderReader,
-  createEnvironmentTargetReader
+  createEnvironmentTargetReader,
+  createRadiusEnvironmentDeletedReader,
+  createRadiusEnvironmentDeletedRecorder
 } from "./server/services/environment-target.js";
 import { createAwsTrustRepairService } from "./server/services/aws-trust-repair.js";
 import { requireCurrentAwsWorkflows } from "./server/services/aws-workflow-compatibility.js";
@@ -1562,6 +1565,14 @@ function productionEnvironmentDeletionPorts(
     removeAwsEnvironmentAccess: awsEnvironmentAccess.remove,
     removeAwsDeployIdentityLock: (lock) =>
       removeAwsDeployIdentityLock(lock, runAwsCli),
+    recordRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedRecorder(
+      (args) => runGhForDeploy(args)
+    ),
+    readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
+      (apiPath) => runGitHubJsonRequest(apiPath)
+    ),
+    readAwsEnvironmentPolicy: (input) =>
+      readAwsEnvironmentPolicy(input, { runAws: runAwsCli }),
     deleteGitHubEnvironment: (input) =>
       deleteGitHubEnvironmentIdempotent(input.repo, input.environment),
     deleteStatePackage: createStatePackageDeletion({

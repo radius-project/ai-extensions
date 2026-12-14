@@ -63,6 +63,7 @@ jobs:
           account-id: ${{ vars.AWS_ACCOUNT_ID }}
 
       - name: Verify AWS subnets
+        id: subnets
         timeout-minutes: 2
         uses: radius-project/ai-extensions/.github/extension/actions/aws-subnet-check@{{RADIUS_REF}}
         with:
@@ -77,6 +78,22 @@ jobs:
         with:
           region: ${{ vars.AWS_REGION }}
           cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+
+      # Verify AWS subnets skips its check when it can't read the cluster, so
+      # Verify EKS Access reports and classifies that failure. If the cluster
+      # is readable now, check the subnets here, failing when it still can't
+      # be read, so verify never passes with unchecked subnets. Keep "EKS" and
+      # "AKS" out of this name: Canvas reads them as a cluster failure that
+      # the user may skip.
+      - name: Recheck AWS subnets
+        if: ${{ steps.subnets.outputs.checked == 'false' }}
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-subnet-check@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+          require-cluster: "true"
 
       - name: Verify GHCR package push permission
         uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}

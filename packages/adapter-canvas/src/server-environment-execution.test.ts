@@ -116,6 +116,9 @@ function coordinator(
       removeAwsDeployIdentityLock: unavailable,
       deleteGitHubEnvironment: unavailable,
       deleteStatePackage: unavailable,
+      recordRadiusEnvironmentDeleted: unavailable,
+      readRadiusEnvironmentDeleted: unavailable,
+      readAwsEnvironmentPolicy: unavailable,
       withCredentialProvenanceLock: (work) => work(),
       readCredentialProvenance: () => {
         throw new Error("Unexpected provenance read");

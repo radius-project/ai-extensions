@@ -355,6 +355,18 @@ const PROVIDERS = {
   }
 };
 
+// The reserved words of the AWS database Recipes, by the Recipe's variable.
+// radius-type-definition.live.test.ts compares them with the Recipes in the
+// aws-eks pack that the AWS deploy pins.
+export const AWS_RESERVED_WORDS = {
+  mySqlDatabases: { rdsReservedWords: RDS_MYSQL_RESERVED },
+  postgreSqlDatabases: { rdsReservedWords: RDS_POSTGRES_RESERVED },
+  sqlServerDatabases: {
+    reservedUsernames: RDS_SQL_SERVER_RESERVED,
+    reservedDatabaseNames: RDS_SQL_SERVER_DATABASES
+  }
+};
+
 // What the stage does about a value that breaks a rule. Stage 1 owns
 // usernames, and an existing server cannot rename its admin login, so a
 // username is never renamed. initSql is sensitive, so its value is not shown.

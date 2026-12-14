@@ -386,12 +386,13 @@ describe("direct managed authoring with production staging", () => {
     ).toThrow();
   });
 
-  it("rejects paths, the recipe pack, and a target outside the repository", async () => {
+  it("rejects paths, the recipe packs, and a target outside the repository", async () => {
     const h = fixture();
     h.stage();
     for (const invalid of [
       "nested/postgres-recipe.bicep",
-      "custom-recipe-pack.bicep"
+      "custom-recipe-pack.bicep",
+      "custom-recipe-pack-aws.bicep"
     ]) {
       expect(() => h.publication.recipe(token, invalid, registry)).toThrow(
         "staged recipe filename"

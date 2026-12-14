@@ -1894,6 +1894,54 @@ export async function removeAwsEnvironmentFromRole(
   return { ok: true, removed, kept, warnings };
 }
 
+export type AwsEnvironmentPolicyCheck =
+  | { readonly ok: true; readonly present: boolean }
+  | { readonly ok: false; readonly message: string };
+
+/**
+ * Whether the deploy role still has the environment's permission policy. A
+ * role that is gone has none. Read-only, and only after the CLI session is
+ * confirmed to be in the role's account, because IAM finds the role by name
+ * in whichever account the CLI is signed in to.
+ */
+export async function readAwsEnvironmentPolicy(
+  request: { roleArn: string; repoId: number; environment: string },
+  ports: Pick<AwsDeployIdentityPorts, "runAws">
+): Promise<AwsEnvironmentPolicyCheck> {
+  const parsed = parseAwsRoleArn(request.roleArn);
+  if (!parsed || parsed.partition !== "aws") {
+    return {
+      ok: false,
+      message: `"${request.roleArn}" is not an IAM role ARN in the commercial AWS partition.`
+    };
+  }
+  const session = await verifyAwsCliSession(
+    { accountId: parsed.accountId },
+    ports.runAws
+  );
+  if (!session.ok) return { ok: false, message: session.message };
+  const policyName = awsEnvironmentPolicyName(
+    request.repoId,
+    request.environment
+  );
+  const read = await ports.runAws([
+    "iam",
+    "get-role-policy",
+    "--role-name",
+    parsed.roleName,
+    "--policy-name",
+    policyName,
+    "--output",
+    "json"
+  ]);
+  if (succeeded(read)) return { ok: true, present: true };
+  if (NO_SUCH_ENTITY.test(read.stderr)) return { ok: true, present: false };
+  return {
+    ok: false,
+    message: `Could not read policy ${policyName} on IAM role ${parsed.roleName} (${detail(read)}).`
+  };
+}
+
 // One AWS change a setup recorded, as Roll back sees it.
 // Every target names IAM's id for the role it was made on. A role with
 // another id under the same name was deleted and created again since, so it

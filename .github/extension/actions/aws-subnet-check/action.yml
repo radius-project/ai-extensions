@@ -7,8 +7,9 @@
 #
 # When the cluster itself can't be read, this passes with a notice and leaves
 # the error to the EKS preflight, so the failure keeps that step's verify
-# classification, unless require-cluster is "true". Run validate-aws-inputs
-# first.
+# classification, unless require-cluster is "true". The checked output is
+# "false" then, so the caller can check again once the EKS preflight passes.
+# Run validate-aws-inputs first.
 name: Radius - Check AWS subnets
 description: Check that the recipe subnets fit the EKS cluster's VPC and Availability Zones, without changing anything.
 
@@ -29,10 +30,18 @@ inputs:
     required: false
     default: "false"
 
+outputs:
+  checked:
+    description: >-
+      "true" when the subnets were checked, "false" when the cluster couldn't
+      be read and require-cluster is "false".
+    value: ${{ steps.check.outputs.checked }}
+
 runs:
   using: composite
   steps:
     - name: Check AWS subnets
+      id: check
       shell: bash
       env:
         AWS_REGION: ${{ inputs.region }}
