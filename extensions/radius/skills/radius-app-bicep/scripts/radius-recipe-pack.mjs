@@ -10,6 +10,19 @@ const AZURE_RECIPE_PACKS = [
   { name: "azure-aks", path: "recipe-packs/azure-aks/azure-aks.bicep" },
   { name: "azure", path: "recipe-packs/azure/aks-recipepack.bicep" }
 ];
+// Each provider's managed Recipe packs, in order of preference, and the name
+// that messages use for them.
+const RECIPE_PACKS = {
+  azure: { label: "Azure", packs: AZURE_RECIPE_PACKS },
+  aws: {
+    label: "AWS",
+    packs: [{ name: "aws-eks", path: "recipe-packs/aws-eks/aws-eks.bicep" }]
+  }
+};
+
+export function recipePackLabel(provider) {
+  return RECIPE_PACKS[provider].label;
+}
 
 function parseCatalogEntries(source, sectionName) {
   if (typeof source !== "string") {
@@ -83,44 +96,49 @@ export function parseResourceTypeCommit(source, resourceType) {
   return entries[0].commit;
 }
 
-export function parseAzureRecipePackPin(source) {
+export function parseRecipePackPin(source, provider) {
+  const { label, packs } = RECIPE_PACKS[provider];
   const entries = parseCatalogEntries(source, "recipePacks");
 
-  const pack = AZURE_RECIPE_PACKS.find((candidate) =>
+  const pack = packs.find((candidate) =>
     entries.some((entry) => entry.name === candidate.name)
   );
   if (pack === undefined) {
     throw new Error(
-      "Radius release defaults do not contain an Azure Recipe pack."
+      `Radius release defaults do not contain an ${label} Recipe pack.`
     );
   }
-  const azureEntries = entries.filter((entry) => entry.name === pack.name);
-  if (azureEntries.length !== 1) {
+  const packEntries = entries.filter((entry) => entry.name === pack.name);
+  if (packEntries.length !== 1) {
     throw new Error(
-      "Radius release defaults contain multiple Azure Recipe packs."
+      `Radius release defaults contain multiple ${label} Recipe packs.`
     );
   }
-  const azure = azureEntries[0];
+  const pin = packEntries[0];
   const expectedRepository = `github.com/${RESOURCE_TYPES_CONTRIB_REPOSITORY}`;
-  if (azure.repository !== expectedRepository) {
+  if (pin.repository !== expectedRepository) {
     throw new Error(
-      `The Azure Recipe pack must come from ${expectedRepository}.`
+      `The ${label} Recipe pack must come from ${expectedRepository}.`
     );
   }
-  if (typeof azure.commit !== "string" || !COMMIT.test(azure.commit)) {
-    throw new Error("The Azure Recipe pack ref must be a full commit SHA.");
+  if (typeof pin.commit !== "string" || !COMMIT.test(pin.commit)) {
+    throw new Error(`The ${label} Recipe pack ref must be a full commit SHA.`);
   }
   return {
     repository: RESOURCE_TYPES_CONTRIB_REPOSITORY,
-    commit: azure.commit.toLowerCase(),
+    commit: pin.commit.toLowerCase(),
     name: pack.name,
     path: pack.path
   };
 }
 
-export function extractRecipeDefinition(source, resourceType) {
+export function parseAzureRecipePackPin(source) {
+  return parseRecipePackPin(source, "azure");
+}
+
+export function extractRecipeDefinition(source, resourceType, label = "Azure") {
   if (typeof source !== "string") {
-    throw new Error("The Azure Recipe pack must be text.");
+    throw new Error(`The ${label} Recipe pack must be text.`);
   }
   if (
     typeof resourceType !== "string" ||
@@ -143,7 +161,7 @@ export function extractRecipeDefinition(source, resourceType) {
   if (starts.length === 0) return undefined;
   if (starts.length > 1) {
     throw new Error(
-      `The Azure Recipe pack contains multiple Recipe definitions for "${resourceType}".`
+      `The ${label} Recipe pack contains multiple Recipe definitions for "${resourceType}".`
     );
   }
 
@@ -157,15 +175,15 @@ export function extractRecipeDefinition(source, resourceType) {
   const end = boundary.exec(source);
   if (end === null || end[0].trimStart().startsWith("'")) {
     throw new Error(
-      `The Azure Recipe pack contains an incomplete Recipe definition for "${resourceType}".`
+      `The ${label} Recipe pack contains an incomplete Recipe definition for "${resourceType}".`
     );
   }
   return source.slice(start.index, end.index + end[0].length);
 }
 
-export function validateAzureRecipePack(source) {
+export function validateRecipePack(source, label = "Azure") {
   if (typeof source !== "string" || source.trim() === "") {
-    throw new Error("The Azure Recipe pack must be non-empty text.");
+    throw new Error(`The ${label} Recipe pack must be non-empty text.`);
   }
   if (
     !/^[ \t]*resource[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+'Radius\.Core\/recipePacks@[A-Za-z0-9.-]+'[ \t]*=[ \t]*\{[ \t]*(?:\/\/[^\r\n]*)?(?=\r?$)/mu.test(
@@ -179,7 +197,7 @@ export function validateAzureRecipePack(source) {
     )
   ) {
     throw new Error(
-      "The Azure Recipe pack does not contain the expected Recipe-pack structure."
+      `The ${label} Recipe pack does not contain the expected Recipe-pack structure.`
     );
   }
 }

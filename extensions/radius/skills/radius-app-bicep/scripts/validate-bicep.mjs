@@ -1627,6 +1627,57 @@ function compileModel(app) {
   });
 }
 
+function checkProviderValues(
+  providerValueProblems,
+  template,
+  app,
+  provider,
+  parentPath = "",
+  parameterValues = new Map()
+) {
+  const problems = providerValueProblems(
+    template,
+    provider,
+    parentPath,
+    parameterValues
+  );
+  for (const problem of problems) {
+    report(`${app}: error provider-value: ${problem}`);
+  }
+  let failed = problems.length > 0;
+  for (const [symbol, resource] of Object.entries(template.resources ?? {})) {
+    if (resource?.type !== "Microsoft.Resources/deployments") {
+      continue;
+    }
+    const nestedTemplate = resource?.properties?.template;
+    if (!isPlainObject(nestedTemplate)) {
+      continue;
+    }
+    const nestedParameterValues = new Map();
+    for (const [name, argument] of Object.entries(
+      resource?.properties?.parameters ?? {}
+    )) {
+      nestedParameterValues.set(
+        name,
+        resolveTemplateString(argument?.value, template, parameterValues)
+      );
+    }
+    if (
+      checkProviderValues(
+        providerValueProblems,
+        nestedTemplate,
+        app,
+        provider,
+        parentPath ? `${parentPath}.${symbol}` : symbol,
+        nestedParameterValues
+      )
+    ) {
+      failed = true;
+    }
+  }
+  return failed;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
@@ -1649,6 +1700,8 @@ async function check(
     provider === "aws" && stage === "complete" ?
       await import("./aws-iam-connections.mjs")
     : null;
+  const providerRules =
+    provider === null ? null : await import("./provider-value-rules.mjs");
   try {
     await prepareGhcrBicep(app);
   } catch (error) {
@@ -1775,6 +1828,14 @@ async function check(
     app,
     resolvedTypes
   );
+  const providerValue =
+    providerRules !== null &&
+    checkProviderValues(
+      providerRules.providerValueProblems,
+      template,
+      app,
+      provider
+    );
   let awsIamConnection = false;
   if (awsIamRules !== null) {
     awsIamConnection = checkAwsIamConnections(
@@ -1796,6 +1857,7 @@ async function check(
         usernameCopy ||
         lostConnection ||
         misplacedSecureParameter ||
+        providerValue ||
         awsIamConnection
     ) ?
       EXIT_MODEL_INVALID
@@ -1831,11 +1893,19 @@ async function main() {
     }
     baseline = path.resolve(value);
   }
-  // The provider and stage whose rules the model must meet. Without them, no
-  // provider or stage rule is checked.
-  const provider = optionValue("--provider", ["azure", "aws"]);
+  // The provider whose value rules the model must meet, and the stage whose
+  // rules it must meet. Without them, no provider or stage rule is checked.
+  const providerFlag = process.argv.indexOf("--provider");
+  let provider = null;
+  if (providerFlag !== -1) {
+    provider = process.argv[providerFlag + 1];
+    if (provider !== "azure" && provider !== "aws") {
+      console.error("--provider must be azure or aws.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+  }
   const stage = optionValue("--stage", ["model", "plan", "complete"]);
-  if (provider === undefined || stage === undefined) {
+  if (stage === undefined) {
     return EXIT_CHECK_UNAVAILABLE;
   }
   const run = readRunRecord(app);
