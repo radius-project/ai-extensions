@@ -1714,7 +1714,7 @@ describe("runEnvironmentDeletion — AWS", () => {
         expect(op.steps.map((step: { label: string }) => step.label)).toEqual(
           expect.arrayContaining([
             "An earlier deletion already deleted the Radius environment and started removing its AWS access",
-            "The environment was set up again since this deletion was recorded, so it runs the delete workflow again"
+            "The environment may have been set up again since the delete workflow ran, so it runs the workflow again"
           ])
         );
       }
@@ -1723,7 +1723,7 @@ describe("runEnvironmentDeletion — AWS", () => {
     it("checks the skip again under the lock on a resumed deletion that skipped before it stopped", async () => {
       const op = makeAwsOp();
       setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
-      op.context = { ...op.context, awsDeleteRecorded: true };
+      op.context = { ...op.context, awsDeletePastWorkflow: true };
       const ports = makePorts({
         readRadiusEnvironmentDeleted: vi
           .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
@@ -1888,7 +1888,7 @@ describe("runEnvironmentDeletion — AWS", () => {
         }
         setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
         setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "succeeded");
-        op.context = { ...op.context, awsDeleteRecorded: true };
+        op.context = { ...op.context, awsDeletePastWorkflow: true };
         const order: string[] = [];
         const ports = makePorts({
           readRadiusEnvironmentDeleted: vi.fn(
@@ -1908,15 +1908,48 @@ describe("runEnvironmentDeletion — AWS", () => {
         expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
         expect(ports.deleteGitHubEnvironment).not.toHaveBeenCalled();
         expect(op.state).toBe("action_required");
-        expect(op.context.awsDeleteRecorded).toBe(false);
+        expect(op.context.awsDeletePastWorkflow).toBe(false);
       }
     );
+
+    it("is checked again under the lock by a Retry after the deletion stopped between its workflow and the lock, and runs the workflow again", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        removeAwsEnvironmentAccess: vi
+          .fn<EnvironmentDeletionPorts["removeAwsEnvironmentAccess"]>()
+          .mockResolvedValueOnce({
+            ok: false,
+            message: "No active AWS CLI session."
+          })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(op.failure?.code).toBe("aws-role-access-delete-failed");
+      expect(op.context.awsDeletePastWorkflow).toBe(true);
+
+      // A setup in another session ran since; nothing was recorded, and
+      // that looks the same as no setup at all, so the workflow runs again.
+      const order: string[] = [];
+      ports.deleteRadiusEnvironment = vi.fn(async () => {
+        order.push("radius");
+        return {
+          outcome: "apps_present" as const,
+          detail: "Environment 'dev' still has 1 deployed application(s)."
+        };
+      });
+      ports.removeAwsEnvironmentAccess = removingUnderLock(nothing, order);
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+      expect(order).toEqual(["lock", "radius"]);
+      expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+      expect(op.state).toBe("action_required");
+    });
 
     it("goes on deleting the GitHub environment on such a Retry while the record is there and the policy is gone", async () => {
       const op = makeAwsOp();
       setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
       setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "succeeded");
-      op.context = { ...op.context, awsDeleteRecorded: true };
+      op.context = { ...op.context, awsDeletePastWorkflow: true };
       const order: string[] = [];
       const ports = makePorts({
         readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
@@ -1942,7 +1975,7 @@ describe("runEnvironmentDeletion — AWS", () => {
       const saved: unknown[] = [];
       const ports = makePorts({
         persist: vi.fn(async () => {
-          saved.push(op.context?.awsDeleteRecorded);
+          saved.push(op.context?.awsDeletePastWorkflow);
         }),
         recordRadiusEnvironmentDeleted: vi.fn(async () => {
           expect(saved.at(-1)).toBe(true);

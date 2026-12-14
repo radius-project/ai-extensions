@@ -410,13 +410,16 @@ async function stopUnconfirmedAws(
   await ports.persist();
 }
 
-// Saved on the operation once the deletion is recorded on the GitHub
-// environment: by this operation, or by the earlier deletion whose record let
-// it skip the workflow. Every later hold of the deploy role's lock, including
-// a Retry's and one after a restart, then checks that the record is still
-// there and the policy is still gone before it changes AWS. If not, a setup
-// in another session restored the environment, and the workflow runs again.
-const RECORDED_CONTEXT = "awsDeleteRecorded";
+// Saved on the operation once it is past the delete workflow: the workflow
+// deleted the Radius environment, or the deletion skipped it on an earlier
+// deletion's record. Every later hold of the deploy role's lock, including a
+// Retry's and one after a restart, but not the one right after the workflow
+// in the same run, checks that the deletion is still recorded and the policy
+// still gone before it changes AWS. If not, a setup in another session may
+// have restored the environment, and the workflow runs again. It always can:
+// the deletion records itself before its first AWS change, and removes the
+// policy, which the workflow needs, first.
+const PAST_WORKFLOW_CONTEXT = "awsDeletePastWorkflow";
 
 type SkipEvidence =
   | { readonly kind: "skip" | "workflow" }
@@ -498,6 +501,9 @@ async function runDeletionPass(
 
   const roleArn = String(op.request?.roleArn || "");
   let trustSubjects: string[] = [];
+  // Set when this run's own workflow deleted the Radius environment, so the
+  // lock hold right after it doesn't check again what it just settled.
+  let ranWorkflow = false;
   const nextAwsStage =
     stageState(op, STAGE_DELETE_AWS_ROLE_ACCESS) === null ? undefined : (
       AWS_REPOSITORY_STAGES.find((id) => stagePending(op, id))
@@ -536,7 +542,7 @@ async function runDeletionPass(
       await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, evidence);
       return;
     }
-    setContext(op, { [RECORDED_CONTEXT]: evidence.kind === "skip" });
+    setContext(op, { [PAST_WORKFLOW_CONTEXT]: evidence.kind === "skip" });
     if (evidence.kind === "skip") {
       enterStage(op, STAGE_DELETE_RADIUS_ENV);
       addStep(op, {
@@ -580,6 +586,12 @@ async function runDeletionPass(
       );
     } catch (error) {
       outcome = { outcome: "failed", detail: ports.errorMessage(error) };
+    }
+    if (outcome.outcome === "deleted" || outcome.outcome === "not_found") {
+      ranWorkflow = true;
+      if (stageState(op, STAGE_DELETE_AWS_ROLE_ACCESS) !== null) {
+        setContext(op, { [PAST_WORKFLOW_CONTEXT]: true });
+      }
     }
     if (outcome.outcome === "deleted") {
       addStep(op, {
@@ -717,15 +729,16 @@ async function runDeletionPass(
     // Set when GitHub refused the record. The removal then stops before any
     // AWS change.
     const unrecorded: { error: unknown } = { error: null };
-    // Set when the lock shows the environment was set up again since the
-    // deletion was recorded. The removal then stops before any AWS change.
+    // Set when the lock shows the environment may have been set up again
+    // since the workflow. The removal then stops before any AWS change.
     const lockedCheck: { evidence: SkipEvidence | null } = { evidence: null };
     const context: unknown = op.context;
-    const recorded =
+    const rechecks =
+      !ranWorkflow &&
       typeof context === "object" &&
       context !== null &&
-      RECORDED_CONTEXT in context &&
-      context[RECORDED_CONTEXT] === true;
+      PAST_WORKFLOW_CONTEXT in context &&
+      context[PAST_WORKFLOW_CONTEXT] === true;
     try {
       removal = await ports.removeAwsEnvironmentAccess({
         repo,
@@ -747,7 +760,7 @@ async function runDeletionPass(
           // first AWS change. A Retry that only deletes the GitHub
           // environment again checks too, since it removes the role's access
           // again first.
-          if (recorded) {
+          if (rechecks) {
             const evidence = await readSkipEvidence(ports, {
               repo,
               environment,
@@ -757,15 +770,15 @@ async function runDeletionPass(
             if (evidence.kind !== "skip") {
               lockedCheck.evidence = evidence;
               throw new Error(
-                "The environment changed since the deletion was recorded."
+                "The environment may have been set up again since the workflow."
               );
             }
           }
           if (!awsStagePending) return;
-          // Saved before the write, so a write that never lands, or whose
-          // answer is lost, still makes a later hold check, and that check
-          // then runs the workflow again.
-          setContext(op, { [RECORDED_CONTEXT]: true });
+          // A deletion an earlier version started has no flag yet. Saved
+          // before the write, so a later hold checks even if the write
+          // never lands.
+          setContext(op, { [PAST_WORKFLOW_CONTEXT]: true });
           await ports.persist();
           try {
             await ports.recordRadiusEnvironmentDeleted({ repo, environment });
@@ -829,17 +842,17 @@ async function runDeletionPass(
       return;
     }
     if (lockedCheck.evidence?.kind === "workflow") {
-      // A setup restored the environment after the deletion was recorded.
+      // A setup may have restored the environment since the workflow.
       // Nothing in AWS changed since, so the workflow, with its check for
       // deployed applications, runs again before any removal.
       setStageState(op, STAGE_DELETE_RADIUS_ENV, "pending");
       setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "pending");
-      setContext(op, { [RECORDED_CONTEXT]: false });
+      setContext(op, { [PAST_WORKFLOW_CONTEXT]: false });
       addStep(op, {
         stage: STAGE_DELETE_RADIUS_ENV,
         kind: "observation",
         label:
-          "The environment was set up again since this deletion was recorded, so it runs the delete workflow again",
+          "The environment may have been set up again since the delete workflow ran, so it runs the workflow again",
         state: "succeeded"
       });
       await ports.persist();

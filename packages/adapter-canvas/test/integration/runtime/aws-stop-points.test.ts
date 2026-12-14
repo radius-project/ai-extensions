@@ -705,7 +705,7 @@ describe.each(["new", "reused"] as const)(
       expect(again.steps.map((step: { label: string }) => step.label)).toEqual(
         expect.arrayContaining([
           "An earlier deletion already deleted the Radius environment and started removing its AWS access",
-          "The environment was set up again since this deletion was recorded, so it runs the delete workflow again"
+          "The environment may have been set up again since the delete workflow ran, so it runs the workflow again"
         ])
       );
       expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
@@ -944,39 +944,17 @@ describe.each(["new", "reused"] as const)(
         }
         const stopped = operations.get(op.operationId);
         if (stopped.state === "succeeded") return;
-        // Known gap: a deletion that ran its workflow and stopped before it
-        // got as far as writing its record looks the same whether or not a
-        // setup ran since. Telling them apart needs a setup generation on
-        // the environment. Its Retry goes on to remove the role's access.
-        const points = partialDeletePoints[role];
-        const workflowAt = points.find(
-          (point) => point.command === "dispatch delete-environment workflow"
-        )?.at;
-        const recordAt = points.find(
-          (point) => point.command === "gh variable set"
-        )?.at;
-        if (workflowAt === undefined || recordAt === undefined) {
-          throw new Error("The delete ran no workflow or wrote no record.");
-        }
-        const unrecorded = at > workflowAt && at < recordAt;
-
         await setUpAgain(s);
         const restored = withoutProvider(s.aws.snapshot());
         s.appsDeployed = true;
 
         const { calls } = await retryDeletion(s, op.operationId);
 
-        if (unrecorded) {
-          expect(calls.filter(dispatched)).toHaveLength(0);
-          expect(calls.map((call) => call.command)).toContain(
-            "iam delete-role-policy"
-          );
-          return;
-        }
         // Nothing the setup restored is removed without the workflow, whose
-        // check refuses while apps are deployed. A state package left by a
-        // deletion that already deleted the GitHub environment is deleted
-        // by name, which a setup since doesn't change.
+        // check refuses while apps are deployed. Known gap, apart from AWS
+        // access: a Retry after the GitHub environment delete still deletes
+        // the state package, which is named by repository and environment,
+        // so it is the restored environment's.
         expect(
           writeLabels(
             calls.filter(
