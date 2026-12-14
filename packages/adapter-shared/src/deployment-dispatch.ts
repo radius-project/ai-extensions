@@ -18,8 +18,7 @@ import {
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 import {
   findDeployParamSecretCollision,
-  provisionDeployParamSecrets,
-  provisionLegacyDeployParams
+  provisionDeployParamSecrets
 } from "./deployment-param-secrets.js";
 import type { DeployWorkflowContract } from "./deployment-workflows.js";
 import {
@@ -960,20 +959,15 @@ export function createDeployDispatchService(
           // secrets, never from dispatch inputs, so a missing one would fail
           // the deploy. Each is written in the form the dispatched branch's
           // workflows read.
-          const secretRequest = {
+          const secretError = await provisionDeployParamSecrets(dependencies, {
             repo,
             environment: envForDeploy,
+            branch: deployRef,
+            parameterSecrets: contract.parameterSecrets,
             secretParams,
             log,
             assertCurrent: () => assertDispatchCurrent(request)
-          };
-          const secretError =
-            contract.parameterSecrets ?
-              await provisionDeployParamSecrets(dependencies, secretRequest)
-            : await provisionLegacyDeployParams(dependencies, {
-                ...secretRequest,
-                branch: deployRef
-              });
+          });
           assertDispatchCurrent(request);
           if (secretError) {
             failPreflight("model-preflight-failed", secretError);

@@ -4,8 +4,7 @@ import {
   DEPLOY_PARAM_LOCK_WAIT_MS,
   deployParamSecretName,
   findDeployParamSecretCollision,
-  provisionDeployParamSecrets,
-  provisionLegacyDeployParams
+  provisionDeployParamSecrets
 } from "./deployment-param-secrets.js";
 import { createGitHubEnvironmentFake } from "../test/support/github-environment.js";
 
@@ -32,6 +31,8 @@ function setup(
       {
         repo: "acme/widgets",
         environment: "dev",
+        branch: "topic",
+        parameterSecrets: true,
         secretParams,
         log: (message) => logs.push(message),
         assertCurrent: options.assertCurrent ?? (() => {})
@@ -495,7 +496,7 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
   ) {
     const logs: string[] = [];
     const provision = (secretParams: Record<string, string>) =>
-      provisionLegacyDeployParams(
+      provisionDeployParamSecrets(
         {
           id: () => "token-a",
           runGh: github.runGh,
@@ -507,6 +508,7 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
           repo: "acme/widgets",
           environment: "dev",
           branch: "topic",
+          parameterSecrets: false,
           secretParams,
           log: (message) => logs.push(message),
           assertCurrent: () => {}
@@ -527,7 +529,7 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     });
     expect(github.variables.size).toBe(0);
     expect(logs).toEqual([
-      'Provisioning RADIUS_DEPLOY_PARAMS for "dev" (dbPassword, apiKey)...',
+      'Creating RADIUS_DEPLOY_PARAMS on "dev" (dbPassword, apiKey)...',
       '✅ RADIUS_DEPLOY_PARAMS is set on "dev".'
     ]);
   });
@@ -557,7 +559,7 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     const { provision } = legacy(github);
 
     expect(await provision({ dbPassword: "new", apiKey: "key" })).toBe(
-      'The deploy workflows on branch "topic" can\'t read the secrets this environment stores for dbPassword. Update the Radius deploy workflows on branch "topic" (commit the current templates, using a pull request if the branch is protected), then retry.'
+      'The deploy workflows on branch "topic" can\'t read the secrets this environment stores for dbPassword. To deploy, update the Radius deploy workflows on branch "topic" (commit the current templates, using a pull request if the branch is protected), then retry.'
     );
     expect(secretWrites(github)).toEqual([]);
   });
@@ -593,7 +595,7 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     const { provision } = legacy(github, env);
 
     expect(await provision({ dbPassword: "new" })).toBe(
-      'Could not provision RADIUS_DEPLOY_PARAMS on environment "dev": HTTP 403: Forbidden. The deploy would fail for a missing required parameter (dbPassword), so it was not started.' +
+      'Could not create RADIUS_DEPLOY_PARAMS on environment "dev": HTTP 403: Forbidden. The deploy would fail for a missing required parameter (dbPassword), so it was not started.' +
         (hint ?
           hint +
           "; pick the GitHub account to act as in the Create Environment dialog, then retry."
@@ -601,15 +603,70 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     );
   });
 
-  it("refuses when the accepted secret is still not present", async () => {
+  it("keeps the lock when the accepted secret is not listed yet", async () => {
     const github = createGitHubEnvironmentFake({
       intercept: (args) =>
         args[0] === "secret" ? { code: 0, stdout: "", stderr: "" } : undefined
     });
     const { provision } = legacy(github);
 
-    expect(await provision({ dbPassword: "new" })).toBe(
-      'RADIUS_DEPLOY_PARAMS was accepted but is not present on environment "dev". The deploy would fail for a missing required parameter (dbPassword), so it was not started.'
+    expect(await provision({ dbPassword: "new" })).toContain(
+      'Creating RADIUS_DEPLOY_PARAMS on environment "dev" did not finish cleanly'
     );
+    expect(github.variables.get(LOCK)).toBe("token-a");
+  });
+
+  it("proceeds without writing when RADIUS_DEPLOY_PARAMS already exists beside a parameter secret", async () => {
+    // A current branch created the parameter secret, but RADIUS_DEPLOY_PARAMS
+    // still wins, so the old branch keeps the value it used before.
+    const github = createGitHubEnvironmentFake({
+      secrets: {
+        RADIUS_DEPLOY_PARAMS: '{"dbPassword":"kept"}',
+        RADIUS_PARAM_DBPASSWORD: "unused"
+      }
+    });
+    const { provision } = legacy(github);
+
+    expect(await provision({ dbPassword: "new" })).toBeNull();
+    expect(secretWrites(github)).toEqual([]);
+  });
+
+  it("refuses when a current deploy stores the parameter while this one waits for the lock", async () => {
+    let raced = false;
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) => {
+        if (!raced && args[2] === "POST") {
+          raced = true;
+          github.secrets.set("RADIUS_PARAM_DBPASSWORD", "from-current");
+        }
+        return undefined;
+      }
+    });
+    const { provision } = legacy(github);
+
+    expect(await provision({ dbPassword: "new" })).toContain(
+      "can't read the secrets this environment stores for dbPassword"
+    );
+    expect(secretWrites(github)).toEqual([]);
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("waits for a current deploy's lock, then refuses instead of writing", async () => {
+    const github = createGitHubEnvironmentFake();
+    const current = setup(github, { id: "token-current" });
+    const old = legacy(github);
+
+    const [fromCurrent, fromOld] = await Promise.all([
+      current.provision({ dbPassword: "from-current" }),
+      old.provision({ dbPassword: "from-old" })
+    ]);
+
+    expect(fromCurrent).toBeNull();
+    expect(fromOld).toContain(
+      "can't read the secrets this environment stores for dbPassword"
+    );
+    expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_PARAM_DBPASSWORD: "from-current"
+    });
   });
 });

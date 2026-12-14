@@ -63,12 +63,20 @@ export interface DeployParamSecretDependencies {
 export interface DeployParamSecretRequest {
   repo: string;
   environment: string;
+  // The branch whose workflows the deploy runs, named in messages.
+  branch: string;
+  // Whether those workflows read RADIUS_PARAM_* secrets. Workflows from before
+  // them read secure parameters only from RADIUS_DEPLOY_PARAMS.
+  parameterSecrets: boolean;
   // Generated values keyed by parameter name. Only the ones the environment
   // doesn't have yet are stored.
   secretParams: Readonly<Record<string, string>>;
   log(message: string): void;
   assertCurrent(): void;
 }
+
+// A refusal to write, reported to the user as is.
+class Refusal extends Error {}
 
 // gh reports an HTTP error as "HTTP <status>: …" (cli/go-gh pkg/api/errors.go).
 const REJECTED = /\bHTTP 4\d\d\b/;
@@ -112,78 +120,35 @@ async function listSecretNames(
   );
 }
 
-// For workflows from before per-parameter secrets, which read secure
-// parameters only from RADIUS_DEPLOY_PARAMS. Writes it when it is absent and
-// otherwise leaves it alone, as deploy did before. Resolves to a failure
+// Stores the secure parameters the environment doesn't have yet, in the form
+// the branch's workflows read: one RADIUS_PARAM_<NAME> secret each, or, for
+// workflows from before those, RADIUS_DEPLOY_PARAMS when it is absent, as
+// deploy did before. Never changes a stored value. Resolves to a failure
 // message, or null.
-export async function provisionLegacyDeployParams(
-  dependencies: DeployParamSecretDependencies,
-  request: DeployParamSecretRequest & { branch: string }
-): Promise<string | null> {
-  const { repo, environment, branch, log } = request;
-  const names = Object.keys(request.secretParams);
-  const updateHint = `Update the Radius deploy workflows on branch "${branch}" (commit the current templates, using a pull request if the branch is protected), then retry.`;
-  const present = await listSecretNames(dependencies, request);
-  const stored = names.filter((name) =>
-    present.has(deployParamSecretName(name))
-  );
-  // A new RADIUS_DEPLOY_PARAMS value would win over these in every later
-  // deploy, replacing a stored password.
-  if (stored.length > 0)
-    return `The deploy workflows on branch "${branch}" can't read the secrets this environment stores for ${stored.join(", ")}. ${updateHint}`;
-  if (present.has(LEGACY_DEPLOY_PARAMS_SECRET)) {
-    log(
-      `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${names.join(", ")}), ${updateHint.charAt(0).toLowerCase()}${updateHint.slice(1)}`
-    );
-    return null;
-  }
-  log(
-    `Provisioning ${LEGACY_DEPLOY_PARAMS_SECRET} for "${environment}" (${names.join(", ")})...`
-  );
-  const written = await dependencies.runGhWithStdin(
-    [
-      "secret",
-      "set",
-      LEGACY_DEPLOY_PARAMS_SECRET,
-      "--env",
-      environment,
-      "--repo",
-      repo
-    ],
-    JSON.stringify(request.secretParams)
-  );
-  request.assertCurrent();
-  if (written.code !== 0)
-    return (
-      `Could not provision ${LEGACY_DEPLOY_PARAMS_SECRET} on environment "${environment}": ${reason(written)}. ` +
-      `The deploy would fail for a missing required parameter (${names.join(", ")}), so it was not started.` +
-      accountHint(dependencies)
-    );
-  if (
-    !(await listSecretNames(dependencies, request)).has(
-      LEGACY_DEPLOY_PARAMS_SECRET
-    )
-  )
-    return (
-      `${LEGACY_DEPLOY_PARAMS_SECRET} was accepted but is not present on environment "${environment}". ` +
-      `The deploy would fail for a missing required parameter (${names.join(", ")}), so it was not started.`
-    );
-  log(`✅ ${LEGACY_DEPLOY_PARAMS_SECRET} is set on "${environment}".`);
-  return null;
-}
-
-// Resolves to a failure message, or null when every parameter is stored.
 export async function provisionDeployParamSecrets(
   dependencies: DeployParamSecretDependencies,
   request: DeployParamSecretRequest
 ): Promise<string | null> {
-  const { repo, environment, log, assertCurrent } = request;
+  const { repo, environment, branch, log, assertCurrent } = request;
   const environmentUrl = environmentPath(repo, environment);
   const lockPath = `${environmentUrl}/variables/${DEPLOY_PARAM_LOCK_VARIABLE}`;
-  const wanted = Object.keys(request.secretParams).map((parameter) => ({
-    parameter,
-    secret: deployParamSecretName(parameter)
-  }));
+  const names = Object.keys(request.secretParams);
+  const legacy = !request.parameterSecrets;
+  const wanted =
+    legacy ?
+      [
+        {
+          parameter: names.join(", "),
+          secret: LEGACY_DEPLOY_PARAMS_SECRET,
+          value: JSON.stringify(request.secretParams)
+        }
+      ]
+    : names.map((parameter) => ({
+        parameter,
+        secret: deployParamSecretName(parameter),
+        value: request.secretParams[parameter]
+      }));
+  const updateHint = `update the Radius deploy workflows on branch "${branch}" (commit the current templates, using a pull request if the branch is protected), then retry.`;
 
   // Leaves the lock set: GitHub may still store the value, and another deploy
   // must not store a different one meanwhile. GitHub ends any REST request
@@ -202,6 +167,16 @@ export async function provisionDeployParamSecrets(
 
   const missing = async (): Promise<typeof wanted> => {
     const present = await listSecretNames(dependencies, request);
+    // A new RADIUS_DEPLOY_PARAMS would win over these in every later deploy,
+    // replacing a stored value.
+    const stored =
+      legacy && !present.has(LEGACY_DEPLOY_PARAMS_SECRET) ?
+        names.filter((name) => present.has(deployParamSecretName(name)))
+      : [];
+    if (stored.length > 0)
+      throw new Refusal(
+        `The deploy workflows on branch "${branch}" can't read the secrets this environment stores for ${stored.join(", ")}. To deploy, ${updateHint}`
+      );
     return wanted.filter(({ secret }) => !present.has(secret));
   };
 
@@ -284,7 +259,20 @@ export async function provisionDeployParamSecrets(
     }
   };
 
-  if ((await missing()).length === 0) return null;
+  let initial: typeof wanted;
+  try {
+    initial = await missing();
+  } catch (error) {
+    if (error instanceof Refusal) return error.message;
+    throw error;
+  }
+  if (initial.length === 0) {
+    if (legacy)
+      log(
+        `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${names.join(", ")}), ${updateHint}`
+      );
+    return null;
+  }
   // Created before the first attempt and released in `finally`, so a deploy
   // cancelled right after GitHub created the lock still removes it.
   const token = dependencies.id();
@@ -295,11 +283,11 @@ export async function provisionDeployParamSecrets(
     const pending = await missing();
     if (pending.length === 0) return null;
     log(
-      `Creating parameter secrets on "${environment}" (${pending
+      `Creating ${legacy ? LEGACY_DEPLOY_PARAMS_SECRET : "parameter secrets"} on "${environment}" (${pending
         .map(({ parameter }) => parameter)
         .join(", ")})...`
     );
-    for (const { parameter, secret } of pending) {
+    for (const { parameter, secret, value } of pending) {
       // Checked again right before each write, so a deploy that lost the lock
       // or raced another one never replaces a stored value.
       if ((await lockHolder()) !== token)
@@ -311,7 +299,7 @@ export async function provisionDeployParamSecrets(
       try {
         written = await dependencies.runGhWithStdin(
           ["secret", "set", secret, "--env", environment, "--repo", repo],
-          request.secretParams[parameter]
+          value
         );
       } catch (error) {
         keepLock = true;
@@ -343,8 +331,13 @@ export async function provisionDeployParamSecrets(
         "GitHub accepted the write but does not list the secret yet"
       );
     }
-    log(`✅ Parameter secrets are set on "${environment}".`);
+    log(
+      `✅ ${legacy ? LEGACY_DEPLOY_PARAMS_SECRET + " is" : "Parameter secrets are"} set on "${environment}".`
+    );
     return null;
+  } catch (error) {
+    if (error instanceof Refusal) return error.message;
+    throw error;
   } finally {
     if (!keepLock) await release(token);
   }

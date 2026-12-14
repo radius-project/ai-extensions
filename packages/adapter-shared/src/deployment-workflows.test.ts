@@ -271,6 +271,14 @@ describe("deployment workflow production bindings", () => {
         document.setIn(["jobs", "run", "steps", 2, "uses"], "other/action@v1")
     },
     {
+      name: "when the collect step only runs on a condition",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.setIn(
+          ["jobs", "run", "steps", 2, "if"],
+          "${{ inputs.rad_commands == '' }}"
+        )
+    },
+    {
       name: "when the collect step has no env",
       edit: (document: ReturnType<typeof parseDocument>) =>
         document.deleteIn(["jobs", "run", "steps", 2, "env"])
@@ -301,6 +309,36 @@ describe("deployment workflow production bindings", () => {
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
     ).resolves.toEqual({ parameterSecrets: false });
   });
+
+  it.each([
+    ["azure", "the Azure workflow is old", false],
+    ["aws", "the Azure workflow is old", true],
+    ["", "the Azure workflow is old", false],
+    ["azure", "the AWS workflow is old", true],
+    ["aws", "the AWS workflow is old", false]
+  ])(
+    "uses the %s deploy's own provider workflow when %s",
+    async (provider, _label, expected) => {
+      const h = fixture(true);
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const old =
+        _label.includes("AWS") ? DEPLOY_AWS_FILE : h.workflows.files[1];
+      const key = `topic:.github/workflows/${old}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.deleteIn(["jobs", "run", "steps", 2]);
+      h.files.set(key, document.toString());
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", provider)
+      ).resolves.toEqual({ parameterSecrets: expected });
+    }
+  );
 
   it.each([
     "${{ always() && steps.identity.outcome == 'success' }}",

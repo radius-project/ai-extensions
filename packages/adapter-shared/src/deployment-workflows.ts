@@ -1,5 +1,6 @@
 import {
   DEPLOY_AWS_FILE,
+  DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
   deployWorkflowFiles,
   requireCurrentAwsWorkflows,
@@ -59,8 +60,8 @@ export interface DeployWorkflowContract {
 const PARAM_SECRETS_FILE = "${{ steps.param-secrets.outputs.file }}";
 
 // True when the run-rad-commands step at `index` gets its secure parameters
-// from the collect step, which must run in the same job before it. The caller
-// has already checked that the runner has a `with` block.
+// from the collect step, which must run unconditionally in the same job before
+// it. The caller has already checked that the runner has a `with` block.
 function readsParameterSecrets(steps: readonly unknown[], index: number) {
   const runner = workflowRecord(steps[index]);
   if (workflowRecord(runner.with)["param-secrets-file"] !== PARAM_SECRETS_FILE)
@@ -70,6 +71,7 @@ function readsParameterSecrets(steps: readonly unknown[], index: number) {
     return (
       step.id === "param-secrets" &&
       step.uses === undefined &&
+      step.if === undefined &&
       workflowRecord(step.env ?? {}).RADIUS_SECRETS === "${{ toJSON(secrets) }}"
     );
   });
@@ -90,7 +92,8 @@ export function createDeploymentWorkflows(
     environment: string,
     provider = ""
   ): Promise<DeployWorkflowContract> {
-    let parameterSecrets = true;
+    // Per provider workflow file: whether it reads RADIUS_PARAM_* secrets.
+    const reads = new Map<string, boolean>();
     const readWorkflow = async (file: string) => {
       const source = await ports.readFile(
         repo,
@@ -196,6 +199,7 @@ export function createDeploymentWorkflows(
         (value) => workflowRecord(value)
       );
       let consumes = false;
+      reads.set(file, true);
       for (const job of providerJobs) {
         if (job.env && "APP_FILE" in workflowRecord(job.env))
           throw new Error(`${file} overrides APP_FILE at job scope.`);
@@ -242,14 +246,24 @@ export function createDeploymentWorkflows(
               );
             consumes = true;
             if (!readsParameterSecrets(job.steps, index))
-              parameterSecrets = false;
+              reads.set(file, false);
           }
         }
       }
       if (!consumes)
         throw new Error(`${file} has no model-aware command runner.`);
     }
-    return { parameterSecrets };
+    // The deploy runs the job of the provider it names: AWS deploys bind the
+    // dispatcher to AWS, and Azure environments select Azure. Without a
+    // provider, every workflow that may run has to read the secrets.
+    const target =
+      provider === "aws" ? DEPLOY_AWS_FILE
+      : provider === "azure" ? DEPLOY_AZURE_FILE
+      : undefined;
+    const targetReads = target === undefined ? undefined : reads.get(target);
+    return {
+      parameterSecrets: targetReads ?? [...reads.values()].every(Boolean)
+    };
   }
   async function ensureOnBranch(
     repo: string,

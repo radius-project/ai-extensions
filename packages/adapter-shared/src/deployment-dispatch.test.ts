@@ -1622,7 +1622,7 @@ describe("deploy dispatch rad commands and secrets", () => {
     });
     expect(state.deployErrorKind).toBe("model-preflight-failed");
     expect(state.deployError).toContain(
-      'The deploy workflows on branch "protected" can\'t read the secrets this environment stores for dbPassword. Update the Radius deploy workflows on branch "protected"'
+      'The deploy workflows on branch "protected" can\'t read the secrets this environment stores for dbPassword. To deploy, update the Radius deploy workflows on branch "protected"'
     );
     expect(github.calls.some((args) => args[0] === "secret")).toBe(false);
     expect(github.calls.some((args) => args[0] === "workflow")).toBe(false);
