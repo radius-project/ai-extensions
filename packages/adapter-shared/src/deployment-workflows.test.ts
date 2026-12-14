@@ -4,7 +4,8 @@ import { parse, parseDocument } from "yaml";
 import {
   DEPLOY_AWS_FILE,
   DEPLOY_DISPATCHER_FILE,
-  stripAwsDispatcherJob
+  stripAwsDispatcherJob,
+  type WorkflowEnvironmentProvider
 } from "@radius-project/core";
 import {
   createDeploymentWorkflows,
@@ -309,6 +310,57 @@ describe("deployment workflow production bindings", () => {
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
     ).resolves.toEqual({ parameterSecrets: false });
   });
+
+  it.each<[WorkflowEnvironmentProvider | Error, boolean]>([
+    ["aws", true],
+    ["azure", false],
+    [new Error("HTTP 502"), false]
+  ])(
+    "uses the workflow of the environment's provider (%s) when an Azure deploy's workflows disagree",
+    async (environmentProvider, expected) => {
+      const h = fixture(true);
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.deleteIn(["jobs", "run", "steps", 2]);
+      h.files.set(key, document.toString());
+      if (environmentProvider instanceof Error)
+        h.ports.environmentProvider.mockRejectedValue(environmentProvider);
+      else h.ports.environmentProvider.mockResolvedValue(environmentProvider);
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toEqual({ parameterSecrets: expected });
+    }
+  );
+
+  it.each(["success()", "${{ success() }}"])(
+    "accepts a collect step guarded by GitHub's default condition %s",
+    async (condition) => {
+      const h = fixture();
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.setIn(["jobs", "run", "steps", 2, "if"], condition);
+      h.files.set(key, document.toString());
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+      ).resolves.toEqual({ parameterSecrets: true });
+    }
+  );
 
   it.each([
     ["azure", "the Azure workflow is old", false],

@@ -216,7 +216,10 @@ export async function provisionDeployParamSecrets(
       if (current === null) {
         if (!/HTTP 409/.test(created.stderr) || --freeRetries <= 0)
           throw new Error(
-            `Could not create ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(created)}.${accountHint(dependencies)}`
+            `Could not create ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(created)}.` +
+              (/\bHTTP 422\b/.test(created.stderr) ?
+                " GitHub allows 100 variables per environment. If the environment is full, remove one it doesn't use, then retry."
+              : accountHint(dependencies))
           );
         continue;
       }

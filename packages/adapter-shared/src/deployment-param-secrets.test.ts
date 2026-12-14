@@ -253,6 +253,20 @@ describe("provisioning deploy parameter secrets", () => {
     expect(secretWrites(github)).toEqual([]);
   });
 
+  it("says how to make room when the environment has no free variable", async () => {
+    const github = createGitHubEnvironmentFake({
+      variables: Object.fromEntries(
+        Array.from({ length: 100 }, (_, index) => [`V${index}`, "x"])
+      )
+    });
+    const { provision } = setup(github);
+
+    await expect(provision({ dbPassword: "generated" })).rejects.toThrow(
+      "GitHub allows 100 variables per environment. If the environment is full, remove one it doesn't use, then retry."
+    );
+    expect(secretWrites(github)).toEqual([]);
+  });
+
   it("stops when the lock can't be read", async () => {
     const github = createGitHubEnvironmentFake({
       variables: { [LOCK]: "token-other" },

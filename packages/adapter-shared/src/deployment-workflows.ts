@@ -58,6 +58,8 @@ export interface DeployWorkflowContract {
 }
 
 const PARAM_SECRETS_FILE = "${{ steps.param-secrets.outputs.file }}";
+// Conditions GitHub applies to a step without `if`.
+const IMPLICIT_CONDITIONS = new Set(["success()", "${{ success() }}"]);
 
 // True when the run-rad-commands step at `index` gets its secure parameters
 // from the collect step, which must run unconditionally in the same job before
@@ -71,7 +73,7 @@ function readsParameterSecrets(steps: readonly unknown[], index: number) {
     return (
       step.id === "param-secrets" &&
       step.uses === undefined &&
-      step.if === undefined &&
+      (step.if === undefined || IMPLICIT_CONDITIONS.has(String(step.if))) &&
       workflowRecord(step.env ?? {}).RADIUS_SECRETS === "${{ toJSON(secrets) }}"
     );
   });
@@ -253,17 +255,25 @@ export function createDeploymentWorkflows(
       if (!consumes)
         throw new Error(`${file} has no model-aware command runner.`);
     }
-    // The deploy runs the job of the provider it names: AWS deploys bind the
-    // dispatcher to AWS, and Azure environments select Azure. Without a
-    // provider, every workflow that may run has to read the secrets.
-    const target =
-      provider === "aws" ? DEPLOY_AWS_FILE
-      : provider === "azure" ? DEPLOY_AZURE_FILE
-      : undefined;
-    const targetReads = target === undefined ? undefined : reads.get(target);
-    return {
-      parameterSecrets: targetReads ?? [...reads.values()].every(Boolean)
-    };
+    // Every workflow that may run must read the secrets, unless the job that
+    // runs is known. An AWS deploy binds the dispatcher to AWS. Otherwise the
+    // dispatcher picks the environment's provider, read only when the answer
+    // matters; if it can't be read, the format both versions read is used.
+    const values = [...reads.values()];
+    if (values.every(Boolean)) return { parameterSecrets: true };
+    if (!values.some(Boolean)) return { parameterSecrets: false };
+    let runs: string | undefined;
+    if (provider === "aws") runs = DEPLOY_AWS_FILE;
+    else if (provider === "azure")
+      runs =
+        (
+          (await ports
+            .environmentProvider(repo, environment)
+            .catch(() => undefined)) === "aws"
+        ) ?
+          DEPLOY_AWS_FILE
+        : DEPLOY_AZURE_FILE;
+    return { parameterSecrets: runs ? reads.get(runs) === true : false };
   }
   async function ensureOnBranch(
     repo: string,
