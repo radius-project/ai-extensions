@@ -384,6 +384,7 @@ jobs:
         with:
           environment: ${{ inputs.environment }}
           app-file: ${{ env.APP_FILE }}
+          provider: azure
 
       - name: Ensure routes Gateway infrastructure
         uses: radius-project/ai-extensions/.github/extension/actions/manage-routes-gateway@{{RADIUS_REF}}

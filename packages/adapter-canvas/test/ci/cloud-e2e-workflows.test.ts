@@ -1082,6 +1082,174 @@ ${remove}
   });
 });
 
+describe("cloud-e2e.yml Chromium install", () => {
+  const STEP = "Install the Chromium browser";
+  const INSTALL = "pnpm exec playwright install --with-deps chromium";
+  const install = async () =>
+    steps((await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"]).find(
+      (step) => step.name === STEP
+    );
+
+  it("retries inside its 2-minute limit, with every attempt capped", async () => {
+    // A slow apt mirror once held the first attempt past the step limit, so a
+    // capped attempt has to leave room for a second one.
+    const step = await install();
+    expect(step?.["timeout-minutes"]).toBe(2);
+    expect(step?.shell).toBe("bash");
+    expect(step?.run).toContain(`timeout -k "$grace" "$cap" ${INSTALL}`);
+    expect(step?.run).toContain(
+      'sudo timeout -k "$grace" "$repair" dpkg --configure -a'
+    );
+    const value = (name: string) =>
+      Number(new RegExp(`\\b${name}=(\\d+)\\b`).exec(step?.run ?? "")?.[1]);
+    const [attempts, cap, grace, settle, repair] = [
+      "attempts",
+      "cap",
+      "grace",
+      "settle",
+      "repair"
+    ].map(value);
+    // The slowest healthy install measured, and time for the step to start.
+    const SLOWEST_HEALTHY_SECONDS = 27;
+    const HEADROOM_SECONDS = 10;
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(cap).toBeGreaterThan(SLOWEST_HEALTHY_SECONDS);
+    expect(
+      attempts * (cap + grace) +
+        (attempts - 1) * (settle + repair + grace) +
+        HEADROOM_SECONDS
+    ).toBeLessThanOrEqual((step?.["timeout-minutes"] ?? 0) * 60);
+  });
+
+  it.each([
+    {
+      label: "the first attempt succeeds",
+      outcomes: "0",
+      busy: 0,
+      repair: 0,
+      status: 0,
+      calls: ["timeout -k 5 40", INSTALL]
+    },
+    {
+      label: "a timed-out attempt leaves apt busy, then the retry succeeds",
+      outcomes: "124 0",
+      busy: 2,
+      repair: 0,
+      status: 0,
+      calls: [
+        "timeout -k 5 40",
+        INSTALL,
+        "pgrep -x apt-get|dpkg",
+        "sleep 1",
+        "pgrep -x apt-get|dpkg",
+        "sleep 1",
+        "pgrep -x apt-get|dpkg",
+        "sudo timeout -k 5 10 dpkg --configure -a",
+        "timeout -k 5 40",
+        INSTALL
+      ]
+    },
+    {
+      label:
+        "apt never exits and the dpkg repair fails, then the retry succeeds",
+      outcomes: "124 0",
+      busy: 99,
+      repair: 2,
+      status: 0,
+      calls: [
+        "timeout -k 5 40",
+        INSTALL,
+        ...Array.from({ length: 5 }, () => [
+          "pgrep -x apt-get|dpkg",
+          "sleep 1"
+        ]).flat(),
+        "sudo timeout -k 5 10 dpkg --configure -a",
+        "timeout -k 5 40",
+        INSTALL
+      ]
+    },
+    {
+      label: "every attempt fails",
+      outcomes: "124 1",
+      busy: 0,
+      repair: 0,
+      status: 1,
+      calls: [
+        "timeout -k 5 40",
+        INSTALL,
+        "pgrep -x apt-get|dpkg",
+        "sudo timeout -k 5 10 dpkg --configure -a",
+        "timeout -k 5 40",
+        INSTALL
+      ]
+    }
+  ])(
+    "runs the install shell when $label",
+    async ({ outcomes, busy, repair, status, calls }) => {
+      const step = await install();
+      expect(step?.run).toBeDefined();
+      const directory = await mkdtemp(path.join(tmpdir(), "chromium-install-"));
+      const log = path.join(directory, "calls");
+      try {
+        // Each install returns the next outcome; pgrep reports apt busy for
+        // the first `busy` checks.
+        const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+          cwd: REPOSITORY_ROOT,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            CALLS: log,
+            OUTCOMES: outcomes,
+            BUSY: String(busy),
+            REPAIR: String(repair)
+          },
+          input: `
+            read -ra outcomes <<<"$OUTCOMES"
+            busy=$BUSY
+            timeout() { echo "timeout $1 $2 $3" >>"$CALLS"; shift 3; "$@"; }
+            pnpm() {
+              echo "pnpm $*" >>"$CALLS"
+              local next=\${outcomes[0]}
+              outcomes=("\${outcomes[@]:1}")
+              return "$next"
+            }
+            pgrep() {
+              echo "pgrep $*" >>"$CALLS"
+              busy=$((busy - 1))
+              [[ $busy -ge 0 ]]
+            }
+            sleep() { echo "sleep $*" >>"$CALLS"; }
+            sudo() { echo "sudo $*" >>"$CALLS"; return "$REPAIR"; }
+            ${step?.run}
+          `
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.stderr).toBe("");
+        expect(result.status).toBe(status);
+        expect((await readFile(log, "utf8")).trimEnd().split("\n")).toEqual(
+          calls
+        );
+        const retried = outcomes.includes(" ");
+        expect(
+          result.stdout.includes(
+            "::warning::Chromium install attempt 1 failed (exit 124"
+          )
+        ).toBe(retried);
+        expect(result.stdout.includes("dpkg --configure -a failed")).toBe(
+          repair !== 0
+        );
+        expect(
+          result.stdout.includes(
+            "::error::Chromium install failed after 2 attempts (exit 1)."
+          )
+        ).toBe(status !== 0);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
 describe("cloud-e2e.yml AWS steps", () => {
   const job = async () =>
     (await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"];

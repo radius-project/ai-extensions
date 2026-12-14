@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { createAppPublication } from "@radius-project/core";
-import { isPublishableExtraArtifact } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
+import { isAuthoredRecipe } from "../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import type { RadiusExtensionDependencies } from "./dependencies.js";
 import type { createModelAuthoringOwner } from "./model-authoring-owner.js";
 import { optionalString } from "./util.js";
@@ -49,10 +49,7 @@ export function createManagedModelPublication(
     recipe(token: string, file: unknown, registryTarget: unknown) {
       const recipe = optionalString(file);
       const target = String(registryTarget ?? "").trim();
-      if (
-        recipe === "custom-recipe-pack.bicep" ||
-        !isPublishableExtraArtifact(recipe)
-      ) {
+      if (!isAuthoredRecipe(recipe)) {
         throw new Error(
           "Managed publication requires a staged recipe filename, not a path."
         );
