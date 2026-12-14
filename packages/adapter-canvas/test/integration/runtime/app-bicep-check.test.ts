@@ -1118,30 +1118,68 @@ describe("AWS IAM connections", () => {
     );
   });
 
-  it("asks to replace a whole-loop dependency when the loop's size is known only at deployment", () => {
-    const result = runWith(
-      {
-        buckets: {
-          ...radiusResource(bucketType, {}),
-          copy: { name: "buckets", count: "[length(parameters('names'))]" }
-        },
-        web: web(["buckets"], {
-          buckets0: {
-            source: "[reference(format('buckets[{0}]', 0)).id]"
-          },
-          buckets1: {
-            source: "[reference(format('buckets[{0}]', 1)).id]"
-          }
-        })
-      },
-      awsComplete
+  // Complete always compares with the published model, so a whole-loop
+  // dependency must stay. These run both checks together.
+  function runAgainstPublished(model: object, published: object) {
+    const baselineDirectory = temporaryDirectory();
+    fakeBicep(baselineDirectory, sarif([]), 0, template(published));
+    fs.writeFileSync(path.join(baselineDirectory, "app.bicep"), "");
+    return runWith(model, [
+      "--baseline",
+      path.join(baselineDirectory, "app.bicep"),
+      ...awsComplete
+    ]);
+  }
+
+  function loop(count: string) {
+    return {
+      ...radiusResource(bucketType, {}),
+      copy: { name: "buckets", count }
+    };
+  }
+
+  const eachInstance = {
+    buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" },
+    buckets1: { source: "[reference(format('buckets[{0}]', 1)).id]" }
+  };
+
+  it("passes a published whole-loop dependency kept with a connection to each instance", () => {
+    const buckets = loop("[length(range(0, 2))]");
+    const result = runAgainstPublished(
+      { buckets, web: web(["buckets"], eachInstance) },
+      { buckets, web: web(["buckets"]) }
     );
 
-    assert.equal(result.status, 1);
-    assert.match(
-      result.stderr,
-      /web: depends on every instance of buckets, .* known only at deployment, .* Remove buckets from web's dependsOn, and add a connection for each instance that web uses, such as `connections: \{ buckets0: \{ source: buckets\[0\]\.id, disableDefaultEnvVars: true \} \}`/u
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("sends a loop sized at deployment back to Stage 1 instead of asking for a change that loses a connection", () => {
+    const buckets = loop("[length(parameters('names'))]");
+    const published = { buckets, web: web(["buckets"]) };
+
+    const kept = runAgainstPublished(
+      { buckets, web: web(["buckets"], eachInstance) },
+      published
     );
+    assert.equal(kept.status, 1);
+    assert.match(
+      kept.stderr,
+      /web: depends on every instance of buckets, .* known only at deployment\. Bicep can't connect a container to every instance of such a loop, .* Abort the run, and report that Stage 1 must size buckets from a literal array, a range with fixed numbers, or a variable\./u
+    );
+    assert.doesNotMatch(kept.stderr, /connection-lost/u);
+
+    const replaced = runAgainstPublished(
+      {
+        buckets,
+        web: web(
+          ["[format('buckets[{0}]', 0)]", "[format('buckets[{0}]', 1)]"],
+          eachInstance
+        )
+      },
+      published
+    );
+    assert.equal(replaced.status, 1);
+    assert.match(replaced.stderr, /error connection-lost: web/u);
   });
 
   it("fails for a resolved type whose staged schema declares awsIamPolicy", () => {

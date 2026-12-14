@@ -887,7 +887,7 @@ function checkAwsIamConnections(template, app, resolvedTypes, rules) {
     const fix = `connections: { ${connection}: { source: ${reference}.id, disableDefaultEnvVars: true } }`;
     report(
       finding.uncountedLoop ?
-        `${app}: error aws-iam-connection: ${container}: depends on every instance of ${target}, which gets its AWS IAM access through the container's role, and the number of instances is known only at deployment, so this check cannot tell whether each one has a connection. Remove ${target} from ${container}'s dependsOn, and add a connection for each instance that ${container} uses, such as \`${fix}\`.`
+        `${app}: error aws-iam-connection: ${container}: depends on every instance of ${target}, which gets its AWS IAM access through the container's role, and the number of instances is known only at deployment. Bicep can't connect a container to every instance of such a loop, so ${container}'s role can't get access to all of them and Stage 3 can't fix this. Abort the run, and report that Stage 1 must size ${target} from a literal array, a range with fixed numbers, or a variable.`
       : finding.everyInstance ?
         `${app}: error aws-iam-connection: ${container}: uses every instance of ${target}, which gets its AWS IAM access through the container's role, and ${container} has no connection to ${reference}, so the role denies calls to it. Add a connection for each instance, such as \`${fix}\`, to ${container}.`
       : `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`${fix}\` to ${container}.`
