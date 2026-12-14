@@ -28,15 +28,15 @@ The CLI runs with a disposable `HOME`. The run removes variables with secret nam
 
 The GitHub Copilot app has no sign-in for CI, so this harness runs Copilot CLI. The CLI uses the same agent runtime as the app, and the run uses the app's settings:
 
-| Setting              | Value                                                                                              |
-|----------------------|----------------------------------------------------------------------------------------------------|
-| CLI version          | `1.0.99-2`, the version that GitHub Copilot app 1.1.30 bundles                                     |
-| Plugin               | The plugin built from this checkout, from a local marketplace                                      |
-| Prompt               | `Model my app as a Radius application and make it ready to deploy to Azure`, the only message sent |
-| Model                | `gpt-6.1-sol` for mongo-express and `gpt-6-astra` for pgweb, unless you choose another one         |
-| Reasoning effort     | `medium` unless you choose another one                                                             |
-| Mode and permissions | `--autopilot` and `--allow-all`, as the app's Autopilot sessions                                   |
-| Plugin extensions    | Loaded. This CLI version needs `--experimental` to load them.                                      |
+| Setting              | Value                                                                                                   |
+| -------------------- | ------------------------------------------------------------------------------------------------------- |
+| CLI version          | `1.0.123-0`, the newest version on npm. GitHub Copilot app 1.7.0 bundles 1.0.124-3, which is not on npm |
+| Plugin               | The plugin built from this checkout, from a local marketplace                                           |
+| Prompt               | `Model my app as a Radius application and make it ready to deploy to Azure`, the only message sent      |
+| Model                | `gpt-6.1-sol` for mongo-express and `gpt-6-astra` for pgweb, unless you choose another one              |
+| Reasoning effort     | `medium` unless you choose another one                                                                  |
+| Mode and permissions | `--autopilot` and `--allow-all`, as the app's Autopilot sessions                                        |
+| Plugin extensions    | Loaded. This CLI version needs `--experimental` to load them.                                           |
 
 These differences remain:
 
@@ -63,7 +63,7 @@ Expected models are not in this repository. This repository is public, and the a
 ## Workflow inputs
 
 | Input              | Default  | Use                                                                                            |
-|--------------------|----------|------------------------------------------------------------------------------------------------|
+| ------------------ | -------- | ---------------------------------------------------------------------------------------------- |
 | `model`            | Blank    | A model ID for every case. Leave it blank to use each case's model from the workflow's matrix. |
 | `reasoning-effort` | `medium` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`, for every case.                 |
 
@@ -93,7 +93,7 @@ From the repository root, build the plugin and install the CLI version that the 
 ```bash
 pnpm install --frozen-lockfile
 pnpm build
-npm install --global @github/copilot@1.0.99-2
+npm install --global @github/copilot@1.0.123-0
 
 COPILOT_GITHUB_TOKEN="$(gh auth token)" node scripts/copilot-cli-modeling/run-modeling.mjs \
   --case scripts/copilot-cli-modeling/cases/sosedoff-pgweb/case.yaml \
@@ -105,4 +105,4 @@ COPILOT_GITHUB_TOKEN="$(gh auth token)" node scripts/copilot-cli-modeling/run-mo
 
 ## Update the Copilot CLI
 
-Keep the CLI version the same as the version in the current GitHub Copilot app. The app records its version in `copilot-sdk/cliVersion.d.ts` in its install directory, as `COPILOT_CLI_VERSION`. On Linux, the directory is `/usr/lib/GitHub Copilot`. On macOS, it is `/Applications/GitHub Copilot.app/Contents/Resources`. Change `CLI_PACKAGE` in the workflow and the version in this README. Then run the workflow by hand before you merge.
+Keep the CLI version the same as the version in the current GitHub Copilot app. If npm does not have that version, use the newest version on npm that is not newer than the app's. The app records its version in `copilot-sdk/cliVersion.d.ts` in its install directory, as `COPILOT_CLI_VERSION`. On Linux, the directory is `/usr/lib/GitHub Copilot`. On macOS, it is `/Applications/GitHub Copilot.app/Contents/Resources`. Change `CLI_PACKAGE` in the workflow and the version in this README. Then run the workflow by hand before you merge.
