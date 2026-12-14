@@ -27,6 +27,19 @@ import {
   WORKFLOW_FALLBACK_BRANCH_PREFIX
 } from "./fixture-repository.js";
 
+/**
+ * Git options that sign one git command in to GitHub through the gh CLI's
+ * current token. `gh repo clone` passes its helper to the clone alone, so the
+ * clone keeps none, and the private fixture refuses a later fetch or push
+ * without one. The first option clears any helper git config would add.
+ */
+export const GH_GIT_CREDENTIAL_ARGS = [
+  "-c",
+  "credential.helper=",
+  "-c",
+  "credential.helper=!gh auth git-credential"
+] as const;
+
 /** The fixture repository a run acts on, and the baseline it starts from. */
 export interface GitHubFixtureRepository {
   readonly commands: CloudCommandPort;
