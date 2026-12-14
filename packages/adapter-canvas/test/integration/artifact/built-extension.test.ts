@@ -52,24 +52,17 @@ const SOURCE_PREVIEW = join(
   "assets",
   "preview.png"
 );
-const SOURCE_SKILL = join(
-  REPO_ROOT,
-  "extensions",
-  "radius",
-  "skills",
-  "radius-app-bicep"
-);
-const DIST_SKILL = join(DIST, "skills", "radius-app-bicep");
-const SOURCE_CODE_REFERENCE = join(
-  SOURCE_SKILL,
-  "references",
-  "source-code-references.md"
-);
-const DIST_CODE_REFERENCE = join(
-  DIST_SKILL,
-  "references",
-  "source-code-references.md"
-);
+const SOURCE_SKILLS = join(REPO_ROOT, "extensions", "radius", "skills");
+// The modeling stage skills share these scripts. The folder is not a skill, so
+// the build copies its scripts into each stage skill and does not package it.
+const SOURCE_SCRIPTS = join(SOURCE_SKILLS, "radius-app-bicep", "scripts");
+const BUNDLED_SCRIPTS = ["show-radius-type.mjs", "prepare-ghcr-bicep.mjs"];
+const MODELING_STAGE_SKILLS = [
+  "radius-app-model",
+  "radius-app-plan",
+  "radius-app-complete"
+] as const;
+const DIST_SKILL = join(DIST, "skills", "radius-app-model");
 const SOURCE_REF = execFileSync("git", ["rev-parse", "HEAD"], {
   cwd: REPO_ROOT,
   encoding: "utf8"
@@ -105,6 +98,13 @@ function expectMatchingFile(source: string, destination: string): void {
   const expected = readFileSync(source);
   const actual = readFileSync(destination);
   expect(actual.equals(expected), destination).toBe(true);
+}
+
+function readPackagedGuidance(skill: string, relativePath: string): string {
+  return readFileSync(
+    join(DIST, "skills", skill, ...relativePath.split("/")),
+    "utf8"
+  );
 }
 
 // Resolves a dependency the way the bundler does from `fromRoot` and returns
@@ -651,6 +651,20 @@ describe("P0-C built Radius extension artifact", () => {
     }
   });
 
+  it("ships the radius-app-bicep scripts in each modeling stage skill", () => {
+    const scripts = join(DIST, "skills", "radius-app-model", "scripts");
+    const shipped = relativeFilesUnder(scripts);
+    expect(shipped).toContain("validate-bicep.mjs");
+    expect(shipped).toContain("write-app-origin.mjs");
+    for (const skill of ["radius-app-plan", "radius-app-complete"]) {
+      const copy = join(DIST, "skills", skill, "scripts");
+      expect(relativeFilesUnder(copy), skill).toEqual(shipped);
+      for (const file of shipped)
+        expectMatchingFile(join(scripts, file), join(copy, file));
+    }
+    expect(existsSync(join(DIST, "skills", "radius-app-bicep"))).toBe(false);
+  });
+
   it("keeps the SDK external and packages production modules and skill assets only", () => {
     assertCurrentArtifact();
     const bundle = readFileSync(ARTIFACT, "utf8");
@@ -723,15 +737,17 @@ describe("P0-C built Radius extension artifact", () => {
       "assets/preview.png",
       ARTIFACT_RELATIVE_PATH,
       `${ARTIFACT_RELATIVE_PATH}.map`,
-      "skills/radius-app-bicep/SKILL.md",
-      "skills/radius-app-bicep/references/custom-resource-types.md",
-      "skills/radius-app-bicep/references/source-code-references.md",
-      "skills/radius-app-bicep/scripts/show-radius-type.mjs",
-      "skills/radius-app-bicep/scripts/promote-app-model.mjs",
-      "skills/radius-app-bicep/scripts/app-model-staging.mjs",
-      "skills/radius-app-bicep/scripts/validate-bicep.mjs",
-      "skills/radius-app-bicep/scripts/bicep-security-rules.mjs",
-      "skills/radius-app-bicep/scripts/prepare-ghcr-bicep.mjs",
+      "skills/radius-app-model/SKILL.md",
+      "skills/radius-app-model/references/custom-types.md",
+      "skills/radius-app-model/references/example.bicep",
+      "skills/radius-app-model/scripts/show-radius-type.mjs",
+      "skills/radius-app-model/scripts/promote-app-model.mjs",
+      "skills/radius-app-model/scripts/app-model-staging.mjs",
+      "skills/radius-app-model/scripts/validate-bicep.mjs",
+      "skills/radius-app-model/scripts/bicep-security-rules.mjs",
+      "skills/radius-app-model/scripts/prepare-ghcr-bicep.mjs",
+      "skills/radius-app-plan/SKILL.md",
+      "skills/radius-app-complete/SKILL.md",
       "skills/radius-report-issue/SKILL.md",
       "skills/radius-report-issue/references/bug-report.md"
     ];
@@ -741,13 +757,7 @@ describe("P0-C built Radius extension artifact", () => {
     }
     expectMatchingFile(SOURCE_PREVIEW, join(DIST, "assets", "preview.png"));
     const radiusTypeResolver = readFileSync(
-      join(
-        DIST,
-        "skills",
-        "radius-app-bicep",
-        "scripts",
-        "show-radius-type.mjs"
-      ),
+      join(DIST_SKILL, "scripts", "show-radius-type.mjs"),
       "utf8"
     );
     expect(radiusTypeResolver).not.toContain("@radius-project/adapter-shared");
@@ -850,28 +860,41 @@ describe("P0-C built Radius extension artifact", () => {
     expect(readFileSync(join(DIST, "LICENSE"), "utf8")).toBe(
       readFileSync(join(REPO_ROOT, "LICENSE"), "utf8")
     );
-    for (const sourceSkill of filesUnder(
-      join(REPO_ROOT, "extensions", "radius", "skills")
-    )) {
-      const relative = sourceSkill.slice(
-        join(REPO_ROOT, "extensions", "radius").length + 1
-      );
-      if (
-        [
-          "skills/radius-app-bicep/scripts/show-radius-type.mjs",
-          "skills/radius-app-bicep/scripts/prepare-ghcr-bicep.mjs"
-        ].includes(relative.replaceAll("\\", "/"))
-      ) {
-        continue;
-      }
+    for (const sourceSkill of filesUnder(SOURCE_SKILLS)) {
+      const relative = sourceSkill
+        .slice(join(REPO_ROOT, "extensions", "radius").length + 1)
+        .replaceAll("\\", "/");
+      // The shared scripts are compared below, inside each stage skill.
+      if (relative.startsWith("skills/radius-app-bicep/")) continue;
       expect(readFileSync(join(DIST, relative), "utf8")).toBe(
         readFileSync(sourceSkill, "utf8")
       );
     }
-    expect(relativeFilesUnder(DIST_SKILL)).toEqual(
-      relativeFilesUnder(SOURCE_SKILL)
-    );
-    expectMatchingFile(SOURCE_CODE_REFERENCE, DIST_CODE_REFERENCE);
+    const sourceScripts = relativeFilesUnder(SOURCE_SCRIPTS);
+    for (const script of sourceScripts) {
+      if (BUNDLED_SCRIPTS.includes(script)) continue;
+      expectMatchingFile(
+        join(SOURCE_SCRIPTS, script),
+        join(DIST_SKILL, "scripts", script)
+      );
+    }
+    for (const skill of MODELING_STAGE_SKILLS) {
+      const distSkill = join(DIST, "skills", skill);
+      expect(relativeFilesUnder(distSkill)).toEqual(
+        [
+          ...relativeFilesUnder(join(SOURCE_SKILLS, skill)),
+          ...sourceScripts.map((script) => `scripts/${script}`)
+        ].sort()
+      );
+      if (distSkill === DIST_SKILL) continue;
+      for (const script of sourceScripts) {
+        expectMatchingFile(
+          join(DIST_SKILL, "scripts", script),
+          join(distSkill, "scripts", script)
+        );
+      }
+    }
+    expect(existsSync(join(DIST, "skills", "radius-app-bicep"))).toBe(false);
     const notices = readFileSync(join(DIST, "THIRD-PARTY-NOTICES.txt"), "utf8");
     const canvasRoot = join(REPO_ROOT, "packages", "adapter-canvas");
     const graphRoot = join(REPO_ROOT, "packages", "react-graph");
@@ -919,254 +942,80 @@ describe("P0-C built Radius extension artifact", () => {
 
   it("packages environment-independent authoring so a missing deploy Environment cannot block modeling", () => {
     assertCurrentArtifact();
-    const readGuidance = (relativePath: string): string =>
-      readFileSync(join(DIST_SKILL, relativePath), "utf8");
-    const skillGuidance = readGuidance("SKILL.md");
-    const runtimeGuidance = readGuidance("references/runtime-contract.md");
 
     // Regression guard for #962: #637 made target-Environment registration a
     // pre-authoring stop, which blocked every graph opened before deployment.
-    for (const guidance of filesUnder(DIST_SKILL)
-      .filter((path) => path.endsWith(".md"))
-      .map((path) => readFileSync(path, "utf8"))) {
-      expect(guidance).not.toContain(
-        "target-Environment registration required by the model is unavailable"
-      );
-      expect(guidance).not.toContain(
-        "Also prove that the target Environment registers every emitted type"
-      );
+    for (const skill of MODELING_STAGE_SKILLS) {
+      for (const guidance of filesUnder(join(DIST, "skills", skill))
+        .filter((path) => path.endsWith(".md"))
+        .map((path) => readFileSync(path, "utf8"))) {
+        expect(guidance).not.toContain(
+          "target-Environment registration required by the model is unavailable"
+        );
+        expect(guidance).not.toContain(
+          "Also prove that the target Environment registers every emitted type"
+        );
+      }
     }
-    expect(skillGuidance).toContain(
-      "### Authoring evidence and deployment readiness"
+    expect(readPackagedGuidance("radius-app-model", "SKILL.md")).toContain(
+      "**Do not stop because deployment looks hard.** Settings, credentials, file permissions, and missing Recipes belong to Stages 2 and 3. Model the graph, and name the concern in your reply. Stop only when the repository has no app to model."
     );
-    expect(skillGuidance).toContain(
-      "When no Environment is named and no contract is supplied, a missing, unselected, or unprovisioned deployment Environment is not a permanent modeling failure."
+    expect(readPackagedGuidance("radius-app-plan", "SKILL.md")).toContain(
+      "Azure's rules and Recipe evidence do not apply to AWS."
     );
-    expect(skillGuidance).toContain(
-      "Only when no deployment Environment is named and no Environment contract is supplied, missing Environment-registration evidence is not a failure of either kind."
-    );
-    expect(runtimeGuidance).toContain(
-      "Only when no Environment is named and no contract is supplied, a missing or unselected deployment Environment is not a reason to reject the model."
-    );
-    expect(skillGuidance).toContain(
-      "Missing evidence for that named target remains an authoring blocker"
-    );
-    expect(skillGuidance).toContain(
-      "it does not establish AWS Recipe behavior"
-    );
-    expect(skillGuidance).toContain("do not substitute Azure evidence");
-    expect(skillGuidance).toContain(
-      "For generated custom types, inspect the authored Recipe and its pack"
-    );
-    expect(runtimeGuidance).toContain(
-      "registration of a required Recipe in a named target Environment cannot be proved"
-    );
-    expect(runtimeGuidance).toContain(
-      "an explicit target profile still requires its own exact Recipe behavior"
+    expect(readPackagedGuidance("radius-app-complete", "SKILL.md")).toContain(
+      "`aws` needs no plan, and no Azure rule or Azure Recipe evidence applies."
     );
   });
 
   it("packages the managed-secret modeling contract in executable examples and platform rules", () => {
     assertCurrentArtifact();
-    const readGuidance = (relativePath: string): string =>
-      readFileSync(join(DIST_SKILL, relativePath), "utf8");
-    const bicepBlocks = filesUnder(DIST_SKILL)
-      .filter((path) => path.endsWith(".md"))
-      .flatMap((path) => [
-        ...readFileSync(path, "utf8").matchAll(
-          /```bicep\r?\n([\s\S]*?)\r?\n```/gu
-        )
-      ])
-      .map((match) => match[1]);
-
-    const todoExample = readGuidance("references/todo-list-app-example.md");
-    const mysqlExample = bicepBlocks.find(
-      (block) =>
-        block.includes("resource mysqlCredentials 'Radius.Security/secrets") &&
-        block.includes("source: mysql.id") &&
-        block.includes("source: mysqlCredentials.id")
+    const bicepBlocks = MODELING_STAGE_SKILLS.flatMap((skill) =>
+      filesUnder(join(DIST, "skills", skill))
+    ).flatMap((path) => {
+      const text = readFileSync(path, "utf8");
+      if (path.endsWith(".bicep")) return [text];
+      if (!path.endsWith(".md")) return [];
+      return [...text.matchAll(/```bicep\r?\n([\s\S]*?)\r?\n```/gu)].map(
+        (match) => match[1]
+      );
+    });
+    const skillGuidance = readPackagedGuidance(
+      "radius-app-complete",
+      "SKILL.md"
     );
-    expect(mysqlExample).toBeDefined();
-    expect(mysqlExample).toMatch(/password:\s*\{\s*value:\s*password\s*\}/u);
-    expect(mysqlExample).toMatch(
-      /mysql:\s*\{\s*source:\s*mysql\.id\s*\}\s*mysqlSecret:\s*\{\s*source:\s*mysqlCredentials\.id/u
-    );
-    expect(todoExample).toMatch(
-      /MYSQL_PASSWORD:\s*\{\s*valueFrom:\s*\{\s*secretKeyRef:\s*\{\s*secretName:\s*mysqlClientCredentials\.name\s*key:\s*'password'/u
-    );
-    expect(todoExample).toContain(
-      "The same `mysqlPassword` parameter supplies the MySQL resource's schema-defined sensitive input"
-    );
-    expect(todoExample).toContain(
-      "no authored-Secret connection migration is implied"
+    const wiringGuidance = readPackagedGuidance(
+      "radius-app-complete",
+      "references/wiring.md"
     );
 
-    const connectionGuidance = readGuidance(
-      "references/connection-conventions.md"
+    expect(readPackagedGuidance("radius-app-model", "SKILL.md")).toContain(
+      "Set `username` to `myadmin` unless the app's code fixes another name; a name in a connection string or a deployment file is a setting, not a fixed name. Set `password` to a `@secure()` parameter with no default, named `<symbolic name>Password`."
     );
-    const structureGuidance = readGuidance(
-      "references/bicep-structure-rules.md"
+    expect(skillGuidance).toContain(
+      "**Secrets never appear as literals.** A password or key comes from a `@secure()` parameter with no default, or from the secret that a Recipe makes. A container reads it with `secretKeyRef` or a connection's environment variable, or, when the app reads it only from a file, from a secret volume."
     );
-    const secretsGuidance = readGuidance("references/secrets-handling.md");
-    const runtimeGuidance = readGuidance("references/runtime-contract.md");
-    const skillGuidance = readGuidance("SKILL.md");
-    const redisExample = bicepBlocks.find(
+    expect(wiringGuidance).toContain(
+      "The containers Recipe sets `CONNECTION_<CONNECTION NAME>_<KEY>` for each property and secret of a connected resource, unless the connection sets `disableDefaultEnvVars: true`."
+    );
+    expect(wiringGuidance).toContain(
+      "Do not invent a password for these services."
+    );
+    const postgresExample = bicepBlocks.find(
       (block) =>
-        block.includes("redis:") && block.includes("source: redisCache.id")
+        block.includes("param postgresPassword string") &&
+        block.includes("secretKeyRef")
     );
-    expect(redisExample).toBeDefined();
-    expect(redisExample).not.toMatch(
-      /Radius\.Security\/secrets|properties\.secrets\.name/u
+    expect(postgresExample).toBeDefined();
+    expect(postgresExample).toMatch(
+      /DB_PASSWORD:\s*\{\s*valueFrom:\s*\{\s*secretKeyRef:\s*\{\s*secretName:\s*appSecrets\.name\s*key:\s*'postgresPassword'/u
     );
-    expect(connectionGuidance).toContain(
-      "If the Redis Recipe declares `url` in `result.secrets`, the connection injects secret-backed `CONNECTION_REDIS_URL`"
-    );
-    expect(connectionGuidance).toContain(
-      "If the supplied compatibility context does not explicitly establish support, preserve or use the existing schema-supported wiring"
-    );
-    expect(connectionGuidance).toContain(
-      "Do not automatically rewrite an existing working `app.bicep`"
-    );
-    expect(connectionGuidance).toContain(
-      "Azure Container Instances (ACI) behavior is unchanged and must not use this Kubernetes projection"
-    );
-    expect(connectionGuidance).toContain(
-      "An explicit `env` entry wins over a generated variable with the same name"
-    );
-    expect(connectionGuidance).toContain(
-      "Set `disableDefaultEnvVars: true` on a connection only when all generated variables from that connection must be suppressed"
-    );
-    expect(skillGuidance).toContain(
-      "`postgresSecret` becomes `POSTGRESSECRET`"
-    );
-    // This artifact-boundary test verifies the packaged semantic guidance only.
-    // The repo has no deterministic seam that executes the prompt-driven skill
-    // or evaluates its generated Bicep; https://github.com/radius-project/ai-extensions/issues/685 tracks that evaluation harness.
-    for (const guidance of [
-      skillGuidance,
-      connectionGuidance,
-      runtimeGuidance
-    ]) {
-      expect(guidance).toContain(
-        "Do not execute `rad`, fetch versions or Recipe metadata, or visit external links to discover compatibility"
-      );
-      expect(guidance).not.toContain("rad version --output json");
-      expect(guidance).not.toContain("rad recipe show");
-    }
-    expect(skillGuidance).toContain(
-      'the required managed `show-radius-type.mjs` result for `Radius.Compute/containers` has `recipe.status: "available"` and its returned `recipe.definition` identifies the Kubernetes Container Recipe'
-    );
-    expect(connectionGuidance).toContain(
-      "Support is established when `recipe.status` is `available` and the returned `recipe.definition` identifies the Kubernetes Container Recipe"
-    );
-    expect(runtimeGuidance).toContain(
-      "For the managed-default profile, Recipe inspection means reading the complete `recipe.definition` already returned by the required `show-radius-type.mjs` batch"
-    );
-    expect(skillGuidance).toContain(
-      "The skill handoff itself and a resolved resource schema alone do not establish runtime projection support"
-    );
-    expect(connectionGuidance).toContain(
-      "The skill handoff itself and a resolved resource schema alone are insufficient"
-    );
-    expect(skillGuidance).toContain(
-      "If the Recipe is absent, unavailable, unresolved, or not the Kubernetes Container Recipe, preserve schema-supported `env`, `secretKeyRef`, `envFrom`, native variables, or equivalent explicit wiring"
-    );
-    expect(skillGuidance).toContain(
-      "`<CONNECTION>` is the uppercased connection map key without separator insertion"
-    );
-    expect(connectionGuidance).toContain(
-      "`<CONNECTION>` is the uppercased connection map key without separator insertion"
-    );
-    expect(skillGuidance).toContain(
-      "`<SECRETKEY>` is the uppercased authored Secret data key or Recipe `result.secrets` key"
-    );
-    expect(connectionGuidance).toContain(
-      "a secret suffix is the uppercased authored data key or Recipe `result.secrets` key"
-    );
-    expect(skillGuidance).toContain(
-      "The Kubernetes Container Recipe applies generated ordinary and secret-backed `CONNECTION_*` variables to both regular containers and init containers under the same precedence, disabling, and collision rules"
-    );
-    expect(connectionGuidance).toContain(
-      "Generated ordinary and secret-backed `CONNECTION_*` variables apply to both regular containers and init containers under the same precedence, disabling, and collision rules"
-    );
-    expect(skillGuidance).toContain(
-      "Do not migrate a working `app.bicep` without explicit user intent"
-    );
-    expect(connectionGuidance).toContain(
-      "Do not automatically rewrite an existing working `app.bicep`"
-    );
-    expect(skillGuidance).toContain(
-      "An authored `Radius.Security/secrets` connection uses `<secret>.id` and projects its declared data keys"
-    );
-    expect(connectionGuidance).toContain(
-      "A connection to an authored `Radius.Security/secrets` resource uses `<secret>.id` and projects its declared data keys"
-    );
-    expect(skillGuidance).toContain(
-      "A producer connection uses `<producer>.id` and may project ordinary properties plus keys declared by the Recipe in `result.secrets`"
-    );
-    expect(connectionGuidance).toContain(
-      "A connection to a producer uses `<producer>.id` and may project ordinary resource properties plus secret-backed keys declared by the Recipe in `result.secrets`"
-    );
-    for (const guidance of [skillGuidance, connectionGuidance]) {
-      expect(guidance).toContain(
-        "Automatic secret-backed `CONNECTION_*` projection is Kubernetes Container Recipe behavior only"
-      );
-      expect(guidance).toContain("<secret>.id");
-      expect(guidance).toContain("<producer>.id");
-      expect(guidance).toContain("`result.secrets`");
-      expect(guidance).toContain("`<producer>.properties.secrets.name`");
-      expect(guidance).toContain("`properties.secrets.id` does not exist");
-      expect(guidance).toContain(
-        "An explicit `env` entry wins over a generated variable"
-      );
-      expect(guidance).toContain(
-        "`disableDefaultEnvVars: true` suppresses all generated variables for that connection"
-      );
-      expect(guidance).toContain(
-        "When an ordinary projected property and a managed secret-derived value normalize to the same generated name, the managed secret value wins"
-      );
-      expect(guidance).toContain(
-        "When two secret-derived values normalize to the same generated name, fail rather than choose silently"
-      );
-      expect(guidance).not.toMatch(
-        /Normalized generated-name collisions fail|Generated names that collide after normalization fail/u
-      );
-      expect(guidance).toMatch(
-        /generated by a Recipe[\s\S]*`result\.secrets`/u
-      );
-      expect(guidance).toContain(
-        "Azure Container Instances (ACI) behavior is unchanged and must not use this Kubernetes projection"
-      );
-      expect(guidance).not.toMatch(
-        /github\.com\/radius-project\/(?:radius|resource-types-contrib)\/(?:pull|issues)\//u
-      );
-    }
-    expect(connectionGuidance).toContain("Developer-owned credentials");
-    expect(secretsGuidance).toContain("`CONNECTION_MYSQLSECRET_PASSWORD`");
-    for (const guidance of [
-      connectionGuidance,
-      structureGuidance,
-      runtimeGuidance,
-      secretsGuidance
-    ]) {
-      expect(guidance).toContain("`@secure()`");
-      expect(guidance).toContain("`env.value`");
-      expect(guidance).toMatch(/explicit|legacy/u);
-      expect(guidance).toContain("fallback");
-      expect(guidance).toContain("generated Pod specification");
-    }
-    for (const guidance of [
-      connectionGuidance,
-      structureGuidance,
-      runtimeGuidance
-    ]) {
-      expect(guidance).toMatch(
-        /secretKeyRef[^\n]*<secret>\.name[^\n]*(?:native variable|compatibility fallback)/u
-      );
-    }
 
     expect(bicepBlocks.length).toBeGreaterThan(0);
     for (const block of bicepBlocks) {
+      // A Recipe pack maps each secret key to a module output name, such as
+      // `connectionString: 'primaryConnectionString'`, not to a credential.
+      if (block.includes("'Radius.Core/recipePacks@")) continue;
       expect(block).not.toMatch(LITERAL_CREDENTIAL_ASSIGNMENT);
     }
   });
@@ -1197,328 +1046,112 @@ describe("P0-C built Radius extension artifact", () => {
       expect(guidance).toMatch(/canvas[^\n]*authoring handoff/iu);
     }
     expect(graphGuidance).toContain(
-      "run the `radius-app-bicep` skill as a repair of the existing model"
+      "run the `radius-app-model` skill as a repair of the existing model"
     );
   });
 
   it("packages fail-closed guidance for developer rad resolution failures", () => {
     assertCurrentArtifact();
-    const skillGuidance = readFileSync(join(DIST_SKILL, "SKILL.md"), "utf8");
     const graphGuidance = readFileSync(
       join(DIST, "skills", "radius-app-graph", "SKILL.md"),
       "utf8"
     );
 
-    expect(skillGuidance).toMatch(
-      /show-radius-type\.mjs` fails while locating, querying, or validating[^\n]*stop the modeling run, report the exact error, and follow \[When a step fails\]/u
+    expect(graphGuidance).toMatch(
+      /never (?:download|install).*(?:rename|back up).*(?:delete|replace) a `rad` binary/isu
     );
-    expect(skillGuidance).toMatch(
-      /This includes a missing binary, invalid or incomplete version JSON, a missing or unsupported stamped release identity, a noncanonical commit, and a pull-request release, for which no Radius Bicep types are published\./u
+    expect(graphGuidance).toMatch(
+      /never change or unset `RADIUS_RAD_BINARY` or `RADIUS_RAD_SKIP_VERSION_CHECK`/iu
     );
-    for (const guidance of [skillGuidance, graphGuidance]) {
-      expect(guidance).toMatch(
-        /never (?:download|install).*(?:rename|back up).*(?:delete|replace) a `rad` binary/isu
+    expect(graphGuidance).toMatch(
+      /never search.*PATH.*\.rad\/bin.*fallback/isu
+    );
+    for (const skill of MODELING_STAGE_SKILLS) {
+      expect(readPackagedGuidance(skill, "SKILL.md"), skill).toContain(
+        "Never run, install, or replace `rad` or Bicep, or change `RADIUS_RAD_BINARY`: the Radius extension manages them. If `show-radius-type.mjs` fails, except for several API versions, stop as for a check that exits 2, and report its error."
       );
-      expect(guidance).toMatch(
-        /never change or unset `RADIUS_RAD_BINARY` or `RADIUS_RAD_SKIP_VERSION_CHECK`/iu
-      );
-      expect(guidance).toMatch(/never search.*PATH.*\.rad\/bin.*fallback/isu);
     }
-  });
-
-  it("packages the no-install Node runtime boundary", () => {
-    assertCurrentArtifact();
-    const skillGuidance = readFileSync(join(DIST_SKILL, "SKILL.md"), "utf8");
-
-    expect(skillGuidance).toContain(
-      '"<loaded-node>" "<loaded-skill-base>/scripts/<script>.mjs"'
-    );
-    expect(skillGuidance).toMatch(
-      /never as a bare `node`, `npx`, or `npm` command/u
-    );
-    expect(skillGuidance).toMatch(
-      /Never download, install, unpack, build, or vendor a Node\.js runtime/u
-    );
-    expect(skillGuidance).toMatch(
-      /ask the user to install Node\.js 18 or newer/u
-    );
-    // Every script invocation goes through the resolved interpreter; a bare
-    // `node` is what sent an agent looking for a runtime to download.
-    expect(skillGuidance).not.toMatch(
-      /(?:^|[^-])\bnode "<loaded-skill-base>\/scripts\//u
-    );
   });
 
   it("packages the Bicep checker exit-code contract", () => {
     assertCurrentArtifact();
-    const skillGuidance = readFileSync(join(DIST_SKILL, "SKILL.md"), "utf8");
-    const exitTwoRow = skillGuidance
-      .split(/\r?\n/u)
-      .find((line) => line.startsWith("| `2`"));
+    const contracts: Record<(typeof MODELING_STAGE_SKILLS)[number], string[]> =
+      {
+        "radius-app-model": [
+          "Check exit 1: fix each problem in `<run>` and run the command again, up to 5 times.",
+          "Check exit 2: it could not check, or the run used its repairs. Run `node <skill-dir>/scripts/promote-app-model.mjs --abort --staging <run>`, which leaves `.radius/` as it was, and report the problems.",
+          "`node <skill-dir>/scripts/validate-bicep.mjs <run>/app.bicep && node <skill-dir>/scripts/write-app-origin.mjs <run>/app.bicep --stage model && node <skill-dir>/scripts/promote-app-model.mjs --staging <run>`",
+          'To skip or abandon the run, or after any other failure that stops the run, such as a check that exits 2, call it with `outcome: "cancel"`.',
+          "For a permanent failure, such as an app that cannot be modeled, call `radius_report_modeling_failure` once with the arguments that the request supplies, while the token is still valid, and do not cancel afterwards."
+        ],
+        "radius-app-plan": [
+          "Check exit 1: fix each problem and run the command again, up to 5 times.",
+          "Check exit 2: it could not check, or the run used its repairs. Run `node <skill-dir>/scripts/promote-app-model.mjs --abort --staging <run>`, which leaves `.radius/` as it was, and report the problems that remain.",
+          "If a rule that the source fixes stays a problem, abort as for exit 2 instead."
+        ],
+        "radius-app-complete": [
+          "Check exit 1: fix each problem and run the command again, up to 5 times.",
+          "Check exit 2: it could not check, or the run used its repairs. Run `node <skill-dir>/scripts/promote-app-model.mjs --abort --staging <run>`, which leaves `.radius/` as it was, and report the problems that remain.",
+          "`node <skill-dir>/scripts/validate-bicep.mjs <run>/app.bicep --baseline .radius/app.bicep && node <skill-dir>/scripts/write-app-origin.mjs <run>/app.bicep --stage complete --provider <provider> --keep-source .radius/app.origin.json && node <skill-dir>/scripts/promote-app-model.mjs --staging <run>`"
+        ]
+      };
 
-    expect(skillGuidance).toContain(
-      "Only exit `1` permits a model edit in response to checker output."
-    );
-    expect(exitTwoRow).toContain(
-      "Stop the run and follow [When a step fails](#when-a-step-fails)."
-    );
-    expect(exitTwoRow).not.toContain("--abort");
-    const failureGuidance = skillGuidance.split("### When a step fails")[1];
-    expect(failureGuidance).toMatch(
-      /On checker exit `2` or any transient failure[^\n]*`radius_complete_app_authoring`[^\n]*`requestToken`[^\n]*`outcome: "cancel"`/u
-    );
-    expect(skillGuidance).not.toContain("--managed-final");
-    expect(failureGuidance).toMatch(
-      /For a standalone run only, discard the run with:\n\n```text\n[^\n]*promote-app-model\.mjs" --abort --staging "<staging-dir>"/u
-    );
-    expect(failureGuidance).toMatch(
-      /radius_report_modeling_failure[^\n]*while the token is live, before any cancellation/u
-    );
-    expect(exitTwoRow).toContain(
-      "Report the exact checker failure and state that no application model was written."
-    );
-    expect(exitTwoRow).toContain(
-      "Do not edit the model based on this result, write `app.origin.json`, publish, or claim that the model compiled."
-    );
-    expect(skillGuidance).toContain(
-      "These codes apply only to `validate-bicep.mjs`."
-    );
-    expect(skillGuidance).toContain(
-      "counting reserved validation attempts in that run's `run.json`"
-    );
-    expect(skillGuidance).toContain(
-      "An unavailable check still consumes its reserved attempt."
-    );
-    expect(skillGuidance).toContain(
-      '"<loaded-node>" "<loaded-skill-base>/scripts/validate-bicep.mjs" <staging-dir>/app.bicep'
-    );
-    expect(skillGuidance).not.toContain(
-      '"<loaded-node>" "<loaded-skill-base>/scripts/validate-bicep.mjs" .radius/app.bicep'
-    );
+    for (const skill of MODELING_STAGE_SKILLS) {
+      const skillGuidance = readPackagedGuidance(skill, "SKILL.md");
+      // The checker runs on the staged copy, never on the published model.
+      expect(skillGuidance, skill).toContain(
+        "`node <skill-dir>/scripts/validate-bicep.mjs <run>/app.bicep "
+      );
+      for (const sentence of contracts[skill]) {
+        expect(skillGuidance, skill).toContain(sentence);
+      }
+    }
   });
 
   it("packages the schema-sensitivity credential contract, not a property-name rule", () => {
     assertCurrentArtifact();
-    const readGuidance = (relativePath: string): string =>
-      readFileSync(join(DIST_SKILL, relativePath), "utf8");
-    const secretsGuidance = readGuidance("references/secrets-handling.md");
-    const structureGuidance = readGuidance(
-      "references/bicep-structure-rules.md"
-    );
-    const skillGuidance = readGuidance("SKILL.md");
-    const namingGuidance = readGuidance("references/naming-conventions.md");
-
-    for (const guidance of [
-      secretsGuidance,
-      structureGuidance,
-      skillGuidance
-    ]) {
-      expect(guidance).toContain("`x-radius-sensitive: true`");
-      expect(guidance).toContain("`Radius.Data/mySqlDatabases.password`");
-      expect(guidance).toContain("`Radius.Messaging/rabbitMQ.password`");
-      // The regressed guidance keyed the decision on the property's name, so a
-      // reference property named `password` was assigned the raw secure param.
-      expect(guidance).not.toMatch(/`secretName`[,:]? (?:create|author)/u);
-    }
-    expect(secretsGuidance).toContain(
-      "Decide each credential input from the schema, never from the property's name"
-    );
-    expect(structureGuidance).toContain(
-      "classified by sensitivity rather than by property name"
-    );
-    expect(skillGuidance).toContain(
-      "classified by sensitivity and never by property name"
-    );
-    expect(skillGuidance).toContain(
-      "classified from the schema rather than from the property's name"
-    );
-    expect(secretsGuidance).toContain(
-      "A property named `password` may be either kind, and a reference property may be named `password`, `passwordSecret`, or `secretName`"
-    );
-    expect(secretsGuidance).toContain(
-      "Never assign a `@secure()` parameter to a reference property"
-    );
-    expect(structureGuidance).toContain(
-      "never a `@secure() param` (`Radius.Messaging/rabbitMQ.password`"
-    );
-    expect(skillGuidance).toContain(
-      "no `@secure() param` is assigned to a reference property"
+    const wiringGuidance = readPackagedGuidance(
+      "radius-app-complete",
+      "references/wiring.md"
     );
 
-    const bicepBlocks = filesUnder(DIST_SKILL)
-      .filter((path) => path.endsWith(".md"))
-      .flatMap((path) => [
-        ...readFileSync(path, "utf8").matchAll(
-          /```bicep\r?\n([\s\S]*?)\r?\n```/gu
-        )
-      ])
-      .map((match) => match[1]);
-    const rabbitmqExample = bicepBlocks.find((block) =>
-      block.includes("'Radius.Messaging/rabbitMQ@")
+    expect(wiringGuidance).toContain(
+      "Some types take a `Radius.Security/secrets` resource ID for a credential, such as `password: brokerSecret.id`. The type card's description says so, and names the data key that the Recipe reads, such as `password` for `Radius.Messaging/rabbitMQ`."
     );
-    expect(rabbitmqExample).toBeDefined();
-    expect(rabbitmqExample).toMatch(/password:\s*rabbitmqCredentials\.id\b/u);
-    expect(rabbitmqExample).toContain(
-      "resource rabbitmqCredentials 'Radius.Security/secrets"
+    expect(wiringGuidance).toContain(
+      "Never assign the `@secure()` parameter to the property itself: the Recipe reads the property as a resource ID."
     );
-    expect(rabbitmqExample).not.toMatch(
-      /^\s*password:\s*rabbitmqPassword\s*$/mu
+    expect(
+      readPackagedGuidance("radius-app-model", "references/custom-types.md")
+    ).toContain(
+      "A secret that the app supplies, such as an API key, is an input with `x-radius-sensitive: true`. Stage 3 sets it from a `@secure()` parameter."
     );
-    // `username` is the default the broker is provisioned with, not a value
-    // copied from the application's existing deployment.
-    expect(rabbitmqExample).toMatch(
-      /username:\s*'myadmin'\s*\/\/ default username/u
+    // A cloud database admin login can't be renamed, so a run over an existing
+    // model keeps its username, and every consumer reads that one value.
+    expect(readPackagedGuidance("radius-app-model", "SKILL.md")).toContain(
+      "Edit that copy: keep its names, its usernames, and any later-stage content, and change only what the source shows is wrong or missing."
     );
-    expect(rabbitmqExample).not.toMatch(/username:[^\n]*derived from source/u);
-    // Every consumer must authenticate as the broker's username, so the
-    // example binds consumers to the resource rather than to a second copy.
-    expect(rabbitmqExample).toMatch(
-      /ORDER_QUEUE_USERNAME:\s*\{\s*value:\s*rabbitmq\.properties\.username\b/u
+    expect(readPackagedGuidance("radius-app-complete", "SKILL.md")).toContain(
+      "**Keep a username that the model already sets.** An existing server cannot rename its admin login, so do not change it. Otherwise, use the username that the app's code fixes, or `myadmin` when the code does not fix one. If the username that the code fixes breaks the provider's rule, report the conflict to the user."
     );
-    expect(rabbitmqExample?.match(/'myadmin'/gu)).toHaveLength(1);
-    // A username set by Compose and read from an environment variable is the
-    // case that looked like a requirement; the rule table pins it to myadmin.
-    expect(secretsGuidance).toMatch(
-      /\|\s*`process\.env\.ORDER_QUEUE_USERNAME`, which Compose sets to `username`\s*\|\s*2\s*\|\s*`myadmin`; set `ORDER_QUEUE_USERNAME`\s*\|/u
+    expect(wiringGuidance).toContain(
+      "Put the username in a variable that the resource and each consumer read."
     );
-    // A cloud database admin login can't be renamed, so any run that writes
-    // over an existing model, refresh or regenerate, must keep its username.
-    expect(secretsGuidance).toContain(
-      "This applies to every run that writes over an existing `.radius/app.bicep`, whether the canvas asked for a refresh or the user asked to regenerate."
-    );
-    expect(namingGuidance).toContain(
-      "When an existing `.radius/app.bicep` already sets it on the same resource, keep that value, whether the run is a refresh or a regenerate."
-    );
-    expect(secretsGuidance).toContain(
-      "If the user asks to change it, keep the existing value, tell them the change may require replacing the service, and change it only after they confirm."
-    );
-    expect(secretsGuidance).not.toContain("unless the user asks to change it");
-    // A refresh skips choosing a new username but still traces consumers, so a
-    // fixed literal that differs from the kept value stops the run.
-    expect(secretsGuidance).toContain(
-      "Still trace every consumer: re-bind each one to the kept value"
-    );
-    expect(secretsGuidance).not.toContain("skip the rules below");
-    // Every one-source form the rule allows must pass the checklists, or a
-    // valid model would be rejected.
-    for (const guidance of [secretsGuidance, skillGuidance]) {
-      expect(guidance).toContain(
-        "`<resource>.properties.username`, the generated `CONNECTION_<CONNECTION>_USERNAME`, one shared `var`, or the schema's authored Secret through `secretKeyRef`"
-      );
-    }
-    // The SKILL.md refresh rule and checklist must allow the same confirmed
-    // change as the detailed rule.
-    expect(skillGuidance).toContain(
-      "Keep every provisioned service username the existing model sets, unless the user confirms a change after being told it may require replacing the service."
-    );
-    expect(skillGuidance).toContain(
-      "A model generated over an existing one keeps the username the existing model set, unless the user confirmed a change."
-    );
-    // Neither the generic Secret example nor runtime composition may read as
-    // permission for a second username copy.
-    expect(structureGuidance).toContain(
-      "This example puts a username in a Secret, which applies only when the consuming schema reads the username from that Secret."
-    );
-    expect(secretsGuidance).toContain(
-      "Bind a username the way [One username, one source](#one-username-one-source) requires, never as a separate literal."
-    );
-    expect(secretsGuidance).not.toContain(
-      "Bind nonsecret host, port, database, and username values from verified outputs or literals."
-    );
-    expect(secretsGuidance).toContain(
-      "if the profile sets none either, stop and report that the username source could not be found"
-    );
-    expect(secretsGuidance).toMatch(
-      /\|\s*`amqp\.connect\('amqp:\/\/guest:guest@' \+ host\)`\s*\|\s*3\s*\|\s*stop and report/u
-    );
-    // A fixed literal on one consumer decides the resource's username, and a
-    // conflicting request or second literal stops the run.
-    expect(secretsGuidance).toContain(
-      "Stop and report the conflict when two consumers fix different literals, or when the user asks for a username that differs from a fixed literal."
-    );
-    expect(secretsGuidance).toContain(
-      "If a consumer cannot read that Secret, for example because its username is a fixed literal, stop and report it."
-    );
-    // A shared username var must land in the same place with the same name
-    // on every regeneration.
-    expect(secretsGuidance).toContain(
-      "declare the value once as `var <resourceSymbolicName>Username`"
-    );
-    expect(skillGuidance).toContain(
-      "then `param` declarations, then `var` declarations, then the `Radius.Core/applications` resource"
-    );
-    const azureGuidance = readGuidance(
-      "references/azure-provider-value-rules.md"
-    );
-    expect(namingGuidance).toContain(
-      "(secrets-handling.md#provisioned-service-usernames)"
-    );
-    expect(azureGuidance).toContain(
-      "(secrets-handling.md#provisioned-service-usernames)"
-    );
-    expect(structureGuidance).toContain(
-      "(secrets-handling.md#one-username-one-source)"
-    );
-    expect(secretsGuidance).toContain(
-      "Writing `password: rabbitmqPassword` here deploys a broken application"
-    );
-    expect(secretsGuidance).toContain(
-      "a password is not a lowercase RFC 1123 subdomain"
-    );
-
-    // The MySQL example must keep the opposite, inline form so both
-    // conventions ship side by side.
-    const mysqlExample = bicepBlocks.find((block) =>
-      block.includes("resource mysql 'Radius.Data/mySqlDatabases@")
-    );
-    expect(mysqlExample).toBeDefined();
-    expect(mysqlExample).toMatch(/^\s*password:\s*password\s*$/mu);
   });
 
   it("packages the app-native configuration format contract", () => {
     assertCurrentArtifact();
-    const readGuidance = (relativePath: string): string =>
-      readFileSync(join(DIST_SKILL, relativePath), "utf8");
-    const connectionGuidance = readGuidance(
-      "references/connection-conventions.md"
+    const skillGuidance = readPackagedGuidance(
+      "radius-app-complete",
+      "SKILL.md"
     );
-    const secretsGuidance = readGuidance("references/secrets-handling.md");
-    const skillGuidance = readGuidance("SKILL.md");
-    const guidanceDocs = [connectionGuidance, secretsGuidance, skillGuidance];
 
-    for (const guidance of guidanceDocs) {
-      expect(guidance).toMatch(
-        /read the application code|trace every app-native|traced through checked-in source/iu
-      );
-      expect(guidance).toMatch(
-        /exact (?:format that parser expects|syntax that parser accepts)/iu
-      );
-      expect(guidance).toMatch(
-        /\bsafe(?:,\s+proven)?\s+runtime\s+(?:path|composition)\b/iu
-      );
-    }
-    expect(connectionGuidance).toContain(
-      "do not remap the Recipe `url` to a native setting merely because both are strings or use the same protocol"
-    );
-    expect(connectionGuidance).toContain(
-      "otherwise report the gap and stop before publishing the model"
-    );
-    expect(secretsGuidance).toContain(
-      "including separators, option names, encoding, TLS flags, and whether it expects one aggregate value or discrete fields"
-    );
-    expect(secretsGuidance).toContain(
-      "Bind a Recipe output directly only when it matches that exact format"
+    expect(skillGuidance).toContain(
+      "**The app's parser decides each setting.** Find the code that reads each setting. It decides the name, the format (one URL, or separate host and port; the TLS options), and whether the setting is required. A setting that a compose file or `.env` example sets is a hint, not the format."
     );
     expect(skillGuidance).toContain(
-      "A package name alone, a string type, a credential-like variable name, a shared protocol, or a direct `secretKeyRef` is not proof"
+      "**Leave no required setting out.** An unchanged model is not a result. If the app cannot work with what a Recipe provides, wire everything else, and name the gap in your reply."
     );
-    expect(skillGuidance).toContain("`aggregate-secret-alias`");
-    expect(secretsGuidance).toContain(
-      "As a conservative executable backstop, `validate-bicep.mjs` rejects a Recipe-managed aggregate secret key"
-    );
-    for (const guidance of guidanceDocs) {
-      expect(guidance).not.toContain("StackExchange.Redis");
-    }
     const checker = readFileSync(
       join(DIST_SKILL, "scripts", "validate-bicep.mjs"),
       "utf8"
@@ -1528,66 +1161,12 @@ describe("P0-C built Radius extension artifact", () => {
 
   it("packages the exact-data-key contract for authored reference Secrets", () => {
     assertCurrentArtifact();
-    const readGuidance = (relativePath: string): string =>
-      readFileSync(join(DIST_SKILL, relativePath), "utf8");
-    const secretsGuidance = readGuidance("references/secrets-handling.md");
-    const skillGuidance = readGuidance("SKILL.md");
 
-    expect(secretsGuidance).toContain(
-      "the authored Secret must expose the value under the exact data key the consuming schema names, matching case"
+    expect(
+      readPackagedGuidance("radius-app-complete", "references/wiring.md")
+    ).toContain(
+      "Give that property its own secret resource whose data key is exactly that key, with the value from a `@secure()` parameter, and read it in the container from the same secret and key."
     );
-    expect(secretsGuidance).toContain(
-      "Data keys are case-sensitive. Do not uppercase them by convention"
-    );
-    expect(secretsGuidance).toContain(
-      "do not assume the key matches the property name, the resource name, or the application's environment-variable name"
-    );
-    expect(secretsGuidance).toContain(
-      "Every `secretKeyRef.key` that reads the same authored Secret must use that same exact key"
-    );
-    expect(secretsGuidance).toContain(
-      "Read the required key from the consuming type's schema description"
-    );
-    expect(secretsGuidance).toContain(
-      "Authoring that data key as `PASSWORD` fails even though the Bicep compiles and the resource ID is correct"
-    );
-    expect(secretsGuidance).toContain("`CreateContainerConfigError`");
-    expect(skillGuidance).toContain(
-      "the exact case-sensitive data key the consuming schema names (`password`, not `PASSWORD`)"
-    );
-
-    const bicepBlocks = filesUnder(DIST_SKILL)
-      .filter((path) => path.endsWith(".md"))
-      .flatMap((path) => [
-        ...readFileSync(path, "utf8").matchAll(
-          /```bicep\r?\n([\s\S]*?)\r?\n```/gu
-        )
-      ])
-      .map((match) => match[1]);
-
-    // The authored Secret and every reader of it must agree on the exact
-    // lowercase key the rabbitMQ Recipe hardcodes.
-    const rabbitmqExample = bicepBlocks.find((block) =>
-      block.includes("'Radius.Messaging/rabbitMQ@")
-    );
-    expect(rabbitmqExample).toBeDefined();
-    expect(rabbitmqExample).toMatch(
-      /data:\s*\{\s*password:\s*\{\s*value:\s*rabbitmqPassword\s*\}/u
-    );
-    expect(rabbitmqExample).not.toMatch(/^\s*PASSWORD:/mu);
-
-    const rabbitmqConsumers = bicepBlocks.filter(
-      (block) =>
-        block.includes("secretName: rabbitmqCredentials.name") &&
-        block.includes("secretKeyRef")
-    );
-    // The broker example and the standalone consumer snippet both read this
-    // Secret, so every reader is checked rather than the first one found.
-    expect(rabbitmqConsumers.length).toBeGreaterThanOrEqual(2);
-    for (const consumer of rabbitmqConsumers) {
-      expect(consumer).toMatch(/key:\s*'password'/u);
-      expect(consumer).not.toMatch(/key:\s*'PASSWORD'/u);
-    }
   });
 
   it("packages the staged type-sensitivity contract both credential scripts share", () => {
@@ -1600,7 +1179,6 @@ describe("P0-C built Radius extension artifact", () => {
       join(DIST_SKILL, "scripts", "validate-bicep.mjs"),
       "utf8"
     );
-    const skillGuidance = readFileSync(join(DIST_SKILL, "SKILL.md"), "utf8");
 
     // The two scripts never import each other, so the staged file name is the
     // whole of their contract. A build that packaged one side's name and not
@@ -1610,20 +1188,6 @@ describe("P0-C built Radius extension artifact", () => {
       expect(script).toContain("contractVersion");
     }
     expect(checkerScript).toContain("secure-parameter-target");
-    expect(skillGuidance).toContain("resolved-types.json");
-
-    // The checker verifies where a credential is assigned, not the authored
-    // Secret's data key. Layer 1's data-key rule has no mechanical guard, so
-    // the guidance must not let "the checker enforces this" read as covering
-    // it — that false confidence is the failure mode this stack exists to fix.
-    // The guidance now names two checks, so the caveat has to exclude both.
-    const secretsGuidance = readFileSync(
-      join(DIST_SKILL, "references", "secrets-handling.md"),
-      "utf8"
-    );
-    expect(secretsGuidance).toContain(
-      "the data-key contract below is not verified anywhere"
-    );
   });
 
   it.each([
@@ -1994,13 +1558,17 @@ await resolver.writeStagedBicepConfig(
       expect(result.stdout).toContain("[canvas] installed");
       expect(existsSync(installPath)).toBe(true);
       expectMatchingFile(
-        SOURCE_CODE_REFERENCE,
+        join(SOURCE_SKILLS, "radius-app-model", "SKILL.md"),
+        join(installDir, "skills", "radius-app-model", "SKILL.md")
+      );
+      expectMatchingFile(
+        join(SOURCE_SCRIPTS, "validate-bicep.mjs"),
         join(
           installDir,
           "skills",
-          "radius-app-bicep",
-          "references",
-          "source-code-references.md"
+          "radius-app-model",
+          "scripts",
+          "validate-bicep.mjs"
         )
       );
       expect(existsSync(join(workspaceRoot, ".artifacts", "radius"))).toBe(
@@ -2013,21 +1581,17 @@ await resolver.writeStagedBicepConfig(
 
   it.each([
     {
-      asset: "radius-app-bicep skill",
+      asset: "radius-app-bicep scripts folder",
       missingAsset: ["radius-app-bicep"],
       expectedError: "Could not resolve",
       expectedPath: "app-model-staging.mjs"
     },
     {
-      asset: "source-reference guide",
-      missingAsset: [
-        "radius-app-bicep",
-        "references",
-        "source-code-references.md"
-      ],
+      asset: "radius-app-model checker script",
+      missingAsset: ["radius-app-bicep", "scripts", "validate-bicep.mjs"],
       expectedError:
         "[canvas] install copy failed: Missing required local-install asset:",
-      expectedPath: "source-code-references.md"
+      expectedPath: join("radius-app-model", "scripts", "validate-bicep.mjs")
     }
   ])(
     "fails before installing when the $asset is absent",

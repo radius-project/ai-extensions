@@ -501,6 +501,9 @@ export class FakeMq {
 //   https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-owner-condition.html
 // - GetBucketTagging answers NoSuchTagSet for a bucket without tags.
 //   https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketTagging.html
+// - ListObjectsV2 returns each key whose latest version isn't a delete
+//   marker, and leaves Contents out when there is none.
+//   https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
 // - ListObjectVersions returns every version and delete marker, and leaves
 //   the Versions and DeleteMarkers fields out when there are none.
 //   ListMultipartUploads leaves out Uploads the same way.
@@ -684,6 +687,23 @@ export class FakeS3 {
           );
         bucket.uploads.splice(index, 1);
         return ok();
+      }
+      case "s3api list-objects-v2": {
+        const bucket = this.target(args, "ListObjectsV2");
+        if (!("name" in bucket)) return bucket;
+        const latest = new Map<string, FakeObjectVersion>();
+        for (const version of bucket.versions) latest.set(version.key, version);
+        const keys = [...latest.values()]
+          .filter((item) => !item.deleteMarker)
+          .map((item) => item.key)
+          .sort();
+        return ok({
+          Name: bucket.name,
+          KeyCount: keys.length,
+          ...(keys.length > 0 ?
+            { Contents: keys.map((item) => ({ Key: item, Size: 9 })) }
+          : {})
+        });
       }
       case "s3api list-object-versions": {
         const bucket = this.target(args, "ListObjectVersions");

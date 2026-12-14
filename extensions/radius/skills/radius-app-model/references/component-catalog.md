@@ -1,6 +1,6 @@
 # Component Catalog
 
-Maps common application components to Radius resource types, with detection cues from source code (client libraries across npm / PyPI / NuGet / RubyGems, plus manifest and connection-string hints). Use this to turn the selected deployment profile and its pinned source support into types to emit. Always verify the type against the exact configured extension, resolved schema, and selected Recipe.
+Maps common application components to Radius resource types, with detection cues from source code (client libraries across npm / PyPI / NuGet / RubyGems, plus manifest and connection-string hints). Use this to turn the selected deployment profile and its pinned source support into types to emit. Always verify the type against the exact configured extension and resolved schema.
 
 Match by **wire protocol, not only a library or type name**: MariaDB clients can map to MySQL, Valkey to Redis, and DocumentDB / Cosmos DB's Mongo API to MongoDB only when protocol versions and authentication modes are compatible. A concrete recipe may back an abstract messaging type with Event Hubs, Service Bus, or another managed service; verify that the application client supports the actual endpoint, TLS, and authentication contract.
 
@@ -13,12 +13,12 @@ Match by **wire protocol, not only a library or type name**: MariaDB clients can
 
 ## Compute
 
-| Component                           | Detection cues                                                                                                                                                                                      | Radius type                        |
-|-------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------|
-| Long-running service / worker / job | app entry point; executable service in Dockerfile/compose; actual lifecycle                                                                                                                         | `Radius.Compute/containers`        |
-| Build image from source             | the application's own code with a complete practical Dockerfile/build context                                                                                                                       | `Radius.Compute/containerImages`   |
-| External-client ingress             | explicit request; declared Ingress or Gateway API resource; external DNS or load balancer; follow the route authoring rule in [app.bicep Structure](../SKILL.md#appbicep-structure-mandatory-order) | `Radius.Compute/routes`            |
-| Persistent volume                   | source writes durable data; compose volume; writable path and access mode                                                                                                                           | `Radius.Compute/persistentVolumes` |
+| Component                           | Detection cues                                                                                                                             | Radius type                        |
+|-------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------|------------------------------------|
+| Long-running service / worker / job | app entry point; executable service in Dockerfile/compose; actual lifecycle                                                                | `Radius.Compute/containers`        |
+| Build image from source             | the application's own code with a complete practical Dockerfile/build context                                                              | `Radius.Compute/containerImages`   |
+| External-client ingress             | explicit request; declared Ingress or Gateway API resource; external DNS or load balancer; follow the rule in [Routes](../SKILL.md#routes) | `Radius.Compute/routes`            |
+| Persistent volume                   | source writes durable data; compose volume; writable path and access mode                                                                  | `Radius.Compute/persistentVolumes` |
 
 ## Backing services (Radius type available)
 

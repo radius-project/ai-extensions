@@ -108,6 +108,27 @@ describe("parseAppOrigin", () => {
     ).toMatchObject({ skillVersion: "" });
   });
 
+  it("reads the stage and provider that a stage skill records", () => {
+    expect(
+      parseAppOrigin(
+        JSON.stringify({ ...origin(), stage: "complete", provider: " aws " })
+      )
+    ).toEqual(origin({ stage: "complete", provider: "aws" }));
+  });
+
+  it.each([
+    ["an unknown stage", { stage: "deploy" }, {}],
+    ["a stage that is not a string", { stage: 3 }, {}],
+    ["a blank provider", { stage: "plan", provider: "  " }, { stage: "plan" }]
+  ] as const)(
+    "reads %s as absent without voiding the record",
+    (_name, fields, expected) => {
+      expect(
+        parseAppOrigin(JSON.stringify({ ...origin(), ...fields }))
+      ).toEqual(origin(expected));
+    }
+  );
+
   // Every record written before the field existed lacks it. Those models must
   // still parse, with the Radius version unknown rather than the record void.
   it("reads a record written before radiusVersion existed as an unknown Radius version", () => {
@@ -157,6 +178,22 @@ describe("serializeAppOrigin", () => {
 
   it("round-trips through the parser", () => {
     expect(parseAppOrigin(serializeAppOrigin(origin()))).toEqual(origin());
+  });
+
+  it("keeps the stage and provider of a stage record", () => {
+    const staged = origin({ stage: "plan", provider: "azure" });
+    const text = serializeAppOrigin(staged);
+
+    expect(parseAppOrigin(text)).toEqual(staged);
+    expect(Object.keys(JSON.parse(text))).toEqual([
+      "generatedAt",
+      "sourceCommit",
+      "skillVersion",
+      "radiusVersion",
+      "appBicepHash",
+      "stage",
+      "provider"
+    ]);
   });
 });
 

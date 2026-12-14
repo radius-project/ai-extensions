@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import {
   summarizeDeployStatus,
   describeDeployStarted,
+  deployPreparationPrompt,
   DEPLOY_LOG_TAIL_DEFAULT,
   DEPLOY_LOG_TAIL_MAX
 } from "./deploy-tools.js";
@@ -155,5 +156,45 @@ describe("describeDeployStarted", () => {
     });
     expect(out).toContain("automatic repair attempt 5 of 5");
     expect(out).toMatch(/last one/);
+  });
+});
+
+describe("deployPreparationPrompt", () => {
+  const target = {
+    repo: "acme/widgets",
+    branch: "feature",
+    environment: "dev",
+    provider: "azure",
+    appFile: ".radius/app.bicep"
+  };
+
+  it("runs only the missing stages and leaves the commit, push, and deploy to the user", () => {
+    const { prompt, displayPrompt } = deployPreparationPrompt(
+      { target, stages: ["plan", "complete"] },
+      "/opt/node/bin/node"
+    );
+    expect(prompt).toBe(
+      [
+        "The user clicked Deploy in the Radius canvas for branch `feature` of acme/widgets and environment `dev`. The application model needs radius-app-plan, then radius-app-complete before it can deploy, and nothing was deployed. Do these steps once:",
+        "",
+        "1. In this session's workspace, run `git branch --show-current`. If it does not print `feature`, tell the user that the workspace is on another branch, and stop.",
+        '2. Run these skills on `.radius/app.bicep` in order, each with `--provider azure`: radius-app-plan, then radius-app-complete. Before each one, read `.radius/app.origin.json`, and skip the skill when the record already has its `stage`, or `"complete"`, with `"provider": "azure"`. Run each skill script with "/opt/node/bin/node" in place of `node`; quote it, and in PowerShell start the command with `&`. Never install Node.js. If a stage fails or stops, tell the user which stage stopped and why, and stop.',
+        "3. Tell the user that the prepared model is in `.radius/` in the workspace and that nothing was deployed. Ask them to commit and push `.radius/`, and then click Deploy again. Do not commit, push, or call radius_deploy."
+      ].join("\n")
+    );
+    expect(displayPrompt).toBe(
+      "Preparing the Radius model on branch `feature` for environment `dev`."
+    );
+  });
+
+  it("tells the agent to stop rather than install Node.js when none was found", () => {
+    expect(
+      deployPreparationPrompt(
+        { target: { ...target, provider: "aws" }, stages: ["complete"] },
+        null
+      ).prompt
+    ).toContain(
+      "Radius could not find a Node.js runtime for the skill scripts. Stop and ask the user how to run Node.js; never install it."
+    );
   });
 });

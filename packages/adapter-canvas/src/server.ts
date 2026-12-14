@@ -231,6 +231,8 @@ import { createEnvironmentsRoutes } from "./server/routes/environments.js";
 import type { EnvironmentsDependencies } from "./server/routes/environments-types.js";
 import { createDeployRequestService } from "./server/services/deploy-request.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
+import { radiusModelingNodeCommand } from "./skill.js";
+import { deployPreparationPrompt } from "./deploy-tools.js";
 import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
 import {
@@ -796,7 +798,7 @@ async function ensureWorkflowsCurrent(
 
 // no access to the SDK `session`, so when a graph/generate route finds no
 // app.bicep it delegates through this hook, which injects a user turn asking the
-// agent to run the radius-app-bicep skill. This is what makes branch/repo
+// agent to run the radius-app-model skill. This is what makes branch/repo
 // selection (not just canvas open) trigger generation automatically.
 let appBicepHandoff: AppBicepHandoff | null = null;
 export function setAppBicepHandoff(fn: AppBicepHandoff | null): void {
@@ -2514,15 +2516,21 @@ export function createProductionCanvasServerRuntime(
     )
   );
 
+  const readDeployModelFromRepository = createDeploymentRepository({
+    execute: cliExecPort,
+    redactDiagnostic: redactGhCredentials
+  }).readFileResult;
   const readDeployModelForSelection = createDeployModelSource({
     readWorkspace: async (state, repo, branch, path) =>
       accessForSelection({ state }, repo, branch).useWorkspace ?
         readWorkspaceFile(state.workspacePath, path)
       : null,
-    readRepository: createDeploymentRepository({
-      execute: cliExecPort,
-      redactDiagnostic: redactGhCredentials
-    }).readFileResult,
+    readRepository: readDeployModelFromRepository,
+    redactDiagnostic: redactGhCredentials
+  });
+  const readDeployModelOnGitHub = createDeployModelSource({
+    readWorkspace: async () => null,
+    readRepository: readDeployModelFromRepository,
     redactDiagnostic: redactGhCredentials
   });
   const deployRequestService = createDeployRequestService({
@@ -2541,6 +2549,7 @@ export function createProductionCanvasServerRuntime(
       errorMessage
     }),
     readModelForSelection: readDeployModelForSelection,
+    readModelOnGitHub: readDeployModelOnGitHub,
     readInstanceEntry: (instanceId) => {
       const entry = canvasServer.instances.get(instanceId);
       if (entry) deploymentViews.refresh(instanceId, entry.state);
@@ -2550,7 +2559,12 @@ export function createProductionCanvasServerRuntime(
     readDeploymentDefaults: deploymentViews.defaults,
     reportError: (error) =>
       console.error(redactGhCredentials(errorMessage(error))),
-    errorMessage
+    errorMessage,
+    queuePreparation: (preparation) =>
+      invokeSessionPrompt(
+        sessionPromptHandler,
+        deployPreparationPrompt(preparation, radiusModelingNodeCommand())
+      )
   });
 
   const abandonment = createDeploymentAbandonmentService({

@@ -23,6 +23,7 @@ import {
   cloudE2ELeaseCommitMessage,
   ENVIRONMENT_NAME_PREFIX,
   FIXTURE_AWS_BASELINES_BRANCH,
+  FIXTURE_AWS_RECIPES_BASELINES_BRANCH,
   WORKFLOW_FALLBACK_BRANCH_PREFIX
 } from "./fixture-repository.js";
 
@@ -207,7 +208,7 @@ export async function cloneFixtureAtBaseline(
     throw new Error(
       `The pinned baseline ${baselineSha} isn't in ${repository}. ` +
         `Push it to the branch that keeps it (${fixture.defaultBranch} for the Azure baseline, ` +
-        `${FIXTURE_AWS_BASELINES_BRANCH} for the AWS one) before running. Nothing was changed.`
+        `${FIXTURE_AWS_BASELINES_BRANCH} for the AWS one, ${FIXTURE_AWS_RECIPES_BASELINES_BRANCH} for the AWS recipes one) before running. Nothing was changed.`
     );
   // Pin the clone to the reviewed baseline rather than trusting the branch
   // head, so a run that starts against a repository someone left dirty fails

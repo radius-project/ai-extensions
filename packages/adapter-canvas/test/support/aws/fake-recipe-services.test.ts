@@ -362,6 +362,37 @@ describe("FakeS3", () => {
     ).toContain("(403)");
   });
 
+  it("lists each key whose latest version isn't a delete marker", () => {
+    const fake = aws();
+    expect(json(s3(fake, "list-objects-v2").stdout)).toEqual({
+      Name: BUCKET,
+      KeyCount: 2,
+      Contents: [
+        { Key: "object-0", Size: 9 },
+        { Key: "object-1", Size: 9 }
+      ]
+    });
+    s3(
+      fake,
+      "delete-objects",
+      "--delete",
+      JSON.stringify({ Objects: [{ Key: "object-0" }, { Key: "object-1" }] })
+    );
+    expect(json(s3(fake, "list-objects-v2").stdout)).toEqual({
+      Name: BUCKET,
+      KeyCount: 0
+    });
+    fake.s3.putObject(BUCKET, "object-1");
+    expect(
+      json(s3(fake, "list-objects-v2").stdout).Contents.map(
+        (item: { Key: string }) => item.Key
+      )
+    ).toEqual(["object-1"]);
+    expect(
+      fake.run(["s3api", "list-objects-v2", "--bucket", "missing"]).stderr
+    ).toContain("(NoSuchBucket)");
+  });
+
   it("answers NoSuchTagSet for a bucket without tags, and NoSuchBucket for none", () => {
     const fake = aws();
     expect(json(s3(fake, "get-bucket-tagging").stdout).TagSet).toEqual(TAGS);

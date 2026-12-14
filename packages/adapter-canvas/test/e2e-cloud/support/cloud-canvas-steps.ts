@@ -7,8 +7,10 @@
 // Every workflow a click dispatches is recorded in a WorkflowRunLedger, so
 // teardown can wait for it, or leave the fixture alone when it couldn't find
 // the run.
-import { expect } from "@playwright/test";
+import { expect, type Request } from "@playwright/test";
+import { FORCED_DELETE_RESULT_PATH } from "../../../src/browser/force-delete.js";
 import { expectSuccess, type CloudCommandPort } from "./cloud-command-port.js";
+import { canvasPageUrl } from "./copilot-app-cdp.js";
 import { pageOf, type CanvasTarget } from "./copilot-app-ui.js";
 import {
   awaitRequestOrRefusal,
@@ -37,9 +39,11 @@ import {
   readDeployStatusSnapshot,
   readOptionalDispatchedWorkflowRunId,
   readWorkflowRunStatus,
+  refuseForcedDelete,
   repositoryListingPath,
-  requireDeploymentDeleted,
+  requireDeploymentDeletion,
   requireWorkflowRunId,
+  type DeploymentDeletion,
   type DeployStatusSnapshot
 } from "./deploy-journey.js";
 import {
@@ -444,8 +448,10 @@ export async function waitForDeploymentListed(
 
 /**
  * Deletes one deployment from the Deployments page, through every
- * confirmation, and waits until the listing settles on its deletion. The
- * canvas must already be on the Deployments page.
+ * confirmation, and waits until the listing settles: on the deletion, or with
+ * `expect: "failed"`, on a `delete-failed` row. The canvas must already be on
+ * the Deployments page. A delete the canvas offers to force, or forces, fails
+ * the step; the journey never forces one. Answers the delete's workflow run.
  */
 export async function deleteDeploymentThroughCanvas(
   page: CanvasTarget,
@@ -457,71 +463,155 @@ export async function deleteDeploymentThroughCanvas(
     readonly runs: WorkflowRunLedger;
     readonly buttonTimeoutMs: number;
     readonly timeoutMs: number;
+    readonly expect?: "deleted" | "failed";
+  }
+): Promise<{ readonly runId: string; readonly deletion: DeploymentDeletion }> {
+  const { application, environment, repository, runs } = input;
+  const browser = pageOf(page);
+  let forcedResultReads = 0;
+  const countForcedResultReads = (request: Request) => {
+    if (new URL(request.url()).pathname === FORCED_DELETE_RESULT_PATH)
+      forcedResultReads += 1;
+  };
+  browser.on("request", countForcedResultReads);
+  try {
+    const deleteButton = page.locator(
+      `.js-del-dep[data-app="${application}"][data-env="${environment}"]`
+    );
+    await expect(deleteButton).toBeVisible({ timeout: input.buttonTimeoutMs });
+    await deleteButton.click();
+    // On a `delete-failed` row the canvas asks the server first, and offers
+    // to force only when it can prove a stuck resource.
+    const confirm = page.getByRole("button", {
+      name: "I want to delete this deployment"
+    });
+    const force = page.getByRole("button", {
+      name: "Force delete",
+      exact: true
+    });
+    await expect(confirm.or(force)).toBeVisible({
+      timeout: input.buttonTimeoutMs
+    });
+    refuseForcedDelete(
+      {
+        forcePromptShown: await force.isVisible(),
+        requestBodies: [],
+        forcedResultReads
+      },
+      application,
+      environment
+    );
+    await confirm.click();
+    await page
+      .getByRole("button", { name: /have read and understand/i })
+      .click();
+    await page
+      .locator("#del-confirm-input")
+      .fill(`${application}/${environment}`);
+    const runsBefore = await listWorkflowRunIds(
+      input.commands,
+      repository,
+      DELETE_DEPLOYMENT_WORKFLOW
+    );
+
+    const deleteResponse = browser.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/delete-deployment" &&
+        response.request().method() === "POST"
+    );
+    const dispatch = beginTrackedDispatch(runs);
+    await page.locator("#del-confirm-btn").click();
+    const response = await deleteResponse;
+    const payload = (await response.json()) as unknown;
+    expect(response.ok()).toBe(true);
+    const runId = await dispatch.track(
+      async () =>
+        readOptionalDispatchedWorkflowRunId(payload, repository) ??
+        (await discoverNewWorkflowRunId(
+          input.commands,
+          repository,
+          DELETE_DEPLOYMENT_WORKFLOW,
+          runsBefore
+        ))
+    );
+    refuseForcedDelete(
+      {
+        forcePromptShown: false,
+        requestBodies: [response.request().postDataJSON() as unknown],
+        forcedResultReads
+      },
+      application,
+      environment
+    );
+
+    // A `delete-failed` row never disappears, so the wait settles on it
+    // instead of running out the clock, and the failure names the run.
+    const deletion = await waitForDeploymentDeletion(
+      {
+        // The browser cancels its request at the limit; the Node side bounds
+        // the evaluate itself, in case the page stops answering.
+        readListing: (fresh, timeoutMs) =>
+          withReadTimeout(
+            () =>
+              readCanvasJson(
+                page,
+                repositoryListingPath(
+                  "/api/list-deployments",
+                  repository,
+                  fresh
+                ),
+                timeoutMs
+              ),
+            timeoutMs,
+            "the deployment listing"
+          ),
+        now: () => Date.now(),
+        sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+      },
+      // A retry starts on the earlier delete's failed row.
+      { application, environment, timeoutMs: input.timeoutMs, runId }
+    );
+    requireDeploymentDeletion(
+      deletion,
+      input.expect ?? "deleted",
+      application,
+      environment
+    );
+    refuseForcedDelete(
+      { forcePromptShown: false, requestBodies: [], forcedResultReads },
+      application,
+      environment
+    );
+    return { runId, deletion };
+  } finally {
+    browser.off("request", countForcedResultReads);
+  }
+}
+
+/**
+ * Opens the deployed application's page and waits until it offers Retry
+ * Delete, which it does only for a deployment whose last delete failed.
+ */
+export async function expectRetryDeleteOffered(
+  page: CanvasTarget,
+  input: {
+    readonly application: string;
+    readonly environment: string;
+    readonly timeoutMs: number;
   }
 ): Promise<void> {
-  const { application, environment, repository, runs } = input;
-  const deleteButton = page.locator(
-    `.js-del-dep[data-app="${application}"][data-env="${environment}"]`
+  await page.goto(
+    canvasPageUrl(page.url(), "deployed", {
+      environment: input.environment,
+      application: input.application
+    }),
+    { waitUntil: "domcontentloaded" }
   );
-  await expect(deleteButton).toBeVisible({ timeout: input.buttonTimeoutMs });
-  await deleteButton.click();
-  await page
-    .getByRole("button", { name: "I want to delete this deployment" })
-    .click();
-  await page.getByRole("button", { name: /have read and understand/i }).click();
-  await page
-    .locator("#del-confirm-input")
-    .fill(`${application}/${environment}`);
-  const runsBefore = await listWorkflowRunIds(
-    input.commands,
-    repository,
-    DELETE_DEPLOYMENT_WORKFLOW
-  );
-
-  const deleteResponse = pageOf(page).waitForResponse(
-    (response) =>
-      new URL(response.url()).pathname === "/api/delete-deployment" &&
-      response.request().method() === "POST"
-  );
-  const dispatch = beginTrackedDispatch(runs);
-  await page.locator("#del-confirm-btn").click();
-  const response = await deleteResponse;
-  const payload = (await response.json()) as unknown;
-  expect(response.ok()).toBe(true);
-  await dispatch.track(
-    async () =>
-      readOptionalDispatchedWorkflowRunId(payload, repository) ??
-      (await discoverNewWorkflowRunId(
-        input.commands,
-        repository,
-        DELETE_DEPLOYMENT_WORKFLOW,
-        runsBefore
-      ))
-  );
-
-  // A `delete-failed` row never disappears, so the wait settles on it
-  // instead of running out the clock, and the failure names the run.
-  const deletion = await waitForDeploymentDeletion(
-    {
-      // The browser cancels its request at the limit; the Node side bounds
-      // the evaluate itself, in case the page stops answering.
-      readListing: (fresh, timeoutMs) =>
-        withReadTimeout(
-          () =>
-            readCanvasJson(
-              page,
-              repositoryListingPath("/api/list-deployments", repository, fresh),
-              timeoutMs
-            ),
-          timeoutMs,
-          "the deployment listing"
-        ),
-      now: () => Date.now(),
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-    },
-    { application, environment, timeoutMs: input.timeoutMs }
-  );
-  requireDeploymentDeleted(deletion, application, environment);
+  const button = page.locator("#deployed-delete-btn");
+  await expect(button).toHaveText("Retry Delete", {
+    timeout: input.timeoutMs
+  });
+  await expect(button).toBeEnabled();
 }
 
 /**

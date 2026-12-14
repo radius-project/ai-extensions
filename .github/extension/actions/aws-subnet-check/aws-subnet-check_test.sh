@@ -115,7 +115,9 @@ chmod +x "${TEST_ROOT}/bin/aws"
 run() {
     local status=0
     : >"${CALLS}"
+    : >"${TEST_ROOT}/github-output"
     env -i PATH="${TEST_ROOT}/bin:${PATH}" TEST_CALLS="${CALLS}" \
+        GITHUB_OUTPUT="${TEST_ROOT}/github-output" \
         TEST_FIXTURE="${TEST_ROOT}/fixture.json" SCENARIO="$1" \
         AWS_REGION=us-west-2 AWS_EKS_CLUSTER_NAME=radius-cluster \
         RADIUS_SUBNET_IDS="$2" REQUIRE_CLUSTER="${REQUIRE_CLUSTER:-false}" \
@@ -123,10 +125,17 @@ run() {
     echo "${status}"
 }
 
+# checked_output prints the checked= lines the script wrote.
+checked_output() {
+    grep '^checked=' "${TEST_ROOT}/github-output" | tr '\n' ' '
+}
+
 expect_pass() {
     local status
     status="$(run ok "$1")"
     [[ "${status}" == 0 ]] || fail "expected $1 to pass, got ${status}"
+    [[ "$(checked_output)" == "checked=true " ]] ||
+        fail "expected checked=true for $1, got '$(checked_output)'"
     grep -q "^Subnets .* are in vpc-1, one in each of $2.$" "${OUTPUT}" ||
         fail "missing success line for $1"
     if grep -q '^::' "${OUTPUT}"; then
@@ -211,6 +220,9 @@ status="$(run cluster-denied subnet-0a1,subnet-0b1)"
 grep -q "^::notice::Subnets were not checked because EKS cluster \
 'radius-cluster' could not be read. Verify EKS Access reports why.$" \
     "${OUTPUT}" || fail "unreadable cluster notice"
+# Verify rechecks the subnets after Verify EKS Access when this is false.
+[[ "$(checked_output)" == "checked=false " ]] ||
+    fail "expected checked=false for an unreadable cluster, got '$(checked_output)'"
 if grep -qiE 'denied|authorized' "${OUTPUT}"; then
     fail "the AWS error leaked into the log"
 fi
@@ -225,6 +237,8 @@ status="$(REQUIRE_CLUSTER=true run cluster-denied subnet-0a1,subnet-0b1)"
 grep -q "^::error title=AWS request failed::\[AWS_API_ERROR\] \
 eks:DescribeCluster for 'radius-cluster' failed: " "${OUTPUT}" ||
     fail "required check error message"
+[[ -z "$(checked_output)" ]] ||
+    fail "a failed required check wrote '$(checked_output)'"
 if grep -q ' ec2 ' "${CALLS}"; then
     fail "subnets were read without the cluster's VPC"
 fi

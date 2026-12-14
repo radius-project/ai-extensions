@@ -11,16 +11,29 @@
 //     policy simulator allows the deploy role in the main region only.
 //  3. Create the second environment, on the second cluster. The simulator
 //     now allows both regions.
-//  4. Deploy the baseline app to the main environment. Its client container
+//  4. Deploy the fixture's app to the main environment. Its client container
 //     is ready only after a TLS query to the first RDS database succeeded,
 //     and its app role and Pod Identity association are in place. A second
 //     database, created after the client, delays the deploy's last
-//     Kubernetes write past the EKS token's lifetime.
+//     Kubernetes write past the EKS token's lifetime. With the recipe stage,
+//     every other aws-eks recipe service is there too, one of each: two
+//     more RDS databases, DocumentDB, ElastiCache, OpenSearch, Amazon MQ, and
+//     S3. Their container's app role grants the bucket, the domain, and the
+//     Bedrock model, and the SQL Server and RabbitMQ recipes' Pods succeeded.
 //  5. The connection check: a probe on the default nodes reaches each
-//     database, and the same probe on the isolated node times out.
-//  6. Delete the app. Both RDS instances and their groups are gone, and
-//     exactly one final snapshot of each, with the app's tags, is left, which
-//     the stage deletes.
+//     database, and the same probe on the isolated node times out. With the
+//     recipe stage, it reaches every service, and makes real S3, OpenSearch,
+//     and Bedrock calls as the services' container's app role.
+//  6. Delete the app. Every RDS instance and its groups are gone, and exactly
+//     one final snapshot of each, with the app's tags, is left, which the
+//     stage deletes. With the recipe stage, every other service is gone, and
+//     so is DocumentDB's one tagged final snapshot, once the stage deletes
+//     it. In the S3 case, two stages replace this one:
+//     6a. Delete the app while the bucket has the connection check's object.
+//         Radius fails after about 41 minutes of retries and keeps the bucket
+//         and the object, and the canvas offers Retry Delete. The stage then
+//         empties the bucket.
+//     6b. Retry the delete, as an ordinary delete, with stage 6's checks.
 //  7. Delete the second environment, which was never deployed to. Its access
 //     is gone, the main environment still verifies, and the simulator denies
 //     the second region.
@@ -30,6 +43,12 @@
 //     Secret more than 17 minutes after its first token, past the token's 15
 //     minutes and the API server's 2-minute token review cache. Checked last,
 //     so a run that can't prove it still cleans up after itself.
+//
+// The journey profile (support/aws-journey-profile.ts) picks the baseline,
+// the recipe stage, or the recipe stage with the S3 case. The S3 case runs
+// only when dispatched by hand. The run never forces a delete: when stage 6a
+// or 6b fails, the later stages skip and the Cloud E2E cleanup workflow
+// removes what is left.
 //
 // The design's failed deploy is out until #1301: Radius can't delete an app
 // whose recipe failed once its control plane is restored, so the failed app
@@ -63,6 +82,11 @@ import {
   recipeSecretSelector,
   type AwsCleanupCluster
 } from "./support/aws-cloud-cleanup.js";
+import {
+  checkBucketKept,
+  emptyRecipeBucket,
+  judgeBlockedDeleteRun
+} from "./support/aws-bucket-case.js";
 import { createAwsCleanupPorts } from "./support/aws-cloud-cleanup-main.js";
 import {
   createKubectlCleanupKubernetes,
@@ -74,9 +98,11 @@ import {
   AWS_REQUIRED_LIFECYCLE_WORKFLOWS,
   readAwsEnvironment,
   readRecipeDatabases,
+  readRecipeDocDbCluster,
   resolveAwsJourneyConfig,
   type AwsJourneyConfig,
-  type RecipeDatabase
+  type RecipeDatabase,
+  type RecipeDocDbCluster
 } from "./support/aws-environment-journey.js";
 import {
   checkAwsFootprint,
@@ -85,17 +111,51 @@ import {
 import { createKubectlJourneyKubernetes } from "./support/aws-journey-ports.js";
 import type { AwsJourneyPorts } from "./support/aws-journey-support.js";
 import { readAwsRunVersions } from "./support/aws-node-groups.js";
-import { checkAwsPodIdentity } from "./support/aws-pod-identity.js";
+import {
+  resolveAwsJourneyProfile,
+  type AwsJourneyProfile
+} from "./support/aws-journey-profile.js";
+import {
+  checkAwsPodIdentity,
+  readAppRolePolicy
+} from "./support/aws-pod-identity.js";
 import { checkDeployRoleRegionScope } from "./support/aws-policy-simulator-check.js";
-import { runConnectionCheck } from "./support/aws-connection-probe.js";
+import {
+  readConnectionTargets,
+  type ConnectionTargets
+} from "./support/aws-connection-endpoints.js";
+import {
+  AWS_APP_ROLE_PROBE_IMAGE,
+  probeObjectKey,
+  runConnectionCheck
+} from "./support/aws-connection-probe.js";
+import { readServiceFootprint } from "./support/aws-recipe-services.js";
+import {
+  awsJourneyExpectations,
+  judgeAppSecrets,
+  judgeConnectionsPolicy,
+  judgeServiceFootprint,
+  MONGO_RESOURCE,
+  MYSQL_CLIENT,
+  RECIPE_PODS,
+  selectDeployment,
+  SERVICES_CLIENT,
+  SERVICES_CLIENT_CONTAINER,
+  serviceFootprintLeft,
+  waitForRecipePods
+} from "./support/aws-recipe-stage.js";
 import {
   APP_TAG_KEYS,
+  checkAndDeleteDocDbFinalSnapshot,
   checkAndDeleteFinalSnapshot
 } from "./support/aws-snapshot-check.js";
 import {
-  AWS_APP_DELETE_TIMEOUT_MS,
-  AWS_STAGE_TIMEOUTS_MS,
-  AWS_TEARDOWN_RUN_WAIT_MS
+  AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
+  AWS_RECIPE_POD_WAIT_MS,
+  AWS_S3_CASE_TIMEOUTS_MS,
+  AWS_TEARDOWN_RUN_WAIT_MS,
+  awsAppDeleteTimeoutMs,
+  awsStageTimeouts
 } from "./support/aws-timeout-budget.js";
 import {
   measureTokenRefreshGap,
@@ -117,6 +177,7 @@ import {
   deleteEnvironmentThroughCanvas,
   deployThroughCanvas,
   discoverNewWorkflowRunId,
+  expectRetryDeleteOffered,
   listWorkflowRunIds,
   readCanvasJson,
   runGhJson,
@@ -166,11 +227,12 @@ import {
   describeUnprovisionedFixtureRepository,
   FIXTURE_APPLICATION_NAME,
   FIXTURE_AWS_LATE_WRITE_SECRET,
-  FIXTURE_AWS_SECRET_NAMES,
   FIXTURE_KUBERNETES_NAMESPACE,
   FIXTURE_RADIUS_ENVIRONMENT_NAMESPACE,
   isContinuousIntegration,
-  isFixtureRepositoryProvisioned
+  isFixtureRepositoryProvisioned,
+  otherFixtureBaselines,
+  selectAwsBaselineSha
 } from "./support/fixture-repository.js";
 import {
   mintGitHubAppToken,
@@ -194,13 +256,6 @@ const PROFILE_NAMES = ["cloud-e2e-aws-main", "cloud-e2e-aws-second"] as const;
 // read-only root. Pinned by digest.
 const PROBE_IMAGE =
   "public.ecr.aws/docker/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f";
-// The fixture's resources: the two databases, in the order they're created,
-// and the client of the first.
-const DATABASES = [
-  { type: "Radius.Data/mySqlDatabases", name: "cloud-e2e-mysql" },
-  { type: "Radius.Data/mySqlDatabases", name: "cloud-e2e-mysql-late" }
-] as const;
-const CLIENT_CONTAINER = "mysql-client";
 const VERIFY_WORKFLOW = "radius-verify-credentials.yml";
 const BUTTON_TIMEOUT_MS = 5 * 60 * 1000;
 const POSTCONDITION_TIMEOUT_MS = 2 * 60 * 1000;
@@ -217,7 +272,9 @@ const githubAppTokenConfig = readPlaywrightGitHubAppTokenConfig();
 
 let awsConfig: AwsJourneyConfig | null = null;
 let awsFailure: string | undefined;
+let profile: AwsJourneyProfile = "baseline";
 try {
+  profile = resolveAwsJourneyProfile(process.env);
   awsConfig = resolveAwsJourneyConfig(
     process.env,
     cloudRun.fixture.repository,
@@ -228,6 +285,9 @@ try {
 } catch (error) {
   awsFailure = describeError(error);
 }
+
+const timeouts = awsStageTimeouts(profile);
+const expected = awsJourneyExpectations(profile);
 
 const gate = evaluateCloudJourneyGate(
   {
@@ -297,6 +357,10 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   const runs = createWorkflowRunLedger();
   const live = new Map<string, AwsLiveEnvironment>();
   let databases: RecipeDatabase[] = [];
+  // The recipe stage's: what services-client is connected to, and the
+  // MongoDB recipe's DocumentDB cluster.
+  let targets: ConnectionTargets | undefined;
+  let docdbCluster: RecipeDocDbCluster | undefined;
   let tokenGap: TokenRefreshGap | string | undefined;
   let leftoversVerified = false;
 
@@ -646,15 +710,30 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     return application;
   }
 
-  // The Secrets the app's `Radius.Security/secrets` resources render, as
-  // `namespace/name`, read as the cleanup reads them: in every namespace.
-  async function readAppSecrets(cluster: AwsCleanupCluster) {
+  // The Secrets the app's `Radius.Security/secrets` resources render, and
+  // the managed ones Radius makes for recipe secrets, read as the cleanup
+  // reads them: in every namespace.
+  async function readSecretList(cluster: AwsCleanupCluster) {
     return readRecipeSecrets(
       await kubernetes.listSecrets(
         cluster,
         recipeSecretSelector(FIXTURE_APPLICATION_NAME)
       )
-    ).map(recipeSecretLabel);
+    );
+  }
+
+  // The same, as `namespace/name`.
+  async function readAppSecrets(cluster: AwsCleanupCluster) {
+    return (await readSecretList(cluster)).map(recipeSecretLabel);
+  }
+
+  // The main region's recipe scope: its clusters' VPCs and security groups.
+  async function mainScope() {
+    const { config } = requireRun();
+    const [scope] = (await rdsScopes(config.cleanup, awsPorts)).filter(
+      (item) => item.region === config.cleanup.clusters[0].region
+    );
+    return scope;
   }
 
   async function readWorkloads(cluster: AwsCleanupCluster) {
@@ -671,6 +750,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test.beforeAll(async () => {
     if (!gate.enabled) throw new Error(gate.reason);
     if (!awsConfig) throw new Error(awsFailure);
+    // The recipe stage refuses to start until its baseline is pinned.
+    const baselineSha = selectAwsBaselineSha(cloudRun.fixture, profile);
     if (!githubPackagesToken)
       throw new Error("GH_PACKAGES_TOKEN is required for the AWS journey.");
     if (!githubPackagesUser)
@@ -691,8 +772,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       testRoleArn: awsConfig.testRoleArn,
       clusters: awsConfig.cleanup.clusters,
       repository: cloudRun.fixture.repository,
-      baselineSha: cloudRun.fixture.awsBaselineSha,
-      otherBaselineShas: [cloudRun.fixture.baselineSha],
+      baselineSha,
+      otherBaselineShas: otherFixtureBaselines(cloudRun.fixture, baselineSha),
       githubRunId: process.env.GITHUB_RUN_ID
     });
     // CanvasHarness loads the server directly rather than the extension's
@@ -766,7 +847,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
 
   // eslint-disable-next-line no-empty-pattern -- Playwright reads fixtures from the pattern
   test("preflight finds the account, clusters, and deploy role as expected, then starts the nodes", async ({}, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.preflight);
+    testInfo.setTimeout(timeouts.preflight);
     const { cloud, config } = requireRun();
     await cloud.prepareCleanSlate();
     await cloud.startNodeGroups();
@@ -787,11 +868,11 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test("creates the main environment, which reuses the deploy role and is allowed only its region", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.createMainEnvironment);
+    testInfo.setTimeout(timeouts.createMainEnvironment);
     await createEnvironment(
       cloudCanvas,
       0,
-      AWS_STAGE_TIMEOUTS_MS.createMainEnvironment - 3 * MINUTE_MS
+      timeouts.createMainEnvironment - 3 * MINUTE_MS
     );
     await expectFootprint();
     await expectRegionScope(testInfo);
@@ -800,11 +881,11 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test("creates the second environment on the second cluster, and the deploy role is allowed both regions", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment);
+    testInfo.setTimeout(timeouts.createSecondEnvironment);
     await createEnvironment(
       cloudCanvas,
       1,
-      AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment - 3 * MINUTE_MS
+      timeouts.createSecondEnvironment - 3 * MINUTE_MS
     );
     await expectFootprint();
     await expectRegionScope(testInfo);
@@ -813,7 +894,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test("deploys the app to the main environment, where its client reaches RDS and has its Pod Identity role", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.deploy);
+    testInfo.setTimeout(timeouts.deploy);
     const { cloud, config } = requireRun();
     const environment = cloud.environmentNames[0];
     const main = config.cleanup.clusters[0];
@@ -834,7 +915,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           runs,
           stageRunIds,
           observer,
-          timeoutMs: AWS_STAGE_TIMEOUTS_MS.deploy - 8 * MINUTE_MS
+          timeoutMs: timeouts.deploy - 8 * MINUTE_MS
         });
         // Measured before any assertion, and judged in the last stage. The
         // write's time is the API server's, read before the app delete
@@ -883,14 +964,12 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           timeoutMs: 2 * MINUTE_MS
         });
 
-        const [scope] = (await rdsScopes(config.cleanup, awsPorts)).filter(
-          (item) => item.region === main.region
-        );
+        const scope = await mainScope();
         databases = await readRecipeDatabases(
           awsPorts,
           scope,
           environment,
-          DATABASES.map((item) => item.name)
+          expected.databases.map((item) => item.name)
         );
         await testInfo.attach("rds-instances.json", {
           body: JSON.stringify(
@@ -932,22 +1011,26 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
 
         // The delete stage proves these go, so first prove the read finds
         // them: the recipe's own labels select them, not Radius's.
-        expect(await readAppSecrets(main)).toEqual(
-          FIXTURE_AWS_SECRET_NAMES.map(
-            (name) => `${FIXTURE_KUBERNETES_NAMESPACE}/${name}`
-          )
-        );
+        const secrets = judgeAppSecrets(await readSecretList(main), {
+          namespace: FIXTURE_KUBERNETES_NAMESPACE,
+          known: expected.secrets,
+          managedSecretOwners: expected.managedSecretOwners
+        });
+        expect(
+          secrets,
+          describeProblems("The app's Secrets are wrong:", secrets)
+        ).toEqual([]);
 
+        const appIdentity = {
+          accountId: cloud.accountId,
+          repositoryId: cloud.repositoryId,
+          environment,
+          cluster: main,
+          namespace: FIXTURE_KUBERNETES_NAMESPACE
+        };
         const identity = await checkAwsPodIdentity(
           awsPorts,
-          {
-            accountId: cloud.accountId,
-            repositoryId: cloud.repositoryId,
-            environment,
-            cluster: main,
-            namespace: FIXTURE_KUBERNETES_NAMESPACE,
-            containers: [CLIENT_CONTAINER]
-          },
+          { ...appIdentity, containers: expected.containers },
           "deployed"
         );
         expect(
@@ -956,6 +1039,69 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
             "The app's Pod Identity role or association is wrong:",
             identity
           )
+        ).toEqual([]);
+        if (!expected.recipes) return;
+
+        // What services-client sees is what the connection check probes.
+        const connections = readConnectionTargets(
+          selectDeployment(
+            await kubernetes.listWorkloads(main),
+            FIXTURE_KUBERNETES_NAMESPACE,
+            SERVICES_CLIENT
+          ),
+          SERVICES_CLIENT_CONTAINER
+        );
+        targets = connections;
+        await testInfo.attach("connection-targets.json", {
+          body: JSON.stringify(connections, null, 2),
+          contentType: "application/json"
+        });
+        const services = judgeServiceFootprint(
+          await readServiceFootprint(awsPorts, scope),
+          environment,
+          connections.storage.bucket
+        );
+        expect(
+          services.problems,
+          describeProblems(
+            "The recipe services in AWS are wrong:",
+            services.problems
+          )
+        ).toEqual([]);
+        docdbCluster = await readRecipeDocDbCluster(
+          awsPorts,
+          scope,
+          environment,
+          MONGO_RESOURCE
+        );
+        const grants = judgeConnectionsPolicy(
+          await readAppRolePolicy(
+            awsPorts,
+            appIdentity,
+            SERVICES_CLIENT,
+            "connections"
+          ),
+          {
+            accountId: cloud.accountId,
+            region: main.region,
+            bucket: connections.storage.bucket,
+            domain: services.domain,
+            model: connections.models.model
+          }
+        );
+        expect(
+          grants,
+          describeProblems("The services' app role is wrong:", grants)
+        ).toEqual([]);
+        const pods = await waitForRecipePods(awsPorts, {
+          cluster: main,
+          namespace: FIXTURE_KUBERNETES_NAMESPACE,
+          pods: RECIPE_PODS,
+          timeoutMs: AWS_RECIPE_POD_WAIT_MS
+        });
+        expect(
+          pods,
+          describeProblems("A recipe's Pod didn't succeed:", pods)
         ).toEqual([]);
       },
       [
@@ -973,10 +1119,20 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
 
   // eslint-disable-next-line no-empty-pattern -- Playwright reads fixtures from the pattern
   test("connects to each database from the default nodes and times out from the isolated node", async ({}, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.connectionCheck);
+    testInfo.setTimeout(timeouts.connectionCheck);
     const { cloud, config } = requireRun();
     if (databases.length === 0)
       throw new Error("The deploy stage found no databases.");
+    if (expected.recipes && !targets)
+      throw new Error("The deploy stage read no connection targets.");
+    // MySQL's rows come from RDS, as the MySQL client takes its values from
+    // its own variables; services-client's connections give the rest.
+    const mysql = databases.flatMap((database, index) => {
+      const resource = expected.databases[index];
+      return resource?.type === "Radius.Data/mySqlDatabases" ?
+          [{ ...resource, host: database.host, port: database.port }]
+        : [];
+    });
     const check = await runConnectionCheck(awsPorts, {
       cluster: config.cleanup.clusters[0],
       namespace: FIXTURE_KUBERNETES_NAMESPACE,
@@ -984,11 +1140,19 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       environment: cloud.environmentNames[0],
       image: PROBE_IMAGE,
       runId: cloud.uniqueId,
-      services: databases.map((database, index) => ({
-        ...DATABASES[index],
-        host: database.host,
-        port: database.port
-      }))
+      services: [...mysql, ...(targets?.services ?? [])],
+      ...(targets && {
+        appRole: {
+          image: AWS_APP_ROLE_PROBE_IMAGE,
+          serviceAccount: `radius-app-${SERVICES_CLIENT}`,
+          denyAllServiceAccount: `radius-app-${MYSQL_CLIENT}`,
+          storage: targets.storage,
+          search: targets.search,
+          models: targets.models,
+          // The S3 case's delete needs the bucket to have an object.
+          keepObject: profile === "s3-case"
+        }
+      })
     });
     await testInfo.attach("connection-check.json", {
       body: JSON.stringify(check.rows, null, 2),
@@ -1000,114 +1164,237 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     ).toEqual([]);
   });
 
-  test("deletes the app, which removes both databases and leaves one final snapshot of each to delete", async ({
+  test("deleting the app fails while its bucket has an object, and keeps the bucket and the object", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.deleteApplication);
-    const { cloud, config } = requireRun();
-    if (databases.length === 0)
-      throw new Error("The deploy stage found no databases.");
-    const instances = databases;
+    test.skip(
+      profile !== "s3-case",
+      "Only the S3 case deletes the app while its bucket has an object; set RADIUS_CLOUD_E2E_AWS_S3_CASE to on in a dispatched run."
+    );
+    testInfo.setTimeout(AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket);
+    const { cloud } = requireRun();
+    if (!targets)
+      throw new Error("The deploy stage read no connection targets.");
+    const { bucket } = targets.storage;
     const mainEnvironment = cloud.environmentNames[0];
-    const main = config.cleanup.clusters[0];
-    const canvas = await openCanvas(cloudCanvas, "aws-delete-app", "deploying");
+    let runId = "";
+    const canvas = await openCanvas(
+      cloudCanvas,
+      "aws-delete-app-blocked",
+      "deploying"
+    );
     await withCanvas(canvas, async ({ target: page }) => {
       await canvas.goto("deploying");
-      await deleteDeploymentThroughCanvas(page, {
+      ({ runId } = await deleteDeploymentThroughCanvas(page, {
         commands: ports.commands,
         repository: cloud.repository,
         application: FIXTURE_APPLICATION_NAME,
         environment: mainEnvironment,
         runs,
         buttonTimeoutMs: BUTTON_TIMEOUT_MS,
-        timeoutMs: AWS_APP_DELETE_TIMEOUT_MS
+        timeoutMs: AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
+        expect: "failed"
+      }));
+      await expectRetryDeleteOffered(page, {
+        application: FIXTURE_APPLICATION_NAME,
+        environment: mainEnvironment,
+        timeoutMs: 2 * MINUTE_MS
       });
     });
 
-    const [scope] = (await rdsScopes(config.cleanup, awsPorts)).filter(
-      (item) => item.region === main.region
-    );
-    const left = await settle(
-      async () =>
-        rdsLabels(scope.region, await readRdsFootprint(awsPorts, scope))
-          .filter(
-            (item) =>
-              item.environment === mainEnvironment.toLowerCase() &&
-              !item.label.startsWith("RDS DB snapshot")
-          )
-          .map((item) => item.label),
-      5 * MINUTE_MS
-    );
+    const run = (await runGhJson(
+      ports.commands,
+      [
+        "run",
+        "view",
+        runId,
+        "--repo",
+        cloud.repository,
+        "--json",
+        "conclusion"
+      ],
+      `gh run view ${runId}`
+    )) as { conclusion?: string };
+    const log = expectSuccess(
+      await ports.commands.runGh([
+        "run",
+        "view",
+        runId,
+        "--repo",
+        cloud.repository,
+        "--log"
+      ]),
+      `gh run view ${runId} --log`
+    ).stdout;
+    const blocked = judgeBlockedDeleteRun({
+      runId,
+      conclusion: run.conclusion ?? "",
+      log,
+      bucket
+    });
     expect(
-      left,
-      describeProblems("The app delete left the recipe's RDS resources:", left)
+      blocked,
+      describeProblems("The app delete didn't fail on the bucket:", blocked)
     ).toEqual([]);
 
-    // Each instance's snapshot is checked on its own, at the same time.
-    const snapshots = await Promise.all(
-      instances.map((instance) =>
-        checkAndDeleteFinalSnapshot(awsPorts, {
-          scope,
-          instanceId: instance.id,
-          tags: Object.fromEntries(
-            APP_TAG_KEYS.map((key) => [key, instance.tags[key] ?? ""])
-          )
-        })
-      )
-    );
-    const snapshotFailures = snapshots.flatMap((item) => item.failures);
-    expect(
-      snapshotFailures,
-      describeProblems("The final snapshot check failed:", snapshotFailures)
-    ).toEqual([]);
-
-    const identity = await checkAwsPodIdentity(
+    const scope = await mainScope();
+    const kept = await checkBucketKept(
       awsPorts,
-      {
-        accountId: cloud.accountId,
-        repositoryId: cloud.repositoryId,
-        environment: mainEnvironment,
-        cluster: main,
-        namespace: FIXTURE_KUBERNETES_NAMESPACE,
-        containers: [CLIENT_CONTAINER]
-      },
-      "deleted"
+      scope,
+      bucket,
+      probeObjectKey(cloud.uniqueId)
     );
     expect(
-      identity,
-      describeProblems(
-        "The app delete left its Pod Identity role or association:",
-        identity
-      )
+      kept,
+      describeProblems("The failed delete didn't keep the bucket:", kept)
     ).toEqual([]);
-    const workloads = await settle(
-      async () =>
-        (await readWorkloads(main))
-          .filter(
-            (workload) =>
-              workload.application.toLowerCase() === FIXTURE_APPLICATION_NAME
-          )
-          .map((workload) => `${workload.kind} ${workload.name}`),
-      2 * MINUTE_MS
-    );
+    const emptied = await emptyRecipeBucket(awsPorts, scope, bucket);
     expect(
-      workloads,
-      describeProblems("The app delete left workloads on EKS:", workloads)
-    ).toEqual([]);
-    const secrets = await settle(
-      async () => (await readAppSecrets(main)).map((name) => `Secret ${name}`),
-      2 * MINUTE_MS
-    );
-    expect(
-      secrets,
-      describeProblems("The app delete left Secrets on EKS:", secrets)
+      emptied,
+      describeProblems("Emptying the bucket failed:", emptied)
     ).toEqual([]);
   });
+
+  test(
+    profile === "s3-case" ?
+      "the retried delete removes the emptied bucket and every other recipe service, and leaves one final snapshot of each database to delete"
+    : expected.recipes ?
+      "deletes the app, which removes every recipe service and leaves one final snapshot of each database to delete"
+    : "deletes the app, which removes both databases and leaves one final snapshot of each to delete",
+    async ({ cloudCanvas }, testInfo) => {
+      testInfo.setTimeout(timeouts.deleteApplication);
+      const { cloud, config } = requireRun();
+      if (databases.length === 0)
+        throw new Error("The deploy stage found no databases.");
+      if (expected.recipes && !docdbCluster)
+        throw new Error("The deploy stage found no DocumentDB cluster.");
+      const instances = databases;
+      const cluster = docdbCluster;
+      const mainEnvironment = cloud.environmentNames[0];
+      const main = config.cleanup.clusters[0];
+      const canvas = await openCanvas(
+        cloudCanvas,
+        "aws-delete-app",
+        "deploying"
+      );
+      await withCanvas(canvas, async ({ target: page }) => {
+        await canvas.goto("deploying");
+        // In the S3 case this is Retry Delete on the failed row, and it must
+        // be an ordinary delete.
+        await deleteDeploymentThroughCanvas(page, {
+          commands: ports.commands,
+          repository: cloud.repository,
+          application: FIXTURE_APPLICATION_NAME,
+          environment: mainEnvironment,
+          runs,
+          buttonTimeoutMs: BUTTON_TIMEOUT_MS,
+          timeoutMs: awsAppDeleteTimeoutMs(profile)
+        });
+      });
+
+      const scope = await mainScope();
+      const left = await settle(
+        async () => [
+          ...rdsLabels(scope.region, await readRdsFootprint(awsPorts, scope))
+            .filter(
+              (item) =>
+                item.environment === mainEnvironment.toLowerCase() &&
+                !item.label.startsWith("RDS DB snapshot")
+            )
+            .map((item) => item.label),
+          ...(expected.recipes ?
+            serviceFootprintLeft(
+              scope.region,
+              await readServiceFootprint(awsPorts, scope),
+              mainEnvironment
+            )
+          : [])
+        ],
+        5 * MINUTE_MS
+      );
+      expect(
+        left,
+        describeProblems("The app delete left the recipes' resources:", left)
+      ).toEqual([]);
+
+      // Each snapshot is checked on its own, at the same time.
+      const snapshots = await Promise.all([
+        ...instances.map((instance) =>
+          checkAndDeleteFinalSnapshot(awsPorts, {
+            scope,
+            instanceId: instance.id,
+            tags: Object.fromEntries(
+              APP_TAG_KEYS.map((key) => [key, instance.tags[key] ?? ""])
+            )
+          })
+        ),
+        ...(cluster ?
+          [
+            checkAndDeleteDocDbFinalSnapshot(awsPorts, {
+              scope,
+              clusterId: cluster.id,
+              tags: Object.fromEntries(
+                APP_TAG_KEYS.map((key) => [key, cluster.tags[key] ?? ""])
+              )
+            })
+          ]
+        : [])
+      ]);
+      const snapshotFailures = snapshots.flatMap((item) => item.failures);
+      expect(
+        snapshotFailures,
+        describeProblems("The final snapshot check failed:", snapshotFailures)
+      ).toEqual([]);
+
+      const identity = await checkAwsPodIdentity(
+        awsPorts,
+        {
+          accountId: cloud.accountId,
+          repositoryId: cloud.repositoryId,
+          environment: mainEnvironment,
+          cluster: main,
+          namespace: FIXTURE_KUBERNETES_NAMESPACE,
+          containers: expected.containers
+        },
+        "deleted"
+      );
+      expect(
+        identity,
+        describeProblems(
+          "The app delete left its Pod Identity role or association:",
+          identity
+        )
+      ).toEqual([]);
+      const workloads = await settle(
+        async () =>
+          (await readWorkloads(main))
+            .filter(
+              (workload) =>
+                workload.application.toLowerCase() === FIXTURE_APPLICATION_NAME
+            )
+            .map((workload) => `${workload.kind} ${workload.name}`),
+        2 * MINUTE_MS
+      );
+      expect(
+        workloads,
+        describeProblems("The app delete left workloads on EKS:", workloads)
+      ).toEqual([]);
+      const secrets = await settle(
+        async () =>
+          (await readAppSecrets(main)).map((name) => `Secret ${name}`),
+        2 * MINUTE_MS
+      );
+      expect(
+        secrets,
+        describeProblems("The app delete left Secrets on EKS:", secrets)
+      ).toEqual([]);
+    }
+  );
 
   test("deletes the second environment, and the main one still verifies and is allowed only its region", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.deleteSecondEnvironment);
+    testInfo.setTimeout(timeouts.deleteSecondEnvironment);
     const { cloud } = requireRun();
     const [mainEnvironment, secondEnvironment] = cloud.environmentNames;
     const observer = workflowObserver(cloud.repository);
@@ -1126,8 +1413,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         runs,
         stageRunIds,
         observer,
-        operationTimeoutMs:
-          AWS_STAGE_TIMEOUTS_MS.deleteSecondEnvironment - 4 * MINUTE_MS,
+        operationTimeoutMs: timeouts.deleteSecondEnvironment - 4 * MINUTE_MS,
         postconditionTimeoutMs: POSTCONDITION_TIMEOUT_MS
       });
     });
@@ -1195,7 +1481,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test("deletes the main environment, and the deploy role is allowed no test region", async ({
     cloudCanvas
   }, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.deleteMainEnvironment);
+    testInfo.setTimeout(timeouts.deleteMainEnvironment);
     const { cloud } = requireRun();
     const [mainEnvironment] = cloud.environmentNames;
     const observer = workflowObserver(cloud.repository);
@@ -1214,8 +1500,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         runs,
         stageRunIds,
         observer,
-        operationTimeoutMs:
-          AWS_STAGE_TIMEOUTS_MS.deleteMainEnvironment - 4 * MINUTE_MS,
+        operationTimeoutMs: timeouts.deleteMainEnvironment - 4 * MINUTE_MS,
         postconditionTimeoutMs: POSTCONDITION_TIMEOUT_MS
       });
     });
@@ -1227,7 +1512,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
 
   // eslint-disable-next-line no-empty-pattern -- Playwright reads fixtures from the pattern
   test("leaves nothing in AWS but the deploy role and the identity provider", async ({}, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.leftovers);
+    testInfo.setTimeout(timeouts.leftovers);
     const { cloud, config } = requireRun();
     // Nothing after the connection check needs nodes. The teardown shares
     // this stop, so it doesn't scale them again.
@@ -1268,7 +1553,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
 
   // eslint-disable-next-line no-empty-pattern -- Playwright reads fixtures from the pattern
   test("refreshed the EKS token during the deploy", async ({}, testInfo) => {
-    testInfo.setTimeout(AWS_STAGE_TIMEOUTS_MS.tokenRefresh);
+    testInfo.setTimeout(timeouts.tokenRefresh);
     if (typeof tokenGap === "string" || tokenGap === undefined)
       throw new Error(
         `The deploy's token refresh couldn't be measured: ${tokenGap ?? "the deploy stage didn't run."}`
