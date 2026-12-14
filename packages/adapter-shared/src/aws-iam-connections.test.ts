@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   customTypesWithAwsIamPolicy,
@@ -30,9 +31,34 @@ function plain(container: string, target: string) {
     target,
     reference: target,
     connection: target,
-    everyInstance: false
+    everyInstance: false,
+    uncountedLoop: false
   };
 }
+
+function instance(
+  container: string,
+  target: string,
+  index: string,
+  loop: "none" | "counted" | "uncounted" = "none"
+) {
+  return {
+    container,
+    target,
+    reference: `${target}[${index}]`,
+    connection: /^\d+$/u.test(index) ? `${target}${index}` : target,
+    everyInstance: loop !== "none",
+    uncountedLoop: loop === "uncounted"
+  };
+}
+
+// Compiled by Bicep 0.46.1 from the app.bicep beside it.
+const compiled: unknown = JSON.parse(
+  readFileSync(
+    new URL("../test/fixtures/aws-iam-connections/app.json", import.meta.url),
+    "utf8"
+  )
+);
 
 function model(resources: Record<string, unknown>): Record<string, unknown> {
   return {
@@ -42,7 +68,7 @@ function model(resources: Record<string, unknown>): Record<string, unknown> {
       bucket: { type: "Radius.Storage/objectStorage@2025-08-01-preview" },
       buckets: {
         type: "Radius.Storage/objectStorage@2025-08-01-preview",
-        copy: { name: "buckets", count: 2 }
+        copy: { name: "buckets", count: "[length(range(0, 2))]" }
       },
       queue: { type: "Radius.Resources/queues@2025-08-01-preview" },
       cache: { type: "Radius.Data/redisCaches@2025-08-01-preview" },
@@ -86,65 +112,96 @@ describe("missingAwsIamConnections", () => {
     });
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
-      {
-        container: "web",
-        target: "buckets",
-        reference: "buckets[0]",
-        connection: "buckets0",
-        everyInstance: false
-      }
+      instance("web", "buckets", "0")
     ]);
   });
 
-  it("requires a connection to each instance when the container uses a whole loop", () => {
-    const one = model({
-      web: container(["buckets"], {
-        buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" }
-      })
-    });
-    const both = model({
-      web: container(["buckets"], {
-        buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" },
-        buckets1: { source: "[reference(format('buckets[{0}]', 1)).id]" }
-      })
-    });
-
-    expect(missingAwsIamConnections(one, IAM_TYPES)).toEqual([
-      {
-        container: "web",
-        target: "buckets",
-        reference: "buckets[1]",
-        connection: "buckets1",
-        everyInstance: true
-      }
+  it("checks the forms Bicep compiles a model to", () => {
+    expect(missingAwsIamConnections(compiled, IAM_TYPES)).toEqual([
+      plain("reads", "bucket"),
+      instance("reads", "ranged", "1"),
+      instance("connected", "fromParameter", "0", "uncounted"),
+      instance("connected", "fromVariable", "2", "counted")
     ]);
-    expect(missingAwsIamConnections(both, IAM_TYPES)).toEqual([]);
   });
 
-  it("reports a whole loop whose size the template does not fix, and accepts an empty one", () => {
-    const loop = (count: unknown) =>
-      model({
+  it.each([
+    { name: "a number", count: 2 },
+    { name: "a range that starts after 0", count: "[length(range(3, 2))]" },
+    { name: "an array variable", count: "[length(variables('two'))]" },
+    {
+      name: "an array literal with nested calls and quoted commas",
+      count: "[length(createArray(concat('a,', 'b'), 'c,d'))]"
+    }
+  ])(
+    "accepts a whole loop with every instance connected, sized by $name",
+    ({ count }) => {
+      const template = {
+        variables: { two: ["a", "b"], text: "ab" },
+        resources: {
+          sized: {
+            type: "Radius.Storage/objectStorage@2025-08-01-preview",
+            copy: { name: "sized", count }
+          },
+          web: container(["sized"], {
+            sized0: { source: "[reference(format('sized[{0}]', 0)).id]" },
+            sized1: { source: "[reference(format('sized[{0}]', 1)).id]" }
+          })
+        }
+      };
+
+      expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([]);
+    }
+  );
+
+  it.each([
+    {
+      name: "an empty array literal",
+      count: "[length(createArray())]",
+      missing: []
+    },
+    { name: "zero", count: 0, missing: [] },
+    {
+      name: "three, with two connected",
+      count: "[length(range(0, 3))]",
+      missing: [instance("web", "sized", "2", "counted")]
+    },
+    {
+      name: "a parameter",
+      count: "[length(parameters('names'))]",
+      missing: [instance("web", "sized", "0", "uncounted")]
+    },
+    {
+      name: "a variable that is not an array",
+      count: "[length(variables('text'))]",
+      missing: [instance("web", "sized", "0", "uncounted")]
+    },
+    {
+      name: "a fractional number",
+      count: 1.5,
+      missing: [instance("web", "sized", "0", "uncounted")]
+    },
+    {
+      name: "no count",
+      count: undefined,
+      missing: [instance("web", "sized", "0", "uncounted")]
+    }
+  ])("sizes a whole loop counted by $name", ({ count, missing }) => {
+    const template = {
+      variables: { text: "ab" },
+      resources: {
         sized: {
           type: "Radius.Storage/objectStorage@2025-08-01-preview",
           copy: { name: "sized", count }
         },
         web: container(["sized"], {
-          sized0: { source: "[reference(format('sized[{0}]', 0)).id]" }
+          sized0: { source: "[reference(format('sized[{0}]', 0)).id]" },
+          sized1: { source: "[reference(format('sized[{0}]', 1)).id]" }
         })
-      });
-
-    expect(
-      missingAwsIamConnections(loop("[length(parameters('names'))]"), IAM_TYPES)
-    ).toEqual([
-      {
-        container: "web",
-        target: "sized",
-        reference: "sized[0]",
-        connection: "sized0",
-        everyInstance: true
       }
-    ]);
-    expect(missingAwsIamConnections(loop(0), IAM_TYPES)).toEqual([]);
+    };
+
+    expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual(missing);
   });
 
   it("names a connection to an instance whose index is an expression after the loop", () => {
@@ -153,13 +210,7 @@ describe("missingAwsIamConnections", () => {
     });
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([
-      {
-        container: "web",
-        target: "buckets",
-        reference: "buckets[copyIndex()]",
-        connection: "buckets",
-        everyInstance: false
-      }
+      instance("web", "buckets", "copyIndex()")
     ]);
   });
 

@@ -886,7 +886,9 @@ function checkAwsIamConnections(template, app, resolvedTypes, rules) {
     const { container, target, reference, connection } = finding;
     const fix = `connections: { ${connection}: { source: ${reference}.id, disableDefaultEnvVars: true } }`;
     report(
-      finding.everyInstance ?
+      finding.uncountedLoop ?
+        `${app}: error aws-iam-connection: ${container}: depends on every instance of ${target}, which gets its AWS IAM access through the container's role, and the number of instances is known only at deployment, so this check cannot tell whether each one has a connection. Remove ${target} from ${container}'s dependsOn, and add a connection for each instance that ${container} uses, such as \`${fix}\`.`
+      : finding.everyInstance ?
         `${app}: error aws-iam-connection: ${container}: uses every instance of ${target}, which gets its AWS IAM access through the container's role, and ${container} has no connection to ${reference}, so the role denies calls to it. Add a connection for each instance, such as \`${fix}\`, to ${container}.`
       : `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`${fix}\` to ${container}.`
     );

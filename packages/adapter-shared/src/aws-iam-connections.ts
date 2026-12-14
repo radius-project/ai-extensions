@@ -103,13 +103,53 @@ export interface MissingAwsIamConnection {
   connection: string;
   // Whether the container uses every instance of a resource loop.
   everyInstance: boolean;
+  // Whether that loop's size is known only at deployment, such as a loop over
+  // a parameter, so the check cannot tell which instances need a connection.
+  uncountedLoop: boolean;
+}
+
+// The size of a resource loop, from the count Bicep compiles: a number,
+// `[length(range(<start>, <count>))]`, `[length(variables('<name>'))]` for an
+// array variable, or `[length(createArray(...))]` for an array literal. Null
+// for a size known only at deployment, such as a parameter's length.
+const RANGE_COUNT = /^\[length\(range\(\s*-?\d+\s*,\s*(\d+)\s*\)\)\]$/u;
+const VARIABLE_COUNT = /^\[length\(variables\('([^']+)'\)\)\]$/u;
+const ARRAY_COUNT = /^\[length\(createArray\((.*)\)\)\]$/u;
+
+function topLevelArguments(text: string): number {
+  if (text.trim() === "") return 0;
+  let depth = 0;
+  let quoted = false;
+  let count = 1;
+  for (const character of text) {
+    if (character === "'") quoted = !quoted;
+    else if (quoted) continue;
+    else if (character === "(" || character === "[") depth++;
+    else if (character === ")" || character === "]") depth--;
+    else if (character === "," && depth === 0) count++;
+  }
+  return count;
+}
+
+function loopSize(count: unknown, variables: JsonObject): number | null {
+  if (typeof count === "number") return Number.isInteger(count) ? count : null;
+  if (typeof count !== "string") return null;
+  const range = RANGE_COUNT.exec(count);
+  if (range !== null) return Number(range[1]);
+  const variable = VARIABLE_COUNT.exec(count)?.[1];
+  if (variable !== undefined) {
+    const value = variables[variable];
+    return Array.isArray(value) ? value.length : null;
+  }
+  const array = ARRAY_COUNT.exec(count)?.[1];
+  return array === undefined ? null : topLevelArguments(array);
 }
 
 function finding(
   container: string,
   target: string,
   index: string | null,
-  everyInstance = false
+  loop: "none" | "counted" | "uncounted" = "none"
 ): MissingAwsIamConnection {
   return {
     container,
@@ -117,7 +157,8 @@ function finding(
     reference: index === null ? target : `${target}[${index}]`,
     connection:
       index !== null && /^\d+$/u.test(index) ? `${target}${index}` : target,
-    everyInstance
+    everyInstance: loop !== "none",
+    uncountedLoop: loop === "uncounted"
   };
 }
 
@@ -158,6 +199,10 @@ export function missingAwsIamConnections(
     isObject(template) && isObject(template.resources) ?
       template.resources
     : {};
+  const variables =
+    isObject(template) && isObject(template.variables) ?
+      template.variables
+    : {};
   const missing: MissingAwsIamConnection[] = [];
   for (const [container, resource] of Object.entries(resources)) {
     if (
@@ -180,16 +225,16 @@ export function missingAwsIamConnections(
       if (loop === null && isObject(targetResource.copy)) {
         // A dependency on a whole loop uses every instance, so each one needs
         // its own connection.
-        const count = targetResource.copy.count;
-        const indexes =
-          Number.isInteger(count) ? [...Array(count as number).keys()] : [];
-        const uncovered = indexes.filter(
+        const size = loopSize(targetResource.copy.count, variables);
+        if (size === null) {
+          missing.push(finding(container, target, "0", "uncounted"));
+          continue;
+        }
+        const uncovered = [...Array(size).keys()].find(
           (index) => !covered.has(`[format('${target}[{0}]', ${index})]`)
         );
-        if (Number.isInteger(count) && uncovered.length === 0) continue;
-        missing.push(
-          finding(container, target, String(uncovered[0] ?? 0), true)
-        );
+        if (uncovered === undefined) continue;
+        missing.push(finding(container, target, String(uncovered), "counted"));
         continue;
       }
       missing.push(finding(container, target, loop?.[2] ?? null));

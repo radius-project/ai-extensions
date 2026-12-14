@@ -176,7 +176,7 @@ Add `dependsOn: [registryCreds]` to each `containerImages` resource.
 
 ## An AWS service that uses IAM access
 
-On AWS, object storage, AI models, search, and each custom type that declares `awsIamPolicy` give the app access through its container's IAM role, not a key. The containers Recipe adds a resource's access to the role only when the container has a connection to it, so give each container that uses such a resource one, even when it also reads the resource's outputs:
+On AWS, object storage, AI models, search, and each custom type that declares `awsIamPolicy` give the app access through its container's IAM role, not a key. The containers Recipe adds a resource's access to the role only when the container has a connection to it, so give each container that uses such a resource one, even when it also reads the resource's outputs. The predefined types get `awsIamPolicy` from the AWS deploy even when their type cards lack it, so a card without it is not a gap:
 
 ```bicep
 connections: {

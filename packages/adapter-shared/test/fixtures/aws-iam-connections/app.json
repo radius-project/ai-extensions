@@ -1,0 +1,219 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "languageVersion": "2.0",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.46.1.21595",
+      "templateHash": "9483276699033019525"
+    }
+  },
+  "parameters": {
+    "environment": {
+      "type": "string"
+    },
+    "names": {
+      "type": "array",
+      "defaultValue": [
+        "x",
+        "y"
+      ]
+    }
+  },
+  "variables": {
+    "fixed": [
+      "a",
+      "b",
+      "c"
+    ]
+  },
+  "imports": {
+    "radius": {
+      "provider": "Radius",
+      "version": "edge"
+    }
+  },
+  "resources": {
+    "app": {
+      "import": "radius",
+      "type": "Radius.Core/applications@2025-08-01-preview",
+      "properties": {
+        "name": "app",
+        "properties": {
+          "environment": "[parameters('environment')]"
+        }
+      }
+    },
+    "bucket": {
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "bucket",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "ranged": {
+      "copy": {
+        "name": "ranged",
+        "count": "[length(range(0, 2))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('ranged{0}', range(0, 2)[copyIndex()])]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromVariable": {
+      "copy": {
+        "name": "fromVariable",
+        "count": "[length(variables('fixed'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('variable-{0}', variables('fixed')[copyIndex()])]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromLiteral": {
+      "copy": {
+        "name": "fromLiteral",
+        "count": "[length(createArray('p', 'q'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('literal-{0}', createArray('p', 'q')[copyIndex()])]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromParameter": {
+      "copy": {
+        "name": "fromParameter",
+        "count": "[length(parameters('names'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('parameter-{0}', parameters('names')[copyIndex()])]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "reads": {
+      "import": "radius",
+      "type": "Radius.Compute/containers@2025-08-01-preview",
+      "properties": {
+        "name": "reads",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "containers": {
+            "web": {
+              "image": "nginx",
+              "env": {
+                "BUCKET": {
+                  "value": "[reference('bucket').properties.containerName]"
+                },
+                "RANGED": {
+                  "value": "[reference(format('ranged[{0}]', 1)).properties.containerName]"
+                }
+              }
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app",
+        "bucket",
+        "[format('ranged[{0}]', 1)]"
+      ]
+    },
+    "connected": {
+      "import": "radius",
+      "type": "Radius.Compute/containers@2025-08-01-preview",
+      "properties": {
+        "name": "connected",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "containers": {
+            "web": {
+              "image": "nginx",
+              "env": {
+                "BUCKET": {
+                  "value": "[reference('bucket').properties.containerName]"
+                }
+              }
+            }
+          },
+          "connections": {
+            "bucket": {
+              "source": "[reference('bucket').id]"
+            },
+            "ranged0": {
+              "source": "[reference(format('ranged[{0}]', 0)).id]"
+            },
+            "ranged1": {
+              "source": "[reference(format('ranged[{0}]', 1)).id]"
+            },
+            "fromVariable0": {
+              "source": "[reference(format('fromVariable[{0}]', 0)).id]"
+            },
+            "fromVariable1": {
+              "source": "[reference(format('fromVariable[{0}]', 1)).id]"
+            },
+            "fromLiteral0": {
+              "source": "[reference(format('fromLiteral[{0}]', 0)).id]"
+            },
+            "fromLiteral1": {
+              "source": "[reference(format('fromLiteral[{0}]', 1)).id]"
+            },
+            "fromParameter0": {
+              "source": "[reference(format('fromParameter[{0}]', 0)).id]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app",
+        "bucket",
+        "fromLiteral",
+        "fromParameter",
+        "fromVariable",
+        "ranged"
+      ]
+    }
+  }
+}

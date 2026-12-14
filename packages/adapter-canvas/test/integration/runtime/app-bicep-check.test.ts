@@ -1096,7 +1096,7 @@ describe("AWS IAM connections", () => {
       {
         buckets: {
           ...radiusResource(bucketType, {}),
-          copy: { name: "buckets", count: 2 }
+          copy: { name: "buckets", count: "[length(range(0, 2))]" }
         },
         web: web(["buckets"], {
           buckets0: {
@@ -1115,6 +1115,32 @@ describe("AWS IAM connections", () => {
     assert.match(
       result.stderr,
       /connections: \{ buckets1: \{ source: buckets\[1\]\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  it("asks to replace a whole-loop dependency when the loop's size is known only at deployment", () => {
+    const result = runWith(
+      {
+        buckets: {
+          ...radiusResource(bucketType, {}),
+          copy: { name: "buckets", count: "[length(parameters('names'))]" }
+        },
+        web: web(["buckets"], {
+          buckets0: {
+            source: "[reference(format('buckets[{0}]', 0)).id]"
+          },
+          buckets1: {
+            source: "[reference(format('buckets[{0}]', 1)).id]"
+          }
+        })
+      },
+      awsComplete
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /web: depends on every instance of buckets, .* known only at deployment, .* Remove buckets from web's dependsOn, and add a connection for each instance that web uses, such as `connections: \{ buckets0: \{ source: buckets\[0\]\.id, disableDefaultEnvVars: true \} \}`/u
     );
   });
 

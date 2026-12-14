@@ -61,7 +61,7 @@ types:
 - An output that the Recipe sets has `readOnly: true`.
 - A secret that the Recipe returns goes under `secrets`, beside the reserved `name`, as above. A container reads it with `secretKeyRef: { secretName: <resource>.properties.secrets.name, key: '<key>' }`.
 - A secret that the app supplies, such as an API key, is an input with `x-radius-sensitive: true`. Stage 3 sets it from a `@secure()` parameter.
-- When the app reaches the service through an AWS SDK with the SDK's default credentials, not a key or password, such as Amazon SQS, SNS, DynamoDB, or Kinesis, declare `awsIamPolicy` as below. On AWS, the Recipe returns the access that the app needs in it, and each container that connects to the resource gets that access through its own IAM role. Radius saves only the properties that the type declares, so without it the app gets no access. Declare no key or secret for such a service.
+- When the app reaches the service through an AWS SDK with the SDK's default credentials, not a key or password, such as Amazon SQS, SNS, DynamoDB, or Kinesis, declare `awsIamPolicy` as below. On AWS, the Recipe returns the access that the app needs in it, and each container that connects to the resource gets that access through its own IAM role. Radius saves only the properties that the type declares, so without it the app gets no access. Declare no key or secret for such a service. This applies only to custom types. The predefined object storage, AI models, and search types get `awsIamPolicy` from the AWS deploy even when their type cards lack it, so their cards are not a gap to report.
 
 ```yaml
             awsIamPolicy:

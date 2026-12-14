@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -6,6 +7,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -669,27 +671,143 @@ describe("P0-C built Radius extension artifact", () => {
     expect(existsSync(join(DIST, "skills", "radius-app-bicep"))).toBe(false);
   });
 
-  it("bundles the AWS IAM connection rule so the installed checker can load it", async () => {
-    const script = join(
-      DIST,
-      "skills",
-      "radius-app-complete",
-      "scripts",
-      "aws-iam-connections.mjs"
-    );
-    const source = readFileSync(script, "utf8");
-    expect(source).not.toContain("packages/adapter-shared");
-    for (const [, specifier] of source.matchAll(/\bfrom\s*"([^"]+)"/gu))
-      expect(specifier).toMatch(/^node:/u);
-    const rules = (await import(pathToFileURL(script).href)) as {
-      customTypesWithAwsIamPolicy(text: string): string[];
-    };
-    expect(
-      rules.customTypesWithAwsIamPolicy(
-        "namespace: Radius.Resources\ntypes:\n  queues:\n    apiVersions:\n      '2025-08-01-preview':\n        schema:\n          properties:\n            awsIamPolicy: { type: string, readOnly: true }\n"
-      )
-    ).toEqual(["Radius.Resources/queues"]);
+  // Vitest defines `require`, so an import inside the test hides esbuild's
+  // `__require` shim, which throws in plain Node ESM. Each bundled script is
+  // loaded in a child `node` process instead, the way the checker loads it.
+  it("loads every bundled skill script in plain Node", () => {
+    assertCurrentArtifact();
+    const scripts = join(DIST_SKILL, "scripts");
+    for (const script of relativeFilesUnder(scripts))
+      expect(
+        readFileSync(join(scripts, script), "utf8"),
+        `${script} keeps a CommonJS require that Node ESM can't run`
+      ).not.toMatch(/\b__require\(/u);
+    const workspace = mkdtempSync(join(tmpdir(), "radius-bundled-scripts-"));
+    try {
+      const loader = join(workspace, "load.mjs");
+      writeFileSync(
+        loader,
+        `import { pathToFileURL } from "node:url";
+for (const file of process.argv.slice(2)) {
+  const loaded = await import(pathToFileURL(file).href);
+  console.log(file.split(/[\\\\/]/u).pop(), Object.keys(loaded).length);
+}
+`
+      );
+      const result = spawnSync(
+        process.execPath,
+        [loader, ...BUNDLED_SCRIPTS.map((script) => join(scripts, script))],
+        { cwd: workspace, encoding: "utf8", timeout: 10_000 }
+      );
+
+      expect(result.status, result.stderr).toBe(0);
+      for (const script of BUNDLED_SCRIPTS)
+        expect(result.stdout).toMatch(new RegExp(`^${script} [1-9]`, "mu"));
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
+
+  // The packaged checker with its bundled AWS IAM rule, run as the Complete
+  // stage runs it. A stand-in Bicep, the Node binary under the managed name,
+  // runs the `build` and `jsonrpc` scripts beside the model, as in
+  // app-bicep-check.test.ts.
+  it.each([
+    { provider: "aws", status: 1 },
+    { provider: "azure", status: 0 }
+  ])(
+    "runs the packaged checker with --provider $provider --stage complete",
+    ({ provider, status }) => {
+      assertCurrentArtifact();
+      const workspace = mkdtempSync(join(tmpdir(), "radius-packaged-check-"));
+      try {
+        const bicep = join(
+          workspace,
+          ".radius",
+          "ai-extensions",
+          "bin",
+          process.platform === "win32" ? "bicep.exe" : "bicep"
+        );
+        mkdirSync(dirname(bicep), { recursive: true });
+        copyFileSync(realpathSync(process.execPath), bicep);
+        chmodSync(bicep, 0o755);
+        const app = join(workspace, "model");
+        mkdirSync(app);
+        writeFileSync(join(app, "app.bicep"), "");
+        const environment = "[parameters('environment')]";
+        const compiled = {
+          resources: {
+            bucket: {
+              type: "Radius.Storage/objectStorage@2025-08-01-preview",
+              properties: {
+                name: "bucket",
+                properties: { environment, codeReference: "src/files.ts#L1" }
+              }
+            },
+            web: {
+              type: "Radius.Compute/containers@2025-08-01-preview",
+              properties: {
+                name: "web",
+                properties: {
+                  environment,
+                  codeReference: "src/server.ts#L1",
+                  containers: { web: { image: "example/web:1.0.0" } }
+                }
+              },
+              dependsOn: ["bucket"]
+            }
+          }
+        };
+        writeFileSync(
+          join(app, "build"),
+          `process.stdout.write(${JSON.stringify(JSON.stringify(compiled))});
+process.stderr.write(${JSON.stringify(JSON.stringify({ runs: [{ results: [] }] }))});
+`
+        );
+        writeFileSync(
+          join(app, "jsonrpc"),
+          `import(${JSON.stringify(
+            pathToFileURL(
+              join(
+                REPO_ROOT,
+                "packages",
+                "adapter-canvas",
+                "test",
+                "support",
+                "fake-bicep-jsonrpc.mjs"
+              )
+            ).href
+          )});\n`
+        );
+
+        const result = spawnSync(
+          process.execPath,
+          [
+            join(DIST_SKILL, "scripts", "validate-bicep.mjs"),
+            join(app, "app.bicep"),
+            "--provider",
+            provider,
+            "--stage",
+            "complete"
+          ],
+          {
+            encoding: "utf8",
+            timeout: 20_000,
+            env: { ...process.env, HOME: workspace, USERPROFILE: workspace }
+          }
+        );
+
+        expect(result.status, result.stderr).toBe(status);
+        if (status === 1)
+          expect(result.stderr).toContain(
+            "error aws-iam-connection: web: uses bucket"
+          );
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+    30_000
+  );
 
   it("keeps the SDK external and packages production modules and skill assets only", () => {
     assertCurrentArtifact();
