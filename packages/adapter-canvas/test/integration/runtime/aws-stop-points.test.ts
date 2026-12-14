@@ -46,9 +46,11 @@ import {
   unsavedSetupChanges
 } from "../../support/aws/checks.js";
 import {
+  argument,
   restart,
   writeLabels,
   writesAfterStop,
+  type OutsideCall,
   type StopKind
 } from "../../support/aws/stop-points.js";
 
@@ -581,6 +583,163 @@ describe.each(["new", "reused"] as const)(
       expect(dispatches()).toBe(before + 1);
       expect(again.failure?.code).toBe("radius-env-delete-failed");
       expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+    });
+  }
+);
+
+// A deletion that stopped after it removed the environment's policy, with the
+// record that lets another session skip the delete workflow.
+async function stoppedAfterPolicy(s: AwsScenario): Promise<void> {
+  await completedSetup(s, "succeeded");
+  const first = createDeleteOperation(s);
+  s.aws.refuseOnce("iam update-assume-role-policy", "RequestTimeout");
+  await runDelete(s, first);
+  expect(first.failure?.code).toBe("aws-role-access-delete-failed");
+  expect(s.aws.role(ROLE)?.inline.has(SETUP_POLICY)).toBe(false);
+}
+
+// The outside calls of a deletion from another session that skips the
+// workflow, with nobody else at work.
+async function skipPathPoints(role: SetupRole) {
+  const s = await createAwsScenario(role);
+  await stoppedAfterPolicy(s);
+  const start = s.outside.calls.length;
+  await runDelete(s, createDeleteOperation(s, "op_delete_again"));
+  const points = s.outside.calls.slice(start).map((call) => ({
+    at: call.index - start,
+    command: call.command
+  }));
+  operations.clear();
+  await configureOperationStore(disabledOperationStore());
+  return points;
+}
+
+const skipPoints = {
+  new: await skipPathPoints("new"),
+  reused: await skipPathPoints("reused")
+};
+
+// Another session's setup starts just before the skipping deletion's call
+// `at`. It runs to the end then, or, when the deletion holds the deploy role's
+// lock, waits for that lock while the deletion goes on. A setup that gets the
+// lock only after the deletion removed the GitHub environment fails, so its
+// error is returned rather than thrown.
+async function setupDuringSkip(s: AwsScenario, at: number) {
+  let setup: Promise<unknown> = Promise.resolve(null);
+  s.outside.interleave(at, async () => {
+    setup = runSetup(s, createSetupOperation(s, "op_setup_again")).then(
+      () => null,
+      (error: unknown) => error
+    );
+    if (s.aws.locks().length === 0) await setup;
+  });
+  const start = s.outside.calls.length;
+  const again = createDeleteOperation(s, "op_delete_again");
+  await runDelete(s, again);
+  const setupError = await setup;
+  return { again, setupError, calls: s.outside.calls.slice(start) };
+}
+
+const dispatched = (call: OutsideCall) =>
+  call.command === "dispatch delete-environment workflow";
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role that skips the workflow, with another session's setup at each of its outside calls",
+  (role) => {
+    it.each(skipPoints[role])("$at $command", async ({ at }) => {
+      const s = await createAwsScenario(role);
+      await stoppedAfterPolicy(s);
+
+      const { again, setupError, calls } = await setupDuringSkip(s, at);
+
+      expect(again.failure).toBeNull();
+      if (setupError) expect(s.github.environment(ENVIRONMENT)).toBeUndefined();
+      expect(s.aws.locks()).toEqual([]);
+      expect(recordedLocks()).toEqual(new Set());
+      // A setup that finished before the deletion's first AWS change set the
+      // environment up again, so the deletion must run the workflow, with its
+      // check for deployed applications, before it removes anything.
+      const configured = calls.findIndex(
+        (call) =>
+          call.command === "gh variable set" &&
+          call.args.includes("RADIUS_ENVIRONMENT_DELETED") &&
+          argument(call, "--body") === "false"
+      );
+      const firstChange = calls.findIndex(
+        (call) => call.command === "iam delete-role-policy"
+      );
+      if (configured >= 0 && configured < firstChange) {
+        expect(calls.slice(configured, firstChange).some(dispatched)).toBe(
+          true
+        );
+        expect(withoutProvider(s.aws.snapshot())).toEqual(
+          cleanDelete[role].aws
+        );
+        expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+      }
+    });
+  }
+);
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role that skips the workflow, then another session's setup restores the environment before the deletion takes the lock",
+  (role) => {
+    it("runs the workflow instead of removing the restored environment", async () => {
+      const s = await createAwsScenario(role);
+      await stoppedAfterPolicy(s);
+      // The deletion has read the record and the missing policy, and decided
+      // to skip; its next call takes the lock.
+      const at =
+        skipPoints[role].findIndex(
+          (point) => point.command === "iam get-role-policy"
+        ) + 1;
+
+      const { again, setupError, calls } = await setupDuringSkip(s, at);
+
+      expect(setupError).toBeNull();
+      expect(calls.filter(dispatched)).toHaveLength(1);
+      expect(again.failure).toBeNull();
+      expect(again.steps.map((step: { label: string }) => step.label)).toEqual(
+        expect.arrayContaining([
+          "An earlier deletion already deleted the Radius environment and started removing its AWS access",
+          "The environment was set up again after this deletion skipped the delete workflow, so it runs the workflow"
+        ])
+      );
+      expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
+      expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+    });
+  }
+);
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role that skipped the workflow and crashed before taking the lock",
+  (role) => {
+    it("checks the skip again under the lock after a restart, and runs the workflow once setup restored the environment", async () => {
+      const s = await createAwsScenario(role);
+      await stoppedAfterPolicy(s);
+      const again = createDeleteOperation(s, "op_delete_again");
+      await operations.persist();
+      const at = skipPoints[role].findIndex(
+        (point) => point.command === "iam get-role-policy"
+      );
+      s.outside.arm(at + 1, "crash-before");
+      expect(await s.outside.until(() => runDelete(s, again))).toBe("crashed");
+      await restart(s.outside);
+      const restored = operations.get(again.operationId);
+      expect(
+        restored.stages.find(
+          (stage: { id: string }) => stage.id === STAGE_DELETE_RADIUS_ENV
+        )?.state
+      ).toBe("succeeded");
+
+      await runSetup(s, createSetupOperation(s, "op_setup_again"));
+      const from = s.outside.calls.length;
+      await runDelete(s, restored);
+
+      expect(s.outside.calls.slice(from).filter(dispatched)).toHaveLength(1);
+      expect(restored.failure).toBeNull();
+      expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
+      expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
     });
   }
 );

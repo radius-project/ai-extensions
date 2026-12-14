@@ -32,7 +32,9 @@
 // lock, and before its first AWS change, it records on the GitHub environment
 // that the Radius environment is deleted. A deletion started later from any
 // session skips the workflow once that record is there and the role's
-// permission policy is gone.
+// permission policy is gone, and checks both again under the lock before its
+// first AWS change, since a setup in another session can restore the
+// environment in between.
 //
 // Only genuine I/O is injected; the pure operation-state mutators and the pure
 // Azure argv/parse helpers are imported directly so the runner stays unit-
@@ -408,6 +410,55 @@ async function stopUnconfirmedAws(
   await ports.persist();
 }
 
+// Saved on the operation when it skipped the delete workflow on another
+// deletion's record, so the check is repeated under the lock even after a
+// restart.
+const SKIPPED_WORKFLOW_CONTEXT = "awsDeleteSkippedWorkflow";
+
+type SkipEvidence =
+  | { readonly kind: "skip" | "workflow" }
+  | {
+      readonly kind: "unreadable";
+      readonly code: string;
+      readonly message: string;
+    };
+
+// Whether an earlier deletion recorded the Radius environment deleted and the
+// role no longer has the environment's policy, so the delete workflow can be
+// skipped. "workflow" when either sign is missing.
+async function readSkipEvidence(
+  ports: EnvironmentDeletionPorts,
+  input: { repo: string; environment: string; roleArn: string; repoId: number }
+): Promise<SkipEvidence> {
+  let recorded: boolean;
+  try {
+    recorded = await ports.readRadiusEnvironmentDeleted({
+      repo: input.repo,
+      environment: input.environment
+    });
+  } catch (error) {
+    return {
+      kind: "unreadable",
+      code: "radius-env-delete-record-unreadable",
+      message: `Could not read the GitHub environment's ${RADIUS_ENVIRONMENT_DELETED_VARIABLE} variable (${ports.errorMessage(error)}), so Radius couldn't tell whether an earlier deletion already deleted the Radius environment. Radius stopped before making further changes. Delete the environment again.`
+    };
+  }
+  if (!recorded) return { kind: "workflow" };
+  const policy = await ports.readAwsEnvironmentPolicy({
+    roleArn: input.roleArn,
+    repoId: input.repoId,
+    environment: input.environment
+  });
+  if (!policy.ok) {
+    return {
+      kind: "unreadable",
+      code: "aws-environment-policy-unreadable",
+      message: `An earlier deletion of this environment already deleted its Radius environment, but Radius couldn't check whether it also started removing the environment's AWS access. ${policy.message} Radius stopped before making further changes. Fix that, then delete the environment again.`
+    };
+  }
+  return { kind: policy.present ? "workflow" : "skip" };
+}
+
 /**
  * Run (or resume) an environment-deletion operation to completion.
  *
@@ -418,6 +469,19 @@ export async function runEnvironmentDeletion(
   op: DeletionOperation,
   ports: EnvironmentDeletionPorts
 ): Promise<void> {
+  if ((await runDeletionPass(op, ports, false)) === "workflow-required") {
+    await runDeletionPass(op, ports, true);
+  }
+}
+
+// One pass through the stages. Returns "workflow-required" when the deploy
+// role's lock showed the workflow can't be skipped after all; the stages are
+// then reset so the next pass runs it. `restarted` is set on that next pass.
+async function runDeletionPass(
+  op: DeletionOperation,
+  ports: EnvironmentDeletionPorts,
+  restarted: boolean
+): Promise<"workflow-required" | undefined> {
   const repo = String(op.repo || "");
   const environment = String(op.environment || "");
   const provider = String(op.provider || "");
@@ -447,39 +511,24 @@ export async function runEnvironmentDeletion(
   // policy could be someone else's change and the workflow's check for
   // deployed applications must still run; with the policy still there,
   // nothing was removed yet, or the environment was set up again since.
+  // The skip is checked again once the deploy role's lock is held, because a
+  // setup in another session can restore the environment before then.
   if (
     stagePending(op, STAGE_DELETE_RADIUS_ENV) &&
     stageState(op, STAGE_DELETE_AWS_ROLE_ACCESS) !== null
   ) {
-    let recorded: boolean;
-    try {
-      recorded = await ports.readRadiusEnvironmentDeleted({
-        repo,
-        environment
-      });
-    } catch (error) {
-      await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, {
-        code: "radius-env-delete-record-unreadable",
-        message: `Could not read the GitHub environment's ${RADIUS_ENVIRONMENT_DELETED_VARIABLE} variable (${ports.errorMessage(error)}), so Radius couldn't tell whether an earlier deletion already deleted the Radius environment. Radius stopped before making further changes. Delete the environment again.`
-      });
+    const evidence = await readSkipEvidence(ports, {
+      repo,
+      environment,
+      roleArn,
+      repoId: Number(op.request?.repoId)
+    });
+    if (evidence.kind === "unreadable") {
+      await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, evidence);
       return;
     }
-    const policy =
-      recorded ?
-        await ports.readAwsEnvironmentPolicy({
-          roleArn,
-          repoId: Number(op.request?.repoId),
-          environment
-        })
-      : null;
-    if (policy && !policy.ok) {
-      await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, {
-        code: "aws-environment-policy-unreadable",
-        message: `An earlier deletion of this environment already deleted its Radius environment, but Radius couldn't check whether it also started removing the environment's AWS access. ${policy.message} Radius stopped before making further changes. Fix that, then delete the environment again.`
-      });
-      return;
-    }
-    if (policy && !policy.present) {
+    setContext(op, { [SKIPPED_WORKFLOW_CONTEXT]: evidence.kind === "skip" });
+    if (evidence.kind === "skip") {
       enterStage(op, STAGE_DELETE_RADIUS_ENV);
       addStep(op, {
         stage: STAGE_DELETE_RADIUS_ENV,
@@ -659,6 +708,16 @@ export async function runEnvironmentDeletion(
     // Set when GitHub refused the record. The removal then stops before any
     // AWS change.
     const unrecorded: { error: unknown } = { error: null };
+    // Set when the workflow was skipped and the lock shows it no longer can
+    // be. The removal then stops before any AWS change.
+    const lockedCheck: { evidence: SkipEvidence | null } = { evidence: null };
+    const context: unknown = op.context;
+    const skippedWorkflow =
+      awsStagePending &&
+      typeof context === "object" &&
+      context !== null &&
+      SKIPPED_WORKFLOW_CONTEXT in context &&
+      context[SKIPPED_WORKFLOW_CONTEXT] === true;
     try {
       removal = await ports.removeAwsEnvironmentAccess({
         repo,
@@ -676,8 +735,21 @@ export async function runEnvironmentDeletion(
           setContext(op, { awsDeployIdentityLock: lock });
           await ports.persist();
           // Under the lock, so a setup holding it can't set the record back
-          // to false between this write and the first AWS change.
+          // to false, or restore the policy, between these checks and the
+          // first AWS change.
           if (!awsStagePending) return;
+          if (skippedWorkflow) {
+            const evidence = await readSkipEvidence(ports, {
+              repo,
+              environment,
+              roleArn,
+              repoId: Number(op.request?.repoId)
+            });
+            if (evidence.kind !== "skip") {
+              lockedCheck.evidence = evidence;
+              throw new Error("The delete workflow can no longer be skipped.");
+            }
+          }
           try {
             await ports.recordRadiusEnvironmentDeleted({ repo, environment });
           } catch (error) {
@@ -730,6 +802,38 @@ export async function runEnvironmentDeletion(
       removal = { ok: false as const, message: ports.errorMessage(error) };
     }
     setContext(op, { awsLockWait: null });
+    if (lockedCheck.evidence?.kind === "unreadable") {
+      await stopUnconfirmedAws(
+        op,
+        ports,
+        STAGE_DELETE_AWS_ROLE_ACCESS,
+        lockedCheck.evidence
+      );
+      return;
+    }
+    if (lockedCheck.evidence?.kind === "workflow") {
+      // A setup restored the environment after this deletion chose to skip
+      // the workflow. Nothing in AWS changed, so the workflow, with its check
+      // for deployed applications, runs after all.
+      setStageState(op, STAGE_DELETE_RADIUS_ENV, "pending");
+      setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "pending");
+      setContext(op, { [SKIPPED_WORKFLOW_CONTEXT]: false });
+      addStep(op, {
+        stage: STAGE_DELETE_RADIUS_ENV,
+        kind: "observation",
+        label:
+          "The environment was set up again after this deletion skipped the delete workflow, so it runs the workflow",
+        state: "succeeded"
+      });
+      await ports.persist();
+      if (!restarted) return "workflow-required";
+      await stopUnconfirmedAws(op, ports, STAGE_DELETE_RADIUS_ENV, {
+        code: "aws-environment-changed",
+        message:
+          "The environment was set up again twice while Radius was deleting it, so Radius stopped before changing anything in AWS. Retry the deletion."
+      });
+      return;
+    }
     if (unrecorded.error !== null) {
       addStep(op, {
         stage: STAGE_DELETE_AWS_ROLE_ACCESS,
