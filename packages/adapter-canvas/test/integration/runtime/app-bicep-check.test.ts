@@ -819,6 +819,81 @@ describe("provider value rules", () => {
     assert.match(result.stderr, /--provider must be azure or aws\./u);
   });
 
+  describe("an AWS output that the Azure types lack", () => {
+    // Bicep's text for each AWS output that an AWS-completed model can read.
+    const missing = (type: string, property: string) => ({
+      ruleId: "BCP053",
+      level: "error",
+      message: {
+        text: `The type "${type}Properties" does not contain property "${property}". Available properties include "application", "environment".`
+      }
+    });
+
+    function runWithFindings(args: string[], findings: unknown[]) {
+      const directory = temporaryDirectory();
+      const app = path.join(directory, "app.bicep");
+      fs.writeFileSync(app, "");
+      return spawnSync(process.execPath, [checker, app, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, ...fakeBicep(directory, sarif(findings), 1) }
+      });
+    }
+
+    it.each([
+      ["objectStorage", "region"],
+      ["objectStorage", "awsIamPolicy"],
+      ["models", "region"],
+      ["models", "awsIamPolicy"],
+      ["search", "awsIamPolicy"],
+      ["search", "region"]
+    ])(
+      "tells an Azure plan to remove the %s %s setting and complete for Azure",
+      (type, property) => {
+        const result = runWithFindings(
+          ["--provider", "azure"],
+          [missing(type, property)]
+        );
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(
+          result.stderr,
+          new RegExp(
+            `error BCP053: The type "${type}Properties" does not contain property "${property}"\\..* Only the AWS Recipes return ${property}, so this model's settings were completed for AWS\\. Remove each setting that reads ${property}, then run radius-app-complete for Azure`,
+            "u"
+          )
+        );
+      }
+    );
+
+    it.each([
+      [
+        "an AWS plan",
+        ["--provider", "aws"],
+        missing("objectStorage", "region")
+      ],
+      ["a run without a provider", [], missing("models", "region")],
+      [
+        "another property",
+        ["--provider", "azure"],
+        missing("objectStorage", "protocol")
+      ],
+      [
+        "another type",
+        ["--provider", "azure"],
+        missing("containers", "region")
+      ],
+      [
+        "another rule",
+        ["--provider", "azure"],
+        { ...missing("objectStorage", "region"), ruleId: "BCP083" }
+      ]
+    ])("gives no AWS hint for %s", (_label, args, finding) => {
+      const result = runWithFindings(args, [finding]);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /does not contain property/u);
+      assert.doesNotMatch(result.stderr, /Only the AWS Recipes return/u);
+    });
+  });
+
   it.each([
     [
       "aws",

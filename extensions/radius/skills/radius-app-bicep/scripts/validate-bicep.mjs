@@ -267,6 +267,13 @@ function report(message) {
   console.error(message);
 }
 
+// The AWS outputs are in the newer Radius types that AWS models compile
+// against, not in the release that Azure uses. A model completed for AWS reads
+// them in its settings, so planning it for Azure fails on them. The settings
+// belong to Stage 3, which rewrites them for Azure.
+const AWS_ONLY_OUTPUT =
+  /^The type "(?:objectStorage|models|search)Properties" does not contain property "(region|awsIamPolicy)"\./u;
+
 // What to write instead, for the diagnostics that have one correct answer.
 //
 // Bicep says what is wrong but not what to replace it with, and the linter
@@ -287,7 +294,14 @@ function report(message) {
 // produces it for a Radius type. Asserting the schema flag outright would state
 // a fact this function never checked, and would misattribute the cause for any
 // secure-annotated type that does not derive it from `x-radius-sensitive`.
-function repairHint(ruleId, text) {
+function repairHint(ruleId, text, provider) {
+  const awsOutput =
+    ruleId === "BCP053" && provider === "azure" ?
+      AWS_ONLY_OUTPUT.exec(text)?.[1]
+    : undefined;
+  if (awsOutput !== undefined) {
+    return ` Only the AWS Recipes return ${awsOutput}, so this model's settings were completed for AWS. Remove each setting that reads ${awsOutput}, then run radius-app-complete for Azure, which wires those settings again from what the Azure Recipes return.`;
+  }
   if (ruleId === "BCP037" && /\bcodeReference\b/u.test(text)) {
     return " For a Radius.Resources custom type, add the optional codeReference string property to custom-types.yaml and republish custom-types.tgz before compiling again.";
   }
@@ -303,7 +317,7 @@ function repairHint(ruleId, text) {
   return "";
 }
 
-function printDiagnostic(result) {
+function printDiagnostic(result, provider) {
   const physical = result.locations?.[0]?.physicalLocation;
   const source = physical?.artifactLocation?.uri;
   const region = physical?.region;
@@ -332,7 +346,7 @@ function printDiagnostic(result) {
       result.message.text
     : "Bicep reported a diagnostic.";
   report(
-    `${location ? `${location}: ` : ""}${level}${rule}: ${text}${repairHint(result.ruleId, text)}`
+    `${location ? `${location}: ` : ""}${level}${rule}: ${text}${repairHint(result.ruleId, text, provider)}`
   );
 }
 
@@ -1704,7 +1718,7 @@ async function check(app, staged, baseline = null, provider = null) {
   }
 
   if (notice) console.error(notice[0].trimEnd());
-  compilerFindings.forEach(printDiagnostic);
+  for (const finding of compilerFindings) printDiagnostic(finding, provider);
   const compilerFailed = compilerFindings.some(isFailure);
   if (compiled.status !== EXIT_SUCCESS) {
     if (compilerFailed) {

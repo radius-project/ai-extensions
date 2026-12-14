@@ -4,8 +4,10 @@
 // It asks the extension-managed `rad` binary for the exact Radius commit,
 // downloads that release's generated Bicep definitions from a pinned source,
 // converts them into compact model-facing schemas, includes exact matching
-// registrations and digest-verified implementations from the release-pinned Azure
+// registrations and digest-verified implementations from the release-pinned
 // Recipe pack, and wires the matching Radius extension into staged bicepconfig.json.
+// An AWS run (--provider aws) reads and pins AWS_RADIUS_TYPES instead, the newer
+// Radius types that AWS models compile against.
 //
 // It prints a readable card for each type and a short Recipe summary, and saves
 // the full JSON contract outside the repository, at the path it prints last.
@@ -24,6 +26,7 @@ import {
 } from "../../../../../packages/adapter-shared/src/rad-process.mjs";
 import {
   RADIUS_EXTENSION_REGISTRY,
+  RADIUS_GHCR_EXTENSION_REGISTRY,
   isRadiusEdgeRelease,
   isRadiusPullRequestRelease,
   radiusEdgeAuthorizationError,
@@ -36,6 +39,7 @@ import {
   AWS_EKS_RECIPE_PACK,
   RECIPE_PACK_REPO
 } from "../../../../../packages/core/src/modeling/recipe-pack.ts";
+import { AWS_RADIUS_TYPES } from "../../../../../packages/core/src/workflows/aws-radius-release.ts";
 import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -302,36 +306,55 @@ function savedRadiusVersion(radiusDir) {
     : "";
 }
 
-// Decides what to do with a configured Radius pin that differs from the one the
-// managed CLI needs. Keep an equivalent release pin, move an older one, and
-// throw on conflicts.
+// Decides what to do with a configured Radius pin that differs from `target`,
+// the one this run needs: the managed CLI's extension, or the AWS types for an
+// AWS run. Keep an equivalent release pin, move an older one, and throw on
+// conflicts.
 //
 // Modeling owns release pins from the Radius registry, including legacy pins
 // whose origin record has no saved version. A pin NEWER than the CLI is never
 // moved back: moving it would put the model on older types for everyone else
 // on the branch.
-function mayMoveRadiusPin(configured, extension, saved, source) {
+function mayMoveRadiusPin(configured, target, cliExtension, saved, source) {
   const pinVersion = radiusVersionFromExtensionRef(configured);
-  const cliVersion = radiusVersionFromExtensionRef(extension);
+  const cliVersion = radiusVersionFromExtensionRef(cliExtension);
   const order = compareRadiusVersions(pinVersion, cliVersion);
   if (order !== null && order > 0) {
     throw new Error(
-      `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${extension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
+      `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${cliExtension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
     );
   }
-  if (order !== null) return order < 0;
-  // Rolling pins need matching provenance, even for the ACR-to-GHCR rename.
+  // An equivalent release pin is kept only when the run needs the CLI's types.
+  if (order !== null) return order < 0 || target !== cliExtension;
+  // Rolling pins, and the AWS types pinned by digest, which read as edge, need
+  // matching provenance, even for the ACR-to-GHCR rename.
   if (
     (pinVersion === "edge" || pinVersion === "latest") &&
     saved === pinVersion &&
     (compareRadiusVersions(cliVersion, cliVersion) !== null ||
       (configured === `${RADIUS_EXTENSION_REGISTRY}:latest` &&
-        extension === radiusExtensionRefForRelease("edge")))
+        cliExtension === radiusExtensionRefForRelease("edge")))
   ) {
     return true;
   }
   throw new Error(
-    `Configured Radius extension "${configured}" in "${source}" cannot be updated automatically to managed Radius extension "${extension}", so it was left unchanged. Ask the user to set extensions.radius to "${extension}" or remove it, then run modeling again.`
+    `Configured Radius extension "${configured}" in "${source}" cannot be updated automatically to managed Radius extension "${target}", so it was left unchanged. Ask the user to set extensions.radius to "${target}" or remove it, then run modeling again.`
+  );
+}
+
+// The Radius types a run compiles against: AWS's own for an AWS run, and the
+// managed CLI's otherwise.
+function targetExtension(cliExtension, provider) {
+  return provider === "aws" ? AWS_RADIUS_TYPES.extension : cliExtension;
+}
+
+// An AWS types pin, by digest. A run without a provider (Stage 1) keeps it,
+// because a model planned or completed for AWS may read the AWS outputs, and
+// Stage 1 keeps that later-stage content.
+function isAwsTypesPin(ref) {
+  return (
+    radiusVersionFromExtensionRef(ref) === "edge" &&
+    ref.startsWith(`${RADIUS_GHCR_EXTENSION_REGISTRY}@`)
   );
 }
 
@@ -347,10 +370,12 @@ function awsExtensionFor(extension) {
     : undefined;
 }
 
+// `extension` is the managed CLI's Radius extension. `provider` is the run's
+// `--provider`, or undefined for a run without one.
 export async function writeStagedBicepConfig(
   stagingInput,
   extension,
-  provider = "azure"
+  provider
 ) {
   const stagingDir = validateStagingDirectory(stagingInput);
   const staged = path.join(stagingDir, "bicepconfig.json");
@@ -385,18 +410,21 @@ export async function writeStagedBicepConfig(
   }
   const configured =
     typeof configuredRadius === "string" ? configuredRadius.trim() : "";
+  const target = targetExtension(extension, provider);
   const radius =
     (
       configured !== "" &&
-      configured !== extension &&
+      configured !== target &&
+      !(provider === undefined && isAwsTypesPin(configured)) &&
       mayMoveRadiusPin(
         configured,
+        target,
         extension,
         savedRadiusVersion(path.dirname(stagingDir)),
         source
       )
     ) ?
-      extension
+      target
     : configured;
   const aws =
     provider === "aws" && extensions.aws === undefined ?
@@ -412,7 +440,7 @@ export async function writeStagedBicepConfig(
     },
     extensions: {
       ...extensions,
-      radius: radius || extension,
+      radius: radius || target,
       ...(aws === undefined ? {} : { aws })
     }
   };
@@ -958,15 +986,19 @@ export async function resolveRadiusTypes(selectors, options = {}) {
   let stage = "managed Radius identity";
   try {
     const identity = await queryManagedRadiusIdentity(options);
+    // An AWS run reads the types that AWS models compile against. Its Recipes
+    // still come from the managed release.
+    const typesCommit =
+      options.provider === "aws" ? AWS_RADIUS_TYPES.commit : identity.commit;
 
     stage = "generated resource index";
     const index = await loadGeneratedJson(
       "index.json",
-      identity.commit,
+      typesCommit,
       validateGeneratedIndex,
       options
     );
-    if (index.cacheReady) await pruneCachedCommits(identity.commit, options);
+    if (index.cacheReady) await pruneCachedCommits(typesCommit, options);
     const loadedTypes = new Map();
     const resources = [];
     const notFound = [];
@@ -998,7 +1030,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
       if (types === undefined) {
         types = await loadGeneratedJson(
           selected.reference.relativePath,
-          identity.commit,
+          typesCommit,
           validateGeneratedTypes,
           options
         );
@@ -1018,7 +1050,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
         );
         types = await loadGeneratedJson(
           selected.reference.relativePath,
-          identity.commit,
+          typesCommit,
           validateGeneratedTypes,
           { ...options, skipCache: true }
         );

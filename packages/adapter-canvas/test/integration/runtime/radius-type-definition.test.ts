@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AWS_RADIUS_TYPES } from "@radius-project/core";
 import {
   STAGING_DIR_PREFIX,
   STAGING_RUN_RECORD
@@ -1464,6 +1465,44 @@ describe("network and cache behavior", () => {
     ]);
   });
 
+  it("reads the AWS types at their pinned commit and the Recipes at the managed release", async () => {
+    const index = (at: string) =>
+      `${generatedRoot}/${at}/hack/bicep-types-radius/generated/index.json`;
+    const awsCalls: string[] = [];
+    const awsCache = temporaryDirectory();
+    const aws = await resolver.resolveRadiusTypes(
+      ["Radius.Compute/containers"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: awsCache,
+        provider: "aws",
+        warn: () => {},
+        fetchImpl: fixtureFetch(awsCalls)
+      }
+    );
+
+    expect(aws.extension).toBe(identity.extension);
+    expect(awsCalls).toContain(index(AWS_RADIUS_TYPES.commit));
+    expect(awsCalls).not.toContain(index(commit));
+    expect(awsCalls).toContain(`${generatedRoot}/${commit}/${defaultsPath}`);
+    expect(
+      fs.existsSync(cacheFile(awsCache, "index.json", AWS_RADIUS_TYPES.commit))
+    ).toBe(true);
+
+    for (const provider of ["azure", undefined]) {
+      const calls: string[] = [];
+      await resolver.resolveRadiusTypes(["Radius.Compute/containers"], {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        provider,
+        recipes: provider !== undefined,
+        fetchImpl: fixtureFetch(calls)
+      });
+      expect(calls).toContain(index(commit));
+      expect(calls).not.toContain(index(AWS_RADIUS_TYPES.commit));
+    }
+  });
+
   it("loads no Recipe data when Recipes are not requested", async () => {
     const calls: string[] = [];
     const contract = await resolver.resolveRadiusTypes(
@@ -2914,6 +2953,51 @@ describe("command boundary", () => {
     );
   });
 
+  it.each([
+    [["--provider", "aws"], AWS_RADIUS_TYPES.extension],
+    [["--provider", "azure"], identity.extension],
+    [["--no-recipes"], AWS_RADIUS_TYPES.extension]
+  ])(
+    "stages the Radius types that %j needs over an AWS model",
+    async (flags, expected) => {
+      const root = temporaryDirectory();
+      const staging = stagingDirectory(root);
+      fs.writeFileSync(
+        path.join(root, ".radius", "bicepconfig.json"),
+        JSON.stringify({ extensions: { radius: AWS_RADIUS_TYPES.extension } })
+      );
+      fs.writeFileSync(
+        path.join(root, ".radius", "app.origin.json"),
+        JSON.stringify({ radiusVersion: "edge" })
+      );
+      let stdout = "";
+      let stderr = "";
+      const status = await resolver.main(
+        [...flags, "--staging", staging, "Radius.Core/applications"],
+        {
+          stdout: { write: (value: string) => (stdout += value) },
+          stderr: { write: (value: string) => (stderr += value) },
+          resolve: async () => ({
+            contractVersion: 1,
+            extension: identity.extension,
+            resources: [],
+            notFound: []
+          })
+        }
+      );
+
+      expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
+      temporaryDirectories.add(
+        path.dirname(stdout.trimEnd().split(": ").at(-1) ?? "")
+      );
+      expect(
+        JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        ).extensions.radius
+      ).toBe(expected);
+    }
+  );
+
   it.each([false, true])(
     "resolves a legacy pin upgrade and can abort without publishing (staged evidence invalid: %s)",
     async (invalidEvidence) => {
@@ -3289,6 +3373,7 @@ describe("command boundary", () => {
 describe("staged Bicep configuration", () => {
   it("registers the AWS extension of the same release for AWS only", async () => {
     const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
+    const awsRadius = AWS_RADIUS_TYPES.extension;
     const extensionsFor = async (
       provider: string,
       current?: Record<string, string>,
@@ -3307,18 +3392,20 @@ describe("staged Bicep configuration", () => {
       ).extensions;
     };
 
+    // The AWS resource types come from the CLI's release, even though the
+    // Radius types come from AWS_RADIUS_TYPES.
     expect(await extensionsFor("aws")).toEqual({
-      radius,
+      radius: awsRadius,
       aws: "br:ghcr.io/radius-project/bicep-types-aws:0.63"
     });
     expect(await extensionsFor("azure")).toEqual({ radius });
     expect(await extensionsFor("aws", { aws: "br:example.io/aws:1" })).toEqual({
-      radius,
+      radius: awsRadius,
       aws: "br:example.io/aws:1"
     });
     // A release whose Radius extension is not on GHCR has no AWS extension.
     expect(await extensionsFor("aws", undefined, identity.extension)).toEqual({
-      radius: identity.extension
+      radius: awsRadius
     });
   });
 
@@ -3745,6 +3832,102 @@ describe("updating Radius-owned release pins", () => {
       ).extensions.radius
     ).toBe(pin);
     expect(fs.readFileSync(current, "utf8")).toBe(currentText);
+  });
+
+  const awsPin = AWS_RADIUS_TYPES.extension;
+  const olderAwsPin = `br:ghcr.io/radius-project/bicep-types-radius@sha256:${"1".repeat(64)}`;
+  const staged = (staging: string) =>
+    JSON.parse(fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8"))
+      .extensions.radius;
+
+  it.each([
+    ["the managed release", identity.extension, origin("0.60")],
+    ["an older release with no origin record", `${registry}:0.59`, null],
+    ["a saved edge pin", edge, origin("edge")],
+    ["an older AWS types pin", olderAwsPin, origin("edge")],
+    ["the AWS types pin", awsPin, null]
+  ])(
+    "pins the AWS types over %s for an AWS run",
+    async (_label, pin, originText) => {
+      const { staging, current, currentText } = arrange({
+        pin,
+        origin: originText
+      });
+
+      await resolver.writeStagedBicepConfig(staging, identity.extension, "aws");
+      await resolver.writeStagedBicepConfig(staging, identity.extension, "aws");
+
+      expect(staged(staging)).toBe(awsPin);
+      expect(fs.readFileSync(current, "utf8")).toBe(currentText);
+    }
+  );
+
+  it("moves a saved AWS types pin back to the managed release for an Azure run", async () => {
+    const { staging } = arrange({ pin: awsPin, origin: origin("edge") });
+
+    await resolver.writeStagedBicepConfig(staging, identity.extension, "azure");
+
+    expect(staged(staging)).toBe(identity.extension);
+  });
+
+  it.each([
+    ["the AWS types pin", awsPin, origin("edge")],
+    ["an older AWS types pin with no origin record", olderAwsPin, null]
+  ])(
+    "keeps %s for a run without a provider",
+    async (_label, pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
+
+      await resolver.writeStagedBicepConfig(staging, identity.extension);
+
+      expect(staged(staging)).toBe(pin);
+    }
+  );
+
+  it("still moves a saved edge tag for a run without a provider", async () => {
+    const { staging } = arrange({ pin: edge, origin: origin("edge") });
+
+    await resolver.writeStagedBicepConfig(staging, identity.extension);
+
+    expect(staged(staging)).toBe(identity.extension);
+  });
+
+  it.each([
+    ["an edge pin the last run did not save", edge, origin("0.60"), "aws"],
+    ["a local package", "./radius.tgz", origin(""), "aws"],
+    [
+      "an AWS types pin the last run did not save",
+      awsPin,
+      origin("0.60"),
+      "azure"
+    ]
+  ])(
+    "leaves %s unchanged and fails",
+    async (_label, pin, originText, provider) => {
+      const { staging } = arrange({ pin, origin: originText });
+      const target = provider === "aws" ? awsPin : identity.extension;
+
+      await expect(
+        resolver.writeStagedBicepConfig(staging, identity.extension, provider)
+      ).rejects.toThrow(
+        `cannot be updated automatically to managed Radius extension "${target}"`
+      );
+      expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    }
+  );
+
+  it("never moves a release pin newer than the managed CLI to the AWS types", async () => {
+    const { staging } = arrange({
+      pin: `${registry}:0.61`,
+      origin: origin("0.61")
+    });
+
+    await expect(
+      resolver.writeStagedBicepConfig(staging, identity.extension, "aws")
+    ).rejects.toThrow(
+      `is newer than the managed Radius CLI's ("${identity.extension}")`
+    );
+    expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
   });
 
   it.each([

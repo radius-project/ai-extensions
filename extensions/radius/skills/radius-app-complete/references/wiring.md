@@ -6,6 +6,7 @@ Each pattern shows one shape. Check the facts for your model with the type cards
 
 - A database whose credentials you choose
 - A service whose Recipe makes the credential
+- The Region of an AWS service
 - A credential property that takes a secret resource
 - The app's own secrets
 - Another workload in the app
@@ -58,6 +59,10 @@ Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recip
 - Part of a value that you compose: give the container a connection, `connections: { rediscache: { source: redisCache.id } }`, and use `$(CONNECTION_REDISCACHE_ACCESSKEY)` inside an env value. The containers Recipe sets `CONNECTION_<CONNECTION NAME>_<KEY>` for each property and secret of a connected resource, unless the connection sets `disableDefaultEnvVars: true`. Each name is the connection key and the key in upper case, with no `_` added: the connection `redisCache` and the key `accessKey` give `CONNECTION_REDISCACHE_ACCESSKEY`. In a plain env value, Kubernetes expands `$(NAME)` only for secret-backed variables and plain values whose names sort before it. Ordinary `CONNECTION_*` values come last, so a plain value cannot read them.
 
 Do not invent a password for these services.
+
+## The Region of an AWS service
+
+On AWS, the object storage and AI model Recipes return the AWS Region of the S3 bucket or the Bedrock model as `region`. When the app reads a Region setting for its S3 or Bedrock client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. Azure Recipes do not return `region`.
 
 ## A credential property that takes a secret resource
 
