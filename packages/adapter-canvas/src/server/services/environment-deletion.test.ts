@@ -267,6 +267,16 @@ describe("runEnvironmentDeletion — azure happy path", () => {
   });
 });
 
+function credential(id: string) {
+  return {
+    id,
+    name: "github-octo-app-dev-mutable",
+    subject: "",
+    issuer: "https://token.actions.githubusercontent.com",
+    audiences: ["api://AzureADTokenExchange"]
+  };
+}
+
 describe("runEnvironmentDeletion — GHCR state package", () => {
   // GitHub and GHCR as an Azure deletion sees them, through the real GitHub
   // environment delete and list helpers. The list can lag a delete by `lag`
@@ -280,7 +290,9 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
       stale: [] as string[],
       listFailures: 0,
       packageFault: null as "refused" | "answer lost" | null,
-      beforePackageDelete: null as (() => void) | null
+      beforePackageDelete: null as (() => void) | null,
+      credentials: [credential("c1")],
+      provenance: createdProvenance()
     };
     const runGh = async (args: string[]) => {
       const path = args.find((arg) => arg.startsWith("/repos/")) ?? "";
@@ -314,15 +326,12 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
       return "deleted" as const;
     });
     const ports = makePorts({
-      runAz: async (args) =>
-        args.includes("list") ?
-          ok(
-            JSON.stringify([
-              { id: "c1", name: "github-octo-app-dev-mutable", subject: "" }
-            ])
-          )
-        : ok(""),
-      readCredentialProvenance: () => createdProvenance(),
+      readCredentialProvenance: () => world.provenance,
+      removeCredentialProvenance: vi.fn(async (_clientId, credentialId) => {
+        world.provenance = world.provenance.filter(
+          (record) => record.credentialId !== credentialId
+        );
+      }),
       deleteGitHubEnvironment: ({ repo, environment }) =>
         deleteGitHubEnvironmentIdempotent(repo, environment, {
           runGh,
@@ -335,7 +344,30 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
         }),
       deleteStatePackage
     });
+    // The app registration's federated credentials, as az reads them.
+    ports.runAz = vi.fn(async (args: string[]) => {
+      const id = args[args.indexOf("--federated-credential-id") + 1];
+      if (args.includes("list")) return ok(JSON.stringify(world.credentials));
+      const live = world.credentials.find((credential) => credential.id === id);
+      if (args.includes("show")) {
+        return live ? ok(JSON.stringify(live)) : fail("ResourceNotFound");
+      }
+      if (args.includes("delete")) {
+        world.credentials = world.credentials.filter((entry) => entry !== live);
+        return ok("");
+      }
+      return ok("[]");
+    });
     return { world, ports, deleteStatePackage };
+  }
+
+  // What setup of dev again leaves: the GitHub environment, the package it
+  // adopts, and a new federated credential with its provenance.
+  function setUpAgain(world: ReturnType<typeof packageWorld>["world"]) {
+    world.environments.add("dev");
+    world.statePackage = true;
+    world.credentials.push(credential("c2"));
+    world.provenance.push({ ...createdProvenance()[0], credentialId: "c2" });
   }
 
   function warningCode(op: { steps: Array<{ kind?: unknown }> }) {
@@ -467,6 +499,48 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
     expect(readGitHubEnvironmentExists).toHaveBeenCalledOnce();
     expect(op.state).toBe("succeeded");
   });
+
+  // A stage that ends in warning made its change, then kept something or
+  // couldn't clear a local record. Retry deletion must not run it again,
+  // because its names may now reach an environment set up again since.
+  it.each([
+    ["credential", STAGE_DELETE_CREDENTIAL],
+    ["GitHub environment", STAGE_DELETE_GITHUB_ENV]
+  ])(
+    "keeps everything of an environment set up again before Retry deletion, after a %s stage warning",
+    async (_label, warned) => {
+      const { world, ports } = packageWorld();
+      const local = vi.fn(async () => {
+        throw new Error("disk locked");
+      });
+      if (warned === STAGE_DELETE_CREDENTIAL) {
+        ports.removeCredentialProvenance = local;
+      } else {
+        ports.clearEnvironmentCredentialProvenance = local;
+      }
+      world.packageFault = "refused";
+      const op = makeOp();
+
+      await runEnvironmentDeletion(op, ports);
+
+      expect(stage(op, warned)).toBe("warning");
+      expect(op.failure.code).toBe("state-package-delete-failed");
+      expect(world.credentials).toEqual([]);
+      expect(world.environments.has("dev")).toBe(false);
+
+      setUpAgain(world);
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+
+      expect(world.credentials).toEqual([credential("c2")]);
+      expect(world.environments.has("dev")).toBe(true);
+      expect(world.statePackage).toBe(true);
+      expect(stage(op, warned)).toBe("warning");
+      expect(op.state).toBe("succeeded_with_warnings");
+      expect(canRetryDeletion(op)).toMatchObject({ ok: false });
+    }
+  );
   it("treats a manually deleted package as converged", async () => {
     const op = makeOp();
     const ports = makePorts({

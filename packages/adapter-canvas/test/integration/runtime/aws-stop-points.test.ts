@@ -751,6 +751,7 @@ describe.each(["new", "reused"] as const)(
             (step: { kind: string }) => step.kind === "warning"
           )?.warning?.code
         ).toBe("state-package-environment-exists");
+        expect(actionIds(op.operationId)).not.toContain("retry-deletion");
       }
     );
 

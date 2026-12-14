@@ -76,7 +76,7 @@ A developer has a working `dev` environment and clicks **Delete Env**. Deletion 
 
 #### User story 2
 
-A delete run fails partway — say the federated-credential delete errors. The progress panel offers **Retry deletion**. The durable retry command reopens the same operation, preserves completed stages, and resumes at the first failed, warning, or skipped stage. Because each destructive stage treats a confirmed-missing target as convergence, the run does not fail on already-deleted pieces.
+A delete run fails partway — say the federated-credential delete errors. The progress panel offers **Retry deletion**. The durable retry command reopens the same operation, preserves completed stages, and resumes at the first failed or skipped stage. A stage that ended in a warning already made its change and only kept something or couldn't clear a local record, so retry doesn't run it again: by then its names may reach an environment set up again with the same name. Because each destructive stage treats a confirmed-missing target as convergence, the run does not fail on already-deleted pieces.
 
 ## User experience (if applicable)
 
