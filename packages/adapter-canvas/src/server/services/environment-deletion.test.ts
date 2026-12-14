@@ -155,7 +155,7 @@ function makePorts(
       throw new Error("unexpected AWS lock removal");
     }),
     recordRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
-    readRadiusEnvironmentDeleted: vi.fn(async () => false),
+    readRadiusEnvironmentDeleted: vi.fn(async () => "not_recorded" as const),
     readAwsEnvironmentPolicy: vi.fn(async () => {
       throw new Error("unexpected AWS policy read");
     }),
@@ -1496,7 +1496,7 @@ describe("runEnvironmentDeletion — AWS", () => {
       const ports = makePorts({
         readRadiusEnvironmentDeleted: vi.fn(async () => {
           order.push("read");
-          return false;
+          return "not_recorded" as const;
         }),
         deleteRadiusEnvironment: vi.fn(async () => {
           order.push("radius");
@@ -1609,7 +1609,7 @@ describe("runEnvironmentDeletion — AWS", () => {
       const op = makeAwsOp();
       const order: string[] = [];
       const ports = makePorts({
-        readRadiusEnvironmentDeleted: vi.fn(async () => true),
+        readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
         readAwsEnvironmentPolicy: vi.fn(async () => {
           order.push("policy");
           return { ok: true as const, present: false };
@@ -1654,8 +1654,16 @@ describe("runEnvironmentDeletion — AWS", () => {
     it.each([
       // Each read in turn: before the lock, under it, then before the
       // workflow on the second pass.
-      ["the record is cleared", [true, false, false], [true]],
-      ["the policy is back", [true, true, false], [true, false]]
+      [
+        "the record is cleared",
+        ["recorded", "not_recorded", "not_recorded"],
+        [true]
+      ],
+      [
+        "the policy is back",
+        ["recorded", "recorded", "not_recorded"],
+        [true, false]
+      ]
     ] as const)(
       "runs the workflow when, by the time the lock is held, %s",
       async (_label, records, policiesGone) => {
@@ -1665,7 +1673,7 @@ describe("runEnvironmentDeletion — AWS", () => {
         const gone = [...policiesGone];
         const ports = makePorts({
           readRadiusEnvironmentDeleted: vi.fn(
-            async () => recorded.shift() ?? false
+            async () => recorded.shift() ?? "not_recorded"
           ),
           readAwsEnvironmentPolicy: vi.fn(async () => ({
             ok: true as const,
@@ -1709,8 +1717,8 @@ describe("runEnvironmentDeletion — AWS", () => {
       const ports = makePorts({
         readRadiusEnvironmentDeleted: vi
           .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
-          .mockResolvedValueOnce(false)
-          .mockResolvedValue(false),
+          .mockResolvedValueOnce("not_recorded")
+          .mockResolvedValue("not_recorded"),
         readAwsEnvironmentPolicy: vi.fn(async () => ({
           ok: true as const,
           present: true
@@ -1729,16 +1737,16 @@ describe("runEnvironmentDeletion — AWS", () => {
         {
           readRadiusEnvironmentDeleted: vi
             .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
-            .mockResolvedValueOnce(true)
+            .mockResolvedValueOnce("recorded")
             .mockRejectedValueOnce(new Error("HTTP 502"))
-            .mockResolvedValue(true)
+            .mockResolvedValue("recorded")
         },
         "radius-env-delete-record-unreadable"
       ],
       [
         "the policy",
         {
-          readRadiusEnvironmentDeleted: vi.fn(async () => true),
+          readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
           readAwsEnvironmentPolicy: vi
             .fn<EnvironmentDeletionPorts["readAwsEnvironmentPolicy"]>()
             .mockResolvedValueOnce({ ok: true, present: false })
@@ -1782,10 +1790,16 @@ describe("runEnvironmentDeletion — AWS", () => {
     it("stops before any AWS change when the environment changes again after the workflow restarted", async () => {
       const op = makeAwsOp();
       const order: string[] = [];
-      const recorded = [true, false, true, false];
+      const recorded = [
+        "recorded",
+        "not_recorded",
+        "recorded",
+        "not_recorded"
+      ] as const;
+      const reads: Array<(typeof recorded)[number]> = [...recorded];
       const ports = makePorts({
         readRadiusEnvironmentDeleted: vi.fn(
-          async () => recorded.shift() ?? false
+          async () => reads.shift() ?? "not_recorded"
         ),
         readAwsEnvironmentPolicy: vi.fn(async () => ({
           ok: true as const,
@@ -1806,6 +1820,29 @@ describe("runEnvironmentDeletion — AWS", () => {
       expect(radiusStageOf(op)).toBe("failed");
     });
 
+    it("finishes the cleanup without the workflow once another deletion removed the GitHub environment", async () => {
+      const op = makeAwsOp();
+      const order: string[] = [];
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(
+          async () => "environment_missing" as const
+        ),
+        recordRadiusEnvironmentDeleted: vi.fn(
+          async () => "environment_missing" as const
+        ),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing, order),
+        deleteGitHubEnvironment: vi.fn(async () => ({
+          outcome: "not_found" as const
+        }))
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+      expect(ports.readAwsEnvironmentPolicy).not.toHaveBeenCalled();
+      expect(ports.readRadiusEnvironmentDeleted).toHaveBeenCalledTimes(2);
+      expect(order).toEqual(["lock", "change", "release"]);
+      expect(op.state).toBe("succeeded");
+    });
+
     it("isn't checked again under the lock when the workflow ran", async () => {
       const op = makeAwsOp();
       const ports = makePorts({
@@ -1820,7 +1857,7 @@ describe("runEnvironmentDeletion — AWS", () => {
     it("runs the workflow while the role still has the policy", async () => {
       const op = makeAwsOp();
       const ports = makePorts({
-        readRadiusEnvironmentDeleted: vi.fn(async () => true),
+        readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
         readAwsEnvironmentPolicy: vi.fn(async () => ({
           ok: true as const,
           present: true
@@ -1836,8 +1873,8 @@ describe("runEnvironmentDeletion — AWS", () => {
       const op = makeAwsOp();
       const readRadiusEnvironmentDeleted = vi
         .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
-        .mockResolvedValueOnce(true)
-        .mockResolvedValue(false);
+        .mockResolvedValueOnce("recorded")
+        .mockResolvedValue("not_recorded");
       const ports = makePorts({
         readRadiusEnvironmentDeleted,
         readAwsEnvironmentPolicy: vi.fn(async () => ({
@@ -1874,7 +1911,7 @@ describe("runEnvironmentDeletion — AWS", () => {
           });
         }
         const ports = makePorts({
-          readRadiusEnvironmentDeleted: vi.fn(async () => true),
+          readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
           readAwsEnvironmentPolicy: vi.fn(async () => ({
             ok: false as const,
             message: "No active AWS CLI session."

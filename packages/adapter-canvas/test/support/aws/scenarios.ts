@@ -586,7 +586,8 @@ export async function runDelete(
       (args) => outside.gh(args)
     ),
     readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
-      outside.readGitHubJson
+      outside.readGitHubJson,
+      (args) => outside.gh(args)
     ),
     readAwsEnvironmentPolicy: (input) =>
       readAwsEnvironmentPolicy(input, { runAws: outside.runAws }),

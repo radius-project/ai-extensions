@@ -189,12 +189,12 @@ export interface EnvironmentDeletionPorts {
     repo: string;
     environment: string;
   }): Promise<"recorded" | "environment_missing">;
-  // AWS only: whether the GitHub environment holds that record now. Throws
-  // when GitHub can't be read.
+  // AWS only: whether the GitHub environment holds that record now, or is
+  // confirmed gone. Throws when GitHub can't be read.
   readRadiusEnvironmentDeleted(input: {
     repo: string;
     environment: string;
-  }): Promise<boolean>;
+  }): Promise<"recorded" | "not_recorded" | "environment_missing">;
   // AWS only: whether the deploy role still has the environment's permission
   // policy, read in the role's account. Never changes anything.
   readAwsEnvironmentPolicy(input: {
@@ -430,7 +430,9 @@ async function readSkipEvidence(
   ports: EnvironmentDeletionPorts,
   input: { repo: string; environment: string; roleArn: string; repoId: number }
 ): Promise<SkipEvidence> {
-  let recorded: boolean;
+  let recorded: Awaited<
+    ReturnType<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>
+  >;
   try {
     recorded = await ports.readRadiusEnvironmentDeleted({
       repo: input.repo,
@@ -443,7 +445,11 @@ async function readSkipEvidence(
       message: `Could not read the GitHub environment's ${RADIUS_ENVIRONMENT_DELETED_VARIABLE} variable (${ports.errorMessage(error)}), so Radius couldn't tell whether an earlier deletion already deleted the Radius environment. Radius stopped before making further changes. Delete the environment again.`
     };
   }
-  if (!recorded) return { kind: "workflow" };
+  // Another deletion finished and deleted the GitHub environment. It ran or
+  // rightly skipped the workflow first, and the workflow can't run without
+  // the environment, so this deletion finishes the cleanup.
+  if (recorded === "environment_missing") return { kind: "skip" };
+  if (recorded === "not_recorded") return { kind: "workflow" };
   const policy = await ports.readAwsEnvironmentPolicy({
     roleArn: input.roleArn,
     repoId: input.repoId,

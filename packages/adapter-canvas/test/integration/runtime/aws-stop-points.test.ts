@@ -744,6 +744,75 @@ describe.each(["new", "reused"] as const)(
   }
 );
 
+// The outside calls of a clean delete from after its workflow finished
+// through its GitHub environment delete. After that, no other session can
+// start a delete, because the delete route reads the GitHub environment.
+async function afterWorkflowPoints(role: SetupRole) {
+  const s = await createAwsScenario(role);
+  await completedSetup(s, "succeeded");
+  const start = s.outside.calls.length;
+  await runDelete(s, createDeleteOperation(s));
+  const calls = s.outside.calls.slice(start);
+  const workflow = calls.findIndex(dispatched);
+  const githubDelete = calls.findIndex(
+    (call) => call.command === `DELETE environment ${ENVIRONMENT}`
+  );
+  const points = calls.slice(workflow + 1, githubDelete + 1).map((call) => ({
+    at: call.index - start,
+    command: call.command
+  }));
+  operations.clear();
+  await configureOperationStore(disabledOperationStore());
+  return points;
+}
+
+const secondDeletePoints = {
+  new: await afterWorkflowPoints("new"),
+  reused: await afterWorkflowPoints("reused")
+};
+
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role, with a delete from another session started at each outside call after the first one's workflow",
+  (role) => {
+    it.each(secondDeletePoints[role])("$at $command", async ({ at }) => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const first = createDeleteOperation(s);
+      let second: ReturnType<typeof createDeleteOperation> | null = null;
+      let running: Promise<void> = Promise.resolve();
+      s.outside.interleave(at, async () => {
+        // Admitted while the GitHub environment is still there.
+        second = createDeleteOperation(s, "op_delete_again");
+        running = runDelete(s, second);
+        if (s.aws.locks().length === 0) await running;
+      });
+
+      await runDelete(s, first);
+      await running;
+
+      expect(first.failure).toBeNull();
+      if (!second) throw new Error("The second delete never started.");
+      const again: ReturnType<typeof createDeleteOperation> = second;
+      // A second delete that read the record before the first one wrote it
+      // runs the workflow too, which fails once the first one removed the
+      // role's access. Its Retry deletion then skips the workflow and
+      // finishes. Any other failure is a bug.
+      if (again.failure) {
+        expect(again.failure.code).toBe("radius-env-delete-failed");
+        const dispatches = s.outside.calls.filter(dispatched).length;
+        beginRetryAttempt(again, "deletion");
+        applyDeletionRetry(again);
+        await runDelete(s, again);
+        expect(again.failure).toBeNull();
+        expect(s.outside.calls.filter(dispatched)).toHaveLength(dispatches);
+      }
+      expect(s.aws.locks()).toEqual([]);
+      expect(withoutProvider(s.aws.snapshot())).toEqual(cleanDelete[role].aws);
+      expect(s.github.snapshot()).toEqual(cleanDelete[role].github);
+    });
+  }
+);
+
 describe.each(["new", "reused"] as const)(
   "environment delete on a %s role whose lock release landed but was never saved",
   (role) => {
