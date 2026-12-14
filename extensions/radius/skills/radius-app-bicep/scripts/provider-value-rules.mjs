@@ -15,8 +15,9 @@
 //
 // A rule applies to each resource of its type, because it is a limit of the
 // provider's managed service. Only a value that the model fixes is checked: a
-// string literal, a variable that is one, or a parameter whose default is one.
-// An unset property takes its schema default, and each default meets the rules.
+// string literal, or a variable or parameter whose value or default leads to
+// one. A module's parameter takes the value that its caller passes. An unset
+// property takes its schema default, and each default meets the rules.
 
 function words(text) {
   return new Set(text.trim().split(/\s+/u));
@@ -61,7 +62,10 @@ const AZURE_SQL_USERNAMES = new Set([
   "guest",
   "public"
 ]);
-// The models that the Recipe's fixed model version, 2025-08-07, supports.
+// The schema's default modelVersion, and the models that support it. The
+// Recipe deploys the resource's modelVersion, so a model is checked only when
+// the resource uses this version.
+const AZURE_MODEL_VERSION = "2025-08-07";
 const AZURE_MODELS = new Set(["gpt-5", "gpt-5-mini", "gpt-5-nano"]);
 
 const RDS_MYSQL_RESERVED = words(`
@@ -207,7 +211,9 @@ function rdsPostgresName(value) {
 }
 
 // For each provider and type, a function for each property that returns why a
-// value breaks the rule, or undefined.
+// value breaks the rule, or undefined. Its second argument reads another
+// property of the same resource, as literalValue returns it, or undefined when
+// the property is unset.
 const PROVIDERS = {
   azure: {
     "Radius.Data/postgreSqlDatabases": {
@@ -275,10 +281,14 @@ const PROVIDERS = {
         )
     },
     "Radius.AI/models": {
-      model: (value) =>
-        AZURE_MODELS.has(value) ? undefined : (
-          "is not gpt-5, gpt-5-mini, or gpt-5-nano, the models that the Azure Recipe's fixed model version, 2025-08-07, supports"
-        )
+      model: (value, propertyValue) => {
+        const version = propertyValue("modelVersion");
+        if (version !== undefined && version !== AZURE_MODEL_VERSION)
+          return undefined;
+        return AZURE_MODELS.has(value) ? undefined : (
+            `is not gpt-5, gpt-5-mini, or gpt-5-nano, the models that support model version ${AZURE_MODEL_VERSION}, which this resource deploys`
+          );
+      }
     }
   },
   aws: {
@@ -364,23 +374,44 @@ function plainText(text) {
 
 const REFERENCE = /^\[(variables|parameters)\('([^']+)'\)\]$/u;
 
-// The string that a compiled property value fixes, or null.
-function literalValue(value, template) {
-  if (typeof value !== "string") return null;
-  const reference = REFERENCE.exec(value);
-  if (reference === null) return plainText(value);
-  const found =
-    reference[1] === "variables" ?
-      template.variables?.[reference[2]]
-    : template.parameters?.[reference[2]]?.defaultValue;
-  return typeof found === "string" ? plainText(found) : null;
+// The string that a compiled property value fixes, or null. It follows
+// variables and parameter defaults until it reaches a literal, and stops at a
+// cycle. A module's parameter takes the value that the caller passes, which the
+// caller already resolved in its own template.
+function literalValue(value, template, parameterValues) {
+  const seen = new Set();
+  let current = value;
+  while (typeof current === "string") {
+    const reference = REFERENCE.exec(current);
+    if (reference === null) return plainText(current);
+    const [, kind, name] = reference;
+    if (kind === "parameters" && parameterValues.has(name)) {
+      const passed = parameterValues.get(name);
+      return typeof passed === "string" ? plainText(passed) : null;
+    }
+    const key = `${kind}:${name}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    current =
+      kind === "variables" ?
+        template.variables?.[name]
+      : template.parameters?.[name]?.defaultValue;
+  }
+  return null;
 }
 
 /**
- * Each value in a compiled model that `provider` rejects, as a line that names
- * the property, the rule, and the fix.
+ * Each value in the resources of a compiled template that `provider` rejects,
+ * as a line that names the property, the rule, and the fix. It does not walk
+ * into modules: validate-bicep.mjs calls it for each module's template, with
+ * the module's path and the values that the caller passes to its parameters.
  */
-export function providerValueProblems(template, provider) {
+export function providerValueProblems(
+  template,
+  provider,
+  parentPath = "",
+  parameterValues = new Map()
+) {
   if (!Object.hasOwn(PROVIDERS, provider))
     throw new RangeError(`Unknown provider "${provider}".`);
   const rules = PROVIDERS[provider];
@@ -389,18 +420,21 @@ export function providerValueProblems(template, provider) {
     if (typeof resource?.type !== "string") continue;
     const type = resource.type.split("@")[0];
     if (!Object.hasOwn(rules, type)) continue;
+    const properties = resource.properties?.properties;
+    const propertyValue = (name) =>
+      properties?.[name] === undefined ?
+        undefined
+      : literalValue(properties[name], template, parameterValues);
+    const resourcePath = parentPath ? `${parentPath}.${symbol}` : symbol;
     for (const [property, problemOf] of Object.entries(rules[type])) {
-      const value = literalValue(
-        resource.properties?.properties?.[property],
-        template
-      );
-      if (value === null) continue;
-      const problem = problemOf(value);
+      const value = propertyValue(property);
+      if (typeof value !== "string") continue;
+      const problem = problemOf(value, propertyValue);
       if (problem === undefined) continue;
       const shown =
         property === "initSql" ? "the value" : JSON.stringify(value);
       problems.push(
-        `${symbol}.properties.${property}: ${shown} ${problem}. ${fixFor(property)}`
+        `${resourcePath}.properties.${property}: ${shown} ${problem}. ${fixFor(property)}`
       );
     }
   }

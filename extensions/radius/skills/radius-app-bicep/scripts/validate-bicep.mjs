@@ -1589,12 +1589,55 @@ function compileModel(app) {
   });
 }
 
-function checkProviderValues(providerValueProblems, template, app, provider) {
-  const problems = providerValueProblems(template, provider);
+function checkProviderValues(
+  providerValueProblems,
+  template,
+  app,
+  provider,
+  parentPath = "",
+  parameterValues = new Map()
+) {
+  const problems = providerValueProblems(
+    template,
+    provider,
+    parentPath,
+    parameterValues
+  );
   for (const problem of problems) {
     report(`${app}: error provider-value: ${problem}`);
   }
-  return problems.length > 0;
+  let failed = problems.length > 0;
+  for (const [symbol, resource] of Object.entries(template.resources ?? {})) {
+    if (resource?.type !== "Microsoft.Resources/deployments") {
+      continue;
+    }
+    const nestedTemplate = resource?.properties?.template;
+    if (!isPlainObject(nestedTemplate)) {
+      continue;
+    }
+    const nestedParameterValues = new Map();
+    for (const [name, argument] of Object.entries(
+      resource?.properties?.parameters ?? {}
+    )) {
+      nestedParameterValues.set(
+        name,
+        resolveTemplateString(argument?.value, template, parameterValues)
+      );
+    }
+    if (
+      checkProviderValues(
+        providerValueProblems,
+        nestedTemplate,
+        app,
+        provider,
+        parentPath ? `${parentPath}.${symbol}` : symbol,
+        nestedParameterValues
+      )
+    ) {
+      failed = true;
+    }
+  }
+  return failed;
 }
 
 function checkMongoCredentials(mongoCredentialsProblems, template, app) {
