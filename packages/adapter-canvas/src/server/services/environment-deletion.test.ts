@@ -35,6 +35,10 @@ import {
   statePackageDeletionFailureMessage,
   type EnvironmentDeletionPorts
 } from "./environment-deletion.js";
+import {
+  deleteGitHubEnvironmentIdempotent,
+  githubEnvironmentStaysListed
+} from "./github-environment.js";
 
 function makeOp(
   overrides: {
@@ -167,6 +171,7 @@ function makePorts(
     deleteGitHubEnvironment: vi.fn(async () => ({
       outcome: "deleted" as const
     })),
+    readGitHubEnvironmentExists: vi.fn(async () => false),
     deleteStatePackage: vi.fn(async () => "deleted" as const),
     reportStatePackageDeletionFailure: vi.fn(async () => {}),
     readCredentialProvenance: vi.fn(() => []),
@@ -263,6 +268,205 @@ describe("runEnvironmentDeletion — azure happy path", () => {
 });
 
 describe("runEnvironmentDeletion — GHCR state package", () => {
+  // GitHub and GHCR as an Azure deletion sees them, through the real GitHub
+  // environment delete and list helpers. The list can lag a delete by `lag`
+  // reads, as a read replica might.
+  function packageWorld() {
+    const world = {
+      environments: new Set(["dev"]),
+      statePackage: true,
+      lag: 0,
+      staleReads: 0,
+      stale: [] as string[],
+      listFailures: 0,
+      packageFault: null as "refused" | "answer lost" | null,
+      beforePackageDelete: null as (() => void) | null
+    };
+    const runGh = async (args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("/repos/")) ?? "";
+      if (args.includes("DELETE")) {
+        world.stale = [...world.environments];
+        world.staleReads = world.lag;
+        world.environments.delete(decodeURIComponent(path.split("/").at(-1)!));
+        return { code: 0, stdout: "" };
+      }
+      if (args.includes("--paginate")) {
+        if (world.listFailures > 0) {
+          world.listFailures -= 1;
+          return { code: 1, stdout: "", stderr: "HTTP 502" };
+        }
+        const names =
+          world.staleReads > 0 ? world.stale : [...world.environments];
+        if (world.staleReads > 0) world.staleReads -= 1;
+        return { code: 0, stdout: names.join("\n") };
+      }
+      throw new Error(`unexpected gh ${args.join(" ")}`);
+    };
+    const deleteStatePackage = vi.fn(async () => {
+      world.beforePackageDelete?.();
+      world.beforePackageDelete = null;
+      const fault = world.packageFault;
+      world.packageFault = null;
+      if (fault === "refused") throw new Error("missing delete:packages");
+      if (!world.statePackage) return "not_found" as const;
+      world.statePackage = false;
+      if (fault === "answer lost") throw new Error("socket hang up");
+      return "deleted" as const;
+    });
+    const ports = makePorts({
+      runAz: async (args) =>
+        args.includes("list") ?
+          ok(
+            JSON.stringify([
+              { id: "c1", name: "github-octo-app-dev-mutable", subject: "" }
+            ])
+          )
+        : ok(""),
+      readCredentialProvenance: () => createdProvenance(),
+      deleteGitHubEnvironment: ({ repo, environment }) =>
+        deleteGitHubEnvironmentIdempotent(repo, environment, {
+          runGh,
+          invalidateEnvListCache: () => {}
+        }),
+      readGitHubEnvironmentExists: ({ repo, environment }) =>
+        githubEnvironmentStaysListed(repo, environment, {
+          runGh,
+          sleep: async () => {}
+        }),
+      deleteStatePackage
+    });
+    return { world, ports, deleteStatePackage };
+  }
+
+  function warningCode(op: { steps: Array<{ kind?: unknown }> }) {
+    return (
+      op.steps.find((step) => step.kind === "warning") as
+        { warning?: { code?: string } } | undefined
+    )?.warning?.code;
+  }
+
+  it("deletes the package on a first attempt, even when the list lags the GitHub delete", async () => {
+    const { world, ports } = packageWorld();
+    world.lag = 2;
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.environments.has("dev")).toBe(false);
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded");
+  });
+
+  it("keeps the package when the list still names the environment after every read", async () => {
+    const { world, ports, deleteStatePackage } = packageWorld();
+    world.lag = 4;
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(deleteStatePackage).not.toHaveBeenCalled();
+    expect(world.statePackage).toBe(true);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(warningCode(op)).toBe("state-package-environment-exists");
+  });
+
+  it.each(["refused", "answer lost"] as const)(
+    "keeps the package of an environment set up again before Retry deletion (package delete %s)",
+    async (fault) => {
+      const { world, ports, deleteStatePackage } = packageWorld();
+      world.packageFault = fault;
+      const op = makeOp();
+
+      await runEnvironmentDeletion(op, ports);
+
+      expect(op.state).toBe("failed_partial");
+      expect(op.failure.code).toBe("state-package-delete-failed");
+      expect(world.environments.has("dev")).toBe(false);
+
+      // Setup creates the GitHub environment, then adopts or creates the
+      // package.
+      world.environments.add("dev");
+      world.statePackage = true;
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+
+      expect(deleteStatePackage).toHaveBeenCalledOnce();
+      expect(world.statePackage).toBe(true);
+      expect(op.state).toBe("succeeded_with_warnings");
+      expect(stage(op, STAGE_DELETE_STATE_PACKAGE)).toBe("warning");
+      expect(warningCode(op)).toBe("state-package-environment-exists");
+    }
+  );
+
+  it("stops without deleting when the environment list can't be read, then deletes on Retry", async () => {
+    const { world, ports, deleteStatePackage } = packageWorld();
+    world.listFailures = 1;
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(deleteStatePackage).not.toHaveBeenCalled();
+    expect(world.statePackage).toBe(true);
+    expect(op.state).toBe("failed_partial");
+    expect(op.failure.code).toBe("state-package-owner-unconfirmed");
+    expect(op.failure.message).toContain("HTTP 502");
+    expect(op.failure.message).toContain("Radius didn't delete it");
+    expect(ports.reportStatePackageDeletionFailure).not.toHaveBeenCalled();
+
+    beginRetryAttempt(op, "deletion");
+    applyDeletionRetry(op);
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded");
+  });
+
+  it("warns when the environment is set up again between the check and the delete", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => {
+      world.environments.add("dev");
+    };
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(stage(op, STAGE_DELETE_STATE_PACKAGE)).toBe("warning");
+    expect(warningCode(op)).toBe("state-package-environment-created");
+  });
+
+  it("warns when it can't check for a new environment after the delete", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => {
+      world.listFailures = 1;
+    };
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(warningCode(op)).toBe("state-package-environment-unchecked");
+  });
+
+  it("does not check again after finding no package to delete", async () => {
+    const { world, ports } = packageWorld();
+    world.statePackage = false;
+    const readGitHubEnvironmentExists = vi.fn(
+      ports.readGitHubEnvironmentExists
+    );
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, {
+      ...ports,
+      readGitHubEnvironmentExists
+    });
+
+    expect(readGitHubEnvironmentExists).toHaveBeenCalledOnce();
+    expect(op.state).toBe("succeeded");
+  });
   it("treats a manually deleted package as converged", async () => {
     const op = makeOp();
     const ports = makePorts({
@@ -2420,6 +2624,7 @@ describe("runEnvironmentDeletion — fallbacks and optional ports", () => {
       deleteGitHubEnvironment: vi.fn(async () => ({
         outcome: "deleted" as const
       })),
+      readGitHubEnvironmentExists: vi.fn(async () => false),
       deleteStatePackage: vi.fn(async () => "deleted" as const),
       reportStatePackageDeletionFailure: vi.fn(async () => {}),
       // Provenance proves Radius created this credential, so it is eligible for

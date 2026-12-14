@@ -614,7 +614,11 @@ describe.each(["new", "reused"] as const)(
 
       expect(withoutProvider(s.aws.snapshot())).toEqual(recreated);
       expect(recordedLocks()).toEqual(new Set());
-      expect(operations.get(op.operationId).state).toBe("succeeded");
+      // The new environment adopted the state package, so it stays.
+      expect(s.statePackage).toBe(true);
+      expect(operations.get(op.operationId).state).toBe(
+        "succeeded_with_warnings"
+      );
     });
   }
 );
@@ -689,6 +693,95 @@ describe.each(["new", "reused"] as const)(
 );
 
 const DRIFTED_SUBJECT = "repo:octo@7/shop@42:environment:dev";
+
+// The state package is named by repository and environment, so a setup of dev
+// again uses the same package. A deletion that stopped after its GitHub
+// environment delete must not take it from the environment created since.
+describe.each(["new", "reused"] as const)(
+  "environment delete on a %s role stopped at its state package delete, then set up again",
+  (role) => {
+    it.each([
+      ["refused, then Retry deletion", "fail"],
+      ["crashed before the call", "crash-before"],
+      ["crashed after the call landed", "crash-after"]
+    ] as const)(
+      "keeps the new environment's package: %s",
+      async (_label, kind) => {
+        const s = await createAwsScenario(role);
+        await completedSetup(s, "succeeded");
+        const op = createDeleteOperation(s);
+        await operations.persist();
+        s.outside.armWhen(
+          (call) => call.command === "DELETE state package",
+          kind
+        );
+        if (kind === "fail") {
+          await runDelete(s, op);
+          expect(op.failure?.code).toBe("state-package-delete-failed");
+        } else {
+          expect(await s.outside.until(() => runDelete(s, op))).toBe("crashed");
+          await restart(s.outside);
+        }
+        expect(s.github.environment(ENVIRONMENT)).toBeUndefined();
+        expect(s.statePackage).toBe(kind !== "crash-after");
+
+        // Another session sets dev up again. Its bootstrap adopts the package
+        // that is there, or creates one.
+        s.github.addEnvironment(ENVIRONMENT);
+        await runSetup(s, createSetupOperation(s, "op_setup_again"));
+        s.statePackage = true;
+        const recreated = withoutProvider(s.aws.snapshot());
+        const github = s.github.snapshot();
+
+        const restored = operations.get(op.operationId);
+        if (kind === "fail") {
+          beginRetryAttempt(restored, "deletion");
+          applyDeletionRetry(restored);
+        }
+        const retrying = s.outside.calls.length;
+        await runDelete(s, restored);
+
+        expect(s.statePackage).toBe(true);
+        expect(writeLabels(s.outside.calls.slice(retrying))).toEqual([]);
+        expect(withoutProvider(s.aws.snapshot())).toEqual(recreated);
+        expect(s.github.snapshot()).toEqual(github);
+        expect(restored.state).toBe("succeeded_with_warnings");
+        expect(
+          restored.steps.find(
+            (step: { kind: string }) => step.kind === "warning"
+          )?.warning?.code
+        ).toBe("state-package-environment-exists");
+      }
+    );
+
+    it("deletes the package on a first attempt", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      await runDelete(s, op);
+      expect(s.statePackage).toBe(false);
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("warns when dev is set up again between its check and the package delete", async () => {
+      const s = await createAwsScenario(role);
+      await completedSetup(s, "succeeded");
+      const op = createDeleteOperation(s);
+      s.beforeStatePackageDelete = async () => {
+        s.beforeStatePackageDelete = null;
+        s.github.addEnvironment(ENVIRONMENT);
+        await runSetup(s, createSetupOperation(s, "op_setup_again"));
+      };
+      await runDelete(s, op);
+      expect(s.statePackage).toBe(false);
+      expect(op.state).toBe("succeeded_with_warnings");
+      expect(
+        op.steps.find((step: { kind: string }) => step.kind === "warning")
+          ?.warning?.code
+      ).toBe("state-package-environment-created");
+    });
+  }
+);
 
 // Someone removed the ID-based subject from the role's trust by hand.
 async function driftedEnvironment(s: AwsScenario): Promise<void> {

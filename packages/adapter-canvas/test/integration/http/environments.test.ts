@@ -9,7 +9,10 @@ import { createCanvasServer } from "../../../src/server/create-canvas-server.js"
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
 import { createEnvironmentsRoutes } from "../../../src/server/routes/environments.js";
 import { createEnvironmentListingCache } from "../../../src/server/services/environment-listing-cache.js";
-import { deleteGitHubEnvironmentIdempotent } from "../../../src/server/services/github-environment.js";
+import {
+  deleteGitHubEnvironmentIdempotent,
+  githubEnvironmentStaysListed
+} from "../../../src/server/services/github-environment.js";
 import {
   runEnvironmentDeletion,
   type DeletionOperation
@@ -957,6 +960,7 @@ describe("the async delete route through its background runner", () => {
             readAwsEnvironmentPolicy: unexpectedCleanup,
             withCredentialProvenanceLock: unexpectedCleanup,
             deleteGitHubEnvironment: unexpectedCleanup,
+            readGitHubEnvironmentExists: unexpectedCleanup,
             deleteStatePackage: unexpectedCleanup,
             reportStatePackageDeletionFailure: unexpectedCleanup,
             readCredentialProvenance: unexpectedCleanup,
@@ -1091,6 +1095,16 @@ describe("the async delete route through its background runner", () => {
           removeAwsEnvironmentAccess: async () => {
             throw new Error("unexpected AWS role cleanup");
           },
+          // The listing the runner reads after its GitHub delete no longer
+          // names dev.
+          readGitHubEnvironmentExists: ({ repo, environment }) =>
+            githubEnvironmentStaysListed(repo, environment, {
+              runGh: async (args) => {
+                harness.commands.push(["gh", ...args]);
+                return { code: 0, stdout: "" };
+              },
+              sleep: async () => {}
+            }),
           deleteStatePackage: async () => {
             if (packageFailure) {
               throw new Error(
@@ -1319,6 +1333,7 @@ describe("the async delete route through its background runner", () => {
           removeAwsEnvironmentAccess: async () => {
             throw new Error("unexpected AWS role cleanup");
           },
+          readGitHubEnvironmentExists: async () => false,
           deleteStatePackage: async () => "deleted",
           reportStatePackageDeletionFailure: async () => {},
           recordRadiusEnvironmentDeleted: async () => {
@@ -1600,6 +1615,7 @@ describe("the async delete route through its background runner", () => {
           },
           readRepositoryId: async () => 42,
           removeAwsEnvironmentAccess: access.remove,
+          readGitHubEnvironmentExists: async () => false,
           deleteStatePackage: async () => "deleted",
           reportStatePackageDeletionFailure: async () => {},
           recordRadiusEnvironmentDeleted: async () => {
