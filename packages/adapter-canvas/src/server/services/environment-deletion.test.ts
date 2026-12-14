@@ -1820,28 +1820,45 @@ describe("runEnvironmentDeletion — AWS", () => {
       expect(radiusStageOf(op)).toBe("failed");
     });
 
-    it("finishes the cleanup without the workflow once another deletion removed the GitHub environment", async () => {
-      const op = makeAwsOp();
-      const order: string[] = [];
-      const ports = makePorts({
-        readRadiusEnvironmentDeleted: vi.fn(
-          async () => "environment_missing" as const
-        ),
-        recordRadiusEnvironmentDeleted: vi.fn(
-          async () => "environment_missing" as const
-        ),
-        removeAwsEnvironmentAccess: removingUnderLock(nothing, order),
-        deleteGitHubEnvironment: vi.fn(async () => ({
-          outcome: "not_found" as const
-        }))
-      });
-      await runEnvironmentDeletion(op, ports);
-      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
-      expect(ports.readAwsEnvironmentPolicy).not.toHaveBeenCalled();
-      expect(ports.readRadiusEnvironmentDeleted).toHaveBeenCalledTimes(2);
-      expect(order).toEqual(["lock", "change", "release"]);
-      expect(op.state).toBe("succeeded");
-    });
+    it.each([
+      ["another deletion removed it with the policy", false, 0],
+      ["it was deleted by hand and the policy is still there", true, 1]
+    ])(
+      "counts a GitHub environment that is gone as recorded, and still needs the policy gone, when %s",
+      async (_label, present, workflows) => {
+        const op = makeAwsOp();
+        const ports = makePorts({
+          readRadiusEnvironmentDeleted: vi.fn(
+            async () => "environment_missing" as const
+          ),
+          readAwsEnvironmentPolicy: vi.fn(async () => ({
+            ok: true as const,
+            present
+          })),
+          deleteRadiusEnvironment: vi.fn(async () => ({
+            outcome: "failed" as const,
+            detail: "The GitHub environment doesn't exist."
+          })),
+          recordRadiusEnvironmentDeleted: vi.fn(
+            async () => "environment_missing" as const
+          ),
+          removeAwsEnvironmentAccess: removingUnderLock(nothing),
+          deleteGitHubEnvironment: vi.fn(async () => ({
+            outcome: "not_found" as const
+          }))
+        });
+        await runEnvironmentDeletion(op, ports);
+        expect(ports.deleteRadiusEnvironment).toHaveBeenCalledTimes(workflows);
+        if (present) {
+          expect(op.failure?.code).toBe("radius-env-delete-failed");
+          expect(ports.removeAwsEnvironmentAccess).not.toHaveBeenCalled();
+        } else {
+          // Checked before the lock and again under it.
+          expect(ports.readAwsEnvironmentPolicy).toHaveBeenCalledTimes(2);
+          expect(op.state).toBe("succeeded");
+        }
+      }
+    );
 
     it("isn't checked again under the lock when the workflow ran", async () => {
       const op = makeAwsOp();

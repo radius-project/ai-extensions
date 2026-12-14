@@ -445,10 +445,10 @@ async function readSkipEvidence(
       message: `Could not read the GitHub environment's ${RADIUS_ENVIRONMENT_DELETED_VARIABLE} variable (${ports.errorMessage(error)}), so Radius couldn't tell whether an earlier deletion already deleted the Radius environment. Radius stopped before making further changes. Delete the environment again.`
     };
   }
-  // Another deletion finished and deleted the GitHub environment. It ran or
-  // rightly skipped the workflow first, and the workflow can't run without
-  // the environment, so this deletion finishes the cleanup.
-  if (recorded === "environment_missing") return { kind: "skip" };
+  // A GitHub environment that is gone counts as recorded: another deletion
+  // that finished removed it, after the policy. The policy must still be
+  // gone, so one deleted by hand, with the policy still there, runs the
+  // workflow and fails rather than skipping its check.
   if (recorded === "not_recorded") return { kind: "workflow" };
   const policy = await ports.readAwsEnvironmentPolicy({
     roleArn: input.roleArn,
