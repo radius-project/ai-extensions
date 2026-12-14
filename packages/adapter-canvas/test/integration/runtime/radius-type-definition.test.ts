@@ -1368,9 +1368,15 @@ describe("network and cache behavior", () => {
     expect(calls.some((url) => url.includes("ghcr.io"))).toBe(false);
   });
 
-  it("reads AWS Recipes from the aws-eks pack and pins its latest images to the pack commit", async () => {
+  it("reads AWS Recipes from the pack that the AWS deploy pins, not the release's pack", async () => {
     const calls: string[] = [];
-    const awsCommit = "c".repeat(40);
+    const { AWS_EKS_RECIPE_PACK } = await import(
+      pathToFileURL(
+        path.join(root, "packages/core/src/modeling/recipe-pack.ts")
+      ).href
+    );
+    const deployCommit: string = AWS_EKS_RECIPE_PACK.ref;
+    const releaseCommit = "c".repeat(40);
     const awsPackPath = "recipe-packs/aws-eks/aws-eks.bicep";
     const awsPack = `resource awsEks 'Radius.Core/recipePacks@2025-08-01-preview' = {
   name: 'aws-eks'
@@ -1387,7 +1393,7 @@ describe("network and cache behavior", () => {
     const sourceFetch = fixtureFetch(calls, {
       defaults: fixtureDefaults.replace(
         "recipePacks:\n",
-        `recipePacks:\n  - name: aws-eks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${awsCommit}\n`
+        `recipePacks:\n  - name: aws-eks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${releaseCommit}\n`
       )
     });
     const contract = await resolver.resolveRadiusTypes(
@@ -1397,7 +1403,7 @@ describe("network and cache behavior", () => {
         cacheRoot: temporaryDirectory(),
         provider: "aws",
         fetchImpl: async (url: string) => {
-          if (url.endsWith(`/${awsCommit}/${awsPackPath}`)) {
+          if (url.endsWith(`/${deployCommit}/${awsPackPath}`)) {
             calls.push(url);
             return new Response(awsPack);
           }
@@ -1412,24 +1418,27 @@ describe("network and cache behavior", () => {
 
     expect(contract.resources[0].recipe).toMatchObject({
       status: "available",
+      provenance: "aws-deploy-pin",
       recipePack: "aws-eks",
-      commit: awsCommit,
+      commit: deployCommit,
       path: awsPackPath,
       implementation: { status: "unavailable" }
     });
     expect(contract.resources[1].recipe).toMatchObject({
       status: "notFound",
+      provenance: "aws-deploy-pin",
       recipePack: "aws-eks",
       message:
         'The managed AWS Recipe pack does not contain a Recipe definition for "Radius.Compute/containerImages".'
     });
     expect(calls).toContain(
-      `https://ghcr.io/v2/radius-project/aws-eks-recipes/postgresqldatabases/manifests/${awsCommit}`
+      `https://ghcr.io/v2/radius-project/aws-eks-recipes/postgresqldatabases/manifests/${deployCommit}`
     );
+    expect(calls.some((url) => url.includes(releaseCommit))).toBe(false);
     expect(calls.some((url) => url.endsWith(`/${recipePackPath}`))).toBe(false);
   });
 
-  it("reports the aws-eks pack as unavailable when the release pins none", async () => {
+  it("reports the aws-eks pack as unavailable when the deploy's pin cannot be read", async () => {
     const warnings: string[] = [];
     const contract = await resolver.resolveRadiusTypes(
       ["Radius.Data/postgreSqlDatabases"],
@@ -1444,12 +1453,14 @@ describe("network and cache behavior", () => {
 
     expect(contract.resources[0].recipe).toEqual({
       status: "unavailable",
-      provenance: "managed-release-default",
+      provenance: "aws-deploy-pin",
       recipePack: "aws-eks",
-      message: "Radius release defaults do not contain an AWS Recipe pack."
+      message: expect.stringContaining("Source request failed with HTTP 404.")
     });
     expect(warnings).toEqual([
-      "Warning: could not resolve the managed AWS Recipe pack: Radius release defaults do not contain an AWS Recipe pack."
+      expect.stringContaining(
+        "Warning: could not resolve the managed AWS Recipe pack: Source request failed with HTTP 404."
+      )
     ]);
   });
 

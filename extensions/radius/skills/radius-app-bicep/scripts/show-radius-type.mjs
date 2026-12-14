@@ -32,6 +32,10 @@ import {
   radiusVersionFromExtensionRef
 } from "../../../../../packages/adapter-shared/src/rad-release.ts";
 import { compareRadiusVersions } from "../../../../../packages/core/src/modeling/radius-version.ts";
+import {
+  AWS_EKS_RECIPE_PACK,
+  RECIPE_PACK_REPO
+} from "../../../../../packages/core/src/modeling/recipe-pack.ts";
 import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -901,6 +905,17 @@ async function loadCachedText(
   return { text, validationResult };
 }
 
+// The AWS deploy registers the aws-eks pack at the canvas pin, not at the
+// release's pin, so an AWS lookup reads the pack that the deploy uses. #1130
+// moves both to the release's pin, which parseRecipePackPin reads. The release's
+// defaults still give the commit of each kube-recipes image in the pack.
+const AWS_DEPLOY_RECIPE_PACK = {
+  repository: RECIPE_PACK_REPO,
+  commit: AWS_EKS_RECIPE_PACK.ref,
+  name: "aws-eks",
+  path: AWS_EKS_RECIPE_PACK.path
+};
+
 async function loadManagedRecipePack(releaseCommit, provider, options) {
   const label = recipePackLabel(provider);
   // The Azure entry keeps its original name, so existing caches stay valid.
@@ -908,7 +923,10 @@ async function loadManagedRecipePack(releaseCommit, provider, options) {
     `${MANAGED_RECIPES_CACHE_PATH}/defaults${provider === "azure" ? "" : `-${provider}`}.json`,
     releaseCommit,
     `${GENERATED_ROOT}/${releaseCommit}/${RADIUS_DEFAULTS_PATH}`,
-    (text) => parseRecipePackPin(text, provider),
+    (text) =>
+      provider === "aws" ?
+        AWS_DEPLOY_RECIPE_PACK
+      : parseRecipePackPin(text, provider),
     options
   );
   const { text: source } = await loadCachedText(
@@ -1017,6 +1035,8 @@ export async function resolveRadiusTypes(selectors, options = {}) {
 
     const provider = options.provider ?? "azure";
     const label = recipePackLabel(provider);
+    const provenance =
+      provider === "aws" ? "aws-deploy-pin" : "managed-release-default";
     if (resources.length > 0 && options.recipes !== false) {
       try {
         const pack = await loadManagedRecipePack(
@@ -1035,7 +1055,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
               definition === undefined ?
                 {
                   status: "notFound",
-                  provenance: "managed-release-default",
+                  provenance,
                   recipePack: pack.name,
                   repository: pack.repository,
                   commit: pack.commit,
@@ -1044,7 +1064,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                 }
               : {
                   status: "available",
-                  provenance: "managed-release-default",
+                  provenance,
                   recipePack: pack.name,
                   repository: pack.repository,
                   commit: pack.commit,
@@ -1065,7 +1085,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
             const detail = message(error);
             resource.recipe = {
               status: "unavailable",
-              provenance: "managed-release-default",
+              provenance,
               recipePack: pack.name,
               repository: pack.repository,
               commit: pack.commit,
@@ -1082,7 +1102,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
         const detail = message(error);
         const recipe = {
           status: "unavailable",
-          provenance: "managed-release-default",
+          provenance,
           recipePack: provider === "azure" ? "azure" : "aws-eks",
           message: detail
         };
