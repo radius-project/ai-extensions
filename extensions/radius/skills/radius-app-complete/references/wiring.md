@@ -1,6 +1,6 @@
 # Wiring patterns for Stage 3
 
-Each pattern shows one shape. Check the facts for your model with the type cards that `show-radius-type.mjs` prints: the properties, read-only outputs, and secret keys, and, for Azure, the module that the Recipe deploys and the values and secrets that it returns.
+Each pattern shows one shape. Check the facts for your model with the type cards that `show-radius-type.mjs` prints: the properties, read-only outputs, and secret keys, and the module that the Recipe deploys and the values and secrets that it returns.
 
 ## Contents
 
@@ -52,7 +52,7 @@ The managed cloud databases require TLS by default. Turn TLS on in the client's 
 
 ## A service whose Recipe makes the credential
 
-Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recipe creates the key or connection string. The type card lists it under `secrets`. Read it in one of two ways:
+Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recipe creates the key or connection string. The type card lists it under `secrets`. When the card shows the Recipe's implementation, its `values` and `secrets` lines are what the Recipe returns: read only those keys, even when the schema lists more. Read it in one of two ways:
 
 - A whole value: `secretKeyRef: { secretName: redisCache.properties.secrets.name, key: 'accessKey' }`.
 - Part of a value that you compose: give the container a connection, `connections: { rediscache: { source: redisCache.id } }`, and use `$(CONNECTION_REDISCACHE_ACCESSKEY)` inside an env value. The containers Recipe sets `CONNECTION_<CONNECTION NAME>_<KEY>` for each property and secret of a connected resource, unless the connection sets `disableDefaultEnvVars: true`. Each name is the connection key and the key in upper case, with no `_` added: the connection `redisCache` and the key `accessKey` give `CONNECTION_REDISCACHE_ACCESSKEY`. In a plain env value, Kubernetes expands `$(NAME)` only for secret-backed variables and plain values whose names sort before it. Ordinary `CONNECTION_*` values come last, so a plain value cannot read them.

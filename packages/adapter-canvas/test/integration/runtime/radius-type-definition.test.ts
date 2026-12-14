@@ -1368,6 +1368,102 @@ describe("network and cache behavior", () => {
     expect(calls.some((url) => url.includes("ghcr.io"))).toBe(false);
   });
 
+  it("reads AWS Recipes from the pack that the AWS deploy pins, not the release's pack", async () => {
+    const calls: string[] = [];
+    const { AWS_EKS_RECIPE_PACK } = await import(
+      pathToFileURL(
+        path.join(root, "packages/core/src/modeling/recipe-pack.ts")
+      ).href
+    );
+    const deployCommit: string = AWS_EKS_RECIPE_PACK.ref;
+    const releaseCommit = "c".repeat(40);
+    const awsPackPath = "recipe-packs/aws-eks/aws-eks.bicep";
+    const awsPack = `resource awsEks 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'aws-eks'
+  properties: {
+    recipes: {
+      'Radius.Data/postgreSqlDatabases': {
+        kind: 'bicep'
+        source: 'ghcr.io/radius-project/aws-eks-recipes/postgresqldatabases:latest'
+      }
+    }
+  }
+}
+`;
+    const sourceFetch = fixtureFetch(calls, {
+      defaults: fixtureDefaults.replace(
+        "recipePacks:\n",
+        `recipePacks:\n  - name: aws-eks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${releaseCommit}\n`
+      )
+    });
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases", "Radius.Compute/containerImages"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        provider: "aws",
+        fetchImpl: async (url: string) => {
+          if (url.endsWith(`/${deployCommit}/${awsPackPath}`)) {
+            calls.push(url);
+            return new Response(awsPack);
+          }
+          if (url.startsWith("https://ghcr.io/token?")) {
+            calls.push(url);
+            return Response.json({ token: "anonymous-fixture" });
+          }
+          return sourceFetch(url);
+        }
+      }
+    );
+
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      provenance: "aws-deploy-pin",
+      recipePack: "aws-eks",
+      commit: deployCommit,
+      path: awsPackPath,
+      implementation: { status: "unavailable" }
+    });
+    expect(contract.resources[1].recipe).toMatchObject({
+      status: "notFound",
+      provenance: "aws-deploy-pin",
+      recipePack: "aws-eks",
+      message:
+        'The managed AWS Recipe pack does not contain a Recipe definition for "Radius.Compute/containerImages".'
+    });
+    expect(calls).toContain(
+      `https://ghcr.io/v2/radius-project/aws-eks-recipes/postgresqldatabases/manifests/${deployCommit}`
+    );
+    expect(calls.some((url) => url.includes(releaseCommit))).toBe(false);
+    expect(calls.some((url) => url.endsWith(`/${recipePackPath}`))).toBe(false);
+  });
+
+  it("reports the aws-eks pack as unavailable when the deploy's pin cannot be read", async () => {
+    const warnings: string[] = [];
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        provider: "aws",
+        warn: (warning: string) => warnings.push(warning),
+        fetchImpl: fixtureFetch([])
+      }
+    );
+
+    expect(contract.resources[0].recipe).toEqual({
+      status: "unavailable",
+      provenance: "aws-deploy-pin",
+      recipePack: "aws-eks",
+      message: expect.stringContaining("Source request failed with HTTP 404.")
+    });
+    expect(warnings).toEqual([
+      expect.stringContaining(
+        "Warning: could not resolve the managed AWS Recipe pack: Source request failed with HTTP 404."
+      )
+    ]);
+  });
+
   it("loads no Recipe data when Recipes are not requested", async () => {
     const calls: string[] = [];
     const contract = await resolver.resolveRadiusTypes(
@@ -1931,7 +2027,7 @@ describe("command boundary", () => {
     let stderr = "";
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2014,7 +2110,13 @@ describe("command boundary", () => {
       let stderr = "";
 
       const status = await resolver.main(
-        ["--staging", staging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          staging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -2087,7 +2189,7 @@ describe("command boundary", () => {
     let stderr = "";
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2219,7 +2321,18 @@ describe("command boundary", () => {
       ["--staging", "/tmp/staging"],
       ["Radius.Core/applications"],
       ["--begin"],
-      ["--begin", "--staging", "/tmp/staging", "Radius.Core/applications"]
+      ["--begin", "--staging", "/tmp/staging", "Radius.Core/applications"],
+      ["--begin", "--provider", "gcp", "Radius.Core/applications"],
+      ["--begin", "--provider", "Radius.Core/applications"],
+      ["--staging", "/tmp/staging", "Radius.Core/applications"],
+      [
+        "--begin",
+        "--provider",
+        "aws",
+        "--provider",
+        "aws",
+        "Radius.Core/applications"
+      ]
     ]) {
       let stdout = "";
       let stderr = "";
@@ -2545,7 +2658,7 @@ describe("command boundary", () => {
     let configured = "";
     const staging = stagingDirectory();
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2609,7 +2722,7 @@ describe("command boundary", () => {
     let stderr = "";
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2717,7 +2830,7 @@ describe("command boundary", () => {
     };
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2764,6 +2877,8 @@ describe("command boundary", () => {
 
     const status = await resolver.main(
       [
+        "--provider",
+        "azure",
         "--staging",
         staging,
         "Radius.Core/applications",
@@ -2794,7 +2909,8 @@ describe("command boundary", () => {
     expect(stderr).toBe("");
     expect(writeConfig).toHaveBeenCalledExactlyOnceWith(
       staging,
-      identity.extension
+      identity.extension,
+      "azure"
     );
   });
 
@@ -2836,7 +2952,13 @@ describe("command boundary", () => {
       let stderr = "";
 
       const status = await resolver.main(
-        ["--staging", staging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          staging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -2909,7 +3031,7 @@ describe("command boundary", () => {
     );
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2941,7 +3063,13 @@ describe("command boundary", () => {
     const resolutionStaging = stagingDirectory();
     expect(
       await resolver.main(
-        ["--staging", resolutionStaging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          resolutionStaging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -2958,7 +3086,13 @@ describe("command boundary", () => {
     const configStaging = stagingDirectory();
     expect(
       await resolver.main(
-        ["--staging", configStaging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          configStaging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -3003,6 +3137,8 @@ describe("command boundary", () => {
         "--import",
         offlineNetwork,
         script,
+        "--provider",
+        "azure",
         "--staging",
         staging,
         "Radius.Core/applications",
@@ -3079,6 +3215,8 @@ describe("command boundary", () => {
         "--import",
         offlineNetwork,
         script,
+        "--provider",
+        "azure",
         "--staging",
         staging,
         "Radius.Data/postgreSqlDatabases",
@@ -3149,6 +3287,41 @@ describe("command boundary", () => {
 });
 
 describe("staged Bicep configuration", () => {
+  it("registers the AWS extension of the same release for AWS only", async () => {
+    const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
+    const extensionsFor = async (
+      provider: string,
+      current?: Record<string, string>,
+      extension = radius
+    ) => {
+      const root = temporaryDirectory();
+      const staging = stagingDirectory(root);
+      if (current !== undefined)
+        fs.writeFileSync(
+          path.join(root, ".radius", "bicepconfig.json"),
+          JSON.stringify({ extensions: current })
+        );
+      await resolver.writeStagedBicepConfig(staging, extension, provider);
+      return JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions;
+    };
+
+    expect(await extensionsFor("aws")).toEqual({
+      radius,
+      aws: "br:ghcr.io/radius-project/bicep-types-aws:0.63"
+    });
+    expect(await extensionsFor("azure")).toEqual({ radius });
+    expect(await extensionsFor("aws", { aws: "br:example.io/aws:1" })).toEqual({
+      radius,
+      aws: "br:example.io/aws:1"
+    });
+    // A release whose Radius extension is not on GHCR has no AWS extension.
+    expect(await extensionsFor("aws", undefined, identity.extension)).toEqual({
+      radius: identity.extension
+    });
+  });
+
   it("creates a minimal config and fills a blank Radius alias", async () => {
     const root = temporaryDirectory();
     const staging = stagingDirectory(root);
@@ -3870,7 +4043,7 @@ describe("staged resolved types", () => {
     };
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: () => {} },
@@ -3898,7 +4071,7 @@ describe("staged resolved types", () => {
     const staging = stagingDirectory();
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },

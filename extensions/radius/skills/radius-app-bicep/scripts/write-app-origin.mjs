@@ -223,6 +223,10 @@ if (provider && !PROVIDERS.includes(provider)) {
   fail(`--provider must be one of ${PROVIDERS.join(", ")}, not "${provider}".`);
 }
 if (provider && !stage) fail("--provider needs --stage.");
+// Plan and Complete check the model for one provider, so their record names it.
+if ((stage === "plan" || stage === "complete") && !provider) {
+  fail(`--stage ${stage} needs --provider.`);
+}
 
 const app = path.resolve(positional() || ".radius/app.bicep");
 let model = "";
