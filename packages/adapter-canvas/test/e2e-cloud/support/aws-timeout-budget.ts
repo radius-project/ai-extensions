@@ -1,7 +1,7 @@
 // The AWS Cloud E2E suite's time limits, in one place so the local run's
 // measurements change only this file. The comments give the local run's
 // measured time; each limit leaves room for AWS being slower, within the
-// suite's 200 minutes.
+// suite's 208 minutes.
 //
 // Each journey profile (support/aws-journey-profile.ts) has its own stage
 // limits: the baseline's two MySQL databases, the recipe stage's every
@@ -11,18 +11,192 @@ import type { AwsJourneyProfile } from "./aws-journey-profile.js";
 
 const MINUTE_MS = 60_000;
 
+/** A limit, and the longest time it had to cover in the measured runs. */
+export interface AwsMeasuredLimit {
+  readonly ms: number;
+  readonly measuredMs: number;
+}
+
+function limit(minutes: number, measuredMinutes: number): AwsMeasuredLimit {
+  return { ms: minutes * MINUTE_MS, measuredMs: measuredMinutes * MINUTE_MS };
+}
+
 /**
- * The failed-deploy stages, on the second environment after it is created.
- * A deploy or delete workflow takes about 5 minutes to start its control
- * plane and save its state; the secret itself takes seconds.
+ * A stage that waits on operations: the waits it passes to them, then a
+ * reserve for the rest of the stage. Its limit is their sum, so cutting the
+ * stage can't silently shorten a wait. Each wait is at least 1.4 times its
+ * longest measured time, and the reserve at least 1.4 times the rest of the
+ * stage's, in whole minutes.
+ */
+export interface AwsWaitingStage {
+  readonly waits: Readonly<Record<string, AwsMeasuredLimit>>;
+  readonly reserve: AwsMeasuredLimit;
+}
+
+function stageMs(stage: AwsWaitingStage): number {
+  return Object.values(stage.waits).reduce(
+    (total, wait) => total + wait.ms,
+    stage.reserve.ms
+  );
+}
+
+/**
+ * The waits, each with its longest time in the measured runs: 48875317528
+ * (recipe stage), 48949511319 (S3 case), and 49363037112 (baseline). A poll's
+ * time is its step in the run's Playwright report. An app delete's is its
+ * fixture workflow plus half a minute to dispatch it and see it listed.
+ */
+export const AWS_WAITS = {
+  // 1.4 to 2.0 minutes; 1.97 at most (48875317528, main environment).
+  environmentCreate: limit(3, 1.97),
+  // The deploy that Kubernetes rejects: 6.60 (49363037112).
+  failedDeploy: limit(10, 6.6),
+  // The fixed redeploy: 6.27 (49363037112).
+  fixedRedeploy: limit(9, 6.27),
+  // Its ordinary delete: a 4.87-minute workflow (49363037112).
+  fixedAppDelete: limit(8, 5.37),
+  // The baseline's two MySQL databases: 27.94 (49363037112).
+  deploy: limit(40, 27.94),
+  // Every recipe service: 28.99 and 29.27 (48949511319, 48875317528).
+  recipeDeploy: limit(41, 29.27),
+  // The baseline's app delete: its workflow took 11 to 12.2 minutes in the
+  // nightly runs, and 11.6 in 49363037112.
+  appDelete: limit(20, 12.7),
+  // With the recipe stage: a 20.9-minute workflow (48875317528), most of it
+  // OpenSearch's 16-minute delete.
+  recipeAppDelete: limit(30, 21.38),
+  // The S3 case's delete that fails: a 47.0-minute workflow (48949511319),
+  // Radius's 41 minutes of retries (radius-project/radius#14106) and the
+  // workflow's start and state save. It can't get 1.4 times that inside the
+  // 59 minutes a refreshed token lasts, so its stage gets 8 minutes over the
+  // measured 48.3 instead (AWS_BLOCKED_DELETE_STAGE_MEASURED_MS).
+  blockedAppDelete: limit(54, 47.53),
+  // The S3 case's retry, which removes only the emptied bucket: a 6.3-minute
+  // workflow (48949511319).
+  retriedAppDelete: limit(10, 6.82),
+  // Either environment's delete: 4.69 to 5.94 (49363037112, second
+  // environment).
+  environmentDelete: limit(9, 5.94)
+} as const satisfies Record<string, AwsMeasuredLimit>;
+
+/** The S3 case's blocked-delete stage took 48.3 minutes (48949511319). */
+export const AWS_BLOCKED_DELETE_STAGE_MEASURED_MS = 48.34 * MINUTE_MS;
+
+// The rest of each stage, measured the same way: its time less its waits.
+// That is the canvas steps before an operation and the AWS, cluster, and
+// GitHub reads after it.
+const createEnvironment: AwsWaitingStage = {
+  waits: { create: AWS_WAITS.environmentCreate },
+  // 0.39 (49363037112), including the region scope read.
+  reserve: limit(3, 0.39)
+};
+const deleteSecondEnvironment: AwsWaitingStage = {
+  waits: { delete: AWS_WAITS.environmentDelete },
+  // 1.02 (48875317528), including the main environment's verify run.
+  reserve: limit(2, 1.02)
+};
+const deleteMainEnvironment: AwsWaitingStage = {
+  waits: { delete: AWS_WAITS.environmentDelete },
+  // 0.29 (all three runs).
+  reserve: limit(1, 0.29)
+};
+const recipeDeploy: AwsWaitingStage = {
+  waits: { deploy: AWS_WAITS.recipeDeploy },
+  // 0.89 (48949511319): the RDS, Pod Identity, and recipe Pod reads.
+  reserve: limit(2, 0.89)
+};
+
+/** The failed-deploy stages, on the second environment after it is created. */
+export const AWS_FAILED_DEPLOY_WAITING_STAGES = {
+  failedDeploy: {
+    waits: { deploy: AWS_WAITS.failedDeploy },
+    // 0.81 (49363037112): two model swaps and reads of AWS and the cluster.
+    reserve: limit(2, 0.81)
+  },
+  fixedRedeployAndDelete: {
+    waits: {
+      redeploy: AWS_WAITS.fixedRedeploy,
+      delete: AWS_WAITS.fixedAppDelete
+    },
+    // 1.01 (49363037112): two model swaps, the Secret reads, and the reads
+    // that show the delete left nothing in AWS.
+    reserve: limit(2, 1.01)
+  }
+} as const satisfies Record<string, AwsWaitingStage>;
+
+/** Each profile's stages that wait on operations. */
+const AWS_WAITING_STAGES = {
+  baseline: {
+    createMainEnvironment: createEnvironment,
+    createSecondEnvironment: createEnvironment,
+    ...AWS_FAILED_DEPLOY_WAITING_STAGES,
+    // 0.47 (49363037112): the RDS and Pod Identity reads.
+    deploy: { waits: { deploy: AWS_WAITS.deploy }, reserve: limit(5, 0.47) },
+    // 0.9 (49363037112): each database's final snapshot check.
+    deleteApplication: {
+      waits: { delete: AWS_WAITS.appDelete },
+      reserve: limit(8, 0.9)
+    },
+    deleteSecondEnvironment,
+    deleteMainEnvironment
+  },
+  recipes: {
+    createMainEnvironment: createEnvironment,
+    createSecondEnvironment: createEnvironment,
+    ...AWS_FAILED_DEPLOY_WAITING_STAGES,
+    deploy: recipeDeploy,
+    // 0.88 (48875317528): each database's final snapshot check.
+    deleteApplication: {
+      waits: { delete: AWS_WAITS.recipeAppDelete },
+      reserve: limit(4, 0.88)
+    },
+    deleteSecondEnvironment,
+    deleteMainEnvironment
+  },
+  "s3-case": {
+    createMainEnvironment: createEnvironment,
+    createSecondEnvironment: createEnvironment,
+    deploy: recipeDeploy,
+    // 0.81 (48949511319): the Retry Delete check and the bucket's reads.
+    deleteBlockedByBucket: {
+      waits: { delete: AWS_WAITS.blockedAppDelete },
+      reserve: limit(3, 0.81)
+    },
+    // 0.90 (48949511319): each database's final snapshot check.
+    deleteApplication: {
+      waits: { delete: AWS_WAITS.retriedAppDelete },
+      reserve: limit(2, 0.9)
+    },
+    deleteSecondEnvironment,
+    deleteMainEnvironment
+  }
+} as const satisfies Record<
+  AwsJourneyProfile,
+  Readonly<Record<string, AwsWaitingStage>>
+>;
+
+/** One profile's stages that wait on operations, keyed by stage. */
+export function awsWaitingStages(
+  profile: AwsJourneyProfile
+): Readonly<Record<string, AwsWaitingStage>> {
+  return AWS_WAITING_STAGES[profile];
+}
+
+/**
+ * The failed-deploy stages. A deploy or delete workflow takes about 5 minutes
+ * to start its control plane and save its state; the secret itself takes
+ * seconds.
  */
 export const AWS_FAILED_DEPLOY_TIMEOUTS_MS = {
-  // One deploy that fails, two model swaps, and reads of AWS and the cluster.
-  failedDeploy: 10 * MINUTE_MS,
-  // The fixed redeploy, two model swaps, an ordinary delete, and the reads
-  // that show it removed the Secret and left nothing in AWS.
-  fixedRedeployAndDelete: 18 * MINUTE_MS
+  failedDeploy: stageMs(AWS_FAILED_DEPLOY_WAITING_STAGES.failedDeploy),
+  fixedRedeployAndDelete: stageMs(
+    AWS_FAILED_DEPLOY_WAITING_STAGES.fixedRedeployAndDelete
+  )
 } as const;
+
+const baseline = AWS_WAITING_STAGES.baseline;
+const recipes = AWS_WAITING_STAGES.recipes;
+const s3Case = AWS_WAITING_STAGES["s3-case"];
 
 /** The baseline's stages, in the order they run. */
 export const AWS_STAGE_TIMEOUTS_MS = {
@@ -30,23 +204,16 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   // start (AWS_NODE_GROUP_START_TIMEOUT_MS) and the preflight's settle wait;
   // scaling back to zero after a start that fails is the teardown's.
   preflight: 25 * MINUTE_MS,
-  // 1.9 to 2.0 minutes each.
-  createMainEnvironment: 6 * MINUTE_MS,
-  createSecondEnvironment: 6 * MINUTE_MS,
+  createMainEnvironment: stageMs(baseline.createMainEnvironment),
+  createSecondEnvironment: stageMs(baseline.createSecondEnvironment),
   ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
-  // 12.6 minutes with one database, most of it the RDS create. The second
-  // database is a second RDS create after the client.
-  deploy: 45 * MINUTE_MS,
+  deploy: stageMs(baseline.deploy),
   // 0.9 to 1.0 minutes for two databases, four probes. Each probe may take
   // 2 minutes to start and run; they run at the same time.
   connectionCheck: 6 * MINUTE_MS,
-  // 12.2 minutes with one database: the app delete, the RDS deletes it waits
-  // on, then the snapshot deletes.
-  deleteApplication: 28 * MINUTE_MS,
-  // The second environment's delete workflow took 4.2 minutes.
-  deleteSecondEnvironment: 10 * MINUTE_MS,
-  // 4.7 to 5.7 minutes; also removes what the deploy left on the cluster.
-  deleteMainEnvironment: 8 * MINUTE_MS,
+  deleteApplication: stageMs(baseline.deleteApplication),
+  deleteSecondEnvironment: stageMs(baseline.deleteSecondEnvironment),
+  deleteMainEnvironment: stageMs(baseline.deleteMainEnvironment),
   // 0.8 to 1.1 minutes: scales the node groups to zero, then reads everything
   // the run made, with up to 2 minutes for a read that lags a delete
   // (LEFTOVER_SETTLE_MS).
@@ -55,29 +222,23 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   tokenRefresh: 1 * MINUTE_MS
 } as const;
 
-/**
- * The recipe stage's stages, in the order they run. The measured times come
- * from the dispatched runs 48875317528 (recipe stage) and 48949511319 (S3
- * case).
- */
+/** The recipe stage's stages, in the order they run. */
 export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
   preflight: AWS_STAGE_TIMEOUTS_MS.preflight,
-  createMainEnvironment: AWS_STAGE_TIMEOUTS_MS.createMainEnvironment,
-  createSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.createSecondEnvironment,
+  createMainEnvironment: stageMs(recipes.createMainEnvironment),
+  createSecondEnvironment: stageMs(recipes.createSecondEnvironment),
   ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
-  // 29.9 and 30.1 minutes. The two databases stay the longest chain:
-  // database, client, second database. The new services deploy beside it.
-  deploy: 42 * MINUTE_MS,
+  // The two databases stay the longest chain: database, client, second
+  // database. The new services deploy beside it.
+  deploy: stageMs(recipes.deploy),
   // 1.2 and 1.3 minutes. The probes run at the same time; the limit holds
   // the worst case of two waves on each pool.
   connectionCheck: 6 * MINUTE_MS,
-  // 22.3 minutes. Radius deletes the app's resources in parallel, so the
-  // longest delete sets the time, then each database's final snapshot check.
-  deleteApplication: 34 * MINUTE_MS,
-  // 6.4 and 6.5 minutes.
-  deleteSecondEnvironment: AWS_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
-  // 5.0 and 5.2 minutes.
-  deleteMainEnvironment: AWS_STAGE_TIMEOUTS_MS.deleteMainEnvironment,
+  // Radius deletes the app's resources in parallel, so the longest delete
+  // sets the time, then each database's final snapshot check.
+  deleteApplication: stageMs(recipes.deleteApplication),
+  deleteSecondEnvironment: stageMs(recipes.deleteSecondEnvironment),
+  deleteMainEnvironment: stageMs(recipes.deleteMainEnvironment),
   leftovers: AWS_STAGE_TIMEOUTS_MS.leftovers,
   tokenRefresh: AWS_STAGE_TIMEOUTS_MS.tokenRefresh
 } as const;
@@ -89,20 +250,19 @@ export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
  */
 export const AWS_S3_CASE_TIMEOUTS_MS = {
   preflight: AWS_RECIPE_STAGE_TIMEOUTS_MS.preflight,
-  createMainEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.createMainEnvironment,
-  createSecondEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.createSecondEnvironment,
-  deploy: AWS_RECIPE_STAGE_TIMEOUTS_MS.deploy,
+  createMainEnvironment: stageMs(s3Case.createMainEnvironment),
+  createSecondEnvironment: stageMs(s3Case.createSecondEnvironment),
+  deploy: stageMs(s3Case.deploy),
   connectionCheck: AWS_RECIPE_STAGE_TIMEOUTS_MS.connectionCheck,
-  // 48.3 minutes. Radius tries to delete a bucket with objects 21 times, 60
-  // seconds apart, and fails after about 41 minutes
-  // (radius-project/radius#14106). It deletes the app's other resources in
-  // parallel in that time.
-  deleteBlockedByBucket: 57 * MINUTE_MS,
-  // 7.7 minutes. The retried delete removes only the emptied bucket, then the
-  // stage checks each database's final snapshot.
-  deleteApplication: 12 * MINUTE_MS,
-  deleteSecondEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteSecondEnvironment,
-  deleteMainEnvironment: AWS_RECIPE_STAGE_TIMEOUTS_MS.deleteMainEnvironment,
+  // Radius tries to delete a bucket with objects 21 times, 60 seconds apart,
+  // and fails after about 41 minutes (radius-project/radius#14106). It
+  // deletes the app's other resources in parallel in that time.
+  deleteBlockedByBucket: stageMs(s3Case.deleteBlockedByBucket),
+  // The retried delete removes only the emptied bucket, then the stage
+  // checks each database's final snapshot.
+  deleteApplication: stageMs(s3Case.deleteApplication),
+  deleteSecondEnvironment: stageMs(s3Case.deleteSecondEnvironment),
+  deleteMainEnvironment: stageMs(s3Case.deleteMainEnvironment),
   leftovers: AWS_RECIPE_STAGE_TIMEOUTS_MS.leftovers,
   tokenRefresh: AWS_RECIPE_STAGE_TIMEOUTS_MS.tokenRefresh
 } as const;
@@ -130,24 +290,10 @@ export function awsSerialTestTimeoutBudgetMs(
   );
 }
 
-// The app delete workflow took 11.2 and 11.3 minutes with one database.
-export const AWS_APP_DELETE_TIMEOUT_MS = 20 * MINUTE_MS;
-// With the recipe stage: OpenSearch's 16-minute delete, plus the workflow's
-// 4 minutes to start and save its state. Its workflow took 20.9 minutes.
-export const AWS_RECIPE_APP_DELETE_TIMEOUT_MS = 26 * MINUTE_MS;
-// In the S3 case, the delete that fails: its workflow took 47.0 minutes,
-// Radius's 41 minutes of retries and the workflow's start and state save.
-// The stage keeps 3 minutes after it for the Retry Delete check and the
-// bucket's reads.
-export const AWS_BLOCKED_APP_DELETE_TIMEOUT_MS = 54 * MINUTE_MS;
-// In the S3 case, the retry: a minute for the emptied bucket, plus the
-// workflow's 4 minutes.
-export const AWS_RETRIED_APP_DELETE_TIMEOUT_MS = 8 * MINUTE_MS;
-
-// The SQL Server and RabbitMQ recipes each run a Pod that Radius doesn't wait
-// for. Both start well before the deploy ends, so they get a short wait.
-export const AWS_RECIPE_POD_WAIT_MS = 2 * MINUTE_MS;
-export const AWS_RECIPE_POD_POLL_MS = 10_000;
+/** How long the deploy stage waits for the deploy itself. */
+export function awsDeployWaitMs(profile: AwsJourneyProfile): number {
+  return AWS_WAITING_STAGES[profile].deploy.waits.deploy.ms;
+}
 
 /**
  * How long the app delete stage waits for the delete itself: the baseline's,
@@ -155,11 +301,13 @@ export const AWS_RECIPE_POD_POLL_MS = 10_000;
  * emptied.
  */
 export function awsAppDeleteTimeoutMs(profile: AwsJourneyProfile): number {
-  if (profile === "s3-case") return AWS_RETRIED_APP_DELETE_TIMEOUT_MS;
-  return profile === "recipes" ?
-      AWS_RECIPE_APP_DELETE_TIMEOUT_MS
-    : AWS_APP_DELETE_TIMEOUT_MS;
+  return AWS_WAITING_STAGES[profile].deleteApplication.waits.delete.ms;
 }
+
+// The SQL Server and RabbitMQ recipes each run a Pod that Radius doesn't wait
+// for. Both start well before the deploy ends, so they get a short wait.
+export const AWS_RECIPE_POD_WAIT_MS = 2 * MINUTE_MS;
+export const AWS_RECIPE_POD_POLL_MS = 10_000;
 
 // The fixture's managed services the connection check probes: its two
 // databases.

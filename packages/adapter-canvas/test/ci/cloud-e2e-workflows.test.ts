@@ -337,9 +337,9 @@ describe("cloud-e2e.yml", () => {
       );
     // GitHub's limit for a job.
     expect(jobMinutes).toBe(360);
-    // The design's shares: Azure 120 and AWS 200 on the harness.
-    expect(minutes("azure", "harness")).toBeLessThanOrEqual(120);
-    expect(minutes("aws", "harness")).toBeLessThanOrEqual(200);
+    // The design's shares: Azure 112 and AWS 208 on the harness.
+    expect(minutes("azure", "harness")).toBeLessThanOrEqual(112);
+    expect(minutes("aws", "harness")).toBeLessThanOrEqual(208);
 
     // The worst case: every step at its own limit, each suite at Playwright's
     // global timeout plus a margin to start and write its report, and the
