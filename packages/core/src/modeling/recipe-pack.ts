@@ -15,8 +15,9 @@
 export const RECIPE_PACK_REPO = "radius-project/resource-types-contrib";
 export const RECIPE_PACK_REF = "main";
 
-// The AWS deploy workflow and the planned graph read the `aws-eks` recipe pack
-// from this pinned resource-types-contrib commit, the merge of
+// The AWS deploy workflow, the planned graph, and show-radius-type.mjs (the
+// type lookups of radius-app-plan and radius-app-complete) read the `aws-eks`
+// recipe pack from this pinned resource-types-contrib commit, the merge of
 // resource-types-contrib#565. It has every AWS recipe the pack wires, including
 // the optional MongoDB `password` from resource-types-contrib#569, and its
 // containers recipe gives each container an IAM role capped by the

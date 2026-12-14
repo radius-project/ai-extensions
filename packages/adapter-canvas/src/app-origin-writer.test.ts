@@ -271,6 +271,8 @@ describe("write-app-origin", () => {
       "--provider must be one of azure, aws"
     ],
     [["--provider", "azure"], "--provider needs --stage."],
+    [["--stage", "plan"], "--stage plan needs --provider."],
+    [["--stage", "complete"], "--stage complete needs --provider."],
     [["--stage"], "--stage needs a value."],
     [["--stage", "plan", "--provider"], "--provider needs a value."]
   ])("refuses %j without writing a record", (args, message) => {

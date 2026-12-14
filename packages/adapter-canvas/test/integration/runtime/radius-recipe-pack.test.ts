@@ -5,8 +5,9 @@ const repositoryRoot = new URL("../../../../../", import.meta.url);
 const {
   extractRecipeDefinition,
   parseAzureRecipePackPin,
+  parseRecipePackPin,
   parseResourceTypeCommit,
-  validateAzureRecipePack
+  validateRecipePack
 } = await import(
   new URL(
     "extensions/radius/skills/radius-app-bicep/scripts/radius-recipe-pack.mjs",
@@ -115,6 +116,30 @@ describe("parseResourceTypeCommit", () => {
       ).toThrow();
     }
   );
+});
+
+describe("parseRecipePackPin", () => {
+  it("returns the aws-eks pack for AWS and names AWS when it is missing", () => {
+    const awsCommit = "c".repeat(40);
+    const withAws = defaults.replace(
+      azureRecipePackPin,
+      `${azureRecipePackPin}
+  - name: aws-eks
+    repo: github.com/radius-project/resource-types-contrib
+    ref: ${awsCommit}
+    tag: "recipe-pack/aws-eks/v0.3.0"`
+    );
+    expect(parseRecipePackPin(withAws, "aws")).toEqual({
+      repository: "radius-project/resource-types-contrib",
+      commit: awsCommit,
+      name: "aws-eks",
+      path: "recipe-packs/aws-eks/aws-eks.bicep"
+    });
+    expect(parseRecipePackPin(withAws, "azure")).toEqual(legacyAzurePin);
+    expect(() => parseRecipePackPin(defaults, "aws")).toThrow(
+      "Radius release defaults do not contain an AWS Recipe pack."
+    );
+  });
 });
 
 describe("parseAzureRecipePackPin", () => {
@@ -348,11 +373,11 @@ describe("extractRecipeDefinition", () => {
   });
 });
 
-describe("validateAzureRecipePack", () => {
+describe("validateRecipePack", () => {
   it("accepts the pinned pack and line comments on structural boundaries", () => {
-    expect(() => validateAzureRecipePack(recipePack)).not.toThrow();
+    expect(() => validateRecipePack(recipePack)).not.toThrow();
     expect(() =>
-      validateAzureRecipePack(`resource recipes 'Radius.Core/recipePacks@2025-08-01-preview' = { // pack
+      validateRecipePack(`resource recipes 'Radius.Core/recipePacks@2025-08-01-preview' = { // pack
   properties: {
     recipes: { // recipes
       'Radius.Data/widgets': { // default
@@ -384,7 +409,7 @@ describe("validateAzureRecipePack", () => {
 }`
     ]
   ])("rejects %s", (_case, source) => {
-    expect(() => validateAzureRecipePack(source)).toThrow(
+    expect(() => validateRecipePack(source)).toThrow(
       /must be non-empty text|expected Recipe-pack structure/u
     );
   });

@@ -21,6 +21,10 @@ Dependabot is configured by [`.github/dependabot.yml`](../../.github/dependabot.
 | `The Headlamp fixture must use react-graph's @xyflow/react pin`                          | [React Flow](#react-flow-xyflowreact)                       |
 | A `THIRD-PARTY-NOTICES.txt` marker is missing after a bundled dependency changes version | [Bundled third-party notices](#bundled-third-party-notices) |
 
+## GitHub Actions
+
+Keep action pins in workflow and action YAML, not in test expectations. Workflow tests should check the expected action and require a full 40-character commit SHA without copying its value. Keep assertions for behavior that matters, such as checkout trust, credentials, and required inputs. A Dependabot update that only changes an action pin should not require a test edit.
+
 ## pnpm
 
 The root [`package.json`](../../package.json)'s `packageManager` field is the only pnpm version pin. Update that field when upgrading pnpm; do not add a second pin to a nested package, workflow, container, or documentation. GitHub Actions omits `pnpm/action-setup`'s `version` input, the canonical visual Dockerfile reads the root manifest, and local installation reads the same field as described in [Prerequisites](../../CONTRIBUTING.md#prerequisites).

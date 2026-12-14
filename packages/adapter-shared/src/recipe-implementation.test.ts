@@ -71,6 +71,31 @@ describe("resolveRecipeImplementation", () => {
     ).toBe(false);
   });
 
+  it("selects the aws-eks pack commit before fetching an AWS Recipe's latest", async () => {
+    const { fetchImpl } = fixture();
+    const aws = "ghcr.io/radius-project/aws-eks-recipes/mysqldatabases";
+    const resolveAwsRecipeCommit = vi.fn(() => commit);
+    expect(
+      await resolveRecipeImplementation(registration(`${aws}:latest`), {
+        fetchImpl,
+        resolveAwsRecipeCommit
+      })
+    ).toMatchObject({
+      status: "available",
+      selectedSource: `${aws}:${commit}`
+    });
+    expect(resolveAwsRecipeCommit).toHaveBeenCalledOnce();
+    expect(fetchImpl.mock.calls.map(([url]) => String(url))).toContain(
+      `https://ghcr.io/v2/radius-project/aws-eks-recipes/mysqldatabases/manifests/${commit}`
+    );
+    await expect(
+      resolveRecipeImplementation(registration(`${aws}:latest`), { fetchImpl })
+    ).resolves.toMatchObject({
+      status: "unavailable",
+      message: expect.stringContaining("pack's release-pinned commit")
+    });
+  });
+
   it.each([
     undefined,
     "",

@@ -492,11 +492,13 @@ describe("delete-aws.yml", () => {
     );
   });
 
-  it("stops a wedged delete with time left to save the state", async () => {
+  it("limits the delete and Gateway cleanup steps to 55 of the job's 75 minutes", async () => {
     const job = await workflowJob(APP_DELETE);
     expect(job["timeout-minutes"]).toBe(75);
-    // A slow delete fails its step, not the job, so Teardown still runs
-    // rad shutdown inside the job's limit.
+    // A slow delete fails its step, not the job, so Teardown still runs. This
+    // checks only those two steps. Preflight, control-plane setup, rollouts,
+    // and state restore use the same 75 minutes, and several of them have no
+    // step limit, so it doesn't prove Teardown has time to save the state.
     const deleting =
       (step(job.steps, "Delete Radius resource")["timeout-minutes"] ?? 75) +
       (step(job.steps, "Clean up unused routes Gateway infrastructure")[
