@@ -14,6 +14,9 @@ export const DEPLOY_PARAM_SECRET_PREFIX = "RADIUS_PARAM_";
 // parameter secrets. GitHub answers 409 when the variable already exists.
 export const DEPLOY_PARAM_LOCK_VARIABLE = "RADIUS_PARAM_LOCK";
 
+// The single JSON secret older deploy workflows read secure parameters from.
+export const LEGACY_DEPLOY_PARAMS_SECRET = "RADIUS_DEPLOY_PARAMS";
+
 // A deploy that holds the lock finishes in seconds. A lock held longer
 // belongs to a deploy that stopped. It is never taken over automatically:
 // GitHub has no compare-and-delete, so two deploys taking over the same lock
@@ -73,27 +76,114 @@ const REJECTED = /\bHTTP 4\d\d\b/;
 const reason = (result: DeployCommandResult): string =>
   redactCredentials(result.stderr).trim() || "unknown error";
 
+const environmentPath = (repo: string, environment: string): string =>
+  `/repos/${repo}/environments/${encodeURIComponent(environment)}`;
+
+const accountHint = (dependencies: DeployParamSecretDependencies): string => {
+  const env = dependencies.readProcessEnv();
+  return env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() ?
+      " The Copilot session token may not be allowed to write this repository's environment secrets and variables; pick the GitHub account to act as in the Create Environment dialog, then retry."
+    : "";
+};
+
+// The environment's secret names, upper case. A failed read is an error, never
+// "absent": treating it as absent would write a new value over one a deploy
+// already used.
+async function listSecretNames(
+  dependencies: DeployParamSecretDependencies,
+  request: DeployParamSecretRequest
+): Promise<Set<string>> {
+  const result = await dependencies.runGh([
+    "api",
+    `${environmentPath(request.repo, request.environment)}/secrets?per_page=100`,
+    "--jq",
+    ".secrets[].name"
+  ]);
+  request.assertCurrent();
+  if (result.code !== 0)
+    throw new Error(
+      `Could not list the secrets on environment "${request.environment}": ${reason(result)}. Retry the deploy.`
+    );
+  return new Set(
+    result.stdout
+      .split("\n")
+      .map((name) => name.trim().toUpperCase())
+      .filter(Boolean)
+  );
+}
+
+// For workflows from before per-parameter secrets, which read secure
+// parameters only from RADIUS_DEPLOY_PARAMS. Writes it when it is absent and
+// otherwise leaves it alone, as deploy did before. Resolves to a failure
+// message, or null.
+export async function provisionLegacyDeployParams(
+  dependencies: DeployParamSecretDependencies,
+  request: DeployParamSecretRequest & { branch: string }
+): Promise<string | null> {
+  const { repo, environment, branch, log } = request;
+  const names = Object.keys(request.secretParams);
+  const updateHint = `Update the Radius deploy workflows on branch "${branch}" (commit the current templates, using a pull request if the branch is protected), then retry.`;
+  const present = await listSecretNames(dependencies, request);
+  const stored = names.filter((name) =>
+    present.has(deployParamSecretName(name))
+  );
+  // A new RADIUS_DEPLOY_PARAMS value would win over these in every later
+  // deploy, replacing a stored password.
+  if (stored.length > 0)
+    return `The deploy workflows on branch "${branch}" can't read the secrets this environment stores for ${stored.join(", ")}. ${updateHint}`;
+  if (present.has(LEGACY_DEPLOY_PARAMS_SECRET)) {
+    log(
+      `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${names.join(", ")}), ${updateHint.charAt(0).toLowerCase()}${updateHint.slice(1)}`
+    );
+    return null;
+  }
+  log(
+    `Provisioning ${LEGACY_DEPLOY_PARAMS_SECRET} for "${environment}" (${names.join(", ")})...`
+  );
+  const written = await dependencies.runGhWithStdin(
+    [
+      "secret",
+      "set",
+      LEGACY_DEPLOY_PARAMS_SECRET,
+      "--env",
+      environment,
+      "--repo",
+      repo
+    ],
+    JSON.stringify(request.secretParams)
+  );
+  request.assertCurrent();
+  if (written.code !== 0)
+    return (
+      `Could not provision ${LEGACY_DEPLOY_PARAMS_SECRET} on environment "${environment}": ${reason(written)}. ` +
+      `The deploy would fail for a missing required parameter (${names.join(", ")}), so it was not started.` +
+      accountHint(dependencies)
+    );
+  if (
+    !(await listSecretNames(dependencies, request)).has(
+      LEGACY_DEPLOY_PARAMS_SECRET
+    )
+  )
+    return (
+      `${LEGACY_DEPLOY_PARAMS_SECRET} was accepted but is not present on environment "${environment}". ` +
+      `The deploy would fail for a missing required parameter (${names.join(", ")}), so it was not started.`
+    );
+  log(`✅ ${LEGACY_DEPLOY_PARAMS_SECRET} is set on "${environment}".`);
+  return null;
+}
+
 // Resolves to a failure message, or null when every parameter is stored.
 export async function provisionDeployParamSecrets(
   dependencies: DeployParamSecretDependencies,
   request: DeployParamSecretRequest
 ): Promise<string | null> {
   const { repo, environment, log, assertCurrent } = request;
-  const environmentPath = `/repos/${repo}/environments/${encodeURIComponent(
-    environment
-  )}`;
-  const lockPath = `${environmentPath}/variables/${DEPLOY_PARAM_LOCK_VARIABLE}`;
+  const environmentUrl = environmentPath(repo, environment);
+  const lockPath = `${environmentUrl}/variables/${DEPLOY_PARAM_LOCK_VARIABLE}`;
   const wanted = Object.keys(request.secretParams).map((parameter) => ({
     parameter,
     secret: deployParamSecretName(parameter)
   }));
-
-  const accountHint = (): string => {
-    const env = dependencies.readProcessEnv();
-    return env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() ?
-        " The Copilot session token may not be allowed to write this repository's environment secrets and variables; pick the GitHub account to act as in the Create Environment dialog, then retry."
-      : "";
-  };
 
   // Leaves the lock set: GitHub may still store the value, and another deploy
   // must not store a different one meanwhile. GitHub ends any REST request
@@ -110,25 +200,8 @@ export async function provisionDeployParamSecrets(
     return result;
   };
 
-  // A failed read is an error, never "absent": treating it as absent would
-  // write a new value over one a deploy already used.
   const missing = async (): Promise<typeof wanted> => {
-    const result = await call([
-      "api",
-      `${environmentPath}/secrets?per_page=100`,
-      "--jq",
-      ".secrets[].name"
-    ]);
-    if (result.code !== 0)
-      throw new Error(
-        `Could not list the secrets on environment "${environment}": ${reason(result)}. Retry the deploy.`
-      );
-    const present = new Set(
-      result.stdout
-        .split("\n")
-        .map((name) => name.trim().toUpperCase())
-        .filter(Boolean)
-    );
+    const present = await listSecretNames(dependencies, request);
     return wanted.filter(({ secret }) => !present.has(secret));
   };
 
@@ -155,7 +228,7 @@ export async function provisionDeployParamSecrets(
         "api",
         "-X",
         "POST",
-        `${environmentPath}/variables`,
+        `${environmentUrl}/variables`,
         "-f",
         `name=${DEPLOY_PARAM_LOCK_VARIABLE}`,
         "-f",
@@ -168,7 +241,7 @@ export async function provisionDeployParamSecrets(
       if (current === null) {
         if (!/HTTP 409/.test(created.stderr) || --freeRetries <= 0)
           throw new Error(
-            `Could not create ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(created)}.${accountHint()}`
+            `Could not create ${DEPLOY_PARAM_LOCK_VARIABLE} on environment "${environment}": ${reason(created)}.${accountHint(dependencies)}`
           );
         continue;
       }
@@ -258,7 +331,7 @@ export async function provisionDeployParamSecrets(
         return (
           `Could not create ${secret} on environment "${environment}": ${reason(written)}. ` +
           `The deploy would fail for a missing required parameter (${parameter}), so it was not started.` +
-          accountHint()
+          accountHint(dependencies)
         );
     }
     const absent = await missing();

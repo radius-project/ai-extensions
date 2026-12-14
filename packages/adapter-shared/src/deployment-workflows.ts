@@ -50,6 +50,31 @@ const TEARDOWN_CONDITIONS = new Set([
   "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
 ]);
 
+// What the branch's deploy workflows can read. Workflows from before
+// per-parameter secrets read secure parameters only from RADIUS_DEPLOY_PARAMS.
+export interface DeployWorkflowContract {
+  parameterSecrets: boolean;
+}
+
+const PARAM_SECRETS_FILE = "${{ steps.param-secrets.outputs.file }}";
+
+// True when the run-rad-commands step at `index` gets its secure parameters
+// from the collect step, which must run in the same job before it. The caller
+// has already checked that the runner has a `with` block.
+function readsParameterSecrets(steps: readonly unknown[], index: number) {
+  const runner = workflowRecord(steps[index]);
+  if (workflowRecord(runner.with)["param-secrets-file"] !== PARAM_SECRETS_FILE)
+    return false;
+  return steps.slice(0, index).some((value) => {
+    const step = workflowRecord(value);
+    return (
+      step.id === "param-secrets" &&
+      step.uses === undefined &&
+      workflowRecord(step.env ?? {}).RADIUS_SECRETS === "${{ toJSON(secrets) }}"
+    );
+  });
+}
+
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -64,7 +89,8 @@ export function createDeploymentWorkflows(
     branch: string,
     environment: string,
     provider = ""
-  ): Promise<void> {
+  ): Promise<DeployWorkflowContract> {
+    let parameterSecrets = true;
     const readWorkflow = async (file: string) => {
       const source = await ports.readFile(
         repo,
@@ -192,7 +218,7 @@ export function createDeploymentWorkflows(
           throw new Error(
             `${file} must validate declared identity immediately after checkout and before cloud work.`
           );
-        for (const value of job.steps) {
+        for (const [index, value] of job.steps.entries()) {
           const step = workflowRecord(value);
           if (
             typeof step.uses === "string" &&
@@ -215,12 +241,15 @@ export function createDeploymentWorkflows(
                 `${file} must pass APP_FILE to the command runner.`
               );
             consumes = true;
+            if (!readsParameterSecrets(job.steps, index))
+              parameterSecrets = false;
           }
         }
       }
       if (!consumes)
         throw new Error(`${file} has no model-aware command runner.`);
     }
+    return { parameterSecrets };
   }
   async function ensureOnBranch(
     repo: string,

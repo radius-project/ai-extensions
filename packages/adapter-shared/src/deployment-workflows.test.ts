@@ -11,6 +11,7 @@ import {
   type DeploymentWorkflowPorts
 } from "./deployment-workflows.js";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
+import { workflowsBeforeParameterSecrets } from "../test/fixtures/workflows-before-parameter-secrets.js";
 
 function fixture(includeAws = false) {
   const files = new Map<string, string>();
@@ -170,7 +171,7 @@ describe("deployment workflow production bindings", () => {
     },
     {
       name: "teardown after refused preflight",
-      path: ["jobs", "run", "steps", 3],
+      path: ["jobs", "run", "steps", 4],
       value: {
         uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
         if: "${{ always() }}"
@@ -179,7 +180,7 @@ describe("deployment workflow production bindings", () => {
     },
     {
       name: "teardown gated only on control-plane setup",
-      path: ["jobs", "run", "steps", 3],
+      path: ["jobs", "run", "steps", 4],
       value: {
         uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
         if: "${{ always() && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
@@ -188,7 +189,7 @@ describe("deployment workflow production bindings", () => {
     },
     {
       name: "missing Radius model-aware command runner",
-      path: ["jobs", "run", "steps", 2, "uses"],
+      path: ["jobs", "run", "steps", 3, "uses"],
       value: "another/action@fixture",
       error: "no model-aware command runner"
     }
@@ -216,6 +217,91 @@ describe("deployment workflow production bindings", () => {
     }
   );
 
+  it.each([false, true])(
+    "reports that the real workflows from before parameter secrets read only RADIUS_DEPLOY_PARAMS (AWS %s)",
+    async (aws) => {
+      const h = fixture(aws);
+      h.ports.readRepositoryFile.mockImplementation(async (_repo, path) => ({
+        content:
+          workflowsBeforeParameterSecrets[path.slice(path.lastIndexOf("/") + 1)]
+      }));
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toEqual({ parameterSecrets: false });
+    }
+  );
+
+  it.each([
+    {
+      name: "without the collect step",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.deleteIn(["jobs", "run", "steps", 2])
+    },
+    {
+      name: "when the runner doesn't get the collected file",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.deleteIn([
+          "jobs",
+          "run",
+          "steps",
+          3,
+          "with",
+          "param-secrets-file"
+        ])
+    },
+    {
+      name: "when the collect step runs after the runner",
+      edit: (document: ReturnType<typeof parseDocument>) => {
+        const collect: unknown = document.getIn(["jobs", "run", "steps", 2]);
+        document.deleteIn(["jobs", "run", "steps", 2]);
+        document.addIn(["jobs", "run", "steps"], collect);
+      }
+    },
+    {
+      name: "when the collect step runs an action",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.setIn(["jobs", "run", "steps", 2, "uses"], "other/action@v1")
+    },
+    {
+      name: "when the collect step has no env",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.deleteIn(["jobs", "run", "steps", 2, "env"])
+    },
+    {
+      name: "when the collect step doesn't read the secrets context",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.setIn(
+          ["jobs", "run", "steps", 2, "env", "RADIUS_SECRETS"],
+          "${{ secrets.RADIUS_DEPLOY_PARAMS }}"
+        )
+    }
+  ])("reports no parameter-secret consumer $name", async ({ edit }) => {
+    const h = fixture();
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+    const document = parseDocument(h.files.get(key) ?? "");
+    edit(document);
+    h.files.set(key, document.toString());
+
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).resolves.toEqual({ parameterSecrets: false });
+  });
+
   it.each([
     "${{ always() && steps.identity.outcome == 'success' }}",
     "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
@@ -232,14 +318,14 @@ describe("deployment workflow production bindings", () => {
     const source = h.files.get(key);
     if (!source) throw new Error("Missing fixture workflow");
     const document = parseDocument(source);
-    document.setIn(["jobs", "run", "steps", 3], {
+    document.setIn(["jobs", "run", "steps", 4], {
       uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
       if: gate
     });
     h.files.set(key, document.toString());
     await expect(
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ parameterSecrets: true });
   });
 
   it.each(
@@ -354,7 +440,7 @@ describe("deployment workflow production bindings", () => {
       );
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ parameterSecrets: true });
       for (const file of h.workflows.files) {
         const source = h.files.get(`topic:.github/workflows/${file}`);
         if (!source) throw new Error(`Missing generated workflow: ${file}`);
@@ -415,7 +501,8 @@ describe("deployment workflow production bindings", () => {
         "topic",
         "dev"
       );
-      if (capable) await expect(verified).resolves.toBeUndefined();
+      if (capable)
+        await expect(verified).resolves.toEqual({ parameterSecrets: true });
       else await expect(verified).rejects.toThrow();
     }
   );
@@ -444,7 +531,7 @@ describe("deployment workflow production bindings", () => {
     const h = await azureOnlyBranch();
     await expect(
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ parameterSecrets: true });
     expect(h.ports.environmentProvider).toHaveBeenLastCalledWith(
       "owner/app",
       "dev"
@@ -523,7 +610,7 @@ describe("deployment workflow production bindings", () => {
       h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ parameterSecrets: true });
       expect(h.ports.environmentProvider).not.toHaveBeenCalled();
     }
   );
@@ -541,7 +628,7 @@ describe("deployment workflow production bindings", () => {
       );
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ parameterSecrets: true });
       h.ports.commitFile.mockClear();
       await h.workflows.verifyAppFileInput("owner/app", "topic", "dev");
       expect(h.ports.commitFile).not.toHaveBeenCalled();

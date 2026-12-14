@@ -18,8 +18,10 @@ import {
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 import {
   findDeployParamSecretCollision,
-  provisionDeployParamSecrets
+  provisionDeployParamSecrets,
+  provisionLegacyDeployParams
 } from "./deployment-param-secrets.js";
+import type { DeployWorkflowContract } from "./deployment-workflows.js";
 import {
   needsWorkflowScope,
   shouldRetryWithKeyringCredential,
@@ -134,7 +136,7 @@ export interface DeployDispatchDependencies {
     branch: string,
     environment: string,
     provider: string
-  ): Promise<void>;
+  ): Promise<DeployWorkflowContract>;
   // Suspends for `ms` so a dispatch can wait out GitHub's workflow
   // registration delay (#767: a just-authored/updated workflow file 404s on
   // `gh workflow run` for a short window after it is committed, because
@@ -924,6 +926,7 @@ export function createDeployDispatchService(
       // executes a drifted copy. Syncs the deploy files on both the default
       // branch and the branch being deployed, which a --ref dispatch checks out.
       assertDispatchCurrent(request);
+      let contract: DeployWorkflowContract;
       let sync: Awaited<
         ReturnType<DeployDispatchDependencies["ensureWorkflowsCurrent"]>
       >;
@@ -936,7 +939,7 @@ export function createDeployDispatchService(
           deployRef
         );
         assertDispatchCurrent(request);
-        await dependencies.verifyAppFileInput(
+        contract = await dependencies.verifyAppFileInput(
           repo,
           deployRef,
           envForDeploy,
@@ -955,14 +958,22 @@ export function createDeployDispatchService(
         try {
           // The workflow reads secure parameters only from environment
           // secrets, never from dispatch inputs, so a missing one would fail
-          // the deploy.
-          const secretError = await provisionDeployParamSecrets(dependencies, {
+          // the deploy. Each is written in the form the dispatched branch's
+          // workflows read.
+          const secretRequest = {
             repo,
             environment: envForDeploy,
             secretParams,
             log,
             assertCurrent: () => assertDispatchCurrent(request)
-          });
+          };
+          const secretError =
+            contract.parameterSecrets ?
+              await provisionDeployParamSecrets(dependencies, secretRequest)
+            : await provisionLegacyDeployParams(dependencies, {
+                ...secretRequest,
+                branch: deployRef
+              });
           assertDispatchCurrent(request);
           if (secretError) {
             failPreflight("model-preflight-failed", secretError);

@@ -65,7 +65,7 @@ function dependencies(
     ensureDeployWorkflowsOnBranch: () => Promise.resolve(),
     ensureWorkflowsCurrent: () =>
       Promise.resolve({ created: [], updated: [], failed: [] }),
-    verifyAppFileInput: () => Promise.resolve(),
+    verifyAppFileInput: () => Promise.resolve({ parameterSecrets: true }),
     sleep: () => Promise.resolve(),
     latestWorkflowRunId: () => Promise.resolve(null),
     classifyDeployDispatchFailure: () => "run-unconfirmed",
@@ -248,6 +248,7 @@ describe("deploy dispatch construction", () => {
         }),
         verifyAppFileInput: async () => {
           current = false;
+          return { parameterSecrets: true };
         }
       })
     );
@@ -1570,6 +1571,63 @@ describe("deploy dispatch rad commands and secrets", () => {
     expect(logs).toContain('✅ Parameter secrets are set on "production".');
   });
 
+  it("writes RADIUS_DEPLOY_PARAMS when the branch's workflows can't read parameter secrets", async () => {
+    // Nicole's #1477 finding: an Azure branch that declined the workflow update
+    // still runs workflows that read only RADIUS_DEPLOY_PARAMS.
+    const { input, logs } = request();
+    input.branch = "protected";
+    const github = createGitHubEnvironmentFake();
+    const service = createDeployDispatchService(
+      dependencies({
+        ...github,
+        verifyAppFileInput: () => Promise.resolve({ parameterSecrets: false }),
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { dbPassword: "generated" }
+        })
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toMatchObject({
+      dispatched: true
+    });
+    expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_DEPLOY_PARAMS: '{"dbPassword":"generated"}'
+    });
+    expect(github.variables.size).toBe(0);
+    expect(logs).toContain('✅ RADIUS_DEPLOY_PARAMS is set on "production".');
+  });
+
+  it("refuses an old-workflow branch that would give a stored parameter a second value", async () => {
+    const { input, state } = request();
+    input.branch = "protected";
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_DBPASSWORD: "stored" }
+    });
+    const service = createDeployDispatchService(
+      dependencies({
+        ...github,
+        verifyAppFileInput: () => Promise.resolve({ parameterSecrets: false }),
+        appParams: () => [SECRET_PARAM],
+        partitionParams: () => ({
+          public: {},
+          secret: { dbPassword: "generated" }
+        })
+      })
+    );
+
+    expect(await service.prepareAndDispatch(input)).toEqual({
+      dispatched: false
+    });
+    expect(state.deployErrorKind).toBe("model-preflight-failed");
+    expect(state.deployError).toContain(
+      'The deploy workflows on branch "protected" can\'t read the secrets this environment stores for dbPassword. Update the Radius deploy workflows on branch "protected"'
+    );
+    expect(github.calls.some((args) => args[0] === "secret")).toBe(false);
+    expect(github.calls.some((args) => args[0] === "workflow")).toBe(false);
+  });
+
   it("provisions each secret parameter when the environment has none", async () => {
     const { input } = request();
     const github = createGitHubEnvironmentFake();
@@ -2678,7 +2736,7 @@ describe.skipIf(process.platform === "win32")(
           ...(provider === "azure" ? azurePreflight() : {}),
           verifyAppFileInput: (_repo, _branch, _environment, checked) => {
             verified.push(checked);
-            return Promise.resolve();
+            return Promise.resolve({ parameterSecrets: true });
           }
         })
       );

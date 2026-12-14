@@ -54,7 +54,7 @@ function dispatchDependencies(
     buildAppGraphRadCommand: () => "rad app graph",
     ensureDeployWorkflowsOnBranch: async () => {},
     ensureWorkflowsCurrent: async () => ({ created: [], updated: [] }),
-    verifyAppFileInput: async () => {},
+    verifyAppFileInput: async () => ({ parameterSecrets: true }),
     sleep: async () => {},
     latestWorkflowRunId: async () => 7,
     classifyDeployDispatchFailure,

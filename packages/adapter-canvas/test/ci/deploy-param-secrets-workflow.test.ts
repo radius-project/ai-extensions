@@ -8,6 +8,7 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -22,6 +23,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { commandActionBeforeParameterSecrets } from "../../../adapter-shared/test/fixtures/workflows-before-parameter-secrets.js";
 
 const EXTENSION = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -175,12 +177,72 @@ describe("the collect step", () => {
   );
 });
 
-describe("run-rad-commands with parameter secrets", () => {
+// Runs an action's "Run rad commands" step with stub rad and bicep tools.
+// Returns the arguments rad received.
+function runCommandStep(
+  actionDirectory: string,
+  inputs: Readonly<Record<string, string>>,
+  parameters: Record<string, unknown>
+) {
   const action = parse(
-    readFileSync(path.join(ACTION_DIRECTORY, "action.yml"), "utf8")
+    readFileSync(path.join(actionDirectory, "action.yml"), "utf8")
   ) as { runs: { steps: Step[] } };
   const step = action.runs.steps.find((s) => s.name === "Run rad commands");
+  const root = temporaryDirectory();
+  const bin = path.join(root, "bin");
+  mkdirSync(bin);
+  mkdirSync(path.join(root, "models"));
+  writeFileSync(path.join(root, "models", "app.bicep"), "// model");
+  writeFileSync(
+    path.join(bin, "rad"),
+    '#!/bin/bash\nprintf "%s\\n" "$@" >>"$RAD_ARGS"\necho "rad $*"\n'
+  );
+  writeFileSync(
+    path.join(bin, "bicep"),
+    '#!/bin/bash\nprintf \'%s\' "$TEMPLATE" >"$4"\n'
+  );
+  chmodSync(path.join(bin, "rad"), 0o755);
+  chmodSync(path.join(bin, "bicep"), 0o755);
+  const all: Record<string, string> = {
+    environment: "dev",
+    "app-file": "models/app.bicep",
+    "registry-username": "octocat",
+    "registry-password": "ghs_token",
+    ...inputs
+  };
+  const env = Object.fromEntries(
+    Object.entries(step?.env ?? {}).map(([name, value]) => [
+      name,
+      all[/inputs\.([\w-]+)/.exec(value)?.[1] ?? ""] ?? ""
+    ])
+  );
+  const output = path.join(root, "radius-output");
+  const result = runBash(
+    (step?.run ?? "").replaceAll("/tmp/radius-output", output),
+    {
+      ...env,
+      PATH: `${bin}:${process.env.PATH ?? ""}`,
+      GITHUB_ACTION_PATH: actionDirectory,
+      BICEP_BIN: path.join(bin, "bicep"),
+      RAD_ARGS: path.join(root, "rad-args"),
+      TEMPLATE: JSON.stringify({ parameters })
+    },
+    root
+  );
+  return {
+    result,
+    args:
+      existsSync(path.join(root, "rad-args")) ?
+        readFileSync(path.join(root, "rad-args"), "utf8").split("\n")
+      : [],
+    artifact: readFileSync(
+      path.join(output, "rad-commands-result.json"),
+      "utf8"
+    )
+  };
+}
 
+describe("run-rad-commands with parameter secrets", () => {
   function deploy(
     radCommands: string,
     collected = true,
@@ -189,22 +251,10 @@ describe("run-rad-commands with parameter secrets", () => {
       postgresPassword: { type: "securestring" }
     }
   ) {
-    const root = temporaryDirectory();
-    const bin = path.join(root, "bin");
-    mkdirSync(bin);
-    mkdirSync(path.join(root, "models"));
-    writeFileSync(path.join(root, "models", "app.bicep"), "// model");
-    writeFileSync(
-      path.join(bin, "rad"),
-      '#!/bin/bash\nprintf "%s\\n" "$@" >>"$RAD_ARGS"\necho "rad $*"\n'
+    const secretsFile = path.join(
+      temporaryDirectory(),
+      "radius-param-secrets.json"
     );
-    writeFileSync(
-      path.join(bin, "bicep"),
-      '#!/bin/bash\nprintf \'%s\' "$TEMPLATE" >"$4"\n'
-    );
-    chmodSync(path.join(bin, "rad"), 0o755);
-    chmodSync(path.join(bin, "bicep"), 0o755);
-    const secretsFile = path.join(root, "radius-param-secrets.json");
     writeFileSync(
       secretsFile,
       JSON.stringify({
@@ -213,44 +263,16 @@ describe("run-rad-commands with parameter secrets", () => {
         RADIUS_PARAM_OTHERAPP: "other-app"
       })
     );
-    const inputs: Record<string, string> = {
-      environment: "dev",
-      "app-file": "models/app.bicep",
-      "rad-commands": radCommands,
-      "deploy-params": '{"postgresPassword":"legacy-pw"}',
-      "param-secrets-file": collected ? secretsFile : "",
-      "registry-username": "octocat",
-      "registry-password": "ghs_token"
-    };
-    const env = Object.fromEntries(
-      Object.entries(step?.env ?? {}).map(([name, value]) => [
-        name,
-        inputs[/inputs\.([\w-]+)/.exec(value)?.[1] ?? ""] ?? ""
-      ])
-    );
-    const output = path.join(root, "radius-output");
-    const result = runBash(
-      (step?.run ?? "").replaceAll("/tmp/radius-output", output),
-      {
-        ...env,
-        PATH: `${bin}:${process.env.PATH ?? ""}`,
-        GITHUB_ACTION_PATH: ACTION_DIRECTORY,
-        BICEP_BIN: path.join(bin, "bicep"),
-        RAD_ARGS: path.join(root, "rad-args"),
-        TEMPLATE: JSON.stringify({ parameters })
-      },
-      root
-    );
     return {
-      result,
       secretsFile,
-      args:
-        existsSync(path.join(root, "rad-args")) ?
-          readFileSync(path.join(root, "rad-args"), "utf8").split("\n")
-        : [],
-      artifact: readFileSync(
-        path.join(output, "rad-commands-result.json"),
-        "utf8"
+      ...runCommandStep(
+        ACTION_DIRECTORY,
+        {
+          "rad-commands": radCommands,
+          "deploy-params": '{"postgresPassword":"legacy-pw"}',
+          "param-secrets-file": collected ? secretsFile : ""
+        },
+        parameters
       )
     };
   }
@@ -295,5 +317,50 @@ describe("run-rad-commands with parameter secrets", () => {
       "the secure parameters mongoDbPassword would deploy without their stored values"
     );
     expect(args).toEqual([]);
+  });
+});
+
+// The run-rad-commands action as it shipped before parameter secrets, which
+// branches that declined the workflow update still run. Deploy writes
+// RADIUS_DEPLOY_PARAMS for those branches; RADIUS_PARAM_* alone would leave the
+// parameter without a value.
+describe("run-rad-commands from before parameter secrets", () => {
+  function historicalAction(): string {
+    const actions = path.join(temporaryDirectory(), "actions");
+    cpSync(
+      fileURLToPath(commandActionBeforeParameterSecrets),
+      path.join(actions, "run-rad-commands"),
+      { recursive: true }
+    );
+    cpSync(
+      path.join(EXTENSION, "actions", "deploy-progress"),
+      path.join(actions, "deploy-progress"),
+      { recursive: true }
+    );
+    return path.join(actions, "run-rad-commands");
+  }
+
+  it("gets the password from RADIUS_DEPLOY_PARAMS", () => {
+    const { result, args } = runCommandStep(
+      historicalAction(),
+      { "deploy-params": '{"password":"legacy-pw"}' },
+      { password: { type: "securestring" } }
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(args).toContain("password=legacy-pw");
+  });
+
+  it("passes no password when only RADIUS_PARAM_* is stored", () => {
+    const secretsFile = path.join(temporaryDirectory(), "secrets.json");
+    writeFileSync(secretsFile, '{"RADIUS_PARAM_PASSWORD":"new-pw"}');
+    const { result, args } = runCommandStep(
+      historicalAction(),
+      { "deploy-params": "", "param-secrets-file": secretsFile },
+      { password: { type: "securestring" } }
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(args.some((arg) => arg.startsWith("password="))).toBe(false);
   });
 });

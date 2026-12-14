@@ -4,7 +4,8 @@ import {
   DEPLOY_PARAM_LOCK_WAIT_MS,
   deployParamSecretName,
   findDeployParamSecretCollision,
-  provisionDeployParamSecrets
+  provisionDeployParamSecrets,
+  provisionLegacyDeployParams
 } from "./deployment-param-secrets.js";
 import { createGitHubEnvironmentFake } from "../test/support/github-environment.js";
 
@@ -483,6 +484,132 @@ describe("provisioning deploy parameter secrets", () => {
     expect(await provision({ dbPassword: "generated" })).toBeNull();
     expect(logs).toContain(
       '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500). Retry the deploy.'
+    );
+  });
+});
+
+describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter secrets", () => {
+  function legacy(
+    github: ReturnType<typeof createGitHubEnvironmentFake>,
+    env: NodeJS.ProcessEnv = {}
+  ) {
+    const logs: string[] = [];
+    const provision = (secretParams: Record<string, string>) =>
+      provisionLegacyDeployParams(
+        {
+          id: () => "token-a",
+          runGh: github.runGh,
+          runGhWithStdin: github.runGhWithStdin,
+          readProcessEnv: () => env,
+          sleep: () => Promise.resolve()
+        },
+        {
+          repo: "acme/widgets",
+          environment: "dev",
+          branch: "topic",
+          secretParams,
+          log: (message) => logs.push(message),
+          assertCurrent: () => {}
+        }
+      );
+    return { logs, provision };
+  }
+
+  it("writes every parameter into RADIUS_DEPLOY_PARAMS when it is absent", async () => {
+    const github = createGitHubEnvironmentFake();
+    const { provision, logs } = legacy(github);
+
+    expect(
+      await provision({ dbPassword: "generated", apiKey: "key" })
+    ).toBeNull();
+    expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_DEPLOY_PARAMS: '{"dbPassword":"generated","apiKey":"key"}'
+    });
+    expect(github.variables.size).toBe(0);
+    expect(logs).toEqual([
+      'Provisioning RADIUS_DEPLOY_PARAMS for "dev" (dbPassword, apiKey)...',
+      '✅ RADIUS_DEPLOY_PARAMS is set on "dev".'
+    ]);
+  });
+
+  it("leaves an existing RADIUS_DEPLOY_PARAMS alone and warns", async () => {
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_DEPLOY_PARAMS: '{"dbPassword":"kept"}' }
+    });
+    const { provision, logs } = legacy(github);
+
+    expect(await provision({ dbPassword: "new" })).toBeNull();
+    expect(github.secrets.get("RADIUS_DEPLOY_PARAMS")).toBe(
+      '{"dbPassword":"kept"}'
+    );
+    expect(secretWrites(github)).toEqual([]);
+    expect(logs).toEqual([
+      '⚠ The deploy workflows on branch "topic" read secure parameters only from RADIUS_DEPLOY_PARAMS, which can\'t be changed here. If the deploy fails for a missing parameter (dbPassword), update the Radius deploy workflows on branch "topic" (commit the current templates, using a pull request if the branch is protected), then retry.'
+    ]);
+  });
+
+  it("refuses rather than give a parameter a second value", async () => {
+    // A new RADIUS_DEPLOY_PARAMS value would win over the stored secret in
+    // every later deploy.
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_DBPASSWORD: "stored" }
+    });
+    const { provision } = legacy(github);
+
+    expect(await provision({ dbPassword: "new", apiKey: "key" })).toBe(
+      'The deploy workflows on branch "topic" can\'t read the secrets this environment stores for dbPassword. Update the Radius deploy workflows on branch "topic" (commit the current templates, using a pull request if the branch is protected), then retry.'
+    );
+    expect(secretWrites(github)).toEqual([]);
+  });
+
+  it("stops when the secrets can't be listed", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "api" ?
+          { code: 1, stdout: "", stderr: "gh: Server Error (HTTP 502)" }
+        : undefined
+    });
+    const { provision } = legacy(github);
+
+    await expect(provision({ dbPassword: "new" })).rejects.toThrow(
+      'Could not list the secrets on environment "dev": gh: Server Error (HTTP 502). Retry the deploy.'
+    );
+    expect(secretWrites(github)).toEqual([]);
+  });
+
+  it.each([
+    [{}, ""],
+    [
+      { GH_TOKEN: "t" },
+      " The Copilot session token may not be allowed to write this repository's environment secrets and variables"
+    ]
+  ])("reports a refused write (env %j)", async (env, hint) => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ?
+          { code: 1, stdout: "", stderr: "HTTP 403: Forbidden" }
+        : undefined
+    });
+    const { provision } = legacy(github, env);
+
+    expect(await provision({ dbPassword: "new" })).toBe(
+      'Could not provision RADIUS_DEPLOY_PARAMS on environment "dev": HTTP 403: Forbidden. The deploy would fail for a missing required parameter (dbPassword), so it was not started.' +
+        (hint ?
+          hint +
+          "; pick the GitHub account to act as in the Create Environment dialog, then retry."
+        : "")
+    );
+  });
+
+  it("refuses when the accepted secret is still not present", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[0] === "secret" ? { code: 0, stdout: "", stderr: "" } : undefined
+    });
+    const { provision } = legacy(github);
+
+    expect(await provision({ dbPassword: "new" })).toBe(
+      'RADIUS_DEPLOY_PARAMS was accepted but is not present on environment "dev". The deploy would fail for a missing required parameter (dbPassword), so it was not started.'
     );
   });
 });

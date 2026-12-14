@@ -20,6 +20,7 @@ import {
   stripWorkflowRunTrigger
 } from "@radius-project/core";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
+import { workflowsBeforeParameterSecrets } from "../test/fixtures/workflows-before-parameter-secrets.js";
 import {
   createDeploymentDeferred,
   testDeploymentReservation
@@ -53,6 +54,9 @@ function fixture(
     conclusions?: Readonly<Record<string, "success" | "failure">>;
     live?: boolean;
     github?: GitHubEnvironmentFake;
+    // Templates for the workflows committed in the repository, when they
+    // differ from the current ones.
+    committedTemplates?: Readonly<Record<string, string>>;
   } = {}
 ) {
   const calls: string[][] = [];
@@ -66,7 +70,7 @@ function fixture(
   const generated = generateDeployWorkflow(
     "dev",
     ".radius/app.bicep",
-    deploymentTemplates
+    options.committedTemplates ?? deploymentTemplates
   );
   delete generated[DEPLOY_AWS_FILE];
   generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
@@ -1234,6 +1238,45 @@ describe("shared production deployment composition", () => {
     const dispatched = calls.find((args) => args[0] === "workflow") ?? [];
     expect(dispatched.join(" ")).not.toContain(
       github.secrets.get("RADIUS_PARAM_MONGODBPASSWORD")
+    );
+  });
+
+  it("writes RADIUS_DEPLOY_PARAMS for a branch that kept the workflows from before parameter secrets", async () => {
+    // A protected branch declines the workflow update, so the dispatched run
+    // reads secure parameters only from RADIUS_DEPLOY_PARAMS.
+    const github = createGitHubEnvironmentFake();
+    const { runtime, calls } = fixture({
+      dispatch: "success",
+      github,
+      committedTemplates: workflowsBeforeParameterSecrets,
+      models: {
+        "models/app.bicep": [
+          "@secure()",
+          "param password string",
+          "resource app 'Radius.Core/applications@2025-08-01-preview' = {",
+          "  name: 'modeled-app'",
+          "}"
+        ].join("\n")
+      }
+    });
+
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev",
+      appFile: "models/app.bicep"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect([...github.secrets.keys()]).toEqual(["RADIUS_DEPLOY_PARAMS"]);
+    expect(
+      JSON.parse(github.secrets.get("RADIUS_DEPLOY_PARAMS") ?? "{}")
+    ).toEqual({ password: expect.stringMatching(/^[^/@" ]{8,99}$/) });
+    expect(github.variables.size).toBe(0);
+    expect(calls.findIndex((args) => args[0] === "secret")).toBeLessThan(
+      calls.findIndex((args) => args[0] === "workflow")
     );
   });
 
