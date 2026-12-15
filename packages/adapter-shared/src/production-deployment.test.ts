@@ -50,6 +50,8 @@ function fixture(
     dispatch?: "success" | "failure" | "timeout";
     azure?: boolean;
     variableResponse?: string;
+    // The environment variables list, as `name\tvalue` lines.
+    environmentVariables?: string;
     models?: Readonly<Record<string, string>>;
     conclusions?: Readonly<Record<string, "success" | "failure">>;
     live?: boolean;
@@ -130,7 +132,7 @@ function fixture(
           `/repos/owner/app/environments/${environment}/variables?per_page=100`
       )
     ) {
-      stdout = "";
+      stdout = options.environmentVariables ?? "";
     } else if (
       ["dev", "prod"].some(
         (environment) =>
@@ -1085,6 +1087,31 @@ describe("shared production deployment composition", () => {
       result.invocation.observationId
     );
     await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+  });
+
+  it("refuses a deploy with no prior target to an AWS environment before changing anything", async () => {
+    const { runtime, calls, diagnostics } = fixture({
+      dispatch: "success",
+      environmentVariables:
+        "AWS_ROLE_ARN\tarn:aws:iam::123456789012:role/radius-deploy\n"
+    });
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+    expect(result.invocation.target.provider).toBe("azure");
+    expect(result.invocation.state).toMatchObject({
+      deployStatus: "failed",
+      deployErrorKind: "workflow-preflight-failed",
+      deployError:
+        'Environment "dev" is set up for AWS, but this deploy asked for Azure, so nothing was deployed. Deploy again with provider "aws".'
+    });
+    expect(calls.some((args) => args[0] === "workflow")).toBe(false);
+    expect(calls.some((args) => args.includes("PUT"))).toBe(false);
+    expect(diagnostics).not.toHaveBeenCalled();
   });
 
   it("uses the actual default branch and refuses a missing branch result", async () => {

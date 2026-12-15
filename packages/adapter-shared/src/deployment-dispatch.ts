@@ -136,6 +136,12 @@ export interface DeployDispatchDependencies {
     environment: string,
     provider: string
   ): Promise<DeployWorkflowContract>;
+  // The provider the GitHub environment was set up for, from its own
+  // variables: "" when it names neither. Throws when they can't be read.
+  environmentProvider(
+    repo: string,
+    environment: string
+  ): Promise<"azure" | "aws" | "">;
   // Suspends for `ms` so a dispatch can wait out GitHub's workflow
   // registration delay (#767: a just-authored/updated workflow file 404s on
   // `gh workflow run` for a short window after it is committed, because
@@ -205,6 +211,7 @@ export interface DeployDispatchService {
 const REQUIRED_DEPENDENCIES: readonly (keyof DeployDispatchDependencies)[] = [
   "id",
   "verifyAppFileInput",
+  "environmentProvider",
   "getBranchHeadSha",
   "getDefaultBranch",
   "runGh",
@@ -817,6 +824,36 @@ export function createDeployDispatchService(
           dependencies.branchNotPushedKind,
           log
         );
+        return { dispatched: false };
+      }
+
+      // The dispatcher runs the job of the environment's provider, not the
+      // request's, unless the request binds it. An Azure request for an AWS
+      // environment would deploy a model prepared for Azure to AWS, so a
+      // request must match the provider the environment was set up for.
+      let savedProvider: "azure" | "aws" | "";
+      try {
+        savedProvider = await dependencies.environmentProvider(
+          repo,
+          envForDeploy
+        );
+      } catch (error) {
+        assertDispatchCurrent(request);
+        const message = `Could not read which cloud environment "${envForDeploy}" is set up for (${dependencies.errorMessage(error)}), so nothing was deployed. Retry the deploy.`;
+        log("❌ " + message);
+        entry.state.deployError = redactCredentials(message);
+        entry.state.deployErrorKind = "workflow-preflight-failed";
+        entry.state.deployStatus = "failed";
+        return { dispatched: false };
+      }
+      assertDispatchCurrent(request);
+      if (savedProvider && savedProvider !== provider) {
+        const name = (value: string) => (value === "aws" ? "AWS" : "Azure");
+        const message = `Environment "${envForDeploy}" is set up for ${name(savedProvider)}, but this deploy asked for ${name(provider)}, so nothing was deployed. Deploy again with provider "${savedProvider}".`;
+        log("❌ " + message);
+        entry.state.deployError = redactCredentials(message);
+        entry.state.deployErrorKind = "workflow-preflight-failed";
+        entry.state.deployStatus = "failed";
         return { dispatched: false };
       }
 

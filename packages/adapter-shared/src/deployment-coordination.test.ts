@@ -24,6 +24,7 @@ function dispatchDependencies(
 ): DeployDispatchDependencies {
   return {
     id: () => "execution",
+    environmentProvider: async () => "",
     deployWorkflowFile: "run-rad-commands.yml",
     deployWorkflowFiles: ["run-rad-commands.yml"],
     branchNotPushedKind: "branch-not-pushed",

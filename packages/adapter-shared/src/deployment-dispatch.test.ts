@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "yaml";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildFederatedCredentialListArgs,
   createDeployDispatchService,
@@ -34,6 +34,7 @@ function dependencies(
 ): DeployDispatchDependencies {
   return {
     id: () => "execution",
+    environmentProvider: async () => "",
     deployWorkflowFile: "run-rad-commands.yml",
     deployWorkflowFiles: ["run-rad-commands.yml", "run-rad-commands-azure.yml"],
     branchNotPushedKind: "branch-not-pushed",
@@ -891,6 +892,134 @@ describe("deploy dispatch environment and branch preflight", () => {
     expect(state.deployError).toContain(
       "Existing credential subjects on the app: repo:acme@101/widgets@202:environment:staging."
     );
+  });
+
+  describe("the environment's saved provider", () => {
+    function guarded(
+      saved: "azure" | "aws" | "" | Error,
+      overrides: Partial<DeployDispatchDependencies> = {}
+    ) {
+      const gh = recordingGh();
+      const preflight = azurePreflight();
+      const lookups: string[][] = [];
+      const writes = vi.fn(() =>
+        Promise.resolve({ created: [], updated: [], failed: [] })
+      );
+      const service = createDeployDispatchService(
+        dependencies({
+          ...gh,
+          ...preflight,
+          environmentProvider: (repo, environment) => {
+            lookups.push([repo, environment]);
+            return saved instanceof Error ?
+                Promise.reject(saved)
+              : Promise.resolve(saved);
+          },
+          ensureWorkflowsCurrent: writes,
+          ...overrides
+        })
+      );
+      return { gh, preflight, lookups, writes, service };
+    }
+
+    it.each([
+      ["azure", "aws", "AWS", "Azure"],
+      ["aws", "azure", "Azure", "AWS"]
+    ] as const)(
+      "refuses a %s deploy to an environment set up for %s before changing anything",
+      async (requested, saved, savedName, requestedName) => {
+        const { input, state } = request({ envName: "prod" });
+        input.provider = requested;
+        const { gh, preflight, lookups, writes, service } = guarded(saved);
+
+        expect(await service.prepareAndDispatch(input)).toEqual({
+          dispatched: false
+        });
+        expect(lookups).toEqual([["acme/widgets", "prod"]]);
+        expect(state).toMatchObject({
+          deployStatus: "failed",
+          deployErrorKind: "workflow-preflight-failed",
+          deployError: `Environment "prod" is set up for ${savedName}, but this deploy asked for ${requestedName}, so nothing was deployed. Deploy again with provider "${saved}".`
+        });
+        expect(writes).not.toHaveBeenCalled();
+        expect(preflight.azCalls).toEqual([]);
+        expect(gh.calls).toEqual([]);
+      }
+    );
+
+    it.each([
+      ["azure", "azure"],
+      ["aws", "aws"],
+      ["azure", ""],
+      ["aws", ""]
+    ] as const)(
+      "dispatches a %s deploy to an environment saved as %j",
+      async (requested, saved) => {
+        const { input, state } = request();
+        input.provider = requested;
+        const { gh, writes, service } = guarded(saved);
+
+        expect(await service.prepareAndDispatch(input)).toMatchObject({
+          dispatched: true
+        });
+        expect(state.deployErrorKind).toBeUndefined();
+        expect(writes).toHaveBeenCalledOnce();
+        expect(gh.calls[0].args.includes("expected_provider=aws")).toBe(
+          requested === "aws"
+        );
+      }
+    );
+
+    it("refuses when the saved provider can't be read, before changing anything", async () => {
+      const { input, state } = request();
+      input.provider = "azure";
+      const { gh, preflight, writes, service } = guarded(new Error("HTTP 502"));
+
+      expect(await service.prepareAndDispatch(input)).toEqual({
+        dispatched: false
+      });
+      expect(state).toMatchObject({
+        deployStatus: "failed",
+        deployErrorKind: "workflow-preflight-failed",
+        deployError:
+          'Could not read which cloud environment "production" is set up for (HTTP 502), so nothing was deployed. Retry the deploy.'
+      });
+      expect(writes).not.toHaveBeenCalled();
+      expect(preflight.azCalls).toEqual([]);
+      expect(gh.calls).toEqual([]);
+    });
+
+    it("reports an unpushed branch without reading the provider", async () => {
+      const { input, state } = request();
+      const { lookups, service } = guarded("azure", {
+        getBranchHeadSha: () => Promise.resolve(null),
+        getDefaultBranch: () => Promise.resolve("main")
+      });
+
+      expect(await service.prepareAndDispatch(input)).toEqual({
+        dispatched: false
+      });
+      expect(state.deployErrorKind).toBe("branch-not-pushed");
+      expect(lookups).toEqual([]);
+    });
+
+    it("stops a cancelled deploy after the provider read", async () => {
+      const { input, state } = request();
+      input.provider = "azure";
+      let current = true;
+      const { writes, service } = guarded("azure", {
+        environmentProvider: async () => {
+          current = false;
+          return "azure";
+        }
+      });
+
+      await expect(
+        service.prepareAndDispatch({ ...input, isCurrent: () => current })
+      ).rejects.toMatchObject({ reason: "cancelled" });
+      expect(writes).not.toHaveBeenCalled();
+      expect(state.deployErrorKind).toBeUndefined();
+    });
   });
 
   it("reports an unpushed branch before spending the Azure preflight", async () => {

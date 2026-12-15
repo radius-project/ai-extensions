@@ -4547,6 +4547,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       });
       const dispatch = createDeployDispatchService({
         id: () => "root-model",
+        environmentProvider: async () => "",
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: ["run-rad-commands.yml"],
         branchNotPushedKind: "branch-not-pushed",
@@ -4728,6 +4729,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       const runGhWithStdin = vi.fn(unexpected);
       const dispatch = createDeployDispatchService({
         id: () => "legacy-contract",
+        environmentProvider: async () => "",
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: workflows.files,
         branchNotPushedKind: "branch-not-pushed",
@@ -5046,6 +5048,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       };
       const dispatch = createDeployDispatchService({
         id: () => "execution",
+        environmentProvider: async () => "",
         verifyAppFileInput: async () => ({ parameterSecrets: true }),
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: [
@@ -5330,6 +5333,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     const workflowDispatches: string[][] = [];
     const dispatch = createDeployDispatchService({
       id: () => "execution",
+      environmentProvider: async () => "",
       verifyAppFileInput: async () => ({ parameterSecrets: true }),
       deployWorkflowFile: "run-rad-commands.yml",
       deployWorkflowFiles: [
