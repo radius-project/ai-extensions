@@ -18,14 +18,14 @@ export const RECIPE_PACK_REF = "main";
 // The AWS deploy workflow, the planned graph, and show-radius-type.mjs (the
 // type lookups of radius-app-plan and radius-app-complete) read the `aws-eks`
 // recipe pack from this pinned resource-types-contrib commit, the merge of
-// resource-types-contrib#565. It has every AWS recipe the pack wires, including
-// the optional MongoDB `password` from resource-types-contrib#569, and its
-// containers recipe gives each container an IAM role capped by the
-// appPermissionsBoundaryArn the workflow passes. The deploy also pins the pack's
+// resource-types-contrib#586, which returns the search `region`. It has every
+// AWS recipe the pack wires, including the optional MongoDB `password` from
+// resource-types-contrib#569, and its containers recipe gives each container an
+// IAM role capped by the appPermissionsBoundaryArn the workflow passes. The deploy also pins the pack's
 // aws-eks recipes to this commit's image tag, so it must be a main commit that
 // published them. #1130 moves this pin to the Radius release catalog.
 export const AWS_EKS_RECIPE_PACK = {
-  ref: "900d7f49d5883cfd158b6846a64cdb670e22c966",
+  ref: "b13bbfdc6c69e1dfe6e28dc4b66ae76886247be2",
   path: "recipe-packs/aws-eks/aws-eks.bicep"
 } as const;
 
@@ -139,6 +139,13 @@ const SOURCE_CONCRETE_MAP: Record<
   "avm/res/storage/storage-account": {
     type: "Microsoft.Storage/storageAccounts",
     displayType: "Azure Storage Account",
+    provider: "azure"
+  },
+  // Azure recipes (ghcr.io/radius-project/azure-aks-recipes/<name>) → ARM types.
+  // The PostgreSQL recipe wraps the AVM flexible-server module above.
+  "azure-aks-recipes/postgresqldatabases": {
+    type: "Microsoft.DBforPostgreSQL/flexibleServers",
+    displayType: "Azure Database for PostgreSQL",
     provider: "azure"
   },
   // AWS recipes (ghcr.io/radius-project/aws-eks-recipes/<name>) → AWS types.
@@ -263,6 +270,7 @@ const PROVIDER_SOURCE_OVERRIDE: Record<
 //   mcr.microsoft.com/bicep/avm/res/cache/redis-enterprise:0.5.1 -> avm/res/cache/redis-enterprise
 //   ghcr.io/radius-project/kube-recipes/containers:latest        -> kube-recipes/containers
 //   ghcr.io/radius-project/aws-eks-recipes/mysqldatabases:latest -> aws-eks-recipes/mysqldatabases
+//   ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest -> azure-aks-recipes/postgresqldatabases
 export function normalizeRecipeSource(source: string): string {
   if (!source) return "";
   let s = source.trim();
@@ -279,6 +287,8 @@ export function normalizeRecipeSource(source: string): string {
   if (kubeIdx !== -1) return s.slice(kubeIdx);
   const awsIdx = s.indexOf("aws-eks-recipes/");
   if (awsIdx !== -1) return s.slice(awsIdx);
+  const azureIdx = s.indexOf("azure-aks-recipes/");
+  if (azureIdx !== -1) return s.slice(azureIdx);
   return s;
 }
 

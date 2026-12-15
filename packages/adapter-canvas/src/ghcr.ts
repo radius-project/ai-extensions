@@ -61,6 +61,9 @@ export interface DeleteGhcrOptions {
   requestTimeoutMs?: number;
   deletionTimeoutMs?: number;
   now?: () => number;
+  // Called with "sending" just before the DELETE request goes out, and with
+  // "refused" when GitHub rejects it for access, which deletes nothing.
+  onDeleteRequest?: (state: "sending" | "refused") => Promise<void>;
 }
 
 export type DeleteGhcrOutcome =
@@ -211,7 +214,8 @@ export async function deleteGHCRStatePackage({
   requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   deletionTimeoutMs = DEFAULT_DELETION_TIMEOUT_MS,
   now = Date.now,
-  ghCommandPresentation = BARE_GH_COMMAND_PRESENTATION
+  ghCommandPresentation = BARE_GH_COMMAND_PRESENTATION,
+  onDeleteRequest
 }: DeleteGhcrOptions): Promise<DeleteGhcrOutcome> {
   if (typeof fetchImpl !== "function") {
     throw new Error("This Node.js runtime does not provide fetch.");
@@ -281,6 +285,8 @@ export async function deleteGHCRStatePackage({
   );
 
   let deletionError: unknown = null;
+  let refusedStatus: number | null = null;
+  await onDeleteRequest?.("sending");
   try {
     const response = await request(requests, endpoint, {
       method: "DELETE",
@@ -292,15 +298,8 @@ export async function deleteGHCRStatePackage({
       redirect: "error"
     });
     if (response.status === 401 || response.status === 403) {
-      throw packageAuthError(
-        `GitHub Packages API rejected package deletion (HTTP ${response.status})`,
-        (scopes, source) =>
-          packageAuthGuidance(ghCommandPresentation, scopes, source),
-        "delete:packages",
-        auth.source
-      );
-    }
-    if (!response.ok && response.status !== 404) {
+      refusedStatus = response.status;
+    } else if (!response.ok && response.status !== 404) {
       deletionError = new Error(
         `GitHub Packages deletion failed (HTTP ${response.status})${await responseDetail(response)}`
       );
@@ -308,6 +307,16 @@ export async function deleteGHCRStatePackage({
   } catch (error) {
     if (error instanceof GhcrAuthError) throw error;
     deletionError = error;
+  }
+  if (refusedStatus !== null) {
+    await onDeleteRequest?.("refused");
+    throw packageAuthError(
+      `GitHub Packages API rejected package deletion (HTTP ${refusedStatus})`,
+      (scopes, source) =>
+        packageAuthGuidance(ghCommandPresentation, scopes, source),
+      "delete:packages",
+      auth.source
+    );
   }
 
   for (let attempt = 0; attempt < confirmationAttempts; attempt++) {

@@ -1803,6 +1803,7 @@ describe("environment deletion session reporting coordinator", () => {
         deleteGitHubEnvironment: vi.fn(async () => ({
           outcome: "deleted" as const
         })),
+        readGitHubEnvironmentExists: vi.fn(async () => false),
         deleteStatePackage: vi.fn(async () => {
           throw new Error("missing delete:packages");
         }),

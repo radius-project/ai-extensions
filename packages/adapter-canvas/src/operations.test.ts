@@ -6411,6 +6411,40 @@ describe("action projection", () => {
     expect(op.control.attempts.deletion).toBe(1);
   });
 
+  it("never reopens a delete stage that ended in warning", () => {
+    const op = newDeleteOp();
+    op.stages[0].state = "succeeded";
+    op.stages[1].state = "warning";
+    op.stages[2].state = "warning";
+    op.stages[3].state = "failed";
+    op.stages[4].state = "skipped";
+    finish(op, "failed_partial", {
+      failure: { code: "state-package-delete-failed" }
+    });
+
+    expect(canRetryDeletion(op)).toMatchObject({
+      ok: true,
+      resumeFrom: op.stages[3].id
+    });
+    applyDeletionRetry(op);
+    expect(op.stages.map((stage) => stage.state)).toEqual([
+      "succeeded",
+      "warning",
+      "warning",
+      "pending",
+      "pending"
+    ]);
+
+    for (const stage of op.stages) {
+      if (stage.state === "pending") stage.state = "warning";
+    }
+    finish(op, "succeeded_with_warnings");
+    expect(canRetryDeletion(op)).toMatchObject({
+      ok: false,
+      code: "deletion-retry-nothing-unresolved"
+    });
+  });
+
   describe("a deletion that finished everything but its AWS lock release", () => {
     const LOCK = {
       policyArn: "arn:aws:iam::123456789012:policy/radius-lock-deploy",
