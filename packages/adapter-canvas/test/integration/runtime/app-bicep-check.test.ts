@@ -7053,9 +7053,12 @@ describe("TLS CA rules of a completed model", () => {
     });
   });
 
-  it.each([aws, azure])(
-    "accepts a supplied company CA for an outside service (%s)",
-    async (...args) => {
+  it.each([
+    ["AWS", aws],
+    ["Azure", azure]
+  ])(
+    "accepts a supplied company CA for an outside service on %s",
+    async (_, args) => {
       const result = await checkRules(
         template(
           {
@@ -7098,7 +7101,7 @@ describe("TLS CA rules of a completed model", () => {
           },
           { companyCa: { type: "securestring" } }
         ),
-        args[0] as string[]
+        args
       );
       assert.deepEqual(result, { status: 0, stderr: "" });
     }
