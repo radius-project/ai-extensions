@@ -267,6 +267,13 @@ function report(message) {
   console.error(message);
 }
 
+// Outputs that the newer Radius types that AWS models compile against have,
+// and the release that Azure uses does not. A model completed for AWS can read
+// them in its settings, so planning it for Azure fails on them. The settings
+// belong to Stage 3, which rewrites them for Azure.
+const AWS_TYPES_OUTPUT =
+  /^The type "(?:(?:objectStorage|models|search)Properties" does not contain property "(region|awsIamPolicy)|objectStorageProperties" does not contain property "(protocol))"\./u;
+
 // What to write instead, for the diagnostics that have one correct answer.
 //
 // Bicep says what is wrong but not what to replace it with, and the linter
@@ -287,7 +294,15 @@ function report(message) {
 // produces it for a Radius type. Asserting the schema flag outright would state
 // a fact this function never checked, and would misattribute the cause for any
 // secure-annotated type that does not derive it from `x-radius-sensitive`.
-function repairHint(ruleId, text) {
+function repairHint(ruleId, text, provider) {
+  const match =
+    ruleId === "BCP053" && provider === "azure" ?
+      AWS_TYPES_OUTPUT.exec(text)
+    : null;
+  if (match !== null) {
+    const output = match[1] ?? match[2];
+    return ` The Azure types do not have ${output}, which the AWS types do, so this model's settings were completed for AWS. Remove each setting that reads ${output}, then run radius-app-complete for Azure, which wires those settings again from what the Azure Recipes return.`;
+  }
   if (ruleId === "BCP037" && /\bcodeReference\b/u.test(text)) {
     return " For a Radius.Resources custom type, add the optional codeReference string property to custom-types.yaml and republish custom-types.tgz before compiling again.";
   }
@@ -303,7 +318,7 @@ function repairHint(ruleId, text) {
   return "";
 }
 
-function printDiagnostic(result) {
+function printDiagnostic(result, provider) {
   const physical = result.locations?.[0]?.physicalLocation;
   const source = physical?.artifactLocation?.uri;
   const region = physical?.region;
@@ -332,7 +347,7 @@ function printDiagnostic(result) {
       result.message.text
     : "Bicep reported a diagnostic.";
   report(
-    `${location ? `${location}: ` : ""}${level}${rule}: ${text}${repairHint(result.ruleId, text)}`
+    `${location ? `${location}: ` : ""}${level}${rule}: ${text}${repairHint(result.ruleId, text, provider)}`
   );
 }
 
@@ -1589,16 +1604,69 @@ function compileModel(app) {
   });
 }
 
+function checkProviderValues(
+  providerValueProblems,
+  template,
+  app,
+  provider,
+  parentPath = "",
+  parameterValues = new Map()
+) {
+  const problems = providerValueProblems(
+    template,
+    provider,
+    parentPath,
+    parameterValues
+  );
+  for (const problem of problems) {
+    report(`${app}: error provider-value: ${problem}`);
+  }
+  let failed = problems.length > 0;
+  for (const [symbol, resource] of Object.entries(template.resources ?? {})) {
+    if (resource?.type !== "Microsoft.Resources/deployments") {
+      continue;
+    }
+    const nestedTemplate = resource?.properties?.template;
+    if (!isPlainObject(nestedTemplate)) {
+      continue;
+    }
+    const nestedParameterValues = new Map();
+    for (const [name, argument] of Object.entries(
+      resource?.properties?.parameters ?? {}
+    )) {
+      nestedParameterValues.set(
+        name,
+        resolveTemplateString(argument?.value, template, parameterValues)
+      );
+    }
+    if (
+      checkProviderValues(
+        providerValueProblems,
+        nestedTemplate,
+        app,
+        provider,
+        parentPath ? `${parentPath}.${symbol}` : symbol,
+        nestedParameterValues
+      )
+    ) {
+      failed = true;
+    }
+  }
+  return failed;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
-async function check(app, staged, baseline = null) {
+async function check(app, staged, baseline = null, provider = null) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
   // reports the check as unavailable (exit 2) instead of failing to load
   // (exit 1), without leaving a compile running.
   const securityRuleModule = await import("./bicep-security-rules.mjs");
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
+  const providerRules =
+    provider === null ? null : await import("./provider-value-rules.mjs");
   try {
     await prepareGhcrBicep(app);
   } catch (error) {
@@ -1651,7 +1719,7 @@ async function check(app, staged, baseline = null) {
   }
 
   if (notice) console.error(notice[0].trimEnd());
-  compilerFindings.forEach(printDiagnostic);
+  for (const finding of compilerFindings) printDiagnostic(finding, provider);
   const compilerFailed = compilerFindings.some(isFailure);
   if (compiled.status !== EXIT_SUCCESS) {
     if (compilerFailed) {
@@ -1725,6 +1793,14 @@ async function check(app, staged, baseline = null) {
     app,
     resolvedTypes
   );
+  const providerValue =
+    providerRules !== null &&
+    checkProviderValues(
+      providerRules.providerValueProblems,
+      template,
+      app,
+      provider
+    );
   return (
       securityRuleDisabled ||
         compilerFailed ||
@@ -1735,7 +1811,8 @@ async function check(app, staged, baseline = null) {
         incompatibleAggregateSecretAlias ||
         usernameCopy ||
         lostConnection ||
-        misplacedSecureParameter
+        misplacedSecureParameter ||
+        providerValue
     ) ?
       EXIT_MODEL_INVALID
     : EXIT_SUCCESS;
@@ -1757,13 +1834,24 @@ async function main() {
     }
     baseline = path.resolve(value);
   }
+  // The provider whose value rules the model must meet. Without it, no
+  // provider rule is checked.
+  const providerFlag = process.argv.indexOf("--provider");
+  let provider = null;
+  if (providerFlag !== -1) {
+    provider = process.argv[providerFlag + 1];
+    if (provider !== "azure" && provider !== "aws") {
+      console.error("--provider must be azure or aws.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false, baseline);
+    return await check(app, false, baseline, provider);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1789,7 +1877,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true, baseline);
+  const status = await check(app, true, baseline, provider);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.
