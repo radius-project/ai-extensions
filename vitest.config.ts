@@ -18,7 +18,8 @@ export default defineConfig({
         "extensions/radius/skills/radius-app-bicep/scripts/show-radius-type.mjs",
         "extensions/radius/skills/radius-app-bicep/scripts/bicep-security-rules.mjs",
         "extensions/radius/skills/radius-app-bicep/scripts/radius-recipe-pack.mjs",
-        "extensions/radius/skills/radius-app-bicep/scripts/radius-type-schema.mjs"
+        "extensions/radius/skills/radius-app-bicep/scripts/radius-type-schema.mjs",
+        "extensions/radius/skills/radius-app-bicep/scripts/tls-ca-rules.mjs"
       ],
       exclude: ["packages/*/src/**/*.test.ts"],
       thresholds: {

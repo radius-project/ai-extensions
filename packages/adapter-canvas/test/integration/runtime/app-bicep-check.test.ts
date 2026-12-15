@@ -5927,6 +5927,17 @@ describe("TLS CA rules of a completed model", () => {
       env: { ...process.env, ...fakeBicep(directory, sarif([]), 0, compiled) }
     });
   }
+  // The rules in process, the way the checker reports them.
+  async function checkRules(compiled: string, args: string[]) {
+    const { tlsCaProblems } = (await import(rules)) as {
+      tlsCaProblems: (template: unknown, provider: string) => string[];
+    };
+    const problems = tlsCaProblems(JSON.parse(compiled), args[1]);
+    return {
+      status: problems.length > 0 ? 1 : 0,
+      stderr: problems.map((problem) => `error ${problem}`).join("\n")
+    };
+  }
   const aws = ["--provider", "aws", "--stage", "complete"];
   const azure = ["--provider", "azure", "--stage", "complete"];
 
@@ -6016,8 +6027,8 @@ describe("TLS CA rules of a completed model", () => {
 
   it.each(databaseTypes)(
     "fails a connection to %s without the mount",
-    (type) => {
-      const result = runComplete(
+    async (type) => {
+      const result = await checkRules(
         template({ db: database(type, "orders"), web: web(undefined, []) }),
         aws
       );
@@ -6047,8 +6058,8 @@ describe("TLS CA rules of a completed model", () => {
       "[format('{0}-db', parameters('prefix'))]",
       canonical("db")
     ]
-  ])("accepts %s", (_, name, secretName) => {
-    const result = runComplete(
+  ])("accepts %s", async (_, name, secretName) => {
+    const result = await checkRules(
       template(
         {
           db: database("Radius.Data/postgreSqlDatabases", name),
@@ -6078,8 +6089,8 @@ describe("TLS CA rules of a completed model", () => {
       "[parameters('caSecret')]",
       "[format('{0}-rds-ca', reference('db').name)]"
     ]
-  ])("fails %s", (_, name, secretName) => {
-    const result = runComplete(
+  ])("fails %s", async (_, name, secretName) => {
+    const result = await checkRules(
       template(
         {
           db: database("Radius.Data/postgreSqlDatabases", name),
@@ -6093,8 +6104,224 @@ describe("TLS CA rules of a completed model", () => {
     assert.match(result.stderr, /error rds-ca-mount: web: web connects to/u);
   });
 
-  it("fails a CA volume that no container mounts", () => {
-    const result = runComplete(
+  it.each([
+    "[format(1)]",
+    "[if('yes', 'orders-rds-ca', 'x')]",
+    "[if(and('yes'), 'orders-rds-ca', 'x')]",
+    "[if(equals(parameters('caSecret'), 'x'), 'orders-rds-ca', 'x')]",
+    "[if(lessOrEquals('a', 1), 'orders-rds-ca', 'x')]",
+    "[format('{0}-rds-ca', toLower(length(1)))]",
+    "[format('{0}-rds-ca', take(1, 2))]",
+    "[format('{0}-rds-ca', take('orders', 'x'))]",
+    "[uniqueString()]",
+    "[concat('orders', '-rds-ca')]",
+    "[format('orders-rds-ca]",
+    "[format('orders' + '-rds-ca')]",
+    "[-]",
+    "[]",
+    "[,]",
+    "[orders]",
+    "[format('orders-rds-ca'",
+    "[format('orders-rds-ca').name]",
+    "[format('{0}-rds-ca', reference('db').()]",
+    "[format('{0}-rds-ca', reference('db').id)]",
+    "[format('orders-rds-ca') 'x']",
+    "[format('{0}-rds-ca', reference(1).name)]",
+    "[format('{0}-rds-ca', reference('missing').name)]",
+    "[variables('missing')]",
+    "[parameters('loop')]",
+    "[[orders-rds-ca]",
+    42
+  ])("fails a CA volume name it can't match: %s", async (secretName) => {
+    const result = await checkRules(
+      template(
+        {
+          db: database("Radius.Data/postgreSqlDatabases", "orders"),
+          web: web({ dbCa: { secretName } }, ["dbCa"])
+        },
+        {
+          caSecret: { type: "string" },
+          loop: { type: "string", defaultValue: "[parameters('loopBack')]" },
+          loopBack: { type: "string", defaultValue: "[parameters('loop')]" }
+        }
+      ),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error rds-ca-mount: web: web connects to/u);
+  });
+
+  it("matches a name from a variable and an escaped literal", async () => {
+    const result = await checkRules(
+      template(
+        {
+          db: database(
+            "Radius.Data/postgreSqlDatabases",
+            "[variables('dbName')]"
+          ),
+          web: web({ dbCa: { secretName: "[variables('caName')]" } }, ["dbCa"])
+        },
+        {},
+        {
+          dbName: "[[orders",
+          caName:
+            "[format('{0}-rds-ca', toLower(take(reference('db').name, 99)))]"
+        }
+      ),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("checks a database in a resource loop against every name", async () => {
+    const looped = (secretName: string) =>
+      template({
+        db: {
+          ...database(
+            "Radius.Data/mySqlDatabases",
+            "[format('db-{0}', copyIndex())]"
+          ),
+          copy: { name: "db", count: 2 }
+        },
+        web: {
+          ...web({ dbCa: { secretName } }, ["dbCa"]),
+          dependsOn: ["[format('db[{0}]', 0)]"]
+        }
+      });
+    assert.equal((await checkRules(looped(canonical("db[0]")), aws)).status, 0);
+    const result = await checkRules(looped("db-0-rds-ca"), aws);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /in the Kubernetes Secret\. Add/u);
+  });
+
+  it("reports the same problems in process as the checker", async () => {
+    for (const fixture of ["rds-ca-mount", "ca-parameter"]) {
+      for (const args of [aws, azure]) {
+        const spawned = runComplete(bicepFixture(fixture), args);
+        const direct = await checkRules(bicepFixture(fixture), args);
+        assert.equal(direct.status, spawned.status, `${fixture} ${args[1]}`);
+        for (const line of direct.stderr.split("\n").filter(Boolean))
+          assert.ok(spawned.stderr.includes(line), line);
+      }
+    }
+  });
+
+  it("reads a quote inside a string literal", async () => {
+    const model = (secretName: string) =>
+      template({
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: web({ dbCa: { secretName } }, ["dbCa"])
+      });
+    assert.equal(
+      (await checkRules(model("[format('{0}''-rds-ca', 'orders')]"), aws))
+        .status,
+      1
+    );
+    assert.equal(
+      (await checkRules(model("[format('{0}-rds-ca', 'orders')]"), aws)).status,
+      0
+    );
+  });
+
+  it("skips shapes that are not a Radius model without failing", async () => {
+    const result = await checkRules(
+      template({
+        untyped: { properties: {} },
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        bare: { type: containersType, dependsOn: ["db"] },
+        odd: {
+          type: containersType,
+          properties: {
+            name: "odd",
+            properties: {
+              containers: {
+                a: { volumeMounts: "dbCa", env: "x" },
+                b: { volumeMounts: [{ mountPath: 1 }, null] }
+              },
+              volumes: { dbCa: null }
+            }
+          },
+          dependsOn: ["db"]
+        },
+        secrets: { type: secretType, properties: { properties: {} } }
+      }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /rds-ca-mount: bare: bare connects/u);
+    assert.match(result.stderr, /rds-ca-mount: odd: odd connects/u);
+    assert.deepEqual(await checkRules(JSON.stringify({}), aws), {
+      status: 0,
+      stderr: ""
+    });
+  });
+
+  it("checks Azure volumes and CA parameters in a local module", async () => {
+    const module = localModuleResources(
+      {
+        web: web(
+          {
+            data: { emptyDir: {} },
+            dbCa: { secretName: "[format('{0}-rds-ca', parameters('db'))]" }
+          },
+          ["dbCa"]
+        )
+      },
+      { db: { type: "string" }, rootCaPem: { type: "securestring" } }
+    );
+    const result = await checkRules(template({ data: module }), azure);
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error rds-ca-mount: data\.web\.properties\.volumes\.dbCa: the Azure Recipes/u
+    );
+    assert.doesNotMatch(result.stderr, /volumes\.data:/u);
+    assert.match(
+      result.stderr,
+      /error ca-parameter: data\.parameters\.rootCaPem: /u
+    );
+  });
+
+  it("ignores a CA path outside every mount", async () => {
+    const result = await checkRules(
+      template(
+        {
+          appSecrets: {
+            type: secretType,
+            properties: {
+              name: "app-secrets",
+              properties: {
+                data: { blob: { value: "[parameters('blob')]" } }
+              }
+            }
+          },
+          web: {
+            type: containersType,
+            properties: {
+              name: "web",
+              properties: {
+                containers: {
+                  web: {
+                    env: { SSL_CERT_FILE: { value: "/etc/other/blob" } },
+                    volumeMounts: [
+                      { volumeName: "secrets", mountPath: "/run/secrets" }
+                    ]
+                  }
+                },
+                volumes: { secrets: { secretName: "app-secrets" } }
+              }
+            }
+          }
+        },
+        { blob: { type: "securestring" } }
+      ),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("fails a CA volume that no container mounts", async () => {
+    const result = await checkRules(
       template({
         db: database("Radius.Data/mySqlDatabases", "orders"),
         web: web({ dbCa: { secretName: "orders-rds-ca" } }, [])
@@ -6108,8 +6335,8 @@ describe("TLS CA rules of a completed model", () => {
     );
   });
 
-  it("needs no mount for a service whose certificates default trust stores have", () => {
-    const result = runComplete(
+  it("needs no mount for a service whose certificates default trust stores have", async () => {
+    const result = await checkRules(
       template({
         db: database("Radius.Data/redisCaches", "cache"),
         web: web(undefined, [])
@@ -6119,8 +6346,8 @@ describe("TLS CA rules of a completed model", () => {
     assert.equal(result.status, 0, result.stderr);
   });
 
-  it("checks a local module with its own path", () => {
-    const result = runComplete(
+  it("checks a local module with its own path", async () => {
+    const result = await checkRules(
       template({
         data: localModuleResources({
           db: database("Radius.Data/mongoDatabases", "orders"),
@@ -6206,8 +6433,8 @@ describe("TLS CA rules of a completed model", () => {
         { blob: { value: "[parameters('blob')]" } },
         "web.containers.web.env.tlsCAFile"
       ]
-    ])("fails %s", (_, env, data, target) => {
-      const result = runComplete(
+    ])("fails %s", async (_, env, data, target) => {
+      const result = await checkRules(
         app(env, data, [
           { volumeName: "secrets", mountPath: "/run/secrets/app/" }
         ]),
@@ -6223,8 +6450,8 @@ describe("TLS CA rules of a completed model", () => {
       );
     });
 
-    it("accepts the app's own secrets and its own certificate", () => {
-      const result = runComplete(
+    it("accepts the app's own secrets and its own certificate", async () => {
+      const result = await checkRules(
         app(
           {
             SESSION_SECRET: { value: "[parameters('sessionSecret')]" },

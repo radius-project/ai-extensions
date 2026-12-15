@@ -98,8 +98,6 @@ const FUNCTIONS = {
     typeof text === "string" ?
       text.replace(/\{(\d+)\}/gu, (_, n) => String(args[Number(n)]))
     : undefined,
-  concat: (...args) =>
-    args.every((arg) => typeof arg === "string") ? args.join("") : undefined,
   if: (condition, yes, no) =>
     typeof condition === "boolean" ?
       condition ? yes
@@ -109,11 +107,6 @@ const FUNCTIONS = {
     args.every((arg) => typeof arg === "boolean") ?
       args.every(Boolean)
     : undefined,
-  or: (...args) =>
-    args.every((arg) => typeof arg === "boolean") ?
-      args.some(Boolean)
-    : undefined,
-  not: (arg) => (typeof arg === "boolean" ? !arg : undefined),
   equals: (a, b) => (a === undefined || b === undefined ? undefined : a === b),
   lessOrEquals: (a, b) =>
     typeof a === "number" && typeof b === "number" ? a <= b : undefined,
@@ -126,8 +119,7 @@ const FUNCTIONS = {
   uniqueString: (...args) =>
     args.length > 0 && args.every((arg) => typeof arg === "string") ?
       uniqueString(...args)
-    : undefined,
-  string: (a) => (typeof a === "string" ? a : undefined)
+    : undefined
 };
 
 function tokenize(text) {
@@ -274,7 +266,7 @@ function namesRdsCaSecret(secretName, symbol, template, names) {
     const value = evaluate(
       secretName,
       evaluationContext(template, (other) =>
-        other === symbol ? probe : names(other)
+        other.replace(/\[\d+\]$/u, "") === symbol ? probe : names(other)
       )
     );
     return value === rdsCaSecretName(probe);
@@ -316,7 +308,7 @@ function dependencySymbols(resource) {
 }
 
 function resourceNames(template) {
-  const resources = isPlainObject(template.resources) ? template.resources : {};
+  const resources = template.resources;
   const cache = new Map();
   const names = (symbol) => {
     const key = symbol.replace(/\[\d+\]$/u, "");
@@ -393,7 +385,6 @@ function azureMountProblems(template, path, names) {
 
 // Whether a setting, parameter, or secret key names a CA certificate.
 export function namesCaCertificate(name) {
-  if (typeof name !== "string") return false;
   const tokens = name
     .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
     .toLowerCase()
@@ -439,11 +430,6 @@ function appSecrets(template, names) {
 }
 
 function secretFor(secretName, secrets, template, names) {
-  const reference = /^\[reference\('([^']+)'\)\.name\]$/u.exec(
-    secretName ?? ""
-  );
-  if (reference !== null)
-    return secrets.find((secret) => secret.symbol === reference[1]);
   const value = evaluate(secretName, evaluationContext(template, names));
   return typeof value === "string" ?
       secrets.find((secret) => secret.name === value)
