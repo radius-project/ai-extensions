@@ -18,14 +18,14 @@ export const RECIPE_PACK_REF = "main";
 // The AWS deploy workflow, the planned graph, and show-radius-type.mjs (the
 // type lookups of radius-app-plan and radius-app-complete) read the `aws-eks`
 // recipe pack from this pinned resource-types-contrib commit, the merge of
-// resource-types-contrib#565. It has every AWS recipe the pack wires, including
-// the optional MongoDB `password` from resource-types-contrib#569, and its
-// containers recipe gives each container an IAM role capped by the
-// appPermissionsBoundaryArn the workflow passes. The deploy also pins the pack's
+// resource-types-contrib#586, which returns the search `region`. It has every
+// AWS recipe the pack wires, including the optional MongoDB `password` from
+// resource-types-contrib#569, and its containers recipe gives each container an
+// IAM role capped by the appPermissionsBoundaryArn the workflow passes. The deploy also pins the pack's
 // aws-eks recipes to this commit's image tag, so it must be a main commit that
 // published them. #1130 moves this pin to the Radius release catalog.
 export const AWS_EKS_RECIPE_PACK = {
-  ref: "900d7f49d5883cfd158b6846a64cdb670e22c966",
+  ref: "b13bbfdc6c69e1dfe6e28dc4b66ae76886247be2",
   path: "recipe-packs/aws-eks/aws-eks.bicep"
 } as const;
 

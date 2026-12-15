@@ -186,7 +186,7 @@ describe("deriveConcreteResource", () => {
     (recipe, type, displayType, name) => {
       expect(
         deriveConcreteResource(
-          `ghcr.io/radius-project/aws-eks-recipes/${recipe}:900d7f49d5883cfd158b6846a64cdb670e22c966`,
+          `ghcr.io/radius-project/aws-eks-recipes/${recipe}:b13bbfdc6c69e1dfe6e28dc4b66ae76886247be2`,
           "aws"
         )
       ).toEqual({ name, type, displayType, provider: "aws", apiVersion: "" });
