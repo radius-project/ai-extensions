@@ -6474,7 +6474,12 @@ describe("TLS CA rules of a completed model", () => {
             }
           }
         },
-        { blob: secure, sessionSecret: secure, tlsCertificate: secure }
+        {
+          blob: secure,
+          sessionSecret: secure,
+          tlsCertificate: secure,
+          trustStorePassword: secure
+        }
       );
     }
 
@@ -6529,16 +6534,28 @@ describe("TLS CA rules of a completed model", () => {
       );
     });
 
-    it("accepts the app's own secrets and its own certificate", async () => {
+    it("accepts the app's own secrets, its own certificate, and a trust store password", async () => {
       const result = await checkRules(
         app(
           {
             SESSION_SECRET: { value: "[parameters('sessionSecret')]" },
+            JAVAX_NET_SSL_TRUSTSTORE_PASSWORD: {
+              value: "[parameters('trustStorePassword')]"
+            },
+            KAFKA_SSL_TRUSTSTORE_PASSWORD: {
+              valueFrom: {
+                secretKeyRef: {
+                  secretName: "[reference('appSecrets').name]",
+                  key: "trustStorePassword"
+                }
+              }
+            },
             TLS_CERT_FILE: { value: "/run/secrets/app/tlsCertificate" }
           },
           {
             sessionSecret: { value: "[parameters('sessionSecret')]" },
-            tlsCertificate: { value: "[parameters('tlsCertificate')]" }
+            tlsCertificate: { value: "[parameters('tlsCertificate')]" },
+            trustStorePassword: { value: "[parameters('trustStorePassword')]" }
           },
           [{ volumeName: "secrets", mountPath: "/run/secrets/app" }]
         ),
@@ -6564,6 +6581,21 @@ describe("TLS CA rules of a completed model", () => {
     ["REWARDS_CACHE_TOKEN", false],
     ["replicaPath", false],
     ["rdsCaBundle", true],
+    ["truststorePassword", false],
+    ["trustStorePassword", false],
+    ["KAFKA_SSL_TRUSTSTORE_PASSWORD", false],
+    ["javaxNetSslTrustStorePassword", false],
+    ["caKeyPassphrase", false],
+    ["TLS_CA_KEY", false],
+    ["CA_PWD", false],
+    ["trustStorePass", false],
+    ["caToken", false],
+    ["caSecret", false],
+    ["caPasswd", false],
+    ["truststorePasswordFile", false],
+    ["keystorePassword", false],
+    ["caPemPassphrase", false],
+    ["trustStore", true],
     ["CA_FILE", true],
     ["TLS_CERT_FILE", false],
     ["DB_CERTIFICATE_KEY", false],
@@ -6624,6 +6656,13 @@ describe("TLS CA rules of a completed model", () => {
       assert.ok(
         wiringDoc.includes(rdsCaSecretExpression("postgresDb", "postgresql")),
         "wiring.md shows the rule's expression"
+      );
+      // mysql2 checks the host name only with verifyIdentity.
+      assert.ok(
+        wiringDoc.includes(
+          "`ssl: { ca: <file contents>, verifyIdentity: true }`"
+        ),
+        "wiring.md has mysql2 verify the host name"
       );
     });
   });

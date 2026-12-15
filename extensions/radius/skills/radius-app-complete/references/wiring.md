@@ -85,14 +85,15 @@ Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/post
 | libpq: psql, psycopg, pgx, Ruby pg | `sslmode=verify-full&sslrootcert=<file>` in the URL, or `PGSSLMODE=verify-full` and `PGSSLROOTCERT=<file>` |
 | node-postgres (`pg`) | `sslmode=verify-full&sslrootcert=<file>` in the connection string, or `ssl: { ca: <file contents> }`. It reads `sslmode=require` as `verify-full`, so `require` without the CA fails. |
 | Npgsql | `SSL Mode=VerifyFull;Root Certificate=<file>` |
-| mysql2 and mysql for Node.js | `ssl: { ca: <file contents> }` |
+| mysql2 | `ssl: { ca: <file contents>, verifyIdentity: true }`: without `verifyIdentity`, it doesn't check the host name |
+| mysql for Node.js | `ssl: { ca: <file contents> }`. It checks the chain, and has no setting to check the host name. |
 | MySQL CLI and C clients | `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<file>` |
 | PyMySQL | `ssl_ca=<file>`, `ssl_verify_cert=True`, and `ssl_verify_identity=True`: `ssl_ca` alone does not verify |
 | mysqlclient | `ssl={'ca': <file>}` and `ssl_mode='VERIFY_IDENTITY'` |
 | MongoDB drivers for Node.js, Python, and Go, mongosh | `tls=true&tlsCAFile=<file>` in the URI, or the app's own CA file setting |
 | tedious and mssql for Node.js | `options: { encrypt: true, cryptoCredentialsDetails: { ca: <file contents> } }` |
 | ODBC Driver 18, .NET on Linux (SqlClient, the MongoDB driver), Go | `SSL_CERT_FILE=<file>`. It replaces the system CA bundle file, so use it only when the process makes no other TLS calls. |
-| JDBC | PostgreSQL: `sslmode=verify-full&sslrootcert=<file>`. MariaDB Connector/J: `serverSslCert=<file>`. MySQL Connector/J, the SQL Server driver, and the Java MongoDB driver read only a trust store (`trustCertificateKeyStoreUrl`, `trustStore`, `javax.net.ssl.trustStore`): when the image has `keytool`, build one from the file in `command` before the app starts. |
+| JDBC | PostgreSQL: `sslmode=verify-full&sslrootcert=<file>`. MariaDB Connector/J: `sslMode=verify-full&serverSslCert=<file>`. MySQL Connector/J (with `sslMode=VERIFY_IDENTITY`), the SQL Server driver, and the Java MongoDB driver read only a trust store (`trustCertificateKeyStoreUrl`, `trustStore`, `javax.net.ssl.trustStore`): when the image has `keytool`, build one from the file in `command` before the app starts. |
 | A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. |
 
 When the client can't take the file, name it as a gap. Never add a parameter or a secret for the CA: deploy fills a `@secure()` parameter that has no default with random characters. On Azure, add no such volume: no Azure Recipe creates the Secret.
