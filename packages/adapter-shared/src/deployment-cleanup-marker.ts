@@ -32,7 +32,10 @@ export function cleanupRevision(
 
 /** Under GitHub's 140-character deployment-status description limit. */
 export function cleanupMarker(
-  recovery: NonNullable<DeploymentRow["recovery"]>
+  recovery: Pick<
+    NonNullable<DeploymentRow["recovery"]>,
+    "runId" | "runAttempt" | "revision"
+  >
 ): string {
   return `Radius cleanup v1 run:${recovery.runId} attempt:${recovery.runAttempt} rev:${recovery.revision}`;
 }

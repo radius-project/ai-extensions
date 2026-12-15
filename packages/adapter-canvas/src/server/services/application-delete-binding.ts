@@ -9,6 +9,7 @@ import {
 } from "@radius-project/adapter-shared";
 import {
   admitApplicationDelete,
+  sameAdmittedApplicationDelete,
   WORKFLOW_READ_LIMITS
 } from "@radius-project/core";
 import type { SelectedGhExecutor } from "../../gh.js";
@@ -156,7 +157,7 @@ export function createApplicationDeleteBinding(
             : `GitHub did not verify run ${recoveryRunId} as the finished original delete (${correlation}). The target remains blocked. Radius did not resend it.`
         };
       },
-      async execute(target, identity, force) {
+      async execute(target, identity, force, confirmed) {
         const github = createSelectedDeleteGitHub(executor);
         const sourceRevision = await resolveDeleteTemplateCommit(github.read);
         const generated = await generateDeleteWorkflow(
@@ -207,19 +208,17 @@ export function createApplicationDeleteBinding(
           verifyApproval: async () => {
             if (login !== (await deps.readDeleteLogin()))
               throw new Error(accountChanged);
+            // Recheck the row the user confirmed, then that it still
+            // dispatches the same record.
             const refreshed = await admitApplicationDelete(
               target,
-              identity,
+              confirmed,
               force,
               selected
             );
             if (
               refreshed.kind !== "admitted" ||
-              (force &&
-                (refreshed.identity.forceProof?.artifactId !==
-                  identity.forceProof?.artifactId ||
-                  refreshed.identity.forceProof?.digest !==
-                    identity.forceProof?.digest))
+              !sameAdmittedApplicationDelete(identity, refreshed.identity)
             )
               throw new Error(
                 "The deployment or force evidence changed. Refresh the deployment listing and confirm again."
