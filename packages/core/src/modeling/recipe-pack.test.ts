@@ -510,8 +510,8 @@ describe("committed recipe-pack snapshots", () => {
       fixture: "azure-aks.bicep",
       expected: AZURE_EXPECTED
     },
-    // Older packs still use the AVM PostgreSQL source, and the Planned view
-    // must keep mapping them.
+    // Keeps the AVM PostgreSQL map entry tested: this pack, which Radius
+    // v0.62.0 pins, still uses that source.
     {
       provider: "azure",
       fixture: "azure-aks-v0.62.0.bicep",
