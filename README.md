@@ -50,9 +50,7 @@ into three areas:
   - **Deployed**: the application as it runs in your environments.
   - **Diff**: what changed between two branches, such as a pull request against
     `main`.
-- **Environments.** An environment is the landing zone that defines where an
-  application deploys. You create an environment for Azure, verify its
-  credentials, and configure the infrastructure your applications run on.
+- **Environments.** An environment is the landing zone that defines where an application deploys. You create an environment for Azure or AWS, verify its credentials, and configure the infrastructure your applications run on.
 - **Deployments.** A deployment sends an application to a configured environment.
   Radius provisions the cloud infrastructure the application needs and runs it
   through the generated GitHub Actions workflow.
