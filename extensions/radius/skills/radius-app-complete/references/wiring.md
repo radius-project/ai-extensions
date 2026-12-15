@@ -6,6 +6,8 @@ Each pattern shows one shape. Check the facts for your model with the type cards
 
 - A database whose credentials you choose
 - A service whose Recipe makes the credential
+- An AWS service that uses IAM access
+- The Region of an AWS service
 - A credential property that takes a secret resource
 - The app's own secrets
 - Another workload in the app
@@ -50,6 +52,8 @@ env: {
 
 The managed cloud databases require TLS by default. Turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them. A connection to a database does not pass its password to the container, so read it from your secret as above.
 
+MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows. If the check reports them missing, add them as it says.
+
 ## A service whose Recipe makes the credential
 
 Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recipe creates the key or connection string. The type card lists it under `secrets`. When the card shows the Recipe's implementation, its `values` and `secrets` lines are what the Recipe returns: read only those keys, even when the schema lists more. Read it in one of two ways:
@@ -58,6 +62,29 @@ Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recip
 - Part of a value that you compose: give the container a connection, `connections: { rediscache: { source: redisCache.id } }`, and use `$(CONNECTION_REDISCACHE_ACCESSKEY)` inside an env value. The containers Recipe sets `CONNECTION_<CONNECTION NAME>_<KEY>` for each property and secret of a connected resource, unless the connection sets `disableDefaultEnvVars: true`. Each name is the connection key and the key in upper case, with no `_` added: the connection `redisCache` and the key `accessKey` give `CONNECTION_REDISCACHE_ACCESSKEY`. In a plain env value, Kubernetes expands `$(NAME)` only for secret-backed variables and plain values whose names sort before it. Ordinary `CONNECTION_*` values come last, so a plain value cannot read them.
 
 Do not invent a password for these services.
+
+## An AWS service that uses IAM access
+
+On AWS, object storage, AI models, search, and each custom type that declares `awsIamPolicy` give the app access through its container's IAM role, not a key. The containers Recipe adds a resource's access to the role only when the container has a connection to it, so give each container that uses such a resource one, even when it also reads the resource's outputs. The predefined types get `awsIamPolicy` from the AWS deploy even when their type cards lack it, so a card without it is not a gap:
+
+```bicep
+connections: {
+  orders: {
+    source: ordersQueue.id
+    disableDefaultEnvVars: true
+  }
+}
+```
+
+This keeps the Stage 1 connection; it does not add one. Remove the Stage 1 `dependsOn` entry for the resource, as for any reference. Without the connection the model deploys, and the app's calls fail with `AccessDenied`. The check fails on it as `aws-iam-connection`.
+
+The pods get credentials for the role through EKS Pod Identity, and the app's AWS SDK finds them through its default credentials. Set the resource's identifiers, such as a bucket or queue name, a URL, and its Region, from its outputs. Do not add an access key, a secret key, or a profile setting. If the app's code works only with keys that it reads from its own settings, name that gap in your reply.
+
+## The Region of an AWS service
+
+On AWS, the object storage and AI model Recipes return the AWS Region of the S3 bucket or the Bedrock model as `region`. When the app reads a Region setting for its S3 or Bedrock client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. Azure Recipes do not return `region`.
+
+The AWS search Recipe does not return `region` yet. To sign OpenSearch requests, the app reads the `AWS_REGION` environment variable, which EKS sets to the cluster's Region, the domain's, so add no setting for it; if the app reads the Region only from another setting, name that as a gap.
 
 ## A credential property that takes a secret resource
 
