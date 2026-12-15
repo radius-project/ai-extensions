@@ -181,21 +181,36 @@ export function createRadiusEnvironmentDeletedRecorder(
 
 /**
  * Whether the GitHub environment records that an earlier deletion deleted its
- * Radius environment, read from GitHub now. A variable that isn't there, or
- * a 404 for any reason, reads as not recorded, so the deletion runs its
- * workflow. Throws when GitHub can't be read.
+ * Radius environment, read from GitHub now. A variable that isn't there reads
+ * as not recorded, so the deletion runs its workflow. A GitHub environment
+ * that is gone, which another deletion finishing does, reads as such, but
+ * only when the environment list confirms it, since GitHub also answers 404
+ * for one the account can't see. Throws when GitHub can't be read.
  */
 export function createRadiusEnvironmentDeletedReader(
-  readJson: GitHubJsonRunner
-): (input: { repo: string; environment: string }) => Promise<boolean> {
+  readJson: GitHubJsonRunner,
+  runGh: GitHubEnvironmentDeletionPorts["runGh"]
+): (input: {
+  repo: string;
+  environment: string;
+}) => Promise<"recorded" | "not_recorded" | "environment_missing"> {
   return async ({ repo, environment }) => {
     const response = await readJson(
       `/repos/${repo}/environments/${encodeURIComponent(
         environment
       )}/variables/${RADIUS_ENVIRONMENT_DELETED_VARIABLE}`
     );
-    if (response.ok) return response.json?.value === "true";
-    if (response.status === 404) return false;
-    throw new Error(response.stderr || `HTTP ${response.status ?? "unknown"}`);
+    if (response.ok) {
+      return response.json?.value === "true" ? "recorded" : "not_recorded";
+    }
+    if (response.status !== 404) {
+      throw new Error(
+        response.stderr || `HTTP ${response.status ?? "unknown"}`
+      );
+    }
+    const absence = await confirmGitHubEnvironmentAbsent(repo, environment, {
+      runGh
+    });
+    return absence.absent ? "environment_missing" : "not_recorded";
   };
 }

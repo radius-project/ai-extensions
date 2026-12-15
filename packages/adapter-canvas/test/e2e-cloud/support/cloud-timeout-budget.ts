@@ -11,8 +11,10 @@ export const CLOUD_HOOK_TEARDOWN_HEADROOM_MS = 25 * MINUTE_MS;
 // nightly runs (Dec 4 to 10, 2026): create 3.5 minutes, deploy 14.3, the
 // live-delete refusal under a minute, the deployment delete 9.0, the
 // environment delete 6.1, each refused create under a minute, and the
-// re-create 3.2. The whole suite then fits the Azure share of the job, which
-// also runs the AWS suite with its recipe stage.
+// re-create 3.2. The deploy and the deployment delete get about 1.4 times
+// theirs, so the whole suite fits the Azure share of the job, which also
+// runs the AWS suite with its recipe stage. The nightly runs of Dec 11 to 14
+// took 31.7 to 34.0 minutes in all.
 export const CREATE_OPERATION_TIMEOUT_MS = 5 * MINUTE_MS;
 export const CREATE_TEST_TIMEOUT_MS =
   CREATE_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
@@ -28,10 +30,11 @@ export const DELETE_TEST_TIMEOUT_MS =
   2 * DELETE_POSTCONDITION_TIMEOUT_MS +
   2 * MINUTE_MS;
 
-export const DEPLOYMENT_OPERATION_TIMEOUT_MS = 23 * MINUTE_MS;
+// The deploy poll took 14.1 minutes at most; the checks after it, 0.3.
+export const DEPLOYMENT_OPERATION_TIMEOUT_MS = 21 * MINUTE_MS;
 export const DEPLOYMENT_TEST_TIMEOUT_MS =
-  DEPLOYMENT_OPERATION_TIMEOUT_MS + 5 * MINUTE_MS;
-export const DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS = 16 * MINUTE_MS;
+  DEPLOYMENT_OPERATION_TIMEOUT_MS + 2 * MINUTE_MS;
+export const DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS = 13 * MINUTE_MS;
 export const DEPLOYMENT_DELETE_TEST_TIMEOUT_MS =
   DEPLOYMENT_DELETE_OPERATION_TIMEOUT_MS + 3 * MINUTE_MS;
 export const DELETE_REFUSAL_TEST_TIMEOUT_MS = 3 * MINUTE_MS;

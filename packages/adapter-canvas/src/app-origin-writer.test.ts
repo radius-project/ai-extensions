@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AWS_RADIUS_TYPES,
   evaluateAppModelFreshness,
   parseAppOrigin,
   serializeAppOrigin
@@ -481,7 +482,8 @@ describe("write-app-origin", () => {
       "a GHCR release",
       "br:ghcr.io/radius-project/bicep-types-radius:0.63",
       "0.63"
-    ]
+    ],
+    ["the AWS edge build pinned by digest", AWS_RADIUS_TYPES.extension, "edge"]
   ])(
     "records the Radius version of %s from the pin beside the model",
     (_label, ref, expected) => {
@@ -537,6 +539,11 @@ describe("write-app-origin", () => {
     [
       "the pin has no version",
       bicepConfig(`${RADIUS_EXTENSION_REGISTRY}:`),
+      /which is not a supported Radius registry <version> reference/u
+    ],
+    [
+      "the pin is an ACR digest",
+      bicepConfig(`${RADIUS_EXTENSION_REGISTRY}@sha256:${"0a".repeat(32)}`),
       /which is not a supported Radius registry <version> reference/u
     ]
   ])(
