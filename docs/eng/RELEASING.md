@@ -41,20 +41,20 @@ Each plugin package owns a `build` script that assembles its own `.artifacts/<na
 
 [`extensions/<plugin>/package.json`](../../extensions/radius/package.json) is the **single source of truth** for that plugin. Every other version string is derived from it by [`scripts/version.mjs`](../../scripts/version.mjs):
 
-| File                                                              | How it gets its version                                                     |
-|-------------------------------------------------------------------|-----------------------------------------------------------------------------|
-| `extensions/<plugin>/package.json`                                | Bumped by `changeset version`. **Source of truth.**                         |
-| `plugins/<plugin>/plugin.json`                                    | Derived - `version`.                                                        |
-| `.github/plugin/marketplace.json` plugin entry                    | Derived; an edge publish retargets and restamps its generated catalog copy. |
-| `.github/plugin/marketplace.json` `metadata`                      | Independent marketplace version; plugin release commands preserve it.       |
-| `packages/core/package.json`, `packages/react-graph/package.json` | Bumped separately by `pnpm run version:libraries`.                          |
-| Internal adapter `package.json` files                             | Not versioned - ignored by Changesets.                                      |
+| File                                                              | How it gets its version                                                 |
+|-------------------------------------------------------------------|-------------------------------------------------------------------------|
+| `extensions/<plugin>/package.json`                                | Bumped by `changeset version`. **Source of truth.**                     |
+| `plugins/<plugin>/plugin.json`                                    | Derived - `version`.                                                    |
+| `.github/plugin/marketplace.json` plugin entry                    | Hand-managed on `main`; each publish stamps its generated catalog copy. |
+| `.github/plugin/marketplace.json` `metadata`                      | Independent marketplace version; plugin release commands preserve it.   |
+| `packages/core/package.json`, `packages/react-graph/package.json` | Bumped separately by `pnpm run version:libraries`.                      |
+| Internal adapter `package.json` files                             | Not versioned - ignored by Changesets.                                  |
 
 `pnpm run version` remains the all-plugin local command. The release workflow uses `scripts/release-version.mjs`, which temporarily extends `.changeset/config.json`'s existing ignore list with every plugin outside the selected scope, invokes the Changesets CLI without `--ignore`, restores the original config bytes even when versioning fails, and then runs the same manifest synchronization. The temporary config is necessary because Changesets rejects CLI `--ignore` when the checked-in config already ignores internal packages. CI runs `pnpm run version:check`; `pnpm run version:sync` repairs drift across all plugins.
 
 Per-plugin commands take `--plugin <name>`. It may be omitted only while the repo ships exactly one plugin; the moment a second appears, every caller must say which one it means rather than silently acting on the wrong one.
 
-The catalog on `main` is the manifest end users add, and a release never rewrites it: both `version` and `source.ref` there are hand-managed, and every publish stamps its own generated copy instead. During the preview period an entry's `source.ref` is `<plugin>@edge`, which the edge publish restamps in a workspace that never reaches `main`. After a plugin's first stable release, changing its `source.ref` to that release's `<plugin>@<version>` makes stable the default for that plugin alone; because no stable ref moves, that field names the current stable version and is re-pointed when a newer one ships.
+The catalog on `main` is the manifest end users add, and a release never rewrites it: both `version` and `source.ref` there are hand-managed, and every publish stamps its own generated copy instead. A new plugin's entry starts on `<plugin>@edge`. After its first stable release, the entry's `source.ref` names its current stable release, `<plugin>@<version>`, and its `version` matches that release. Because no stable ref moves, both fields are re-pointed by hand after each newer release ships (see the [release runbook](./RELEASE_RUNBOOK.md#point-the-marketplace-at-the-new-release)). The edge publish restamps its own catalog copy to `<plugin>@edge` in a workspace that never reaches `main`, so the edge channel stays installable by ref.
 
 ## Day-to-day: add a changeset
 

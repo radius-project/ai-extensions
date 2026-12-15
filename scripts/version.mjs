@@ -15,10 +15,10 @@
 // version commands preserve it.
 //
 // The catalog on main is the manifest end users add. Each plugin entry's source
-// ref selects what a plain `marketplace add` installs: `<name>@edge` now, and a
-// released `<name>@<version>` after its stable launch. Edge publishes retarget
-// and restamp their throwaway catalog copy so the generated edge branch remains
-// independently installable after that switch.
+// ref selects what a plain `marketplace add` installs: the plugin's current
+// stable `<name>@<version>`, re-pointed by hand after each release. Edge
+// publishes retarget and restamp their throwaway catalog copy so the generated
+// edge branch remains independently installable.
 //
 // Plugins version and release independently, so every per-plugin command takes
 // `--plugin <name>`; it may be omitted only while the repo ships exactly one.
