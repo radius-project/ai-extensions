@@ -165,12 +165,13 @@ import {
   checkAndDeleteFinalSnapshot
 } from "./support/aws-snapshot-check.js";
 import {
-  AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
   AWS_FAILED_DEPLOY_TIMEOUTS_MS,
   AWS_RECIPE_POD_WAIT_MS,
   AWS_S3_CASE_TIMEOUTS_MS,
   AWS_TEARDOWN_RUN_WAIT_MS,
+  AWS_WAITS,
   awsAppDeleteTimeoutMs,
+  awsDeployWaitMs,
   awsStageTimeouts
 } from "./support/aws-timeout-budget.js";
 import {
@@ -1034,11 +1035,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     cloudCanvas
   }, testInfo) => {
     testInfo.setTimeout(timeouts.createMainEnvironment);
-    await createEnvironment(
-      cloudCanvas,
-      0,
-      timeouts.createMainEnvironment - 3 * MINUTE_MS
-    );
+    await createEnvironment(cloudCanvas, 0, AWS_WAITS.environmentCreate.ms);
     await expectFootprint();
     await expectRegionScope(testInfo);
   });
@@ -1047,11 +1044,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     cloudCanvas
   }, testInfo) => {
     testInfo.setTimeout(timeouts.createSecondEnvironment);
-    await createEnvironment(
-      cloudCanvas,
-      1,
-      timeouts.createSecondEnvironment - 3 * MINUTE_MS
-    );
+    await createEnvironment(cloudCanvas, 1, AWS_WAITS.environmentCreate.ms);
     await expectFootprint();
     await expectRegionScope(testInfo);
   });
@@ -1087,7 +1080,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           runs,
           stageRunIds,
           observer,
-          timeoutMs: AWS_FAILED_DEPLOY_TIMEOUTS_MS.failedDeploy - 3 * MINUTE_MS
+          timeoutMs: AWS_WAITS.failedDeploy.ms
         });
         expect(
           finished.succeeded,
@@ -1168,7 +1161,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           runs,
           stageRunIds,
           observer,
-          timeoutMs: 7 * MINUTE_MS
+          timeoutMs: AWS_WAITS.fixedRedeploy.ms
         });
         expect(
           finished.succeeded,
@@ -1214,7 +1207,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           environment,
           runs,
           buttonTimeoutMs: BUTTON_TIMEOUT_MS,
-          timeoutMs: 7 * MINUTE_MS
+          timeoutMs: AWS_WAITS.fixedAppDelete.ms
         });
       },
       [
@@ -1256,7 +1249,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           runs,
           stageRunIds,
           observer,
-          timeoutMs: timeouts.deploy - 8 * MINUTE_MS
+          timeoutMs: awsDeployWaitMs(profile)
         });
         // Measured before any assertion, and judged in the last stage. The
         // write's time is the API server's, read before the app delete
@@ -1533,7 +1526,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         environment: mainEnvironment,
         runs,
         buttonTimeoutMs: BUTTON_TIMEOUT_MS,
-        timeoutMs: AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
+        timeoutMs: AWS_WAITS.blockedAppDelete.ms,
         expect: "failed"
       }));
       await expectRetryDeleteOffered(page, {
@@ -1754,7 +1747,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         runs,
         stageRunIds,
         observer,
-        operationTimeoutMs: timeouts.deleteSecondEnvironment - 4 * MINUTE_MS,
+        operationTimeoutMs: AWS_WAITS.environmentDelete.ms,
         postconditionTimeoutMs: POSTCONDITION_TIMEOUT_MS
       });
     });
@@ -1841,7 +1834,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         runs,
         stageRunIds,
         observer,
-        operationTimeoutMs: timeouts.deleteMainEnvironment - 4 * MINUTE_MS,
+        operationTimeoutMs: AWS_WAITS.environmentDelete.ms,
         postconditionTimeoutMs: POSTCONDITION_TIMEOUT_MS
       });
     });
