@@ -4,16 +4,16 @@ The short version, for whoever is cutting the release. [`RELEASING.md`](./RELEAS
 
 ## The two channels
 
-| Channel    | Moves when                              | Version looks like   | Users install                  |
-|------------|-----------------------------------------|----------------------|--------------------------------|
-| **edge**   | automatically, on every merge to `main` | `0.2.0-edge-0b33186` | `radius` (the default for now) |
-| **stable** | never - each release is its own ref     | `0.2.0`              | `radius` (after stable launch) |
+| Channel    | Moves when                              | Version looks like   | Users install                             |
+|------------|-----------------------------------------|----------------------|-------------------------------------------|
+| **edge**   | automatically, on every merge to `main` | `0.2.0-edge-0b33186` | `radius` from this repository             |
+| **stable** | never - each release is its own ref     | `0.2.0`              | `radius` from the Awesome Copilot catalog |
 
 Edge is the rolling preview: it exists so a change can be tried the moment it lands, and it is never the recommendation for real use. It is the only moving target - branch `releases/<plugin>/edge` and tag `<plugin>@edge`, both force-replaced on every merge.
 
 A stable release is **identified by its version** and nothing about it moves afterwards: it is frozen at `releases/<plugin>/v<version>` with its `<plugin>@<version>` tag on the same orphan commit, and the GitHub release is cut from that tag. There is no `latest` branch or tag to track.
 
-The marketplace lists one entry per plugin, and each entry's `source.ref` on `main` selects what a plain `marketplace add` installs. Today the only plugin is `radius`, pointing at `radius@edge`; after its first stable release, change that one field to that release's `radius@<version>`, and re-point it when a newer one ships. Generated edge catalogs continue to point to edge, so the switch does not retire the preview channel.
+The marketplace in this repository lists one entry per plugin, and each entry's `source.ref` on `main` selects what a plain `marketplace add` of this repository installs. Every entry stays on `<plugin>@edge` by design: installing from this repository is the edge channel, and the official stable channel is the [Awesome Copilot listing](#update-the-awesome-copilot-listing). A release does not change `.github/plugin/marketplace.json`. To install one exact release from this repository, run `marketplace add radius-project/ai-extensions#<plugin>@<version>`.
 
 Plugins release **independently**: cutting `radius` never touches another plugin's refs, and pending changesets for the others stay queued for their own release.
 
