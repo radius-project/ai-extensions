@@ -29,8 +29,14 @@ export {
 export * from "./deployment-command-result.js";
 export * from "./deployment-lookup-policy.js";
 export {
+  preflightAttemptsToInspect,
+  runStoppedBeforeChanges
+} from "./workflow-preflight.js";
+export {
   admitApplicationDelete,
-  type AdmittedApplicationDelete
+  sameAdmittedApplicationDelete,
+  type AdmittedApplicationDelete,
+  type ConfirmedApplicationDelete
 } from "./application-delete-admission.js";
 export {
   DELETE_RESULT_ARTIFACT,
@@ -367,6 +373,7 @@ export {
   DELETE_ENV_GUARD_STEP_NAME,
   DELETE_AZURE_FILE,
   DELETE_AWS_FILE,
+  AWS_BICEP_TYPES,
   AWS_RADIUS_TYPES
 } from "./workflows/index.js";
 export type {

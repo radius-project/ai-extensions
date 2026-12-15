@@ -129,9 +129,7 @@ The pods get credentials for the role through EKS Pod Identity, and the app's AW
 
 ## The Region of an AWS service
 
-On AWS, the object storage and AI model Recipes return the AWS Region of the S3 bucket or the Bedrock model as `region`. When the app reads a Region setting for its S3 or Bedrock client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. Azure Recipes do not return `region`.
-
-The AWS search Recipe does not return `region` yet. To sign OpenSearch requests, the app reads the `AWS_REGION` environment variable, which EKS sets to the cluster's Region, the domain's, so add no setting for it; if the app reads the Region only from another setting, name that as a gap.
+On AWS, the object storage, AI model, and search Recipes return the AWS Region of the S3 bucket, the Bedrock model, or the OpenSearch domain as `region`. When the app reads a Region setting for its S3, Bedrock, or OpenSearch client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. OpenSearch clients sign each request for that Region. Azure Recipes do not return `region`.
 
 ## A credential property that takes a secret resource
 

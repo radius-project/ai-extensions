@@ -63,6 +63,9 @@ const EXPECTED_FUNCTIONS = [
   "resolveDeployStatus",
   "resolveDeploymentTarget",
   "resolveResourceStatus",
+  "runStoppedBeforeChanges",
+  "sameAdmittedApplicationDelete",
+  "preflightAttemptsToInspect",
   "selectDeploymentRecord",
   "selectLatestWorkflowRunId",
   "selectDeploymentWorkflowRunId",
@@ -339,6 +342,7 @@ const EXPECTED_VALUES = [
   "DELETE_ENV_GUARD_STEP_NAME",
   "DELETE_AZURE_FILE",
   "DELETE_AWS_FILE",
+  "AWS_BICEP_TYPES",
   "AWS_RADIUS_TYPES",
   "REMEDIATION_IDS",
   "GENERATED_MODEL_PATHS"
