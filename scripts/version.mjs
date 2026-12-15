@@ -15,10 +15,10 @@
 // version commands preserve it.
 //
 // The catalog on main is the manifest users add when they install from this
-// repo. Each plugin entry's source ref stays `<name>@edge` by design: this repo
-// is the edge channel, and Awesome Copilot is the official stable channel. Edge
-// publishes retarget and restamp their throwaway catalog copy so the generated
-// edge branch is independently installable.
+// repo. Each plugin entry's source ref stays `<name>@edge`: installing from the
+// ai-extensions repo gives edge, by design, and the official release channel is
+// Awesome Copilot. Edge publishes retarget and restamp their throwaway catalog
+// copy so the generated edge branch is independently installable.
 //
 // Plugins version and release independently, so every per-plugin command takes
 // `--plugin <name>`; it may be omitted only while the repo ships exactly one.
