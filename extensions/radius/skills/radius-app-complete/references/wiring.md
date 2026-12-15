@@ -53,13 +53,15 @@ env: {
 
 A connection to a database does not pass its password to the container, so read it from your secret as above.
 
+MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows. If the check reports them missing, add them as it says.
+
 ## TLS to a managed database
 
 The managed cloud databases require TLS by default. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them.
 
 On Azure, turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Azure's database certificates chain to CAs that default trust stores have.
 
-On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Amazon RDS CA, which default trust stores lack, so a client that verifies the server fails without it. In the provider's managed Recipe pack, the Recipe of each of these types stores the CA bundle as `ca.pem` in a Kubernetes Secret. A Recipe that the user supplies for the target Environment decides its own CA: take it from that Recipe's outputs instead. Mount it in each container that connects to the database, and point the client at the file:
+On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Amazon RDS CA, which default trust stores lack, so a client that verifies the server fails without it. In the provider's managed Recipe pack, the Recipe of each of these types stores the CA bundle as `ca.pem` in a Kubernetes Secret. A Recipe that the user supplies for the target Environment decides its own CA, so take it from that Recipe's outputs instead. With the managed pack, mount the Secret in each container that connects to the database, and point the client at the file:
 
 ```bicep
 // On the containers resource, one volume for each of these databases that it connects to.
@@ -98,8 +100,6 @@ Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/post
 | A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. |
 
 When the client can't take the file, name it as a gap. Never add a parameter or a secret for the CA: deploy fills a `@secure()` parameter that has no default with random characters. On Azure, add no such volume: no Azure Recipe creates the Secret.
-
-MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows. If the check reports them missing, add them as it says.
 
 ## A service whose Recipe makes the credential
 
