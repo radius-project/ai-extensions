@@ -229,6 +229,7 @@ export function createProductionDeploymentRuntime(
         ensureDeployWorkflowsOnBranch: workflows.ensureOnBranch,
         ensureWorkflowsCurrent: workflows.ensureCurrent,
         verifyAppFileInput: workflows.verifyAppFileInput,
+        environmentProvider: repository.environmentProvider,
         latestWorkflowRunId: reads.latestWorkflowRunId,
         classifyDeployDispatchFailure,
         invalidateDeployListCache: notifyDispatch,

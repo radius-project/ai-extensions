@@ -53,7 +53,8 @@ export function createTestCanvasServerRuntime(
   return {
     ...createProductionCanvasServerRuntime({
       ...options,
-      // Tests see what users see unless they turn the AWS switch on.
+      // Off unless a test turns it on, so the rollback path, AWS off, stays
+      // covered. Suites that test AWS turn it on.
       awsEnabled: options.awsEnabled ?? false,
       deploymentRuntime:
         options.deploymentRuntime ??
