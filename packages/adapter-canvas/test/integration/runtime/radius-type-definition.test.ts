@@ -3558,7 +3558,7 @@ describe("staged Bicep configuration", () => {
     const awsRadius = AWS_RADIUS_TYPES.extension;
     const extensionsFor = async (
       provider: string,
-      current?: Record<string, string>,
+      current?: Record<string, unknown>,
       extension = radius
     ) => {
       const root = temporaryDirectory();
@@ -3590,7 +3590,11 @@ describe("staged Bicep configuration", () => {
       radius,
       aws: release
     });
-    // A configured AWS extension is kept.
+    // A configured AWS extension is kept, even one Bicep will reject.
+    expect(await extensionsFor("aws", { aws: 1 })).toEqual({
+      radius: awsRadius,
+      aws: 1
+    });
     expect(await extensionsFor("aws", { aws: "br:example.io/aws:1" })).toEqual({
       radius: awsRadius,
       aws: "br:example.io/aws:1"
