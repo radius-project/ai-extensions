@@ -587,14 +587,21 @@ export async function runDelete(
           scenario.clock.now += milliseconds;
         }
       }),
+    // A refused call is GitHub rejecting the DELETE for access, which deletes
+    // nothing.
     deleteStatePackage: async ({ onDeleteRequest }) => {
       await scenario.beforeStatePackageDelete?.();
       await onDeleteRequest("sending");
-      return outside.outside("DELETE state package", true, () => {
-        if (!scenario.statePackage) return "not_found" as const;
-        scenario.statePackage = false;
-        return "deleted" as const;
-      });
+      try {
+        return await outside.outside("DELETE state package", true, () => {
+          if (!scenario.statePackage) return "not_found" as const;
+          scenario.statePackage = false;
+          return "deleted" as const;
+        });
+      } catch (error) {
+        await onDeleteRequest("refused");
+        throw error;
+      }
     },
     reportStatePackageDeletionFailure: unexpected("package failure report"),
     readCredentialProvenance: () => [],

@@ -1152,12 +1152,20 @@ describe.each(["new", "reused"] as const)(
   "environment delete on a %s role stopped at its state package delete, then set up again",
   (role) => {
     it.each([
-      ["refused, then Retry deletion", "fail"],
-      ["crashed before the call", "crash-before"],
-      ["crashed after the call landed", "crash-after"]
+      [
+        "refused for access, then Retry deletion",
+        "fail",
+        "state-package-environment-exists"
+      ],
+      ["crashed before the call", "crash-before", "state-package-may-be-lost"],
+      [
+        "crashed after the call landed",
+        "crash-after",
+        "state-package-may-be-lost"
+      ]
     ] as const)(
-      "deletes nothing more and warns the package may be lost: %s",
-      async (_label, kind) => {
+      "deletes nothing more on Retry: %s",
+      async (_label, kind, code) => {
         const s = await createAwsScenario(role);
         await completedSetup(s, "succeeded");
         const op = createDeleteOperation(s);
@@ -1201,7 +1209,7 @@ describe.each(["new", "reused"] as const)(
           restored.steps.find(
             (step: { kind: string }) => step.kind === "warning"
           )?.warning?.code
-        ).toBe("state-package-may-be-lost");
+        ).toBe(code);
         expect(actionIds(op.operationId)).not.toContain("retry-deletion");
       }
     );

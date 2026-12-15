@@ -285,6 +285,7 @@ export async function deleteGHCRStatePackage({
   );
 
   let deletionError: unknown = null;
+  let refusedStatus: number | null = null;
   await onDeleteRequest?.("sending");
   try {
     const response = await request(requests, endpoint, {
@@ -297,16 +298,8 @@ export async function deleteGHCRStatePackage({
       redirect: "error"
     });
     if (response.status === 401 || response.status === 403) {
-      await onDeleteRequest?.("refused");
-      throw packageAuthError(
-        `GitHub Packages API rejected package deletion (HTTP ${response.status})`,
-        (scopes, source) =>
-          packageAuthGuidance(ghCommandPresentation, scopes, source),
-        "delete:packages",
-        auth.source
-      );
-    }
-    if (!response.ok && response.status !== 404) {
+      refusedStatus = response.status;
+    } else if (!response.ok && response.status !== 404) {
       deletionError = new Error(
         `GitHub Packages deletion failed (HTTP ${response.status})${await responseDetail(response)}`
       );
@@ -314,6 +307,16 @@ export async function deleteGHCRStatePackage({
   } catch (error) {
     if (error instanceof GhcrAuthError) throw error;
     deletionError = error;
+  }
+  if (refusedStatus !== null) {
+    await onDeleteRequest?.("refused");
+    throw packageAuthError(
+      `GitHub Packages API rejected package deletion (HTTP ${refusedStatus})`,
+      (scopes, source) =>
+        packageAuthGuidance(ghCommandPresentation, scopes, source),
+      "delete:packages",
+      auth.source
+    );
   }
 
   for (let attempt = 0; attempt < confirmationAttempts; attempt++) {

@@ -163,6 +163,23 @@ test("reports the DELETE request only when it is sent, and when GitHub refuses i
   }
 });
 
+test("reports a failure to record a refused DELETE as itself", async () => {
+  const harness = createDeletionHarness({ deleteStatus: 403 });
+
+  await assert.rejects(
+    deleteGHCRStatePackage({
+      ...deleteOptions,
+      fetchImpl: harness.fetchImpl,
+      onDeleteRequest: async (state) => {
+        if (state === "refused") throw new Error("disk full");
+      }
+    }),
+    /^Error: disk full$/
+  );
+  // No confirmation reads follow the refused DELETE.
+  assert.equal(harness.calls.at(-1)?.method, "DELETE");
+});
+
 test("treats initial absence confirmed with read-only package access as idempotent success", async () => {
   const harness = createDeletionHarness({ metadata: null });
 
