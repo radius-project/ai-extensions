@@ -15,10 +15,22 @@ describe("deployment parameter generation", () => {
 
   // The MongoDB Recipes pass a generated @secure() password to Amazon
   // DocumentDB, which takes 8 to 99 printable ASCII characters without /, @,
-  // ", or spaces (radius-project/radius#14107).
+  // ", or spaces (radius-project/radius#14107). This is the AWS Recipe's own
+  // list of the characters it allows.
+  const documentDbPasswordCharacters =
+    "!#$%&'()*+,-.0123456789:;<=>?ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
+
   it("generates a password that Amazon DocumentDB accepts", () => {
-    for (let attempt = 0; attempt < 100; attempt++)
-      expect(autogenValue("string")).toMatch(/^[!#-.0-?A-~]{8,99}$/u);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const password = autogenValue("string");
+      expect(password.length).toBeGreaterThanOrEqual(8);
+      expect(password.length).toBeLessThanOrEqual(99);
+      expect(
+        [...password].filter(
+          (character) => !documentDbPasswordCharacters.includes(character)
+        )
+      ).toEqual([]);
+    }
   });
 
   it("binds generation for missing values without replacing user values", () => {
