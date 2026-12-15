@@ -98,6 +98,8 @@ Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/post
 
 When the client can't take the file, name it as a gap. Never add a parameter or a secret for the CA: deploy fills a `@secure()` parameter that has no default with random characters. On Azure, add no such volume: no Azure Recipe creates the Secret.
 
+MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows. If the check reports them missing, add them as it says.
+
 ## A service whose Recipe makes the credential
 
 Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recipe creates the key or connection string. The type card lists it under `secrets`. When the card shows the Recipe's implementation, its `values` and `secrets` lines are what the Recipe returns: read only those keys, even when the schema lists more. Read it in one of two ways:

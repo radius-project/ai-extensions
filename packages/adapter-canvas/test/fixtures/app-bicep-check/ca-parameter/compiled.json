@@ -6,7 +6,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "5304194087642638187"
+      "templateHash": "6125501116082237314"
     }
   },
   "parameters": {
@@ -18,6 +18,9 @@
       "metadata": {
         "description": "Public PEM contents from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem."
       }
+    },
+    "mongoDbPassword": {
+      "type": "securestring"
     }
   },
   "imports": {
@@ -37,6 +40,26 @@
         }
       }
     },
+    "mongoCredentials": {
+      "import": "radius",
+      "type": "Radius.Security/secrets@2025-08-01-preview",
+      "properties": {
+        "name": "mongo-mongodb-credentials",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "lib/db.js#L1",
+          "data": {
+            "password": {
+              "value": "[parameters('mongoDbPassword')]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
     "mongoDb": {
       "import": "radius",
       "type": "Radius.Data/mongoDatabases@2025-08-01-preview",
@@ -49,7 +72,8 @@
         }
       },
       "dependsOn": [
-        "app"
+        "app",
+        "mongoCredentials"
       ]
     },
     "caSecret": {

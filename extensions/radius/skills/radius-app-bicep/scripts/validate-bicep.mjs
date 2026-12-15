@@ -1655,6 +1655,14 @@ function checkProviderValues(
   return failed;
 }
 
+function checkMongoCredentials(mongoCredentialsProblems, template, app) {
+  const problems = mongoCredentialsProblems(template);
+  for (const problem of problems) {
+    report(`${app}: error mongodb-credentials: ${problem}`);
+  }
+  return problems.length > 0;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
@@ -1671,6 +1679,8 @@ async function check(
   // (exit 1), without leaving a compile running.
   const securityRuleModule = await import("./bicep-security-rules.mjs");
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
+  const { mongoCredentialsProblems } =
+    await import("./mongodb-credentials.mjs");
   const providerRules =
     provider === null ? null : await import("./provider-value-rules.mjs");
   const tlsCaRules =
@@ -1801,6 +1811,11 @@ async function check(
     app,
     resolvedTypes
   );
+  const missingMongoCredentials = checkMongoCredentials(
+    mongoCredentialsProblems,
+    template,
+    app
+  );
   const providerValue =
     providerRules !== null &&
     checkProviderValues(
@@ -1825,6 +1840,7 @@ async function check(
         usernameCopy ||
         lostConnection ||
         misplacedSecureParameter ||
+        missingMongoCredentials ||
         providerValue ||
         tlsCaProblems.length > 0
     ) ?

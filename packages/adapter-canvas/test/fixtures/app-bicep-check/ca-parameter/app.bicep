@@ -6,10 +6,27 @@ param environment string
 @description('Public PEM contents from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem.')
 param documentDbCaBundle string
 
+@secure()
+param mongoDbPassword string
+
 resource app 'Radius.Core/applications@2025-08-01-preview' = {
   name: 'test-app'
   properties: {
     environment: environment
+  }
+}
+
+resource mongoCredentials 'Radius.Security/secrets@2025-08-01-preview' = {
+  name: 'mongo-mongodb-credentials'
+  properties: {
+    environment: environment
+    application: app.id
+    codeReference: 'lib/db.js#L1'
+    data: {
+      password: {
+        value: mongoDbPassword
+      }
+    }
   }
 }
 
@@ -20,6 +37,9 @@ resource mongoDb 'Radius.Data/mongoDatabases@2025-08-01-preview' = {
     application: app.id
     codeReference: 'lib/db.js#L1'
   }
+  dependsOn: [
+    mongoCredentials
+  ]
 }
 
 resource caSecret 'Radius.Security/secrets@2025-08-01-preview' = {

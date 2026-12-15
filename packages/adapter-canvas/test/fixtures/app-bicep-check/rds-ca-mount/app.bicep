@@ -5,6 +5,9 @@ param environment string
 @secure()
 param postgresPassword string
 
+@secure()
+param mongoDbPassword string
+
 var postgresUsername = 'myadmin'
 
 resource app 'Radius.Core/applications@2025-08-01-preview' = {
@@ -15,7 +18,7 @@ resource app 'Radius.Core/applications@2025-08-01-preview' = {
 }
 
 resource postgresDb 'Radius.Data/postgreSqlDatabases@2025-08-01-preview' = {
-  name: 'orders-db'
+  name: 'Orders-Database-For-The-Storefront-Primary'
   properties: {
     environment: environment
     application: app.id
@@ -25,13 +28,30 @@ resource postgresDb 'Radius.Data/postgreSqlDatabases@2025-08-01-preview' = {
   }
 }
 
+resource mongoCredentials 'Radius.Security/secrets@2025-08-01-preview' = {
+  name: 'catalog-mongodb-credentials'
+  properties: {
+    environment: environment
+    application: app.id
+    codeReference: 'src/catalog.ts#L1'
+    data: {
+      password: {
+        value: mongoDbPassword
+      }
+    }
+  }
+}
+
 resource mongoDb 'Radius.Data/mongoDatabases@2025-08-01-preview' = {
-  name: 'Catalog-Documents-Database-For-The-Storefront'
+  name: 'catalog'
   properties: {
     environment: environment
     application: app.id
     codeReference: 'src/catalog.ts#L1'
   }
+  dependsOn: [
+    mongoCredentials
+  ]
 }
 
 resource appSecrets 'Radius.Security/secrets@2025-08-01-preview' = {
@@ -73,7 +93,7 @@ resource web 'Radius.Compute/containers@2025-08-01-preview' = {
             value: 'verify-full'
           }
           PGSSLROOTCERT: {
-            value: '/etc/ssl/rds/orders-db/ca.pem'
+            value: '/etc/ssl/rds/orders/ca.pem'
           }
           MONGO_URL: {
             valueFrom: {
@@ -90,7 +110,7 @@ resource web 'Radius.Compute/containers@2025-08-01-preview' = {
         volumeMounts: [
           {
             volumeName: 'postgresDbCa'
-            mountPath: '/etc/ssl/rds/orders-db'
+            mountPath: '/etc/ssl/rds/orders'
           }
           {
             volumeName: 'mongoDbCa'

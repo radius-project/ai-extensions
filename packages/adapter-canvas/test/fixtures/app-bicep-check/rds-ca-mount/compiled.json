@@ -6,7 +6,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "7422526962555073220"
+      "templateHash": "6241386897138380313"
     }
   },
   "parameters": {
@@ -14,6 +14,9 @@
       "type": "string"
     },
     "postgresPassword": {
+      "type": "securestring"
+    },
+    "mongoDbPassword": {
       "type": "securestring"
     }
   },
@@ -41,7 +44,7 @@
       "import": "radius",
       "type": "Radius.Data/postgreSqlDatabases@2025-08-01-preview",
       "properties": {
-        "name": "orders-db",
+        "name": "Orders-Database-For-The-Storefront-Primary",
         "properties": {
           "environment": "[parameters('environment')]",
           "application": "[reference('app').id]",
@@ -54,11 +57,31 @@
         "app"
       ]
     },
+    "mongoCredentials": {
+      "import": "radius",
+      "type": "Radius.Security/secrets@2025-08-01-preview",
+      "properties": {
+        "name": "catalog-mongodb-credentials",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "src/catalog.ts#L1",
+          "data": {
+            "password": {
+              "value": "[parameters('mongoDbPassword')]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
     "mongoDb": {
       "import": "radius",
       "type": "Radius.Data/mongoDatabases@2025-08-01-preview",
       "properties": {
-        "name": "Catalog-Documents-Database-For-The-Storefront",
+        "name": "catalog",
         "properties": {
           "environment": "[parameters('environment')]",
           "application": "[reference('app').id]",
@@ -66,7 +89,8 @@
         }
       },
       "dependsOn": [
-        "app"
+        "app",
+        "mongoCredentials"
       ]
     },
     "appSecrets": {
@@ -117,7 +141,7 @@
                   "value": "verify-full"
                 },
                 "PGSSLROOTCERT": {
-                  "value": "/etc/ssl/rds/orders-db/ca.pem"
+                  "value": "/etc/ssl/rds/orders/ca.pem"
                 },
                 "MONGO_URL": {
                   "valueFrom": {
@@ -134,7 +158,7 @@
               "volumeMounts": [
                 {
                   "volumeName": "postgresDbCa",
-                  "mountPath": "/etc/ssl/rds/orders-db"
+                  "mountPath": "/etc/ssl/rds/orders"
                 },
                 {
                   "volumeName": "mongoDbCa",
