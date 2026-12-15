@@ -414,29 +414,26 @@ const CA_WORDS = [
   "sslcertdir"
 ];
 
-// A credential for a CA file or trust store, such as a trust store's password,
-// is an ordinary secret.
-const CREDENTIAL_WORDS = new Set([
-  "key",
+// The password of a trust store or CA key is an ordinary secret. Only password
+// words count: a CA certificate itself is often named `caSecret` or `caKey`.
+const PASSWORD_WORDS = new Set([
   "pass",
   "passphrase",
   "passwd",
   "password",
-  "pwd",
-  "secret",
-  "token"
+  "pwd"
 ]);
 
 // Whether a setting, parameter, or secret key names a CA certificate: one of
 // CA_WORDS spelled as whole words, such as `CA_FILE` or `tlsCAFile`, or at the
-// end of one word, such as `PGSSLROOTCERT`, and not a credential for one.
+// end of one word, such as `PGSSLROOTCERT`, and not a password for one.
 export function namesCaCertificate(name) {
   const tokens = name
     .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
     .toLowerCase()
     .split(/[^a-z0-9]+/u)
     .filter((token) => token !== "");
-  if (tokens.some((token) => CREDENTIAL_WORDS.has(token))) return false;
+  if (tokens.some((token) => PASSWORD_WORDS.has(token))) return false;
   return tokens.some((token, start) => {
     if (CA_WORDS.some((word) => word.length > 2 && token.endsWith(word)))
       return true;
