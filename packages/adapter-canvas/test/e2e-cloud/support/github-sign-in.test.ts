@@ -23,6 +23,7 @@ const copy = (repository: string): FixtureSelection => ({
   repository,
   baselineSha: "a".repeat(40),
   awsBaselineSha: "b".repeat(40),
+  awsRecipesBaselineSha: "e".repeat(40),
   awsFailedDeploySha: "c".repeat(40),
   awsFixedDeploySha: "d".repeat(40),
   overridden: true
@@ -33,6 +34,7 @@ const OVERRIDE = {
   RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY: "octo-cat/ai-extensions-fixture",
   RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA: "a".repeat(40),
   RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "b".repeat(40),
+  RADIUS_CLOUD_E2E_FIXTURE_AWS_RECIPES_BASELINE_SHA: "e".repeat(40),
   RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "c".repeat(40),
   RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA: "d".repeat(40)
 };
