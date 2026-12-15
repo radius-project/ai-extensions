@@ -31,3 +31,7 @@ export {
   DELETE_AWS_FILE
 } from "./delete.js";
 export type { DeleteWorkflowFiles } from "./delete.js";
+export {
+  LEGACY_DEPLOY_WORKFLOW_FILE,
+  RADIUS_AUTHORED_WORKFLOW_PATHS
+} from "./authored.js";
