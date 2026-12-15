@@ -313,9 +313,7 @@ describe("deployment workflow production bindings", () => {
 
   it.each<[WorkflowEnvironmentProvider | Error, boolean]>([
     ["aws", true],
-    ["azure", false],
-    ["", false],
-    [new Error("HTTP 502"), false]
+    ["azure", false]
   ])(
     "uses the workflow of the environment's provider (%s) when an Azure deploy's workflows disagree",
     async (environmentProvider, expected) => {
@@ -341,9 +339,14 @@ describe("deployment workflow production bindings", () => {
     }
   );
 
-  it.each<WorkflowEnvironmentProvider | Error>([new Error("HTTP 502"), ""])(
-    "uses RADIUS_DEPLOY_PARAMS when only the Azure workflow reads parameter secrets and the provider is %s",
-    async (environmentProvider) => {
+  it.each<[string, WorkflowEnvironmentProvider | Error]>([
+    ["Azure", new Error("HTTP 502")],
+    ["Azure", ""],
+    ["AWS", new Error("HTTP 502")],
+    ["AWS", ""]
+  ])(
+    "stops when only the %s workflow is old and the provider is %s",
+    async (old, environmentProvider) => {
       const h = fixture(true);
       await h.workflows.ensureCurrent(
         "owner/app",
@@ -352,7 +355,7 @@ describe("deployment workflow production bindings", () => {
         h.workflows.files,
         "topic"
       );
-      const key = `topic:.github/workflows/${DEPLOY_AWS_FILE}`;
+      const key = `topic:.github/workflows/${old === "AWS" ? DEPLOY_AWS_FILE : h.workflows.files[1]}`;
       const document = parseDocument(h.files.get(key) ?? "");
       document.deleteIn(["jobs", "run", "steps", 2]);
       h.files.set(key, document.toString());
@@ -362,7 +365,9 @@ describe("deployment workflow production bindings", () => {
 
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
-      ).resolves.toEqual({ parameterSecrets: false });
+      ).rejects.toThrow(
+        'Could not tell which provider "dev" deploys with, and the Azure and AWS deploy workflows on "topic" read secure parameters differently. Retry the deploy, or commit the current Radius deploy workflows on "topic".'
+      );
     }
   );
 

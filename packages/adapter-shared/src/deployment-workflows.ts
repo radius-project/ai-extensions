@@ -258,20 +258,28 @@ export function createDeploymentWorkflows(
     // Every workflow that may run must read the secrets, unless the job that
     // runs is known. An AWS deploy binds the dispatcher to AWS. Otherwise the
     // dispatcher picks the environment's provider, read only when the answer
-    // matters; if it can't be read, the format both versions read is used.
+    // matters.
     const values = [...reads.values()];
     if (values.every(Boolean)) return { parameterSecrets: true };
-    if (!values.some(Boolean)) return { parameterSecrets: false };
-    let runs: string | undefined;
-    if (provider === "aws") runs = DEPLOY_AWS_FILE;
-    else if (provider === "azure") {
-      const environmentProvider = await ports
-        .environmentProvider(repo, environment)
-        .catch(() => null);
-      if (environmentProvider === "aws") runs = DEPLOY_AWS_FILE;
-      else if (environmentProvider === "azure") runs = DEPLOY_AZURE_FILE;
-    }
-    return { parameterSecrets: runs ? reads.get(runs) === true : false };
+    if (!values.some(Boolean) || provider === "")
+      return { parameterSecrets: false };
+    if (provider === "aws")
+      return { parameterSecrets: reads.get(DEPLOY_AWS_FILE) === true };
+    const environmentProvider = await ports
+      .environmentProvider(repo, environment)
+      .catch(() => null);
+    if (environmentProvider === "aws" || environmentProvider === "azure")
+      return {
+        parameterSecrets:
+          reads.get(
+            environmentProvider === "aws" ? DEPLOY_AWS_FILE : DEPLOY_AZURE_FILE
+          ) === true
+      };
+    // Guessing could store the values in a format that stays after the
+    // read recovers.
+    throw new Error(
+      `Could not tell which provider "${environment}" deploys with, and the Azure and AWS deploy workflows on "${branch}" read secure parameters differently. Retry the deploy, or commit the current Radius deploy workflows on "${branch}".`
+    );
   }
   async function ensureOnBranch(
     repo: string,
