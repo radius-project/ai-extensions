@@ -205,6 +205,7 @@ import {
   type SeededAppSnapshot,
   withEnvironmentOverride
 } from "./support/environment-edge-cases.js";
+import { GH_GIT_CREDENTIAL_ARGS } from "./support/github-fixture.js";
 import { createWorkflowRunObserver } from "./support/workflow-run-observer.js";
 
 const PROFILE_NAME = "cloud-e2e";
@@ -775,10 +776,7 @@ test.describe("Radius Canvas manages an environment's lifecycle against real clo
         // cleanup must reset it even when a later stage never starts.
         productOperationStarted = true;
         await git([
-          "-c",
-          "credential.helper=",
-          "-c",
-          "credential.helper=!gh auth git-credential",
+          ...GH_GIT_CREDENTIAL_ARGS,
           "push",
           "origin",
           `HEAD:refs/heads/${cloud.defaultBranch}`

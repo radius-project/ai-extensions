@@ -304,9 +304,17 @@ export function publishableFiles(
   return [...required, ...extra];
 }
 
-// A custom type brings artifacts beyond the required set — the recipe pack, and
-// an authored recipe when no Azure Verified Module fits — and leaving those
-// behind would publish a model whose supporting files never arrived.
+// The custom recipe pack of each cloud: Azure's keeps the original name, so
+// models published before AWS packs existed keep deploying on Azure. The deploy
+// attaches only its own cloud's pack.
+const CUSTOM_RECIPE_PACK_FILES: readonly string[] = [
+  "custom-recipe-pack.bicep",
+  "custom-recipe-pack-aws.bicep"
+];
+
+// A custom type brings artifacts beyond the required set — a recipe pack per
+// cloud, and an authored recipe when no Azure Verified Module fits — and leaving
+// those behind would publish a model whose supporting files never arrived.
 //
 // They are matched by an explicit pattern rather than "everything else in the
 // directory". The staging directory is written by an agent, so a note, a
@@ -315,7 +323,7 @@ export function publishableFiles(
 export function isPublishableExtraArtifact(name: unknown): boolean {
   return (
     typeof name === "string" &&
-    (name === "custom-recipe-pack.bicep" ||
+    (CUSTOM_RECIPE_PACK_FILES.includes(name) ||
       /^(?:[a-z0-9-]+|[a-z][A-Za-z0-9]*)-recipe\.bicep$/u.test(name))
   );
 }

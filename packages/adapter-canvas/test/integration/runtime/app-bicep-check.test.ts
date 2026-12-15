@@ -744,6 +744,337 @@ describe("connections kept from the published model", () => {
   });
 });
 
+describe("provider value rules", () => {
+  const mySqlType = "Radius.Data/mySqlDatabases@2025-08-01-preview";
+
+  function runWithProvider(
+    args: string[],
+    compiled = template({
+      db: radiusResource(mySqlType, {
+        database: "mysql",
+        username: "myadmin"
+      })
+    })
+  ) {
+    const directory = temporaryDirectory();
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ...fakeBicep(directory, sarif([]), 0, compiled)
+      }
+    });
+  }
+
+  it("fails on a value that the selected provider rejects", () => {
+    const azure = runWithProvider(["--provider", "azure"]);
+    assert.equal(azure.status, 1);
+    assert.match(
+      azure.stderr,
+      /error provider-value: db\.properties\.database: "mysql" is a schema that Azure creates on every MySQL flexible server\. If the app reads this value from a setting/u
+    );
+
+    const aws = runWithProvider(["--provider", "aws"]);
+    assert.equal(aws.status, 1);
+    assert.match(
+      aws.stderr,
+      /db\.properties\.database: "mysql" is a reserved word in Amazon RDS for MySQL\./u
+    );
+
+    const none = runWithProvider([]);
+    assert.equal(none.status, 0, none.stderr);
+  });
+
+  it("checks a local module with the value that its caller passes", () => {
+    const result = runWithProvider(
+      ["--provider", "aws"],
+      template(
+        {
+          data: localModuleResources(
+            {
+              db: radiusResource(mySqlType, {
+                database: "[parameters('databaseName')]",
+                username: "myadmin"
+              })
+            },
+            { databaseName: { type: "string" } },
+            { databaseName: { value: "[parameters('name')]" } }
+          )
+        },
+        { name: { type: "string", defaultValue: "mysql" } }
+      )
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error provider-value: data\.db\.properties\.database: "mysql" is a reserved word in Amazon RDS for MySQL\./u
+    );
+  });
+
+  it("refuses an unknown provider before compiling", () => {
+    const result = runWithProvider(["--provider", "gcp"]);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /--provider must be azure or aws\./u);
+  });
+
+  describe("an AWS output that the Azure types lack", () => {
+    // Bicep's text for each AWS output that an AWS-completed model can read.
+    const missing = (type: string, property: string) => ({
+      ruleId: "BCP053",
+      level: "error",
+      message: {
+        text: `The type "${type}Properties" does not contain property "${property}". Available properties include "application", "environment".`
+      }
+    });
+
+    function runWithFindings(args: string[], findings: unknown[]) {
+      const directory = temporaryDirectory();
+      const app = path.join(directory, "app.bicep");
+      fs.writeFileSync(app, "");
+      return spawnSync(process.execPath, [checker, app, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, ...fakeBicep(directory, sarif(findings), 1) }
+      });
+    }
+
+    it.each([
+      ["objectStorage", "region"],
+      ["objectStorage", "awsIamPolicy"],
+      ["models", "region"],
+      ["models", "awsIamPolicy"],
+      ["search", "awsIamPolicy"],
+      ["search", "region"],
+      ["objectStorage", "protocol"]
+    ])(
+      "tells an Azure plan to remove the %s %s setting and complete for Azure",
+      (type, property) => {
+        const result = runWithFindings(
+          ["--provider", "azure"],
+          [missing(type, property)]
+        );
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(
+          result.stderr,
+          new RegExp(
+            `error BCP053: The type "${type}Properties" does not contain property "${property}"\\..* The Azure types do not have ${property}, which the AWS types do, so this model's settings were completed for AWS\\. Remove each setting that reads ${property}, then run radius-app-complete for Azure`,
+            "u"
+          )
+        );
+      }
+    );
+
+    it.each([
+      [
+        "an AWS plan",
+        ["--provider", "aws"],
+        missing("objectStorage", "region")
+      ],
+      ["a run without a provider", [], missing("models", "region")],
+      [
+        "another property",
+        ["--provider", "azure"],
+        missing("objectStorage", "accountKey")
+      ],
+      [
+        "a property that only object storage has",
+        ["--provider", "azure"],
+        missing("models", "protocol")
+      ],
+      [
+        "another type",
+        ["--provider", "azure"],
+        missing("containers", "region")
+      ],
+      [
+        "another rule",
+        ["--provider", "azure"],
+        { ...missing("objectStorage", "region"), ruleId: "BCP083" }
+      ]
+    ])("gives no AWS hint for %s", (_label, args, finding) => {
+      const result = runWithFindings(args, [finding]);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /does not contain property/u);
+      assert.doesNotMatch(result.stderr, /which the AWS types do/u);
+    });
+  });
+
+  it.each([
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "[parameters('name')]", username: "myadmin" },
+      ['database: "data" is a reserved word in Amazon RDS for PostgreSQL']
+    ],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "[variables('chosen')]", username: "[variables('loop')]" },
+      ['database: "data" is a reserved word in Amazon RDS for PostgreSQL']
+    ],
+    [
+      "aws",
+      "Radius.Data/mySqlDatabases",
+      { database: "a".repeat(64), username: "app_user".padEnd(32, "x") },
+      []
+    ],
+    [
+      "aws",
+      "Radius.Data/mySqlDatabases",
+      { database: "a".repeat(65), username: "a".repeat(33) },
+      [
+        `database: "${"a".repeat(65)}" must be 1 to 64 characters`,
+        `username: "${"a".repeat(33)}" must be 1 to 32 characters`
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/mySqlDatabases",
+      { database: "", username: "1admin" },
+      [
+        'database: "" must be 1 to 64 characters',
+        'username: "1admin" must be 1 to 32 characters'
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "a".repeat(123), username: "a_".repeat(64) },
+      []
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "_app", username: "app-user" },
+      [
+        'database: "_app" must be 1 to 123 characters',
+        'username: "app-user" must be 1 to 128 characters'
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "a".repeat(124), username: "a".repeat(129) },
+      [
+        `database: "${"a".repeat(124)}" must be 1 to 123 characters`,
+        `username: "${"a".repeat(129)}" must be 1 to 128 characters`
+      ]
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o", modelVersion: "2024-11-20" },
+      []
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o", modelVersion: "[parameters('version')]" },
+      []
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o" },
+      ['model: "gpt-4o" is not gpt-5, gpt-5-mini, or gpt-5-nano']
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o", modelVersion: "2025-08-07" },
+      ['model: "gpt-4o" is not gpt-5, gpt-5-mini, or gpt-5-nano']
+    ],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "postgres", username: "pg_app" },
+      [
+        'username: "pg_app" starts with pg_, which PostgreSQL reserves for its roles. Do not rename a username'
+      ]
+    ],
+    [
+      "azure",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "postgres", username: "[format('{0}', 'x')]" },
+      ['database: "postgres" already exists on every Azure Database']
+    ],
+    [
+      "azure",
+      "Radius.Data/mySqlDatabases",
+      { database: "app", username: "admin" },
+      ['username: "admin" is reserved by Azure Database for MySQL']
+    ],
+    [
+      "azure",
+      "Radius.Data/mySqlDatabases",
+      { database: "app", username: "Admin" },
+      []
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "Model", username: "user" },
+      [
+        'database: "Model" is a system database name in Amazon RDS for SQL Server',
+        'username: "user" is a reserved word in Amazon RDS for SQL Server'
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { initSql: "CREATE TABLE secret_table (id int);" },
+      ["initSql: the value is not supported by the AWS Recipe"]
+    ],
+    [
+      "aws",
+      "Radius.Messaging/rabbitMQ",
+      { queue: "amq.jobs", username: "Guest" },
+      [
+        'username: "Guest" is reserved by Amazon MQ',
+        'queue: "amq.jobs" must be 1 to 255 bytes'
+      ]
+    ],
+    [
+      "azure",
+      "Radius.Storage/objectStorage",
+      { containerName: "app--files" },
+      ['containerName: "app--files" must be 3 to 63 lowercase']
+    ]
+  ])("on %s, checks %s %o", async (provider, type, properties, expected) => {
+    const { providerValueProblems } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/provider-value-rules.mjs"
+        )
+      ).href
+    );
+    const problems: string[] = providerValueProblems(
+      {
+        resources: {
+          db: radiusResource(`${type}@2025-08-01-preview`, properties)
+        },
+        parameters: { name: { type: "string", defaultValue: "data" } },
+        variables: {
+          chosen: "[parameters('name')]",
+          loop: "[variables('loopBack')]",
+          loopBack: "[variables('loop')]"
+        }
+      },
+      provider
+    );
+
+    assert.equal(problems.length, expected.length, problems.join("\n"));
+    for (const [index, text] of expected.entries())
+      assert.ok(
+        problems[index].startsWith(`db.properties.${text}`),
+        problems[index]
+      );
+    assert.ok(problems.every((problem) => !problem.includes("secret_table")));
+  });
+});
+
 describe("managed Secret connection sources", () => {
   const managedSecretName = "[reference('cache').properties.secrets.name]";
 

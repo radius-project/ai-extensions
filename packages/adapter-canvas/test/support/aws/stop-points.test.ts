@@ -82,6 +82,26 @@ describe("OutsideWorld", () => {
     expect(w.crashed).toBe(false);
   });
 
+  it("runs another session's work just before the chosen call, once", async () => {
+    const w = world();
+    const order: string[] = [];
+    w.interleave(1, async () => {
+      order.push("other session");
+      await w.outside("other session's read", false, () => 0);
+    });
+    await w.outside("first", false, () => order.push("first"));
+    await w.outside("second", false, () => order.push("second"));
+    await w.outside("third", false, () => order.push("third"));
+
+    expect(order).toEqual(["first", "other session", "second", "third"]);
+    expect(w.calls.map(({ command }) => command)).toEqual([
+      "first",
+      "second",
+      "other session's read",
+      "third"
+    ]);
+  });
+
   it("records every AWS and GitHub call in order, as read or write", async () => {
     const w = world();
     await w.runAws(["iam", "get-role", "--role-name", "x"]);

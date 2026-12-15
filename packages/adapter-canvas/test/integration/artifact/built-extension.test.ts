@@ -746,6 +746,7 @@ describe("P0-C built Radius extension artifact", () => {
       "skills/radius-app-model/scripts/validate-bicep.mjs",
       "skills/radius-app-model/scripts/bicep-security-rules.mjs",
       "skills/radius-app-model/scripts/prepare-ghcr-bicep.mjs",
+      "skills/radius-app-plan/scripts/provider-value-rules.mjs",
       "skills/radius-app-plan/SKILL.md",
       "skills/radius-app-complete/SKILL.md",
       "skills/radius-report-issue/SKILL.md",
@@ -960,11 +961,8 @@ describe("P0-C built Radius extension artifact", () => {
     expect(readPackagedGuidance("radius-app-model", "SKILL.md")).toContain(
       "**Do not stop because deployment looks hard.** Settings, credentials, file permissions, and missing Recipes belong to Stages 2 and 3. Model the graph, and name the concern in your reply. Stop only when the repository has no app to model."
     );
-    expect(readPackagedGuidance("radius-app-plan", "SKILL.md")).toContain(
-      "Azure's rules and Recipe evidence do not apply to AWS."
-    );
     expect(readPackagedGuidance("radius-app-complete", "SKILL.md")).toContain(
-      "`aws` needs no plan, and no Azure rule or Azure Recipe evidence applies."
+      "Each needs the model that `radius-app-plan` planned for it"
     );
   });
 
@@ -1087,7 +1085,8 @@ describe("P0-C built Radius extension artifact", () => {
         "radius-app-plan": [
           "Check exit 1: fix each problem and run the command again, up to 5 times.",
           "Check exit 2: it could not check, or the run used its repairs. Run `node <skill-dir>/scripts/promote-app-model.mjs --abort --staging <run>`, which leaves `.radius/` as it was, and report the problems that remain.",
-          "If a rule that the source fixes stays a problem, abort as for exit 2 instead."
+          "`node <skill-dir>/scripts/validate-bicep.mjs <run>/app.bicep --provider <provider> && node <skill-dir>/scripts/write-app-origin.mjs <run>/app.bicep --stage plan --provider <provider> --keep-source .radius/app.origin.json && node <skill-dir>/scripts/promote-app-model.mjs --staging <run>`",
+          "If the check reports a value that you may not change, such as a username or a value that the source fixes, abort as for exit 2 instead."
         ],
         "radius-app-complete": [
           "Check exit 1: fix each problem and run the command again, up to 5 times.",
@@ -1132,7 +1131,7 @@ describe("P0-C built Radius extension artifact", () => {
       "Edit that copy: keep its names, its usernames, and any later-stage content, and change only what the source shows is wrong or missing."
     );
     expect(readPackagedGuidance("radius-app-complete", "SKILL.md")).toContain(
-      "**Keep a username that the model already sets.** An existing server cannot rename its admin login, so do not change it. Otherwise, use the username that the app's code fixes, or `myadmin` when the code does not fix one. If the username that the code fixes breaks the provider's rule, report the conflict to the user."
+      "**Keep a username that the model already sets.** An existing server cannot rename its admin login, so do not change it. Otherwise, use the username that the app's code fixes, or `myadmin` when the code does not fix one."
     );
     expect(wiringGuidance).toContain(
       "Put the username in a variable that the resource and each consumer read."

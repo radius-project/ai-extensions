@@ -1396,7 +1396,7 @@ describe("publishing deploy workflows to a working branch", () => {
     );
     await expect(
       verifyDeploymentWorkflowInputs("owner/app", "topic", "dev")
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ parameterSecrets: true });
     const path = ".github/workflows/run-rad-commands.yml";
     h.committed.topic[path] = h.committed.topic[path].replace(
       "app_file:",

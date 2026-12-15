@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { PROBE_POOL_CAPS } from "./aws-connection-probe.js";
-import { AWS_JOURNEY_PROFILES } from "./aws-journey-profile.js";
+import {
+  AWS_JOURNEY_PROFILES,
+  awsRunsFailedDeploy
+} from "./aws-journey-profile.js";
 import {
   AWS_APP_DELETE_TIMEOUT_MS,
   AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
   AWS_CONNECTION_CHECK_SERVICES,
+  AWS_FAILED_DEPLOY_TIMEOUTS_MS,
   AWS_HOOK_TIMEOUT_MS,
   AWS_IAM_PROBE_RUN_TIMEOUT_MS,
   AWS_NODE_GROUP_START_TIMEOUT_MS,
@@ -34,16 +38,45 @@ describe("AWS Cloud E2E time budget", () => {
     expect(awsStageTimeouts("s3-case")).toBe(AWS_S3_CASE_TIMEOUTS_MS);
   });
 
-  it("has the same stages with and without the recipe stage, and adds the blocked delete only for the S3 case", () => {
+  it("has the same stages with and without the recipe stage, and in the S3 case drops the failed deploy and adds the blocked delete", () => {
     const stages = Object.keys(AWS_STAGE_TIMEOUTS_MS);
-    expect(stages).toHaveLength(10);
+    expect(stages).toHaveLength(12);
     expect(Object.keys(AWS_RECIPE_STAGE_TIMEOUTS_MS)).toEqual(stages);
+    const failedDeploy = Object.keys(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
+    const withoutFailedDeploy = stages.filter(
+      (stage) => !failedDeploy.includes(stage)
+    );
     expect(Object.keys(AWS_S3_CASE_TIMEOUTS_MS)).toEqual([
-      ...stages.slice(0, stages.indexOf("deleteApplication")),
+      ...withoutFailedDeploy.slice(
+        0,
+        withoutFailedDeploy.indexOf("deleteApplication")
+      ),
       "deleteBlockedByBucket",
-      ...stages.slice(stages.indexOf("deleteApplication"))
+      ...withoutFailedDeploy.slice(
+        withoutFailedDeploy.indexOf("deleteApplication")
+      )
     ]);
   });
+
+  it.each(AWS_JOURNEY_PROFILES)(
+    "counts the failed-deploy stages in the %s limits only when it runs them, right after the second environment",
+    (profile) => {
+      const limits = awsStageTimeouts(profile);
+      const stages = Object.keys(limits);
+      const failedDeploy = Object.keys(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
+      if (!awsRunsFailedDeploy(profile)) {
+        expect(stages.filter((stage) => failedDeploy.includes(stage))).toEqual(
+          []
+        );
+        return;
+      }
+      const after = stages.indexOf("createSecondEnvironment") + 1;
+      expect(stages.slice(after, after + failedDeploy.length)).toEqual(
+        failedDeploy
+      );
+      expect(limits).toMatchObject(AWS_FAILED_DEPLOY_TIMEOUTS_MS);
+    }
+  );
 
   it.each(AWS_JOURNEY_PROFILES)(
     "sums the %s stages and the teardown into the suite, within the design's AWS share",

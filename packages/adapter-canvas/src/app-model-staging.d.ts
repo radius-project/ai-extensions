@@ -1,5 +1,5 @@
 declare module "*radius-app-bicep/scripts/app-model-staging.mjs" {
-  export function isPublishableExtraArtifact(name: string): boolean;
+  export function isAuthoredRecipe(name: string): boolean;
   export interface CommittedModelIdentity {
     definitionHash: string;
     originHash: string;

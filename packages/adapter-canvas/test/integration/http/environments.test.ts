@@ -952,6 +952,9 @@ describe("the async delete route through its background runner", () => {
           task = runEnvironmentDeletion(operation, {
             deleteRadiusEnvironment: workflow.run,
             runAz: unexpectedCleanup,
+            recordRadiusEnvironmentDeleted: unexpectedCleanup,
+            readRadiusEnvironmentDeleted: unexpectedCleanup,
+            readAwsEnvironmentPolicy: unexpectedCleanup,
             withCredentialProvenanceLock: unexpectedCleanup,
             deleteGitHubEnvironment: unexpectedCleanup,
             deleteStatePackage: unexpectedCleanup,
@@ -1097,6 +1100,15 @@ describe("the async delete route through its background runner", () => {
           },
           reportStatePackageDeletionFailure: async (failure) => {
             reportedPackageFailures.push(failure);
+          },
+          recordRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record");
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record read");
+          },
+          readAwsEnvironmentPolicy: async () => {
+            throw new Error("unexpected AWS policy read");
           },
           withCredentialProvenanceLock: (work) => work(),
           runAz: async (args) => {
@@ -1308,6 +1320,15 @@ describe("the async delete route through its background runner", () => {
           },
           deleteStatePackage: async () => "deleted",
           reportStatePackageDeletionFailure: async () => {},
+          recordRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record");
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record read");
+          },
+          readAwsEnvironmentPolicy: async () => {
+            throw new Error("unexpected AWS policy read");
+          },
           withCredentialProvenanceLock: (work) => work(),
           runAz: async (args) => {
             const credential = {
@@ -1579,6 +1600,17 @@ describe("the async delete route through its background runner", () => {
           removeAwsEnvironmentAccess: access.remove,
           deleteStatePackage: async () => "deleted",
           reportStatePackageDeletionFailure: async () => {},
+          recordRadiusEnvironmentDeleted: async () => {
+            awsCommands.push(["github", "record-deleted"]);
+            return "recorded";
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            awsCommands.push(["github", "read-deleted"]);
+            return "not_recorded";
+          },
+          readAwsEnvironmentPolicy: async () => {
+            throw new Error("unexpected AWS policy read");
+          },
           withCredentialProvenanceLock: async () => {
             throw new Error("unexpected credential lock");
           },
@@ -1645,6 +1677,11 @@ describe("the async delete route through its background runner", () => {
     );
     expect(order.indexOf("github delete-environment")).toBeLessThan(
       order.indexOf("iam delete-policy")
+    );
+    // Recorded before the first AWS change, for a deletion in another session.
+    expect(order.indexOf("github record-deleted")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("github record-deleted")).toBeLessThan(
+      order.indexOf("iam delete-role-policy")
     );
   });
 });
