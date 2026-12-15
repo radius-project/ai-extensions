@@ -134,20 +134,38 @@ export async function provisionDeployParamSecrets(
   const lockPath = `${environmentUrl}/variables/${DEPLOY_PARAM_LOCK_VARIABLE}`;
   const names = Object.keys(request.secretParams);
   const legacy = !request.parameterSecrets;
+  const missingParameter = (parameter: string) =>
+    `The deploy would fail for a missing required parameter (${parameter}), so it was not started.`;
   const wanted =
     legacy ?
       [
         {
-          parameter: names.join(", "),
+          label: names.join(", "),
           secret: LEGACY_DEPLOY_PARAMS_SECRET,
-          value: JSON.stringify(request.secretParams)
+          value: JSON.stringify(request.secretParams),
+          consequence: missingParameter(names.join(", "))
         }
       ]
-    : names.map((parameter) => ({
-        parameter,
-        secret: deployParamSecretName(parameter),
-        value: request.secretParams[parameter]
-      }));
+    : [
+        // Written first. Canvas versions from before parameter secrets check
+        // only whether RADIUS_DEPLOY_PARAMS exists, and would otherwise write
+        // new values into it that win over the stored ones in every later
+        // deploy. With `{}` they write nothing, and their deploy fails for the
+        // missing parameter instead.
+        {
+          label: `${LEGACY_DEPLOY_PARAMS_SECRET} marker`,
+          secret: LEGACY_DEPLOY_PARAMS_SECRET,
+          value: "{}",
+          consequence:
+            "Without it, a Radius version from before parameter secrets would replace this environment's stored values, so the deploy was not started."
+        },
+        ...names.map((parameter) => ({
+          label: parameter,
+          secret: deployParamSecretName(parameter),
+          value: request.secretParams[parameter],
+          consequence: missingParameter(parameter)
+        }))
+      ];
   const updateHint = `update the Radius deploy workflows on branch "${branch}" (commit the current templates, using a pull request if the branch is protected), then retry.`;
 
   // Leaves the lock set: GitHub may still store the value, and another deploy
@@ -158,6 +176,16 @@ export async function provisionDeployParamSecrets(
     `Creating ${secrets} on environment "${environment}" did not finish cleanly (${cause}), so it may still be stored. ` +
     `${DEPLOY_PARAM_LOCK_VARIABLE} stays set so no other deploy stores a different value. ` +
     `Wait a minute, delete the ${DEPLOY_PARAM_LOCK_VARIABLE} variable in the environment's settings, then retry.`;
+
+  // Every value is already stored. For workflows that read only
+  // RADIUS_DEPLOY_PARAMS, that secret can't be read or changed here.
+  const nothingToWrite = (): null => {
+    if (legacy)
+      log(
+        `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${names.join(", ")}), ${updateHint}`
+      );
+    return null;
+  };
 
   const call = async (args: string[]): Promise<DeployCommandResult> => {
     const result = await dependencies.runGh(args);
@@ -269,28 +297,22 @@ export async function provisionDeployParamSecrets(
     if (error instanceof Refusal) return error.message;
     throw error;
   }
-  if (initial.length === 0) {
-    if (legacy)
-      log(
-        `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${names.join(", ")}), ${updateHint}`
-      );
-    return null;
-  }
+  if (initial.length === 0) return nothingToWrite();
   // Created before the first attempt and released in `finally`, so a deploy
   // cancelled right after GitHub created the lock still removes it.
   const token = dependencies.id();
   // Set when a write's outcome is unknown. See `uncertain`.
   let keepLock = false;
   try {
-    if (!(await acquire(token))) return null;
+    if (!(await acquire(token))) return nothingToWrite();
     const pending = await missing();
-    if (pending.length === 0) return null;
+    if (pending.length === 0) return nothingToWrite();
     log(
       `Creating ${legacy ? LEGACY_DEPLOY_PARAMS_SECRET : "parameter secrets"} on "${environment}" (${pending
-        .map(({ parameter }) => parameter)
+        .map(({ label }) => label)
         .join(", ")})...`
     );
-    for (const { parameter, secret, value } of pending) {
+    for (const { secret, value, consequence } of pending) {
       // Checked again right before each write, so a deploy that lost the lock
       // or raced another one never replaces a stored value.
       if ((await lockHolder()) !== token)
@@ -321,7 +343,7 @@ export async function provisionDeployParamSecrets(
       if (written.code !== 0)
         return (
           `Could not create ${secret} on environment "${environment}": ${reason(written)}. ` +
-          `The deploy would fail for a missing required parameter (${parameter}), so it was not started.` +
+          consequence +
           accountHint(dependencies)
         );
     }

@@ -892,7 +892,7 @@ describe("immutable delete bundle", () => {
       required: false,
       default: ""
     });
-    expect(guard.env).toEqual({
+    expect(guard.env).toMatchObject({
       AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
       AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
       EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
@@ -931,7 +931,7 @@ describe("immutable delete bundle", () => {
       required: false,
       default: ""
     });
-    expect(guard.env).toEqual({
+    expect(guard.env).toMatchObject({
       AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
       AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
       EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"

@@ -497,6 +497,7 @@ jobs:
         continue-on-error: true
         env:
           RADIUS_SECRETS: ${{ toJSON(secrets) }}
+          UNREADABLE: "Could not read the RADIUS_PARAM_* secrets."
         run: |
           set -euo pipefail
           file="${RUNNER_TEMP}/radius-param-secrets.json"
@@ -505,7 +506,7 @@ jobs:
               with_entries(.key |= ascii_upcase
                 | select(.key | test("^RADIUS_PARAM_[A-Z0-9_]+$"))
                 | select(.value | type == "string"))' >"$file" 2>/dev/null; then
-            echo "::error::Could not read the RADIUS_PARAM_* secrets." >&2
+            echo "::error::$UNREADABLE" >&2
             exit 1
           fi
           echo "file=${file}" >>"$GITHUB_OUTPUT"

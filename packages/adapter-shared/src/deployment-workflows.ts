@@ -264,15 +264,13 @@ export function createDeploymentWorkflows(
     if (!values.some(Boolean)) return { parameterSecrets: false };
     let runs: string | undefined;
     if (provider === "aws") runs = DEPLOY_AWS_FILE;
-    else if (provider === "azure")
-      runs =
-        (
-          (await ports
-            .environmentProvider(repo, environment)
-            .catch(() => undefined)) === "aws"
-        ) ?
-          DEPLOY_AWS_FILE
-        : DEPLOY_AZURE_FILE;
+    else if (provider === "azure") {
+      const environmentProvider = await ports
+        .environmentProvider(repo, environment)
+        .catch(() => null);
+      if (environmentProvider === "aws") runs = DEPLOY_AWS_FILE;
+      else if (environmentProvider === "azure") runs = DEPLOY_AZURE_FILE;
+    }
     return { parameterSecrets: runs ? reads.get(runs) === true : false };
   }
   async function ensureOnBranch(

@@ -66,9 +66,20 @@ describe("deploy parameter secret names", () => {
   });
 });
 
+// An environment a deploy with parameter secrets has provisioned before: it
+// has the RADIUS_DEPLOY_PARAMS marker.
+function markedEnvironment(
+  options: Parameters<typeof createGitHubEnvironmentFake>[0] = {}
+) {
+  return createGitHubEnvironmentFake({
+    ...options,
+    secrets: { RADIUS_DEPLOY_PARAMS: "{}", ...options.secrets }
+  });
+}
+
 describe("provisioning deploy parameter secrets", () => {
   it("does nothing when every parameter is stored", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       secrets: { RADIUS_PARAM_DBPASSWORD: "kept" }
     });
     const { provision } = setup(github);
@@ -82,7 +93,7 @@ describe("provisioning deploy parameter secrets", () => {
     const stored = Object.fromEntries(
       Array.from({ length: 60 }, (_, index) => [`A${index}`, "x"])
     );
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       secrets: { ...stored, RADIUS_PARAM_DBPASSWORD: "kept" }
     });
     const { provision } = setup(github);
@@ -92,7 +103,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("lets only one of two concurrent deploys create a parameter", async () => {
-    const github = createGitHubEnvironmentFake();
+    const github = markedEnvironment();
     const first = setup(github, { id: "token-a" });
     const second = setup(github, { id: "token-b" });
 
@@ -114,7 +125,7 @@ describe("provisioning deploy parameter secrets", () => {
     // The other deploy held the lock for a different parameter and released it
     // between our create attempt and our read of the holder.
     let released = false;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       variables: { [LOCK]: "token-other" },
       intercept: (args) => {
         if (!released && args[2] === "POST") {
@@ -137,7 +148,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("stops when the lock keeps disappearing before it can be read", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) =>
         args[2] === "POST" ?
           {
@@ -156,7 +167,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("stores nothing when another deploy finished just before this one took the lock", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) => {
         if (args[2] === "POST")
           github.secrets.set("RADIUS_PARAM_DBPASSWORD", "from-other");
@@ -174,7 +185,7 @@ describe("provisioning deploy parameter secrets", () => {
   it("never takes over a lock left by a deploy that stopped", async () => {
     // GitHub can't delete a variable only if it still has a given value, so
     // two deploys taking over the same lock could both write.
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       variables: { [LOCK]: "token-dead" }
     });
     const { provision, sleeps } = setup(github);
@@ -197,7 +208,7 @@ describe("provisioning deploy parameter secrets", () => {
     "removes the lock when the deploy is cancelled %s",
     async (_label, timedOut) => {
       let cancelled = false;
-      const github = createGitHubEnvironmentFake({
+      const github = markedEnvironment({
         intercept: async (args) => {
           if (args[2] !== "POST" || cancelled) return undefined;
           cancelled = true;
@@ -223,7 +234,7 @@ describe("provisioning deploy parameter secrets", () => {
 
   it("holds the lock when a timed-out create landed", async () => {
     let timedOut = false;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: async (args) => {
         if (timedOut || args[2] !== "POST") return undefined;
         timedOut = true;
@@ -239,7 +250,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("stops when the lock can't be created", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) =>
         args[2] === "POST" ?
           { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" }
@@ -254,7 +265,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("says how to make room when the environment has no free variable", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       variables: Object.fromEntries(
         Array.from({ length: 100 }, (_, index) => [`V${index}`, "x"])
       )
@@ -268,7 +279,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("stops when the lock can't be read", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       variables: { [LOCK]: "token-other" },
       intercept: (args) =>
         args[0] === "api" && args[1].endsWith(`/variables/${LOCK}`) ?
@@ -284,7 +295,7 @@ describe("provisioning deploy parameter secrets", () => {
 
   it("never writes after another deploy took the lock over", async () => {
     let holderReads = 0;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) => {
         // The read right before the write finds another holder.
         if (args[0] === "api" && args[1].endsWith(`/variables/${LOCK}`))
@@ -304,7 +315,7 @@ describe("provisioning deploy parameter secrets", () => {
 
   it("skips a parameter another deploy stored while this one held the lock", async () => {
     let stored = false;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) => {
         if (
           !stored &&
@@ -328,7 +339,7 @@ describe("provisioning deploy parameter secrets", () => {
 
   it("regenerates on the next deploy when a write failed before storing", async () => {
     let fail = true;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) =>
         fail && args[0] === "secret" ?
           {
@@ -384,7 +395,7 @@ describe("provisioning deploy parameter secrets", () => {
   ])(
     "keeps the lock after %s, so a late write can't replace another deploy's value",
     async (_label, result, cause) => {
-      const github = createGitHubEnvironmentFake({
+      const github = markedEnvironment({
         intercept: (args) => (args[0] === "secret" ? result : undefined)
       });
       const first = setup(github, { id: "token-a" });
@@ -405,7 +416,7 @@ describe("provisioning deploy parameter secrets", () => {
   );
 
   it("keeps the lock when the write call itself throws", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) => {
         if (args[0] === "secret") throw new Error("spawn failed");
         return undefined;
@@ -420,7 +431,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("keeps the lock when an accepted write isn't listed yet", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) =>
         args[0] === "secret" ? { code: 0, stdout: "", stderr: "" } : undefined
     });
@@ -434,7 +445,7 @@ describe("provisioning deploy parameter secrets", () => {
 
   it("releases the lock when the deploy is cancelled while holding it", async () => {
     let cancelled = false;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) => {
         if (args[0] === "secret") cancelled = true;
         return undefined;
@@ -453,7 +464,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("warns when the lock can't be released", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) =>
         args[2] === "DELETE" ?
           { code: 1, stdout: "", stderr: "gh: Forbidden (HTTP 403)" }
@@ -468,7 +479,7 @@ describe("provisioning deploy parameter secrets", () => {
   });
 
   it("warns when releasing the lock fails unexpectedly", async () => {
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) => {
         if (args[2] === "DELETE") throw "connection reset";
         return undefined;
@@ -484,7 +495,7 @@ describe("provisioning deploy parameter secrets", () => {
 
   it("warns when the lock can't be read for release", async () => {
     let reads = 0;
-    const github = createGitHubEnvironmentFake({
+    const github = markedEnvironment({
       intercept: (args) =>
         (
           args[0] === "api" &&
@@ -500,6 +511,68 @@ describe("provisioning deploy parameter secrets", () => {
     expect(logs).toContain(
       '⚠ Could not remove RADIUS_PARAM_LOCK on "dev": Could not read RADIUS_PARAM_LOCK on environment "dev": gh: Server Error (HTTP 500). Retry the deploy.'
     );
+  });
+});
+
+describe("the RADIUS_DEPLOY_PARAMS marker for Canvas versions from before parameter secrets", () => {
+  it("is written as {} before any parameter secret on a new environment", async () => {
+    const github = createGitHubEnvironmentFake();
+    const { provision, logs } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBeNull();
+    expect(secretWrites(github)).toEqual([
+      "RADIUS_DEPLOY_PARAMS",
+      "RADIUS_PARAM_DBPASSWORD"
+    ]);
+    expect(github.secrets.get("RADIUS_DEPLOY_PARAMS")).toBe("{}");
+    expect(logs).toContain(
+      'Creating parameter secrets on "dev" (RADIUS_DEPLOY_PARAMS marker, dbPassword)...'
+    );
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("is added to an environment that has every parameter secret but no marker", async () => {
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_DBPASSWORD: "kept" }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "new" })).toBeNull();
+    expect(secretWrites(github)).toEqual(["RADIUS_DEPLOY_PARAMS"]);
+    expect(github.secrets.get("RADIUS_PARAM_DBPASSWORD")).toBe("kept");
+  });
+
+  it("never replaces an existing RADIUS_DEPLOY_PARAMS", async () => {
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_DEPLOY_PARAMS: '{"dbPassword":"from-main"}' }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "new" })).toBeNull();
+    expect(secretWrites(github)).toEqual(["RADIUS_PARAM_DBPASSWORD"]);
+    expect(github.secrets.get("RADIUS_DEPLOY_PARAMS")).toBe(
+      '{"dbPassword":"from-main"}'
+    );
+  });
+
+  it("stops before any parameter secret when the marker can't be written", async () => {
+    const github = createGitHubEnvironmentFake({
+      intercept: (args) =>
+        args[2] === "RADIUS_DEPLOY_PARAMS" ?
+          {
+            code: 1,
+            stdout: "",
+            stderr: "HTTP 403: Forbidden (https://api.github.com/x)"
+          }
+        : undefined
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" })).toBe(
+      'Could not create RADIUS_DEPLOY_PARAMS on environment "dev": HTTP 403: Forbidden (https://api.github.com/x). Without it, a Radius version from before parameter secrets would replace this environment\'s stored values, so the deploy was not started.'
+    );
+    expect(github.secrets.size).toBe(0);
+    expect(github.variables.size).toBe(0);
   });
 });
 
@@ -665,7 +738,10 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     expect(github.variables.size).toBe(0);
   });
 
-  it("waits for a current deploy's lock, then refuses instead of writing", async () => {
+  it("waits for a current deploy's lock, then writes nothing over its values", async () => {
+    // The current deploy writes the RADIUS_DEPLOY_PARAMS marker, so this one
+    // leaves both formats alone. Its old workflow then stops for the missing
+    // parameter instead of deploying with a new value.
     const github = createGitHubEnvironmentFake();
     const current = setup(github, { id: "token-current" });
     const old = legacy(github);
@@ -676,11 +752,17 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     ]);
 
     expect(fromCurrent).toBeNull();
-    expect(fromOld).toContain(
-      "can't read the secrets this environment stores for dbPassword"
-    );
+    expect(fromOld).toBeNull();
     expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_DEPLOY_PARAMS: "{}",
       RADIUS_PARAM_DBPASSWORD: "from-current"
     });
+    expect(
+      old.logs.some((line) =>
+        line.startsWith(
+          '⚠ The deploy workflows on branch "topic" read secure parameters only from RADIUS_DEPLOY_PARAMS'
+        )
+      )
+    ).toBe(true);
   });
 });

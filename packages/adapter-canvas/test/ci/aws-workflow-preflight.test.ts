@@ -527,8 +527,15 @@ describe.skipIf(process.platform === "win32").each([
     const workflow = parse(
       await readFile(path.join(extension, file), "utf8")
     ) as { jobs: Record<string, Job> };
-    const script = workflow.jobs[job].steps[0].run;
+    const step = workflow.jobs[job].steps[0];
+    const script = step.run;
     if (!script) throw new Error(`${file} has no provider check`);
+    // The messages are literal env values, so GitHub fills them as is.
+    const messages = Object.fromEntries(
+      Object.entries(step.env ?? {}).filter(
+        ([, value]) => !value.includes("${{")
+      )
+    );
     const root = await mkdtemp(path.join(tmpdir(), "radius-provider-check-"));
     try {
       await writeFile(path.join(root, "output"), "");
@@ -538,6 +545,7 @@ describe.skipIf(process.platform === "win32").each([
           PATH: process.env.PATH,
           EXPECTED_PROVIDER: "aws",
           GITHUB_OUTPUT: "output",
+          ...messages,
           ...vars
         },
         encoding: "utf8",
@@ -561,5 +569,16 @@ describe.skipIf(process.platform === "win32").each([
     const result = await check({ AZURE_CLIENT_ID: "", AWS_ROLE_ARN: "" });
     expect(result.status).toBe(1);
     expect(result.stdout.trim()).toBe(MISSING_AWS_ROLE_ARN);
+  });
+
+  it("keeps the messages out of the script GitHub prints in the log", async () => {
+    // Canvas quotes error-like log lines, so a message printed with the
+    // script would read as a second error.
+    const workflow = parse(
+      await readFile(path.join(extension, file), "utf8")
+    ) as { jobs: Record<string, Job> };
+    const script = workflow.jobs[job].steps[0].run ?? "";
+    for (const message of [MOVE_AZURE_CLIENT_ID, MISSING_AWS_ROLE_ARN])
+      expect(script).not.toContain(message.replace(/^::error::/, ""));
   });
 });

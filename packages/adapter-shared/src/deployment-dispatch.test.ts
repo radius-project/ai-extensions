@@ -1510,7 +1510,7 @@ describe("deploy dispatch rad commands and secrets", () => {
   it("never replaces a stored parameter secret", async () => {
     const { input } = request();
     const github = createGitHubEnvironmentFake({
-      secrets: { RADIUS_PARAM_DBPASSWORD: "kept" }
+      secrets: { RADIUS_DEPLOY_PARAMS: "{}", RADIUS_PARAM_DBPASSWORD: "kept" }
     });
     const service = createDeployDispatchService(
       dependencies({
@@ -1655,6 +1655,7 @@ describe("deploy dispatch rad commands and secrets", () => {
       "acme/widgets"
     ]);
     expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_DEPLOY_PARAMS: "{}",
       RADIUS_PARAM_DBPASSWORD: "generated"
     });
   });
@@ -1749,6 +1750,7 @@ describe("deploy dispatch rad commands and secrets", () => {
   it("refuses to start a run whose secret write failed", async () => {
     const { input, state, logs } = request();
     const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_DEPLOY_PARAMS: "{}" },
       intercept: (args) =>
         args[0] === "secret" ?
           {
@@ -1834,6 +1836,7 @@ describe("deploy dispatch rad commands and secrets", () => {
   it("refuses when the accepted secret is still not present", async () => {
     const { input, state } = request();
     const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_DEPLOY_PARAMS: "{}" },
       intercept: (args) => (args[0] === "secret" ? OK : undefined)
     });
     const service = createDeployDispatchService(

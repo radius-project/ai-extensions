@@ -314,6 +314,7 @@ describe("deployment workflow production bindings", () => {
   it.each<[WorkflowEnvironmentProvider | Error, boolean]>([
     ["aws", true],
     ["azure", false],
+    ["", false],
     [new Error("HTTP 502"), false]
   ])(
     "uses the workflow of the environment's provider (%s) when an Azure deploy's workflows disagree",
@@ -337,6 +338,31 @@ describe("deployment workflow production bindings", () => {
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
       ).resolves.toEqual({ parameterSecrets: expected });
+    }
+  );
+
+  it.each<WorkflowEnvironmentProvider | Error>([new Error("HTTP 502"), ""])(
+    "uses RADIUS_DEPLOY_PARAMS when only the Azure workflow reads parameter secrets and the provider is %s",
+    async (environmentProvider) => {
+      const h = fixture(true);
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const key = `topic:.github/workflows/${DEPLOY_AWS_FILE}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.deleteIn(["jobs", "run", "steps", 2]);
+      h.files.set(key, document.toString());
+      if (environmentProvider instanceof Error)
+        h.ports.environmentProvider.mockRejectedValue(environmentProvider);
+      else h.ports.environmentProvider.mockResolvedValue(environmentProvider);
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toEqual({ parameterSecrets: false });
     }
   );
 

@@ -180,6 +180,9 @@ runs:
         # the script) so values with quotes/newlines can't break the shell.
         RADIUS_DEPLOY_PARAMS: ${{ inputs.deploy-params }}
         RADIUS_PARAM_SECRETS_FILE: ${{ inputs.param-secrets-file }}
+        # GitHub prints this script in the run log, so these messages live here.
+        PARAM_SECRETS_NOT_COLLECTED: 'The RADIUS_PARAM_* secrets were not collected. See the "Collect application parameter secrets" step.'
+        PARAM_SECRETS_MALFORMED: "The collected RADIUS_PARAM_* secrets are not a JSON object of strings; ignoring them."
         REFRESH_AZURE_OIDC_TOKEN: ${{ inputs.azure-oidc-token-refresh }}
         RADIUS_AWS_ROLE_ARN: ${{ inputs.aws-role-arn }}
         RADIUS_AWS_EKS_CLUSTER_NAME: ${{ inputs.aws-eks-cluster-name }}
@@ -350,13 +353,13 @@ runs:
         PARAM_SECRETS_JSON=""
         PARAM_SECRETS_COLLECTED=false
         if [ -z "$RADIUS_PARAM_SECRETS_FILE" ]; then
-          echo "::warning::The RADIUS_PARAM_* secrets were not collected. See the \"Collect application parameter secrets\" step."
+          echo "::warning::$PARAM_SECRETS_NOT_COLLECTED"
         elif [ -f "$RADIUS_PARAM_SECRETS_FILE" ]; then
           if jq -e 'type == "object" and all(.[]; type == "string")' "$RADIUS_PARAM_SECRETS_FILE" >/dev/null 2>&1; then
             PARAM_SECRETS_JSON="$(cat "$RADIUS_PARAM_SECRETS_FILE")"
             PARAM_SECRETS_COLLECTED=true
           else
-            echo "::error::The collected RADIUS_PARAM_* secrets are not a JSON object of strings; ignoring them." >&2
+            echo "::error::$PARAM_SECRETS_MALFORMED" >&2
           fi
           rm -f "$RADIUS_PARAM_SECRETS_FILE"
         fi

@@ -115,8 +115,14 @@ describe("reading the whole secrets context", () => {
       // A secrets context too large to start the step must not block deploys
       // that don't use parameter secrets.
       expect(collect["continue-on-error"]).toBe(true);
-      expect(collect.env).toEqual({ RADIUS_SECRETS: "${{ toJSON(secrets) }}" });
+      expect(collect.env).toEqual({
+        RADIUS_SECRETS: "${{ toJSON(secrets) }}",
+        UNREADABLE: "Could not read the RADIUS_PARAM_* secrets."
+      });
       expect(collect.run).not.toMatch(/\b(rad|bicep|node|npx|curl|gh)\b/);
+      // GitHub prints the script in the log, where Canvas quotes error-like
+      // lines, so the message lives in env.
+      expect(collect.run).not.toContain("Could not read");
       // The file it writes is consumed, and deleted, by the very next step.
       const next = steps[steps.indexOf(collect) + 1];
       expect(next.name).toBe("Run rad commands");
@@ -211,10 +217,16 @@ function runCommandStep(
     ...inputs
   };
   const env = Object.fromEntries(
-    Object.entries(step?.env ?? {}).map(([name, value]) => [
-      name,
-      all[/inputs\.([\w-]+)/.exec(value)?.[1] ?? ""] ?? ""
-    ])
+    Object.entries(step?.env ?? {}).map(([name, value]) => {
+      const input = /inputs\.([\w-]+)/.exec(value)?.[1];
+      // A value without an expression is a literal GitHub passes as is.
+      return [
+        name,
+        input ? (all[input] ?? "")
+        : value.includes("${{") ? ""
+        : value
+      ];
+    })
   );
   const output = path.join(root, "radius-output");
   const result = runBash(
@@ -297,6 +309,19 @@ describe("run-rad-commands with parameter secrets", () => {
     }
   );
 
+  it("uses the parameter secrets beside the {} RADIUS_DEPLOY_PARAMS marker", () => {
+    const secretsFile = path.join(temporaryDirectory(), "secrets.json");
+    writeFileSync(secretsFile, '{"RADIUS_PARAM_PASSWORD":"stored-pw"}');
+    const { result, args } = runCommandStep(
+      ACTION_DIRECTORY,
+      { "deploy-params": "{}", "param-secrets-file": secretsFile },
+      { password: { type: "securestring" } }
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(args).toContain("password=stored-pw");
+  });
+
   it("still deploys when the secrets weren't collected but none is needed", () => {
     const { result, args } = deploy("", false, {
       postgresPassword: { type: "securestring" }
@@ -351,16 +376,19 @@ describe("run-rad-commands from before parameter secrets", () => {
     expect(args).toContain("password=legacy-pw");
   });
 
-  it("passes no password when only RADIUS_PARAM_* is stored", () => {
-    const secretsFile = path.join(temporaryDirectory(), "secrets.json");
-    writeFileSync(secretsFile, '{"RADIUS_PARAM_PASSWORD":"new-pw"}');
-    const { result, args } = runCommandStep(
-      historicalAction(),
-      { "deploy-params": "", "param-secrets-file": secretsFile },
-      { password: { type: "securestring" } }
-    );
+  it.each(["", "{}"])(
+    "passes no password when RADIUS_DEPLOY_PARAMS is %j and the value is in RADIUS_PARAM_*",
+    (deployParams) => {
+      const secretsFile = path.join(temporaryDirectory(), "secrets.json");
+      writeFileSync(secretsFile, '{"RADIUS_PARAM_PASSWORD":"new-pw"}');
+      const { result, args } = runCommandStep(
+        historicalAction(),
+        { "deploy-params": deployParams, "param-secrets-file": secretsFile },
+        { password: { type: "securestring" } }
+      );
 
-    expect(result.status, result.stderr).toBe(0);
-    expect(args.some((arg) => arg.startsWith("password="))).toBe(false);
-  });
+      expect(result.status, result.stderr).toBe(0);
+      expect(args.some((arg) => arg.startsWith("password="))).toBe(false);
+    }
+  );
 });
