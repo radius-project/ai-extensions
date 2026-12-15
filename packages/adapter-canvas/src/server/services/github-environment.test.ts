@@ -12,6 +12,7 @@ import {
   ensureGitHubEnvironment,
   GitHubEnvironmentEnsureCancelled,
   GitHubEnvironmentEnsureError,
+  githubEnvironmentStaysListed,
   readEnsuredGitHubEnvironment,
   selectedEnvironmentReader,
   type GitHubEnvironmentCommandResult,
@@ -1263,6 +1264,41 @@ describe("deleteGitHubEnvironmentIdempotent", () => {
       detail: "Deleting the GitHub environment failed."
     });
     expect(invalidated).toEqual([]);
+  });
+});
+
+describe("githubEnvironmentStaysListed", () => {
+  function lister(...answers: Array<string | null>) {
+    const runGh = vi.fn(async () => {
+      const answer = answers.shift();
+      return answer === null || answer === undefined ?
+          { code: 1, stdout: "", stderr: "" }
+        : { code: 0, stdout: answer };
+    });
+    const sleep = vi.fn(async () => {});
+    return { runGh, sleep };
+  }
+
+  it("answers true only when every read, after each wait, names it", async () => {
+    const ports = lister("prod\nDev", "dev", "dev", "dev");
+    await expect(
+      githubEnvironmentStaysListed("octo/app", "dev", ports)
+    ).resolves.toBe(true);
+    expect(ports.sleep.mock.calls).toEqual([[500], [1000], [2000]]);
+  });
+
+  it("answers false at the first read that leaves it out", async () => {
+    const ports = lister("dev", "prod", "dev");
+    await expect(
+      githubEnvironmentStaysListed("octo/app", "dev", ports)
+    ).resolves.toBe(false);
+    expect(ports.runGh).toHaveBeenCalledTimes(2);
+  });
+
+  it("throws when a read fails, even after one named it", async () => {
+    await expect(
+      githubEnvironmentStaysListed("octo/app", "dev", lister("dev", null))
+    ).rejects.toThrow("GitHub didn't return the environment list of octo/app.");
   });
 });
 
