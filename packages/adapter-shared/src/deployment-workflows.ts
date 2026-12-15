@@ -88,6 +88,22 @@ export function createDeploymentWorkflows(
 ) {
   const generate = createDeploymentTemplates(ports);
   const files = deployWorkflowFiles(includeAws);
+  const routesTo = (jobs: Record<string, unknown>[], file: string) =>
+    jobs.filter((job) => job.uses === `./.github/workflows/${file}`);
+  // A dispatcher committed before AWS has no AWS job. It still deploys Azure,
+  // so a branch that declined the update keeps working until an environment
+  // saved as AWS needs that job.
+  const awsFileUnneeded = async (
+    dispatcherJobs: Record<string, unknown>[],
+    repo: string,
+    environment: string
+  ) =>
+    !routesTo(dispatcherJobs, DEPLOY_AWS_FILE).length &&
+    (await ports.environmentProvider(repo, environment)) !== "aws";
+  const jobsOf = (workflow: Record<string, unknown>) =>
+    Object.values(workflowRecord(workflow.jobs)).map((value) =>
+      workflowRecord(value)
+    );
   async function verifyAppFileInput(
     repo: string,
     branch: string,
@@ -162,20 +178,12 @@ export function createDeploymentWorkflows(
       throw new Error(
         "The dispatcher must accept the string expected_provider input to deploy to AWS. Update the Radius workflows."
       );
-    const jobs = Object.values(workflowRecord(dispatcher.jobs)).map((value) =>
-      workflowRecord(value)
-    );
+    const jobs = jobsOf(dispatcher);
     for (const file of files.slice(1)) {
-      const routes = jobs.filter(
-        (job) => job.uses === `./.github/workflows/${file}`
-      );
-      // A dispatcher committed before AWS has no AWS job. It still deploys
-      // Azure, so a branch that declined the update keeps working until an
-      // environment saved as AWS needs that job.
+      const routes = routesTo(jobs, file);
       if (
-        !routes.length &&
         file === DEPLOY_AWS_FILE &&
-        (await ports.environmentProvider(repo, environment)) !== "aws"
+        (await awsFileUnneeded(jobs, repo, environment))
       )
         continue;
       if (
@@ -309,7 +317,29 @@ export function createDeploymentWorkflows(
         }
       })
     );
-    const missing = files.filter((_, index) => !presence[index]);
+    let missing = files.filter((_, index) => !presence[index]);
+    // GitHub validates every workflow the dispatcher calls, so the AWS file is
+    // needed when the dispatcher is published here or already calls it. When
+    // unsure, publish it: a refused write only warns.
+    if (
+      missing.includes(DEPLOY_AWS_FILE) &&
+      !missing.includes(DEPLOY_DISPATCHER_FILE)
+    ) {
+      const unneeded = await ports
+        .readFile(repo, `.github/workflows/${DEPLOY_DISPATCHER_FILE}`, branch)
+        .then(
+          (source) =>
+            !!source?.trim() &&
+            awsFileUnneeded(
+              jobsOf(workflowRecord(parse(source))),
+              repo,
+              environment
+            )
+        )
+        .catch(() => false);
+      if (unneeded)
+        missing = missing.filter((file) => file !== DEPLOY_AWS_FILE);
+    }
     if (missing.length === 0) return;
     log(
       `Publishing deploy workflow(s) to branch "${branch}": ${missing.join(", ")}`
