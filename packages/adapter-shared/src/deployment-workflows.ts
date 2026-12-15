@@ -1,5 +1,6 @@
 import {
   DEPLOY_AWS_FILE,
+  DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
   deployWorkflowFiles,
   requireCurrentAwsWorkflows,
@@ -50,6 +51,34 @@ const TEARDOWN_CONDITIONS = new Set([
   "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
 ]);
 
+// What the branch's deploy workflows can read. Workflows from before
+// per-parameter secrets read secure parameters only from RADIUS_DEPLOY_PARAMS.
+export interface DeployWorkflowContract {
+  parameterSecrets: boolean;
+}
+
+const PARAM_SECRETS_FILE = "${{ steps.param-secrets.outputs.file }}";
+// Conditions GitHub applies to a step without `if`.
+const IMPLICIT_CONDITIONS = new Set(["success()", "${{ success() }}"]);
+
+// True when the run-rad-commands step at `index` gets its secure parameters
+// from the collect step, which must run unconditionally in the same job before
+// it. The caller has already checked that the runner has a `with` block.
+function readsParameterSecrets(steps: readonly unknown[], index: number) {
+  const runner = workflowRecord(steps[index]);
+  if (workflowRecord(runner.with)["param-secrets-file"] !== PARAM_SECRETS_FILE)
+    return false;
+  return steps.slice(0, index).some((value) => {
+    const step = workflowRecord(value);
+    return (
+      step.id === "param-secrets" &&
+      step.uses === undefined &&
+      (step.if === undefined || IMPLICIT_CONDITIONS.has(String(step.if))) &&
+      workflowRecord(step.env ?? {}).RADIUS_SECRETS === "${{ toJSON(secrets) }}"
+    );
+  });
+}
+
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
@@ -62,8 +91,11 @@ export function createDeploymentWorkflows(
   async function verifyAppFileInput(
     repo: string,
     branch: string,
-    environment: string
-  ): Promise<void> {
+    environment: string,
+    provider = ""
+  ): Promise<DeployWorkflowContract> {
+    // Per provider workflow file: whether it reads RADIUS_PARAM_* secrets.
+    const reads = new Map<string, boolean>();
     const readWorkflow = async (file: string) => {
       const source = await ports.readFile(
         repo,
@@ -114,6 +146,22 @@ export function createDeploymentWorkflows(
         "string"
     )
       throw new Error(correlationError);
+    // An AWS deploy sends expected_provider, and GitHub rejects an input the
+    // dispatcher doesn't declare. Azure deploys don't send it, so a dispatcher
+    // from before the input still deploys Azure.
+    const providerInput = dispatchInputs.expected_provider;
+    if (
+      provider === "aws" &&
+      !(
+        typeof providerInput === "object" &&
+        providerInput !== null &&
+        "type" in providerInput &&
+        providerInput.type === "string"
+      )
+    )
+      throw new Error(
+        "The dispatcher must accept the string expected_provider input to deploy to AWS. Update the Radius workflows."
+      );
     const jobs = Object.values(workflowRecord(dispatcher.jobs)).map((value) =>
       workflowRecord(value)
     );
@@ -153,6 +201,7 @@ export function createDeploymentWorkflows(
         (value) => workflowRecord(value)
       );
       let consumes = false;
+      reads.set(file, true);
       for (const job of providerJobs) {
         if (job.env && "APP_FILE" in workflowRecord(job.env))
           throw new Error(`${file} overrides APP_FILE at job scope.`);
@@ -175,7 +224,7 @@ export function createDeploymentWorkflows(
           throw new Error(
             `${file} must validate declared identity immediately after checkout and before cloud work.`
           );
-        for (const value of job.steps) {
+        for (const [index, value] of job.steps.entries()) {
           const step = workflowRecord(value);
           if (
             typeof step.uses === "string" &&
@@ -198,12 +247,39 @@ export function createDeploymentWorkflows(
                 `${file} must pass APP_FILE to the command runner.`
               );
             consumes = true;
+            if (!readsParameterSecrets(job.steps, index))
+              reads.set(file, false);
           }
         }
       }
       if (!consumes)
         throw new Error(`${file} has no model-aware command runner.`);
     }
+    // Every workflow that may run must read the secrets, unless the job that
+    // runs is known. An AWS deploy binds the dispatcher to AWS. Otherwise the
+    // dispatcher picks the environment's provider, read only when the answer
+    // matters.
+    const values = [...reads.values()];
+    if (values.every(Boolean)) return { parameterSecrets: true };
+    if (!values.some(Boolean) || provider === "")
+      return { parameterSecrets: false };
+    if (provider === "aws")
+      return { parameterSecrets: reads.get(DEPLOY_AWS_FILE) === true };
+    const environmentProvider = await ports
+      .environmentProvider(repo, environment)
+      .catch(() => null);
+    if (environmentProvider === "aws" || environmentProvider === "azure")
+      return {
+        parameterSecrets:
+          reads.get(
+            environmentProvider === "aws" ? DEPLOY_AWS_FILE : DEPLOY_AZURE_FILE
+          ) === true
+      };
+    // Guessing could store the values in a format that stays after the
+    // read recovers.
+    throw new Error(
+      `Could not tell which provider "${environment}" deploys with, and the Azure and AWS deploy workflows on "${branch}" read secure parameters differently. Retry the deploy, or commit the current Radius deploy workflows on "${branch}".`
+    );
   }
   async function ensureOnBranch(
     repo: string,
