@@ -240,6 +240,7 @@ import { createPlannedGraphRecoveryService } from "./server/services/deploy-plan
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
 import {
   deleteGitHubEnvironmentIdempotent as deleteGitHubEnvironmentPrimitive,
+  githubEnvironmentStaysListed,
   selectedEnvironmentReader
 } from "./server/services/github-environment.js";
 
@@ -1576,6 +1577,12 @@ function productionEnvironmentDeletionPorts(
       readAwsEnvironmentPolicy(input, { runAws: runAwsCli }),
     deleteGitHubEnvironment: (input) =>
       deleteGitHubEnvironmentIdempotent(input.repo, input.environment),
+    readGitHubEnvironmentExists: ({ repo, environment }) =>
+      githubEnvironmentStaysListed(repo, environment, {
+        runGh: (args) => runGhForDeploy(args),
+        sleep: (milliseconds) =>
+          new Promise((resolve) => setTimeout(resolve, milliseconds))
+      }),
     deleteStatePackage: createStatePackageDeletion({
       stateRegistryForEnvironment,
       getCredentials: getGhPackageCredentials,

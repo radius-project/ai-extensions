@@ -141,6 +141,13 @@ const SOURCE_CONCRETE_MAP: Record<
     displayType: "Azure Storage Account",
     provider: "azure"
   },
+  // Azure recipes (ghcr.io/radius-project/azure-aks-recipes/<name>) → ARM types.
+  // The PostgreSQL recipe wraps the AVM flexible-server module above.
+  "azure-aks-recipes/postgresqldatabases": {
+    type: "Microsoft.DBforPostgreSQL/flexibleServers",
+    displayType: "Azure Database for PostgreSQL",
+    provider: "azure"
+  },
   // AWS recipes (ghcr.io/radius-project/aws-eks-recipes/<name>) → AWS types.
   "aws-eks-recipes/mysqldatabases": {
     type: "AWS.RDS/DBInstance",
@@ -263,6 +270,7 @@ const PROVIDER_SOURCE_OVERRIDE: Record<
 //   mcr.microsoft.com/bicep/avm/res/cache/redis-enterprise:0.5.1 -> avm/res/cache/redis-enterprise
 //   ghcr.io/radius-project/kube-recipes/containers:latest        -> kube-recipes/containers
 //   ghcr.io/radius-project/aws-eks-recipes/mysqldatabases:latest -> aws-eks-recipes/mysqldatabases
+//   ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest -> azure-aks-recipes/postgresqldatabases
 export function normalizeRecipeSource(source: string): string {
   if (!source) return "";
   let s = source.trim();
@@ -279,6 +287,8 @@ export function normalizeRecipeSource(source: string): string {
   if (kubeIdx !== -1) return s.slice(kubeIdx);
   const awsIdx = s.indexOf("aws-eks-recipes/");
   if (awsIdx !== -1) return s.slice(awsIdx);
+  const azureIdx = s.indexOf("azure-aks-recipes/");
+  if (azureIdx !== -1) return s.slice(azureIdx);
   return s;
 }
 

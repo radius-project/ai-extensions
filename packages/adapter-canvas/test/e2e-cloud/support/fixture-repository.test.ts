@@ -56,6 +56,7 @@ describe("pinned baseline constants", () => {
       repository: FIXTURE_REPOSITORY,
       baselineSha: FIXTURE_BASELINE_SHA,
       awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
+      awsRecipesBaselineSha: FIXTURE_AWS_RECIPES_BASELINE_SHA,
       awsFailedDeploySha: FIXTURE_AWS_FAILED_DEPLOY_SHA,
       awsFixedDeploySha: FIXTURE_AWS_FIXED_DEPLOY_SHA,
       overridden: false
@@ -389,19 +390,22 @@ describe("resolveFixtureClusterTarget", () => {
 });
 
 describe("selectAwsBaselineSha", () => {
-  const RECIPES = "c".repeat(40);
-  const UNSET = "0".repeat(40);
+  const UNSET_RECIPES = {
+    ...PINNED_FIXTURE,
+    awsRecipesBaselineSha: "0".repeat(40)
+  };
   const OVERRIDDEN = {
     repository: "octo-cat/copy",
     baselineSha: "a".repeat(40),
     awsBaselineSha: "b".repeat(40),
+    awsRecipesBaselineSha: "c".repeat(40),
     awsFailedDeploySha: "d".repeat(40),
     awsFixedDeploySha: "e".repeat(40),
     overridden: true
   };
 
   it.each(["recipes", "s3-case"] as const)(
-    "resets the %s profile to the pinned recipes baseline by default",
+    "resets the %s profile to the pinned recipes baseline",
     (profile) => {
       expect(selectAwsBaselineSha(PINNED_FIXTURE, profile)).toBe(
         FIXTURE_AWS_RECIPES_BASELINE_SHA
@@ -410,81 +414,78 @@ describe("selectAwsBaselineSha", () => {
   );
 
   it("resets the baseline profile to the AWS baseline", () => {
-    expect(selectAwsBaselineSha(PINNED_FIXTURE, "baseline", RECIPES)).toBe(
+    expect(selectAwsBaselineSha(PINNED_FIXTURE, "baseline")).toBe(
       FIXTURE_AWS_BASELINE_SHA
     );
   });
 
   it.each(["recipes", "s3-case"] as const)(
-    "resets the %s profile to the pinned recipes baseline",
-    (profile) => {
-      expect(selectAwsBaselineSha(PINNED_FIXTURE, profile, RECIPES)).toBe(
-        RECIPES
-      );
-    }
-  );
-
-  it.each(["recipes", "s3-case"] as const)(
     "refuses the %s profile while the recipes baseline is all zeros",
     (profile) => {
-      expect(() =>
-        selectAwsBaselineSha(PINNED_FIXTURE, profile, UNSET)
-      ).toThrow(
+      expect(() => selectAwsBaselineSha(UNSET_RECIPES, profile)).toThrow(
         `The AWS recipes baseline isn't pinned yet: FIXTURE_AWS_RECIPES_BASELINE_SHA in test/e2e-cloud/support/fixture-repository.ts is all zeros, so the ${profile} profile can't run.`
       );
     }
   );
 
-  it.each(["baseline", "recipes", "s3-case"] as const)(
-    "uses a developer's own AWS baseline for the %s profile, pinned or not",
+  it("runs the baseline profile while the recipes baseline is all zeros", () => {
+    expect(selectAwsBaselineSha(UNSET_RECIPES, "baseline")).toBe(
+      FIXTURE_AWS_BASELINE_SHA
+    );
+  });
+
+  it("resets a developer's copy to its own AWS baseline for the baseline profile", () => {
+    expect(selectAwsBaselineSha(OVERRIDDEN, "baseline")).toBe(
+      OVERRIDDEN.awsBaselineSha
+    );
+  });
+
+  it.each(["recipes", "s3-case"] as const)(
+    "resets a developer's copy to its own recipes baseline for the %s profile",
     (profile) => {
-      expect(selectAwsBaselineSha(OVERRIDDEN, profile, UNSET)).toBe(
-        OVERRIDDEN.awsBaselineSha
+      expect(selectAwsBaselineSha(OVERRIDDEN, profile)).toBe(
+        OVERRIDDEN.awsRecipesBaselineSha
       );
     }
   );
 });
 
 describe("otherFixtureBaselines", () => {
-  const RECIPES = "C".repeat(40);
-
   it("leaves out an unpinned recipes baseline", () => {
     expect(
       otherFixtureBaselines(
-        PINNED_FIXTURE,
-        FIXTURE_BASELINE_SHA,
-        "0".repeat(40)
+        { ...PINNED_FIXTURE, awsRecipesBaselineSha: "0".repeat(40) },
+        FIXTURE_BASELINE_SHA
       )
     ).toEqual([FIXTURE_AWS_BASELINE_SHA]);
   });
 
-  it("accepts the pinned recipes baseline by default", () => {
+  it("accepts the pinned recipes baseline for both clouds' clean-slate checks", () => {
     expect(otherFixtureBaselines(PINNED_FIXTURE, FIXTURE_BASELINE_SHA)).toEqual(
       [FIXTURE_AWS_BASELINE_SHA, FIXTURE_AWS_RECIPES_BASELINE_SHA]
     );
-  });
-
-  it("accepts a pinned recipes baseline for both clouds' clean-slate checks", () => {
     expect(
-      otherFixtureBaselines(PINNED_FIXTURE, FIXTURE_BASELINE_SHA, RECIPES)
-    ).toEqual([FIXTURE_AWS_BASELINE_SHA, "c".repeat(40)]);
-    expect(otherFixtureBaselines(PINNED_FIXTURE, RECIPES, RECIPES)).toEqual([
-      FIXTURE_BASELINE_SHA,
-      FIXTURE_AWS_BASELINE_SHA
-    ]);
+      otherFixtureBaselines(PINNED_FIXTURE, FIXTURE_AWS_RECIPES_BASELINE_SHA)
+    ).toEqual([FIXTURE_BASELINE_SHA, FIXTURE_AWS_BASELINE_SHA]);
   });
 
-  it("uses only a developer's own two commits", () => {
+  it("uses only a developer's own three baselines", () => {
     const copy = {
       repository: "octo-cat/copy",
       baselineSha: "a".repeat(40),
       awsBaselineSha: "b".repeat(40),
+      awsRecipesBaselineSha: "c".repeat(40),
       awsFailedDeploySha: "d".repeat(40),
       awsFixedDeploySha: "e".repeat(40),
       overridden: true
     };
-    expect(otherFixtureBaselines(copy, "B".repeat(40), RECIPES)).toEqual([
-      "a".repeat(40)
+    expect(otherFixtureBaselines(copy, "B".repeat(40))).toEqual([
+      "a".repeat(40),
+      "c".repeat(40)
+    ]);
+    expect(otherFixtureBaselines(copy, "C".repeat(40))).toEqual([
+      "a".repeat(40),
+      "b".repeat(40)
     ]);
   });
 });
@@ -494,6 +495,7 @@ describe("resolveFixtureSelection", () => {
     RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY: "octo-cat/my.fixture_copy",
     RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA: "A".repeat(40),
     RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA: "b".repeat(40),
+    RADIUS_CLOUD_E2E_FIXTURE_AWS_RECIPES_BASELINE_SHA: "C".repeat(40),
     RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "d".repeat(40),
     RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA: "E".repeat(40)
   };
@@ -516,7 +518,7 @@ describe("resolveFixtureSelection", () => {
     ).toBe(PINNED_FIXTURE);
   });
 
-  it("selects a developer's copy when all five are set", () => {
+  it("selects a developer's copy when all six are set", () => {
     expect(
       resolveFixtureSelection({
         ...OVERRIDE,
@@ -526,6 +528,7 @@ describe("resolveFixtureSelection", () => {
       repository: "octo-cat/my.fixture_copy",
       baselineSha: "a".repeat(40),
       awsBaselineSha: "b".repeat(40),
+      awsRecipesBaselineSha: "c".repeat(40),
       awsFailedDeploySha: "d".repeat(40),
       awsFixedDeploySha: "e".repeat(40),
       overridden: true
@@ -596,6 +599,15 @@ describe("resolveFixtureSelection", () => {
     );
   });
 
+  it.each(FIXTURE_OVERRIDE_VARIABLES.slice(1))(
+    "refuses an all-zero %s",
+    (name) => {
+      expect(() =>
+        resolveFixtureSelection({ ...OVERRIDE, [name]: "0".repeat(40) })
+      ).toThrow(`${name} must name a real commit, not all zeros.`);
+    }
+  );
+
   it.each([
     [
       "the two baselines",
@@ -608,10 +620,18 @@ describe("resolveFixtureSelection", () => {
     [
       "the failed deploy and its fix",
       { RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA: "d".repeat(40) }
+    ],
+    [
+      "the AWS baseline and the recipes baseline",
+      { RADIUS_CLOUD_E2E_FIXTURE_AWS_RECIPES_BASELINE_SHA: "B".repeat(40) }
+    ],
+    [
+      "the recipes baseline and the failed deploy",
+      { RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA: "c".repeat(40) }
     ]
   ])("refuses the same commit for %s", (_label, patch) => {
     expect(() => resolveFixtureSelection({ ...OVERRIDE, ...patch })).toThrow(
-      "must name four different commits"
+      "must name five different commits"
     );
   });
 });

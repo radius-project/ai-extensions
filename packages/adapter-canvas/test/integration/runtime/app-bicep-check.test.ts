@@ -1075,6 +1075,268 @@ describe("provider value rules", () => {
   });
 });
 
+describe("AWS IAM connections", () => {
+  const bucketType = "Radius.Storage/objectStorage@2025-08-01-preview";
+  const queueType = "Radius.Resources/queues@2025-08-01-preview";
+  const topicType = "Radius.Messaging/topics@2025-08-01-preview";
+  const awsComplete = ["--provider", "aws", "--stage", "complete"];
+  const customTypes = [
+    "namespace: Radius.Resources",
+    "types:",
+    "  queues:",
+    "    apiVersions:",
+    "      '2025-08-01-preview':",
+    "        schema:",
+    "          properties:",
+    "            awsIamPolicy: { type: string, readOnly: true }",
+    ""
+  ].join("\n");
+
+  function runWith(
+    model: object,
+    args: string[],
+    files: Record<string, string> = {},
+    prepare: (directory: string) => void = () => {}
+  ) {
+    const directory = temporaryDirectory();
+    const env = fakeBicep(directory, sarif([]), 0, template(model));
+    for (const [name, text] of Object.entries(files))
+      fs.writeFileSync(path.join(directory, name), text);
+    prepare(directory);
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, ...env }
+    });
+  }
+
+  function web(dependsOn: string[], connections?: object) {
+    return {
+      ...(connections === undefined ?
+        containerEnv({})
+      : containerConnections(connections)),
+      dependsOn
+    };
+  }
+
+  const bucket = radiusResource(bucketType, {});
+  const queue = radiusResource(queueType, {});
+
+  it("fails a model completed for AWS whose container only depends on its object storage", () => {
+    const result = runWith({ bucket, web: web(["bucket"]) }, awsComplete);
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error aws-iam-connection: web: uses bucket, which gets its AWS IAM access through the container's role/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ bucket: \{ source: bucket\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  it("fails for a custom type that declares awsIamPolicy, and passes once each use is connected", () => {
+    const files = { "custom-types.yaml": customTypes };
+    const missing = runWith(
+      {
+        bucket,
+        queue,
+        web: web(["bucket", "queue"], {
+          bucket: { source: "[reference('bucket').id]" }
+        })
+      },
+      awsComplete,
+      files
+    );
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /web: uses queue/u);
+    assert.doesNotMatch(missing.stderr, /web: uses bucket/u);
+
+    const connected = runWith(
+      {
+        bucket,
+        queue,
+        web: web(["bucket", "queue"], {
+          bucket: { source: "[reference('bucket').id]" },
+          queue: {
+            source: "[reference('queue').id]",
+            disableDefaultEnvVars: true
+          }
+        })
+      },
+      awsComplete,
+      files
+    );
+    assert.equal(connected.status, 0, connected.stderr);
+  });
+
+  it("asks for a connection to each instance when a container uses a whole loop", () => {
+    const result = runWith(
+      {
+        buckets: {
+          ...radiusResource(bucketType, {}),
+          copy: { name: "buckets", count: "[length(range(0, 2))]" }
+        },
+        web: web(["buckets"], {
+          buckets0: {
+            source: "[reference(format('buckets[{0}]', 0)).id]"
+          }
+        })
+      },
+      awsComplete
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /web: uses every instance of buckets, .* no connection to buckets\[1\]/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ buckets1: \{ source: buckets\[1\]\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  // Complete always compares with the published model, so a whole-loop
+  // dependency must stay. These run both checks together.
+  function runAgainstPublished(model: object, published: object) {
+    const baselineDirectory = temporaryDirectory();
+    fakeBicep(baselineDirectory, sarif([]), 0, template(published));
+    fs.writeFileSync(path.join(baselineDirectory, "app.bicep"), "");
+    return runWith(model, [
+      "--baseline",
+      path.join(baselineDirectory, "app.bicep"),
+      ...awsComplete
+    ]);
+  }
+
+  function loop(count: string) {
+    return {
+      ...radiusResource(bucketType, {}),
+      copy: { name: "buckets", count }
+    };
+  }
+
+  const eachInstance = {
+    buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" },
+    buckets1: { source: "[reference(format('buckets[{0}]', 1)).id]" }
+  };
+
+  it("passes a published whole-loop dependency kept with a connection to each instance", () => {
+    const buckets = loop("[length(range(0, 2))]");
+    const result = runAgainstPublished(
+      { buckets, web: web(["buckets"], eachInstance) },
+      { buckets, web: web(["buckets"]) }
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("sends a loop sized at deployment back to Stage 1 instead of asking for a change that loses a connection", () => {
+    const buckets = loop("[length(parameters('names'))]");
+    const published = { buckets, web: web(["buckets"]) };
+
+    const kept = runAgainstPublished(
+      { buckets, web: web(["buckets"], eachInstance) },
+      published
+    );
+    assert.equal(kept.status, 1);
+    assert.match(
+      kept.stderr,
+      /web: depends on every instance of buckets, .* known only at deployment\. Bicep can't connect a container to every instance of such a loop, .* Abort the run, and report that Stage 1 must size buckets from a literal array, a range of fixed numbers, or a variable built only from those, not from a parameter\./u
+    );
+    assert.doesNotMatch(kept.stderr, /connection-lost/u);
+
+    const replaced = runAgainstPublished(
+      {
+        buckets,
+        web: web(
+          ["[format('buckets[{0}]', 0)]", "[format('buckets[{0}]', 1)]"],
+          eachInstance
+        )
+      },
+      published
+    );
+    assert.equal(replaced.status, 1);
+    assert.match(replaced.stderr, /error connection-lost: web/u);
+  });
+
+  it("fails for a resolved type whose staged schema declares awsIamPolicy", () => {
+    const result = runWith(
+      { topic: radiusResource(topicType, {}), web: web(["topic"]) },
+      awsComplete,
+      {},
+      (directory) => {
+        stagedRun(directory);
+        stagedResolvedTypes(
+          directory,
+          resolvedTypes({
+            [topicType]: { topic: false, awsIamPolicy: false }
+          })
+        );
+      }
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error aws-iam-connection: web: uses topic/u);
+  });
+
+  it.each([
+    { name: "no provider or stage", args: [] },
+    { name: "Azure", args: ["--provider", "azure", "--stage", "complete"] },
+    { name: "an AWS plan", args: ["--provider", "aws", "--stage", "plan"] },
+    { name: "AWS without a stage", args: ["--provider", "aws"] }
+  ])("does not require the connection for $name", ({ args }) => {
+    const result = runWith(
+      { bucket, queue, web: web(["bucket", "queue"]) },
+      args,
+      { "custom-types.yaml": customTypes }
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    {
+      flag: "--provider",
+      value: "gcp",
+      message: /--provider must be azure or aws\./u
+    },
+    {
+      flag: "--provider",
+      value: undefined,
+      message: /--provider must be azure or aws\./u
+    },
+    {
+      flag: "--stage",
+      value: "deploy",
+      message: /--stage must be model, plan, complete\./u
+    }
+  ])("refuses $flag $value before compiling", ({ flag, value, message }) => {
+    const result = runWith(
+      { bucket, web: web(["bucket"]) },
+      value === undefined ? [flag] : [flag, value]
+    );
+
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, message);
+  });
+
+  it("stops as unavailable when custom-types.yaml cannot be read", () => {
+    const result = runWith({ bucket, web: web(["bucket"]) }, awsComplete, {
+      "custom-types.yaml": "types: ["
+    });
+
+    assert.equal(result.status, 2);
+    assert.match(
+      result.stderr,
+      /error checker-unavailable: .*custom-types\.yaml could not be read to find the custom types that grant AWS IAM access: custom-types\.yaml is not valid YAML/u
+    );
+  });
+});
+
 describe("MongoDB credentials secret", () => {
   const mongoType = "Radius.Data/mongoDatabases@2025-08-01-preview";
   const secretType = "Radius.Security/secrets@2025-08-01-preview";

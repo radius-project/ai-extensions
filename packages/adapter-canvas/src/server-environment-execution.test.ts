@@ -115,6 +115,7 @@ function coordinator(
       removeAwsEnvironmentAccess: unavailable,
       removeAwsDeployIdentityLock: unavailable,
       deleteGitHubEnvironment: unavailable,
+      readGitHubEnvironmentExists: unavailable,
       deleteStatePackage: unavailable,
       recordRadiusEnvironmentDeleted: unavailable,
       readRadiusEnvironmentDeleted: unavailable,
