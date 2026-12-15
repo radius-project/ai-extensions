@@ -1337,6 +1337,302 @@ describe("AWS IAM connections", () => {
   });
 });
 
+describe("MongoDB credentials secret", () => {
+  const mongoType = "Radius.Data/mongoDatabases@2025-08-01-preview";
+  const secretType = "Radius.Security/secrets@2025-08-01-preview";
+  const securePassword = { type: "securestring" };
+
+  function mongo(name: unknown, dependsOn?: unknown) {
+    const resource = radiusResource(mongoType, {});
+    return {
+      ...resource,
+      properties: { name, ...resource.properties },
+      ...(dependsOn === undefined ? {} : { dependsOn })
+    };
+  }
+
+  function credentials(
+    name: string,
+    value: unknown = "[parameters('mongoDbPassword')]"
+  ) {
+    const resource = radiusResource(secretType, {
+      data: { password: { value } }
+    });
+    return { ...resource, properties: { name, ...resource.properties } };
+  }
+
+  const complete = {
+    resources: {
+      mongoDb: mongo("mongo", ["shopApp", "mongoCredentials"]),
+      mongoCredentials: credentials("mongo-mongodb-credentials")
+    },
+    parameters: { mongoDbPassword: securePassword }
+  };
+
+  async function problems(model: object): Promise<string[]> {
+    const { mongoCredentialsProblems } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/mongodb-credentials.mjs"
+        )
+      ).href
+    );
+    return mongoCredentialsProblems(model);
+  }
+
+  it("accepts a database that depends on its secret from a secure parameter", async () => {
+    assert.deepEqual(await problems(complete), []);
+  });
+
+  it("accepts a name of exactly 43 lowercase characters", async () => {
+    const name = "a".repeat(43);
+    assert.deepEqual(
+      await problems({
+        ...complete,
+        resources: {
+          mongoDb: mongo(name, ["mongoCredentials"]),
+          mongoCredentials: credentials(`${name}-mongodb-credentials`)
+        }
+      }),
+      []
+    );
+  });
+
+  it("ignores a model without MongoDB", async () => {
+    assert.deepEqual(await problems({}), []);
+    assert.deepEqual(
+      await problems({ resources: { other: { type: 42 }, none: null } }),
+      []
+    );
+  });
+
+  it("names the secret that a database without one needs", async () => {
+    const found = await problems({
+      resources: { mongoDb: mongo("orders-db", ["shopApp"]) }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^mongoDb: the MongoDB Recipes read the administrator password from the password key of a Radius\.Security\/secrets resource named "orders-db-mongodb-credentials", and the file that declares mongoDb has none\./u
+    );
+    assert.match(
+      found[0],
+      /data: \{ password: \{ value: mongoDbPassword \} \}, where mongoDbPassword is a @secure\(\) parameter with no default\. Then add it to mongoDb's dependsOn\.$/u
+    );
+  });
+
+  it("requires the dependsOn entry for the secret", async () => {
+    for (const dependsOn of [undefined, ["shopApp"]]) {
+      const found = await problems({
+        ...complete,
+        resources: {
+          ...complete.resources,
+          mongoDb: mongo("mongo", dependsOn)
+        }
+      });
+
+      assert.deepEqual(found, [
+        "mongoDb: add mongoCredentials to dependsOn. Without it, Radius can deploy the database before its credentials secret, and the Recipe fails when it does not find the secret."
+      ]);
+    }
+  });
+
+  it.each([
+    ["a literal", "secret-value", { mongoDbPassword: securePassword }],
+    [
+      "a secure parameter with a default",
+      "[parameters('mongoDbPassword')]",
+      { mongoDbPassword: { ...securePassword, defaultValue: "secret-value" } }
+    ],
+    [
+      "a plain string parameter",
+      "[parameters('mongoDbPassword')]",
+      { mongoDbPassword: { type: "string" } }
+    ],
+    ["an undeclared parameter", "[parameters('mongoDbPassword')]", undefined],
+    ["no value", null, { mongoDbPassword: securePassword }]
+  ])("rejects a password from %s", async (_label, value, parameters) => {
+    const found = await problems({
+      resources: {
+        mongoDb: mongo("mongo", ["mongoCredentials"]),
+        mongoCredentials: credentials("mongo-mongodb-credentials", value)
+      },
+      ...(parameters === undefined ? {} : { parameters })
+    });
+
+    assert.deepEqual(found, [
+      "mongoCredentials.properties.data.password.value: set the MongoDB password from a @secure() parameter with no default, so that each deployment supplies it."
+    ]);
+  });
+
+  it.each([
+    ["an expression", "[parameters('mongoName')]"],
+    ["a missing name", undefined],
+    ["44 characters", "a".repeat(44)],
+    ["an uppercase letter", "Mongo"]
+  ])("rejects a database name with %s", async (_label, name) => {
+    const found = await problems({
+      resources: { mongoDb: mongo(name, ["mongoCredentials"]) }
+    });
+
+    assert.deepEqual(found, [
+      "mongoDb.name: the MongoDB Recipes find the database's credentials secret by its name only when the name is a literal of at most 43 characters with no uppercase letter. Give mongoDb such a name."
+    ]);
+  });
+
+  it("matches each database to the secret with its own name", async () => {
+    const found = await problems({
+      resources: {
+        ordersDb: mongo("orders", ["ordersCredentials"]),
+        ordersCredentials: credentials("orders-mongodb-credentials"),
+        usersDb: mongo("users", ["ordersCredentials"]),
+        usersCredentials: credentials(
+          "[format('{0}-mongodb-credentials', 'users')]"
+        )
+      },
+      parameters: { mongoDbPassword: securePassword }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(found[0], /^usersDb: .* named "users-mongodb-credentials"/u);
+  });
+
+  function mongoModule(resources: object, parameters: object, values: object) {
+    return {
+      type: "Microsoft.Resources/deployments",
+      properties: {
+        parameters: values,
+        template: { resources, parameters }
+      }
+    };
+  }
+
+  it("checks a database in a local module against the module's own resources", async () => {
+    const found = await problems({
+      resources: {
+        data: {
+          type: "Microsoft.Resources/deployments",
+          properties: {
+            template: { resources: { mongoDb: mongo("mongo", ["shopApp"]) } }
+          }
+        },
+        mongoCredentials: credentials("mongo-mongodb-credentials")
+      },
+      parameters: { mongoDbPassword: securePassword }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^data\.mongoDb: .* named "mongo-mongodb-credentials", and the file that declares mongoDb has none\. Add it there/u
+    );
+  });
+
+  it("resolves a module's names from the values that its caller passes", async () => {
+    const module = (name: unknown) =>
+      mongoModule(
+        {
+          mongoDb: mongo("[parameters('name')]", ["mongoCredentials"]),
+          mongoCredentials: credentials(
+            "[format('{0}-mongodb-credentials', parameters('name'))]"
+          )
+        },
+        { name: { type: "string" }, mongoDbPassword: securePassword },
+        name === undefined ? {} : { name: { value: name } }
+      );
+
+    assert.deepEqual(
+      await problems({ resources: { data: module("mongo") } }),
+      []
+    );
+    const unknownSecretName = mongoModule(
+      {
+        mongoDb: mongo("mongo", ["mongoCredentials"]),
+        mongoCredentials: credentials(
+          "[format('{0}-mongodb-credentials', parameters('prefix'))]"
+        )
+      },
+      { prefix: { type: "string" }, mongoDbPassword: securePassword },
+      {}
+    );
+    const found = await problems({ resources: { data: unknownSecretName } });
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^data\.mongoDb: .*named "mongo-mongodb-credentials"/u
+    );
+
+    const literal = mongoModule(
+      {
+        mongoDb: mongo("[parameters('name')]", ["mongoCredentials"]),
+        mongoCredentials: credentials("orders-mongodb-credentials")
+      },
+      {
+        name: { type: "string", defaultValue: "unused" },
+        mongoDbPassword: securePassword
+      },
+      { name: { value: "[parameters('dbName')]" } }
+    );
+    assert.deepEqual(
+      await problems({
+        resources: { data: literal },
+        parameters: { dbName: { type: "string", defaultValue: "orders" } }
+      }),
+      []
+    );
+
+    for (const name of [undefined, "[reference('shopApp').name]"]) {
+      const unresolved = await problems({ resources: { data: module(name) } });
+      assert.equal(unresolved.length, 1);
+      assert.match(unresolved[0], /^data\.mongoDb\.name: /u);
+    }
+  });
+
+  it("ignores a module without a template", async () => {
+    assert.deepEqual(
+      await problems({
+        resources: {
+          remote: {
+            type: "Microsoft.Resources/deployments",
+            properties: { templateLink: {}, template: null }
+          }
+        }
+      }),
+      []
+    );
+  });
+
+  it("fails the check without the secret, and passes with it", () => {
+    const run = (model: typeof complete) => {
+      const directory = temporaryDirectory();
+      return runChecker(
+        directory,
+        fakeBicep(
+          directory,
+          sarif([]),
+          0,
+          template(model.resources, model.parameters)
+        )
+      );
+    };
+
+    const missing = run({
+      ...complete,
+      resources: { mongoDb: mongo("mongo", ["shopApp"]) }
+    } as typeof complete);
+    assert.equal(missing.status, 1);
+    assert.match(
+      missing.stderr,
+      /app\.bicep: error mongodb-credentials: mongoDb: the MongoDB Recipes read the administrator password/u
+    );
+
+    const passed = run(complete);
+    assert.equal(passed.status, 0, passed.stderr);
+  });
+});
+
 describe("managed Secret connection sources", () => {
   const managedSecretName = "[reference('cache').properties.secrets.name]";
 

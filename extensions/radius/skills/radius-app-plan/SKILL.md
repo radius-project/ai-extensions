@@ -23,6 +23,7 @@ Gotchas:
 - **A custom resource type (`Radius.Resources/*`) needs a Recipe that you write.** Write it in the run, as [references/custom-recipes.md](references/custom-recipes.md) shows.
 - **A type that the provider's Recipe pack lacks is a gap, not a stop.** Publish the plan, and name each such type first in your reply.
 - **A target Environment's own Recipes come first.** If the user supplies a target Environment's own Recipes or Recipe pack, check each type against them instead of the provider's managed pack, and report each type that they do not cover. An Environment name alone is not such a contract.
+- **Add a MongoDB credentials secret that the check reports missing,** as its message says. A model that Stage 1 published before the secret was required lacks it.
 - If `.radius/app.bicep` does not exist, stop and tell the user to model the app first with the Stage 1 skill, `radius-app-model`.
 
 ## Workflow
