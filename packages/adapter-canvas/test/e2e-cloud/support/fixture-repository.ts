@@ -291,6 +291,8 @@ export function resolveFixtureSelection(
       throw new Error(
         `${name} must be a full 40-character commit SHA; received "${shas[i]}".`
       );
+    if (UNSET_SHA_PATTERN.test(shas[i]))
+      throw new Error(`${name} must name a real commit, not all zeros.`);
   });
   const [
     baselineSha,
@@ -325,18 +327,15 @@ export function resolveFixtureSelection(
 /**
  * The commit the AWS journey's profile resets the fixture to: the AWS
  * baseline for the baseline profile, and the recipes baseline for the recipe
- * stage and the S3 case. Those refuse to start while the shared fixture's
- * recipes pin is all zeros.
+ * stage and the S3 case. Those refuse to start while the recipes pin is all
+ * zeros; an override can't be.
  */
 export function selectAwsBaselineSha(
   fixture: FixtureSelection,
   profile: AwsJourneyProfile
 ): string {
   if (profile === "baseline") return fixture.awsBaselineSha;
-  if (
-    !fixture.overridden &&
-    UNSET_SHA_PATTERN.test(fixture.awsRecipesBaselineSha)
-  )
+  if (UNSET_SHA_PATTERN.test(fixture.awsRecipesBaselineSha))
     throw new Error(
       `The AWS recipes baseline isn't pinned yet: FIXTURE_AWS_RECIPES_BASELINE_SHA in test/e2e-cloud/support/fixture-repository.ts is all zeros, so the ${profile} profile can't run. Pin the fixture's baselines/aws-recipes commit, or run the baseline profile.`
     );

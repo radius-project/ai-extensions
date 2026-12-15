@@ -317,7 +317,7 @@ The dedicated App is installed on this repository alone. Its installation carrie
 
 A `concurrency` group only serializes runs _within the CI repository_, so it does nothing about a developer running `pnpm test:cloud` while the nightly is mid-flight. Two runs sharing a subscription and a fixture repository would contend for that one application name, and the likely symptom is not a clean failure — it is one run's cleanup deleting the application the other is still using, surfacing as an unrelated Entra error. This is the second reason a local run uses the developer's own subscription and their own fork of the fixture repository, alongside the credential reason above: **different repository, different derived application name, no shared state, no possible contention.**
 
-**How a developer selects their fork.** Six environment variables, which must be set together. The AWS commits were added with the [AWS Cloud E2E design](2026-11-aws-cloud-e2e.md); an Azure run needs them too, because the fixture branch is clean at either baseline and one selection serves both clouds.
+**How a developer selects their fork.** Six environment variables, which must be set together. The AWS commits were added with the [AWS Cloud E2E design](2026-11-aws-cloud-e2e.md); an Azure run needs them too, because the fixture branch is clean at any of its baselines and one selection serves both clouds.
 
 | Variable                                            | Value                                         |
 |-----------------------------------------------------|-----------------------------------------------|

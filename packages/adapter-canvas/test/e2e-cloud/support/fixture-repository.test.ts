@@ -599,6 +599,15 @@ describe("resolveFixtureSelection", () => {
     );
   });
 
+  it.each(FIXTURE_OVERRIDE_VARIABLES.slice(1))(
+    "refuses an all-zero %s",
+    (name) => {
+      expect(() =>
+        resolveFixtureSelection({ ...OVERRIDE, [name]: "0".repeat(40) })
+      ).toThrow(`${name} must name a real commit, not all zeros.`);
+    }
+  );
+
   it.each([
     [
       "the two baselines",
