@@ -365,6 +365,25 @@ function isAwsTypesPin(ref) {
   );
 }
 
+const AWS_GHCR_EXTENSION_REGISTRY = "br:ghcr.io/radius-project/bicep-types-aws";
+
+// An AWS extension that modeling wrote, so a later AWS run may move it: an
+// earlier digest pin, or the managed CLI's Radius tag that edge builds wrote
+// before AWS_BICEP_TYPES.
+function isModelingAwsExtension(configured, cliExtension) {
+  if (typeof configured !== "string") return false;
+  const ref = configured.trim();
+  return (
+    /^br:ghcr\.io\/radius-project\/bicep-types-aws@sha256:[0-9a-f]{64}$/u.test(
+      ref
+    ) ||
+    (cliExtension.startsWith(`${RADIUS_GHCR_EXTENSION_REGISTRY}:`) &&
+      ref ===
+        AWS_GHCR_EXTENSION_REGISTRY +
+          cliExtension.slice(RADIUS_GHCR_EXTENSION_REGISTRY.length))
+  );
+}
+
 // `extension` is the managed CLI's Radius extension. `provider` is the run's
 // `--provider`, or undefined for a run without one.
 export async function writeStagedBicepConfig(
@@ -422,9 +441,14 @@ export async function writeStagedBicepConfig(
       target
     : configured;
   // The AWS Bicep extension that a Recipe for AWS declares with `extension
-  // aws`, pinned like the AWS Radius types. A configured one is kept.
+  // aws`, pinned like the AWS Radius types. A configured one is kept unless
+  // modeling wrote it.
   const aws =
-    provider === "aws" && extensions.aws === undefined ?
+    (
+      provider === "aws" &&
+      (extensions.aws === undefined ||
+        isModelingAwsExtension(extensions.aws, extension))
+    ) ?
       AWS_BICEP_TYPES.extension
     : undefined;
 

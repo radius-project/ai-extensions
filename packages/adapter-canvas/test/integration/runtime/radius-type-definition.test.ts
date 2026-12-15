@@ -3595,7 +3595,58 @@ describe("staged Bicep configuration", () => {
       radius: awsRadius,
       aws: "br:example.io/aws:1"
     });
+    expect(
+      await extensionsFor(
+        "aws",
+        { aws: "br:example.io/aws:1" },
+        identity.extension
+      )
+    ).toEqual({ radius: awsRadius, aws: "br:example.io/aws:1" });
+    expect(
+      await extensionsFor("aws", {
+        aws: "br:ghcr.io/radius-project/bicep-types-aws:0.62"
+      })
+    ).toEqual({
+      radius: awsRadius,
+      aws: "br:ghcr.io/radius-project/bicep-types-aws:0.62"
+    });
   });
+
+  it.each([
+    [
+      "the CLI's release tag that edge modeling wrote",
+      (release: string) => release
+    ],
+    ["with whitespace", (release: string) => ` ${release} `],
+    [
+      "an earlier digest pin",
+      () => `br:ghcr.io/radius-project/bicep-types-aws@sha256:${"c".repeat(64)}`
+    ]
+  ])(
+    "moves an AWS extension modeling wrote, %s, to the pin on AWS only",
+    async (_, written: (release: string) => string) => {
+      const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
+      const aws = written("br:ghcr.io/radius-project/bicep-types-aws:0.63");
+      const extensionsFor = async (provider: string) => {
+        const root = temporaryDirectory();
+        const staging = stagingDirectory(root);
+        fs.writeFileSync(
+          path.join(root, ".radius", "bicepconfig.json"),
+          JSON.stringify({ extensions: { radius, aws } })
+        );
+        await resolver.writeStagedBicepConfig(staging, radius, provider);
+        return JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        ).extensions;
+      };
+
+      expect(await extensionsFor("aws")).toEqual({
+        radius: AWS_RADIUS_TYPES.extension,
+        aws: AWS_BICEP_TYPES.extension
+      });
+      expect(await extensionsFor("azure")).toEqual({ radius, aws });
+    }
+  );
 
   it("creates a minimal config and fills a blank Radius alias", async () => {
     const root = temporaryDirectory();
