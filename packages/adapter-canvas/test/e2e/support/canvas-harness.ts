@@ -492,7 +492,10 @@ interface CanvasHarnessOptions {
   initialPage?: string;
   /** Defaults to "fake", so every existing suite is unaffected. */
   mode?: CanvasHarnessMode;
-  /** The developer-only AWS switch. Off by default, as users run. */
+  /**
+   * The AWS switch. Users run with it on; suites default it off so the
+   * rollback path stays covered, and AWS suites turn it on.
+   */
   awsEnabled?: boolean;
   /**
    * Cloud mode only: an absolute path to a real clone to run against, disjoint
