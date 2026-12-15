@@ -59,7 +59,7 @@ The managed cloud databases require TLS by default. Do not set the database's ow
 
 On Azure, turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Azure's database certificates chain to CAs that default trust stores have.
 
-On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Amazon RDS CA, which default trust stores lack, so a client that verifies the server fails without it. The Recipe of each of these types stores the CA bundle as `ca.pem` in a Kubernetes Secret. Mount it in each container that connects to the database, and point the client at the file:
+On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Amazon RDS CA, which default trust stores lack, so a client that verifies the server fails without it. In the provider's managed Recipe pack, the Recipe of each of these types stores the CA bundle as `ca.pem` in a Kubernetes Secret. A Recipe that the user supplies for the target Environment decides its own CA: take it from that Recipe's outputs instead. Mount it in each container that connects to the database, and point the client at the file:
 
 ```bicep
 // On the containers resource, one volume for each of these databases that it connects to.

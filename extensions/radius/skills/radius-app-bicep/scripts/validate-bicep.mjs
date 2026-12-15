@@ -1711,7 +1711,8 @@ async function check(
   staged,
   baseline = null,
   provider = null,
-  stage = null
+  stage = null,
+  recipes = null
 ) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
@@ -1870,8 +1871,17 @@ async function check(
       app,
       provider
     );
+  if (tlsCaRules !== null) {
+    console.error(
+      recipes === "supplied" ?
+        "TLS CA checks skipped: --recipes supplied, so the target Environment's own Recipes give each database's CA."
+      : "TLS CA checks: the provider's managed Recipes."
+    );
+  }
   const tlsCaProblems =
-    tlsCaRules === null ? [] : tlsCaRules.tlsCaProblems(template, provider);
+    tlsCaRules === null ?
+      []
+    : tlsCaRules.tlsCaProblems(template, provider, "", recipes ?? "managed");
   for (const problem of tlsCaProblems) {
     report(`${app}: error ${problem}`);
   }
@@ -1949,13 +1959,19 @@ async function main() {
   if (stage === undefined) {
     return EXIT_CHECK_UNAVAILABLE;
   }
+  // Whose Recipes the model is completed for: the provider's managed pack, or
+  // the target Environment's own. The TLS CA rules describe the managed pack.
+  const recipes = optionValue("--recipes", ["managed", "supplied"]);
+  if (recipes === undefined) {
+    return EXIT_CHECK_UNAVAILABLE;
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false, baseline, provider, stage);
+    return await check(app, false, baseline, provider, stage, recipes);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1981,7 +1997,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true, baseline, provider, stage);
+  const status = await check(app, true, baseline, provider, stage, recipes);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.

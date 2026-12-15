@@ -489,27 +489,46 @@ function parameterOf(value, secure) {
   return match !== null && secure.has(match[1]) ? match[1] : null;
 }
 
+// The containers that connect to a database whose managed Recipe gives its CA,
+// by symbolic name.
+function databaseClients(template) {
+  const clients = new Set();
+  for (const [symbol, resource] of Object.entries(template.resources)) {
+    if (radiusType(resource) !== CONTAINERS_TYPE) continue;
+    if (
+      dependencySymbols(resource).some((target) =>
+        RDS_CA_TYPES.has(radiusType(template.resources[target]))
+      )
+    )
+      clients.add(symbol);
+  }
+  return clients;
+}
+
+// A @secure() parameter that reaches a CA setting, CA secret key, or mounted CA
+// file of a container that connects to MySQL, PostgreSQL, SQL Server, or
+// MongoDB. A CA for another service, such as a company CA that the user
+// supplies at deploy, is the app's own input and is not checked.
 function caParameterProblems(template, names) {
   const secure = secureParameters(template);
   if (secure.size === 0) return [];
+  const clients = databaseClients(template);
+  if (clients.size === 0) return [];
   const feeds = new Map();
   const add = (parameter, target) => {
     if (parameter === null) return;
     if (!feeds.has(parameter)) feeds.set(parameter, new Set());
     feeds.get(parameter).add(target);
   };
-  for (const parameter of secure) {
-    if (namesCaCertificate(parameter)) add(parameter, "its name");
-  }
   const secrets = appSecrets(template, names);
-  for (const secret of secrets) {
-    for (const [key, entry] of Object.entries(secret.data)) {
+  const caKeys = (secret, target) => {
+    for (const [key, entry] of Object.entries(secret?.data ?? {})) {
       if (namesCaCertificate(key))
-        add(parameterOf(entry, secure), `${secret.symbol}.data.${key}`);
+        add(parameterOf(entry, secure), `${target}, key ${key}`);
     }
-  }
-  for (const [symbol, resource] of Object.entries(template.resources)) {
-    if (radiusType(resource) !== CONTAINERS_TYPE) continue;
+  };
+  for (const symbol of clients) {
+    const resource = template.resources[symbol];
     const volumes = new Map(
       volumeEntries(resource).map(([key, volume]) => [
         key.toLowerCase(),
@@ -520,15 +539,27 @@ function caParameterProblems(template, names) {
       const env = isPlainObject(container?.env) ? container.env : {};
       const mounts =
         Array.isArray(container?.volumeMounts) ? container.volumeMounts : [];
+      for (const mount of mounts) {
+        const volume = volumes.get(String(mount?.volumeName).toLowerCase());
+        caKeys(
+          secretFor(volume?.secretName, secrets, template, names),
+          `${symbol}.containers.${containerKey}.volumeMounts ${mount?.mountPath}`
+        );
+      }
       for (const [name, entry] of Object.entries(env)) {
-        if (!namesCaCertificate(name) || !isPlainObject(entry)) continue;
+        if (!isPlainObject(entry)) continue;
         const setting = `${symbol}.containers.${containerKey}.env.${name}`;
-        add(parameterOf(entry.value, secure), setting);
         const keyRef = entry.valueFrom?.secretKeyRef;
-        if (isPlainObject(keyRef)) {
-          const secret = secretFor(keyRef.secretName, secrets, template, names);
-          add(parameterOf(secret?.data[keyRef.key], secure), setting);
-        }
+        const keyed =
+          isPlainObject(keyRef) ?
+            secretFor(keyRef.secretName, secrets, template, names)
+          : undefined;
+        if (isPlainObject(keyRef) && namesCaCertificate(keyRef.key))
+          add(parameterOf(keyed?.data[keyRef.key], secure), setting);
+        if (!namesCaCertificate(name)) continue;
+        add(parameterOf(entry.value, secure), setting);
+        if (isPlainObject(keyRef))
+          add(parameterOf(keyed?.data[keyRef.key], secure), setting);
         const file = evaluate(entry.value, evaluationContext(template, names));
         if (typeof file !== "string") continue;
         for (const mount of mounts) {
@@ -552,15 +583,23 @@ function caParameterProblems(template, names) {
   }
   return [...feeds].map(
     ([parameter, targets]) =>
-      `parameters.${parameter}: the @secure() parameter ${JSON.stringify(parameter)} feeds a CA certificate (${[...targets].join(", ")}). Deploy fills a @secure() parameter that has no default with random characters, so the client gets no CA and fails TLS verification. ` +
+      `parameters.${parameter}: the @secure() parameter ${JSON.stringify(parameter)} feeds the CA of a managed database client (${[...targets].join("; ")}). Deploy fills a @secure() parameter that has no default with random characters, so the client gets no CA and fails TLS verification. ` +
       "Remove the parameter and the secret entry and setting it feeds. On AWS, mount the database's Amazon RDS CA Secret and point the client's CA setting at its ca.pem, as references/wiring.md shows. Azure's managed databases need no CA file."
   );
 }
 
 // Each problem as `<rule> <path>: <message>`, for the model and each local
 // module, for a completed model on `provider`, or on any provider when it is
-// null.
-export function tlsCaProblems(template, provider, parentPath = "") {
+// null. The rules describe the provider's managed Recipes: with `recipes` set
+// to "supplied", the target Environment's own Recipes decide each database's
+// CA, so nothing is checked.
+export function tlsCaProblems(
+  template,
+  provider,
+  parentPath = "",
+  recipes = "managed"
+) {
+  if (recipes === "supplied") return [];
   if (!isPlainObject(template) || !isPlainObject(template.resources)) return [];
   const names = resourceNames(template);
   const path = (symbol) => (parentPath ? `${parentPath}.${symbol}` : symbol);
@@ -580,7 +619,12 @@ export function tlsCaProblems(template, provider, parentPath = "") {
   for (const [symbol, resource] of Object.entries(template.resources)) {
     if (resource?.type !== "Microsoft.Resources/deployments") continue;
     problems.push(
-      ...tlsCaProblems(resource?.properties?.template, provider, path(symbol))
+      ...tlsCaProblems(
+        resource?.properties?.template,
+        provider,
+        path(symbol),
+        recipes
+      )
     );
   }
   return problems;

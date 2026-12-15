@@ -6555,7 +6555,7 @@ describe("TLS CA rules of a completed model", () => {
       );
       assert.match(
         result.stderr,
-        /error ca-parameter: parameters\.documentDbCaBundle: the @secure\(\) parameter "documentDbCaBundle" feeds a CA certificate \(its name, admin\.containers\.admin\.env\.MONGODB_TLS_CA_FILE\)\. Deploy fills a @secure\(\) parameter that has no default with random characters/u
+        /error ca-parameter: parameters\.documentDbCaBundle: the @secure\(\) parameter "documentDbCaBundle" feeds the CA of a managed database client \(admin\.containers\.admin\.env\.MONGODB_TLS_CA_FILE\)\. Deploy fills a @secure\(\) parameter that has no default with random characters/u
       );
     });
 
@@ -6888,6 +6888,7 @@ describe("TLS CA rules of a completed model", () => {
   it("checks Azure volumes and CA parameters in a local module", async () => {
     const module = localModuleResources(
       {
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
         web: web(
           {
             data: { emptyDir: {} },
@@ -6895,7 +6896,8 @@ describe("TLS CA rules of a completed model", () => {
               secretName: "[format('{0}-postgresql-rds-ca', parameters('db'))]"
             }
           },
-          ["dbCa"]
+          ["dbCa"],
+          { env: { PGSSLROOTCERT: { value: "[parameters('rootCaPem')]" } } }
         )
       },
       { db: { type: "string" }, rootCaPem: { type: "securestring" } }
@@ -6991,6 +6993,117 @@ describe("TLS CA rules of a completed model", () => {
     assert.match(result.stderr, /error rds-ca-mount: data\.web: web connects/u);
   });
 
+  describe("Recipes that the target Environment supplies", () => {
+    it("enforces every rule by default and skips them with --recipes supplied", async () => {
+      const { tlsCaProblems } = (await import(rules)) as {
+        tlsCaProblems: (
+          template: unknown,
+          provider: string,
+          parentPath?: string,
+          recipes?: string
+        ) => string[];
+      };
+      const noMount = JSON.parse(
+        template({
+          db: database("Radius.Data/postgreSqlDatabases", "orders"),
+          web: web(undefined, [])
+        })
+      );
+      const invented = JSON.parse(bicepFixture("ca-parameter"));
+      const leftover = JSON.parse(bicepFixture("rds-ca-mount"));
+      assert.match(tlsCaProblems(noMount, "aws").join("\n"), /rds-ca-mount/u);
+      assert.match(tlsCaProblems(invented, "aws").join("\n"), /ca-parameter/u);
+      assert.match(
+        tlsCaProblems(leftover, "azure").join("\n"),
+        /rds-ca-mount/u
+      );
+      for (const [model, provider] of [
+        [noMount, "aws"],
+        [invented, "aws"],
+        [leftover, "azure"]
+      ] as const) {
+        assert.deepEqual(tlsCaProblems(model, provider, "", "supplied"), []);
+        assert.notDeepEqual(tlsCaProblems(model, provider, "", "managed"), []);
+      }
+    });
+
+    it("prints the mode, and still fails a managed-pack model with no mount", () => {
+      const model = template({
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: web(undefined, [])
+      });
+      const managed = runComplete(model, aws);
+      assert.equal(managed.status, 1);
+      assert.match(
+        managed.stderr,
+        /TLS CA checks: the provider's managed Recipes\./u
+      );
+      assert.match(managed.stderr, /error rds-ca-mount: web: web connects/u);
+      const explicit = runComplete(model, [...aws, "--recipes", "managed"]);
+      assert.equal(explicit.status, 1);
+      const supplied = runComplete(model, [...aws, "--recipes", "supplied"]);
+      assert.equal(supplied.status, 0, supplied.stderr);
+      assert.match(
+        supplied.stderr,
+        /TLS CA checks skipped: --recipes supplied, so the target Environment's own Recipes give each database's CA\./u
+      );
+      const unknown = runComplete(model, [...aws, "--recipes", "custom"]);
+      assert.equal(unknown.status, 2);
+      assert.match(unknown.stderr, /--recipes must be managed, supplied\./u);
+    });
+  });
+
+  it.each([aws, azure])(
+    "accepts a supplied company CA for an outside service (%s)",
+    async (...args) => {
+      const result = await checkRules(
+        template(
+          {
+            companyCa: {
+              type: secretType,
+              properties: {
+                name: "company-ca",
+                properties: {
+                  codeReference: "src/http.ts#L1",
+                  data: { "ca.pem": { value: "[parameters('companyCa')]" } }
+                }
+              }
+            },
+            web: {
+              type: containersType,
+              properties: {
+                name: "web",
+                properties: {
+                  codeReference: "src/web.ts#L1",
+                  containers: {
+                    web: {
+                      image: "example/web:latest",
+                      env: {
+                        NODE_EXTRA_CA_CERTS: { value: "/etc/company-ca/ca.pem" }
+                      },
+                      volumeMounts: [
+                        {
+                          volumeName: "companyCa",
+                          mountPath: "/etc/company-ca"
+                        }
+                      ]
+                    }
+                  },
+                  volumes: {
+                    companyCa: { secretName: "[reference('companyCa').name]" }
+                  }
+                }
+              }
+            }
+          },
+          { companyCa: { type: "securestring" } }
+        ),
+        args[0] as string[]
+      );
+      assert.deepEqual(result, { status: 0, stderr: "" });
+    }
+  );
+
   describe("a @secure() parameter that feeds a CA certificate", () => {
     const secure = { type: "securestring" };
     function secret(data: object) {
@@ -7002,11 +7115,20 @@ describe("TLS CA rules of a completed model", () => {
         }
       };
     }
-    function app(env: object, data: object, mounts: object[] = []) {
+    function app(
+      env: object,
+      data: object,
+      mounts: object[] = [],
+      withDatabase = true
+    ) {
       return template(
         {
           appSecrets: secret(data),
+          ...(withDatabase ?
+            { db: database("Radius.Data/postgreSqlDatabases", "orders") }
+          : {}),
           web: {
+            ...(withDatabase ? { dependsOn: ["db"] } : {}),
             type: containersType,
             properties: {
               name: "web",
@@ -7037,10 +7159,10 @@ describe("TLS CA rules of a completed model", () => {
 
     it.each([
       [
-        "a secret key that names a CA",
+        "a mounted secret key that names a CA",
         {},
         { caBundle: { value: "[parameters('blob')]" } },
-        "appSecrets.data.caBundle"
+        "web.containers.web.volumeMounts /run/secrets/app/, key caBundle"
       ],
       [
         "a CA setting directly",
@@ -7064,26 +7186,57 @@ describe("TLS CA rules of a completed model", () => {
         "web.containers.web.env.SSL_CERT_FILE"
       ],
       [
+        "a CA secret key that another setting reads",
+        {
+          PGOPTIONS_FILE: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: "[reference('appSecrets').name]",
+                key: "rdsCaPem"
+              }
+            }
+          }
+        },
+        { rdsCaPem: { value: "[parameters('blob')]" } },
+        "web.containers.web.env.PGOPTIONS_FILE"
+      ],
+      [
         "a CA setting through a mounted file",
         { tlsCAFile: { value: "/run/secrets/app/blob" } },
         { blob: { value: "[parameters('blob')]" } },
         "web.containers.web.env.tlsCAFile"
       ]
     ])("fails %s", async (_, env, data, target) => {
-      const result = await checkRules(
-        app(env, data, [
-          { volumeName: "secrets", mountPath: "/run/secrets/app/" }
-        ]),
-        azure
-      );
-      assert.equal(result.status, 1);
-      assert.match(
-        result.stderr,
-        new RegExp(
-          `error ca-parameter: parameters\\.blob: the @secure\\(\\) parameter "blob" feeds a CA certificate \\(${escapeRegExp(target)}\\)`,
-          "u"
-        )
-      );
+      for (const args of [aws, azure]) {
+        const result = await checkRules(
+          app(env, data, [
+            { volumeName: "secrets", mountPath: "/run/secrets/app/" }
+          ]),
+          args
+        );
+        assert.equal(result.status, 1);
+        assert.match(
+          result.stderr,
+          new RegExp(
+            `error ca-parameter: parameters\\.blob: the @secure\\(\\) parameter "blob" feeds the CA of a managed database client \\([^)]*${escapeRegExp(target)}`,
+            "u"
+          )
+        );
+        // The same wiring for a client of no managed database is the app's
+        // own CA input, such as one the user supplies for an outside service.
+        assert.deepEqual(
+          await checkRules(
+            app(
+              env,
+              data,
+              [{ volumeName: "secrets", mountPath: "/run/secrets/app/" }],
+              false
+            ),
+            args
+          ),
+          { status: 0, stderr: "" }
+        );
+      }
     });
 
     it("accepts the app's own secrets, its own certificate, and a trust store password", async () => {
@@ -7111,8 +7264,10 @@ describe("TLS CA rules of a completed model", () => {
           },
           [{ volumeName: "secrets", mountPath: "/run/secrets/app" }]
         ),
-        aws
+        azure
       );
+      // A database client's own secrets and trust store password are not
+      // its CA.
       assert.equal(result.status, 0, result.stderr);
     });
   });
