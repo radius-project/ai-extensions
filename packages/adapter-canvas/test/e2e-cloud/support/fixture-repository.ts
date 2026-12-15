@@ -213,6 +213,7 @@ export interface FixtureSelection {
   readonly repository: string;
   readonly baselineSha: string;
   readonly awsBaselineSha: string;
+  readonly awsRecipesBaselineSha: string;
   readonly awsFailedDeploySha: string;
   readonly awsFixedDeploySha: string;
   /** Whether a developer pointed the run at their own copy. */
@@ -224,6 +225,7 @@ export const PINNED_FIXTURE: FixtureSelection = {
   repository: FIXTURE_REPOSITORY,
   baselineSha: FIXTURE_BASELINE_SHA,
   awsBaselineSha: FIXTURE_AWS_BASELINE_SHA,
+  awsRecipesBaselineSha: FIXTURE_AWS_RECIPES_BASELINE_SHA,
   awsFailedDeploySha: FIXTURE_AWS_FAILED_DEPLOY_SHA,
   awsFixedDeploySha: FIXTURE_AWS_FIXED_DEPLOY_SHA,
   overridden: false
@@ -231,12 +233,13 @@ export const PINNED_FIXTURE: FixtureSelection = {
 
 /**
  * Point a local run at the developer's own fixture copy. A copy's commits are
- * not the pinned ones, so all five are set together or not at all.
+ * not the pinned ones, so all six are set together or not at all.
  */
 export const FIXTURE_OVERRIDE_VARIABLES = [
   "RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY",
   "RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA",
   "RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA",
+  "RADIUS_CLOUD_E2E_FIXTURE_AWS_RECIPES_BASELINE_SHA",
   "RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA",
   "RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA"
 ] as const;
@@ -288,24 +291,33 @@ export function resolveFixtureSelection(
       throw new Error(
         `${name} must be a full 40-character commit SHA; received "${shas[i]}".`
       );
+    if (UNSET_SHA_PATTERN.test(shas[i]))
+      throw new Error(`${name} must name a real commit, not all zeros.`);
   });
-  const [baselineSha, awsBaselineSha, awsFailedDeploySha, awsFixedDeploySha] =
-    shas.map((sha) => sha.toLowerCase());
+  const [
+    baselineSha,
+    awsBaselineSha,
+    awsRecipesBaselineSha,
+    awsFailedDeploySha,
+    awsFixedDeploySha
+  ] = shas.map((sha) => sha.toLowerCase());
   if (
     new Set([
       baselineSha,
       awsBaselineSha,
+      awsRecipesBaselineSha,
       awsFailedDeploySha,
       awsFixedDeploySha
     ]).size !== shas.length
   )
     throw new Error(
-      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name four different commits.`
+      `${FIXTURE_OVERRIDE_VARIABLES.slice(1).join(", ")} must name five different commits.`
     );
   return {
     repository,
     baselineSha,
     awsBaselineSha,
+    awsRecipesBaselineSha,
     awsFailedDeploySha,
     awsFixedDeploySha,
     overridden: true
@@ -313,23 +325,21 @@ export function resolveFixtureSelection(
 }
 
 /**
- * The commit the AWS journey's profile resets the fixture to. A developer's
- * own AWS baseline serves every profile. With the shared fixture, the recipe
- * stage and the S3 case need the recipes baseline pinned, and refuse to start
- * while it is all zeros.
+ * The commit the AWS journey's profile resets the fixture to: the AWS
+ * baseline for the baseline profile, and the recipes baseline for the recipe
+ * stage and the S3 case. Those refuse to start while the recipes pin is all
+ * zeros; an override can't be.
  */
 export function selectAwsBaselineSha(
   fixture: FixtureSelection,
-  profile: AwsJourneyProfile,
-  recipesSha: string = FIXTURE_AWS_RECIPES_BASELINE_SHA
+  profile: AwsJourneyProfile
 ): string {
-  if (fixture.overridden || profile === "baseline")
-    return fixture.awsBaselineSha;
-  if (UNSET_SHA_PATTERN.test(recipesSha))
+  if (profile === "baseline") return fixture.awsBaselineSha;
+  if (UNSET_SHA_PATTERN.test(fixture.awsRecipesBaselineSha))
     throw new Error(
       `The AWS recipes baseline isn't pinned yet: FIXTURE_AWS_RECIPES_BASELINE_SHA in test/e2e-cloud/support/fixture-repository.ts is all zeros, so the ${profile} profile can't run. Pin the fixture's baselines/aws-recipes commit, or run the baseline profile.`
     );
-  return recipesSha;
+  return fixture.awsRecipesBaselineSha;
 }
 
 /**
@@ -339,15 +349,14 @@ export function selectAwsBaselineSha(
  */
 export function otherFixtureBaselines(
   fixture: FixtureSelection,
-  own: string,
-  recipesSha: string = FIXTURE_AWS_RECIPES_BASELINE_SHA
+  own: string
 ): string[] {
   const all = [
     fixture.baselineSha,
     fixture.awsBaselineSha,
-    ...(fixture.overridden || UNSET_SHA_PATTERN.test(recipesSha) ?
+    ...(UNSET_SHA_PATTERN.test(fixture.awsRecipesBaselineSha) ?
       []
-    : [recipesSha])
+    : [fixture.awsRecipesBaselineSha])
   ].map((sha) => sha.toLowerCase());
   return [...new Set(all)].filter((sha) => sha !== own.toLowerCase());
 }
