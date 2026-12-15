@@ -1,5 +1,5 @@
 export { generateVerifyWorkflow, verifyTemplateFile } from "./verify.js";
-export { AWS_RADIUS_TYPES } from "./aws-radius-release.js";
+export { AWS_BICEP_TYPES, AWS_RADIUS_TYPES } from "./aws-radius-release.js";
 export {
   generateDeployWorkflow,
   RADIUS_REF,

@@ -7,7 +7,8 @@
 // registrations and digest-verified implementations from the release-pinned
 // Recipe pack, and wires the matching Radius extension into staged bicepconfig.json.
 // An AWS run (--provider aws) reads and pins AWS_RADIUS_TYPES instead, the newer
-// Radius types that AWS models compile against.
+// Radius types that AWS models compile against, and pins AWS_BICEP_TYPES as the
+// AWS Bicep extension.
 //
 // It prints a readable card for each type and a short Recipe summary, and saves
 // the full JSON contract outside the repository, at the path it prints last.
@@ -39,7 +40,10 @@ import {
   AWS_EKS_RECIPE_PACK,
   RECIPE_PACK_REPO
 } from "../../../../../packages/core/src/modeling/recipe-pack.ts";
-import { AWS_RADIUS_TYPES } from "../../../../../packages/core/src/workflows/aws-radius-release.ts";
+import {
+  AWS_BICEP_TYPES,
+  AWS_RADIUS_TYPES
+} from "../../../../../packages/core/src/workflows/aws-radius-release.ts";
 import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -361,18 +365,6 @@ function isAwsTypesPin(ref) {
   );
 }
 
-const RADIUS_GHCR_EXTENSION = "br:ghcr.io/radius-project/bicep-types-radius:";
-const AWS_GHCR_EXTENSION = "br:ghcr.io/radius-project/bicep-types-aws:";
-
-// The AWS Bicep extension that a Recipe for AWS declares with `extension aws`.
-// Radius publishes it beside the Radius extension, with the same tag. A Radius
-// release whose extension is not on GHCR has no AWS extension.
-function awsExtensionFor(extension) {
-  return extension.startsWith(RADIUS_GHCR_EXTENSION) ?
-      AWS_GHCR_EXTENSION + extension.slice(RADIUS_GHCR_EXTENSION.length)
-    : undefined;
-}
-
 // `extension` is the managed CLI's Radius extension. `provider` is the run's
 // `--provider`, or undefined for a run without one.
 export async function writeStagedBicepConfig(
@@ -429,9 +421,11 @@ export async function writeStagedBicepConfig(
     ) ?
       target
     : configured;
+  // The AWS Bicep extension that a Recipe for AWS declares with `extension
+  // aws`, pinned like the AWS Radius types. A configured one is kept.
   const aws =
     provider === "aws" && extensions.aws === undefined ?
-      awsExtensionFor(extension)
+      AWS_BICEP_TYPES.extension
     : undefined;
 
   const output = {

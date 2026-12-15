@@ -367,6 +367,7 @@ export {
   DELETE_ENV_GUARD_STEP_NAME,
   DELETE_AZURE_FILE,
   DELETE_AWS_FILE,
+  AWS_BICEP_TYPES,
   AWS_RADIUS_TYPES
 } from "./workflows/index.js";
 export type {
