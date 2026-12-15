@@ -6085,6 +6085,16 @@ describe("TLS CA rules of a completed model", () => {
       "[parameters('caSecret')]"
     ],
     [
+      "a shorter expression when a parameter in the name has no default",
+      "[format('{0}-db', parameters('caSecret'))]",
+      "[format('{0}-rds-ca', reference('db').name)]"
+    ],
+    [
+      "a name built from another parameter without a default",
+      "[format('{0}-db', parameters('caSecret'))]",
+      "[format('{0}-db-rds-ca', parameters('caSecret'))]"
+    ],
+    [
       "a shorter expression when the name is unknown",
       "[parameters('caSecret')]",
       "[format('{0}-rds-ca', reference('db').name)]"
@@ -6227,6 +6237,7 @@ describe("TLS CA rules of a completed model", () => {
     const result = await checkRules(
       template({
         untyped: { properties: {} },
+        primitive: 5,
         db: database("Radius.Data/postgreSqlDatabases", "orders"),
         bare: { type: containersType, dependsOn: ["db"] },
         odd: {
@@ -6238,7 +6249,13 @@ describe("TLS CA rules of a completed model", () => {
                 a: { volumeMounts: "dbCa", env: "x" },
                 b: { volumeMounts: [{ mountPath: 1 }, null] }
               },
-              volumes: { dbCa: null }
+              volumes: {
+                dbCa: null,
+                primitiveCa: {
+                  secretName:
+                    "[format('{0}-rds-ca', reference('primitive').name)]"
+                }
+              }
             }
           },
           dependsOn: ["db"]
@@ -6480,6 +6497,12 @@ describe("TLS CA rules of a completed model", () => {
     ["javaxNetSslTrustStore", true],
     ["REQUESTS_CA_BUNDLE", true],
     ["CACHE_TTL", false],
+    ["recordsCachePassword", false],
+    ["cardsCatalogApiKey", false],
+    ["REWARDS_CACHE_TOKEN", false],
+    ["replicaPath", false],
+    ["rdsCaBundle", true],
+    ["CA_FILE", true],
     ["TLS_CERT_FILE", false],
     ["DB_CERTIFICATE_KEY", false],
     ["LOCALE", false]

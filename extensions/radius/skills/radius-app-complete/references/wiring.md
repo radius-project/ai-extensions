@@ -85,10 +85,12 @@ Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/post
 | node-postgres (`pg`) | `sslmode=verify-full&sslrootcert=<file>` in the connection string, or `ssl: { ca: <file contents> }`. It reads `sslmode=require` as `verify-full`, so `require` without the CA fails. |
 | Npgsql | `SSL Mode=VerifyFull;Root Certificate=<file>` |
 | mysql2 and mysql for Node.js | `ssl: { ca: <file contents> }` |
-| MySQL CLI and C clients, PyMySQL, mysqlclient | `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<file>`, or `ssl_ca=<file>` |
+| MySQL CLI and C clients | `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<file>` |
+| PyMySQL | `ssl_ca=<file>`, `ssl_verify_cert=True`, and `ssl_verify_identity=True`: `ssl_ca` alone does not verify |
+| mysqlclient | `ssl={'ca': <file>}` and `ssl_mode='VERIFY_IDENTITY'` |
 | MongoDB drivers for Node.js, Python, and Go, mongosh | `tls=true&tlsCAFile=<file>` in the URI, or the app's own CA file setting |
 | tedious and mssql for Node.js | `options: { encrypt: true, cryptoCredentialsDetails: { ca: <file contents> } }` |
-| ODBC Driver 18, .NET on Linux (SqlClient, the MongoDB driver), Go `crypto/tls` | `SSL_CERT_FILE=<file>`. It replaces the system trust store, so use it only when the process makes no other TLS calls. |
+| ODBC Driver 18, .NET on Linux (SqlClient, the MongoDB driver), Go | `SSL_CERT_FILE=<file>`. It replaces the system CA bundle file, so use it only when the process makes no other TLS calls. |
 | JDBC | PostgreSQL: `sslmode=verify-full&sslrootcert=<file>`. MariaDB Connector/J: `serverSslCert=<file>`. MySQL Connector/J, the SQL Server driver, and the Java MongoDB driver read only a trust store (`trustCertificateKeyStoreUrl`, `trustStore`, `javax.net.ssl.trustStore`): when the image has `keytool`, build one from the file in `command` before the app starts. |
 | A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. |
 

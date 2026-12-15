@@ -363,6 +363,14 @@ grep -q "RADIUS_DEPLOY_PARAMS has documentDbCaBundle, which the application temp
 grep -q "random" "${TEST_ROOT}/json-params.out" &&
     fail "the notice must not print a stored value"
 
+# A key can't add a workflow command of its own.
+DEPLOY_PARAMS_JSON='{"bad\n::error::forged":"x","pct%":"y"}'
+run_deploy_params_json_case '{}'
+[[ "$(wc -l <"${TEST_ROOT}/json-params.out")" -eq 1 ]] ||
+    fail "expected the notice on one line"
+grep -q 'has bad ::error::forged pct%25,' "${TEST_ROOT}/json-params.out" ||
+    fail "expected escaped key names in the notice"
+
 # Names match without case, as ARM does, and keep the stored spelling.
 DEPLOY_PARAMS_JSON='{"MONGODBPASSWORD":"m0ngo"}'
 run_deploy_params_json_case '{"mongoDbPassword":{"type":"securestring"}}'

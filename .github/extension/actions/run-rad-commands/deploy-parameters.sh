@@ -208,7 +208,12 @@ append_deploy_params_json_params() {
         DEPLOY_JSON_APP_PARAMS+=(--parameters "${name}=${value}")
     done < <(printf '%s' "${DEPLOY_PARAMS_JSON}" | jq -r 'keys_unsorted[]' 2>/dev/null)
     if ((${#skipped[@]} > 0)); then
-        echo "::notice::RADIUS_DEPLOY_PARAMS has ${skipped[*]}, which the application template doesn't declare, so they aren't passed to rad deploy."
+        # Escape workflow-command metacharacters, as for the missing-file error.
+        name="${skipped[*]}"
+        name=${name//'%'/'%25'}
+        name=${name//$'\r'/'%0D'}
+        name=${name//$'\n'/'%0A'}
+        echo "::notice::RADIUS_DEPLOY_PARAMS has ${name}, which the application template doesn't declare, so they aren't passed to rad deploy."
     fi
 }
 

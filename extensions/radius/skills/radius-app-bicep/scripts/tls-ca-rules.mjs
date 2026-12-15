@@ -94,10 +94,16 @@ function isPlainObject(value) {
 // The ARM functions that a CA Secret name uses. An expression with any other
 // function, or a value that the model doesn't fix, evaluates to undefined.
 const FUNCTIONS = {
-  format: (text, ...args) =>
-    typeof text === "string" ?
-      text.replace(/\{(\d+)\}/gu, (_, n) => String(args[Number(n)]))
-    : undefined,
+  format: (text, ...args) => {
+    if (typeof text !== "string") return undefined;
+    let known = true;
+    const result = text.replace(/\{(\d+)\}/gu, (_, n) => {
+      const arg = args[Number(n)];
+      if (!["string", "number", "boolean"].includes(typeof arg)) known = false;
+      return String(arg);
+    });
+    return known ? result : undefined;
+  },
   if: (condition, yes, no) =>
     typeof condition === "boolean" ?
       condition ? yes
@@ -316,7 +322,7 @@ function resourceNames(template) {
     cache.set(key, undefined);
     const resource = resources[key];
     const value =
-      resource === undefined || "copy" in resource ?
+      !isPlainObject(resource) || "copy" in resource ?
         undefined
       : evaluate(
           resource?.properties?.name,
@@ -383,19 +389,38 @@ function azureMountProblems(template, path, names) {
   return problems;
 }
 
-// Whether a setting, parameter, or secret key names a CA certificate.
+const CA_WORDS = [
+  "ca",
+  "cabundle",
+  "cacert",
+  "cacerts",
+  "cafile",
+  "capath",
+  "rootcert",
+  "truststore",
+  "certificateauthority",
+  "rdsca",
+  "sslcertfile",
+  "sslcertdir"
+];
+
+// Whether a setting, parameter, or secret key names a CA certificate: one of
+// CA_WORDS spelled as whole words, such as `CA_FILE` or `tlsCAFile`, or at the
+// end of one word, such as `PGSSLROOTCERT`.
 export function namesCaCertificate(name) {
   const tokens = name
     .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
     .toLowerCase()
     .split(/[^a-z0-9]+/u)
     .filter((token) => token !== "");
-  return (
-    tokens.includes("ca") ||
-    /cabundle|cafile|cacert|capath|rootcert|truststore|certificateauthority|rdsca|sslcertfile|sslcertdir/u.test(
-      tokens.join("")
-    )
-  );
+  return tokens.some((token, start) => {
+    if (CA_WORDS.some((word) => word.length > 2 && token.endsWith(word)))
+      return true;
+    let words = "";
+    return tokens
+      .slice(start)
+      .some((next) => CA_WORDS.includes((words += next)));
+  });
 }
 
 const PARAMETER_REFERENCE = /^\[parameters\('([^']+)'\)\]$/u;
