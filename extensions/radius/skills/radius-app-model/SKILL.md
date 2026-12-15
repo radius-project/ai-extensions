@@ -67,7 +67,7 @@ When a workload keeps data on its own disk, such as a SQLite file, uploaded file
 
 ### Connections
 
-A uses B when A's code or configuration connects to B. Write each connection as `dependsOn: [b]` on A. The image reference and a route's destination already connect their resources. Do not add a connection for start order alone, and avoid cycles.
+A uses B when A's code or configuration connects to B. Write each connection as `dependsOn: [b]` on A. The image reference and a route's destination already connect their resources. Do not add a connection for start order alone, and avoid cycles. When several instances of object storage, an AI model, search, or a custom type for an IAM-only service come from one resource loop, loop over a literal array, a `range` of fixed numbers, or a variable built only from those, not over a parameter or a variable set from one. On AWS, each workload that uses them needs a connection to each instance, which Stage 3 can write only when the model fixes how many there are.
 
 ### Routes
 
