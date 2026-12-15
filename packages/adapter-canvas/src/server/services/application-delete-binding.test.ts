@@ -16,6 +16,33 @@ import {
   workflowFile
 } from "../../../test/support/server/application-delete-fixture.js";
 
+const confirmed = {
+  deploymentId: approved.deploymentId,
+  runUrl: approved.runUrl,
+  runAttempt: approved.runAttempt,
+  provider: approved.provider
+};
+// The listing restored an older row past run 7, which failed before changing
+// anything, so the delete confirms run 5's row and names record 42.
+const restored = {
+  ...row,
+  status: "success",
+  deploymentId: "40",
+  runUrl: `https://github.com/${target.repo}/actions/runs/5`,
+  preflightFailure: { workflow: "deploy" as const, runUrl: approved.runUrl },
+  deleteAnchor: {
+    deploymentId: approved.deploymentId,
+    runUrl: approved.runUrl,
+    runAttempt: approved.runAttempt
+  }
+};
+const restoredConfirmation = {
+  deploymentId: restored.deploymentId,
+  runUrl: restored.runUrl,
+  runAttempt: 1,
+  provider: approved.provider
+};
+
 describe("selected application delete binding", () => {
   it.each([
     ["shutdown", "runtime has shut down"],
@@ -229,7 +256,8 @@ describe("selected application delete binding", () => {
           selected.execute(
             target,
             { ...approved, ...(force ? { forceProof } : {}) },
-            force
+            force,
+            confirmed
           )
         ).rejects.toThrow(
           scenario === "missing template" ? "template is unavailable"
@@ -302,7 +330,8 @@ describe("selected application delete binding", () => {
           selected.execute(
             target,
             { ...approved, ...(force ? { forceProof: proof } : {}) },
-            force
+            force,
+            confirmed
           )
         ).resolves.toMatchObject(
           scenario === "uncertain" ?
@@ -311,6 +340,64 @@ describe("selected application delete binding", () => {
         );
         expect(post).toHaveBeenCalledOnce();
         expect(resolve).toHaveBeenCalledOnce();
+      });
+    }
+  );
+
+  it("dispatches the newest record for a row restored past a run that changed nothing", async () => {
+    await fixture(async ({ ports, run }) => {
+      const resolve = vi.fn(async () => restored);
+      ports.resolveDeploymentWith = () => resolve;
+      const original = run.getMockImplementation();
+      if (!original) throw new Error("Missing GitHub fixture");
+      const post = vi.fn(
+        async (options: Parameters<SelectedGhExecutor["run"]>[1]) => {
+          expect(JSON.parse(options?.stdin ?? "").inputs).toMatchObject({
+            approved_deployment_id: "42",
+            approved_run_id: "7",
+            approved_run_attempt: "1"
+          });
+          return {
+            code: 0,
+            stderr: "",
+            stdout: 'HTTP/2 200\n\n{"workflow_run_id":8}'
+          };
+        }
+      );
+      run.mockImplementation(async (...args) =>
+        args[0].includes("POST") ? post(args[1]) : original(...args)
+      );
+      const selected = await createApplicationDeleteBinding(ports)(login);
+      await expect(
+        selected.execute(target, approved, false, restoredConfirmation)
+      ).resolves.toMatchObject({ kind: "accepted", runId: 8 });
+      expect(post).toHaveBeenCalledOnce();
+      expect(resolve).toHaveBeenCalledOnce();
+    });
+  });
+
+  it.each([
+    ["a newer record", { deploymentId: "43" }],
+    [
+      "another run",
+      { runUrl: `https://github.com/${target.repo}/actions/runs/9` }
+    ],
+    ["another attempt", { runAttempt: 2 }]
+  ])(
+    "refuses a restored row whose anchor moved to %s before dispatch",
+    async (_name, moved) => {
+      await fixture(async ({ ports, run }) => {
+        ports.resolveDeploymentWith = () => async () => ({
+          ...restored,
+          deleteAnchor: { ...restored.deleteAnchor, ...moved }
+        });
+        const selected = await createApplicationDeleteBinding(ports)(login);
+        await expect(
+          selected.execute(target, approved, false, restoredConfirmation)
+        ).rejects.toThrow("deployment or force evidence changed");
+        expect(run.mock.calls.some(([args]) => args.includes("POST"))).toBe(
+          false
+        );
       });
     }
   );

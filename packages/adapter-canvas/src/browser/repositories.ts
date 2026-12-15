@@ -87,6 +87,8 @@ export interface DeploymentInfo {
   };
   diagnostic?: string;
   identity?: { state: "known" } | { state: "unavailable"; reason: string };
+  // A newer run that failed before changing anything; this row stays current.
+  preflightFailure?: { workflow: "deploy" | "delete"; runUrl: string };
   recovery?: {
     runId: number;
     runAttempt: number;
@@ -248,6 +250,9 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
             runUrl: readString(selection, "runUrl")
           }
         : undefined;
+      const preflight = readRecord(entry, "preflightFailure");
+      const preflightWorkflow = readString(preflight, "workflow");
+      const preflightRunUrl = readString(preflight, "runUrl");
       return {
         app: known ? app : "",
         environment: readString(entry, "environment"),
@@ -264,6 +269,17 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
         : {}),
         ...(parsedRecovery ? { recovery: parsedRecovery } : {}),
         ...(cleanupSelection ? { cleanupSelection } : {}),
+        ...((
+          (preflightWorkflow === "deploy" || preflightWorkflow === "delete") &&
+          preflightRunUrl !== ""
+        ) ?
+          {
+            preflightFailure: {
+              workflow: preflightWorkflow,
+              runUrl: preflightRunUrl
+            }
+          }
+        : {}),
         identity:
           known ?
             { state: "known" }

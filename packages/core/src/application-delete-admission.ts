@@ -21,6 +21,34 @@ export interface AdmittedApplicationDelete {
   forceProof?: { artifactId: number; digest: string };
 }
 
+/** The row the user confirmed in the listing. */
+export interface ConfirmedApplicationDelete {
+  deploymentId?: string;
+  runUrl?: string;
+  provider: string;
+  runAttempt: number;
+}
+
+/**
+ * True when a re-admission dispatches the same record, run, and force proof.
+ * A row restored past a run that changed nothing dispatches its anchor, which
+ * can move while the confirmed row stays the same.
+ */
+export function sameAdmittedApplicationDelete(
+  admitted: AdmittedApplicationDelete,
+  refreshed: AdmittedApplicationDelete
+): boolean {
+  return (
+    admitted.deploymentId === refreshed.deploymentId &&
+    admitted.runId === refreshed.runId &&
+    admitted.runAttempt === refreshed.runAttempt &&
+    admitted.runUrl === refreshed.runUrl &&
+    admitted.provider === refreshed.provider &&
+    admitted.forceProof?.artifactId === refreshed.forceProof?.artifactId &&
+    admitted.forceProof?.digest === refreshed.forceProof?.digest
+  );
+}
+
 type ApplicationDeleteAdmission =
   | { kind: "admitted"; identity: AdmittedApplicationDelete }
   | { kind: "state-unreadable" }
@@ -34,12 +62,7 @@ type ApplicationDeleteAdmission =
 
 export async function admitApplicationDelete(
   target: ApplicationDeleteTarget,
-  expected: {
-    deploymentId?: string;
-    runUrl?: string;
-    provider: string;
-    runAttempt: number;
-  },
+  expected: ConfirmedApplicationDelete,
   force: boolean,
   ports: {
     resolveDeployment(
@@ -98,8 +121,10 @@ export async function admitApplicationDelete(
         "The deployment run attempt changed or could not be verified. Refresh the deployment listing and confirm again."
     };
   }
-  const runId = current && deploymentRunId(target.repo, current.runUrl);
-  if (!current || !runId || !/^[1-9]\d*$/.test(current.deploymentId)) {
+  // The caller confirmed the row it saw; the delete names the newest record.
+  const anchor = current && (current.deleteAnchor ?? current);
+  const runId = anchor && deploymentRunId(target.repo, anchor.runUrl);
+  if (!anchor || !runId || !/^[1-9]\d*$/.test(anchor.deploymentId)) {
     return {
       kind: "identity-refused",
       status: 409,
@@ -108,10 +133,10 @@ export async function admitApplicationDelete(
     };
   }
   const identity = {
-    deploymentId: current.deploymentId,
+    deploymentId: anchor.deploymentId,
     runId,
-    runAttempt: expected.runAttempt,
-    runUrl: current.runUrl,
+    runAttempt: current.deleteAnchor?.runAttempt ?? expected.runAttempt,
+    runUrl: anchor.runUrl,
     provider: current.provider
   };
   if (!force) return { kind: "admitted", identity };
