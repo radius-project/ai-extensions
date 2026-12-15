@@ -97,6 +97,7 @@ function hang<T>(): Promise<T> {
 export class OutsideWorld {
   readonly calls: OutsideCall[] = [];
   private plan: Plan | null = null;
+  private interleaved: { at: number; work: () => Promise<void> } | null = null;
   private crashedAt: number | null = null;
   private crash = OutsideWorld.signal();
 
@@ -143,6 +144,16 @@ export class OutsideWorld {
     onStop: () => void = () => {}
   ): void {
     this.plan = { at: -1, match, kind, onStop };
+  }
+
+  /**
+   * Run `work`, such as another session's operation, just before the call
+   * `at` places after the calls made so far is sent. The run waits for it.
+   */
+  interleave(at: number, work: () => Promise<void>): number {
+    const index = this.calls.length + at;
+    this.interleaved = { at: index, work };
+    return index;
   }
 
   /** Resolves once the planned crash ends the process. */
@@ -248,6 +259,11 @@ export class OutsideWorld {
     // before it spawns the next command.
     await Promise.resolve();
     if (this.crashed) return hang();
+    if (this.interleaved?.at === call.index) {
+      const { work } = this.interleaved;
+      this.interleaved = null;
+      await work();
+    }
     if (this.plan?.match && this.plan.at < 0 && this.plan.match(call)) {
       this.plan.at = call.index;
     }
