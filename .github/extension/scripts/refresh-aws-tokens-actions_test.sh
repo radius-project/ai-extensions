@@ -99,6 +99,7 @@ load_declared_app_params() {
     printf 'load parameters %s\n' "$1" >>"${CALLS}"
 }
 append_generated_app_params() { GENERATED_APP_PARAMS=(); }
+append_param_secret_params() { SECRET_APP_PARAMS=(); }
 EOF
 
 # The fake refresher records each call with the AWS settings it received.
