@@ -11,7 +11,7 @@ A Recipe deploys each Radius resource type on a platform. The provider's Recipe 
 
 ## What Stage 2 changes
 
-Only the values that the check reports as breaking the provider's rules, and only when the app's source lets the app use another value, and the Recipes of custom resource types. Nothing else: no resources, connections, images, ports, names, credentials, or settings. If you see a problem outside these values, such as a missing service, name it in your reply for Stage 1 or Stage 3 to fix.
+Only the values that the check reports as breaking the provider's rules, and only when the app's source lets the app use another value, the settings that the check says to remove, and the Recipes of custom resource types. Nothing else: no resources, connections, images, ports, names, credentials, or settings. If you see a problem outside these values, such as a missing service, name it in your reply for Stage 1 or Stage 3 to fix.
 
 No change is the correct result when every value meets the rules. Most models need no change.
 
