@@ -62,10 +62,11 @@ On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Ama
 
 ```bicep
 // On the containers resource, one volume for each of these databases that it connects to.
-// The Recipe names the Secret with this expression: copy it with your database's symbolic name.
+// The Recipe names the Secret with this expression: copy it with your database's symbolic name,
+// and its type's word before -rds-ca: mysql, postgresql, sqlserver, or mongodb.
 volumes: {
   postgresDbCa: {
-    secretName: '${length(postgresDb.name) <= 43 && postgresDb.name == toLower(postgresDb.name) ? postgresDb.name : '${toLower(take(postgresDb.name, 29))}-${uniqueString(postgresDb.name)}'}-rds-ca'
+    secretName: '${length(postgresDb.name) <= 43 && postgresDb.name == toLower(postgresDb.name) ? postgresDb.name : '${toLower(take(postgresDb.name, 29))}-${uniqueString(postgresDb.name)}'}-postgresql-rds-ca'
   }
 }
 // On each container that connects to it:

@@ -5,27 +5,35 @@
 // CA, which default trust stores lack, so a client that verifies TLS fails
 // without it. Each aws-eks Recipe for these types stores the regional bundle as
 // `ca.pem` in a Kubernetes Secret, which a workload mounts. The Secret name is
-// RDS_CA_SECRET_EXPRESSION, the rule of `rdsCaSecretName` in the Recipes'
-// shared Data/shared/aws-rds-ca/rds-ca.bicep in resource-types-contrib.
+// rdsCaSecretExpression, the rule of `rdsCaSecretName` in the Recipes' shared
+// Data/shared/aws-rds-ca/rds-ca.bicep in resource-types-contrib. Its engine
+// word keeps databases of different types with the same name apart.
 //
 // On any provider, deploy fills a @secure() parameter that has no default with
 // random characters, so a CA certificate can't come from one.
 
 const RDS_CA_TYPES = new Map([
-  ["Radius.Data/mySqlDatabases", "MySQL"],
-  ["Radius.Data/postgreSqlDatabases", "PostgreSQL"],
-  ["Radius.Data/sqlServerDatabases", "SQL Server"],
-  ["Radius.Data/mongoDatabases", "MongoDB"]
+  ["Radius.Data/mySqlDatabases", { label: "MySQL", engine: "mysql" }],
+  [
+    "Radius.Data/postgreSqlDatabases",
+    { label: "PostgreSQL", engine: "postgresql" }
+  ],
+  [
+    "Radius.Data/sqlServerDatabases",
+    { label: "SQL Server", engine: "sqlserver" }
+  ],
+  ["Radius.Data/mongoDatabases", { label: "MongoDB", engine: "mongodb" }]
 ]);
 const CONTAINERS_TYPE = "Radius.Compute/containers";
 const SECRETS_TYPE = "Radius.Security/secrets";
 const RDS_CA_SUFFIX = "-rds-ca";
 
 // The Bicep expression that gives a database's CA Secret name, for the
-// symbolic name of its resource. references/wiring.md shows the same text.
-export function rdsCaSecretExpression(symbol) {
+// symbolic name of its resource and its engine word. references/wiring.md shows
+// the same text.
+export function rdsCaSecretExpression(symbol, engine) {
   const name = `${symbol}.name`;
-  return `'\${length(${name}) <= 43 && ${name} == toLower(${name}) ? ${name} : '\${toLower(take(${name}, 29))}-\${uniqueString(${name})}'}-rds-ca'`;
+  return `'\${length(${name}) <= 43 && ${name} == toLower(${name}) ? ${name} : '\${toLower(take(${name}, 29))}-\${uniqueString(${name})}'}-${engine}-rds-ca'`;
 }
 
 // ARM's uniqueString: MurmurHash64 of the UTF-8 arguments joined with `-`, in
@@ -79,12 +87,12 @@ export function uniqueString(...values) {
   return result;
 }
 
-export function rdsCaSecretName(resourceName) {
+export function rdsCaSecretName(resourceName, engine) {
   const base =
     resourceName.length <= 43 && resourceName === resourceName.toLowerCase() ?
       resourceName
     : `${resourceName.slice(0, 29).toLowerCase()}-${uniqueString(resourceName)}`;
-  return `${base}${RDS_CA_SUFFIX}`;
+  return `${base}-${engine}${RDS_CA_SUFFIX}`;
 }
 
 function isPlainObject(value) {
@@ -265,7 +273,7 @@ const PROBE_NAMES = [
 // Whether `secretName` is the CA Secret of the resource `symbol`. When the
 // model fixes the resource's name, the value must equal the rule's result for
 // it; otherwise the expression must give the rule's result for every name.
-function namesRdsCaSecret(secretName, symbol, template, names) {
+function namesRdsCaSecret(secretName, symbol, engine, template, names) {
   const own = names(symbol);
   const probes = own === undefined ? PROBE_NAMES : [own];
   return probes.every((probe) => {
@@ -275,7 +283,7 @@ function namesRdsCaSecret(secretName, symbol, template, names) {
         other.replace(/\[\d+\]$/u, "") === symbol ? probe : names(other)
       )
     );
-    return value === rdsCaSecretName(probe);
+    return value === rdsCaSecretName(probe, engine);
   });
 }
 
@@ -343,23 +351,25 @@ function mountProblems(template, path, names) {
     const mounted = mountedVolumes(resource);
     const volumes = volumeEntries(resource);
     for (const target of new Set(dependencySymbols(resource))) {
-      const engine = RDS_CA_TYPES.get(radiusType(resources[target]));
-      if (engine === undefined) continue;
+      const database = RDS_CA_TYPES.get(radiusType(resources[target]));
+      if (database === undefined) continue;
+      const { label, engine } = database;
+      const expression = rdsCaSecretExpression(target, engine);
       const matching = volumes.filter(([, volume]) =>
-        namesRdsCaSecret(volume.secretName, target, template, names)
+        namesRdsCaSecret(volume.secretName, target, engine, template, names)
       );
       if (matching.some(([key]) => mounted.has(key.toLowerCase()))) continue;
       const own = names(target);
       const secret =
         own === undefined ? "Kubernetes Secret" : (
-          `Kubernetes Secret ${rdsCaSecretName(own)}`
+          `Kubernetes Secret ${rdsCaSecretName(own, engine)}`
         );
       const volume = `${target}Ca`;
       problems.push(
         matching.length > 0 ?
           `${path(symbol)}: the volume ${matching[0][0]} holds the Amazon RDS CA of ${target}, and no container mounts it. Mount it in each container that connects to ${target}, and point the client's CA setting at <mountPath>/ca.pem, as references/wiring.md shows.`
-        : `${path(symbol)}: ${symbol} connects to the AWS ${engine} database ${target}, whose certificate chains to the Amazon RDS CA, which default trust stores lack. Its Recipe stores the CA as ca.pem in the ${secret}. ` +
-            `Add \`volumes: { ${volume}: { secretName: ${rdsCaSecretExpression(target)} } }\` to ${symbol}, mount ${volume} in each container that connects to ${target}, and point the client's CA setting at <mountPath>/ca.pem, as references/wiring.md shows. Do not add a parameter for the CA.`
+        : `${path(symbol)}: ${symbol} connects to the AWS ${label} database ${target}, whose certificate chains to the Amazon RDS CA, which default trust stores lack. Its Recipe stores the CA as ca.pem in the ${secret}. ` +
+            `Add \`volumes: { ${volume}: { secretName: ${expression} } }\` to ${symbol}, mount ${volume} in each container that connects to ${target}, and point the client's CA setting at <mountPath>/ca.pem, as references/wiring.md shows. Do not add a parameter for the CA.`
       );
     }
   }

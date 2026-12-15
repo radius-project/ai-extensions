@@ -6,7 +6,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "7439868691076052434"
+      "templateHash": "7422526962555073220"
     }
   },
   "parameters": {
@@ -145,10 +145,10 @@
           },
           "volumes": {
             "postgresDbCa": {
-              "secretName": "[format('{0}-rds-ca', if(and(lessOrEquals(length(reference('postgresDb').name), 43), equals(reference('postgresDb').name, toLower(reference('postgresDb').name))), reference('postgresDb').name, format('{0}-{1}', toLower(take(reference('postgresDb').name, 29)), uniqueString(reference('postgresDb').name))))]"
+              "secretName": "[format('{0}-postgresql-rds-ca', if(and(lessOrEquals(length(reference('postgresDb').name), 43), equals(reference('postgresDb').name, toLower(reference('postgresDb').name))), reference('postgresDb').name, format('{0}-{1}', toLower(take(reference('postgresDb').name, 29)), uniqueString(reference('postgresDb').name))))]"
             },
             "mongoDbCa": {
-              "secretName": "[format('{0}-rds-ca', if(and(lessOrEquals(length(reference('mongoDb').name), 43), equals(reference('mongoDb').name, toLower(reference('mongoDb').name))), reference('mongoDb').name, format('{0}-{1}', toLower(take(reference('mongoDb').name, 29)), uniqueString(reference('mongoDb').name))))]"
+              "secretName": "[format('{0}-mongodb-rds-ca', if(and(lessOrEquals(length(reference('mongoDb').name), 43), equals(reference('mongoDb').name, toLower(reference('mongoDb').name))), reference('mongoDb').name, format('{0}-{1}', toLower(take(reference('mongoDb').name, 29)), uniqueString(reference('mongoDb').name))))]"
             }
           }
         }

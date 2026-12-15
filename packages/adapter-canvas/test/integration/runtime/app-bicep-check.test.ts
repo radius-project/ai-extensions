@@ -5910,13 +5910,13 @@ describe("TLS CA rules of a completed model", () => {
   ).href;
   const secretType = "Radius.Security/secrets@2025-08-01-preview";
   const databaseTypes = [
-    "Radius.Data/mySqlDatabases",
-    "Radius.Data/postgreSqlDatabases",
-    "Radius.Data/sqlServerDatabases",
-    "Radius.Data/mongoDatabases"
+    ["Radius.Data/mySqlDatabases", "mysql"],
+    ["Radius.Data/postgreSqlDatabases", "postgresql"],
+    ["Radius.Data/sqlServerDatabases", "sqlserver"],
+    ["Radius.Data/mongoDatabases", "mongodb"]
   ];
-  const canonical = (symbol: string) =>
-    `[format('{0}-rds-ca', if(and(lessOrEquals(length(reference('${symbol}').name), 43), equals(reference('${symbol}').name, toLower(reference('${symbol}').name))), reference('${symbol}').name, format('{0}-{1}', toLower(take(reference('${symbol}').name, 29)), uniqueString(reference('${symbol}').name))))]`;
+  const canonical = (symbol: string, engine = "postgresql") =>
+    `[format('{0}-${engine}-rds-ca', if(and(lessOrEquals(length(reference('${symbol}').name), 43), equals(reference('${symbol}').name, toLower(reference('${symbol}').name))), reference('${symbol}').name, format('{0}-{1}', toLower(take(reference('${symbol}').name, 29)), uniqueString(reference('${symbol}').name))))]`;
 
   function runComplete(compiled: string, args: string[]) {
     const directory = temporaryDirectory();
@@ -5993,7 +5993,7 @@ describe("TLS CA rules of a completed model", () => {
       assert.equal(result.status, 1);
       assert.match(
         result.stderr,
-        /error rds-ca-mount: admin: admin connects to the AWS MongoDB database mongoDb, .* in the Kubernetes Secret mongo-rds-ca\. Add `volumes: \{ mongoDbCa: \{ secretName: '\$\{length\(mongoDb\.name\) <= 43/u
+        /error rds-ca-mount: admin: admin connects to the AWS MongoDB database mongoDb, .* in the Kubernetes Secret mongo-mongodb-rds-ca\. Add `volumes: \{ mongoDbCa: \{ secretName: '\$\{length\(mongoDb\.name\) <= 43/u
       );
       assert.match(
         result.stderr,
@@ -6027,7 +6027,7 @@ describe("TLS CA rules of a completed model", () => {
 
   it.each(databaseTypes)(
     "fails a connection to %s without the mount",
-    async (type) => {
+    async (type, engine) => {
       const result = await checkRules(
         template({ db: database(type, "orders"), web: web(undefined, []) }),
         aws
@@ -6035,23 +6035,71 @@ describe("TLS CA rules of a completed model", () => {
       assert.equal(result.status, 1);
       assert.match(
         result.stderr,
-        /error rds-ca-mount: web: web connects to the AWS .* database db, .* Kubernetes Secret orders-rds-ca\./u
+        new RegExp(
+          `error rds-ca-mount: web: web connects to the AWS .* database db, .* Kubernetes Secret orders-${engine}-rds-ca\\. .*-${engine}-rds-ca' \\} \\}\``,
+          "u"
+        )
       );
     }
   );
 
+  it("needs one Secret for each type when two databases share a name", async () => {
+    const model = (volumes: object) =>
+      template({
+        db: database("Radius.Data/mySqlDatabases", "orders"),
+        pg: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: {
+          ...web(volumes, Object.keys(volumes)),
+          dependsOn: ["db", "pg"]
+        }
+      });
+    assert.equal(
+      (
+        await checkRules(
+          model({
+            dbCa: { secretName: canonical("db", "mysql") },
+            pgCa: { secretName: canonical("pg") }
+          }),
+          aws
+        )
+      ).status,
+      0
+    );
+    const result = await checkRules(
+      model({ dbCa: { secretName: "orders-mysql-rds-ca" } }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /web connects to the AWS PostgreSQL database pg, .* Kubernetes Secret orders-postgresql-rds-ca\./u
+    );
+    assert.doesNotMatch(result.stderr, /database db,/u);
+    // Two volumes of one type's Secret don't cover the other type.
+    const twice = await checkRules(
+      model({
+        dbCa: { secretName: canonical("db", "mysql") },
+        pgCa: { secretName: canonical("pg", "mysql") }
+      }),
+      aws
+    );
+    assert.equal(twice.status, 1);
+    assert.match(twice.stderr, /database pg,/u);
+    assert.doesNotMatch(twice.stderr, /database db,/u);
+  });
+
   it.each([
     ["the rule's expression", "Orders", canonical("db")],
-    ["a literal of the rule's result", "orders", "orders-rds-ca"],
+    ["a literal of the rule's result", "orders", "orders-postgresql-rds-ca"],
     [
       "a literal of the rule's hashed result",
       "Orders",
-      "orders-dfj3e4nbaslju-rds-ca"
+      "orders-dfj3e4nbaslju-postgresql-rds-ca"
     ],
     [
       "a shorter expression that gives the same name",
       "orders",
-      "[format('{0}-rds-ca', reference('db').name)]"
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
     ],
     [
       "the expression for a name from a parameter default",
@@ -6076,9 +6124,9 @@ describe("TLS CA rules of a completed model", () => {
     [
       "a shorter expression for a name the rule hashes",
       "Orders",
-      "[format('{0}-rds-ca', reference('db').name)]"
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
     ],
-    ["a literal for another name", "orders", "users-rds-ca"],
+    ["a literal for another name", "orders", "users-postgresql-rds-ca"],
     [
       "an expression that reads a parameter without a default",
       "orders",
@@ -6087,17 +6135,17 @@ describe("TLS CA rules of a completed model", () => {
     [
       "a shorter expression when a parameter in the name has no default",
       "[format('{0}-db', parameters('caSecret'))]",
-      "[format('{0}-rds-ca', reference('db').name)]"
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
     ],
     [
       "a name built from another parameter without a default",
       "[format('{0}-db', parameters('caSecret'))]",
-      "[format('{0}-db-rds-ca', parameters('caSecret'))]"
+      "[format('{0}-db-postgresql-rds-ca', parameters('caSecret'))]"
     ],
     [
       "a shorter expression when the name is unknown",
       "[parameters('caSecret')]",
-      "[format('{0}-rds-ca', reference('db').name)]"
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
     ]
   ])("fails %s", async (_, name, secretName) => {
     const result = await checkRules(
@@ -6116,31 +6164,31 @@ describe("TLS CA rules of a completed model", () => {
 
   it.each([
     "[format(1)]",
-    "[if('yes', 'orders-rds-ca', 'x')]",
-    "[if(and('yes'), 'orders-rds-ca', 'x')]",
-    "[if(equals(parameters('caSecret'), 'x'), 'orders-rds-ca', 'x')]",
-    "[if(lessOrEquals('a', 1), 'orders-rds-ca', 'x')]",
-    "[format('{0}-rds-ca', toLower(length(1)))]",
-    "[format('{0}-rds-ca', take(1, 2))]",
-    "[format('{0}-rds-ca', take('orders', 'x'))]",
+    "[if('yes', 'orders-postgresql-rds-ca', 'x')]",
+    "[if(and('yes'), 'orders-postgresql-rds-ca', 'x')]",
+    "[if(equals(parameters('caSecret'), 'x'), 'orders-postgresql-rds-ca', 'x')]",
+    "[if(lessOrEquals('a', 1), 'orders-postgresql-rds-ca', 'x')]",
+    "[format('{0}-postgresql-rds-ca', toLower(length(1)))]",
+    "[format('{0}-postgresql-rds-ca', take(1, 2))]",
+    "[format('{0}-postgresql-rds-ca', take('orders', 'x'))]",
     "[uniqueString()]",
-    "[concat('orders', '-rds-ca')]",
-    "[format('orders-rds-ca]",
-    "[format('orders' + '-rds-ca')]",
+    "[concat('orders', '-postgresql-rds-ca')]",
+    "[format('orders-postgresql-rds-ca]",
+    "[format('orders' + '-postgresql-rds-ca')]",
     "[-]",
     "[]",
     "[,]",
     "[orders]",
-    "[format('orders-rds-ca'",
-    "[format('orders-rds-ca').name]",
-    "[format('{0}-rds-ca', reference('db').()]",
-    "[format('{0}-rds-ca', reference('db').id)]",
-    "[format('orders-rds-ca') 'x']",
-    "[format('{0}-rds-ca', reference(1).name)]",
-    "[format('{0}-rds-ca', reference('missing').name)]",
+    "[format('orders-postgresql-rds-ca'",
+    "[format('orders-postgresql-rds-ca').name]",
+    "[format('{0}-postgresql-rds-ca', reference('db').()]",
+    "[format('{0}-postgresql-rds-ca', reference('db').id)]",
+    "[format('orders-postgresql-rds-ca') 'x']",
+    "[format('{0}-postgresql-rds-ca', reference(1).name)]",
+    "[format('{0}-postgresql-rds-ca', reference('missing').name)]",
     "[variables('missing')]",
     "[parameters('loop')]",
-    "[[orders-rds-ca]",
+    "[[orders-postgresql-rds-ca]",
     42
   ])("fails a CA volume name it can't match: %s", async (secretName) => {
     const result = await checkRules(
@@ -6175,7 +6223,7 @@ describe("TLS CA rules of a completed model", () => {
         {
           dbName: "[[orders",
           caName:
-            "[format('{0}-rds-ca', toLower(take(reference('db').name, 99)))]"
+            "[format('{0}-postgresql-rds-ca', toLower(take(reference('db').name, 99)))]"
         }
       ),
       aws
@@ -6198,8 +6246,11 @@ describe("TLS CA rules of a completed model", () => {
           dependsOn: ["[format('db[{0}]', 0)]"]
         }
       });
-    assert.equal((await checkRules(looped(canonical("db[0]")), aws)).status, 0);
-    const result = await checkRules(looped("db-0-rds-ca"), aws);
+    assert.equal(
+      (await checkRules(looped(canonical("db[0]", "mysql")), aws)).status,
+      0
+    );
+    const result = await checkRules(looped("db-0-postgresql-rds-ca"), aws);
     assert.equal(result.status, 1);
     assert.match(result.stderr, /in the Kubernetes Secret\. Add/u);
   });
@@ -6223,12 +6274,21 @@ describe("TLS CA rules of a completed model", () => {
         web: web({ dbCa: { secretName } }, ["dbCa"])
       });
     assert.equal(
-      (await checkRules(model("[format('{0}''-rds-ca', 'orders')]"), aws))
-        .status,
+      (
+        await checkRules(
+          model("[format('{0}''-postgresql-rds-ca', 'orders')]"),
+          aws
+        )
+      ).status,
       1
     );
     assert.equal(
-      (await checkRules(model("[format('{0}-rds-ca', 'orders')]"), aws)).status,
+      (
+        await checkRules(
+          model("[format('{0}-postgresql-rds-ca', 'orders')]"),
+          aws
+        )
+      ).status,
       0
     );
   });
@@ -6253,7 +6313,7 @@ describe("TLS CA rules of a completed model", () => {
                 dbCa: null,
                 primitiveCa: {
                   secretName:
-                    "[format('{0}-rds-ca', reference('primitive').name)]"
+                    "[format('{0}-postgresql-rds-ca', reference('primitive').name)]"
                 }
               }
             }
@@ -6279,7 +6339,9 @@ describe("TLS CA rules of a completed model", () => {
         web: web(
           {
             data: { emptyDir: {} },
-            dbCa: { secretName: "[format('{0}-rds-ca', parameters('db'))]" }
+            dbCa: {
+              secretName: "[format('{0}-postgresql-rds-ca', parameters('db'))]"
+            }
           },
           ["dbCa"]
         )
@@ -6341,7 +6403,7 @@ describe("TLS CA rules of a completed model", () => {
     const result = await checkRules(
       template({
         db: database("Radius.Data/mySqlDatabases", "orders"),
-        web: web({ dbCa: { secretName: "orders-rds-ca" } }, [])
+        web: web({ dbCa: { secretName: "orders-mysql-rds-ca" } }, [])
       }),
       aws
     );
@@ -6517,26 +6579,40 @@ describe("TLS CA rules of a completed model", () => {
     ) as {
       contribFunction: string;
       wiringExpression: string;
-      names: { name: string; contrib: string; wiring: string }[];
+      names: {
+        name: string;
+        engine: string;
+        contrib: string;
+        wiring: string;
+      }[];
     };
 
     it("gives the name that Bicep gives for the Recipes' function and wiring.md", async () => {
       const { rdsCaSecretName } = await import(rules);
-      for (const { name, contrib, wiring } of evaluated.names) {
-        assert.equal(rdsCaSecretName(name), contrib, name);
+      for (const { name, engine, contrib, wiring } of evaluated.names) {
+        assert.equal(rdsCaSecretName(name, engine), contrib, name);
         assert.equal(wiring, contrib, name);
       }
+      assert.deepEqual(
+        new Set(evaluated.names.map(({ engine }) => engine)),
+        new Set(databaseTypes.map(([, engine]) => engine))
+      );
     });
 
     it("is the same expression in the Recipes, wiring.md, and the check", async () => {
       const { rdsCaSecretExpression } = await import(rules);
-      assert.equal(rdsCaSecretExpression("db"), evaluated.wiringExpression);
+      assert.equal(
+        rdsCaSecretExpression("db", "<engine>"),
+        evaluated.wiringExpression
+      );
       assert.equal(
         evaluated.contribFunction.replace(
-          /^func rdsCaSecretName\(resourceName string\) string => /u,
+          /^func rdsCaSecretName\(resourceName string, engine \('mysql' \| 'postgresql' \| 'sqlserver' \| 'mongodb'\)\) string => /u,
           ""
         ),
-        evaluated.wiringExpression.replaceAll("db.name", "resourceName")
+        evaluated.wiringExpression
+          .replaceAll("db.name", "resourceName")
+          .replace("<engine>", "${engine}")
       );
       const wiringDoc = fs.readFileSync(
         path.join(
@@ -6546,7 +6622,7 @@ describe("TLS CA rules of a completed model", () => {
         "utf8"
       );
       assert.ok(
-        wiringDoc.includes(rdsCaSecretExpression("postgresDb")),
+        wiringDoc.includes(rdsCaSecretExpression("postgresDb", "postgresql")),
         "wiring.md shows the rule's expression"
       );
     });
