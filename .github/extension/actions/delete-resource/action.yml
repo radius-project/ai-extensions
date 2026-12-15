@@ -28,12 +28,12 @@ inputs:
     default: "false"
   aws-role-arn:
     description: >-
-      AWS deploy role. When set, the GitHub OIDC token, and the EKS token when
-      aws-eks-cluster-name is set, are refreshed while deletion runs.
+      AWS deploy role. When set, the GitHub OIDC token and the EKS token are
+      refreshed while deletion runs. Set all three AWS inputs or none.
     required: false
     default: ""
   aws-eks-cluster-name:
-    description: EKS cluster whose token is refreshed. Requires aws-role-arn.
+    description: EKS cluster whose token is refreshed. Required with aws-role-arn.
     required: false
     default: ""
   aws-region:
@@ -159,6 +159,16 @@ runs:
           OIDC_REFRESH_PID=$!
         fi
 
+        # Without the cluster, the refresher would keep only the OIDC token
+        # current and the EKS token would expire mid-delete; without the role
+        # or Region, no token would be refreshed at all.
+        if [ -n "$RADIUS_AWS_ROLE_ARN$RADIUS_AWS_EKS_CLUSTER_NAME$RADIUS_AWS_REGION" ] &&
+          { [ -z "$RADIUS_AWS_ROLE_ARN" ] || [ -z "$RADIUS_AWS_EKS_CLUSTER_NAME" ] || [ -z "$RADIUS_AWS_REGION" ]; }; then
+          echo "::error::aws-role-arn, aws-eks-cluster-name, and aws-region must be set together, so the AWS tokens stay current while the delete runs. Set AWS_ROLE_ARN, AWS_EKS_CLUSTER_NAME, and AWS_REGION in this GitHub environment's variables."
+          OUTCOME="failed"
+          EXIT=1
+          exit 1
+        fi
         if [ -n "$RADIUS_AWS_ROLE_ARN" ]; then
           AWS_TOKEN_REFRESH_SCRIPT="$GITHUB_ACTION_PATH/../../scripts/refresh-aws-tokens.sh"
           if ! bash "$AWS_TOKEN_REFRESH_SCRIPT" --prepare; then

@@ -22,7 +22,8 @@ export type DeleteEnvRunClassification =
 // a clean delete. Otherwise, when the named guard step is the failure the
 // environment still has deployed applications and was left untouched
 // (fail-closed): the user must delete their application(s) first. Any other
-// non-success conclusion is a generic failure.
+// non-success conclusion is a generic failure that names the failed steps, so
+// the user knows which check or operation to fix.
 export function classifyCompletedDeleteEnvRun(
   conclusion: string | null | undefined,
   steps: readonly DeleteEnvRunStep[]
@@ -41,10 +42,18 @@ export function classifyCompletedDeleteEnvRun(
         "The environment still has one or more deployed applications. Delete the application(s) first, then delete the environment."
     };
   }
+  const failed = [
+    ...new Set(
+      steps.flatMap((step) =>
+        step?.conclusion === "failure" && step.name ? [step.name] : []
+      )
+    )
+  ];
   return {
     outcome: "failed",
-    detail: `The delete-environment workflow finished with conclusion "${
-      conclusion || "unknown"
-    }".`
+    detail:
+      `The delete-environment workflow finished with conclusion "${
+        conclusion || "unknown"
+      }".` + (failed.length ? ` Failed step: ${failed.join(", ")}.` : "")
   };
 }

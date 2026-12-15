@@ -1,4 +1,4 @@
-// Version of the bundled model generator (the radius-app-bicep skill).
+// Version of the bundled model generator (the Radius modeling skills).
 //
 // The skill records this in `.radius/app.origin.json` when it generates a model,
 // and the canvas compares it against the installed version before rendering a

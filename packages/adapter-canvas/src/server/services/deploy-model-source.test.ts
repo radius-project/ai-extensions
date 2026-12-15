@@ -49,6 +49,20 @@ describe("deployment model source", () => {
     }
   );
 
+  it("reads only the workspace when asked", async () => {
+    const readRepository = vi.fn(async () => {
+      throw new Error("A workspace-only read must not read GitHub");
+    });
+    expect(
+      await createDeployModelSource({
+        readWorkspace: async () => null,
+        readRepository,
+        redactDiagnostic: String
+      })(...request, { workspaceOnly: true })
+    ).toEqual({ status: "missing" });
+    expect(readRepository).not.toHaveBeenCalled();
+  });
+
   it.each([
     [
       { content: "remote model", error: null, status: 200 },

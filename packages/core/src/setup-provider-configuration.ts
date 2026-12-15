@@ -1,6 +1,10 @@
 export const AWS_TRUST_SUBJECTS_VARIABLE = "AWS_TRUST_SUBJECTS";
 // The permissions boundary the containers Recipe puts on every app role.
 export const AWS_APP_BOUNDARY_ARN_VARIABLE = "AWS_APP_BOUNDARY_ARN";
+// "true" once an AWS environment's deletion has deleted its Radius
+// environment, set right before the deletion removes the environment's AWS
+// access. Setup sets it to "false".
+export const RADIUS_ENVIRONMENT_DELETED_VARIABLE = "RADIUS_ENVIRONMENT_DELETED";
 
 export interface SetupProviderConfigurationInput {
   clientId?: string;
@@ -175,6 +179,16 @@ export async function applySetupProviderConfiguration(
     await ports.setEnvironmentVariable(
       AWS_TRUST_SUBJECTS_VARIABLE,
       JSON.stringify(data.trustSubjects)
+    );
+  }
+  // Setting up an environment whose deletion stopped part way clears that
+  // deletion's record, so deleting it again runs the delete workflow and its
+  // check for deployed applications. Deletion reads it only for an
+  // environment with a deploy role.
+  if (roleArn) {
+    await ports.setEnvironmentVariable(
+      RADIUS_ENVIRONMENT_DELETED_VARIABLE,
+      "false"
     );
   }
   if (!status.credentialsComplete) {

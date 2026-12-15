@@ -4,6 +4,7 @@ import {
   awsDetail,
   awsError,
   ENVIRONMENT_TAG,
+  parseAwsJson,
   RADIUS_CREATION_TAG,
   readAws,
   readAwsIfFound,
@@ -232,6 +233,26 @@ function inRegion(scope: AwsRecipeScope, ...rest: string[]): string[] {
 }
 
 const DOCDB_ENGINE = ["--filters", "Name=engine,Values=docdb"];
+// DocumentDB isn't offered in every Region. There, RDS refuses the docdb
+// engine filter with exactly this error, which means the Region has none.
+const DOCDB_NOT_OFFERED =
+  /\(InvalidParameterValue\) when calling the DescribeDB(?:Instances|Clusters|ClusterSnapshots) operation: Unrecognized engine name: docdb$/m;
+
+// A DocumentDB list read: `field` empty in a Region without DocumentDB. Any
+// other failure, including another InvalidParameterValue, throws.
+async function readDocDbList(
+  ports: AwsRunPorts,
+  scope: AwsRecipeScope,
+  verb: string,
+  field: string,
+  ...rest: string[]
+): Promise<unknown> {
+  const args = ["rds", verb, ...inRegion(scope, ...rest, ...DOCDB_ENGINE)];
+  const result = await ports.runAws([...args, "--output", "json"]);
+  if (!succeeded(result) && DOCDB_NOT_OFFERED.test(result.stderr))
+    return { [field]: [] };
+  return parseAwsJson(result, args);
+}
 
 async function readDocDb(
   ports: AwsRunPorts,
@@ -247,11 +268,7 @@ async function readDocDb(
   >
 > {
   const instances = selectDocDbInstances(
-    await readAws(ports, [
-      "rds",
-      "describe-db-instances",
-      ...inRegion(scope, ...DOCDB_ENGINE)
-    ]),
+    await readDocDbList(ports, scope, "describe-db-instances", "DBInstances"),
     scope
   );
   const groupsPayload = requireList(
@@ -269,11 +286,12 @@ async function readDocDb(
       text(item?.VpcId)
     ])
   );
-  const clustersPayload = await readAws(ports, [
-    "rds",
+  const clustersPayload = await readDocDbList(
+    ports,
+    scope,
     "describe-db-clusters",
-    ...inRegion(scope, ...DOCDB_ENGINE)
-  ]);
+    "DBClusters"
+  );
   const clusters = selectDocDbClusters(clustersPayload, scope, subnetGroupVpcs);
   // A group a cluster outside the sweep's scope uses is not the suite's.
   const ours = new Set(clusters.map((item) => item.id));
@@ -319,11 +337,14 @@ async function readDocDb(
 
 async function readDocDbSnapshots(ports: AwsRunPorts, scope: AwsRecipeScope) {
   return selectDocDbClusterSnapshots(
-    await readAws(ports, [
-      "rds",
+    await readDocDbList(
+      ports,
+      scope,
       "describe-db-cluster-snapshots",
-      ...inRegion(scope, "--snapshot-type", "manual", ...DOCDB_ENGINE)
-    ]),
+      "DBClusterSnapshots",
+      "--snapshot-type",
+      "manual"
+    ),
     scope
   );
 }
@@ -1003,10 +1024,52 @@ export interface BucketContents {
 }
 
 /**
- * What each recipe bucket the sweep deletes holds: its unfinished multipart
- * uploads, object versions, and delete markers, or null for a bucket already
- * gone. Read before the sweep deletes anything, so a listing that fails stops
- * it first.
+ * What one recipe bucket holds: its unfinished multipart uploads, object
+ * versions, and delete markers, or null for a bucket already gone. A listing
+ * that fails throws.
+ */
+export async function readOneBucketContents(
+  ports: AwsRunPorts,
+  scope: AwsRecipeScope,
+  bucket: string
+): Promise<BucketContents | null> {
+  const label = `S3 bucket ${bucket} in ${scope.region}`;
+  // A listing, or null once the bucket is gone.
+  const list = async (verb: string, what: string) => {
+    const result = await ports.runAws([
+      "s3api",
+      verb,
+      ...s3Args(scope, bucket, "--output", "json")
+    ]);
+    if (awsError(result, "NoSuchBucket")) return null;
+    if (!succeeded(result))
+      throw new Error(`Listing the ${what} of ${label}: ${awsDetail(result)}`);
+    return asRecord(parseJson(result.stdout, "s3api")) ?? {};
+  };
+  const uploads = await list("list-multipart-uploads", "multipart uploads");
+  const versions =
+    uploads && (await list("list-object-versions", "object versions"));
+  return uploads && versions ?
+      {
+        uploads: listed(uploads.Uploads).map((item) => ({
+          Key: text(item?.Key),
+          UploadId: text(item?.UploadId)
+        })),
+        versions: [
+          ...listed(versions.Versions),
+          ...listed(versions.DeleteMarkers)
+        ].map((item) => ({
+          Key: text(item?.Key),
+          VersionId: text(item?.VersionId)
+        }))
+      }
+    : null;
+}
+
+/**
+ * What each recipe bucket the sweep deletes holds, or null for a bucket
+ * already gone. Read before the sweep deletes anything, so a listing that
+ * fails stops it first.
  */
 export async function readBucketContents(
   ports: AwsRunPorts,
@@ -1017,44 +1080,11 @@ export async function readBucketContents(
   const contents = new Map<string, BucketContents | null>();
   for (const bucket of footprint.buckets.filter((item) =>
     sweepable(item.environment)
-  )) {
-    const label = `S3 bucket ${bucket.id} in ${scope.region}`;
-    // A listing, or null once the bucket is gone.
-    const list = async (verb: string, what: string) => {
-      const result = await ports.runAws([
-        "s3api",
-        verb,
-        ...s3Args(scope, bucket.id, "--output", "json")
-      ]);
-      if (awsError(result, "NoSuchBucket")) return null;
-      if (!succeeded(result))
-        throw new Error(
-          `Listing the ${what} of ${label}: ${awsDetail(result)}`
-        );
-      return asRecord(parseJson(result.stdout, "s3api")) ?? {};
-    };
-    const uploads = await list("list-multipart-uploads", "multipart uploads");
-    const versions =
-      uploads && (await list("list-object-versions", "object versions"));
+  ))
     contents.set(
       bucket.id,
-      uploads && versions ?
-        {
-          uploads: listed(uploads.Uploads).map((item) => ({
-            Key: text(item?.Key),
-            UploadId: text(item?.UploadId)
-          })),
-          versions: [
-            ...listed(versions.Versions),
-            ...listed(versions.DeleteMarkers)
-          ].map((item) => ({
-            Key: text(item?.Key),
-            VersionId: text(item?.VersionId)
-          }))
-        }
-      : null
+      await readOneBucketContents(ports, scope, bucket.id)
     );
-  }
   return contents;
 }
 
@@ -1088,26 +1118,21 @@ export function deleteBatches(
 }
 
 /**
- * Empty a recipe bucket of what the sweep listed and delete it. S3 deletes
- * only an empty bucket, and empty means no object version, delete marker, or
- * unfinished multipart upload. Keys are an app's data, so they go to the CLI
- * only inside JSON, where one that starts with `--` or `file://` is still a
- * key. A bucket gone already is only waited on.
+ * Empty a recipe bucket of what was listed in it. S3 deletes only an empty
+ * bucket, and empty means no object version, delete marker, or unfinished
+ * multipart upload. Keys are an app's data, so they go to the CLI only inside
+ * JSON, where one that starts with `--` or `file://` is still a key. Answers
+ * what failed, or null.
  */
-async function startBucketDelete(
+export async function emptyBucket(
   ports: AwsRunPorts,
   scope: AwsRecipeScope,
   bucket: string,
-  contents: BucketContents | null,
-  report: SweepReport
-): Promise<PendingDelete | null> {
+  contents: BucketContents
+): Promise<string | null> {
   const label = `S3 bucket ${bucket} in ${scope.region}`;
-  const pending = { label, gone: () => bucketGone(ports, scope, bucket) };
-  if (contents === null) return pending;
-  const failed = (what: string, result: AwsCommandResult) => {
-    report.fail(`${what} ${label}: ${awsDetail(result)}`);
-    return null;
-  };
+  const failed = (what: string, result: AwsCommandResult) =>
+    `${what} ${label}: ${awsDetail(result)}`;
   for (const upload of contents.uploads) {
     const result = await ports.runAws([
       "s3api",
@@ -1153,13 +1178,36 @@ async function startBucketDelete(
           .join(", ")}`
       });
   }
+  return null;
+}
+
+/**
+ * Empty a recipe bucket of what the sweep listed and delete it. A bucket
+ * gone already is only waited on.
+ */
+async function startBucketDelete(
+  ports: AwsRunPorts,
+  scope: AwsRecipeScope,
+  bucket: string,
+  contents: BucketContents | null,
+  report: SweepReport
+): Promise<PendingDelete | null> {
+  const label = `S3 bucket ${bucket} in ${scope.region}`;
+  const pending = { label, gone: () => bucketGone(ports, scope, bucket) };
+  if (contents === null) return pending;
+  const emptied = await emptyBucket(ports, scope, bucket, contents);
+  if (emptied !== null) {
+    report.fail(emptied);
+    return null;
+  }
   const result = await ports.runAws([
     "s3api",
     "delete-bucket",
     ...s3Args(scope, bucket)
   ]);
   if (succeeded(result) || awsError(result, "NoSuchBucket")) return pending;
-  return failed("Deleting", result);
+  report.fail(`Deleting ${label}: ${awsDetail(result)}`);
+  return null;
 }
 
 /**
@@ -1248,6 +1296,40 @@ export async function startDocDbGroupDeletes(
   );
 }
 
+/** One final DocumentDB cluster snapshot, as the sweep deletes it. */
+export function docdbSnapshotTarget(
+  ports: AwsRunPorts,
+  scope: AwsRecipeScope,
+  item: RecipeServiceResource
+): FinalSnapshotTarget {
+  return {
+    label: `DocumentDB cluster snapshot ${item.id} in ${scope.region}`,
+    status: item.status,
+    environment: item.environment,
+    readStatus: async () =>
+      (await readDocDbSnapshots(ports, scope)).tagged.find(
+        (snapshot) => snapshot.id === item.id
+      )?.status ?? "gone",
+    delete: () =>
+      ports.runAws([
+        "docdb",
+        "delete-db-cluster-snapshot",
+        ...inRegion(scope, "--db-cluster-snapshot-identifier", item.id)
+      ]),
+    notFound: "DBClusterSnapshotNotFoundFault",
+    invalidState: "InvalidDBClusterSnapshotStateFault",
+    gone: () =>
+      rdsGone(
+        ports,
+        scope,
+        "describe-db-cluster-snapshots",
+        "--db-cluster-snapshot-identifier",
+        item.id,
+        "DBClusterSnapshotNotFoundFault"
+      )
+  };
+}
+
 /** The recipe's final DocumentDB cluster snapshots the sweep deletes. */
 export function docdbSnapshotTargets(
   ports: AwsRunPorts,
@@ -1255,33 +1337,7 @@ export function docdbSnapshotTargets(
   footprint: RecipeServiceFootprint,
   sweepable: (environment: string) => boolean
 ): FinalSnapshotTarget[] {
-  const readStatus = async (id: string) =>
-    (await readDocDbSnapshots(ports, scope)).tagged.find(
-      (item) => item.id === id
-    )?.status ?? "gone";
   return footprint.docdbSnapshots
     .filter((item) => sweepable(item.environment))
-    .map((item) => ({
-      label: `DocumentDB cluster snapshot ${item.id} in ${scope.region}`,
-      status: item.status,
-      environment: item.environment,
-      readStatus: () => readStatus(item.id),
-      delete: () =>
-        ports.runAws([
-          "docdb",
-          "delete-db-cluster-snapshot",
-          ...inRegion(scope, "--db-cluster-snapshot-identifier", item.id)
-        ]),
-      notFound: "DBClusterSnapshotNotFoundFault",
-      invalidState: "InvalidDBClusterSnapshotStateFault",
-      gone: () =>
-        rdsGone(
-          ports,
-          scope,
-          "describe-db-cluster-snapshots",
-          "--db-cluster-snapshot-identifier",
-          item.id,
-          "DBClusterSnapshotNotFoundFault"
-        )
-    }));
+    .map((item) => docdbSnapshotTarget(ports, scope, item));
 }

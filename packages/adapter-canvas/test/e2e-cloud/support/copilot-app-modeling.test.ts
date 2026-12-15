@@ -20,7 +20,9 @@ const ORIGIN = {
   generatedAt: new Date(1_000).toISOString(),
   sourceCommit: BASELINE,
   skillVersion: "0.2.1",
-  appBicepHash: hashAppBicep(MODEL)
+  appBicepHash: hashAppBicep(MODEL),
+  stage: "complete",
+  provider: "azure"
 };
 const CONTENT = {
   model: MODEL,
@@ -44,7 +46,16 @@ describe("cloudModelingPrompt", () => {
   it("asks for a fresh model with the fixed name and no publication", () => {
     const prompt = cloudModelingPrompt("cloud-e2e");
     expect(prompt).toContain("Do not restore it from Git");
-    expect(prompt).toContain("radius-app-bicep skill");
+    expect(prompt).toContain(
+      "Use the radius-app-model, radius-app-plan, and radius-app-complete skills, in that order"
+    );
+    expect(prompt).toContain("--provider azure");
+    expect(prompt).toContain(
+      "Call radius_generate_app first, and run every skill script with the nodeCommand that it returns."
+    );
+    expect(prompt).toContain(
+      "Stop after the radius-app-complete skill publishes the model."
+    );
     expect(prompt).toContain('Name the Radius application "cloud-e2e".');
     expect(prompt).toContain("Do not commit, push, or deploy.");
   });
@@ -248,7 +259,31 @@ describe("classifyModelReadiness", () => {
       "different source commit"
     ],
     ["edited model", CONTENT.originText, "changed", "does not match"],
-    ["missing model", CONTENT.originText, undefined, "does not match"]
+    ["missing model", CONTENT.originText, undefined, "does not match"],
+    [
+      "a Stage 1 model",
+      JSON.stringify({ ...ORIGIN, stage: "model", provider: undefined }),
+      MODEL,
+      "complete stage for Azure"
+    ],
+    [
+      "a plan without completion",
+      JSON.stringify({ ...ORIGIN, stage: "plan" }),
+      MODEL,
+      "complete stage for Azure"
+    ],
+    [
+      "a model completed for AWS",
+      JSON.stringify({ ...ORIGIN, provider: "aws" }),
+      MODEL,
+      "complete stage for Azure"
+    ],
+    [
+      "a record without a stage",
+      JSON.stringify({ ...ORIGIN, stage: undefined, provider: undefined }),
+      MODEL,
+      "complete stage for Azure"
+    ]
   ])(
     "refuses %s despite fresh stable file timestamps",
     (_name, originText, model, problem) => {

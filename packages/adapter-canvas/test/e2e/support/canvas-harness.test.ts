@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { execFile } from "node:child_process";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import {
   discoverResources,
   type DiscoveryDependencies
@@ -24,8 +26,10 @@ import {
   REPOSITORY,
   fakeCliArgsMatch,
   fakeCliCommandAvailable,
+  fakeCliScript,
   fakeCliWriteDirectory,
   FAKE_CLI_TOOLS,
+  parseFakeCliLog,
   PLACEHOLDER_SECRET,
   planHarnessProcess,
   removeDirectoryWithRetries,
@@ -40,6 +44,8 @@ import {
   type FakeCliScenario,
   type HarnessProcessPlanInput
 } from "./canvas-harness.js";
+
+const execFileAsync = promisify(execFile);
 
 describe("cleanup history CLI fixture", () => {
   const marker = `Radius cleanup v1 run:42 attempt:1 rev:${"a".repeat(64)}`;
@@ -377,6 +383,102 @@ describe("fakeCliCommandAvailable", () => {
     expect(fakeCliCommandAvailable({ times: 1 }, 0)).toBe(true);
     expect(fakeCliCommandAvailable({ times: 1 }, 1)).toBe(false);
   });
+});
+
+describe("parseFakeCliLog", () => {
+  const call = (commandIndex: number) =>
+    JSON.stringify({
+      tool: "gh",
+      args: [],
+      stdin: "",
+      matched: true,
+      commandIndex
+    });
+
+  it("returns every complete call", () => {
+    expect(
+      parseFakeCliLog(`${call(0)}\n${call(1)}\n`).map(
+        (entry) => entry.commandIndex
+      )
+    ).toEqual([0, 1]);
+  });
+
+  it.each(["", "\n"])("returns no calls for the empty log %j", (text) => {
+    expect(parseFakeCliLog(text)).toEqual([]);
+  });
+
+  it.each([
+    { name: "a half-written call", tail: call(2).slice(0, 20) },
+    { name: "a call still missing its newline", tail: call(2) }
+  ])("ignores $name another process is still appending", ({ tail }) => {
+    expect(
+      parseFakeCliLog(`${call(0)}\n${tail}`).map((entry) => entry.commandIndex)
+    ).toEqual([0]);
+  });
+
+  it("still rejects a malformed complete line", () => {
+    expect(() => parseFakeCliLog(`${call(0).slice(0, 20)}\n`)).toThrow(
+      SyntaxError
+    );
+  });
+});
+
+describe("generated fake CLI script", () => {
+  const args = ["api", "/runs/41"];
+  const answered = `${JSON.stringify({ tool: "gh", args, stdin: "", matched: true, commandIndex: 0 })}\n`;
+  const appending = '{"tool":"gh","args":["api","/runs/42"],"commandIndex":';
+
+  it.each([
+    {
+      name: "counts complete calls",
+      log: answered + appending,
+      answer: "second"
+    },
+    {
+      name: "does not count a half-written call",
+      log: appending,
+      answer: "first"
+    }
+  ])(
+    "$name while another call is still appending to the log",
+    async ({ log: text, answer }) => {
+      const directory = await fs.mkdtemp(
+        path.join(tmpdir(), "radius-fake-cli-")
+      );
+      try {
+        const script = path.join(directory, "fake-cli.mjs");
+        const scenario = path.join(directory, "scenario.json");
+        const log = path.join(directory, "calls.log");
+        await fs.writeFile(script, fakeCliScript());
+        await fs.writeFile(
+          scenario,
+          JSON.stringify({
+            commands: [
+              { tool: "gh", args, stdout: "first", times: 1 },
+              { tool: "gh", args, stdout: "second" }
+            ]
+          })
+        );
+        await fs.writeFile(log, text);
+        const { stdout } = await execFileAsync(
+          process.execPath,
+          [script, "gh", ...args],
+          {
+            env: {
+              ...(process.env.SystemRoot ?
+                { SystemRoot: process.env.SystemRoot }
+              : {}),
+              RADIUS_FAKE_CLI_SCENARIO: scenario,
+              RADIUS_FAKE_CLI_LOG: log
+            }
+          }
+        );
+        expect(stdout).toBe(answer);
+      } finally {
+        await fs.rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
 });
 
 describe("azureDiscoveryCommands", () => {

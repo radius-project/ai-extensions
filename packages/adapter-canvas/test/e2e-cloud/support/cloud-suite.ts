@@ -7,9 +7,10 @@
 // - "aws" runs aws-environment.cloud.spec.ts.
 import {
   AWS_HOOK_TIMEOUT_MS,
-  AWS_STAGE_TIMEOUTS_MS,
-  AWS_SUITE_TIMEOUT_MS
+  awsStageTimeouts,
+  awsSuiteTimeoutMs
 } from "./aws-timeout-budget.js";
+import type { AwsJourneyProfile } from "./aws-journey-profile.js";
 import {
   CLOUD_HOOK_TEARDOWN_HEADROOM_MS,
   CLOUD_SUITE_TIMEOUT_MS,
@@ -52,20 +53,25 @@ export function resolveCloudE2ECloud(value: string | undefined): CloudE2ECloud {
   );
 }
 
-/** The spec, time limits, and output folders for one cloud on one host. */
+/**
+ * The spec, time limits, and output folders for one cloud on one host. The
+ * AWS limits depend on the run's journey profile
+ * (support/aws-journey-profile.ts); Azure ignores it.
+ */
 export function selectCloudSuite(
   cloud: CloudE2ECloud,
-  host: CloudCanvasHost
+  host: CloudCanvasHost,
+  awsProfile: AwsJourneyProfile
 ): CloudSuite {
   if (cloud === "aws") {
     return {
       cloud,
       testMatch: "**/aws-environment.cloud.spec.ts",
       timeout: Math.max(
-        ...Object.values(AWS_STAGE_TIMEOUTS_MS),
+        ...Object.values(awsStageTimeouts(awsProfile)),
         AWS_HOOK_TIMEOUT_MS
       ),
-      globalTimeout: AWS_SUITE_TIMEOUT_MS,
+      globalTimeout: awsSuiteTimeoutMs(awsProfile),
       outputDir: "test-results/cloud-aws",
       reportFolder: "playwright-report-cloud-aws"
     };

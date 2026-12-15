@@ -131,6 +131,13 @@ case "$1 $2" in
 \"/version\"" >&2
                 exit 1
                 ;;
+            forbidden-unprefixed)
+                echo "W1211 10:02:41.118205 51234 request.go:700] the \
+server answered (Forbidden): User \
+\"arn:aws:sts::111122223333:assumed-role/deploy/run\" cannot get path \
+\"/version\"." >&2
+                exit 1
+                ;;
         esac
         ;;
     "auth can-i")
@@ -326,6 +333,13 @@ expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' refused the \
 deploy role with 403 Forbidden when it asked for the server version: Error \
 from server \(Forbidden\): forbidden: User .* cannot get path \"/version\"\. \
 Rerun environment setup\." KUBECTL_VERSION=forbidden
+# Without kubectl's usual "Error from server" or "error:" line, the message
+# still carries the whole error instead of an empty quote.
+expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' refused the \
+deploy role with 403 Forbidden when it asked for the server version: W1211 \
+10:02:41\.118205 51234 request\.go:700\] the server answered \(Forbidden\): \
+User .* cannot get path \"/version\"\. Rerun environment setup\." \
+    KUBECTL_VERSION=forbidden-unprefixed
 expect_error EKS_UNAUTHORIZED "The API server of 'radius-cluster' answered \
 401 Unauthorized to the deploy role's token when it checked its permissions\." \
     CAN_I=unauthorized
@@ -355,5 +369,35 @@ setup\." \
     CAN_I="create namespaces,create customresourcedefinitions.apiextensions.k8s.io"
 expect_error EKS_ENDPOINT_UNREACHABLE "kubectl could not connect to \
 'radius-cluster' while checking permissions: Unable to connect" CAN_I=error
+
+# A delete asks for the delete verb on the same resources.
+status="$(run EKS_PREFLIGHT_OPERATION=delete)"
+[[ "${status}" == 0 ]] || fail "expected a delete check to pass"
+grep -q "Kubernetes permissions a delete needs\.$" "${OUTPUT}" ||
+    fail "missing delete success line"
+[[ "$(grep -c 'kubectl .* auth can-i delete ' "${CALLS}")" == 8 ]] ||
+    fail "expected eight delete permission checks"
+if grep -q 'auth can-i create ' "${CALLS}"; then
+    fail "a delete asked for create permissions"
+fi
+expect_error EKS_RBAC_MISSING "Kubernetes on 'radius-cluster' would refuse \
+these requests from the deploy role with 403 Forbidden: delete secrets \
+--all-namespaces\. Rerun environment setup\." \
+    EKS_PREFLIGHT_OPERATION=delete CAN_I="delete secrets --all-namespaces"
+
+for operation in "" Delete create; do
+    status="$(run EKS_PREFLIGHT_OPERATION="${operation}")"
+    if [[ -z "${operation}" ]]; then
+        [[ "${status}" == 0 ]] || fail "expected an empty operation to deploy"
+        grep -q 'auth can-i create namespaces$' "${CALLS}" ||
+            fail "an empty operation did not check create permissions"
+        continue
+    fi
+    [[ "${status}" == 2 ]] ||
+        fail "expected operation '${operation}' to be rejected, got ${status}"
+    grep -q "EKS_PREFLIGHT_OPERATION must be 'deploy' or 'delete'" \
+        "${OUTPUT}" || fail "missing message for operation '${operation}'"
+    [[ ! -s "${CALLS}" ]] || fail "operation '${operation}' called a tool"
+done
 
 echo "eks-preflight tests passed"

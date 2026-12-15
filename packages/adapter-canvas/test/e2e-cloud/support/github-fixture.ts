@@ -23,8 +23,22 @@ import {
   cloudE2ELeaseCommitMessage,
   ENVIRONMENT_NAME_PREFIX,
   FIXTURE_AWS_BASELINES_BRANCH,
+  FIXTURE_AWS_RECIPES_BASELINES_BRANCH,
   WORKFLOW_FALLBACK_BRANCH_PREFIX
 } from "./fixture-repository.js";
+
+/**
+ * Git options that sign one git command in to GitHub through the gh CLI's
+ * current token. `gh repo clone` passes its helper to the clone alone, so the
+ * clone keeps none, and the private fixture refuses a later fetch or push
+ * without one. The first option clears any helper git config would add.
+ */
+export const GH_GIT_CREDENTIAL_ARGS = [
+  "-c",
+  "credential.helper=",
+  "-c",
+  "credential.helper=!gh auth git-credential"
+] as const;
 
 /** The fixture repository a run acts on, and the baseline it starts from. */
 export interface GitHubFixtureRepository {
@@ -207,7 +221,7 @@ export async function cloneFixtureAtBaseline(
     throw new Error(
       `The pinned baseline ${baselineSha} isn't in ${repository}. ` +
         `Push it to the branch that keeps it (${fixture.defaultBranch} for the Azure baseline, ` +
-        `${FIXTURE_AWS_BASELINES_BRANCH} for the AWS one) before running. Nothing was changed.`
+        `${FIXTURE_AWS_BASELINES_BRANCH} for the AWS one, ${FIXTURE_AWS_RECIPES_BASELINES_BRANCH} for the AWS recipes one) before running. Nothing was changed.`
     );
   // Pin the clone to the reviewed baseline rather than trusting the branch
   // head, so a run that starts against a repository someone left dirty fails

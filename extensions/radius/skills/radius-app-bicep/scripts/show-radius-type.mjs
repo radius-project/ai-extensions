@@ -4,8 +4,15 @@
 // It asks the extension-managed `rad` binary for the exact Radius commit,
 // downloads that release's generated Bicep definitions from a pinned source,
 // converts them into compact model-facing schemas, includes exact matching
-// registrations and digest-verified implementations from the release-pinned Azure
+// registrations and digest-verified implementations from the release-pinned
 // Recipe pack, and wires the matching Radius extension into staged bicepconfig.json.
+// An AWS run (--provider aws) reads and pins AWS_RADIUS_TYPES instead, the newer
+// Radius types that AWS models compile against.
+//
+// It prints a readable card for each type and a short Recipe summary, and saves
+// the full JSON contract outside the repository, at the path it prints last.
+// The pack source and implementation templates are in that file, not in the
+// output, because they are many times larger than the schemas.
 //
 // This is executable code rather than prompt guidance so release selection,
 // source confinement, cache safety, schema validation, and staged config
@@ -19,6 +26,7 @@ import {
 } from "../../../../../packages/adapter-shared/src/rad-process.mjs";
 import {
   RADIUS_EXTENSION_REGISTRY,
+  RADIUS_GHCR_EXTENSION_REGISTRY,
   isRadiusEdgeRelease,
   isRadiusPullRequestRelease,
   radiusEdgeAuthorizationError,
@@ -27,12 +35,18 @@ import {
   radiusVersionFromExtensionRef
 } from "../../../../../packages/adapter-shared/src/rad-release.ts";
 import { compareRadiusVersions } from "../../../../../packages/core/src/modeling/radius-version.ts";
+import {
+  AWS_EKS_RECIPE_PACK,
+  RECIPE_PACK_REPO
+} from "../../../../../packages/core/src/modeling/recipe-pack.ts";
+import { AWS_RADIUS_TYPES } from "../../../../../packages/core/src/workflows/aws-radius-release.ts";
 import { resolveRecipeImplementation } from "../../../../../packages/adapter-shared/src/recipe-implementation.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { beginRun, isPublishableExtraArtifact } from "./app-model-staging.mjs";
 import {
   DefinitionNotFoundError,
   buildSchema,
@@ -50,9 +64,10 @@ export {
 } from "./radius-type-schema.mjs";
 import {
   extractRecipeDefinition,
-  parseAzureRecipePackPin,
+  parseRecipePackPin,
   parseResourceTypeCommit,
-  validateAzureRecipePack
+  recipePackLabel,
+  validateRecipePack
 } from "./radius-recipe-pack.mjs";
 
 export {
@@ -90,7 +105,15 @@ const RESOLVED_TYPES_CONTRACT_VERSION = 1;
 const RETRY_DELAY_MS = 300;
 const MAX_RETRY_DELAY_MS = 5_000;
 const USAGE =
-  "Usage: show-radius-type.mjs --staging <directory> Radius.<namespace>/<type>[@<api-version>] [...]";
+  "Usage: show-radius-type.mjs (--staging <directory> | --begin) (--provider azure|aws | --no-recipes) Radius.<namespace>/<type>[@<api-version>] [...]";
+// The published files that a new run starts from. Each stage writes its own
+// origin record, so app.origin.json stays behind.
+const MODEL_FILES = [
+  "app.bicep",
+  "bicepconfig.json",
+  "custom-types.yaml",
+  "custom-types.tgz"
+];
 
 function message(error) {
   return error instanceof Error ? error.message : String(error);
@@ -130,10 +153,21 @@ function parseArguments(args) {
     return { help: true };
   }
   let stagingDir;
+  let begin = false;
+  let recipes = true;
+  let provider;
   const selectors = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
-    if (arg === "--staging") {
+    if (arg === "--begin" && !begin) {
+      begin = true;
+    } else if (arg === "--provider" && provider === undefined) {
+      provider = args[index + 1];
+      if (provider !== "azure" && provider !== "aws") throw usageError();
+      index += 1;
+    } else if (arg === "--no-recipes") {
+      recipes = false;
+    } else if (arg === "--staging") {
       const value = args[index + 1];
       if (
         stagingDir !== undefined ||
@@ -150,8 +184,21 @@ function parseArguments(args) {
       selectors.push(parseResourceSelector(arg));
     }
   }
-  if (stagingDir === undefined || selectors.length === 0) throw usageError();
-  return { help: false, stagingDir, selectors };
+  if (begin === (stagingDir !== undefined) || selectors.length === 0)
+    throw usageError();
+  // Recipes differ by provider, so a Recipe lookup never assumes one.
+  if (recipes && provider === undefined)
+    throw usageError(
+      `--provider azure|aws is required unless --no-recipes is set.\n${USAGE}`
+    );
+  return {
+    help: false,
+    stagingDir,
+    begin,
+    recipes,
+    provider,
+    selectors
+  };
 }
 
 export function deriveExtensionReference(release) {
@@ -259,40 +306,80 @@ function savedRadiusVersion(radiusDir) {
     : "";
 }
 
-// Decides what to do with a configured Radius pin that differs from the one the
-// managed CLI needs. Keep an equivalent release pin, move an older one, and
-// throw on conflicts.
+// Decides what to do with a configured Radius pin that differs from `target`,
+// the one this run needs: the managed CLI's extension, or the AWS types for an
+// AWS run. Keep an equivalent release pin, move an older one, and throw on
+// conflicts.
 //
 // Modeling owns release pins from the Radius registry, including legacy pins
 // whose origin record has no saved version. A pin NEWER than the CLI is never
 // moved back: moving it would put the model on older types for everyone else
 // on the branch.
-function mayMoveRadiusPin(configured, extension, saved, source) {
+function mayMoveRadiusPin(configured, target, cliExtension, saved, source) {
+  // The CLI's own pin is the one modeling writes, so an AWS run may move it.
+  if (configured === cliExtension) return true;
   const pinVersion = radiusVersionFromExtensionRef(configured);
-  const cliVersion = radiusVersionFromExtensionRef(extension);
+  const cliVersion = radiusVersionFromExtensionRef(cliExtension);
   const order = compareRadiusVersions(pinVersion, cliVersion);
   if (order !== null && order > 0) {
     throw new Error(
-      `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${extension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
+      `The Radius extension pinned in "${source}" ("${configured}") is newer than the managed Radius CLI's ("${cliExtension}"), so this application model was generated with a newer Radius version than this plugin provides. Update the Radius plugin and run modeling again. Do not change extensions.radius.`
     );
   }
-  if (order !== null) return order < 0;
-  // Rolling pins need matching provenance, even for the ACR-to-GHCR rename.
+  // An equivalent release pin is kept only when the run needs the CLI's types.
+  if (order !== null) return order < 0 || target !== cliExtension;
+  // Rolling pins, and the AWS types pinned by digest, which read as edge, need
+  // matching provenance, even for the ACR-to-GHCR rename.
   if (
     (pinVersion === "edge" || pinVersion === "latest") &&
     saved === pinVersion &&
     (compareRadiusVersions(cliVersion, cliVersion) !== null ||
+      (pinVersion === "edge" && cliVersion === "edge") ||
       (configured === `${RADIUS_EXTENSION_REGISTRY}:latest` &&
-        extension === radiusExtensionRefForRelease("edge")))
+        cliExtension === radiusExtensionRefForRelease("edge")))
   ) {
     return true;
   }
   throw new Error(
-    `Configured Radius extension "${configured}" in "${source}" cannot be updated automatically to managed Radius extension "${extension}", so it was left unchanged. Ask the user to set extensions.radius to "${extension}" or remove it, then run modeling again.`
+    `Configured Radius extension "${configured}" in "${source}" cannot be updated automatically to managed Radius extension "${target}", so it was left unchanged. Ask the user to set extensions.radius to "${target}" or remove it, then run modeling again.`
   );
 }
 
-export async function writeStagedBicepConfig(stagingInput, extension) {
+// The Radius types a run compiles against: AWS's own for an AWS run, and the
+// managed CLI's otherwise.
+function targetExtension(cliExtension, provider) {
+  return provider === "aws" ? AWS_RADIUS_TYPES.extension : cliExtension;
+}
+
+// An AWS types pin, by digest. A run without a provider (Stage 1) keeps it,
+// because a model planned or completed for AWS may read the AWS outputs, and
+// Stage 1 keeps that later-stage content.
+function isAwsTypesPin(ref) {
+  return (
+    radiusVersionFromExtensionRef(ref) === "edge" &&
+    ref.startsWith(`${RADIUS_GHCR_EXTENSION_REGISTRY}@`)
+  );
+}
+
+const RADIUS_GHCR_EXTENSION = "br:ghcr.io/radius-project/bicep-types-radius:";
+const AWS_GHCR_EXTENSION = "br:ghcr.io/radius-project/bicep-types-aws:";
+
+// The AWS Bicep extension that a Recipe for AWS declares with `extension aws`.
+// Radius publishes it beside the Radius extension, with the same tag. A Radius
+// release whose extension is not on GHCR has no AWS extension.
+function awsExtensionFor(extension) {
+  return extension.startsWith(RADIUS_GHCR_EXTENSION) ?
+      AWS_GHCR_EXTENSION + extension.slice(RADIUS_GHCR_EXTENSION.length)
+    : undefined;
+}
+
+// `extension` is the managed CLI's Radius extension. `provider` is the run's
+// `--provider`, or undefined for a run without one.
+export async function writeStagedBicepConfig(
+  stagingInput,
+  extension,
+  provider
+) {
   const stagingDir = validateStagingDirectory(stagingInput);
   const staged = path.join(stagingDir, "bicepconfig.json");
   const current = path.join(path.dirname(stagingDir), "bicepconfig.json");
@@ -326,19 +413,26 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
   }
   const configured =
     typeof configuredRadius === "string" ? configuredRadius.trim() : "";
+  const target = targetExtension(extension, provider);
   const radius =
     (
       configured !== "" &&
-      configured !== extension &&
+      configured !== target &&
+      !(provider === undefined && isAwsTypesPin(configured)) &&
       mayMoveRadiusPin(
         configured,
+        target,
         extension,
         savedRadiusVersion(path.dirname(stagingDir)),
         source
       )
     ) ?
-      extension
+      target
     : configured;
+  const aws =
+    provider === "aws" && extensions.aws === undefined ?
+      awsExtensionFor(extension)
+    : undefined;
 
   const output = {
     ...config,
@@ -349,7 +443,8 @@ export async function writeStagedBicepConfig(stagingInput, extension) {
     },
     extensions: {
       ...extensions,
-      radius: radius || extension
+      radius: radius || target,
+      ...(aws === undefined ? {} : { aws })
     }
   };
   await fsp.writeFile(
@@ -657,8 +752,11 @@ function cacheFile(cacheRoot, commit, relativePath) {
   return path.join(cacheRoot, commit, ...relativePath.split("/"));
 }
 
+// `recipeCommit` is the release commit whose cache holds this run's Recipes.
+// An AWS run reads its types at another commit, so both are kept.
 async function pruneCachedCommits(
   currentCommit,
+  recipeCommit,
   { cacheRoot = defaultCacheRoot(), warn = (text) => console.error(text) } = {}
 ) {
   let entries;
@@ -686,7 +784,9 @@ async function pruneCachedCommits(
     if (
       !entry.isDirectory() ||
       !COMMIT_DIRECTORY.test(entry.name) ||
-      entry.name.toLowerCase() === currentCommit.toLowerCase()
+      [currentCommit, recipeCommit].some(
+        (active) => active.toLowerCase() === entry.name.toLowerCase()
+      )
     ) {
       continue;
     }
@@ -841,19 +941,35 @@ async function loadCachedText(
   return { text, validationResult };
 }
 
-async function loadManagedAzureRecipePack(releaseCommit, options) {
+// The AWS deploy registers the aws-eks pack at the canvas pin, not at the
+// release's pin, so an AWS lookup reads the pack that the deploy uses. #1130
+// moves both to the release's pin, which parseRecipePackPin reads. The release's
+// defaults still give the commit of each kube-recipes image in the pack.
+const AWS_DEPLOY_RECIPE_PACK = {
+  repository: RECIPE_PACK_REPO,
+  commit: AWS_EKS_RECIPE_PACK.ref,
+  name: "aws-eks",
+  path: AWS_EKS_RECIPE_PACK.path
+};
+
+async function loadManagedRecipePack(releaseCommit, provider, options) {
+  const label = recipePackLabel(provider);
+  // The Azure entry keeps its original name, so existing caches stay valid.
   const { text: defaults, validationResult: pin } = await loadCachedText(
-    `${MANAGED_RECIPES_CACHE_PATH}/defaults.json`,
+    `${MANAGED_RECIPES_CACHE_PATH}/defaults${provider === "azure" ? "" : `-${provider}`}.json`,
     releaseCommit,
     `${GENERATED_ROOT}/${releaseCommit}/${RADIUS_DEFAULTS_PATH}`,
-    parseAzureRecipePackPin,
+    (text) =>
+      provider === "aws" ?
+        AWS_DEPLOY_RECIPE_PACK
+      : parseRecipePackPin(text, provider),
     options
   );
   const { text: source } = await loadCachedText(
     `${MANAGED_RECIPES_CACHE_PATH}/${pin.name}/${pin.commit}/${path.posix.basename(pin.path, ".bicep")}.json`,
     releaseCommit,
     `https://raw.githubusercontent.com/${pin.repository}/${pin.commit}/${pin.path}`,
-    validateAzureRecipePack,
+    (text) => validateRecipePack(text, label),
     options
   );
   return {
@@ -878,15 +994,20 @@ export async function resolveRadiusTypes(selectors, options = {}) {
   let stage = "managed Radius identity";
   try {
     const identity = await queryManagedRadiusIdentity(options);
+    // An AWS run reads the types that AWS models compile against. Its Recipes
+    // still come from the managed release.
+    const typesCommit =
+      options.provider === "aws" ? AWS_RADIUS_TYPES.commit : identity.commit;
 
     stage = "generated resource index";
     const index = await loadGeneratedJson(
       "index.json",
-      identity.commit,
+      typesCommit,
       validateGeneratedIndex,
       options
     );
-    if (index.cacheReady) await pruneCachedCommits(identity.commit, options);
+    if (index.cacheReady)
+      await pruneCachedCommits(typesCommit, identity.commit, options);
     const loadedTypes = new Map();
     const resources = [];
     const notFound = [];
@@ -918,7 +1039,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
       if (types === undefined) {
         types = await loadGeneratedJson(
           selected.reference.relativePath,
-          identity.commit,
+          typesCommit,
           validateGeneratedTypes,
           options
         );
@@ -938,7 +1059,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
         );
         types = await loadGeneratedJson(
           selected.reference.relativePath,
-          identity.commit,
+          typesCommit,
           validateGeneratedTypes,
           { ...options, skipCache: true }
         );
@@ -953,29 +1074,38 @@ export async function resolveRadiusTypes(selectors, options = {}) {
       });
     }
 
-    if (resources.length > 0) {
+    const provider = options.provider ?? "azure";
+    const label = recipePackLabel(provider);
+    const provenance =
+      provider === "aws" ? "aws-deploy-pin" : "managed-release-default";
+    if (resources.length > 0 && options.recipes !== false) {
       try {
-        const pack = await loadManagedAzureRecipePack(identity.commit, options);
+        const pack = await loadManagedRecipePack(
+          identity.commit,
+          provider,
+          options
+        );
         for (const resource of resources) {
           try {
             const definition = extractRecipeDefinition(
               pack.source,
-              resource.type
+              resource.type,
+              label
             );
             resource.recipe =
               definition === undefined ?
                 {
                   status: "notFound",
-                  provenance: "managed-release-default",
+                  provenance,
                   recipePack: pack.name,
                   repository: pack.repository,
                   commit: pack.commit,
                   path: pack.path,
-                  message: `The managed Azure Recipe pack does not contain a Recipe definition for "${resource.type}".`
+                  message: `The managed ${label} Recipe pack does not contain a Recipe definition for "${resource.type}".`
                 }
               : {
                   status: "available",
-                  provenance: "managed-release-default",
+                  provenance,
                   recipePack: pack.name,
                   repository: pack.repository,
                   commit: pack.commit,
@@ -987,7 +1117,8 @@ export async function resolveRadiusTypes(selectors, options = {}) {
                     {
                       ...options,
                       resolveKubeRecipeCommit: () =>
-                        parseResourceTypeCommit(pack.defaults, resource.type)
+                        parseResourceTypeCommit(pack.defaults, resource.type),
+                      resolveAwsRecipeCommit: () => pack.commit
                     }
                   )
                 };
@@ -995,7 +1126,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
             const detail = message(error);
             resource.recipe = {
               status: "unavailable",
-              provenance: "managed-release-default",
+              provenance,
               recipePack: pack.name,
               repository: pack.repository,
               commit: pack.commit,
@@ -1004,7 +1135,7 @@ export async function resolveRadiusTypes(selectors, options = {}) {
             };
             const warn = options.warn ?? ((text) => console.error(text));
             warn(
-              `Warning: could not resolve the managed Azure Recipe for ${resource.type}: ${detail}`
+              `Warning: could not resolve the managed ${label} Recipe for ${resource.type}: ${detail}`
             );
           }
         }
@@ -1012,14 +1143,14 @@ export async function resolveRadiusTypes(selectors, options = {}) {
         const detail = message(error);
         const recipe = {
           status: "unavailable",
-          provenance: "managed-release-default",
-          recipePack: "azure",
+          provenance,
+          recipePack: provider === "azure" ? "azure" : "aws-eks",
           message: detail
         };
         for (const resource of resources) resource.recipe = recipe;
         const warn = options.warn ?? ((text) => console.error(text));
         warn(
-          `Warning: could not resolve the managed Azure Recipe pack: ${detail}`
+          `Warning: could not resolve the managed ${label} Recipe pack: ${detail}`
         );
       }
     }
@@ -1038,6 +1169,208 @@ export async function resolveRadiusTypes(selectors, options = {}) {
   }
 }
 
+// The card shows this many levels below `properties`; the saved file has the rest.
+const CARD_DEPTH = 6;
+const DESCRIPTION_LIMIT = 200;
+
+// The first sentence of a generated description, and the sentence that gives
+// its default, without the "(Optional)" or "(Read Only)" prefix that the
+// card's flags already show.
+function descriptionNote(text) {
+  if (typeof text !== "string") return "";
+  const clean = text
+    .replace(/^\((?:Optional|Required|Read[ -]Only)\)\s*/iu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  // A sentence ends at . ! or ? before a capital letter, so "e.g. a value"
+  // does not end one.
+  const [first = "", ...rest] = clean.split(/(?<=[.!?])\s+(?=[A-Z`])/u);
+  const fallback = rest.find((sentence) =>
+    /^(?:[^.]*,\s*)?defaults to\b/iu.test(sentence)
+  );
+  return [first, fallback]
+    .filter((sentence) => sentence !== undefined)
+    .map((sentence) =>
+      sentence.length > DESCRIPTION_LIMIT ?
+        `${sentence.slice(0, DESCRIPTION_LIMIT - 3)}...`
+      : sentence
+    )
+    .join(" ");
+}
+
+// The object whose properties a card lists under a property, if any.
+function listedObject(schema) {
+  if (!isObject(schema)) return undefined;
+  if (schema.type === "array") return listedObject(schema.items);
+  if (schema.type !== "object") return undefined;
+  if (isObject(schema.properties) && Object.keys(schema.properties).length > 0)
+    return schema;
+  if (isObject(schema.variants)) return schema;
+  return listedObject(schema.additionalProperties);
+}
+
+function typeLabel(schema) {
+  if (!isObject(schema)) return "unknown";
+  if (Array.isArray(schema.enum))
+    return schema.enum.map((value) => `'${value}'`).join(" | ");
+  if (typeof schema.const === "string") return `'${schema.const}'`;
+  if (Array.isArray(schema.oneOf))
+    return schema.oneOf.map(typeLabel).join(" | ");
+  if (schema.type === "array") return `${typeLabel(schema.items)}[]`;
+  if (schema.type === "object") {
+    if (isObject(schema.variants))
+      return `object, by ${schema.discriminator}: ${Object.keys(schema.variants)
+        .map((name) => `'${name}'`)
+        .join(" | ")}`;
+    const named =
+      isObject(schema.properties) && Object.keys(schema.properties).length > 0;
+    return !named && isObject(schema.additionalProperties) ?
+        `map of ${typeLabel(schema.additionalProperties)}`
+      : "object";
+  }
+  return typeof schema.type === "string" ? schema.type : "unknown";
+}
+
+function propertyLine(name, schema, required, indent) {
+  const flags = [
+    ...(required ? ["required"] : []),
+    ...(schema.readOnly ? ["read-only"] : []),
+    ...(schema.writeOnly ? ["write-only"] : []),
+    ...(schema.sensitive ? ["sensitive"] : [])
+  ];
+  const note = descriptionNote(schema.description);
+  return `${indent}${name}: ${typeLabel(schema)}${flags.length > 0 ? ` (${flags.join(", ")})` : ""}${note ? ` - ${note}` : ""}`;
+}
+
+function propertyTree(schema, indent, depth, lines, skip = new Set()) {
+  const object = listedObject(schema);
+  if (object === undefined) return;
+  if (depth > CARD_DEPTH) {
+    lines.push(`${indent}... (deeper properties are in the saved JSON)`);
+    return;
+  }
+  const required = new Set(object.required ?? []);
+  for (const [name, property] of Object.entries(object.properties ?? {})) {
+    if (skip.has(name)) continue;
+    lines.push(propertyLine(name, property, required.has(name), indent));
+    propertyTree(property, `${indent}  `, depth + 1, lines);
+  }
+  for (const [name, variant] of Object.entries(object.variants ?? {})) {
+    lines.push(`${indent}when ${object.discriminator} is '${name}':`);
+    propertyTree(
+      variant,
+      `${indent}  `,
+      depth + 1,
+      lines,
+      new Set(Object.keys(object.properties ?? {}))
+    );
+  }
+}
+
+// What the deployed module takes and returns: its parameter names and the
+// value and secret keys of its `result` output, when they are literal.
+function implementationSummary(implementation) {
+  if (!isObject(implementation)) return [];
+  if (implementation.status !== "available")
+    return [
+      `  implementation: ${implementation.status}${implementation.message ? ` - ${implementation.message}` : ""}`
+    ];
+  const lines = [
+    `  implementation: ${implementation.resolvedSource ?? implementation.source} (${implementation.format})`
+  ];
+  const template = implementation.template;
+  if (!isObject(template)) return lines;
+  if (isObject(template.parameters))
+    lines.push(
+      `    parameters: ${Object.keys(template.parameters).join(", ") || "none"}`
+    );
+  const result = template.outputs?.result?.value;
+  if (isObject(result))
+    for (const key of ["values", "secrets"]) {
+      if (!(key in result)) continue;
+      lines.push(
+        `    ${key}: ${
+          isObject(result[key]) ?
+            Object.keys(result[key]).join(", ") || "none"
+          : "computed by the template"
+        }`
+      );
+    }
+  return lines;
+}
+
+function recipeSummary(recipe) {
+  if (!isObject(recipe)) return [];
+  const lines = [
+    `  Recipe: ${recipe.status}${recipe.recipePack ? ` in the ${recipe.recipePack} pack` : ""}${recipe.message ? ` - ${recipe.message}` : ""}`
+  ];
+  if (typeof recipe.definition === "string") {
+    const block = recipe.definition.split("\n");
+    const margin = Math.min(
+      ...block
+        .filter((line) => line.trim() !== "")
+        .map((line) => line.length - line.trimStart().length)
+    );
+    lines.push(
+      "  registration:",
+      ...block.map((line) => `    ${line.slice(margin)}`)
+    );
+  }
+  lines.push(...implementationSummary(recipe.implementation));
+  return lines;
+}
+
+// One card for each resolved type: `name`, the `properties` tree with each
+// property's type, flags, and first description sentence, then the Recipe.
+export function formatTypeCards(contract, savedFile, { recipes = true } = {}) {
+  const lines = [];
+  for (const resource of contract.resources) {
+    lines.push(`${resource.type}@${resource.apiVersion}`);
+    const root = resource.schema;
+    const required = new Set(root?.required ?? []);
+    for (const name of ["name", "properties"]) {
+      const property = root?.properties?.[name];
+      if (property === undefined) continue;
+      lines.push(propertyLine(name, property, required.has(name), "  "));
+      if (name === "properties") propertyTree(property, "    ", 1, lines);
+    }
+    lines.push(...recipeSummary(resource.recipe), "");
+  }
+  for (const missing of contract.notFound)
+    lines.push(`Not found: ${missing.type} - ${missing.message}`, "");
+  lines.push(
+    `Full JSON, with the schemas${recipes ? ", the Recipe pack, and each implementation template" : ""}, in a temporary file that needs no cleanup: ${savedFile}`
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+// Starts a run and copies the published model files into it, so a stage needs
+// no separate call to start its run before it looks up the types.
+function beginWithModel(radiusDir) {
+  const stagingDir = beginRun(radiusDir);
+  const published = path.dirname(stagingDir);
+  for (const entry of fs.readdirSync(published, { withFileTypes: true })) {
+    if (
+      entry.isFile() &&
+      (MODEL_FILES.includes(entry.name) ||
+        isPublishableExtraArtifact(entry.name))
+    )
+      fs.copyFileSync(
+        path.join(published, entry.name),
+        path.join(stagingDir, entry.name)
+      );
+  }
+  return stagingDir;
+}
+
+// Outside the repository, so the file never reaches a commit or a published run.
+async function saveContract(text) {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), "radius-types-"));
+  const file = path.join(directory, "types.json");
+  await fsp.writeFile(file, text, { mode: 0o600 });
+  return file;
+}
+
 export async function main(
   args = process.argv.slice(2),
   {
@@ -1045,7 +1378,8 @@ export async function main(
     stderr = process.stderr,
     resolve = resolveRadiusTypes,
     writeConfig = writeStagedBicepConfig,
-    writeResolvedTypes = writeStagedResolvedTypes
+    writeResolvedTypes = writeStagedResolvedTypes,
+    radiusDir
   } = {}
 ) {
   try {
@@ -1054,18 +1388,28 @@ export async function main(
       stdout.write(`${USAGE}\n`);
       return 0;
     }
-    const stagingDir = validateStagingDirectory(parsed.stagingDir);
+    let stagingInput = parsed.stagingDir;
+    if (parsed.begin) {
+      stagingInput = beginWithModel(radiusDir);
+      stdout.write(`Staging directory: ${stagingInput}\n`);
+    }
+    const stagingDir = validateStagingDirectory(stagingInput);
     const contract = await resolve(parsed.selectors, {
-      warn: (text) => stderr.write(`${text}\n`)
+      warn: (text) => stderr.write(`${text}\n`),
+      recipes: parsed.recipes,
+      provider: parsed.provider
     });
     const output = `${JSON.stringify({
       contractVersion: contract.contractVersion,
       resources: contract.resources,
       notFound: contract.notFound
     })}\n`;
-    await writeConfig(stagingDir, contract.extension);
+    await writeConfig(stagingDir, contract.extension, parsed.provider);
     await writeResolvedTypes(stagingDir, contract.resources);
-    stdout.write(output);
+    const savedFile = await saveContract(output);
+    stdout.write(
+      formatTypeCards(contract, savedFile, { recipes: parsed.recipes })
+    );
     return 0;
   } catch (error) {
     stderr.write(`${message(error)}\n`);

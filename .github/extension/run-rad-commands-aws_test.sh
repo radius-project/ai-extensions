@@ -197,10 +197,11 @@ test_deploys_the_pinned_pack_with_its_parameters() {
     fi
     grep -qF "kube-recipes/secrets:pinned0123" "${work}/.radius/radius-recipe-pack.bicep" ||
         fail "the Kubernetes recipes were not pinned"
-    grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/containers:${PACK_REF}'" "${work}/.radius/radius-recipe-pack.bicep" ||
-        fail "the containers recipe was not pinned to the pack's commit"
-    grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/mysqldatabases:${PACK_REF}'" "${work}/.radius/radius-recipe-pack.bicep" ||
-        fail "the MySQL recipe was not pinned to the pack's commit"
+    local artifact
+    for artifact in containers mysqldatabases postgresqldatabases sqlserverdatabases rediscaches mongodatabases rabbitmq objectstorage search models; do
+        grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/${artifact}:${PACK_REF}'" "${work}/.radius/radius-recipe-pack.bicep" ||
+            fail "the ${artifact} recipe was not pinned to the pack's commit"
+    done
     if grep -q "aws-eks-recipes/[a-z]*:latest" "${work}/.radius/radius-recipe-pack.bicep"; then
         fail "an aws-eks recipe was left on its mutable latest tag"
     fi

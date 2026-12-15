@@ -387,6 +387,26 @@ const runningDeletePoints = await discover(
 );
 
 describe("AWS cleanup sweep, stopped at each outside call", () => {
+  it("stops at each DocumentDB read in the Region without DocumentDB", () => {
+    const reads = (kind: StopKind) =>
+      points
+        .filter(
+          (point) =>
+            point.kind === kind &&
+            point.args.includes(SECOND.region) &&
+            point.args.includes("Name=engine,Values=docdb")
+        )
+        .map((point) => point.command);
+    for (const kind of ["fail", "crash-before"] as const)
+      expect(new Set(reads(kind))).toEqual(
+        new Set([
+          "rds describe-db-instances",
+          "rds describe-db-clusters",
+          "rds describe-db-cluster-snapshots"
+        ])
+      );
+  });
+
   it("has a write of every kind the sweep makes", () => {
     const writes = new Set(
       points

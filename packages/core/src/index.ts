@@ -172,6 +172,7 @@ export {
 export {
   AWS_APP_BOUNDARY_ARN_VARIABLE,
   AWS_TRUST_SUBJECTS_VARIABLE,
+  RADIUS_ENVIRONMENT_DELETED_VARIABLE,
   applySetupProviderConfiguration,
   azureRoleScope,
   cloudCredentialsComplete,
@@ -365,7 +366,8 @@ export {
   DELETE_ENV_AWS_FILE,
   DELETE_ENV_GUARD_STEP_NAME,
   DELETE_AZURE_FILE,
-  DELETE_AWS_FILE
+  DELETE_AWS_FILE,
+  AWS_RADIUS_TYPES
 } from "./workflows/index.js";
 export type {
   DeployWorkflowFiles,

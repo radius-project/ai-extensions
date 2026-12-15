@@ -5,15 +5,21 @@ import type {
 } from "@radius-project/adapter-shared";
 import {
   describeDeployStarted,
+  preparationNeeds,
   summarizeDeployStatus
 } from "../deploy-tools.js";
 import { errorMessage } from "./util.js";
-import type { createDeployModelSource } from "../server/services/deploy-model-source.js";
+import {
+  checkDeployModel,
+  type createDeployModelSource
+} from "../server/services/deploy-model-source.js";
 
 export interface DeploymentToolsPorts {
   runtime: DeploymentRuntime;
   workspace(): Promise<DeploymentWorkspace | undefined>;
   readModel: ReturnType<typeof createDeployModelSource>;
+  // The same read from GitHub only, which is what the workflow deploys.
+  readModelOnGitHub: ReturnType<typeof createDeployModelSource>;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -53,29 +59,51 @@ export function createDeploymentTools(ports: DeploymentToolsPorts) {
           detectedWorkspace ?
             Object.freeze({ ...detectedWorkspace })
           : undefined;
+        // Why the model check refused the deploy. The runtime reports only
+        // that the model could not be resolved.
+        let refusal: string | undefined;
         const result: unknown = await ports.runtime.start(input, {
           workspace,
           ...(!input.attemptId && input.appFile === undefined ?
             {
               modelSelection: {
                 resolve: async (target) => {
-                  const source = await ports.readModel(
-                    {
-                      state: {
-                        workspaceRepo: workspace?.repo,
-                        workspaceBranch: workspace?.branch,
-                        workspacePath: workspace?.workspacePath
-                      }
-                    },
-                    target.repo,
-                    target.branch,
-                    ".radius/app.bicep"
+                  const state = {
+                    workspaceRepo: workspace?.repo,
+                    workspaceBranch: workspace?.branch,
+                    workspacePath: workspace?.workspacePath
+                  };
+                  const reader =
+                    (read: DeploymentToolsPorts["readModel"]) =>
+                    (
+                      path: string,
+                      ...options: [{ workspaceOnly?: boolean }?]
+                    ) =>
+                      read(
+                        { state },
+                        target.repo,
+                        target.branch,
+                        path,
+                        ...options
+                      );
+                  const check = await checkDeployModel(
+                    target.provider,
+                    reader(ports.readModel),
+                    reader(ports.readModelOnGitHub)
                   );
-                  if (source.status === "unavailable")
-                    throw new Error(source.error);
-                  return source.status === "available" && source.content ?
-                      ".radius/app.bicep"
-                    : "app.bicep";
+                  if (check.kind === "stages") {
+                    const where =
+                      check.fromWorkspace ? "" : (
+                        ` in a Copilot session on branch \`${target.branch}\` of ${target.repo}`
+                      );
+                    refusal = `${preparationNeeds({ target, stages: check.stages })} Run them${where} with \`--provider ${target.provider}\`, then commit and push .radius/, and deploy again.`;
+                    throw new Error(refusal);
+                  }
+                  if (check.kind === "not-on-github") {
+                    refusal = `The model in this workspace is ready, but branch \`${target.branch}\` on GitHub does not have it yet. Commit and push .radius/, then deploy again. Nothing was deployed.`;
+                    throw new Error(refusal);
+                  }
+                  return check.path;
                 },
                 isCurrent: () => true
               }
@@ -87,7 +115,7 @@ export function createDeploymentTools(ports: DeploymentToolsPorts) {
             "The deployment service returned an invalid start result."
           );
         if (result.ok === false && typeof result.error === "string")
-          return `Could not start the deploy: ${result.error}`;
+          return `Could not start the deploy: ${refusal ?? result.error}`;
         if (
           result.ok !== true ||
           !record(result.invocation) ||

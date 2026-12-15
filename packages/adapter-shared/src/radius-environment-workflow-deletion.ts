@@ -197,10 +197,13 @@ export function createRadiusEnvironmentWorkflowDeletion(
       "environment=" + environment,
       "-f",
       "correlation_id=" + correlationId,
-      // Binds an Azure delete to Azure: if the GitHub environment no longer
-      // names Azure when the run starts, the dispatcher fails instead of
-      // skipping the Azure job and reporting success.
-      ...(provider === "azure" ? ["-f", "expected_provider=azure"] : []),
+      // Binds the delete to the provider it was admitted for: if the GitHub
+      // environment no longer names that provider alone when the run starts,
+      // the dispatcher fails instead of running another provider's job, or
+      // skipping its own, and reporting success.
+      ...(provider === "azure" || provider === "aws" ?
+        ["-f", `expected_provider=${provider}`]
+      : []),
       "--repo",
       repo
     ];
@@ -258,7 +261,10 @@ export function createRadiusEnvironmentWorkflowDeletion(
             Number(runId),
             reads
           );
-          return refused ? { ...outcome, detail: refused } : outcome;
+          return {
+            ...outcome,
+            detail: withRunLink(refused ?? outcome.detail, repo, runId)
+          };
         }
       }
       if (onHeartbeat) {
@@ -277,10 +283,22 @@ export function createRadiusEnvironmentWorkflowDeletion(
       outcome: "failed",
       detail:
         runId ?
-          "The delete-environment workflow did not complete within 30 minutes."
+          withRunLink(
+            "The delete-environment workflow did not complete within 30 minutes.",
+            repo,
+            runId
+          )
         : "The delete-environment workflow was dispatched but its run could not be found to confirm completion."
     };
   };
+}
+
+function withRunLink(
+  detail: string,
+  repo: string,
+  runId: number | string
+): string {
+  return `${detail} Workflow run: https://github.com/${repo}/actions/runs/${runId}`;
 }
 
 // The run already failed, so naming why is worth only a short wait.

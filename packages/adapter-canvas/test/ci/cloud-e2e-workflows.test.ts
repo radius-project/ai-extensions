@@ -41,6 +41,11 @@ import { resolveAwsCleanupConfig } from "../e2e-cloud/support/aws-cloud-cleanup.
 import { AWS_CLEANUP_APP_TOKEN_PERMISSIONS } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import { AWS_JOURNEY_VARIABLES } from "../e2e-cloud/support/aws-environment-journey.js";
 import {
+  AWS_JOURNEY_PROFILES,
+  AWS_RECIPE_STAGE_ENV,
+  AWS_S3_CASE_ENV
+} from "../e2e-cloud/support/aws-journey-profile.js";
+import {
   AWS_ENVIRONMENT_NAME_PREFIX,
   ENVIRONMENT_NAME_PREFIX,
   RESOURCE_GROUP_PREFIX
@@ -319,17 +324,22 @@ describe("cloud-e2e.yml", () => {
     // honest instead of silently invalidating a hardcoded pair.
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const jobMinutes = workflow.jobs?.["cloud-e2e"]?.["timeout-minutes"] ?? 0;
-    const minutes = (cloud: CloudE2ECloud, host: CloudCanvasHost) => {
-      const suite = selectCloudSuite(cloud, host);
-      expect(suite.timeout).toBeGreaterThan(0);
-      expect(suite.globalTimeout).toBeGreaterThan(suite.timeout);
-      return suite.globalTimeout / 60_000;
-    };
+    // The AWS suite's longest profile, so the job fits whichever one a run
+    // asks for.
+    const minutes = (cloud: CloudE2ECloud, host: CloudCanvasHost) =>
+      Math.max(
+        ...AWS_JOURNEY_PROFILES.map((profile) => {
+          const suite = selectCloudSuite(cloud, host, profile);
+          expect(suite.timeout).toBeGreaterThan(0);
+          expect(suite.globalTimeout).toBeGreaterThan(suite.timeout);
+          return suite.globalTimeout / 60_000;
+        })
+      );
     // GitHub's limit for a job.
     expect(jobMinutes).toBe(360);
-    // The design's shares: Azure 150 and AWS 180 on the harness.
-    expect(minutes("azure", "harness")).toBeLessThanOrEqual(150);
-    expect(minutes("aws", "harness")).toBeLessThanOrEqual(180);
+    // The design's shares: Azure 112 and AWS 208 on the harness.
+    expect(minutes("azure", "harness")).toBeLessThanOrEqual(112);
+    expect(minutes("aws", "harness")).toBeLessThanOrEqual(208);
 
     // The worst case: every step at its own limit, each suite at Playwright's
     // global timeout plus a margin to start and write its report, and the
@@ -371,7 +381,7 @@ describe("cloud-e2e.yml", () => {
     expect(worstCase("harness")).toBeLessThanOrEqual(jobMinutes);
     expect(worstCase("copilot-app")).toBeLessThanOrEqual(jobMinutes);
     expect(cloudConfig.globalTimeout).toBe(
-      selectCloudSuite("azure", "harness").globalTimeout
+      selectCloudSuite("azure", "harness", "baseline").globalTimeout
     );
   });
 
@@ -399,6 +409,45 @@ describe("cloud-e2e.yml", () => {
     expect(job?.env?.RADIUS_CLOUD_E2E_CANVAS_HOST).toBe("${{ " + host + " }}");
     expect(job?.["runs-on"]).toBe(
       "${{ " + host + " == 'copilot-app' && 'windows-2025' || 'ubuntu-24.04' }}"
+    );
+  });
+
+  it("lets only a dispatched run pick the AWS journey's profile, and only for the AWS step", async () => {
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    const dispatch = workflow.on?.workflow_dispatch as {
+      inputs?: Record<
+        string,
+        { type?: string; options?: string[]; default?: unknown }
+      >;
+    };
+    expect(dispatch.inputs?.["aws-recipe-stage"]).toMatchObject({
+      type: "choice",
+      options: ["default", "on", "off"],
+      default: "default"
+    });
+    expect(dispatch.inputs?.["aws-s3-case"]).toMatchObject({
+      type: "boolean",
+      default: false
+    });
+
+    const all = steps(workflow.jobs?.["cloud-e2e"]);
+    const aws = all.find((step) => step.name === "Run AWS Cloud E2E");
+    // A scheduled run has no inputs, so both are empty and the source
+    // defaults apply.
+    expect(aws?.env?.[AWS_RECIPE_STAGE_ENV]).toBe(
+      "${{ inputs.aws-recipe-stage != 'default' && inputs.aws-recipe-stage || '' }}"
+    );
+    expect(aws?.env?.[AWS_S3_CASE_ENV]).toBe(
+      "${{ inputs.aws-s3-case && 'on' || '' }}"
+    );
+    for (const step of all.filter((item) => item !== aws)) {
+      expect(step.env ?? {}, step.name).not.toHaveProperty(
+        AWS_RECIPE_STAGE_ENV
+      );
+      expect(step.env ?? {}, step.name).not.toHaveProperty(AWS_S3_CASE_ENV);
+    }
+    expect(workflow.jobs?.["cloud-e2e"]?.env).not.toHaveProperty(
+      AWS_RECIPE_STAGE_ENV
     );
   });
 
@@ -723,7 +772,9 @@ ${remove}
     );
     expect(
       ["azure", "aws"].map(
-        (cloud) => selectCloudSuite(cloud as CloudE2ECloud, "harness").outputDir
+        (cloud) =>
+          selectCloudSuite(cloud as CloudE2ECloud, "harness", "baseline")
+            .outputDir
       )
     ).toEqual(["test-results/cloud", "test-results/cloud-aws"]);
     expect(upload?.if).toBe("always()");
@@ -1031,6 +1082,174 @@ ${remove}
   });
 });
 
+describe("cloud-e2e.yml Chromium install", () => {
+  const STEP = "Install the Chromium browser";
+  const INSTALL = "pnpm exec playwright install --with-deps chromium";
+  const install = async () =>
+    steps((await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"]).find(
+      (step) => step.name === STEP
+    );
+
+  it("retries inside its 2-minute limit, with every attempt capped", async () => {
+    // A slow apt mirror once held the first attempt past the step limit, so a
+    // capped attempt has to leave room for a second one.
+    const step = await install();
+    expect(step?.["timeout-minutes"]).toBe(2);
+    expect(step?.shell).toBe("bash");
+    expect(step?.run).toContain(`timeout -k "$grace" "$cap" ${INSTALL}`);
+    expect(step?.run).toContain(
+      'sudo timeout -k "$grace" "$repair" dpkg --configure -a'
+    );
+    const value = (name: string) =>
+      Number(new RegExp(`\\b${name}=(\\d+)\\b`).exec(step?.run ?? "")?.[1]);
+    const [attempts, cap, grace, settle, repair] = [
+      "attempts",
+      "cap",
+      "grace",
+      "settle",
+      "repair"
+    ].map(value);
+    // The slowest healthy install measured, and time for the step to start.
+    const SLOWEST_HEALTHY_SECONDS = 27;
+    const HEADROOM_SECONDS = 10;
+    expect(attempts).toBeGreaterThanOrEqual(2);
+    expect(cap).toBeGreaterThan(SLOWEST_HEALTHY_SECONDS);
+    expect(
+      attempts * (cap + grace) +
+        (attempts - 1) * (settle + repair + grace) +
+        HEADROOM_SECONDS
+    ).toBeLessThanOrEqual((step?.["timeout-minutes"] ?? 0) * 60);
+  });
+
+  it.each([
+    {
+      label: "the first attempt succeeds",
+      outcomes: "0",
+      busy: 0,
+      repair: 0,
+      status: 0,
+      calls: ["timeout -k 5 40", INSTALL]
+    },
+    {
+      label: "a timed-out attempt leaves apt busy, then the retry succeeds",
+      outcomes: "124 0",
+      busy: 2,
+      repair: 0,
+      status: 0,
+      calls: [
+        "timeout -k 5 40",
+        INSTALL,
+        "pgrep -x apt-get|dpkg",
+        "sleep 1",
+        "pgrep -x apt-get|dpkg",
+        "sleep 1",
+        "pgrep -x apt-get|dpkg",
+        "sudo timeout -k 5 10 dpkg --configure -a",
+        "timeout -k 5 40",
+        INSTALL
+      ]
+    },
+    {
+      label:
+        "apt never exits and the dpkg repair fails, then the retry succeeds",
+      outcomes: "124 0",
+      busy: 99,
+      repair: 2,
+      status: 0,
+      calls: [
+        "timeout -k 5 40",
+        INSTALL,
+        ...Array.from({ length: 5 }, () => [
+          "pgrep -x apt-get|dpkg",
+          "sleep 1"
+        ]).flat(),
+        "sudo timeout -k 5 10 dpkg --configure -a",
+        "timeout -k 5 40",
+        INSTALL
+      ]
+    },
+    {
+      label: "every attempt fails",
+      outcomes: "124 1",
+      busy: 0,
+      repair: 0,
+      status: 1,
+      calls: [
+        "timeout -k 5 40",
+        INSTALL,
+        "pgrep -x apt-get|dpkg",
+        "sudo timeout -k 5 10 dpkg --configure -a",
+        "timeout -k 5 40",
+        INSTALL
+      ]
+    }
+  ])(
+    "runs the install shell when $label",
+    async ({ outcomes, busy, repair, status, calls }) => {
+      const step = await install();
+      expect(step?.run).toBeDefined();
+      const directory = await mkdtemp(path.join(tmpdir(), "chromium-install-"));
+      const log = path.join(directory, "calls");
+      try {
+        // Each install returns the next outcome; pgrep reports apt busy for
+        // the first `busy` checks.
+        const result = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+          cwd: REPOSITORY_ROOT,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            CALLS: log,
+            OUTCOMES: outcomes,
+            BUSY: String(busy),
+            REPAIR: String(repair)
+          },
+          input: `
+            read -ra outcomes <<<"$OUTCOMES"
+            busy=$BUSY
+            timeout() { echo "timeout $1 $2 $3" >>"$CALLS"; shift 3; "$@"; }
+            pnpm() {
+              echo "pnpm $*" >>"$CALLS"
+              local next=\${outcomes[0]}
+              outcomes=("\${outcomes[@]:1}")
+              return "$next"
+            }
+            pgrep() {
+              echo "pgrep $*" >>"$CALLS"
+              busy=$((busy - 1))
+              [[ $busy -ge 0 ]]
+            }
+            sleep() { echo "sleep $*" >>"$CALLS"; }
+            sudo() { echo "sudo $*" >>"$CALLS"; return "$REPAIR"; }
+            ${step?.run}
+          `
+        });
+        expect(result.error).toBeUndefined();
+        expect(result.stderr).toBe("");
+        expect(result.status).toBe(status);
+        expect((await readFile(log, "utf8")).trimEnd().split("\n")).toEqual(
+          calls
+        );
+        const retried = outcomes.includes(" ");
+        expect(
+          result.stdout.includes(
+            "::warning::Chromium install attempt 1 failed (exit 124"
+          )
+        ).toBe(retried);
+        expect(result.stdout.includes("dpkg --configure -a failed")).toBe(
+          repair !== 0
+        );
+        expect(
+          result.stdout.includes(
+            "::error::Chromium install failed after 2 attempts (exit 1)."
+          )
+        ).toBe(status !== 0);
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
 describe("cloud-e2e.yml AWS steps", () => {
   const job = async () =>
     (await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"];
@@ -1120,7 +1339,7 @@ describe("cloud-e2e.yml AWS steps", () => {
       "role-duration-seconds": 21600
     });
     expect(21600 / 60).toBeGreaterThan(
-      selectCloudSuite("aws", "harness").globalTimeout / 60_000 + 25
+      selectCloudSuite("aws", "harness", "s3-case").globalTimeout / 60_000 + 25
     );
   });
 

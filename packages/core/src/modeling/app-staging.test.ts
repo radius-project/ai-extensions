@@ -142,6 +142,7 @@ describe("publishableFiles", () => {
     expect(
       publishableFiles([
         "custom-recipe-pack.bicep",
+        "custom-recipe-pack-aws.bicep",
         ...REQUIRED_STAGED_FILES,
         ...CUSTOM_TYPE_STAGED_FILES,
         "widget-recipe.bicep",
@@ -150,6 +151,7 @@ describe("publishableFiles", () => {
     ).toEqual([
       ...REQUIRED_STAGED_FILES,
       ...CUSTOM_TYPE_STAGED_FILES,
+      "custom-recipe-pack-aws.bicep",
       "custom-recipe-pack.bicep",
       "widget-recipe.bicep"
     ]);
@@ -171,7 +173,10 @@ describe("publishableFiles", () => {
     "../emailCommunicationServices-recipe.bicep",
     "nested/emailCommunicationServices-recipe.bicep",
     "nested\\emailCommunicationServices-recipe.bicep",
-    "-recipe.bicep"
+    "-recipe.bicep",
+    "custom-recipe-pack-azure.bicep",
+    "custom-recipe-pack-AWS.bicep",
+    "custom-recipe-pack-gcp.bicep"
   ])("does not publish %s", (name) => {
     expect(publishableFiles([...REQUIRED_STAGED_FILES, name])).toEqual([
       ...REQUIRED_STAGED_FILES

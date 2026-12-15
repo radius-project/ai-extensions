@@ -60,9 +60,13 @@ async function connectionScript(file: string): Promise<string> {
   throw new Error(`Missing EKS connection step in ${file}`);
 }
 
-describe
-  .skipIf(process.platform === "win32")
-  .each(["run-rad-commands-aws.yml", "delete-aws.yml"])(
+const WORKFLOWS = [
+  "run-rad-commands-aws.yml",
+  "delete-aws.yml",
+  "delete-environment-aws.yml"
+];
+
+describe.skipIf(process.platform === "win32").each(WORKFLOWS)(
   "%s EKS connection commands",
   (file) => {
     it.each(["ready", "access-missing", "discovery-denied"])(

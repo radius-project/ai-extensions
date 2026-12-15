@@ -3,13 +3,12 @@
 # Tests the two steps that write the EKS kubeconfig in the AWS workflows,
 # "Connect to EKS cluster" and "Refresh external deployment target
 # credentials", by running each one's real script with fake aws and kubectl.
-# In run-rad-commands-aws.yml and delete-aws.yml, the refresh step must write a
-# kubeconfig that carries the EKS token inline and names the pods' token file,
-# and store that token under the target-kubeconfig Secret's `token` key, which
-# the token refresher keeps current. In every workflow, a step that cannot mint
-# an EKS token must fail before it writes the kubeconfig or the Secret. The
-# deploy workflow always targets EKS, so its refresh fails without a kubeconfig
-# rather than deploying to the control-plane cluster.
+# In every workflow, the refresh step must write a kubeconfig that carries the
+# EKS token inline and names the pods' token file, and store that token under
+# the target-kubeconfig Secret's `token` key, which the token refresher keeps
+# current. A step that cannot mint an EKS token must fail before it writes the
+# kubeconfig or the Secret. Every workflow always targets EKS, so its refresh
+# fails without a kubeconfig rather than using the control-plane cluster.
 
 set -euo pipefail
 
@@ -292,40 +291,21 @@ expect_get_token_failure_stops() {
 for workflow in run-rad-commands-aws.yml delete-aws.yml delete-environment-aws.yml; do
     connect="${TEST_ROOT}/${workflow%.yml}-connect.sh"
     refresh="${TEST_ROOT}/${workflow%.yml}-refresh.sh"
-    no_cluster="${TEST_ROOT}/${workflow%.yml}-no-cluster.sh"
-    no_role="${TEST_ROOT}/${workflow%.yml}-no-role.sh"
     VARS_AWS_ROLE_ARN="${ROLE}" VARS_AWS_EKS_CLUSTER_NAME="demo-cluster" \
         VARS_AWS_REGION="us-west-2" extract_step "${workflow}" "${CONNECT_STEP}" "${connect}"
     VARS_AWS_ROLE_ARN="${ROLE}" VARS_AWS_EKS_CLUSTER_NAME="demo-cluster" \
         VARS_AWS_REGION="us-west-2" extract_step "${workflow}" "${REFRESH_STEP}" "${refresh}"
-    VARS_AWS_ROLE_ARN="${ROLE}" VARS_AWS_EKS_CLUSTER_NAME="" \
-        VARS_AWS_REGION="us-west-2" extract_step "${workflow}" "${REFRESH_STEP}" "${no_cluster}"
-    VARS_AWS_ROLE_ARN="" VARS_AWS_EKS_CLUSTER_NAME="demo-cluster" \
-        VARS_AWS_REGION="us-west-2" extract_step "${workflow}" "${REFRESH_STEP}" "${no_role}"
+    expected_secret="$(printf 'kubeconfig<<\n%s\n>>\ntoken<<\neks-token-1\n>>' \
+        "$(expected_kubeconfig "${POD_TOKEN_FILE}")")"
 
-    # delete-environment-aws.yml checks no cluster access and runs no refresher,
-    # so its kubeconfig has no tokenFile and its Secret no token key.
-    if [[ "${workflow}" == delete-environment-aws.yml ]]; then
-        cluster_info=""
-        token_file=""
-        expected_secret="$(printf 'kubeconfig<<\n%s\n>>' "$(expected_kubeconfig)")"
-    else
-        cluster_info=$'\nkubectl cluster-info with the target kubeconfig'
-        if [[ "${workflow}" == run-rad-commands-aws.yml ]]; then
-            cluster_info+=" --request-timeout=10s"
-        fi
-        token_file="${POD_TOKEN_FILE}"
-        expected_secret="$(printf 'kubeconfig<<\n%s\n>>\ntoken<<\neks-token-1\n>>' \
-            "$(expected_kubeconfig "${token_file}")")"
-    fi
-
-    # Connecting writes a kubeconfig with the EKS token.
+    # Connecting writes a kubeconfig with the EKS token and checks access.
     rm -f "${KUBECONFIG_PATH}"
     mkdir -p "$(dirname "${KUBECONFIG_PATH}")"
     status="$(run_step "${connect}")"
     [[ "${status}" == "0" ]] || fail "${workflow}: expected connecting to succeed, got ${status}"
     expect_calls "${DESCRIBE_CLUSTER}
-${GET_TOKEN_CALL}${cluster_info}" "${workflow}: connecting"
+${GET_TOKEN_CALL}
+kubectl cluster-info with the target kubeconfig --request-timeout=10s" "${workflow}: connecting"
     expect_kubeconfig "$(expected_kubeconfig)" "${workflow}: connecting"
     rm -f "${KUBECONFIG_PATH}"
     expect_get_token_failure_stops "${connect}" "${DESCRIBE_CLUSTER}"$'\n' "${workflow}: connecting"
@@ -338,7 +318,7 @@ ${GET_TOKEN_CALL}${cluster_info}" "${workflow}: connecting"
     expect_calls "${DESCRIBE_CLUSTER}
 ${GET_TOKEN_CALL}
 ${STORE_AND_RESTART}" "${workflow}: refreshing"
-    expect_kubeconfig "$(expected_kubeconfig "${token_file}")" "${workflow}: refreshing"
+    expect_kubeconfig "$(expected_kubeconfig "${POD_TOKEN_FILE}")" "${workflow}: refreshing"
     [[ "$(cat "${APPLIED}")" == "${expected_secret}" ]] ||
         fail "${workflow}: expected the Secret data:
 ${expected_secret}
@@ -351,42 +331,16 @@ $(cat "${APPLIED}")"
     reset_kubeconfig
     expect_get_token_failure_stops "${refresh}" "${DESCRIBE_CLUSTER}"$'\n' "${workflow}: refreshing"
 
-    # Without a target kubeconfig, the deploy stops and the delete workflows
-    # leave the control plane alone.
+    # Without a target kubeconfig, the refresh stops rather than leaving
+    # Radius on the control-plane cluster.
     rm -f "${KUBECONFIG_PATH}"
     status="$(run_step "${refresh}")"
-    if [[ "${workflow}" == run-rad-commands-aws.yml ]]; then
-        [[ "${status}" != "0" ]] ||
-            fail "${workflow}: expected the refresh without a kubeconfig to fail"
-        grep -q '^::error::No EKS kubeconfig at RADIUS_TARGET_KUBECONFIG' "${STEP_LOG}" ||
-            fail "${workflow}: expected an error without a kubeconfig"
-    else
-        [[ "${status}" == "0" ]] ||
-            fail "${workflow}: expected the refresh without a kubeconfig to succeed, got ${status}"
-    fi
+    [[ "${status}" != "0" ]] ||
+        fail "${workflow}: expected the refresh without a kubeconfig to fail"
+    grep -q '^::error::No EKS kubeconfig at RADIUS_TARGET_KUBECONFIG' "${STEP_LOG}" ||
+        fail "${workflow}: expected an error without a kubeconfig"
     expect_calls "" "${workflow}: refreshing without a kubeconfig"
     [[ ! -f "${APPLIED}" ]] || fail "${workflow}: expected no Secret update without a kubeconfig"
-
-    # The deploy has no unset cluster or role to fall back on: Check AWS
-    # deployment inputs stops it first.
-    [[ "${workflow}" != delete-environment-aws.yml &&
-        "${workflow}" != run-rad-commands-aws.yml ]] || continue
-
-    # Without a cluster or a deploy role, the refresh stores the existing
-    # kubeconfig unchanged and calls no AWS API.
-    for missing in cluster "deploy role"; do
-        script="${no_cluster}"
-        [[ "${missing}" == cluster ]] || script="${no_role}"
-        context="${workflow}: refreshing without a ${missing}"
-        reset_kubeconfig
-        status="$(run_step "${script}")"
-        [[ "${status}" == "0" ]] || fail "${context}: expected success, got ${status}"
-        expect_calls "${STORE_AND_RESTART}" "${context}"
-        expect_kubeconfig "${OLD_KUBECONFIG}" "${context}"
-        [[ "$(cat "${APPLIED}")" == "$(printf 'kubeconfig<<\n%s\n>>' "${OLD_KUBECONFIG}")" ]] ||
-            fail "${context}: expected only the kubeconfig key, got:
-$(cat "${APPLIED}")"
-    done
 done
 
 echo "refresh-target-credentials-aws tests passed"

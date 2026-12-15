@@ -1,11 +1,9 @@
 #!/bin/bash
 
 # Tests the "Check the deploy role's AWS account" step in every AWS workflow
-# with a fake aws CLI. The deploy and verify workflows run the shared
-# aws-account-check action, which is tested by running its script. The delete
-# workflows still run the check inline, so their real run blocks are extracted
-# and executed under `bash -e`, the shell GitHub uses for a step without
-# `shell:`, and held to the same behavior.
+# with a fake aws CLI. Every workflow runs the shared aws-account-check action,
+# which is tested by running its script under `bash -e`, and each workflow is
+# checked to run that action, unconditionally, in the right place.
 
 set -euo pipefail
 
@@ -23,11 +21,9 @@ readonly ACTION_USES="radius-project/ai-extensions/.github/extension/actions/aws
 # delete workflows check right after signing in, before any Radius or AWS
 # change. verify-aws.yml checks after its own get-caller-identity step, so an
 # STS outage still fails that step and keeps its verify classification.
-readonly ACTION_WORKFLOWS=(
+readonly WORKFLOWS=(
     "run-rad-commands-aws.yml:Configure AWS Credentials (OIDC)"
     "verify-aws.yml:Verify AWS Credentials"
-)
-readonly INLINE_WORKFLOWS=(
     "delete-aws.yml:Configure AWS Credentials (OIDC)"
     "delete-environment-aws.yml:Configure AWS Credentials (OIDC)"
 )
@@ -61,15 +57,14 @@ if ! command -v python3 >/dev/null 2>&1; then
     fail "python3 is required to parse the AWS workflows"
 fi
 
-# Checks where the step sits and how it receives its inputs. In "inline" mode
-# it writes the step's run block to $3; in "action" mode it checks that the
-# step runs the shared action at $3.
-extract_step() {
-    python3 - "$1" "$2" "$3" "${STEP}" "$4" <<'PYTHON'
+# Checks where the step sits, that it always runs the shared action at $3,
+# and that AWS_ACCOUNT_ID reaches it through `with:`.
+check_workflow_step() {
+    python3 - "$1" "$2" "$3" "${STEP}" <<'PYTHON'
 import re
 import sys
 
-workflow_file, previous, out_file, step, mode = sys.argv[1:6]
+workflow_file, previous, uses, step = sys.argv[1:5]
 lines = open(workflow_file, encoding="utf-8").read().splitlines()
 step_re = re.compile(r"^(\s*)-\s+name:\s+(.+?)\s*$")
 
@@ -84,8 +79,7 @@ if at == 0 or names[at - 1] != previous:
 start = steps[at][0]
 step_indent = len(lines[start]) - len(lines[start].lstrip(" "))
 end = steps[at + 1][0] if at + 1 < len(steps) else len(lines)
-fields, run_at, env = {}, None, {}
-in_env = False
+fields, with_fields, in_with = {}, {}, False
 for i in range(start + 1, end):
     line = lines[i]
     if not line.strip() or line.strip().startswith("#"):
@@ -95,60 +89,17 @@ for i in range(start + 1, end):
         break
     key = re.match(r"^\s*([A-Za-z_-]+):\s*(.*?)\s*$", line)
     if indent == step_indent + 2 and key:
-        in_env = key.group(1) == "env"
+        in_with = key.group(1) == "with"
         fields[key.group(1)] = key.group(2)
-        if key.group(1) == "run":
-            run_at = i
-            break
-    elif in_env and key:
-        env[key.group(1)] = key.group(2)
+    elif in_with and key:
+        with_fields[key.group(1)] = key.group(2)
 
-if mode == "action":
-    with_fields = {}
-    in_with = False
-    for i in range(start + 1, end):
-        line = lines[i]
-        if not line.strip() or line.strip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        key = re.match(r"^\s*([A-Za-z_-]+):\s*(.*?)\s*$", line)
-        if indent == step_indent + 2 and key:
-            in_with = key.group(1) == "with"
-        elif in_with and key:
-            with_fields[key.group(1)] = key.group(2)
-    if fields.get("uses") != out_file:
-        sys.exit("the check must use %s, got %r" % (out_file, fields.get("uses")))
-    if "if" in fields:
-        sys.exit("the check must always run, got if=%r" % fields["if"])
-    if with_fields != {"account-id": "${{ vars.AWS_ACCOUNT_ID }}"}:
-        sys.exit("AWS_ACCOUNT_ID must arrive through with, got %r" % with_fields)
-    sys.exit(0)
-
-if fields.get("if") != "${{ vars.AWS_ROLE_ARN != '' }}":
-    sys.exit("the check must run whenever the role signs in, got if=%r" % fields.get("if"))
-if "shell" in fields:
-    sys.exit("the check must use GitHub's default bash -e shell, got shell=%r" % fields["shell"])
-if env != {"ENVIRONMENT_ACCOUNT_ID": "${{ vars.AWS_ACCOUNT_ID }}"}:
-    sys.exit("AWS_ACCOUNT_ID must arrive through env, got %r" % env)
-if run_at is None or fields.get("run") != "|":
-    sys.exit("the check has no 'run: |' block")
-
-body, base = [], None
-for line in lines[run_at + 1:end]:
-    if not line.strip():
-        body.append("")
-        continue
-    indent = len(line) - len(line.lstrip(" "))
-    if base is None:
-        base = indent
-    if indent < base:
-        break
-    body.append(line[base:])
-while body and not body[-1]:
-    body.pop()
-if any("${{" in line for line in body):
-    sys.exit("the run block must not interpolate expressions")
-open(out_file, "w", encoding="utf-8").write("\n".join(body) + "\n")
+if fields.get("uses") != uses:
+    sys.exit("the check must use %s, got %r" % (uses, fields.get("uses")))
+if "if" in fields:
+    sys.exit("the check must always run, got if=%r" % fields["if"])
+if with_fields != {"account-id": "${{ vars.AWS_ACCOUNT_ID }}"}:
+    sys.exit("AWS_ACCOUNT_ID must arrive through with, got %r" % with_fields)
 PYTHON
 }
 
@@ -277,24 +228,10 @@ run_step "${ACTION_SCRIPT}" "${ENV_ACCOUNT}" account "${ENV_ACCOUNT}"
 grep -qF -- "--cli-connect-timeout 5 --cli-read-timeout 10 sts get-caller-identity" "${CALLS}" ||
     fail "the action's STS call is not bounded"
 
-for entry in "${ACTION_WORKFLOWS[@]}"; do
+for entry in "${WORKFLOWS[@]}"; do
     wf="${entry%%:*}"
-    extract_step "${EXTENSION_DIR}/${wf}" "${entry#*:}" "${ACTION_USES}" action ||
+    check_workflow_step "${EXTENSION_DIR}/${wf}" "${entry#*:}" "${ACTION_USES}" ||
         fail "${wf}: the check does not run the shared action"
-done
-
-first_body=""
-for entry in "${INLINE_WORKFLOWS[@]}"; do
-    wf="${entry%%:*}"
-    previous="${entry#*:}"
-    body="${TEST_ROOT}/${wf%.yml}.sh"
-    extract_step "${EXTENSION_DIR}/${wf}" "${previous}" "${body}" inline || fail "${wf}: could not extract the check"
-    if [ -z "${first_body}" ]; then
-        first_body="${body}"
-    elif ! cmp -s "${first_body}" "${body}"; then
-        fail "${wf}: the check differs from the one in ${INLINE_WORKFLOWS[0]%%:*}"
-    fi
-    test_check "${wf}" "${body}"
 done
 
 COMPLETED=true

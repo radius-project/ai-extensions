@@ -294,13 +294,14 @@ export function createRadiusExtension(
     }
   );
   deps.hostCallbacks.setDeployRepairHandoff(
-    ({ repo, branch, error, deployRunUrl, attemptId, appFile }) =>
+    ({ repo, branch, error, deployRunUrl, attemptId, appFile, provider }) =>
       deps.session.get().send(
         deployRepairHandoffMessage(repo, branch, {
           error,
           deployRunUrl,
           attemptId,
-          appFile
+          appFile,
+          provider
         })
       )
   );
