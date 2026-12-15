@@ -19,6 +19,7 @@ const VALUES: Record<string, string> = {
   CONNECTION_MONGO_ENDPOINT:
     "mongodb://mongo-abc.cluster-x.us-east-2.docdb.amazonaws.com:27017",
   CONNECTION_SEARCH_ENDPOINT: `https://${SEARCH_HOST}`,
+  CONNECTION_SEARCH_REGION: "us-east-2",
   CONNECTION_STORAGE_CONTAINERNAME: "objectstorage-abc123",
   CONNECTION_STORAGE_ENDPOINT: "https://s3.us-east-2.amazonaws.com",
   CONNECTION_STORAGE_REGION: "us-east-2",
@@ -142,10 +143,18 @@ describe("readConnectionTargets", () => {
     const targets = read({
       ...VALUES,
       CONNECTION_STORAGE_ENDPOINT: "https://wrong-storage.invalid/",
-      CONNECTION_MODELS_ENDPOINT: "https://wrong-model.invalid"
+      CONNECTION_MODELS_ENDPOINT: "https://wrong-model.invalid",
+      CONNECTION_SEARCH_ENDPOINT: "https://wrong-search.invalid",
+      CONNECTION_SEARCH_REGION: "us-west-1"
     });
     expect(targets.storage.endpoint).toBe("https://wrong-storage.invalid");
     expect(targets.models.endpoint).toBe("https://wrong-model.invalid");
+    // The probe signs with the rendered Region, not one read from the host.
+    expect(targets.search).toEqual({
+      host: "wrong-search.invalid",
+      endpoint: "https://wrong-search.invalid",
+      region: "us-west-1"
+    });
   });
 
   it.each([
@@ -193,9 +202,9 @@ describe("readConnectionTargets", () => {
       "not a https://host[:port] URL."
     ],
     [
-      "a search endpoint that isn't OpenSearch Service",
-      { CONNECTION_SEARCH_ENDPOINT: "https://search.example.com" },
-      "host search.example.com is not an OpenSearch Service endpoint"
+      "a missing search region",
+      { CONNECTION_SEARCH_REGION: undefined },
+      "Container services-client has no CONNECTION_SEARCH_REGION variable."
     ],
     [
       "a malformed storage endpoint",
