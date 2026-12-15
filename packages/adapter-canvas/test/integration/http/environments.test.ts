@@ -1624,7 +1624,7 @@ describe("the async delete route through its background runner", () => {
           },
           readRadiusEnvironmentDeleted: async () => {
             awsCommands.push(["github", "read-deleted"]);
-            return false;
+            return "not_recorded";
           },
           readAwsEnvironmentPolicy: async () => {
             throw new Error("unexpected AWS policy read");

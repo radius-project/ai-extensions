@@ -108,6 +108,9 @@ export interface AwsScenario {
   // Runs just before a deletion deletes the state package, after its check
   // for an environment of the same name, as another session acting then.
   beforeStatePackageDelete: (() => Promise<void>) | null;
+  // An application is deployed to the environment, so the delete workflow's
+  // guard refuses once its preflight passes.
+  appsDeployed: boolean;
 }
 
 function errorMessage(error: unknown): string {
@@ -203,6 +206,7 @@ export async function createAwsScenario(
     onSleep: null,
     statePackage: true,
     beforeStatePackageDelete: null,
+    appsDeployed: false,
     executor: successfulSelectedGhExecutor({
       login: LOGIN,
       requiresKeyringSwitch: false,
@@ -558,8 +562,13 @@ export async function runDelete(
     deleteRadiusEnvironment: () =>
       outside.outside("dispatch delete-environment workflow", true, () => {
         const problem = deleteWorkflowProblem(scenario);
-        return problem ?
-            { outcome: "failed" as const, detail: problem }
+        if (problem) return { outcome: "failed" as const, detail: problem };
+        return scenario.appsDeployed ?
+            {
+              outcome: "apps_present" as const,
+              detail:
+                "Environment 'dev' still has 1 deployed application(s): shop."
+            }
           : { outcome: "deleted" as const };
       }),
     runAz: unexpected("az"),
@@ -608,7 +617,8 @@ export async function runDelete(
       (args) => outside.gh(args)
     ),
     readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
-      outside.readGitHubJson
+      outside.readGitHubJson,
+      (args) => outside.gh(args)
     ),
     readAwsEnvironmentPolicy: (input) =>
       readAwsEnvironmentPolicy(input, { runAws: outside.runAws }),

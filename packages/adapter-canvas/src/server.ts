@@ -1570,7 +1570,8 @@ function productionEnvironmentDeletionPorts(
       (args) => runGhForDeploy(args)
     ),
     readRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedReader(
-      (apiPath) => runGitHubJsonRequest(apiPath)
+      (apiPath) => runGitHubJsonRequest(apiPath),
+      runGhForDeploy
     ),
     readAwsEnvironmentPolicy: (input) =>
       readAwsEnvironmentPolicy(input, { runAws: runAwsCli }),
