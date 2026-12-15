@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createEnvironmentProviderReader,
-  createEnvironmentTargetReader
+  createEnvironmentTargetReader,
+  createRadiusEnvironmentDeletedReader,
+  createRadiusEnvironmentDeletedRecorder
 } from "./environment-target.js";
 
 const VARIABLES = [
@@ -177,5 +179,188 @@ describe("reading the environment a deletion targets", () => {
     await expect(
       createEnvironmentTargetReader(run)("octo/shop", "dev")
     ).rejects.toThrow("HTTP 403");
+  });
+});
+
+describe("recording that the Radius environment is deleted", () => {
+  const SET = [
+    "variable",
+    "set",
+    "RADIUS_ENVIRONMENT_DELETED",
+    "--body",
+    "true",
+    "--env",
+    "dev one",
+    "--repo",
+    "octo/shop"
+  ];
+  const LIST = [
+    "api",
+    "--paginate",
+    "-H",
+    "Accept: application/vnd.github+json",
+    "/repos/octo/shop/environments",
+    "--jq",
+    ".environments[].name"
+  ];
+  const NOT_FOUND = {
+    code: 1,
+    stderr:
+      'failed to set variable "RADIUS_ENVIRONMENT_DELETED": HTTP 404: Not Found'
+  };
+  type Result = {
+    code: string | number;
+    stdout?: string;
+    stderr?: string;
+    timedOut?: boolean;
+  };
+  const record = (...results: Result[]) => {
+    const runGh = vi.fn(async (_args: string[]) => {
+      const next = results.shift();
+      if (!next) throw new Error("unexpected gh call");
+      return next;
+    });
+    return {
+      runGh,
+      done: createRadiusEnvironmentDeletedRecorder(runGh)({
+        repo: "octo/shop",
+        environment: "dev one"
+      })
+    };
+  };
+
+  it.each([0, "0"])("sets the variable (exit %j)", async (code) => {
+    const { runGh, done } = record({ code });
+    await expect(done).resolves.toBe("recorded");
+    expect(runGh.mock.calls).toEqual([[SET]]);
+  });
+
+  it("needs no record once the environment list confirms the GitHub environment is gone", async () => {
+    const { runGh, done } = record(NOT_FOUND, {
+      code: 0,
+      stdout: "prod\nDev\n"
+    });
+    await expect(done).resolves.toBe("environment_missing");
+    expect(runGh.mock.calls).toEqual([[SET], [LIST]]);
+  });
+
+  it.each([
+    ["still lists it", { code: 0, stdout: "prod\nDEV ONE\n" }],
+    ["can't be read", { code: 1, stderr: "HTTP 403" }],
+    ["times out", { code: 0, stdout: "", timedOut: true }]
+  ])(
+    "throws on a 404 when the environment list %s, since GitHub masks access problems as 404",
+    async (_label, listing) => {
+      await expect(record(NOT_FOUND, listing).done).rejects.toThrow(
+        /^failed to set variable "RADIUS_ENVIRONMENT_DELETED": HTTP 404: Not Found /
+      );
+    }
+  );
+
+  it.each([
+    [
+      { code: 1, stderr: "HTTP 403: Resource not accessible\n" },
+      "HTTP 403: Resource not accessible"
+    ],
+    [{ code: 1, stdout: "rate limited" }, "rate limited"],
+    [{ code: 1 }, "gh variable set failed"]
+  ])("throws GitHub's refusal %j", async (result, message) => {
+    await expect(record(result).done).rejects.toThrow(message);
+  });
+});
+
+describe("reading whether the Radius environment is recorded deleted", () => {
+  const PATH =
+    "/repos/octo/shop/environments/dev%20one/variables/RADIUS_ENVIRONMENT_DELETED";
+  type Response = Awaited<
+    ReturnType<Parameters<typeof createRadiusEnvironmentDeletedReader>[0]>
+  >;
+  type Listing = {
+    code: string | number;
+    stdout?: string;
+    stderr?: string;
+    timedOut?: boolean;
+  };
+  const read = (response: Response, listing?: Listing) => {
+    const readJson = vi.fn(async () => response);
+    const runGh = vi.fn(async (_args: string[]) => {
+      if (!listing) throw new Error("unexpected gh call");
+      return listing;
+    });
+    return {
+      readJson,
+      runGh,
+      done: createRadiusEnvironmentDeletedReader(
+        readJson,
+        runGh
+      )({
+        repo: "octo/shop",
+        environment: "dev one"
+      })
+    };
+  };
+  const NOT_FOUND: Response = {
+    ok: false,
+    status: 404,
+    json: null,
+    stderr: "HTTP 404"
+  };
+
+  it.each([
+    ["true", "recorded"],
+    ["false", "not_recorded"],
+    ["TRUE", "not_recorded"],
+    ["", "not_recorded"]
+  ])("reads %j as %j", async (value, deleted) => {
+    const { readJson, runGh, done } = read({
+      ok: true,
+      status: 200,
+      json: { name: "RADIUS_ENVIRONMENT_DELETED", value }
+    });
+    await expect(done).resolves.toBe(deleted);
+    expect(readJson).toHaveBeenCalledWith(PATH);
+    expect(runGh).not.toHaveBeenCalled();
+  });
+
+  it("reads a missing variable on a listed environment as not recorded", async () => {
+    await expect(
+      read(NOT_FOUND, { code: 0, stdout: "prod\nDEV ONE\n" }).done
+    ).resolves.toBe("not_recorded");
+  });
+
+  it("reports a GitHub environment the environment list confirms is gone", async () => {
+    const { runGh, done } = read(NOT_FOUND, { code: 0, stdout: "prod\n" });
+    await expect(done).resolves.toBe("environment_missing");
+    expect(runGh.mock.calls).toEqual([
+      [
+        [
+          "api",
+          "--paginate",
+          "-H",
+          "Accept: application/vnd.github+json",
+          "/repos/octo/shop/environments",
+          "--jq",
+          ".environments[].name"
+        ]
+      ]
+    ]);
+  });
+
+  it.each([
+    ["can't be read", { code: 1, stderr: "HTTP 403" }],
+    ["times out", { code: 0, stdout: "", timedOut: true }]
+  ])(
+    "reads a 404 as not recorded when the environment list %s, so the workflow runs",
+    async (_label, listing) => {
+      await expect(read(NOT_FOUND, listing).done).resolves.toBe("not_recorded");
+    }
+  );
+
+  it.each([
+    [{ ok: false, status: 403, json: null, stderr: "HTTP 403" }, "HTTP 403"],
+    [{ ok: false, status: 500, json: null }, "HTTP 500"],
+    [{ ok: false, json: null }, "HTTP unknown"]
+  ])("throws when GitHub can't be read: %j", async (response, message) => {
+    await expect(read(response).done).rejects.toThrow(message);
   });
 });

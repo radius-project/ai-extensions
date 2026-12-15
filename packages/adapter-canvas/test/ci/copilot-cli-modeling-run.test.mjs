@@ -16,12 +16,13 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "yaml";
 import {
-  DATASET_PROMPT,
-  MODELING_SKILL,
+  PROVIDERS,
   RUN_TIME_LIMIT_MS,
+  STAGE_SKILLS,
   cliVersionOf,
   collectEvidence,
   copilotArgs,
+  datasetPrompt,
   ifMissing,
   isInside,
   modelingEnvironment,
@@ -51,8 +52,14 @@ const CASES_DIR = path.join(HARNESS_DIR, "cases");
 /** A value that the tests seed as a secret. It is not shaped like a token. */
 const SECRET = "seeded-secret-value";
 
-/** The `app.origin.json` that the skill writes when it publishes `model`. */
-const origin = (model) => JSON.stringify({ appBicepHash: hashAppBicep(model) });
+/** The `app.origin.json` that Complete writes when it publishes `model`. */
+const origin = (model, stage = "complete", provider = "azure") =>
+  JSON.stringify({ appBicepHash: hashAppBicep(model), stage, provider });
+
+/** The three stage skills, as the session records the plugin's skills. */
+const PLUGIN_SKILLS = STAGE_SKILLS.map((skill) => `radius:${skill}`);
+
+const PROMPT = datasetPrompt("azure");
 
 const temporaryDirectories = [];
 
@@ -81,7 +88,9 @@ describe("run options", () => {
     "--work-dir",
     "/t/work",
     "--output-dir",
-    "/t/out"
+    "/t/out",
+    "--provider",
+    "azure"
   ];
 
   const env = { COPILOT_GITHUB_TOKEN: "ghs_x" };
@@ -90,6 +99,7 @@ describe("run options", () => {
     expect(parseRunOptions(argv, env)).toMatchObject({
       model: undefined,
       reasoningEffort: undefined,
+      provider: "azure",
       token: "ghs_x"
     });
     expect(
@@ -115,6 +125,13 @@ describe("run options", () => {
       /separate/
     ],
     ["a missing case", argv.slice(2), env, /--case/],
+    ["a missing provider", argv.slice(0, -2), env, /--provider/],
+    [
+      "an unknown provider",
+      [...argv.slice(0, -1), "gcp"],
+      env,
+      /--provider must be one of azure, aws/
+    ],
     ["an unknown option", [...argv, "--prompt", "x"], env, /--prompt/]
   ])("rejects %s", (_name, args, runEnv, message) => {
     expect(() => parseRunOptions(args, runEnv)).toThrow(message);
@@ -159,13 +176,14 @@ describe("run options", () => {
   it("runs the CLI with the app's session settings", () => {
     expect(
       copilotArgs({
+        prompt: PROMPT,
         model: "model-a",
         reasoningEffort: "medium",
         logDir: "/t/logs"
       })
     ).toEqual([
       "--prompt",
-      DATASET_PROMPT,
+      PROMPT,
       "--model",
       "model-a",
       "--reasoning-effort",
@@ -179,6 +197,7 @@ describe("run options", () => {
       "/t/logs"
     ]);
     const defaults = copilotArgs({
+      prompt: PROMPT,
       model: undefined,
       reasoningEffort: undefined,
       logDir: "/t/logs"
@@ -209,7 +228,7 @@ describe("run options", () => {
     repo: "https://github.com/sosedoff/pgweb",
     commit: "c".repeat(40),
     samplePath: undefined,
-    prompt: DATASET_PROMPT,
+    prompt: PROMPT,
     cliVersion: "1.0.99-2",
     requestedModel: "model-a",
     requestedReasoningEffort: "medium",
@@ -235,7 +254,7 @@ describe("run options", () => {
   it("renders the step summary with the CLI version, model, and app.bicep", () => {
     const markdown = summaryMarkdown(summary, "extension radius\n");
     expect(markdown).toContain("| Result | succeeded |");
-    expect(markdown).toContain(`| Prompt | ${DATASET_PROMPT} |`);
+    expect(markdown).toContain(`| Prompt | ${PROMPT} |`);
     expect(markdown).toContain("| Copilot CLI | 1.0.99-2 |");
     expect(markdown).toContain("| Requested model | model-a |");
     expect(markdown).toContain("| Requested reasoning effort | medium |");
@@ -285,47 +304,137 @@ describe("run options", () => {
 });
 
 describe("the pass rule", () => {
-  const PLUGIN_SKILL = `radius:${MODELING_SKILL}`;
-
-  const session = (skills, state = { kind: "completed" }) => ({
+  const planPublish = { stage: "plan", provider: "azure" };
+  const session = (
+    skills,
+    state = { kind: "completed" },
+    publishes = [planPublish]
+  ) => ({
     state,
     models: [],
     skills,
     tools: {},
+    publishes,
     finalReply: undefined
   });
 
   // The origin hash covers the normalized model, so line endings and trailing
   // spaces do not change it.
   const appBicep = "extension radius  \r\nparam environment string\r\n";
-  const published = { appBicep, appOrigin: origin(appBicep) };
+  const published = {
+    appBicep,
+    appOrigin: origin(appBicep),
+    provider: "azure"
+  };
 
-  it("passes when the agent loads the plugin's skill and publishes app.bicep", () => {
+  it("passes when the plugin's stage skills load and Complete publishes for Azure", () => {
     expect(
       outcomeFailure({
-        session: session(["git-commit", PLUGIN_SKILL]),
+        session: session(["git-commit", ...PLUGIN_SKILLS]),
+        ...published
+      })
+    ).toBeUndefined();
+    expect(
+      outcomeFailure({
+        session: session([...PLUGIN_SKILLS].reverse()),
         ...published
       })
     ).toBeUndefined();
   });
 
   it.each([
-    ["no skill", []],
-    ["only other skills", ["git-commit"]],
-    ["a skill with the same name from the project", [MODELING_SKILL]],
-    ["the same skill name from another plugin", ["other:radius-app-model"]]
-  ])("fails when the agent writes app.bicep but loads %s", (_name, skills) => {
+    ["no skill", [], "radius-app-model"],
+    ["only other skills", ["git-commit"], "radius-app-model"],
+    [
+      "a project skill with the same name",
+      ["radius-app-model", ...PLUGIN_SKILLS.slice(1)],
+      "radius-app-model"
+    ],
+    [
+      "the same skill name from another plugin",
+      [PLUGIN_SKILLS[0], "other:radius-app-plan", PLUGIN_SKILLS[2]],
+      "radius-app-plan"
+    ],
+    ["no Complete skill", PLUGIN_SKILLS.slice(0, 2), "radius-app-complete"]
+  ])("fails when the agent loads %s", (_name, skills, missing) => {
     expect(outcomeFailure({ session: session(skills), ...published })).toBe(
-      "The agent wrote .radius/app.bicep without loading the radius-app-model skill from the radius plugin."
+      `The agent did not load the ${missing} skill from the radius plugin.`
+    );
+  });
+
+  it.each([
+    ["no command", []],
+    ["a Plan for another provider", [{ stage: "plan", provider: "aws" }]],
+    [
+      "only Model and Complete",
+      [
+        { stage: "model", provider: undefined },
+        { stage: "complete", provider: "azure" }
+      ]
+    ]
+  ])("fails when Plan did not publish, with %s", (_name, publishes) => {
+    expect(
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS, undefined, publishes),
+        ...published
+      })
+    ).toBe(
+      "radius-app-plan did not publish for azure: no session command ran write-app-origin.mjs --stage plan --provider azure and exited with code 0."
+    );
+  });
+
+  it("checks the Plan publish for the run's provider", () => {
+    const aws = {
+      appBicep,
+      appOrigin: origin(appBicep, "complete", "aws"),
+      provider: "aws"
+    };
+
+    expect(
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS, undefined, [
+          { stage: "plan", provider: "aws" }
+        ]),
+        ...aws
+      })
+    ).toBeUndefined();
+    expect(outcomeFailure({ session: session(PLUGIN_SKILLS), ...aws })).toBe(
+      "radius-app-plan did not publish for aws: no session command ran write-app-origin.mjs --stage plan --provider aws and exited with code 0."
+    );
+  });
+
+  it.each([
+    ["an earlier stage", origin(appBicep, "plan"), "stage plan for azure"],
+    [
+      "another provider",
+      origin(appBicep, "complete", "aws"),
+      "stage complete for aws"
+    ],
+    [
+      "no stage",
+      JSON.stringify({ appBicepHash: hashAppBicep(appBicep) }),
+      "stage none for no provider"
+    ]
+  ])("fails when app.origin.json records %s", (_name, appOrigin, records) => {
+    expect(
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS),
+        appBicep,
+        appOrigin,
+        provider: "azure"
+      })
+    ).toBe(
+      `.radius/app.origin.json records ${records}, not complete for azure.`
     );
   });
 
   it("fails when app.bicep is empty", () => {
     expect(
       outcomeFailure({
-        session: session([PLUGIN_SKILL]),
+        session: session(PLUGIN_SKILLS),
         appBicep: " \n",
-        appOrigin: origin(" \n")
+        appOrigin: origin(" \n"),
+        provider: "azure"
       })
     ).toBe("The agent wrote an empty .radius/app.bicep.");
   });
@@ -337,15 +446,20 @@ describe("the pass rule", () => {
     ["describes another model", origin("extension other")]
   ])("fails when app.origin.json %s", (_name, appOrigin) => {
     expect(
-      outcomeFailure({ session: session([PLUGIN_SKILL]), appBicep, appOrigin })
+      outcomeFailure({
+        session: session(PLUGIN_SKILLS),
+        appBicep,
+        appOrigin,
+        provider: "azure"
+      })
     ).toBe(
-      "The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so the radius-app-model skill did not publish it."
+      "The agent wrote .radius/app.bicep without a matching .radius/app.origin.json, so no modeling stage skill published it."
     );
   });
 
   it("fails when the run finds no session events to check", () => {
     expect(outcomeFailure({ session: undefined, ...published })).toBe(
-      "The run found no session events, so it cannot tell whether the agent loaded the radius-app-model skill."
+      "The run found no session events, so it cannot tell whether the agent loaded the modeling stage skills."
     );
   });
 
@@ -359,7 +473,8 @@ describe("the pass rule", () => {
         outcomeFailure({
           session: summary,
           appBicep: undefined,
-          appOrigin: undefined
+          appOrigin: undefined,
+          provider: "azure"
         })
       ).toBe("The agent finished without writing .radius/app.bicep.");
     }
@@ -368,7 +483,7 @@ describe("the pass rule", () => {
   it("reports a session error first", () => {
     expect(
       outcomeFailure({
-        session: session([PLUGIN_SKILL], {
+        session: session(PLUGIN_SKILLS, {
           kind: "failed",
           error: "Quota exceeded"
         }),
@@ -400,7 +515,7 @@ describe("the run output", () => {
       path.join(sessionDir, "events.jsonl"),
       `${JSON.stringify({
         type: "skill.invoked",
-        data: { name: MODELING_SKILL, pluginName: "radius", note: SECRET }
+        data: { name: STAGE_SKILLS[0], pluginName: "radius", note: SECRET }
       })}\n`
     );
     const logDir = path.join(root, "logs");
@@ -430,7 +545,7 @@ describe("the run output", () => {
 
     expect(evidence).toMatchObject({
       sessionId: "s1",
-      session: { skills: [`radius:${MODELING_SKILL}`] },
+      session: { skills: [PLUGIN_SKILLS[0]] },
       appBicep: model,
       appOrigin: origin(model),
       refused: [],
@@ -493,7 +608,7 @@ describe("the run output", () => {
         failure: `stopped at ${SECRET}`,
         repo: "https://github.com/sosedoff/pgweb",
         commit: "c".repeat(40),
-        prompt: DATASET_PROMPT,
+        prompt: PROMPT,
         models: [],
         skills: [],
         tools: {},
@@ -552,7 +667,15 @@ const sessionDir = path.join(process.env.HOME, ".copilot", "session-state", "s1"
 fs.mkdirSync(sessionDir, { recursive: true });
 fs.writeFileSync(
   path.join(sessionDir, "events.jsonl"),
-  JSON.stringify({ type: "skill.invoked", data: { name: "radius-app-model", pluginName: "radius" } }) + "\\n"
+  [
+    ...["radius-app-model", "radius-app-plan", "radius-app-complete"].map(
+      (name) => ({ type: "skill.invoked", data: { name, pluginName: "radius" } })
+    ),
+    { type: "tool.execution_start", data: { toolName: "bash", toolCallId: "plan", arguments: { command: "node write-app-origin.mjs app.bicep --stage plan --provider azure" } } },
+    { type: "tool.execution_complete", data: { toolCallId: "plan", shellExecution: { exitCode: 0 } } }
+  ]
+    .map((event) => JSON.stringify(event) + "\\n")
+    .join("")
 );
 console.log("token " + token);
 const mode = process.env.FAKE_COPILOT_MODE;
@@ -630,6 +753,7 @@ describe.skipIf(process.platform === "win32")("a modeling run", () => {
         caseFile,
         pluginDir,
         workDir: path.join(root, "work"),
+        provider: "azure",
         outputDir: path.join(root, "out"),
         model: "model-a",
         reasoningEffort: "medium",
@@ -648,14 +772,14 @@ describe.skipIf(process.platform === "win32")("a modeling run", () => {
     }
   };
 
-  it("passes when the skill publishes app.bicep, and keeps the token out of the output", async () => {
+  it("passes when Complete publishes app.bicep, and keeps the token out of the output", async () => {
     const { options, outputDir } = await setUp("publish");
 
     expect(await runModeling(options)).toMatchObject({
       result: "succeeded",
       cliVersion: "1.0.99-2",
       sessionId: "s1",
-      skills: [`radius:${MODELING_SKILL}`],
+      skills: PLUGIN_SKILLS,
       appBicepWritten: true
     });
     expect(
@@ -787,8 +911,10 @@ describe("the Copilot CLI Modeling workflow", () => {
       "${{ inputs.model || matrix.model }}"
     );
 
-    for (const entry of workflow.jobs.model.strategy.matrix.include)
+    for (const entry of workflow.jobs.model.strategy.matrix.include) {
       expect(entry.model).toMatch(/^[A-Za-z0-9][A-Za-z0-9._-]*$/);
+      expect(Object.keys(PROVIDERS)).toContain(entry.provider);
+    }
   });
 
   it("passes the reasoning effort explicitly, and a manual run can choose any CLI level", async () => {
@@ -812,12 +938,27 @@ describe("the Copilot CLI Modeling workflow", () => {
     ).toContain('--reasoning-effort "$REASONING_EFFORT"');
   });
 
-  it("runs every case in its own job, and one failure does not cancel another", async () => {
-    const strategy = (await load()).jobs.model.strategy;
+  it("runs every case for each provider in its own job, and one failure does not cancel another", async () => {
+    const workflow = await load();
+    const { strategy } = workflow.jobs.model;
     expect(strategy["fail-fast"]).toBe(false);
-    expect(strategy.matrix.include.map((entry) => entry.case).sort()).toEqual(
-      (await readdir(CASES_DIR)).sort()
+    const cases = (await readdir(CASES_DIR)).sort();
+    for (const provider of Object.keys(PROVIDERS))
+      expect(
+        strategy.matrix.include
+          .filter((entry) => entry.provider === provider)
+          .map((entry) => entry.case)
+          .sort()
+      ).toEqual(cases);
+    expect(strategy.matrix.include).toHaveLength(
+      cases.length * Object.keys(PROVIDERS).length
     );
+    const modeling = step(
+      workflow.jobs.model,
+      "Model the sample with Copilot CLI"
+    );
+    expect(modeling.env.PROVIDER).toBe("${{ matrix.provider }}");
+    expect(modeling.run).toContain('--provider "$PROVIDER"');
   });
 
   it("restores no dependency cache, because the agent runs sample code with every permission", async () => {
@@ -897,6 +1038,7 @@ describe("the Copilot CLI Modeling workflow", () => {
 
     expect(upload?.if).toBe("always()");
     expect(upload?.with?.name).toContain("${{ matrix.case }}");
+    expect(upload?.with?.name).toContain("${{ matrix.provider }}");
     const install = step(job, "Install Copilot CLI")["timeout-minutes"];
     const modeling = step(job, "Model the sample with Copilot CLI")[
       "timeout-minutes"

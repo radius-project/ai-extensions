@@ -300,8 +300,9 @@ jobs:
           rad credential register aws irsa --iam-role "$DEPLOY_ROLE_ARN"
           echo "✅ Cloud credentials registered with Radius."
 
-      # The delete and Gateway cleanup stop well inside the job's 75 minutes,
-      # so Teardown still has time to save the state after a slow delete.
+      # The delete and Gateway cleanup stop 20 minutes inside the job's 75, so
+      # a slow delete fails its step and Teardown still runs. Earlier steps use
+      # the same 75 minutes, so that time is not reserved for the state save.
       - name: Delete Radius resource
         timeout-minutes: 45
         uses: radius-project/ai-extensions/.github/extension/actions/delete-resource@{{RADIUS_REF}}

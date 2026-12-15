@@ -38,10 +38,13 @@ const ENABLED =
 const cloudRun = prepareCloudRun(runGhSync);
 const FIXTURE = cloudRun.fixture;
 // A developer's copy serves every AWS profile from its own AWS baseline, so
-// only the shared fixture has a recipes baseline to check.
+// only the shared fixture has a recipes baseline to check. The failed-deploy
+// models must compile too: the failure they test is Kubernetes', not Bicep's.
 const PINNED_COMMITS: ReadonlyArray<readonly [string, string]> = [
   ["Azure baseline", FIXTURE.baselineSha],
   ["AWS baseline", FIXTURE.awsBaselineSha],
+  ["AWS failed deploy", FIXTURE.awsFailedDeploySha],
+  ["AWS fixed deploy", FIXTURE.awsFixedDeploySha],
   ...(FIXTURE.overridden ?
     []
   : [["AWS recipes baseline", FIXTURE_AWS_RECIPES_BASELINE_SHA] as const])

@@ -4843,7 +4843,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         buildAppGraphRadCommand,
         ensureDeployWorkflowsOnBranch: async () => {},
         ensureWorkflowsCurrent: async () => ({ created: [], updated: [] }),
-        verifyAppFileInput: async () => {},
+        verifyAppFileInput: async () => ({ parameterSecrets: true }),
         sleep: unexpected,
         latestWorkflowRunId: async () => 10,
         classifyDeployDispatchFailure: unexpected,
@@ -5316,7 +5316,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       };
       const dispatch = createDeployDispatchService({
         id: () => "execution",
-        verifyAppFileInput: async () => {},
+        verifyAppFileInput: async () => ({ parameterSecrets: true }),
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: [
           "run-rad-commands.yml",
@@ -5600,7 +5600,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     const workflowDispatches: string[][] = [];
     const dispatch = createDeployDispatchService({
       id: () => "execution",
-      verifyAppFileInput: async () => {},
+      verifyAppFileInput: async () => ({ parameterSecrets: true }),
       deployWorkflowFile: "run-rad-commands.yml",
       deployWorkflowFiles: [
         "run-rad-commands.yml",
