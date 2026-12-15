@@ -4,13 +4,15 @@ import { parse, parseDocument } from "yaml";
 import {
   DEPLOY_AWS_FILE,
   DEPLOY_DISPATCHER_FILE,
-  stripAwsDispatcherJob
+  stripAwsDispatcherJob,
+  type WorkflowEnvironmentProvider
 } from "@radius-project/core";
 import {
   createDeploymentWorkflows,
   type DeploymentWorkflowPorts
 } from "./deployment-workflows.js";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
+import { workflowsBeforeParameterSecrets } from "../test/fixtures/workflows-before-parameter-secrets.js";
 
 function fixture(includeAws = false) {
   const files = new Map<string, string>();
@@ -170,7 +172,7 @@ describe("deployment workflow production bindings", () => {
     },
     {
       name: "teardown after refused preflight",
-      path: ["jobs", "run", "steps", 3],
+      path: ["jobs", "run", "steps", 4],
       value: {
         uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
         if: "${{ always() }}"
@@ -179,7 +181,7 @@ describe("deployment workflow production bindings", () => {
     },
     {
       name: "teardown gated only on control-plane setup",
-      path: ["jobs", "run", "steps", 3],
+      path: ["jobs", "run", "steps", 4],
       value: {
         uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
         if: "${{ always() && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
@@ -188,7 +190,7 @@ describe("deployment workflow production bindings", () => {
     },
     {
       name: "missing Radius model-aware command runner",
-      path: ["jobs", "run", "steps", 2, "uses"],
+      path: ["jobs", "run", "steps", 3, "uses"],
       value: "another/action@fixture",
       error: "no model-aware command runner"
     }
@@ -216,6 +218,211 @@ describe("deployment workflow production bindings", () => {
     }
   );
 
+  it.each([false, true])(
+    "reports that the real workflows from before parameter secrets read only RADIUS_DEPLOY_PARAMS (AWS %s)",
+    async (aws) => {
+      const h = fixture(aws);
+      h.ports.readRepositoryFile.mockImplementation(async (_repo, path) => ({
+        content:
+          workflowsBeforeParameterSecrets[path.slice(path.lastIndexOf("/") + 1)]
+      }));
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toEqual({ parameterSecrets: false });
+    }
+  );
+
+  it.each([
+    {
+      name: "without the collect step",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.deleteIn(["jobs", "run", "steps", 2])
+    },
+    {
+      name: "when the runner doesn't get the collected file",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.deleteIn([
+          "jobs",
+          "run",
+          "steps",
+          3,
+          "with",
+          "param-secrets-file"
+        ])
+    },
+    {
+      name: "when the collect step runs after the runner",
+      edit: (document: ReturnType<typeof parseDocument>) => {
+        const collect: unknown = document.getIn(["jobs", "run", "steps", 2]);
+        document.deleteIn(["jobs", "run", "steps", 2]);
+        document.addIn(["jobs", "run", "steps"], collect);
+      }
+    },
+    {
+      name: "when the collect step runs an action",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.setIn(["jobs", "run", "steps", 2, "uses"], "other/action@v1")
+    },
+    {
+      name: "when the collect step only runs on a condition",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.setIn(
+          ["jobs", "run", "steps", 2, "if"],
+          "${{ inputs.rad_commands == '' }}"
+        )
+    },
+    {
+      name: "when the collect step has no env",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.deleteIn(["jobs", "run", "steps", 2, "env"])
+    },
+    {
+      name: "when the collect step doesn't read the secrets context",
+      edit: (document: ReturnType<typeof parseDocument>) =>
+        document.setIn(
+          ["jobs", "run", "steps", 2, "env", "RADIUS_SECRETS"],
+          "${{ secrets.RADIUS_DEPLOY_PARAMS }}"
+        )
+    }
+  ])("reports no parameter-secret consumer $name", async ({ edit }) => {
+    const h = fixture();
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+    const document = parseDocument(h.files.get(key) ?? "");
+    edit(document);
+    h.files.set(key, document.toString());
+
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).resolves.toEqual({ parameterSecrets: false });
+  });
+
+  it.each<[WorkflowEnvironmentProvider | Error, boolean]>([
+    ["aws", true],
+    ["azure", false]
+  ])(
+    "uses the workflow of the environment's provider (%s) when an Azure deploy's workflows disagree",
+    async (environmentProvider, expected) => {
+      const h = fixture(true);
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.deleteIn(["jobs", "run", "steps", 2]);
+      h.files.set(key, document.toString());
+      if (environmentProvider instanceof Error)
+        h.ports.environmentProvider.mockRejectedValue(environmentProvider);
+      else h.ports.environmentProvider.mockResolvedValue(environmentProvider);
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toEqual({ parameterSecrets: expected });
+    }
+  );
+
+  it.each<[string, WorkflowEnvironmentProvider | Error]>([
+    ["Azure", new Error("HTTP 502")],
+    ["Azure", ""],
+    ["AWS", new Error("HTTP 502")],
+    ["AWS", ""]
+  ])(
+    "stops when only the %s workflow is old and the provider is %s",
+    async (old, environmentProvider) => {
+      const h = fixture(true);
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const key = `topic:.github/workflows/${old === "AWS" ? DEPLOY_AWS_FILE : h.workflows.files[1]}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.deleteIn(["jobs", "run", "steps", 2]);
+      h.files.set(key, document.toString());
+      if (environmentProvider instanceof Error)
+        h.ports.environmentProvider.mockRejectedValue(environmentProvider);
+      else h.ports.environmentProvider.mockResolvedValue(environmentProvider);
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).rejects.toThrow(
+        'Could not tell which provider "dev" deploys with, and the Azure and AWS deploy workflows on "topic" read secure parameters differently. Retry the deploy, or commit the current Radius deploy workflows on "topic".'
+      );
+    }
+  );
+
+  it.each(["success()", "${{ success() }}"])(
+    "accepts a collect step guarded by GitHub's default condition %s",
+    async (condition) => {
+      const h = fixture();
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const key = `topic:.github/workflows/${h.workflows.files[1]}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.setIn(["jobs", "run", "steps", 2, "if"], condition);
+      h.files.set(key, document.toString());
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+      ).resolves.toEqual({ parameterSecrets: true });
+    }
+  );
+
+  it.each([
+    ["azure", "the Azure workflow is old", false],
+    ["aws", "the Azure workflow is old", true],
+    ["", "the Azure workflow is old", false],
+    ["azure", "the AWS workflow is old", true],
+    ["aws", "the AWS workflow is old", false]
+  ])(
+    "uses the %s deploy's own provider workflow when %s",
+    async (provider, _label, expected) => {
+      const h = fixture(true);
+      await h.workflows.ensureCurrent(
+        "owner/app",
+        "dev",
+        "azure",
+        h.workflows.files,
+        "topic"
+      );
+      const old =
+        _label.includes("AWS") ? DEPLOY_AWS_FILE : h.workflows.files[1];
+      const key = `topic:.github/workflows/${old}`;
+      const document = parseDocument(h.files.get(key) ?? "");
+      document.deleteIn(["jobs", "run", "steps", 2]);
+      h.files.set(key, document.toString());
+
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", provider)
+      ).resolves.toEqual({ parameterSecrets: expected });
+    }
+  );
+
   it.each([
     "${{ always() && steps.identity.outcome == 'success' }}",
     "${{ always() && steps.identity.outcome == 'success' && (steps.setup-control-plane.outcome == 'success' || steps.setup-control-plane.outcome == 'failure') }}"
@@ -232,14 +439,14 @@ describe("deployment workflow production bindings", () => {
     const source = h.files.get(key);
     if (!source) throw new Error("Missing fixture workflow");
     const document = parseDocument(source);
-    document.setIn(["jobs", "run", "steps", 3], {
+    document.setIn(["jobs", "run", "steps", 4], {
       uses: "radius-project/ai-extensions/.github/extension/actions/teardown@fixture",
       if: gate
     });
     h.files.set(key, document.toString());
     await expect(
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ parameterSecrets: true });
   });
 
   it.each(
@@ -354,7 +561,7 @@ describe("deployment workflow production bindings", () => {
       );
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ parameterSecrets: true });
       for (const file of h.workflows.files) {
         const source = h.files.get(`topic:.github/workflows/${file}`);
         if (!source) throw new Error(`Missing generated workflow: ${file}`);
@@ -415,7 +622,8 @@ describe("deployment workflow production bindings", () => {
         "topic",
         "dev"
       );
-      if (capable) await expect(verified).resolves.toBeUndefined();
+      if (capable)
+        await expect(verified).resolves.toEqual({ parameterSecrets: true });
       else await expect(verified).rejects.toThrow();
     }
   );
@@ -444,7 +652,7 @@ describe("deployment workflow production bindings", () => {
     const h = await azureOnlyBranch();
     await expect(
       h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ parameterSecrets: true });
     expect(h.ports.environmentProvider).toHaveBeenLastCalledWith(
       "owner/app",
       "dev"
@@ -483,6 +691,51 @@ describe("deployment workflow production bindings", () => {
     expect(h.ports.environmentProvider).not.toHaveBeenCalled();
   });
 
+  // An AWS deploy sends expected_provider, which GitHub rejects unless the
+  // dispatcher declares it.
+  async function withoutProviderInput(aws: boolean) {
+    const h = fixture(aws);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    h.files.set(
+      dispatcher,
+      (h.files.get(dispatcher) ?? "").replace(
+        "      expected_provider:\n        type: string\n        required: false\n        default: ''\n",
+        ""
+      )
+    );
+    expect(h.files.get(dispatcher)).not.toContain("expected_provider");
+    h.ports.environmentProvider.mockClear();
+    return h;
+  }
+
+  it("refuses an AWS deploy whose dispatcher has no expected_provider input", async () => {
+    const h = await withoutProviderInput(true);
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "aws")
+    ).rejects.toThrow(
+      "The dispatcher must accept the string expected_provider input to deploy to AWS."
+    );
+  });
+
+  it.each([false, true])(
+    "keeps deploying Azure from a dispatcher without expected_provider, without reading the provider (AWS %s)",
+    async (aws) => {
+      const h = await withoutProviderInput(aws);
+      h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
+      await expect(
+        h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "azure")
+      ).resolves.toEqual({ parameterSecrets: true });
+      expect(h.ports.environmentProvider).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([false, true])(
     "verifies every enabled provider on the selected branch (AWS %s)",
     async (aws) => {
@@ -496,7 +749,7 @@ describe("deployment workflow production bindings", () => {
       );
       await expect(
         h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ parameterSecrets: true });
       h.ports.commitFile.mockClear();
       await h.workflows.verifyAppFileInput("owner/app", "topic", "dev");
       expect(h.ports.commitFile).not.toHaveBeenCalled();
