@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AWS_RADIUS_TYPES } from "@radius-project/core";
+import { AWS_BICEP_TYPES, AWS_RADIUS_TYPES } from "@radius-project/core";
 import {
   STAGING_DIR_PREFIX,
   STAGING_RUN_RECORD
@@ -3553,12 +3553,12 @@ describe("command boundary", () => {
 });
 
 describe("staged Bicep configuration", () => {
-  it("registers the AWS extension of the same release for AWS only", async () => {
+  it("registers the pinned AWS extension for AWS only", async () => {
     const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
     const awsRadius = AWS_RADIUS_TYPES.extension;
     const extensionsFor = async (
       provider: string,
-      current?: Record<string, string>,
+      current?: Record<string, unknown>,
       extension = radius
     ) => {
       const root = temporaryDirectory();
@@ -3574,22 +3574,83 @@ describe("staged Bicep configuration", () => {
       ).extensions;
     };
 
-    // The AWS resource types come from the CLI's release, even though the
-    // Radius types come from AWS_RADIUS_TYPES.
+    // The AWS resource types come from AWS_BICEP_TYPES, not the CLI's
+    // release, whose AWS types lack ones the edge runtime deploys.
     expect(await extensionsFor("aws")).toEqual({
       radius: awsRadius,
-      aws: "br:ghcr.io/radius-project/bicep-types-aws:0.63"
+      aws: AWS_BICEP_TYPES.extension
+    });
+    expect(await extensionsFor("aws", undefined, identity.extension)).toEqual({
+      radius: awsRadius,
+      aws: AWS_BICEP_TYPES.extension
     });
     expect(await extensionsFor("azure")).toEqual({ radius });
+    const release = "br:ghcr.io/radius-project/bicep-types-aws:0.63";
+    expect(await extensionsFor("azure", { aws: release })).toEqual({
+      radius,
+      aws: release
+    });
+    // A configured AWS extension is kept, even one Bicep will reject.
+    expect(await extensionsFor("aws", { aws: 1 })).toEqual({
+      radius: awsRadius,
+      aws: 1
+    });
     expect(await extensionsFor("aws", { aws: "br:example.io/aws:1" })).toEqual({
       radius: awsRadius,
       aws: "br:example.io/aws:1"
     });
-    // A release whose Radius extension is not on GHCR has no AWS extension.
-    expect(await extensionsFor("aws", undefined, identity.extension)).toEqual({
-      radius: awsRadius
+    expect(
+      await extensionsFor(
+        "aws",
+        { aws: "br:example.io/aws:1" },
+        identity.extension
+      )
+    ).toEqual({ radius: awsRadius, aws: "br:example.io/aws:1" });
+    expect(
+      await extensionsFor("aws", {
+        aws: "br:ghcr.io/radius-project/bicep-types-aws:0.62"
+      })
+    ).toEqual({
+      radius: awsRadius,
+      aws: "br:ghcr.io/radius-project/bicep-types-aws:0.62"
     });
   });
+
+  it.each([
+    [
+      "the CLI's release tag that edge modeling wrote",
+      (release: string) => release
+    ],
+    ["with whitespace", (release: string) => ` ${release} `],
+    [
+      "an earlier digest pin",
+      () => `br:ghcr.io/radius-project/bicep-types-aws@sha256:${"c".repeat(64)}`
+    ]
+  ])(
+    "moves an AWS extension modeling wrote, %s, to the pin on AWS only",
+    async (_, written: (release: string) => string) => {
+      const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
+      const aws = written("br:ghcr.io/radius-project/bicep-types-aws:0.63");
+      const extensionsFor = async (provider: string) => {
+        const root = temporaryDirectory();
+        const staging = stagingDirectory(root);
+        fs.writeFileSync(
+          path.join(root, ".radius", "bicepconfig.json"),
+          JSON.stringify({ extensions: { radius, aws } })
+        );
+        await resolver.writeStagedBicepConfig(staging, radius, provider);
+        return JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        ).extensions;
+      };
+
+      expect(await extensionsFor("aws")).toEqual({
+        radius: AWS_RADIUS_TYPES.extension,
+        aws: AWS_BICEP_TYPES.extension
+      });
+      expect(await extensionsFor("azure")).toEqual({ radius, aws });
+    }
+  );
 
   it("creates a minimal config and fills a blank Radius alias", async () => {
     const root = temporaryDirectory();

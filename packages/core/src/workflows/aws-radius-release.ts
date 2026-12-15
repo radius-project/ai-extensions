@@ -33,6 +33,20 @@ export const AWS_RADIUS_TYPES = {
     "br:ghcr.io/radius-project/bicep-types-radius@sha256:fdeee25ff6b9b9feb41a96c338e520d482669069fa4c28669e2de3cf2c4da4f1"
 } as const;
 
+// The AWS Bicep extension that AWS Recipes compile against with `extension
+// aws`. v0.63 lacks AWS types that the edge runtime deploys, such as
+// AWS.SNS/PlatformApplication and AWS.Redshift/CustomDomainAssociation, so a
+// Recipe that uses them fails with BCP029. Modeling pins the edge build that
+// radius-project/bicep-types-aws published from `commit` by its digest. To move
+// it forward, take the digest of the current `edge` tag and the commit in its
+// `org.opencontainers.image.revision` annotation; the live test checks that
+// they agree. #1130 replaces this with the first release that has the types.
+export const AWS_BICEP_TYPES = {
+  commit: "e668053d2ad30855777499fe9eacc67293b6f4e7",
+  extension:
+    "br:ghcr.io/radius-project/bicep-types-aws@sha256:7bbf0ed93e44612bd05c643e80e5ba3d997e1cb03f8c56ee34fea3ca450d6b44"
+} as const;
+
 // The single-line JSON the AWS workflow templates use as their
 // RADIUS_RELEASE_OVERRIDE default.
 export const AWS_RADIUS_RELEASE_OVERRIDE = JSON.stringify(AWS_RADIUS_RELEASE);
