@@ -310,6 +310,12 @@ function stagePending(op: DeletionOperation, stageId: string): boolean {
   return state === "pending" || state === "running";
 }
 
+// Whether an earlier attempt may have sent the state package delete.
+function statePackageDeleteSent(op: DeletionOperation): boolean {
+  const context = op.context as { statePackageDeleteSent?: unknown } | null;
+  return context?.statePackageDeleteSent === true;
+}
+
 // The trust subjects the deletion recorded, empty when it recorded none, or
 // null when the record is not a list of subjects.
 function recordedTrustSubjects(op: DeletionOperation): string[] | null {
@@ -924,7 +930,24 @@ export async function runEnvironmentDeletion(
       await ports.persist();
       return;
     }
-    if (adopted) {
+    if (adopted && statePackageDeleteSent(op)) {
+      // An earlier attempt may have deleted the package after that
+      // environment's setup adopted it, so it can't be called kept.
+      addStep(op, {
+        stage: STAGE_DELETE_STATE_PACKAGE,
+        kind: "warning",
+        label:
+          "An environment with this name exists again, and an earlier attempt may have deleted its GHCR state package",
+        warning: {
+          code: "state-package-may-be-lost",
+          message: `GitHub environment "${environment}" exists in ${repo} again, and an earlier attempt of this deletion may have deleted "${statePackage}" after that environment started using it. Radius didn't delete it now. If deploys to that environment fail, set it up again to create a new state package.`,
+          impact:
+            "Deploys to that environment can fail until it is set up again."
+        }
+      });
+      setStageState(op, STAGE_DELETE_STATE_PACKAGE, "warning");
+      await ports.persist();
+    } else if (adopted) {
       addStep(op, {
         stage: STAGE_DELETE_STATE_PACKAGE,
         kind: "warning",
@@ -946,22 +969,14 @@ export async function runEnvironmentDeletion(
         label: "Deleting the environment's GHCR state package",
         state: "running"
       });
+      // Saved before the delete is sent, so a later run that finds the
+      // environment set up again can't tell whether this one removed its
+      // package, and says so.
+      setContext(op, { statePackageDeleteSent: true });
       await ports.persist();
-      let deleted: boolean;
+      let outcome: StatePackageDeletionOutcome;
       try {
-        const outcome = await ports.deleteStatePackage({ repo, environment });
-        deleted = outcome === "deleted";
-        addStep(op, {
-          stage: STAGE_DELETE_STATE_PACKAGE,
-          kind: outcome === "deleted" ? "mutation" : "observation",
-          label:
-            outcome === "deleted" ?
-              "Deleted the environment's GHCR state package"
-            : "No GHCR state package to delete",
-          state: "succeeded"
-        });
-        setStageState(op, STAGE_DELETE_STATE_PACKAGE, "succeeded");
-        await ports.persist();
+        outcome = await ports.deleteStatePackage({ repo, environment });
       } catch (error) {
         const message = ports.errorMessage(error);
         const failureMessage =
@@ -1000,16 +1015,32 @@ export async function runEnvironmentDeletion(
         }
         return;
       }
-      if (deleted) {
-        await warnIfEnvironmentCreated(
+      addStep(op, {
+        stage: STAGE_DELETE_STATE_PACKAGE,
+        kind: outcome === "deleted" ? "mutation" : "observation",
+        label:
+          outcome === "deleted" ?
+            "Deleted the environment's GHCR state package"
+          : "No GHCR state package to delete",
+        state: "succeeded"
+      });
+      // The stage is saved only after this check, so a restart during it runs
+      // the stage again, and that run warns from the saved delete.
+      const warned =
+        outcome === "deleted" &&
+        (await warnIfEnvironmentCreated(
           op,
           ports,
           repo,
           environment,
           statePackage
-        );
-        await ports.persist();
-      }
+        ));
+      setStageState(
+        op,
+        STAGE_DELETE_STATE_PACKAGE,
+        warned ? "warning" : "succeeded"
+      );
+      await ports.persist();
     }
   }
 
@@ -1070,11 +1101,11 @@ async function warnIfEnvironmentCreated(
   repo: string,
   environment: string,
   statePackage: string
-): Promise<void> {
+): Promise<boolean> {
   let detail: string | null = null;
   try {
     if (!(await ports.readGitHubEnvironmentExists({ repo, environment }))) {
-      return;
+      return false;
     }
   } catch (error) {
     detail = ports.errorMessage(error);
@@ -1098,7 +1129,7 @@ async function warnIfEnvironmentCreated(
       impact: "Deploys to that environment can fail until it is set up again."
     }
   });
-  setStageState(op, STAGE_DELETE_STATE_PACKAGE, "warning");
+  return true;
 }
 
 // Record what the role cleanup removed, kept, and could not confirm, and close

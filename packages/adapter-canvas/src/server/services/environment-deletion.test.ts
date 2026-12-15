@@ -403,7 +403,7 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
   });
 
   it.each(["refused", "answer lost"] as const)(
-    "keeps the package of an environment set up again before Retry deletion (package delete %s)",
+    "warns that an environment set up again before Retry deletion may have lost its package (package delete %s)",
     async (fault) => {
       const { world, ports, deleteStatePackage } = packageWorld();
       world.packageFault = fault;
@@ -427,9 +427,66 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
       expect(world.statePackage).toBe(true);
       expect(op.state).toBe("succeeded_with_warnings");
       expect(stage(op, STAGE_DELETE_STATE_PACKAGE)).toBe("warning");
-      expect(warningCode(op)).toBe("state-package-environment-exists");
+      expect(warningCode(op)).toBe("state-package-may-be-lost");
     }
   );
+
+  it("warns on Retry when setup adopted the package before a delete whose answer was lost", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => setUpAgain(world);
+    world.packageFault = "answer lost";
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(op.failure.code).toBe("state-package-delete-failed");
+    expect(world.statePackage).toBe(false);
+    beginRetryAttempt(op, "deletion");
+    applyDeletionRetry(op);
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.environments.has("dev")).toBe(true);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(warningCode(op)).toBe("state-package-may-be-lost");
+  });
+
+  it("warns after a restart during the check that follows the package delete", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => setUpAgain(world);
+    let saved = "";
+    const persist = vi.fn(async () => {
+      saved = JSON.stringify(toPersistedOperation(op));
+    });
+    let reads = 0;
+    let reachedCheck = () => {};
+    const atCheck = new Promise<void>((resolve) => {
+      reachedCheck = resolve;
+    });
+    const op = makeOp();
+
+    // The process exits while the check after the delete waits on GitHub.
+    void runEnvironmentDeletion(op, {
+      ...ports,
+      persist,
+      readGitHubEnvironmentExists: async (input) => {
+        reads += 1;
+        if (reads === 1) return ports.readGitHubEnvironmentExists(input);
+        reachedCheck();
+        return new Promise<boolean>(() => {});
+      }
+    });
+    await atCheck;
+    expect(world.statePackage).toBe(false);
+
+    const restored = reconcileRestoredOperation(
+      fromPersistedOperation(JSON.parse(saved))
+    );
+    expect(stage(restored, STAGE_DELETE_STATE_PACKAGE)).toBe("pending");
+    await runEnvironmentDeletion(restored, ports);
+
+    expect(restored.state).toBe("succeeded_with_warnings");
+    expect(warningCode(restored)).toBe("state-package-may-be-lost");
+  });
 
   it("stops without deleting when the environment list can't be read, then deletes on Retry", async () => {
     const { world, ports, deleteStatePackage } = packageWorld();
