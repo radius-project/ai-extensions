@@ -1,5 +1,6 @@
 import {
   admitApplicationDelete,
+  sameAdmittedApplicationDelete,
   type AdmittedApplicationDelete,
   type DeploymentRow
 } from "@radius-project/core";
@@ -255,9 +256,7 @@ export async function executeImmutableApplicationDelete(input: {
         const refreshed = await admit();
         if (
           refreshed.kind !== "admitted" ||
-          (force &&
-            (refreshed.identity.forceProof?.artifactId !== proof?.artifactId ||
-              refreshed.identity.forceProof?.digest !== proof?.digest))
+          !sameAdmittedApplicationDelete(admitted.identity, refreshed.identity)
         )
           throw new Error(
             "The approved deployment changed or could not be revalidated, or its force evidence changed."

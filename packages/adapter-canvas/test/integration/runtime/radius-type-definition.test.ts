@@ -1472,6 +1472,155 @@ describe("network and cache behavior", () => {
     expect(calls.some((url) => url.endsWith(`/${recipePackPath}`))).toBe(false);
   });
 
+  it("reads azure-aks-recipes at the azure-aks pack commit that the release pins", async () => {
+    const calls: string[] = [];
+    const packCommit = "e".repeat(40);
+    const azurePack = `resource azureAks 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'azure-aks'
+  properties: {
+    recipes: {
+      'Radius.Data/postgreSqlDatabases': {
+        kind: 'bicep'
+        source: 'ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest'
+      }
+    }
+  }
+}
+`;
+    // The Radius.Data entry keeps its own ref, so only the pack's ref can
+    // select the image tag.
+    const defaults = fixtureDefaults.replace(
+      `  - name: azure\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${resourceTypesContribCommit}\n`,
+      `  - name: azure-aks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${packCommit}\n`
+    );
+    expect(defaults).not.toBe(fixtureDefaults);
+    const sourceFetch = fixtureFetch(calls, { defaults });
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        fetchImpl: async (url: string) => {
+          if (url.endsWith(`/${packCommit}/${azureAksRecipePackPath}`)) {
+            calls.push(url);
+            return new Response(azurePack);
+          }
+          if (url.startsWith("https://ghcr.io/token?")) {
+            calls.push(url);
+            return Response.json({ token: "anonymous-fixture" });
+          }
+          return sourceFetch(url);
+        }
+      }
+    );
+
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      provenance: "managed-release-default",
+      recipePack: "azure-aks",
+      commit: packCommit,
+      path: azureAksRecipePackPath,
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("HTTP 404")
+      }
+    });
+    expect(calls.filter((url) => url.includes("/manifests/"))).toEqual([
+      `https://ghcr.io/v2/radius-project/azure-aks-recipes/postgresqldatabases/manifests/${packCommit}`
+    ]);
+  });
+
+  // Radius releases before v0.63.0 pin Azure packs whose PostgreSQL entry is
+  // the AVM module with an inline administratorLogin mapping.
+  it.each([
+    { recipePack: "azure", packPath: recipePackPath },
+    { recipePack: "azure-aks", packPath: azureAksRecipePackPath }
+  ])(
+    "keeps reading the AVM PostgreSQL Recipe from a pre-0.63 $recipePack pack",
+    async ({ recipePack, packPath }) => {
+      const calls: string[] = [];
+      const avm =
+        "mcr.microsoft.com/bicep/avm/res/db-for-postgre-sql/flexible-server";
+      const defaults = fixtureDefaults.replace(
+        "  - name: azure\n",
+        `  - name: ${recipePack}\n`
+      );
+      const template = {
+        $schema:
+          "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+        parameters: { administratorLogin: { type: "string", nullable: true } },
+        resources: {
+          flexibleServer: {
+            type: "Microsoft.DBforPostgreSQL/flexibleServers",
+            properties: {
+              administratorLogin: "[parameters('administratorLogin')]"
+            }
+          }
+        }
+      };
+      const text = JSON.stringify(template);
+      const templateDigest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+      const manifest = JSON.stringify({
+        schemaVersion: 2,
+        layers: [
+          {
+            mediaType: "application/vnd.ms.bicep.module.layer.v1+json",
+            digest: templateDigest,
+            size: Buffer.byteLength(text)
+          }
+        ]
+      });
+      const manifestDigest = `sha256:${createHash("sha256").update(manifest).digest("hex")}`;
+      const sourceFetch = fixtureFetch(calls, { defaults });
+      const contract = await resolver.resolveRadiusTypes(
+        ["Radius.Data/postgreSqlDatabases"],
+        {
+          ...managedIdentityOptions(),
+          cacheRoot: temporaryDirectory(),
+          fetchImpl: async (url: string) => {
+            if (url === avmManifestUrl) {
+              calls.push(url);
+              return new Response(manifest);
+            }
+            if (
+              url ===
+              avmManifestUrl.replace(
+                "/manifests/0.15.2",
+                `/blobs/${templateDigest}`
+              )
+            ) {
+              calls.push(url);
+              return new Response(text);
+            }
+            return sourceFetch(url);
+          }
+        }
+      );
+
+      expect(contract.resources[0].recipe).toMatchObject({
+        status: "available",
+        provenance: "managed-release-default",
+        recipePack,
+        commit: resourceTypesContribCommit,
+        path: packPath,
+        definition: fixturePostgreSqlRecipeDefinition,
+        implementation: {
+          status: "available",
+          source: `${avm}:0.15.2`,
+          selectedSource: `${avm}:0.15.2`,
+          resolvedSource: `${avm}@${manifestDigest}`,
+          sourceIsDigest: false,
+          manifestDigest,
+          templateDigest,
+          template
+        }
+      });
+      expect(calls.some((url) => new URL(url).hostname === "ghcr.io")).toBe(
+        false
+      );
+    }
+  );
+
   it("reports the aws-eks pack as unavailable when the deploy's pin cannot be read", async () => {
     const warnings: string[] = [];
     const contract = await resolver.resolveRadiusTypes(
