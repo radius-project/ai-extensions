@@ -125,6 +125,16 @@ function createDeleteGitHubReads(
   };
   const readArgs = async (args: string[]) => decode(await run(args));
   const read = (path: string) => readArgs(["api", path]);
+  async function readRelease(path: string) {
+    const result = await run(["api", path]);
+    if (
+      result.code !== 0 &&
+      !result.timedOut &&
+      parseGhHttpStatus(result.stderr) === 404
+    )
+      return null;
+    return decode(result);
+  }
 
   async function file(repo: string, path: string, ref: string) {
     const result = await run([
@@ -187,14 +197,15 @@ function createDeleteGitHubReads(
       throw new Error("The delete workflow run cannot be identified uniquely.");
     return matches[0] ?? null;
   }
-  return { read, file, discover, run, decode };
+  return { read, readRelease, file, discover, run, decode };
 }
 
 export function createSelectedDeleteGitHub(executor: SelectedGhExecutor) {
-  const { read, file, discover, run, decode } =
+  const { read, readRelease, file, discover, run, decode } =
     createDeleteGitHubReads(executor);
   return {
     read,
+    readRelease,
     file,
     discover,
     async readAccount() {
@@ -231,6 +242,7 @@ export function createSelectedDeleteRecoveryGitHub(
     login: executor.login,
     verifyIdentity: () => executor.verifyIdentity(),
     read: github.read,
+    readRelease: github.readRelease,
     readAccount: github.readAccount,
     file: async (...args: Parameters<typeof github.file>) =>
       (await github.file(...args))?.content ?? null

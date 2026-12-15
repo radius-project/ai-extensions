@@ -17,6 +17,7 @@ import {
 import { lagging } from "../../support/aws/lagging.js";
 import {
   checkAwsPodIdentity,
+  readAppRolePolicy,
   type AwsPodIdentityExpectation
 } from "./aws-pod-identity.js";
 import { AWS_SETTLE_MS, AWS_SETTLE_POLL_MS } from "./aws-timeout-budget.js";
@@ -283,5 +284,34 @@ describe("checkAwsPodIdentity after a delete that takes a while to show", () => 
     ]);
     expect(lags[0]!.left()).toBeGreaterThan(0);
     expect(s.clock.now - start).toBeGreaterThanOrEqual(AWS_SETTLE_MS);
+  });
+});
+
+describe("readAppRolePolicy", () => {
+  it("reads one inline policy of the container's app role", async () => {
+    const s = await deployed();
+    expect(
+      await readAppRolePolicy(s.ports, EXPECTED, "web", "connections")
+    ).toEqual({ Version: "2012-10-17", Statement: [] });
+  });
+
+  it("fails without exactly one app role, or when IAM can't read the policy", async () => {
+    const none = createCleanupScenario();
+    await expect(
+      readAppRolePolicy(none.ports, EXPECTED, "web", "connections")
+    ).rejects.toThrow(
+      `Container web has 0 app roles named radius-app-web-<uniqueString> under role${appBoundary(ENVIRONMENT).path}, not one.`
+    );
+
+    const two = await deployed();
+    addRole(two, "radius-app-web-zzzzzzzzzzzzz", appBoundary(ENVIRONMENT).path);
+    await expect(
+      readAppRolePolicy(two.ports, EXPECTED, "web", "connections")
+    ).rejects.toThrow("Container web has 2 app roles");
+
+    const missing = await deployed();
+    await expect(
+      readAppRolePolicy(missing.ports, EXPECTED, "web", "other")
+    ).rejects.toThrow("NoSuchEntity");
   });
 });

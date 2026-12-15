@@ -33,8 +33,6 @@ import {
   runRadBicepPublish,
   spawnRad,
   createDeploymentRepository,
-  createApplicationDeleteRecovery,
-  createDeploymentMutationClaims,
   createGraphSourceBindings
 } from "@radius-project/adapter-shared";
 import { createRadiusCliVersionReader } from "./radius-cli-version.js";
@@ -77,6 +75,7 @@ import {
   setOpenSourceHandler
 } from "./server.js";
 import { createProductionDeploymentRuntime } from "./runtime/production-deployment.js";
+import { createProductionApplicationDeleteRecovery } from "./runtime/production-application-delete.js";
 import { bindDeploymentMutationReservation } from "./server/services/guarded-application-delete.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import {
@@ -139,17 +138,7 @@ const executionOwner = createEnvironmentExecutionOwner();
 const accountContext = createProductionGitHubAccountContext();
 const ghCommandPresentation = resolveGhCommandPresentation();
 const awsEnabled = readAwsSwitch(process.env);
-const deploymentMutationClaims = createDeploymentMutationClaims(
-  join(
-    process.env.USERPROFILE || os.homedir(),
-    ".copilot",
-    "radius",
-    "deployment-claims"
-  )
-);
-const applicationDeleteRecovery = createApplicationDeleteRecovery(
-  deploymentMutationClaims
-);
+const applicationDeleteRecovery = createProductionApplicationDeleteRecovery();
 const reserveDeploymentMutation = bindDeploymentMutationReservation({
   recovery: applicationDeleteRecovery,
   prepareCredential: primeGhIdentity,
@@ -161,12 +150,18 @@ const deploymentRuntime = createProductionDeploymentRuntime({
   reserveMutation: reserveDeploymentMutation
 });
 const graphSources = createGraphSourceBindings(graphSourceOptions(cliExec));
+const readDeploymentModelFile = createDeploymentRepository({
+  execute: cliExec,
+  redactDiagnostic: redactGhCredentials
+}).readFileResult;
 const readDeploymentModel = createDeployModelSource({
   readWorkspace: fetchWorkspaceFile,
-  readRepository: createDeploymentRepository({
-    execute: cliExec,
-    redactDiagnostic: redactGhCredentials
-  }).readFileResult,
+  readRepository: readDeploymentModelFile,
+  redactDiagnostic: redactGhCredentials
+});
+const readDeploymentModelOnGitHub = createDeployModelSource({
+  readWorkspace: async () => null,
+  readRepository: readDeploymentModelFile,
   redactDiagnostic: redactGhCredentials
 });
 deploymentRuntime.subscribeDispatch(invalidateDeployListCache);
@@ -224,6 +219,7 @@ const dependencies: RadiusExtensionDependencies = {
   session: sessionHolder,
   deployment: deploymentRuntime,
   readDeploymentModel,
+  readDeploymentModelOnGitHub,
   executionOwner,
   environment: createEnvironmentTools({
     ...environment,

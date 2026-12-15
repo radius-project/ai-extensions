@@ -12,7 +12,8 @@ const notice = {
 const repair = {
   ...notice,
   attemptId: "attempt:one",
-  appFile: "models/custom.bicep"
+  appFile: "models/custom.bicep",
+  provider: "azure"
 };
 
 describe("runtime-owned deployment delivery", () => {

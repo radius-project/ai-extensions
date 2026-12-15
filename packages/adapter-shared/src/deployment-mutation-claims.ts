@@ -125,6 +125,7 @@ export interface DeploymentMutationClaims {
   } | null;
   acquireTransient(target: DeploymentMutationTarget): (() => void) | null;
   pendingDelete(target: DeploymentMutationTarget): PendingDelete | null;
+  lookupPendingDelete(target: DeploymentMutationTarget): PendingDelete | null;
   recordReceipt(claim: DeploymentMutationClaim, runId: number): void;
   releaseRejected(claim: DeploymentMutationClaim): void;
   settleDelete(pending: PendingDelete): boolean;
@@ -495,6 +496,44 @@ export function createDeploymentMutationClaims(
     }
   }
 
+  function openReadOnly(key: string) {
+    const file = filename(key);
+    try {
+      statSync(file);
+    } catch (error) {
+      if (object(error) && error.code === "ENOENT") return null;
+      throw error;
+    }
+    return new DatabaseSync(file, { readOnly: true, timeout: 100 });
+  }
+
+  function readPendingDelete(
+    db: DatabaseSync,
+    key: string
+  ): PendingDelete | null {
+    const row = db
+      .prepare(
+        "SELECT token, intent, receipt FROM deployment_claims WHERE target = ?"
+      )
+      .get(key);
+    if (!row) return null;
+    if (
+      typeof row.token !== "string" ||
+      typeof row.intent !== "string" ||
+      (row.receipt !== null && !isId(row.receipt))
+    )
+      throw new Error("The recorded deployment mutation claim is invalid.");
+    if (row.token.startsWith(azureGenerationPrefix))
+      throw new Error(
+        "An Azure environment deletion owns this target. Application-delete recovery cannot clear this claim."
+      );
+    return {
+      claim: { key, token: row.token },
+      intent: parseIntent(row.intent),
+      receipt: row.receipt
+    };
+  }
+
   function requireOwner(changes: number | bigint) {
     if (changes !== 1)
       throw new Error("The deployment mutation no longer owns its claim.");
@@ -717,14 +756,8 @@ export function createDeploymentMutationClaims(
     resumeAzureDelete: (reservation) => azureOwner(reservation, true),
     readAzureDelete(target) {
       const key = targetKey(target);
-      const file = filename(key);
-      try {
-        statSync(file);
-      } catch (error) {
-        if (object(error) && error.code === "ENOENT") return null;
-        throw error;
-      }
-      const db = new DatabaseSync(file, { readOnly: true, timeout: 100 });
+      const db = openReadOnly(key);
+      if (!db) return null;
       try {
         const row = db
           .prepare(
@@ -899,29 +932,17 @@ export function createDeploymentMutationClaims(
     },
     pendingDelete(target) {
       const key = targetKey(target);
-      return access(key, (db) => {
-        const row = db
-          .prepare(
-            "SELECT token, intent, receipt FROM deployment_claims WHERE target = ?"
-          )
-          .get(key);
-        if (!row) return null;
-        if (
-          typeof row.token !== "string" ||
-          typeof row.intent !== "string" ||
-          (row.receipt !== null && !isId(row.receipt))
-        )
-          throw new Error("The recorded deployment mutation claim is invalid.");
-        if (row.token.startsWith(azureGenerationPrefix))
-          throw new Error(
-            "An Azure environment deletion owns this target. Application-delete recovery cannot clear this claim."
-          );
-        return {
-          claim: { key, token: row.token },
-          intent: parseIntent(row.intent),
-          receipt: row.receipt
-        };
-      });
+      return access(key, (db) => readPendingDelete(db, key));
+    },
+    lookupPendingDelete(target) {
+      const key = targetKey(target);
+      const db = openReadOnly(key);
+      if (!db) return null;
+      try {
+        return readPendingDelete(db, key);
+      } finally {
+        db.close();
+      }
     },
     recordReceipt({ key, token }, runId) {
       requireOwner(token.startsWith(azureGenerationPrefix) ? 0 : 1);

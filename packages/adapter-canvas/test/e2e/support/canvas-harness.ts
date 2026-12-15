@@ -76,8 +76,23 @@ export interface FakeCliCall {
   args: string[];
   stdin: string;
   matched: boolean;
+  commandIndex?: number;
   exitCode?: number;
   error?: string;
+}
+
+/**
+ * The calls in a fake CLI log. Each call appends one line ending in a newline,
+ * and fake CLI processes run concurrently, so a reader can catch the last line
+ * half written. Only newline-terminated lines are complete. Injected into the
+ * generated script by source, like `fakeCliArgsMatch`.
+ */
+export function parseFakeCliLog(text: string): FakeCliCall[] {
+  return text
+    .split("\n")
+    .slice(0, -1)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
 }
 
 export async function stopAndDrainHarnessDeployment(
@@ -590,15 +605,9 @@ export async function writeFakeCliFile(
   }
 }
 
-async function writeFakeCli(fakeBin: string): Promise<string> {
-  // Keep the script at suite scope rather than inside an individual workspace.
-  // A background server task may already have spawned a shim when teardown
-  // removes that workspace; the shared script survives until global teardown
-  // and can then observe the missing per-test scenario and exit quietly.
-  const script = path.join(E2E_TMP_ROOT, "fake-cli.mjs");
-  await fs.writeFile(
-    script,
-    `
+/** Source of the Node script every fake CLI shim runs. */
+export function fakeCliScript(): string {
+  return `
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
@@ -647,10 +656,9 @@ async function answeredBy(index) {
   } catch {
     return 0;
   }
-  return text
-    .split("\\n")
-    .filter(Boolean)
-    .filter((line) => JSON.parse(line).commandIndex === index).length;
+  return (${parseFakeCliLog.toString()})(text).filter(
+    (call) => call.commandIndex === index
+  ).length;
 }
 
 if (!scenarioPath) {
@@ -696,9 +704,16 @@ await appendLog({ tool, args, stdin, matched: true, commandIndex, exitCode: comm
 if (command.stdout) process.stdout.write(command.stdout);
 if (command.stderr) process.stderr.write(command.stderr);
 process.exit(command.exitCode || 0);
-`,
-    "utf8"
-  );
+`;
+}
+
+async function writeFakeCli(fakeBin: string): Promise<string> {
+  // Keep the script at suite scope rather than inside an individual workspace.
+  // A background server task may already have spawned a shim when teardown
+  // removes that workspace; the shared script survives until global teardown
+  // and can then observe the missing per-test scenario and exit quietly.
+  const script = path.join(E2E_TMP_ROOT, "fake-cli.mjs");
+  await fs.writeFile(script, fakeCliScript(), "utf8");
 
   if (process.platform === "win32") {
     await createWindowsShim(fakeBin);
@@ -1741,17 +1756,23 @@ export class CanvasHarness {
     this.originalEnv = input.originalEnv;
     this.originalFetch = input.originalFetch;
     this.serverModule = input.serverModule;
+    const readRepository = createDeploymentRepository({
+      execute: input.ghModule.cliExec,
+      redactDiagnostic: input.ghModule.redactGhCredentials
+    }).readFileResult;
     const readModel = createDeployModelSource({
       readWorkspace: fetchWorkspaceFile,
-      readRepository: createDeploymentRepository({
-        execute: input.ghModule.cliExec,
-        redactDiagnostic: input.ghModule.redactGhCredentials
-      }).readFileResult,
+      readRepository,
       redactDiagnostic: input.ghModule.redactGhCredentials
     });
     this.deploymentTools = createDeploymentTools({
       runtime: input.serverModule.deploymentRuntime,
       readModel,
+      readModelOnGitHub: createDeployModelSource({
+        readWorkspace: async () => null,
+        readRepository,
+        redactDiagnostic: input.ghModule.redactGhCredentials
+      }),
       workspace: async () => ({
         repo: REPOSITORY,
         branch: WORKTREE_BRANCH,
@@ -2408,15 +2429,13 @@ export class CanvasHarness {
 
   async cliCalls(): Promise<FakeCliCall[]> {
     this.assertFakeMode("cliCalls");
+    let text: string;
     try {
-      const text = await fs.readFile(this.cliLogPath, "utf8");
-      return text
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as FakeCliCall);
+      text = await fs.readFile(this.cliLogPath, "utf8");
     } catch {
       return [];
     }
+    return parseFakeCliLog(text);
   }
 
   async expectCliInvoked(tool: string): Promise<void> {

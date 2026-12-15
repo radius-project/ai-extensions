@@ -114,7 +114,10 @@ export function radiusTagged(tagList: unknown): boolean {
   return readTags(tagList).has(RADIUS_CREATION_TAG);
 }
 
-function parseAwsJson(result: AwsCommandResult, args: string[]): unknown {
+export function parseAwsJson(
+  result: AwsCommandResult,
+  args: string[]
+): unknown {
   if (!succeeded(result))
     throw new ReadFailure(
       `aws ${args.slice(0, 2).join(" ")}: ${awsDetail(result)}`

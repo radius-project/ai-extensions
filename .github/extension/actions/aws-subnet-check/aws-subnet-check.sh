@@ -9,8 +9,11 @@
 # coded error annotation.
 #
 # Environment: AWS_REGION, AWS_EKS_CLUSTER_NAME, RADIUS_SUBNET_IDS (all
-# validated by validate-aws-inputs first).
-# Needs aws and jq.
+# validated by validate-aws-inputs first), and REQUIRE_CLUSTER: "true" fails
+# when the cluster can't be read instead of leaving that to the EKS check.
+# When GITHUB_OUTPUT is set, writes checked=true after a full check and
+# checked=false when the cluster couldn't be read, so verify can check again
+# after the EKS check passes. Needs aws and jq.
 
 set -euo pipefail
 
@@ -40,6 +43,12 @@ subnet_problem() {
     problems=$((problems + 1))
 }
 
+set_checked() {
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        echo "checked=$1" >>"${GITHUB_OUTPUT}"
+    fi
+}
+
 api_error() {
     annotate error AWS_API_ERROR "AWS request failed" \
         "$1 failed: $(head -c 300 "${WORK}/err" | tr '\r\n' '  ')"
@@ -53,16 +62,30 @@ joined() {
 
 main() {
     local vpc subnet_ids outside zones non_standard standard shared
+    case "${REQUIRE_CLUSTER:-false}" in
+        true | false) ;;
+        *)
+            echo "REQUIRE_CLUSTER must be 'true' or 'false', got \
+'${REQUIRE_CLUSTER}'." >&2
+            exit 2
+            ;;
+    esac
     WORK="$(mktemp -d)"
 
-    # Verify EKS Access reports a cluster it can't read, with the AWS error
-    # that classifies the failure. Printing that error here too would change
-    # how a later failure is classified, so it is dropped.
+    # In verify, Verify EKS Access reports a cluster it can't read, with the
+    # AWS error that classifies the failure. Printing that error here too
+    # would change how a later failure is classified, so it is kept unless the
+    # caller requires the check, as a deploy does.
     if ! vpc="$(aws_read eks describe-cluster \
         --name "${AWS_EKS_CLUSTER_NAME}" \
-        --query cluster.resourcesVpcConfig.vpcId 2>/dev/null | jq -r .)"; then
+        --query cluster.resourcesVpcConfig.vpcId 2>"${WORK}/err" |
+        jq -r .)"; then
+        if [[ "${REQUIRE_CLUSTER:-false}" == true ]]; then
+            api_error "eks:DescribeCluster for '${AWS_EKS_CLUSTER_NAME}'"
+        fi
         echo "::notice::Subnets were not checked because EKS cluster \
 '${AWS_EKS_CLUSTER_NAME}' could not be read. Verify EKS Access reports why."
+        set_checked false
         return 0
     fi
 
@@ -145,6 +168,7 @@ Availability Zone."
     fi
     echo "Subnets $(tr ',' ' ' <<<"${RADIUS_SUBNET_IDS}") are in ${vpc}, one \
 in each of $(joined <<<"${standard}")."
+    set_checked true
 }
 
 main

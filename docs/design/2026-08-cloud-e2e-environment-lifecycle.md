@@ -317,13 +317,15 @@ The dedicated App is installed on this repository alone. Its installation carrie
 
 A `concurrency` group only serializes runs _within the CI repository_, so it does nothing about a developer running `pnpm test:cloud` while the nightly is mid-flight. Two runs sharing a subscription and a fixture repository would contend for that one application name, and the likely symptom is not a clean failure — it is one run's cleanup deleting the application the other is still using, surfacing as an unrelated Entra error. This is the second reason a local run uses the developer's own subscription and their own fork of the fixture repository, alongside the credential reason above: **different repository, different derived application name, no shared state, no possible contention.**
 
-**How a developer selects their fork.** Three environment variables, which must be set together. The AWS baseline was added with the [AWS Cloud E2E design](2026-11-aws-cloud-e2e.md); an Azure run needs the AWS baseline too, because the fixture branch is clean at either baseline.
+**How a developer selects their fork.** Five environment variables, which must be set together. The AWS commits were added with the [AWS Cloud E2E design](2026-11-aws-cloud-e2e.md); an Azure run needs them too, because the fixture branch is clean at either baseline and one selection serves both clouds.
 
-| Variable                                    | Value                                |
-|---------------------------------------------|--------------------------------------|
-| `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY`       | `owner/name` of the developer's fork |
-| `RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA`     | The baseline commit **in that fork** |
-| `RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA` | The AWS baseline commit in that fork |
+| Variable                                         | Value                                         |
+|--------------------------------------------------|-----------------------------------------------|
+| `RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY`            | `owner/name` of the developer's fork          |
+| `RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA`          | The baseline commit **in that fork**          |
+| `RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA`      | The AWS baseline commit in that fork          |
+| `RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA` | The AWS failed-deploy model's commit          |
+| `RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA`  | The commit with the failed-deploy model fixed |
 
 Setting only some of them is a hard failure rather than a partial override. A fork's commits are not the upstream commits, so a run pointed at a fork while still carrying the upstream pin would try to reset the fork to a SHA it does not contain. Because that pinned SHA is also the cleanup reset target, the failure would surface during cleanup, after the run had already created cloud resources. Failing at startup instead costs nothing and is unambiguous.
 

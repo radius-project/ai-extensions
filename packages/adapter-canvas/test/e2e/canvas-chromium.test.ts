@@ -1457,6 +1457,24 @@ test.describe("Radius Canvas in Chromium", () => {
     await seed(canvas);
   });
 
+  test("cliCalls keeps complete calls while another call is still being appended", async ({
+    canvas
+  }) => {
+    const complete: FakeCliCall = {
+      tool: "gh",
+      args: ["api", "/repos/fixture/radius-app/actions/runs/41"],
+      stdin: "",
+      matched: true,
+      commandIndex: 0,
+      exitCode: 0
+    };
+    await fs.appendFile(
+      canvas.cliLogPath,
+      `${JSON.stringify(complete)}\n{"tool":"gh","args":["api",`
+    );
+    expect(await canvas.cliCalls()).toContainEqual(complete);
+  });
+
   test("unknown deployment identity stays visible with disabled destructive controls @safety", async ({
     page,
     canvas

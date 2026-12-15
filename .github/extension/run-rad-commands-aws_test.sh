@@ -2,7 +2,10 @@
 
 # Tests the AWS provider recipe-pack setup by extracting and executing the
 # workflow's real run block with deterministic rad, curl, and contrib-catalog
-# stubs. The pack it downloads is the pinned aws-eks pack snapshot.
+# stubs. The pack it downloads is the pinned aws-eks pack snapshot. The values
+# the step writes into Bicep are checked earlier by "Check AWS deployment
+# inputs", so this also holds that step to the same values and runs its real
+# script against the values the step must never receive.
 
 set -euo pipefail
 
@@ -25,6 +28,7 @@ readonly OUTPUT="${TEST_ROOT}/output.log"
 readonly PACK_REF="0123456789abcdef0123456789abcdef01234567"
 readonly PACK_URL="https://raw.githubusercontent.com/radius-project/resource-types-contrib/${PACK_REF}/recipe-packs/aws-eks/aws-eks.bicep"
 readonly BOUNDARY_ARN="arn:aws:iam::123456789012:policy/radius/apps/4242/dev/radius-app-boundary-4242-dev"
+readonly INPUTS_SCRIPT="${SCRIPT_DIR}/actions/validate-aws-inputs/validate-aws-inputs.sh"
 
 fail() {
     echo "FAIL: $*" >&2
@@ -193,10 +197,11 @@ test_deploys_the_pinned_pack_with_its_parameters() {
     fi
     grep -qF "kube-recipes/secrets:pinned0123" "${work}/.radius/radius-recipe-pack.bicep" ||
         fail "the Kubernetes recipes were not pinned"
-    grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/containers:${PACK_REF}'" "${work}/.radius/radius-recipe-pack.bicep" ||
-        fail "the containers recipe was not pinned to the pack's commit"
-    grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/mysqldatabases:${PACK_REF}'" "${work}/.radius/radius-recipe-pack.bicep" ||
-        fail "the MySQL recipe was not pinned to the pack's commit"
+    local artifact
+    for artifact in containers mysqldatabases postgresqldatabases sqlserverdatabases rediscaches mongodatabases rabbitmq objectstorage search models; do
+        grep -qF "source: 'ghcr.io/radius-project/aws-eks-recipes/${artifact}:${PACK_REF}'" "${work}/.radius/radius-recipe-pack.bicep" ||
+            fail "the ${artifact} recipe was not pinned to the pack's commit"
+    done
     if grep -q "aws-eks-recipes/[a-z]*:latest" "${work}/.radius/radius-recipe-pack.bicep"; then
         fail "an aws-eks recipe was left on its mutable latest tag"
     fi
@@ -204,15 +209,113 @@ test_deploys_the_pinned_pack_with_its_parameters() {
         fail "the provider pack name was not exposed"
 }
 
+# "Check AWS deployment inputs" must check every value the provider setup step
+# writes into Bicep, read from the same expressions, and run before the
+# workflow signs in or changes anything.
+check_inputs_step() {
+    python3 - "${WORKFLOW_FILE}" <<'PYTHON'
+import re
+import sys
+
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+step_re = re.compile(r"^(\s*)-\s+name:\s+(.+?)\s*$")
+starts = [(i, m.group(2), len(m.group(1))) for i, l in enumerate(lines) if (m := step_re.match(l))]
+
+def parse(index):
+    start, _, indent = starts[index]
+    end = starts[index + 1][0] if index + 1 < len(starts) else len(lines)
+    fields, maps, current = {}, {"with": {}, "env": {}}, None
+    for line in lines[start + 1:end]:
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+        level = len(line) - len(line.lstrip(" "))
+        key = re.match(r"^\s*([A-Za-z_-]+):\s*(.*?)\s*$", line)
+        if level == indent + 2 and key:
+            current = key.group(1) if key.group(1) in maps else None
+            fields[key.group(1)] = key.group(2)
+            if key.group(1) == "run":
+                break
+        elif current and key and level == indent + 4:
+            maps[current][key.group(1)] = key.group(2)
+    return fields, maps
+
+names = [name for _, name, _ in starts]
+def step(name):
+    if names.count(name) != 1:
+        sys.exit("expected one '%s' step, found %d" % (name, names.count(name)))
+    return parse(names.index(name))
+
+check = "Check AWS deployment inputs"
+fields, maps = step(check)
+if fields.get("uses") != "radius-project/ai-extensions/.github/extension/actions/validate-aws-inputs@{{RADIUS_REF}}":
+    sys.exit("%s must run validate-aws-inputs, got %r" % (check, fields.get("uses")))
+if "if" in fields:
+    sys.exit("%s must always run, got if=%r" % (check, fields["if"]))
+expected = {
+    "role-arn": "${{ vars.AWS_ROLE_ARN }}",
+    "account-id": "${{ vars.AWS_ACCOUNT_ID }}",
+    "region": "${{ vars.AWS_REGION }}",
+    "cluster-name": "${{ vars.AWS_EKS_CLUSTER_NAME }}",
+    "subnet-ids": "${{ vars.RADIUS_SUBNET_IDS }}",
+    "require-subnet-ids": '"true"',
+    "app-boundary-arn": "${{ vars.AWS_APP_BOUNDARY_ARN }}",
+    "require-app-boundary-arn": '"true"',
+    "recipe-pack-url": "'{{AWS_EKS_RECIPE_PACK_URL}}'",
+    "recipe-pack-ref": "'{{AWS_EKS_RECIPE_PACK_REF}}'",
+    "require-recipe-pack": '"true"',
+    "rad-commands": "${{ inputs.rad_commands || vars.RADIUS_RAD_COMMANDS }}",
+    "deploy-params": "${{ secrets.RADIUS_DEPLOY_PARAMS }}",
+}
+if maps["with"] != expected:
+    sys.exit("%s inputs differ:\n%r\nexpected:\n%r" % (check, maps["with"], expected))
+
+# The provider setup step writes these into Bicep, so they must be the values
+# the check saw.
+_, setup = step("Create Radius environment and deploy provider recipe pack")
+for variable, field in [
+    ("AWS_ACCOUNT_ID", "account-id"), ("AWS_REGION", "region"),
+    ("AWS_EKS_CLUSTER_NAME", "cluster-name"), ("RADIUS_SUBNET_IDS", "subnet-ids"),
+    ("AWS_APP_BOUNDARY_ARN", "app-boundary-arn"),
+    ("RECIPE_PACK_URL", "recipe-pack-url"), ("RECIPE_PACK_REF", "recipe-pack-ref"),
+]:
+    if setup["env"].get(variable) != expected[field]:
+        sys.exit("the provider setup step's %s is %r, not the checked %r"
+                 % (variable, setup["env"].get(variable), expected[field]))
+
+# The run commands step reads the same override and parameters.
+_, run = step("Run rad commands")
+for field in ("rad-commands", "deploy-params"):
+    if run["with"].get(field) != expected[field]:
+        sys.exit("Run rad commands' %s is %r, not the checked %r"
+                 % (field, run["with"].get(field), expected[field]))
+
+at = names.index(check)
+if names[:at] != ["Checkout", "Validate declared application identity"]:
+    sys.exit("%s must run right after the identity check, before any AWS sign-in or change; steps before it: %r" % (check, names[:at]))
+PYTHON
+}
+
+# Runs the real validate-aws-inputs script with the provider setup step's
+# valid values, overridden by NAME=value.
 test_refuses_invalid_input_before_any_change() {
-    local name="$1" value="$2" message="$3"
-    if run_step "${name}=${value}"; then
-        fail "${name}=${value} should be refused"
-    fi
+    local name="$1" value="$2" message="$3" status=0
+    env -i PATH="${PATH}" \
+        AWS_ROLE_ARN="arn:aws:iam::123456789012:role/radius-deploy" \
+        AWS_ACCOUNT_ID=123456789012 \
+        AWS_REGION=us-west-2 \
+        AWS_EKS_CLUSTER_NAME=dev-cluster \
+        RADIUS_SUBNET_IDS=subnet-0a1,subnet-0b2 \
+        REQUIRE_SUBNET_IDS=true \
+        GITHUB_REPOSITORY_ID=4242 \
+        AWS_APP_BOUNDARY_ARN="${BOUNDARY_ARN}" \
+        REQUIRE_APP_BOUNDARY_ARN=true \
+        RECIPE_PACK_URL="${PACK_URL}" \
+        RECIPE_PACK_REF="${PACK_REF}" \
+        REQUIRE_RECIPE_PACK=true \
+        "${name}=${value}" \
+        bash "${INPUTS_SCRIPT}" >"${OUTPUT}" 2>&1 || status=$?
+    [ "${status}" -eq 1 ] || fail "${name}=${value} should be refused, got ${status}"
     grep -qF "${message}" "${OUTPUT}" || fail "${name}=${value} did not explain: ${message}"
-    if [ -s "${CALLS}" ]; then
-        fail "${name}=${value} reached rad or curl"
-    fi
 }
 
 # A pack whose aws-eks recipe carries some other tag cannot be pinned to the
@@ -231,23 +334,24 @@ test_refuses_an_aws_recipe_on_another_tag() {
 }
 
 extract_provider_setup_step
+check_inputs_step || fail "Check AWS deployment inputs does not guard the provider setup step"
 write_stubs
 test_deploys_the_pinned_pack_with_its_parameters
-test_refuses_invalid_input_before_any_change AWS_ACCOUNT_ID 12345678901 "AWS_ACCOUNT_ID must be"
-test_refuses_invalid_input_before_any_change AWS_ACCOUNT_ID "123456789012'" "AWS_ACCOUNT_ID must be"
-test_refuses_invalid_input_before_any_change AWS_REGION "us-west-2'}" "AWS_REGION must be"
-test_refuses_invalid_input_before_any_change AWS_REGION "" "AWS_REGION must be"
-test_refuses_invalid_input_before_any_change AWS_EKS_CLUSTER_NAME "dev cluster" "AWS_EKS_CLUSTER_NAME must be"
-test_refuses_invalid_input_before_any_change AWS_EKS_CLUSTER_NAME "" "AWS_EKS_CLUSTER_NAME must be"
-test_refuses_invalid_input_before_any_change RADIUS_SUBNET_IDS "subnet-0a1, subnet-0b2" "RADIUS_SUBNET_IDS must be"
-test_refuses_invalid_input_before_any_change RADIUS_SUBNET_IDS '["subnet-0a1"]' "RADIUS_SUBNET_IDS must be"
-test_refuses_invalid_input_before_any_change RADIUS_SUBNET_IDS "" "RADIUS_SUBNET_IDS must be"
-test_refuses_invalid_input_before_any_change AWS_APP_BOUNDARY_ARN "" "AWS_APP_BOUNDARY_ARN must be"
-test_refuses_invalid_input_before_any_change AWS_APP_BOUNDARY_ARN "arn:aws:iam::210987654321:policy/radius/apps/4242/dev/radius-app-boundary-4242-dev" "AWS_APP_BOUNDARY_ARN must be"
-test_refuses_invalid_input_before_any_change AWS_APP_BOUNDARY_ARN "arn:aws:iam::123456789012:policy/radius/apps/4243/dev/radius-app-boundary-4243-dev" "AWS_APP_BOUNDARY_ARN must be"
-test_refuses_invalid_input_before_any_change RECIPE_PACK_REF "main" "RECIPE_PACK_REF must be"
-test_refuses_invalid_input_before_any_change RECIPE_PACK_REF "" "RECIPE_PACK_REF must be"
-test_refuses_invalid_input_before_any_change RECIPE_PACK_REF "fedcba9876543210fedcba9876543210fedcba98" "RECIPE_PACK_REF must be"
+test_refuses_invalid_input_before_any_change AWS_ACCOUNT_ID 12345678901 "] AWS_ACCOUNT_ID "
+test_refuses_invalid_input_before_any_change AWS_ACCOUNT_ID "123456789012'" "] AWS_ACCOUNT_ID "
+test_refuses_invalid_input_before_any_change AWS_REGION "us-west-2'}" "] AWS_REGION "
+test_refuses_invalid_input_before_any_change AWS_REGION "" "] AWS_REGION "
+test_refuses_invalid_input_before_any_change AWS_EKS_CLUSTER_NAME "dev cluster" "] AWS_EKS_CLUSTER_NAME "
+test_refuses_invalid_input_before_any_change AWS_EKS_CLUSTER_NAME "" "] AWS_EKS_CLUSTER_NAME "
+test_refuses_invalid_input_before_any_change RADIUS_SUBNET_IDS "subnet-0a1, subnet-0b2" "] RADIUS_SUBNET_IDS "
+test_refuses_invalid_input_before_any_change RADIUS_SUBNET_IDS '["subnet-0a1"]' "] RADIUS_SUBNET_IDS "
+test_refuses_invalid_input_before_any_change RADIUS_SUBNET_IDS "" "] RADIUS_SUBNET_IDS "
+test_refuses_invalid_input_before_any_change AWS_APP_BOUNDARY_ARN "" "] AWS_APP_BOUNDARY_ARN "
+test_refuses_invalid_input_before_any_change AWS_APP_BOUNDARY_ARN "arn:aws:iam::210987654321:policy/radius/apps/4242/dev/radius-app-boundary-4242-dev" "] AWS_APP_BOUNDARY_ARN "
+test_refuses_invalid_input_before_any_change AWS_APP_BOUNDARY_ARN "arn:aws:iam::123456789012:policy/radius/apps/4243/dev/radius-app-boundary-4243-dev" "] AWS_APP_BOUNDARY_ARN "
+test_refuses_invalid_input_before_any_change RECIPE_PACK_REF "main" "[RECIPE_PACK_INVALID] RECIPE_PACK_REF "
+test_refuses_invalid_input_before_any_change RECIPE_PACK_REF "" "[RECIPE_PACK_INVALID] RECIPE_PACK_REF "
+test_refuses_invalid_input_before_any_change RECIPE_PACK_REF "fedcba9876543210fedcba9876543210fedcba98" "[RECIPE_PACK_INVALID] RECIPE_PACK_REF "
 test_refuses_an_aws_recipe_on_another_tag
 
 echo "AWS provider recipe-pack setup tests passed"

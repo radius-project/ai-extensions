@@ -282,6 +282,7 @@ describe("unregistered immutable application deletion", () => {
     });
     expect(request.verifyApproval).toHaveBeenCalledWith({
       accountId: 17,
+      repositoryId: 64,
       correlationId: "dep-one",
       target: request.target,
       identity: expect.objectContaining({
@@ -319,6 +320,111 @@ describe("unregistered immutable application deletion", () => {
     expect(request.github.verifyIdentity).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
+
+  it.each([
+    [1, undefined],
+    [1, { artifactId: 0, digest: "a".repeat(64) }],
+    [1, { artifactId: 7, digest: "not-a-digest" }],
+    [2, { artifactId: 7, digest: "a".repeat(64) }]
+  ] as const)(
+    "refuses force for unsafe attempt or proof (%j, %j)",
+    async (runAttempt, forceProof) => {
+      const { request, send } = await execution();
+      const failed = { ...deployment, status: "delete-failed", runAttempt };
+      request.github.resolveDeployment.mockResolvedValue(failed);
+      const verifyApproval = vi.fn(async () => true);
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          selection: failed,
+          force: true,
+          forceAuthorization: {
+            probeConflict: async () => ({ state: "conflict", forceProof }),
+            verifyApproval
+          }
+        })
+      ).resolves.toMatchObject({
+        kind: "refused",
+        error: expect.stringContaining("verifiable conflict artifact")
+      });
+      expect(request.verifyApproval).not.toHaveBeenCalled();
+      expect(verifyApproval).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ["artifact ID", { artifactId: 8 }],
+    ["digest", { digest: "b".repeat(64) }]
+  ] as const)(
+    "refuses force when only the conflict %s changes after approval",
+    async (_field, change) => {
+      const { request, send } = await execution();
+      const failed = { ...deployment, status: "delete-failed" };
+      request.github.resolveDeployment.mockResolvedValue(failed);
+      const originalProof = { artifactId: 7, digest: "a".repeat(64) };
+      const probeConflict = vi
+        .fn(async () => ({
+          state: "conflict" as const,
+          forceProof: { ...originalProof, ...change }
+        }))
+        .mockResolvedValueOnce({
+          state: "conflict",
+          forceProof: originalProof
+        });
+      const verifyApproval = vi.fn(async () => true);
+
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          selection: failed,
+          force: true,
+          forceAuthorization: { probeConflict, verifyApproval }
+        })
+      ).rejects.toThrow("or its force evidence changed");
+      const approved = expect.objectContaining({
+        identity: expect.objectContaining({ forceProof: originalProof })
+      });
+      expect(request.verifyApproval).toHaveBeenCalledExactlyOnceWith(approved);
+      expect(verifyApproval).toHaveBeenCalledExactlyOnceWith(approved);
+      expect(probeConflict).toHaveBeenCalledTimes(2);
+      expect(probeConflict.mock.invocationCallOrder[1]).toBeGreaterThan(
+        verifyApproval.mock.invocationCallOrder[0]
+      );
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["approved_force_proof", "approved-force-proof"])(
+    "does not ask for force approval when the verified bundle lacks %s",
+    async (missingInput) => {
+      const { request, send } = await execution();
+      const file = request.github.file;
+      const verifyApproval = vi.fn(async () => true);
+      await expect(
+        executeImmutableApplicationDelete({
+          ...request,
+          force: true,
+          github: {
+            ...request.github,
+            async file(...args) {
+              const content = await file(...args);
+              return content?.replaceAll(missingInput, "legacy-proof") ?? null;
+            }
+          },
+          forceAuthorization: {
+            probeConflict: async () => {
+              throw new Error("Must not probe an incompatible bundle.");
+            },
+            verifyApproval
+          }
+        })
+      ).rejects.toThrow("does not support guarded force deletion");
+      expect(request.verifyApproval).not.toHaveBeenCalled();
+      expect(verifyApproval).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
 
   it("uses the combined bundle for an admitted AWS deployment", async () => {
     const { request, send } = await execution(true);
@@ -786,7 +892,7 @@ describe("immutable delete bundle", () => {
       required: false,
       default: ""
     });
-    expect(guard.env).toEqual({
+    expect(guard.env).toMatchObject({
       AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
       AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
       EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
@@ -798,6 +904,45 @@ describe("immutable delete bundle", () => {
         ["azure", "", "", 1],
         ["aws", "configured", "", 1],
         ["", "", "configured", 0]
+      ] as const) {
+        const run = spawnSync("bash", ["-e", "-c", guard.run], {
+          encoding: "utf8",
+          env: {
+            EXPECTED_PROVIDER: expected,
+            AZURE_CLIENT_ID: azure,
+            AWS_ROLE_ARN: aws
+          }
+        });
+        expect(run.status, run.stderr).toBe(status);
+      }
+    }
+  });
+
+  it("rechecks the AWS execution job after provider detection", async () => {
+    const { workflows } = await fixture(true);
+    const dispatcher = parse(workflows["delete-environment.yml"]);
+    const provider = parse(workflows["delete-environment-aws.yml"]);
+    const guard = provider.jobs.delete.steps[0];
+    expect(dispatcher.jobs.aws.with.expected_provider).toBe(
+      "${{ inputs.expected_provider }}"
+    );
+    expect(provider.on.workflow_call.inputs.expected_provider).toMatchObject({
+      type: "string",
+      required: false,
+      default: ""
+    });
+    expect(guard.env).toMatchObject({
+      AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
+      AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
+      EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
+    });
+    if (process.platform !== "win32") {
+      for (const [expected, azure, aws, status] of [
+        ["aws", "", "configured", 0],
+        ["aws", "repo-level", "configured", 1],
+        ["aws", "", "", 1],
+        ["azure", "", "configured", 1],
+        ["", "configured", "configured", 0]
       ] as const) {
         const run = spawnSync("bash", ["-e", "-c", guard.run], {
           encoding: "utf8",
@@ -1060,7 +1205,11 @@ describe.skipIf(process.platform === "win32")(
       ["azure", "", "configured", null],
       ["azure", "configured", "configured", null],
       ["azure", "", "", null],
-      ["aws", "", "configured", null],
+      ["aws", "", "configured", "aws"],
+      ["aws", "configured", "configured", null],
+      ["aws", "configured", "", null],
+      ["aws", "", "", null],
+      ["gcp", "configured", "", null],
       ["", "", "configured", "aws"],
       ["", "configured", "configured", "azure"],
       ["", "", "", null]

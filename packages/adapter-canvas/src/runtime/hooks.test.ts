@@ -31,8 +31,8 @@ import { RADIUS_FAILURE_REPORT_CONTEXT } from "./declarations.js";
 // Stands in for the skill bootstrap the Canvas embeds in each modeling
 // handoff.
 const SKILL_HANDOFF = JSON.stringify({
-  skill: "radius-app-bicep",
-  skillBase: "/plugin/skills/radius-app-bicep",
+  skill: "radius-app-model",
+  skillBase: "/plugin/skills/radius-app-model",
   nodeCommand: "/usr/local/bin/node"
 });
 
@@ -88,7 +88,7 @@ describe("appBicepHandoffPrompt", () => {
     const msg = appBicepHandoffPrompt("acme/widgets", SKILL_HANDOFF, "graph");
     expect(msg).toContain("acme/widgets");
     expect(msg).toContain(SKILL_HANDOFF);
-    expect(msg).toContain("radius-app-bicep");
+    expect(msg).toContain("radius-app-model");
     expect(msg).toContain(".radius/app.bicep");
     expect(msg).toContain("working tree");
     expect(msg).toContain("graph");
@@ -343,9 +343,9 @@ describe("appBicepHandoffDisplayPrompt", () => {
     // Guard the assertion itself: these tokens must really be in the agent
     // half, or "not.toContain" below would pass vacuously.
     expect(full).toContain(SKILL_HANDOFF);
-    expect(full).toContain("radius-app-bicep");
+    expect(full).toContain("radius-app-model");
     expect(display).not.toContain(SKILL_HANDOFF);
-    expect(display).not.toContain("radius-app-bicep");
+    expect(display).not.toContain("radius-app-model");
     expect(display).not.toContain("recipe pack");
   });
 });
@@ -464,7 +464,7 @@ describe("modeling Environment context", () => {
         "If the user names a target Environment or supplies its contract"
       );
       expect(text).toContain(
-        "follow the skill's named-Environment checks for Recipe behavior and registration; do not bypass them."
+        "do not treat it as absent: keep it for the radius-app-plan and radius-app-complete stages and do not bypass any check that applies to it."
       );
       expect(text).toContain(
         "Only when no Environment is named and no contract is supplied"
@@ -681,11 +681,21 @@ describe("deployRepairHandoffPrompt", () => {
 
   it("points at the tools that repair the model and redeploy", () => {
     const out = deployRepairHandoffPrompt("octo/app", "main", failure);
-    expect(out).toContain("radius-app-bicep");
+    expect(out).toContain("radius-app-model");
+    expect(out).toContain("radius-app-plan");
+    expect(out).toContain("radius-app-complete");
     expect(out).not.toContain("radius_generate_app");
     expect(out).toContain("radius_deploy");
     expect(out).toContain("radius_deploy_status");
     expect(out).toContain(String(DEPLOY_REPAIR_ATTEMPT_CAP));
+  });
+
+  it("names the provider of the deploy for the stage skills", () => {
+    const out = deployRepairHandoffPrompt("octo/app", "main", {
+      ...failure,
+      provider: "aws"
+    });
+    expect(out).toContain("`--provider aws`, the provider of this deploy");
   });
 
   it("is self-contained: it does not delegate to the radius-deploy skill", () => {

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -95,6 +95,126 @@ function fixture() {
   };
   return { claims, make, gh };
 }
+
+it("reports no pending delete without creating the claim store", async () => {
+  const { gh } = fixture();
+  const parent = mkdtempSync(join(tmpdir(), "radius-delete-observation-"));
+  onTestFinished(() => rmSync(parent, { recursive: true, force: true }));
+  const store = join(parent, "unused");
+  const recovery = createApplicationDeleteRecovery(
+    createDeploymentMutationClaims(store)
+  );
+  await expect(
+    recovery.observeForAccount(
+      target,
+      "checkout",
+      gh,
+      undefined,
+      Date.now,
+      false,
+      vi.fn()
+    )
+  ).resolves.toBeNull();
+  expect(existsSync(store)).toBe(false);
+  expect(gh.read).not.toHaveBeenCalled();
+});
+
+it("does not expose or settle a pending delete for another application", async () => {
+  const { claims, make, gh } = fixture();
+  claims.recordReceipt(seedUnconfirmed(claims), run.id);
+  const pending = claims.pendingDelete(target);
+  await expect(
+    make().observeForAccount(
+      target,
+      "other",
+      gh,
+      run.id,
+      Date.now,
+      true,
+      vi.fn()
+    )
+  ).resolves.toBeNull();
+  expect(gh.read).not.toHaveBeenCalled();
+  expect(claims.pendingDelete(target)).toEqual(pending);
+});
+
+it.each(["success", "failure", "cancelled"])(
+  "reports a verified %s conclusion independently of settlement",
+  async (conclusion) => {
+    const { claims, make, gh } = fixture();
+    claims.recordReceipt(seedUnconfirmed(claims), run.id);
+    const pending = claims.pendingDelete(target);
+    gh.read.mockImplementation(async (request) =>
+      request === "/user" ? account : (
+        { ...run, status: "completed", conclusion }
+      )
+    );
+    const recovery = make();
+    const observed = { id: run.id, terminal: true, conclusion };
+    await expect(
+      recovery.observeForAccount(
+        target,
+        evidence.application,
+        gh,
+        undefined,
+        Date.now,
+        false,
+        vi.fn()
+      )
+    ).resolves.toMatchObject({ run: observed, settled: false });
+    expect(claims.pendingDelete(target)).toEqual(pending);
+    await expect(
+      recovery.observeForAccount(
+        target,
+        evidence.application,
+        gh,
+        run.id,
+        Date.now,
+        true,
+        vi.fn()
+      )
+    ).resolves.toMatchObject({ run: observed, settled: true });
+    expect(claims.pendingDelete(target)).toBeNull();
+  }
+);
+
+it.each(["account drift", "cancellation"])(
+  "preserves the claim when the final recovery check detects %s",
+  async (scenario) => {
+    const { claims, make, gh } = fixture();
+    claims.recordReceipt(seedUnconfirmed(claims), run.id);
+    const pending = claims.pendingDelete(target);
+    const abort = new AbortController();
+    gh.read
+      .mockResolvedValueOnce(account)
+      .mockResolvedValueOnce({
+        ...run,
+        status: "completed",
+        conclusion: "success"
+      })
+      .mockImplementationOnce(async () => {
+        if (scenario === "account drift") return { ...account, id: 18 };
+        abort.abort(new Error("Recovery cancelled"));
+        return account;
+      });
+    await expect(
+      make().observeForAccount(
+        target,
+        evidence.application,
+        gh,
+        run.id,
+        Date.now,
+        true,
+        () => abort.signal.throwIfAborted()
+      )
+    ).rejects.toThrow(
+      scenario === "account drift" ?
+        "account changed during recovery"
+      : "Recovery cancelled"
+    );
+    expect(claims.pendingDelete(target)).toEqual(pending);
+  }
+);
 
 it("refuses an unverifiable numeric account before preparing the send", async () => {
   const { claims, make, gh } = fixture();
@@ -849,7 +969,9 @@ it("checks the exact expected Canvas workflow chain if a branch moves before dis
   gh.file.mockResolvedValueOnce("dispatcher").mockResolvedValueOnce("provider");
   await expect(observeRecordedDelete(target, pending, gh)).resolves.toEqual({
     id: 42,
-    terminal: false
+    terminal: false,
+    conclusion: null,
+    latestAttempt: 1
   });
   expect(gh.file).toHaveBeenLastCalledWith(
     target.repo,

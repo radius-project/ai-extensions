@@ -80,3 +80,14 @@ export const KUBECTL_NOT_FOUND: RecordedError = {
   stderr:
     'Error from server (NotFound): jobs.batch "radius-probe-missing" not found\n'
 };
+
+// Recorded on 2026-12-11 with aws-cli/2.37.13 against the Cloud E2E test
+// account in us-west-1, where DocumentDB isn't offered.
+export const RDS_DOCDB_NOT_OFFERED: RecordedError = {
+  command:
+    "aws rds describe-db-instances --region us-west-1 --filters Name=engine,Values=docdb",
+  code: 254,
+  stdout: "",
+  stderr:
+    "\naws: [ERROR]: An error occurred (InvalidParameterValue) when calling the DescribeDBInstances operation: Unrecognized engine name: docdb\n"
+};

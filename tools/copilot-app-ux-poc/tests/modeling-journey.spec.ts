@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type { Frame, Page, Response } from "@playwright/test";
 import { test, expect } from "../fixtures/app.ts";
@@ -258,7 +258,7 @@ test.describe("modeling journey (opt-in, changes cloud state)", () => {
       });
 
       const session =
-        await test.step("start a session and run the app-modeling skill", async () => {
+        await test.step("start a session and run the app-modeling skills", async () => {
           const sessionId = await startSessionFromNewPage(appPage, {
             projectName: config.projectName,
             prompt: modelingPrompt()
@@ -272,7 +272,16 @@ test.describe("modeling journey (opt-in, changes cloud state)", () => {
         });
 
       await test.step("wait until app.bicep is ready", async () => {
-        let progress = classifyModelProgress(new Set(), "");
+        let progress = classifyModelProgress(
+          new Set(),
+          { staged: "", unstaged: "" },
+          undefined
+        );
+        const originPath = path.join(
+          session.path,
+          ".radius",
+          "app.origin.json"
+        );
         await pollUntil(
           async () => {
             const existing = new Set(
@@ -285,13 +294,24 @@ test.describe("modeling journey (opt-in, changes cloud state)", () => {
               ["diff", "--cached", "--name-only"],
               { cwd: session.path }
             );
-            progress = classifyModelProgress(existing, staged);
+            const unstaged = await runOrThrow("git", ["diff", "--name-only"], {
+              cwd: session.path
+            });
+            const origin =
+              existsSync(originPath) ?
+                readFileSync(originPath, "utf8")
+              : undefined;
+            progress = classifyModelProgress(
+              existing,
+              { staged, unstaged },
+              origin
+            );
             return progress.ready;
           },
           true,
           {
             describe: () =>
-              `The model is not ready. Missing: ${progress.missingFiles.join(", ") || "none"}. Not staged: ${progress.unstagedFiles.join(", ") || "none"}.`,
+              `The model is not ready. Missing: ${progress.missingFiles.join(", ") || "none"}. Not staged: ${progress.unstagedFiles.join(", ") || "none"}. Origin: ${progress.originProblem ?? "complete for Azure"}.`,
             timeout: MODEL_TIMEOUT_MS,
             intervals: [10_000]
           }

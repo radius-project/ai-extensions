@@ -44,7 +44,8 @@ describe("radiusVersionFromExtensionRef", () => {
   it.each([
     [`${RADIUS_EXTENSION_REGISTRY}:latest`, "latest"],
     [`${RADIUS_GHCR_EXTENSION_REGISTRY}:0.63`, "0.63"],
-    [`${RADIUS_GHCR_EXTENSION_REGISTRY}:edge`, "edge"]
+    [`${RADIUS_GHCR_EXTENSION_REGISTRY}:edge`, "edge"],
+    [`${RADIUS_GHCR_EXTENSION_REGISTRY}@sha256:${"0a".repeat(32)}`, "edge"]
   ])("records the explicit supported reference %s", (ref, expected) => {
     expect(radiusVersionFromExtensionRef(ref)).toBe(expected);
   });
@@ -55,7 +56,16 @@ describe("radiusVersionFromExtensionRef", () => {
     ["a blank reference", "  "],
     ["a local package", "./radius.tgz"],
     ["another registry", "br:example.invalid/radius:0.60"],
-    ["the registry without a separator", RADIUS_EXTENSION_REGISTRY]
+    ["the registry without a separator", RADIUS_EXTENSION_REGISTRY],
+    ["an ACR digest", `${RADIUS_EXTENSION_REGISTRY}@sha256:${"0a".repeat(32)}`],
+    [
+      "a short GHCR digest",
+      `${RADIUS_GHCR_EXTENSION_REGISTRY}@sha256:${"0a".repeat(31)}`
+    ],
+    [
+      "an uppercase GHCR digest",
+      `${RADIUS_GHCR_EXTENSION_REGISTRY}@sha256:${"0A".repeat(32)}`
+    ]
   ])("returns nothing for %s", (_label, ref) => {
     expect(radiusVersionFromExtensionRef(ref)).toBe("");
   });

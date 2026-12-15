@@ -1,6 +1,6 @@
 # Stage 7: Workspace-only Radius consumer examples
 
-These runnable examples use existing workspace tests and production factories with controlled ports. `@radius-project/adapter-shared` remains private, and `createGraphOrchestrator` is consumed from the core workspace root, not a packed browser subpath. Neither example introduces a frontend, a published API, or a Canvas server. Neither contacts GitHub, launches `rad`, or uses real credentials.
+These runnable examples use existing workspace tests and production factories with controlled ports. `@radius-project/adapter-shared` remains private, and `createGraphOrchestrator` is consumed from the core workspace root, not a packed browser subpath. The examples introduce no frontend or published API. The selected cases do not construct a Canvas server, contact GitHub, launch `rad`, or use real credentials.
 
 ## Graph: authorize the source, compile the staged snapshot
 
@@ -23,6 +23,16 @@ pnpm exec vitest run packages/adapter-shared/src/production-deployment.test.ts
 The fixture constructs `createProductionDeploymentRuntime` with controlled command ports. `start` returns an invocation with an `observationId`; pass that handle to `runtime.owner.lookup({ observationId })` on the same owner. The runtime, not the consumer's lookup, drives the monitor. On confirmed failure, the test waits for the runtime's first repair handoff and then verifies that repeated lookups add no commands or repair requests. Neither an unknown observation handle nor the workflow run ID can select the invocation. An observation handle never authorizes retry or repair.
 
 The separate [registered Canvas status case](../../../packages/adapter-canvas/test/integration/runtime/runtime-contracts.test.ts) waits for an unconfirmed run and its passive notice, then polls the actual `radius_deploy_status` handler without constructing a server. The test checks the delivered notice, and the handler returns fenced diagnostics without starting, dispatching, or requesting repair.
+
+## Environment verification: read with the saved executor
+
+Run “observes and persists verification with the saved executor after task ownership has settled” in the [registered environment tool suite](../../../packages/adapter-canvas/test/integration/runtime/environment-tools.test.ts):
+
+```sh
+pnpm exec vitest run packages/adapter-canvas/test/integration/runtime/environment-tools.test.ts -t 'observes and persists verification with the saved executor'
+```
+
+The fixture invokes `radius_environment_status` for a stored operation and verifies that the registered handler uses the saved executor, reports the recorded run as successful, and does not construct a Canvas server. This is host-binding evidence with controlled dependencies, not a public library API or evidence of hosted verification. A separate [registered continuation case](../../../packages/adapter-canvas/test/integration/runtime/environment-tools.test.ts) exercises the issued prompt and refuses replay.
 
 ## Host obligations
 
