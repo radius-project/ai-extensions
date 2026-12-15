@@ -6,6 +6,18 @@ const commit = "0123456789abcdef0123456789abcdef01234567";
 const source = `ghcr.io/radius-project/kube-recipes/rabbitmq:${commit}`;
 const avm =
   "mcr.microsoft.com/bicep/avm/res/db-for-postgre-sql/flexible-server:0.15.2";
+const packRepositories = [
+  "ghcr.io/radius-project/aws-eks-recipes/mysqldatabases",
+  "ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases"
+];
+const invalidCommits = [
+  undefined,
+  "",
+  "latest",
+  "a".repeat(39),
+  "a".repeat(41),
+  "A".repeat(40)
+];
 const template = {
   $schema:
     "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
@@ -71,39 +83,58 @@ describe("resolveRecipeImplementation", () => {
     ).toBe(false);
   });
 
-  it("selects the aws-eks pack commit before fetching an AWS Recipe's latest", async () => {
-    const { fetchImpl } = fixture();
-    const aws = "ghcr.io/radius-project/aws-eks-recipes/mysqldatabases";
-    const resolveAwsRecipeCommit = vi.fn(() => commit);
-    expect(
-      await resolveRecipeImplementation(registration(`${aws}:latest`), {
-        fetchImpl,
-        resolveAwsRecipeCommit
-      })
-    ).toMatchObject({
-      status: "available",
-      selectedSource: `${aws}:${commit}`
-    });
-    expect(resolveAwsRecipeCommit).toHaveBeenCalledOnce();
-    expect(fetchImpl.mock.calls.map(([url]) => String(url))).toContain(
-      `https://ghcr.io/v2/radius-project/aws-eks-recipes/mysqldatabases/manifests/${commit}`
-    );
-    await expect(
-      resolveRecipeImplementation(registration(`${aws}:latest`), { fetchImpl })
-    ).resolves.toMatchObject({
-      status: "unavailable",
-      message: expect.stringContaining("pack's release-pinned commit")
-    });
-  });
+  it.each(packRepositories)(
+    "selects the pack commit before fetching latest (%s)",
+    async (repository) => {
+      const { fetchImpl } = fixture();
+      const resolveRecipePackCommit = vi.fn(() => commit);
+      expect(
+        await resolveRecipeImplementation(
+          registration(`${repository}:latest`),
+          {
+            fetchImpl,
+            resolveRecipePackCommit
+          }
+        )
+      ).toMatchObject({
+        status: "available",
+        selectedSource: `${repository}:${commit}`
+      });
+      expect(resolveRecipePackCommit).toHaveBeenCalledOnce();
+      expect(fetchImpl.mock.calls.map(([url]) => String(url))).toContain(
+        `https://${repository.replace("ghcr.io/", "ghcr.io/v2/")}/manifests/${commit}`
+      );
+      expect(
+        fetchImpl.mock.calls.some(([url]) => String(url).includes("latest"))
+      ).toBe(false);
+    }
+  );
 
-  it.each([
-    undefined,
-    "",
-    "latest",
-    "a".repeat(39),
-    "a".repeat(41),
-    "A".repeat(40)
-  ])(
+  it.each(
+    packRepositories.flatMap((repository) =>
+      invalidCommits.map((pin) => [repository, pin] as const)
+    )
+  )(
+    "does not fetch latest when the pack commit is invalid (%s, %s)",
+    async (repository, pin) => {
+      const { fetchImpl } = fixture();
+      expect(
+        await resolveRecipeImplementation(
+          registration(`${repository}:latest`),
+          {
+            fetchImpl,
+            ...(pin === undefined ? {} : { resolveRecipePackCommit: () => pin })
+          }
+        )
+      ).toMatchObject({
+        status: "unavailable",
+        message: expect.stringContaining("pack's release-pinned commit")
+      });
+      expect(fetchImpl).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(invalidCommits)(
     "does not fetch latest when the namespace commit is invalid (%s)",
     async (pin) => {
       const { fetchImpl } = fixture();

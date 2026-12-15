@@ -50,6 +50,14 @@ const yamlBrowserEntry = resolve(
 const jsoncParserEsmEntry = createRequire(
   import.meta.resolve("@radius-project/adapter-shared")
 ).resolve("jsonc-parser/lib/esm/main.js");
+// yaml's Node entry is CommonJS and leaves a dynamic require("process") in
+// an ESM bundle, which Node refuses to load. Its browser entry is equivalent
+// pure ESM parser code. jsonc-parser's UMD entry likewise requires its ESM
+// implementation. Every Node ESM bundle this build writes uses these.
+const esmPackageEntries = {
+  yaml: yamlBrowserEntry,
+  "jsonc-parser": jsoncParserEsmEntry
+};
 
 // .node-version is the one place the supported Node major is declared; deriving
 // the compile target from it keeps them from drifting apart.
@@ -270,10 +278,12 @@ async function assembleDist(bundleInputs) {
   const resolverBuild = await esbuild.build({
     entryPoints: [
       radiusTypeResolver,
-      join(dirname(radiusTypeResolver), "prepare-ghcr-bicep.mjs")
+      join(dirname(radiusTypeResolver), "prepare-ghcr-bicep.mjs"),
+      join(dirname(radiusTypeResolver), "aws-iam-connections.mjs")
     ],
     outExtension: { ".js": ".mjs" },
     mainFields: ["module", "main"],
+    alias: esmPackageEntries,
     outdir: join(distDir, "skills", "radius-app-bicep", "scripts"),
     bundle: true,
     format: "esm",
@@ -580,10 +590,7 @@ const options = {
     "process.env.RADIUS_SOURCE_REF": JSON.stringify(sourceRef),
     "process.env.RADIUS_DELETE_REF": JSON.stringify(sourceRef)
   },
-  // yaml's Node entry is CommonJS and leaves a dynamic require("process") in
-  // the ESM bundle. Its browser entry is equivalent pure ESM parser code.
-  // jsonc-parser's UMD entry likewise requires its ESM implementation here.
-  alias: { yaml: yamlBrowserEntry, "jsonc-parser": jsoncParserEsmEntry },
+  alias: esmPackageEntries,
   // The runtime is known to be Node, so emit UTF-8 rather than \uXXXX escapes.
   charset: "utf8",
   minify: true,

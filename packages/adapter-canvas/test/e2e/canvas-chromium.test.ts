@@ -31,7 +31,8 @@ import {
   type CanvasHarness,
   type FakeCliCall,
   type FakeCliCommand,
-  type FakeCliScenario
+  type FakeCliScenario,
+  workflowJobsCommand
 } from "./support/canvas-harness.js";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import {
@@ -1692,6 +1693,73 @@ test.describe("Radius Canvas in Chromium", () => {
           call.args.some((arg) => arg.includes("/statuses"))
       )
     ).toBe(false);
+  });
+
+  test("keeps the running app deletable after a deploy that failed before changing anything @safety", async ({
+    page,
+    canvas
+  }) => {
+    const scenario = defaultFakeCliScenario();
+    const findCommand = (endpoint: string, jq?: string) => {
+      const command = scenario.commands.find(
+        (candidate) =>
+          candidate.args?.includes(endpoint) &&
+          (jq === undefined || candidate.args.at(-1) === jq)
+      );
+      if (!command?.args) throw new Error(`Missing CLI fixture: ${endpoint}`);
+      return command;
+    };
+    findCommand(
+      `/repos/${REPOSITORY}/deployments?per_page=100&environment=fixture-environment`
+    ).stdout = "dep-stopped\ndep-1\n";
+    const status = findCommand(
+      `/repos/${REPOSITORY}/deployments/dep-1/statuses?per_page=1`,
+      '(.[0].state // "") + "\\t" + (.[0].log_url // .[0].target_url // "") + "\\t" + (.[0].description // "")'
+    );
+    const run = findCommand(
+      `/repos/${REPOSITORY}/actions/runs/1`,
+      '(.path // "") + "\\t" + (.status // "") + "\\t" + (.conclusion // "") + "\\t" + ((.run_attempt // 0) | tostring) + "\\t" + (.head_sha // "") + "\\t" + (.display_title // "") + "\\t" + ((.id // 0) | tostring) + "\\t" + (.repository.full_name // "") + "\\t" + (.event // "")'
+    );
+    const failedRun = `https://github.com/${REPOSITORY}/actions/runs/5`;
+    scenario.commands.push(
+      {
+        ...status,
+        args: status.args?.map((arg) => arg.replace("dep-1", "dep-stopped")),
+        stdout: `failure\t${failedRun}\t`
+      },
+      {
+        ...run,
+        args: run.args?.map((arg) => arg.replace("/runs/1", "/runs/5")),
+        stdout: `.github/workflows/run-rad-commands.yml\tcompleted\tfailure\t1\t${"a".repeat(40)}\t\t5\t${REPOSITORY}\tworkflow_dispatch`
+      },
+      workflowJobsCommand(5, "skipped")
+    );
+    await canvas.setScenario(scenario);
+    await gotoCanvas(page, canvas, "deploying");
+    const row = page
+      .locator("#deploy-table-body tr")
+      .filter({ hasText: "fixture-environment" });
+    await expect(row).toContainText("radius-app");
+    await expect(row).toContainText(
+      "SuccessThe last deploy failed before it changed anything."
+    );
+    const note = row.getByRole("link", { name: "View failed run" });
+    await expect(note).toHaveAttribute("href", failedRun);
+    await expect(row.getByRole("link", { name: "View Run" })).toHaveAttribute(
+      "href",
+      `https://github.com/${REPOSITORY}/actions/runs/1`
+    );
+    const deletion = row.getByRole("button", { name: "Delete Deployment" });
+    await expect(deletion).toBeEnabled();
+    await note.focus();
+    await expect(note).toBeFocused();
+    expect(
+      (await new AxeBuilder({ page }).include("#deploy-table-body").analyze())
+        .violations
+    ).toEqual([]);
+    expect((await canvas.cliCalls()).some(isApplicationDeleteDispatch)).toBe(
+      false
+    );
   });
 
   for (const surface of ["deploying", "deployed"] as const) {
@@ -11195,6 +11263,7 @@ test.describe("Radius Canvas in Chromium", () => {
     };
     scenario.commands.unshift(
       download,
+      workflowJobsCommand(42, "success"),
       {
         tool: "gh",
         args: [

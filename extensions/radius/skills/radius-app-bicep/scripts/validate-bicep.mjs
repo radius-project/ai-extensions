@@ -871,6 +871,46 @@ function checkLostConnections(template, baseline, app) {
   return failed;
 }
 
+// On AWS, a container gets IAM access to a resource only through a connection
+// to it: the `aws-eks` containers Recipe adds the `awsIamPolicy` of connected
+// resources to the container's role. Without one the model deploys and the
+// role denies every call. The types come from the `aws-eks` Recipes, the
+// resolved schemas, and the run's custom types. Returns null, after reporting,
+// when the custom types cannot be read.
+function checkAwsIamConnections(template, app, resolvedTypes, rules) {
+  const iamTypes = new Set([
+    ...rules.AWS_EKS_IAM_POLICY_TYPES,
+    ...rules.resolvedTypesWithAwsIamPolicy(resolvedTypes.types)
+  ]);
+  const customTypes = path.join(path.dirname(app), "custom-types.yaml");
+  try {
+    for (const type of rules.customTypesWithAwsIamPolicy(
+      readFileSync(customTypes, "utf8")
+    ))
+      iamTypes.add(type);
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      report(
+        `${app}: error checker-unavailable: ${customTypes} could not be read to find the custom types that grant AWS IAM access: ${error.message}`
+      );
+      return null;
+    }
+  }
+  const missing = rules.missingAwsIamConnections(template, iamTypes);
+  for (const finding of missing) {
+    const { container, target, reference, connection } = finding;
+    const fix = `connections: { ${connection}: { source: ${reference}.id, disableDefaultEnvVars: true } }`;
+    report(
+      finding.uncountedLoop ?
+        `${app}: error aws-iam-connection: ${container}: depends on every instance of ${target}, which gets its AWS IAM access through the container's role, and the number of instances is known only at deployment. Bicep can't connect a container to every instance of such a loop, so ${container}'s role can't get access to all of them and Stage 3 can't fix this. Abort the run, and report that Stage 1 must size ${target} from a literal array, a range of fixed numbers, or a variable built only from those, not from a parameter.`
+      : finding.everyInstance ?
+        `${app}: error aws-iam-connection: ${container}: uses every instance of ${target}, which gets its AWS IAM access through the container's role, and ${container} has no connection to ${reference}, so the role denies calls to it. Add a connection for each instance, such as \`${fix}\`, to ${container}.`
+      : `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`${fix}\` to ${container}.`
+    );
+  }
+  return missing.length > 0;
+}
+
 function checkRuntimeVariableExpansion(
   template,
   app,
@@ -1655,16 +1695,38 @@ function checkProviderValues(
   return failed;
 }
 
+function checkMongoCredentials(mongoCredentialsProblems, template, app) {
+  const problems = mongoCredentialsProblems(template);
+  for (const problem of problems) {
+    report(`${app}: error mongodb-credentials: ${problem}`);
+  }
+  return problems.length > 0;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
-async function check(app, staged, baseline = null, provider = null) {
+async function check(
+  app,
+  staged,
+  baseline = null,
+  provider = null,
+  stage = null
+) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
   // reports the check as unavailable (exit 2) instead of failing to load
   // (exit 1), without leaving a compile running.
   const securityRuleModule = await import("./bicep-security-rules.mjs");
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
+  const { mongoCredentialsProblems } =
+    await import("./mongodb-credentials.mjs");
+  // Only a model completed for AWS must connect each container to the
+  // resources that grant it IAM access. Earlier stages cannot add connections.
+  const awsIamRules =
+    provider === "aws" && stage === "complete" ?
+      await import("./aws-iam-connections.mjs")
+    : null;
   const providerRules =
     provider === null ? null : await import("./provider-value-rules.mjs");
   try {
@@ -1793,6 +1855,11 @@ async function check(app, staged, baseline = null, provider = null) {
     app,
     resolvedTypes
   );
+  const missingMongoCredentials = checkMongoCredentials(
+    mongoCredentialsProblems,
+    template,
+    app
+  );
   const providerValue =
     providerRules !== null &&
     checkProviderValues(
@@ -1801,6 +1868,16 @@ async function check(app, staged, baseline = null, provider = null) {
       app,
       provider
     );
+  let awsIamConnection = false;
+  if (awsIamRules !== null) {
+    awsIamConnection = checkAwsIamConnections(
+      template,
+      app,
+      resolvedTypes,
+      awsIamRules
+    );
+    if (awsIamConnection === null) return EXIT_CHECK_UNAVAILABLE;
+  }
   return (
       securityRuleDisabled ||
         compilerFailed ||
@@ -1812,10 +1889,25 @@ async function check(app, staged, baseline = null, provider = null) {
         usernameCopy ||
         lostConnection ||
         misplacedSecureParameter ||
-        providerValue
+        missingMongoCredentials ||
+        providerValue ||
+        awsIamConnection
     ) ?
       EXIT_MODEL_INVALID
     : EXIT_SUCCESS;
+}
+
+// The value of an optional flag: null when it is absent, and undefined, after
+// reporting, when it has no allowed value.
+function optionValue(flag, allowed) {
+  const index = process.argv.indexOf(flag);
+  if (index === -1) return null;
+  const value = process.argv[index + 1];
+  if (!allowed.includes(value)) {
+    console.error(`${flag} must be ${allowed.join(", ")}.`);
+    return undefined;
+  }
+  return value;
 }
 
 async function main() {
@@ -1834,8 +1926,8 @@ async function main() {
     }
     baseline = path.resolve(value);
   }
-  // The provider whose value rules the model must meet. Without it, no
-  // provider rule is checked.
+  // The provider whose value rules the model must meet, and the stage whose
+  // rules it must meet. Without them, no provider or stage rule is checked.
   const providerFlag = process.argv.indexOf("--provider");
   let provider = null;
   if (providerFlag !== -1) {
@@ -1845,13 +1937,17 @@ async function main() {
       return EXIT_CHECK_UNAVAILABLE;
     }
   }
+  const stage = optionValue("--stage", ["model", "plan", "complete"]);
+  if (stage === undefined) {
+    return EXIT_CHECK_UNAVAILABLE;
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false, baseline, provider);
+    return await check(app, false, baseline, provider, stage);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1877,7 +1973,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true, baseline, provider);
+  const status = await check(app, true, baseline, provider, stage);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.

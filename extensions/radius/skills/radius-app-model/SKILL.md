@@ -11,13 +11,14 @@ Read the application's repository and write `.radius/app.bicep`, which shows the
 
 Stage 1 writes the application, the workloads, their image sources and ports, the backing services, routes, persistent volumes, the connections between resources, resource names, and a `codeReference` on each resource except the application.
 
-Leave everything else to Stage 3, even when the source shows it: `Radius.Security/secrets`, environment variables, `command` and `args`, probes, volume mounts, build platforms and build args, and the registry secret. Those settings take most of the time in a full model, and the user may never deploy. The one exception is the username and password that a database type requires, because the check fails without them.
+Leave everything else to Stage 3, even when the source shows it: `Radius.Security/secrets`, environment variables, `command` and `args`, probes, volume mounts, build platforms and build args, and the registry secret. Those settings take most of the time in a full model, and the user may never deploy. The exceptions are the database credentials that the check requires: a type's `username` and `password`, and a MongoDB database's secret.
 
 Gotchas:
 
 - **Do not build images or run containers to check the model.** Read the Dockerfiles and the git checkout instead. The check covers the rest, and the deploy workflow builds the images.
 - **Do not stop because deployment looks hard.** Settings, credentials, file permissions, and missing Recipes belong to Stages 2 and 3. Model the graph, and name the concern in your reply. Stop only when the repository has no app to model.
 - **Set the credentials that a type requires.** When a database type requires `username` and `password`, the check fails on Bicep's BCP035 warning without them. Set `username` to `myadmin` unless the app's code fixes another name; a name in a connection string or a deployment file is a setting, not a fixed name. Set `password` to a `@secure()` parameter with no default, named `<symbolic name>Password`. Stage 3 wires them into the app.
+- **Give each MongoDB database its credentials secret:** a `Radius.Security/secrets` resource named `<database resource name>-mongodb-credentials`, with the database's `codeReference` and a `password` key set as above. Its Recipes read the password from it. Add it to the database's `dependsOn`, so that Radius creates it first.
 - **Keep the source's values.** If the source uses a database name that a cloud reserves, such as `postgres`, keep it. Stage 2 fixes cloud limits.
 - **An existing model is the start point.** If `.radius/app.bicep` exists, step 3 copies it into the run. Edit that copy: keep its names, its usernames, and any later-stage content, and change only what the source shows is wrong or missing.
 - **Ask only when the source cannot decide something that changes the graph,** such as which of two unrelated apps to model. When nobody can answer, choose the most likely answer and state it in your reply. When the request includes a `brief`, follow the brief instead.
@@ -66,7 +67,7 @@ When a workload keeps data on its own disk, such as a SQLite file, uploaded file
 
 ### Connections
 
-A uses B when A's code or configuration connects to B. Write each connection as `dependsOn: [b]` on A. The image reference and a route's destination already connect their resources. Do not add a connection for start order alone, and avoid cycles.
+A uses B when A's code or configuration connects to B. Write each connection as `dependsOn: [b]` on A. The image reference and a route's destination already connect their resources. Do not add a connection for start order alone, and avoid cycles. When several instances of object storage, an AI model, search, or a custom type for an IAM-only service come from one resource loop, loop over a literal array, a `range` of fixed numbers, or a variable built only from those, not over a parameter or a variable set from one. On AWS, each workload that uses them needs a connection to each instance, which Stage 3 can write only when the model fixes how many there are.
 
 ### Routes
 
