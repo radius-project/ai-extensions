@@ -745,6 +745,7 @@ describe("P0-C built Radius extension artifact", () => {
       "skills/radius-app-model/scripts/app-model-staging.mjs",
       "skills/radius-app-model/scripts/validate-bicep.mjs",
       "skills/radius-app-model/scripts/bicep-security-rules.mjs",
+      "skills/radius-app-model/scripts/mongodb-credentials.mjs",
       "skills/radius-app-model/scripts/prepare-ghcr-bicep.mjs",
       "skills/radius-app-plan/scripts/provider-value-rules.mjs",
       "skills/radius-app-plan/SKILL.md",

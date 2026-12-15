@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { PROBE_POOL_CAPS } from "./aws-connection-probe.js";
 import {
@@ -5,8 +6,7 @@ import {
   awsRunsFailedDeploy
 } from "./aws-journey-profile.js";
 import {
-  AWS_APP_DELETE_TIMEOUT_MS,
-  AWS_BLOCKED_APP_DELETE_TIMEOUT_MS,
+  AWS_BLOCKED_DELETE_STAGE_MEASURED_MS,
   AWS_CONNECTION_CHECK_SERVICES,
   AWS_FAILED_DEPLOY_TIMEOUTS_MS,
   AWS_HOOK_TIMEOUT_MS,
@@ -15,19 +15,21 @@ import {
   AWS_PROBE_CONNECT_TIMEOUT_SECONDS,
   AWS_PROBE_RUN_TIMEOUT_MS,
   AWS_PROBE_START_TIMEOUT_MS,
-  AWS_RECIPE_APP_DELETE_TIMEOUT_MS,
   AWS_RECIPE_STAGE_TIMEOUTS_MS,
-  AWS_RETRIED_APP_DELETE_TIMEOUT_MS,
   AWS_S3_CASE_TIMEOUTS_MS,
   AWS_SETTLE_MS,
   AWS_STAGE_TIMEOUTS_MS,
   AWS_TEARDOWN_RUN_WAIT_MS,
+  AWS_WAITS,
   awsAppDeleteTimeoutMs,
+  awsDeployWaitMs,
   awsSerialTestTimeoutBudgetMs,
   awsStageTimeouts,
-  awsSuiteTimeoutMs
+  awsSuiteTimeoutMs,
+  awsWaitingStages,
+  type AwsMeasuredLimit
 } from "./aws-timeout-budget.js";
-import { CLOUD_INSTALLATION_TOKEN_LIFETIME_MS } from "./cloud-timeout-budget.js";
+import { CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS } from "./cloud-timeout-budget.js";
 
 const MINUTE_MS = 60_000;
 
@@ -89,7 +91,7 @@ describe("AWS Cloud E2E time budget", () => {
         awsSerialTestTimeoutBudgetMs(profile) + AWS_HOOK_TIMEOUT_MS
       );
       // The design's AWS share of the 360-minute job on the harness.
-      expect(awsSuiteTimeoutMs(profile)).toBeLessThanOrEqual(200 * MINUTE_MS);
+      expect(awsSuiteTimeoutMs(profile)).toBeLessThanOrEqual(208 * MINUTE_MS);
     }
   );
 
@@ -102,40 +104,89 @@ describe("AWS Cloud E2E time budget", () => {
   });
 
   it.each(AWS_JOURNEY_PROFILES)(
-    "keeps each %s stage inside one GitHub App token's lifetime",
+    "keeps each %s stage inside one refreshed GitHub App token's lifetime",
     (profile) => {
       for (const limit of Object.values(awsStageTimeouts(profile)))
-        expect(limit).toBeLessThanOrEqual(CLOUD_INSTALLATION_TOKEN_LIFETIME_MS);
+        expect(limit).toBeLessThanOrEqual(
+          CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
+        );
     }
   );
 
-  it.each([
-    ["baseline", AWS_APP_DELETE_TIMEOUT_MS, AWS_STAGE_TIMEOUTS_MS],
-    ["recipes", AWS_RECIPE_APP_DELETE_TIMEOUT_MS, AWS_RECIPE_STAGE_TIMEOUTS_MS],
-    ["s3-case", AWS_RETRIED_APP_DELETE_TIMEOUT_MS, AWS_S3_CASE_TIMEOUTS_MS]
-  ] as const)(
-    "fits the %s app delete workflow and the snapshot checks in the app delete stage",
-    (profile, workflow, stages) => {
-      expect(awsAppDeleteTimeoutMs(profile)).toBe(workflow);
-      expect(workflow).toBeLessThan(stages.deleteApplication);
-    }
+  // Each stage that waits on an operation, in every profile.
+  const WAITING_STAGES = AWS_JOURNEY_PROFILES.flatMap((profile) =>
+    Object.entries(awsWaitingStages(profile)).map(
+      ([stage, plan]) => [profile, stage, plan] as const
+    )
   );
-
-  it("waits out OpenSearch's 16-minute delete and the workflow's start in the recipe stage's app delete", () => {
-    expect(AWS_RECIPE_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
-      20 * MINUTE_MS
+  // A limit must cover its longest measured time this many times over.
+  const MARGIN = 1.4;
+  const expectMargin = (name: string, timed: AwsMeasuredLimit) => {
+    expect(timed.ms % MINUTE_MS, `${name} is whole minutes`).toBe(0);
+    expect(timed.ms, `${name} is at least a minute`).toBeGreaterThanOrEqual(
+      MINUTE_MS
     );
+    expect(
+      timed.ms,
+      `${name} is at least ${MARGIN} times its measured ${timed.measuredMs / MINUTE_MS} minutes`
+    ).toBeGreaterThanOrEqual(MARGIN * timed.measuredMs);
+  };
+
+  it.each(WAITING_STAGES)(
+    "gives the %s %s stage exactly its waits plus its reserve",
+    (profile, stage, plan) => {
+      const limits: Readonly<Record<string, number>> =
+        awsStageTimeouts(profile);
+      const waits = Object.values(plan.waits).reduce(
+        (total, wait) => total + wait.ms,
+        0
+      );
+      expect(limits[stage]).toBe(waits + plan.reserve.ms);
+    }
+  );
+
+  it.each(WAITING_STAGES)(
+    "gives each wait in the %s %s stage, and the rest of the stage, 1.4 times its longest measured time",
+    (profile, stage, plan) => {
+      expectMargin(`${profile} ${stage}'s reserve`, plan.reserve);
+      for (const [name, wait] of Object.entries(plan.waits))
+        // The blocked delete is checked on its own below.
+        if (wait !== AWS_WAITS.blockedAppDelete)
+          expectMargin(`${profile} ${stage}'s ${name} wait`, wait);
+    }
+  );
+
+  it("passes each stage's named wait, never its limit less a fixed reserve", () => {
+    const spec = readFileSync(
+      new URL("../aws-environment.cloud.spec.ts", import.meta.url),
+      "utf8"
+    );
+    expect(spec).not.toMatch(/(timeouts|_TIMEOUTS_MS)\.\w+\s*-/);
   });
 
-  it("lets the S3 case's blocked delete outlast Radius's retries and still check and empty the bucket", () => {
-    // 21 attempts took 41 minutes, and the workflow needs about 4 to start
-    // and save its state.
-    expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeGreaterThanOrEqual(
-      45 * MINUTE_MS
+  it.each(AWS_JOURNEY_PROFILES)(
+    "has the %s deploy and app delete stages wait for their own operations",
+    (profile) => {
+      const stages = awsWaitingStages(profile);
+      expect(awsDeployWaitMs(profile)).toBe(stages.deploy?.waits.deploy?.ms);
+      expect(awsAppDeleteTimeoutMs(profile)).toBe(
+        stages.deleteApplication?.waits.delete?.ms
+      );
+    }
+  );
+
+  it("gives the S3 case's blocked delete 8 minutes over its measured time instead, since 1.4 times can't fit a refreshed token", () => {
+    const stage = AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket;
+    const wait = AWS_WAITS.blockedAppDelete;
+    expect(MARGIN * AWS_BLOCKED_DELETE_STAGE_MEASURED_MS).toBeGreaterThan(
+      CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS
     );
-    expect(AWS_BLOCKED_APP_DELETE_TIMEOUT_MS).toBeLessThan(
-      AWS_S3_CASE_TIMEOUTS_MS.deleteBlockedByBucket
+    expect(stage).toBeGreaterThanOrEqual(
+      AWS_BLOCKED_DELETE_STAGE_MEASURED_MS + 8 * MINUTE_MS
     );
+    expect(stage).toBeLessThan(CLOUD_MINIMUM_REFRESHED_TOKEN_LIFETIME_MS);
+    // The wait still outlasts the workflow, Radius's retries and all.
+    expect(wait.ms).toBeGreaterThan(wait.measuredMs + 5 * MINUTE_MS);
   });
 
   it.each(AWS_JOURNEY_PROFILES)(

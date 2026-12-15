@@ -1,8 +1,10 @@
 // Which AWS journey a run drives.
 //
-// - "baseline": the two MySQL databases, as every nightly runs today.
-// - "recipes": the recipe stage. Every other aws-eks recipe service joins the
-//   app on the main environment, and a probe reaches each one (#1102).
+// - "baseline": the two MySQL databases, as the nightly ran before the
+//   recipe stage.
+// - "recipes": the recipe stage, which the nightly runs. Every other aws-eks
+//   recipe service joins the app on the main environment, and a probe
+//   reaches each one (#1102).
 // - "s3-case": the recipe stage plus the S3 case. Before the app delete, the
 //   app is deleted while its bucket has an object. That delete must fail and
 //   keep both, then the test empties the bucket and the retried delete
@@ -10,13 +12,12 @@
 //   bucket delete for about 41 minutes first, so this runs only when a run
 //   is dispatched by hand, never in the nightly.
 //
-// The recipe stage stays off until the Radius Canvas pins an aws-eks recipe
-// pack with those recipes (#1374), and Radius edge has the released types
-// their connections need (#1373). To turn it on for every run, set
-// AWS_RECIPE_STAGE_DEFAULT to true. A run overrides either switch with its
-// environment variable.
+// The recipe stage is on by default, now that the Radius Canvas pins an
+// aws-eks recipe pack with those recipes (#1374) and Radius edge has the
+// released types their connections need (#1373). The S3 case stays off by
+// default. A run overrides either switch with its environment variable.
 
-export const AWS_RECIPE_STAGE_DEFAULT: boolean = false;
+export const AWS_RECIPE_STAGE_DEFAULT: boolean = true;
 export const AWS_S3_CASE_DEFAULT: boolean = false;
 
 export const AWS_RECIPE_STAGE_ENV = "RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE";
