@@ -183,7 +183,7 @@ describe("deleting a Radius environment through its workflow", () => {
 
   it.each([
     ["azure", ["-f", "expected_provider=azure"]],
-    ["aws", []],
+    ["aws", ["-f", "expected_provider=aws"]],
     [undefined, []]
   ] as const)(
     "binds the dispatch to the %j provider it deletes",
