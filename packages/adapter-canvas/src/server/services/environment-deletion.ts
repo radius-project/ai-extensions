@@ -117,9 +117,12 @@ export interface EnvironmentDeletionPorts {
     repo: string;
     environment: string;
   }): Promise<GitHubEnvDeletionOutcome>;
+  // Calls `onDeleteRequest` with "sending" just before the DELETE request
+  // goes out, and with "refused" when GitHub rejects it for access.
   deleteStatePackage(input: {
     repo: string;
     environment: string;
+    onDeleteRequest(state: "sending" | "refused"): Promise<void>;
   }): Promise<StatePackageDeletionOutcome>;
   // Whether the repository has a GitHub environment with this name now, read
   // again over a few seconds so a list that lags this deletion's own delete
@@ -1103,14 +1106,20 @@ async function runDeletionPass(
         label: "Deleting the environment's GHCR state package",
         state: "running"
       });
-      // Saved before the delete is sent, so a later run that finds the
-      // environment set up again can't tell whether this one removed its
-      // package, and says so.
-      setContext(op, { statePackageDeleteSent: true });
       await ports.persist();
       let outcome: StatePackageDeletionOutcome;
       try {
-        outcome = await ports.deleteStatePackage({ repo, environment });
+        outcome = await ports.deleteStatePackage({
+          repo,
+          environment,
+          // Saved before the request goes out, so a later run that finds the
+          // environment set up again knows this one may have removed its
+          // package. A request GitHub refused for access deleted nothing.
+          onDeleteRequest: async (state) => {
+            setContext(op, { statePackageDeleteSent: state === "sending" });
+            await ports.persist();
+          }
+        });
       } catch (error) {
         const message = ports.errorMessage(error);
         const failureMessage =

@@ -133,6 +133,36 @@ test("deletes a validated user-owned state package and confirms absence", async 
   }
 });
 
+test("reports the DELETE request only when it is sent, and when GitHub refuses it", async () => {
+  const cases = [
+    { harness: createDeletionHarness(), requests: ["sending"] },
+    {
+      harness: createDeletionHarness({ deleteStatus: 403 }),
+      requests: ["sending", "refused"]
+    },
+    {
+      harness: createDeletionHarness({ metadata: { visibility: "public" } }),
+      requests: []
+    },
+    { harness: createDeletionHarness({ metadata: null }), requests: [] }
+  ];
+  for (const { harness, requests } of cases) {
+    const seen: string[] = [];
+    await deleteGHCRStatePackage({
+      ...deleteOptions,
+      fetchImpl: harness.fetchImpl,
+      onDeleteRequest: async (state) => {
+        assert.equal(
+          harness.calls.some((call) => call.method === "DELETE"),
+          state === "refused"
+        );
+        seen.push(state);
+      }
+    }).catch(() => {});
+    assert.deepEqual(seen, requests);
+  }
+});
+
 test("treats initial absence confirmed with read-only package access as idempotent success", async () => {
   const harness = createDeletionHarness({ metadata: null });
 

@@ -289,7 +289,9 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
       staleReads: 0,
       stale: [] as string[],
       listFailures: 0,
-      packageFault: null as "refused" | "answer lost" | null,
+      // "unsent" fails before the request goes out, as a failed package
+      // check does; "refused" is GitHub rejecting the DELETE for access.
+      packageFault: null as "unsent" | "refused" | "answer lost" | null,
       beforePackageDelete: null as (() => void) | null,
       credentials: [credential("c1")],
       provenance: createdProvenance()
@@ -314,17 +316,26 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
       }
       throw new Error(`unexpected gh ${args.join(" ")}`);
     };
-    const deleteStatePackage = vi.fn(async () => {
-      world.beforePackageDelete?.();
-      world.beforePackageDelete = null;
-      const fault = world.packageFault;
-      world.packageFault = null;
-      if (fault === "refused") throw new Error("missing delete:packages");
-      if (!world.statePackage) return "not_found" as const;
-      world.statePackage = false;
-      if (fault === "answer lost") throw new Error("socket hang up");
-      return "deleted" as const;
-    });
+    const deleteStatePackage = vi.fn(
+      async ({
+        onDeleteRequest
+      }: Parameters<EnvironmentDeletionPorts["deleteStatePackage"]>[0]) => {
+        world.beforePackageDelete?.();
+        world.beforePackageDelete = null;
+        const fault = world.packageFault;
+        world.packageFault = null;
+        if (fault === "unsent") throw new Error("package is public");
+        await onDeleteRequest("sending");
+        if (fault === "refused") {
+          await onDeleteRequest("refused");
+          throw new Error("missing delete:packages");
+        }
+        if (!world.statePackage) return "not_found" as const;
+        world.statePackage = false;
+        if (fault === "answer lost") throw new Error("socket hang up");
+        return "deleted" as const;
+      }
+    );
     const ports = makePorts({
       readCredentialProvenance: () => world.provenance,
       removeCredentialProvenance: vi.fn(async (_clientId, credentialId) => {
@@ -402,9 +413,13 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
     expect(warningCode(op)).toBe("state-package-environment-exists");
   });
 
-  it.each(["refused", "answer lost"] as const)(
-    "warns that an environment set up again before Retry deletion may have lost its package (package delete %s)",
-    async (fault) => {
+  it.each([
+    ["unsent", "state-package-environment-exists"],
+    ["refused", "state-package-environment-exists"],
+    ["answer lost", "state-package-may-be-lost"]
+  ] as const)(
+    "keeps the package of an environment set up again before Retry deletion, and says what may have happened (package delete %s)",
+    async (fault, code) => {
       const { world, ports, deleteStatePackage } = packageWorld();
       world.packageFault = fault;
       const op = makeOp();
@@ -427,7 +442,7 @@ describe("runEnvironmentDeletion — GHCR state package", () => {
       expect(world.statePackage).toBe(true);
       expect(op.state).toBe("succeeded_with_warnings");
       expect(stage(op, STAGE_DELETE_STATE_PACKAGE)).toBe("warning");
-      expect(warningCode(op)).toBe("state-package-may-be-lost");
+      expect(warningCode(op)).toBe(code);
     }
   );
 

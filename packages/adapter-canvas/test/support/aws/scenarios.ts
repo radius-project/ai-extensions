@@ -587,8 +587,9 @@ export async function runDelete(
           scenario.clock.now += milliseconds;
         }
       }),
-    deleteStatePackage: async () => {
+    deleteStatePackage: async ({ onDeleteRequest }) => {
       await scenario.beforeStatePackageDelete?.();
+      await onDeleteRequest("sending");
       return outside.outside("DELETE state package", true, () => {
         if (!scenario.statePackage) return "not_found" as const;
         scenario.statePackage = false;
