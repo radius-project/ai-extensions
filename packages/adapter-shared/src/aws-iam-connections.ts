@@ -108,41 +108,159 @@ export interface MissingAwsIamConnection {
   uncountedLoop: boolean;
 }
 
-// The size of a resource loop, from the count Bicep compiles: a number,
-// `[length(range(<start>, <count>))]`, `[length(variables('<name>'))]` for an
-// array variable, or `[length(createArray(...))]` for an array literal. Null
-// for a size known only at deployment, such as a parameter's length.
-const RANGE_COUNT = /^\[length\(range\(\s*-?\d+\s*,\s*(\d+)\s*\)\)\]$/u;
-const VARIABLE_COUNT = /^\[length\(variables\('([^']+)'\)\)\]$/u;
-const ARRAY_COUNT = /^\[length\(createArray\((.*)\)\)\]$/u;
+// The size of a resource loop, from the `copy.count` Bicep compiles. Bicep
+// writes a fixed size as an ARM expression over literals and variables, such
+// as `[length(variables('names'))]`, `[length(createArray('a', 'b'))]`, or
+// `[length(range(0, length(variables('names'))))]`, and a variable built by a
+// `for` expression as an entry in `variables.copy`. The evaluator handles the
+// functions those forms use. Anything else, such as `parameters(...)`, is a
+// size known only at deployment, and the size is null.
+type Expression =
+  | { kind: "number"; value: number }
+  | { kind: "string"; value: string }
+  | { kind: "call"; name: string; args: Expression[] };
 
-function topLevelArguments(text: string): number {
-  if (text.trim() === "") return 0;
-  let depth = 0;
-  let quoted = false;
-  let count = 1;
-  for (const character of text) {
-    if (character === "'") quoted = !quoted;
-    else if (quoted) continue;
-    else if (character === "(" || character === "[") depth++;
-    else if (character === ")" || character === "]") depth--;
-    else if (character === "," && depth === 0) count++;
-  }
-  return count;
+const UNKNOWN = Symbol("unknown");
+const MAX_DEPTH = 32;
+
+// Parses one ARM expression body, or returns null for syntax it doesn't
+// support, such as property access or indexing.
+function parseExpression(text: string): Expression | null {
+  let position = 0;
+  const skipSpace = () => {
+    while (text[position] === " ") position++;
+  };
+  const parse = (): Expression | null => {
+    skipSpace();
+    const rest = text.slice(position);
+    const number = /^-?\d+/u.exec(rest);
+    if (number !== null) {
+      position += number[0].length;
+      return { kind: "number", value: Number(number[0]) };
+    }
+    if (rest.startsWith("'")) {
+      let value = "";
+      position++;
+      for (;;) {
+        if (position >= text.length) return null;
+        if (text[position] === "'") {
+          if (text[position + 1] !== "'") break;
+          position++;
+        }
+        value += text[position];
+        position++;
+      }
+      position++;
+      return { kind: "string", value };
+    }
+    const name = /^[A-Za-z][A-Za-z0-9]*/u.exec(rest);
+    if (name === null) return null;
+    position += name[0].length;
+    if (text[position] !== "(") return null;
+    position++;
+    const args: Expression[] = [];
+    skipSpace();
+    if (text[position] === ")") {
+      position++;
+      return { kind: "call", name: name[0].toLowerCase(), args };
+    }
+    for (;;) {
+      const argument = parse();
+      if (argument === null) return null;
+      args.push(argument);
+      skipSpace();
+      if (text[position] === ",") {
+        position++;
+        continue;
+      }
+      if (text[position] !== ")") return null;
+      position++;
+      return { kind: "call", name: name[0].toLowerCase(), args };
+    }
+  };
+  const expression = parse();
+  skipSpace();
+  return position === text.length ? expression : null;
 }
 
-function loopSize(count: unknown, variables: JsonObject): number | null {
-  if (typeof count === "number") return Number.isInteger(count) ? count : null;
-  if (typeof count !== "string") return null;
-  const range = RANGE_COUNT.exec(count);
-  if (range !== null) return Number(range[1]);
-  const variable = VARIABLE_COUNT.exec(count)?.[1];
-  if (variable !== undefined) {
-    const value = variables[variable];
-    return Array.isArray(value) ? value.length : null;
-  }
-  const array = ARRAY_COUNT.exec(count)?.[1];
-  return array === undefined ? null : topLevelArguments(array);
+function isNonNegativeInteger(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0;
+}
+
+// The script runs this file through Node's type stripping, which allows only
+// erasable TypeScript, so this is a closure rather than a class with
+// parameter properties.
+function loopSizer(variables: JsonObject): (count: unknown) => number | null {
+  // A template value: a literal, or an ARM expression in `[...]`.
+  const value = (raw: unknown, depth: number): unknown => {
+    if (depth > MAX_DEPTH) return UNKNOWN;
+    if (typeof raw !== "string") return raw;
+    if (!raw.startsWith("[") || raw.startsWith("[[") || !raw.endsWith("]"))
+      return raw;
+    const expression = parseExpression(raw.slice(1, -1));
+    return expression === null ? UNKNOWN : evaluate(expression, depth);
+  };
+
+  const variable = (name: unknown, depth: number): unknown => {
+    if (typeof name !== "string") return UNKNOWN;
+    const copies = variables.copy;
+    const copy =
+      Array.isArray(copies) ?
+        copies.find((entry) => isObject(entry) && entry.name === name)
+      : undefined;
+    if (isObject(copy)) {
+      // A `for` expression's elements don't matter here, only how many.
+      const count = value(copy.count, depth + 1);
+      return isNonNegativeInteger(count) ?
+          Array.from({ length: count }, () => UNKNOWN)
+        : UNKNOWN;
+    }
+    return Object.hasOwn(variables, name) ?
+        value(variables[name], depth + 1)
+      : UNKNOWN;
+  };
+
+  const evaluate = (expression: Expression, depth: number): unknown => {
+    if (expression.kind !== "call") return expression.value;
+    const args = expression.args.map((argument) => evaluate(argument, depth));
+    const [first, second] = args;
+    switch (expression.name) {
+      case "variables":
+        return variable(first, depth);
+      case "createarray":
+        return args;
+      case "range":
+        return (
+            Number.isInteger(first) &&
+              isNonNegativeInteger(second) &&
+              args.length === 2
+          ) ?
+            Array.from(
+              { length: second },
+              (_, index) => (first as number) + index
+            )
+          : UNKNOWN;
+      case "length":
+        return Array.isArray(first) ? first.length : UNKNOWN;
+      case "items":
+        return isObject(first) ? Object.entries(first) : UNKNOWN;
+      case "concat":
+        return args.every(Array.isArray) ? args.flat(1) : UNKNOWN;
+      case "take":
+      case "skip":
+        if (!Array.isArray(first) || !Number.isInteger(second)) return UNKNOWN;
+        return expression.name === "take" ?
+            first.slice(0, Math.max(0, second as number))
+          : first.slice(Math.max(0, second as number));
+      default:
+        return UNKNOWN;
+    }
+  };
+
+  return (count) => {
+    const size = value(count, 0);
+    return isNonNegativeInteger(size) ? size : null;
+  };
 }
 
 function finding(
@@ -199,10 +317,9 @@ export function missingAwsIamConnections(
     isObject(template) && isObject(template.resources) ?
       template.resources
     : {};
-  const variables =
-    isObject(template) && isObject(template.variables) ?
-      template.variables
-    : {};
+  const loopSize = loopSizer(
+    isObject(template) && isObject(template.variables) ? template.variables : {}
+  );
   const missing: MissingAwsIamConnection[] = [];
   for (const [container, resource] of Object.entries(resources)) {
     if (
@@ -225,7 +342,7 @@ export function missingAwsIamConnections(
       if (loop === null && isObject(targetResource.copy)) {
         // A dependency on a whole loop uses every instance, so each one needs
         // its own connection.
-        const size = loopSize(targetResource.copy.count, variables);
+        const size = loopSize(targetResource.copy.count);
         if (size === null) {
           missing.push(finding(container, target, "0", "uncounted"));
           continue;

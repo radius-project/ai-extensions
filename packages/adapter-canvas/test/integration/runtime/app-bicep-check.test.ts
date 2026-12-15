@@ -1164,7 +1164,7 @@ describe("AWS IAM connections", () => {
     assert.equal(kept.status, 1);
     assert.match(
       kept.stderr,
-      /web: depends on every instance of buckets, .* known only at deployment\. Bicep can't connect a container to every instance of such a loop, .* Abort the run, and report that Stage 1 must size buckets from a literal array, a range with fixed numbers, or a variable\./u
+      /web: depends on every instance of buckets, .* known only at deployment\. Bicep can't connect a container to every instance of such a loop, .* Abort the run, and report that Stage 1 must size buckets from a literal array, a range of fixed numbers, or a variable built only from those, not from a parameter\./u
     );
     assert.doesNotMatch(kept.stderr, /connection-lost/u);
 

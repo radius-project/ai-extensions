@@ -121,6 +121,7 @@ describe("missingAwsIamConnections", () => {
       plain("reads", "bucket"),
       instance("reads", "ranged", "1"),
       instance("connected", "fromParameter", "0", "uncounted"),
+      instance("connected", "fromRangeOfParameter", "0", "uncounted"),
       instance("connected", "fromVariable", "2", "counted")
     ]);
   });
@@ -202,6 +203,111 @@ describe("missingAwsIamConnections", () => {
     };
 
     expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual(missing);
+  });
+
+  describe("loop sizes", () => {
+    const variables = {
+      pair: ["a", "b"],
+      text: "ab",
+      keyed: { one: 1, two: 2 },
+      escaped: "[[not an expression]",
+      plain: "just text",
+      selfish: "[variables('selfish')]",
+      copy: [
+        { name: "built", count: "[length(range(0, 3))]" },
+        { name: "broken", count: "[parameters('n')]" },
+        "not an entry"
+      ]
+    };
+
+    function sized(count: unknown, connected: number) {
+      return {
+        variables,
+        resources: {
+          sized: {
+            type: "Radius.Storage/objectStorage@2025-08-01-preview",
+            copy: { name: "sized", count }
+          },
+          web: container(
+            ["sized"],
+            Object.fromEntries(
+              Array.from({ length: connected }, (_, index) => [
+                `sized${index}`,
+                {
+                  source: `[reference(format('sized[{0}]', ${index})).id]`
+                }
+              ])
+            )
+          )
+        }
+      };
+    }
+
+    it.each([
+      { count: "[length(variables('built'))]", size: 3 },
+      { count: "[length(range(-1, length(variables('pair'))))]", size: 2 },
+      { count: "[length(items(variables('keyed')))]", size: 2 },
+      {
+        count: "[length(concat(variables('pair'), createArray('c')))]",
+        size: 3
+      },
+      { count: "[length(take(variables('pair'), 1))]", size: 1 },
+      { count: "[length(take(variables('pair'), -1))]", size: 0 },
+      { count: "[length(skip(variables('pair'), 1))]", size: 1 },
+      { count: "[length(skip(variables('pair'), -1))]", size: 2 },
+      { count: "[ length( createArray( 'it''s, ok' , 'b' ) ) ]", size: 2 },
+      { count: "[length(createArray())]", size: 0 },
+      { count: "[length(createArray(parameters('a'), 'b'))]", size: 2 }
+    ])("sizes $count as $size", ({ count, size }) => {
+      expect(missingAwsIamConnections(sized(count, size), IAM_TYPES)).toEqual(
+        []
+      );
+      if (size > 0)
+        expect(
+          missingAwsIamConnections(sized(count, size - 1), IAM_TYPES)
+        ).toEqual([instance("web", "sized", String(size - 1), "counted")]);
+    });
+
+    it.each([
+      "[length(variables('broken'))]",
+      "[length(variables('missing'))]",
+      "[length(variables(1))]",
+      "[length(variables('text'))]",
+      "[length(variables('escaped'))]",
+      "[length(variables('plain'))]",
+      "[length(variables('selfish'))]",
+      "[length(range(0))]",
+      "[length(range(0, -1))]",
+      "[length(range('a', 2))]",
+      "[length(items(variables('pair')))]",
+      "[length(concat(variables('pair'), 'c'))]",
+      "[length(take('ab', 1))]",
+      "[length(skip(variables('pair'), 'x'))]",
+      "[length(union(variables('pair'), variables('pair')))]",
+      "[length(variables('pair').items)]",
+      "[length(variables('pair')[0])]",
+      "[length(createArray('a'",
+      "[length(createArray('unterminated))]",
+      "[length(createArray('a' 'b'))]",
+      "[length(createArray(,))]",
+      "[length(createArray('a')) extra]",
+      "[length]",
+      "[1.5]",
+      "[-1]",
+      "length(variables('pair'))",
+      -1
+    ])("treats %j as sized at deployment", (count) => {
+      expect(missingAwsIamConnections(sized(count, 2), IAM_TYPES)).toEqual([
+        instance("web", "sized", "0", "uncounted")
+      ]);
+    });
+
+    it("reads variables when the template has a copy list that isn't one", () => {
+      const template = sized("[length(variables('pair'))]", 2);
+      template.variables = { ...variables, copy: "none" } as never;
+
+      expect(missingAwsIamConnections(template, IAM_TYPES)).toEqual([]);
+    });
   });
 
   it("names a connection to an instance whose index is an expression after the loop", () => {

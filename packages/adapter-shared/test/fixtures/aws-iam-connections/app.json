@@ -6,7 +6,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "9483276699033019525"
+      "templateHash": "2520775827783925833"
     }
   },
   "parameters": {
@@ -22,11 +22,33 @@
     }
   },
   "variables": {
+    "copy": [
+      {
+        "name": "built",
+        "count": "[length(range(0, 2))]",
+        "input": "[format('b{0}', range(0, 2)[copyIndex('built')])]"
+      },
+      {
+        "name": "nested",
+        "count": "[length(variables('built'))]",
+        "input": "[variables('built')[copyIndex('nested')]]"
+      }
+    ],
     "fixed": [
       "a",
       "b",
       "c"
-    ]
+    ],
+    "pair": [
+      "a",
+      "b"
+    ],
+    "two": 2,
+    "keyed": {
+      "one": 1,
+      "two": 2
+    },
+    "joined": "[concat(take(variables('fixed'), 1), skip(variables('pair'), 1))]"
   },
   "imports": {
     "radius": {
@@ -131,6 +153,132 @@
         "app"
       ]
     },
+    "fromBuilt": {
+      "copy": {
+        "name": "fromBuilt",
+        "count": "[length(variables('built'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('frombuilt-{0}', uniqueString(string(variables('built')[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromNested": {
+      "copy": {
+        "name": "fromNested",
+        "count": "[length(variables('nested'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromnested-{0}', uniqueString(string(variables('nested')[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromRangeOfLength": {
+      "copy": {
+        "name": "fromRangeOfLength",
+        "count": "[length(range(0, length(variables('pair'))))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromrangeoflength-{0}', uniqueString(string(range(0, length(variables('pair')))[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromRangeOfVariable": {
+      "copy": {
+        "name": "fromRangeOfVariable",
+        "count": "[length(range(1, variables('two')))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromrangeofvariable-{0}', uniqueString(string(range(1, variables('two'))[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromItems": {
+      "copy": {
+        "name": "fromItems",
+        "count": "[length(items(variables('keyed')))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromitems-{0}', uniqueString(string(items(variables('keyed'))[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromJoined": {
+      "copy": {
+        "name": "fromJoined",
+        "count": "[length(variables('joined'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromjoined-{0}', uniqueString(string(variables('joined')[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromRangeOfParameter": {
+      "copy": {
+        "name": "fromRangeOfParameter",
+        "count": "[length(range(0, length(parameters('names'))))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromrangeofparameter-{0}', uniqueString(string(range(0, length(parameters('names')))[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
     "reads": {
       "import": "radius",
       "type": "Radius.Compute/containers@2025-08-01-preview",
@@ -202,6 +350,45 @@
             },
             "fromParameter0": {
               "source": "[reference(format('fromParameter[{0}]', 0)).id]"
+            },
+            "fromBuilt0": {
+              "source": "[reference(format('fromBuilt[{0}]', 0)).id]"
+            },
+            "fromBuilt1": {
+              "source": "[reference(format('fromBuilt[{0}]', 1)).id]"
+            },
+            "fromNested0": {
+              "source": "[reference(format('fromNested[{0}]', 0)).id]"
+            },
+            "fromNested1": {
+              "source": "[reference(format('fromNested[{0}]', 1)).id]"
+            },
+            "fromRangeOfLength0": {
+              "source": "[reference(format('fromRangeOfLength[{0}]', 0)).id]"
+            },
+            "fromRangeOfLength1": {
+              "source": "[reference(format('fromRangeOfLength[{0}]', 1)).id]"
+            },
+            "fromRangeOfVariable0": {
+              "source": "[reference(format('fromRangeOfVariable[{0}]', 0)).id]"
+            },
+            "fromRangeOfVariable1": {
+              "source": "[reference(format('fromRangeOfVariable[{0}]', 1)).id]"
+            },
+            "fromItems0": {
+              "source": "[reference(format('fromItems[{0}]', 0)).id]"
+            },
+            "fromItems1": {
+              "source": "[reference(format('fromItems[{0}]', 1)).id]"
+            },
+            "fromJoined0": {
+              "source": "[reference(format('fromJoined[{0}]', 0)).id]"
+            },
+            "fromJoined1": {
+              "source": "[reference(format('fromJoined[{0}]', 1)).id]"
+            },
+            "fromRangeOfParameter0": {
+              "source": "[reference(format('fromRangeOfParameter[{0}]', 0)).id]"
             }
           }
         }
@@ -209,8 +396,15 @@
       "dependsOn": [
         "app",
         "bucket",
+        "fromBuilt",
+        "fromItems",
+        "fromJoined",
         "fromLiteral",
+        "fromNested",
         "fromParameter",
+        "fromRangeOfLength",
+        "fromRangeOfParameter",
+        "fromRangeOfVariable",
         "fromVariable",
         "ranged"
       ]
