@@ -8,6 +8,7 @@ declare -a DECLARED_SECURE_APP_PARAMS=()
 DECLARED_APP_PARAMS_LOADED=false
 declare -a GENERATED_APP_PARAMS=()
 declare -a SECRET_APP_PARAMS=()
+declare -a DEPLOY_JSON_APP_PARAMS=()
 
 # Parameters rad deploy supplies itself, by exact name, as the extension's
 # WORKFLOW_MANAGED_PARAMS does. A RADIUS_PARAM_* secret never replaces them.
@@ -172,6 +173,48 @@ deploy_params_supply() {
         jq -e --arg k "$1" \
             'keys | map(ascii_downcase) | index($k | ascii_downcase) != null' \
             >/dev/null 2>&1
+}
+
+app_declares_parameter_ignoring_case() {
+    local expected parameter
+
+    expected="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    for parameter in "${DECLARED_APP_PARAMS[@]-}"; do
+        [[ "$(printf '%s' "${parameter}" | tr '[:upper:]' '[:lower:]')" == "${expected}" ]] &&
+            return 0
+    done
+    return 1
+}
+
+# Appends each RADIUS_DEPLOY_PARAMS (DEPLOY_PARAMS_JSON) key that the template
+# declares, ignoring case as ARM does. rad deploy rejects a parameter the
+# template doesn't declare, such as one an earlier model used and this one
+# dropped, so that key is skipped with a notice. Call after
+# load_declared_app_params.
+append_deploy_params_json_params() {
+    local name value
+    local -a skipped=()
+
+    DEPLOY_JSON_APP_PARAMS=()
+    [[ -n "${DEPLOY_PARAMS_JSON:-}" ]] || return 0
+    while IFS= read -r name; do
+        [[ -n "${name}" ]] || continue
+        if ! app_declares_parameter_ignoring_case "${name}"; then
+            skipped+=("${name}")
+            continue
+        fi
+        value="$(printf '%s' "${DEPLOY_PARAMS_JSON}" |
+            jq -r --arg k "${name}" '.[$k]' 2>/dev/null)"
+        DEPLOY_JSON_APP_PARAMS+=(--parameters "${name}=${value}")
+    done < <(printf '%s' "${DEPLOY_PARAMS_JSON}" | jq -r 'keys_unsorted[]' 2>/dev/null)
+    if ((${#skipped[@]} > 0)); then
+        # Escape workflow-command metacharacters, as for the missing-file error.
+        name="${skipped[*]}"
+        name=${name//'%'/'%25'}
+        name=${name//$'\r'/'%0D'}
+        name=${name//$'\n'/'%0A'}
+        echo "::notice::RADIUS_DEPLOY_PARAMS has ${name}, which the application template doesn't declare, so they aren't passed to rad deploy."
+    fi
 }
 
 # Appends each RADIUS_PARAM_<NAME> secret (in PARAM_SECRETS_JSON) whose name
