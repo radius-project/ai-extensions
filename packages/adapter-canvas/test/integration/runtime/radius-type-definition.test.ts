@@ -1581,7 +1581,9 @@ describe("network and cache behavior", () => {
           template
         }
       });
-      expect(calls.some((url) => url.includes("ghcr.io"))).toBe(false);
+      expect(calls.some((url) => new URL(url).hostname === "ghcr.io")).toBe(
+        false
+      );
     }
   );
 
