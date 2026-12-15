@@ -8,7 +8,8 @@
 //   1. Delete the Radius environment on the cluster (via a dispatched workflow).
 //   2. Remove the per-environment Azure federated credential(s).
 //   3. Delete the GitHub environment.
-//   4. Delete the per-environment GHCR state package.
+//   4. Delete the per-environment GHCR state package, unless a GitHub
+//      environment of the same name exists again and so uses it.
 //   5. Note the app registration: Radius never touches the Entra app
 //      registration during an environment deletion. An app registration can be
 //      shared by other environments or callers, so deleting it — or even probing
@@ -116,10 +117,23 @@ export interface EnvironmentDeletionPorts {
     repo: string;
     environment: string;
   }): Promise<GitHubEnvDeletionOutcome>;
+  // Calls `onDeleteRequest` with "sending" just before the DELETE request
+  // goes out, and with "refused" when GitHub rejects it for access.
   deleteStatePackage(input: {
     repo: string;
     environment: string;
+    onDeleteRequest(state: "sending" | "refused"): Promise<void>;
   }): Promise<StatePackageDeletionOutcome>;
+  // Whether the repository has a GitHub environment with this name now, read
+  // again over a few seconds so a list that lags this deletion's own delete
+  // doesn't count. The state package is named by repository and environment,
+  // and setup creates the GitHub environment before it adopts the package, so
+  // one that exists after this deletion deleted its own belongs to a newer
+  // environment that uses the package. Throws when GitHub can't be read.
+  readGitHubEnvironmentExists(input: {
+    repo: string;
+    environment: string;
+  }): Promise<boolean>;
   reportStatePackageDeletionFailure(input: {
     repo: string;
     environment: string;
@@ -299,6 +313,12 @@ function stageState(op: DeletionOperation, stageId: string): string | null {
 function stagePending(op: DeletionOperation, stageId: string): boolean {
   const state = stageState(op, stageId);
   return state === "pending" || state === "running";
+}
+
+// Whether an earlier attempt may have sent the state package delete.
+function statePackageDeleteSent(op: DeletionOperation): boolean {
+  const context = op.context as { statePackageDeleteSent?: unknown } | null;
+  return context?.statePackageDeleteSent === true;
 }
 
 // The trust subjects the deletion recorded, empty when it recorded none, or
@@ -1018,15 +1038,126 @@ async function runDeletionPass(
   if (stagePending(op, STAGE_DELETE_STATE_PACKAGE)) {
     const statePackage = stateRegistryForEnvironment(repo, environment);
     enterStage(op, STAGE_DELETE_STATE_PACKAGE);
-    addStep(op, {
-      stage: STAGE_DELETE_STATE_PACKAGE,
-      kind: "mutation",
-      label: "Deleting the environment's GHCR state package",
-      state: "running"
-    });
-    await ports.persist();
+    // The package is named by repository and environment, and a setup of the
+    // same name adopts it. This deletion already deleted its GitHub
+    // environment, so one with that name now is a newer environment's, and so
+    // is the package. Without proof that there is none, keep the package.
+    let adopted: boolean;
     try {
-      const outcome = await ports.deleteStatePackage({ repo, environment });
+      adopted = await ports.readGitHubEnvironmentExists({ repo, environment });
+    } catch (error) {
+      addStep(op, {
+        stage: STAGE_DELETE_STATE_PACKAGE,
+        kind: "observation",
+        label:
+          "Could not check for a new environment with this name. Cleanup stopped.",
+        state: "failed"
+      });
+      setStageState(op, STAGE_DELETE_STATE_PACKAGE, "failed");
+      finish(op, "failed_partial", {
+        failure: {
+          code: "state-package-owner-unconfirmed",
+          stage: STAGE_DELETE_STATE_PACKAGE,
+          stepSeq: null,
+          message: `Could not read the GitHub environments of ${repo} (${ports.errorMessage(error)}), so Radius couldn't confirm that no environment set up since uses "${statePackage}". Radius didn't delete it. Retry deletion.`,
+          classification: "user-fixable",
+          evidence: null
+        }
+      });
+      await ports.persist();
+      return;
+    }
+    if (adopted && statePackageDeleteSent(op)) {
+      // An earlier attempt may have deleted the package after that
+      // environment's setup adopted it, so it can't be called kept.
+      addStep(op, {
+        stage: STAGE_DELETE_STATE_PACKAGE,
+        kind: "warning",
+        label:
+          "An environment with this name exists again, and an earlier attempt may have deleted its GHCR state package",
+        warning: {
+          code: "state-package-may-be-lost",
+          message: `GitHub environment "${environment}" exists in ${repo} again, and an earlier attempt of this deletion may have deleted "${statePackage}" after that environment started using it. Radius didn't delete it now. If deploys to that environment fail, set it up again to create a new state package.`,
+          impact:
+            "Deploys to that environment can fail until it is set up again."
+        }
+      });
+      setStageState(op, STAGE_DELETE_STATE_PACKAGE, "warning");
+      await ports.persist();
+    } else if (adopted) {
+      addStep(op, {
+        stage: STAGE_DELETE_STATE_PACKAGE,
+        kind: "warning",
+        label:
+          "Kept the GHCR state package, because an environment with this name exists again",
+        warning: {
+          code: "state-package-environment-exists",
+          message: `GitHub environment "${environment}" exists in ${repo} again, so "${statePackage}" may hold its Radius state. Radius didn't delete the package. Deleting that environment deletes it.`,
+          impact:
+            "The state package stays until the environment that uses it is deleted."
+        }
+      });
+      setStageState(op, STAGE_DELETE_STATE_PACKAGE, "warning");
+      await ports.persist();
+    } else {
+      addStep(op, {
+        stage: STAGE_DELETE_STATE_PACKAGE,
+        kind: "mutation",
+        label: "Deleting the environment's GHCR state package",
+        state: "running"
+      });
+      await ports.persist();
+      let outcome: StatePackageDeletionOutcome;
+      try {
+        outcome = await ports.deleteStatePackage({
+          repo,
+          environment,
+          // Saved before the request goes out, so a later run that finds the
+          // environment set up again knows this one may have removed its
+          // package. A request GitHub refused for access deleted nothing.
+          onDeleteRequest: async (state) => {
+            setContext(op, { statePackageDeleteSent: state === "sending" });
+            await ports.persist();
+          }
+        });
+      } catch (error) {
+        const message = ports.errorMessage(error);
+        const failureMessage =
+          `${message} Resolve the reported package access, visibility, or repository-link issue, then retry deletion. ` +
+          `Only delete "${statePackage}" manually after GitHub shows that it is private or internal and linked to "${repo}".`;
+        addStep(op, {
+          stage: STAGE_DELETE_STATE_PACKAGE,
+          kind: "observation",
+          label: "Could not delete the GHCR state package — cleanup stopped",
+          state: "failed"
+        });
+        setStageState(op, STAGE_DELETE_STATE_PACKAGE, "failed");
+        finish(op, "failed_partial", {
+          failure: {
+            code: "state-package-delete-failed",
+            stage: STAGE_DELETE_STATE_PACKAGE,
+            stepSeq: null,
+            message: failureMessage,
+            classification: "user-fixable",
+            evidence: null
+          }
+        });
+        await ports.persist();
+        try {
+          await ports.reportStatePackageDeletionFailure({
+            repo,
+            environment,
+            message: failureMessage
+          });
+        } catch (reportError) {
+          ports.log?.(
+            `[radius delete-environment] Could not report the GHCR package deletion failure to Copilot chat: ${ports.errorMessage(
+              reportError
+            )}`
+          );
+        }
+        return;
+      }
       addStep(op, {
         stage: STAGE_DELETE_STATE_PACKAGE,
         kind: outcome === "deleted" ? "mutation" : "observation",
@@ -1036,45 +1167,23 @@ async function runDeletionPass(
           : "No GHCR state package to delete",
         state: "succeeded"
       });
-      setStageState(op, STAGE_DELETE_STATE_PACKAGE, "succeeded");
-      await ports.persist();
-    } catch (error) {
-      const message = ports.errorMessage(error);
-      const failureMessage =
-        `${message} Resolve the reported package access, visibility, or repository-link issue, then retry deletion. ` +
-        `Only delete "${statePackage}" manually after GitHub shows that it is private or internal and linked to "${repo}".`;
-      addStep(op, {
-        stage: STAGE_DELETE_STATE_PACKAGE,
-        kind: "observation",
-        label: "Could not delete the GHCR state package — cleanup stopped",
-        state: "failed"
-      });
-      setStageState(op, STAGE_DELETE_STATE_PACKAGE, "failed");
-      finish(op, "failed_partial", {
-        failure: {
-          code: "state-package-delete-failed",
-          stage: STAGE_DELETE_STATE_PACKAGE,
-          stepSeq: null,
-          message: failureMessage,
-          classification: "user-fixable",
-          evidence: null
-        }
-      });
-      await ports.persist();
-      try {
-        await ports.reportStatePackageDeletionFailure({
+      // The stage is saved only after this check, so a restart during it runs
+      // the stage again, and that run warns from the saved delete.
+      const warned =
+        outcome === "deleted" &&
+        (await warnIfEnvironmentCreated(
+          op,
+          ports,
           repo,
           environment,
-          message: failureMessage
-        });
-      } catch (reportError) {
-        ports.log?.(
-          `[radius delete-environment] Could not report the GHCR package deletion failure to Copilot chat: ${ports.errorMessage(
-            reportError
-          )}`
-        );
-      }
-      return;
+          statePackage
+        ));
+      setStageState(
+        op,
+        STAGE_DELETE_STATE_PACKAGE,
+        warned ? "warning" : "succeeded"
+      );
+      await ports.persist();
     }
   }
 
@@ -1124,6 +1233,46 @@ async function runDeletionPass(
     hasWarnings(op) ? "succeeded_with_warnings" : "succeeded"
   );
   await ports.persist();
+}
+
+// Setup creates its GitHub environment before it adopts the state package, so
+// a setup of the same name that started after the check before the delete
+// shows here. The package is already gone, so all Radius can do is say so.
+async function warnIfEnvironmentCreated(
+  op: DeletionOperation,
+  ports: EnvironmentDeletionPorts,
+  repo: string,
+  environment: string,
+  statePackage: string
+): Promise<boolean> {
+  let detail: string | null = null;
+  try {
+    if (!(await ports.readGitHubEnvironmentExists({ repo, environment }))) {
+      return false;
+    }
+  } catch (error) {
+    detail = ports.errorMessage(error);
+  }
+  addStep(op, {
+    stage: STAGE_DELETE_STATE_PACKAGE,
+    kind: "warning",
+    label:
+      detail === null ?
+        "An environment with this name was created while Radius deleted its state package"
+      : "Could not check for an environment created while Radius deleted the state package",
+    warning: {
+      code:
+        detail === null ?
+          "state-package-environment-created"
+        : "state-package-environment-unchecked",
+      message:
+        detail === null ?
+          `GitHub environment "${environment}" was created in ${repo} while Radius deleted "${statePackage}". If that environment was set up, set it up again to create a new state package.`
+        : `Radius deleted "${statePackage}", then couldn't read the GitHub environments of ${repo} (${detail}). If an environment named "${environment}" was set up during this deletion, set it up again to create a new state package.`,
+      impact: "Deploys to that environment can fail until it is set up again."
+    }
+  });
+  return true;
 }
 
 // Record what the role cleanup removed, kept, and could not confirm, and close

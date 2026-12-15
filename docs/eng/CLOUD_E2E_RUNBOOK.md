@@ -296,14 +296,15 @@ A local run uses your own Azure subscription and your own copy of the fixture re
    export RADIUS_CLOUD_E2E_FIXTURE_REPOSITORY=<you>/ai-extensions-fixture
    export RADIUS_CLOUD_E2E_FIXTURE_BASELINE_SHA=<FIXTURE_BASELINE_SHA>
    export RADIUS_CLOUD_E2E_FIXTURE_AWS_BASELINE_SHA=<FIXTURE_AWS_BASELINE_SHA>
+   export RADIUS_CLOUD_E2E_FIXTURE_AWS_RECIPES_BASELINE_SHA=<FIXTURE_AWS_RECIPES_BASELINE_SHA>
    export RADIUS_CLOUD_E2E_FIXTURE_AWS_FAILED_DEPLOY_SHA=<FIXTURE_AWS_FAILED_DEPLOY_SHA>
    export RADIUS_CLOUD_E2E_FIXTURE_AWS_FIXED_DEPLOY_SHA=<FIXTURE_AWS_FIXED_DEPLOY_SHA>
    pnpm test:cloud
    ```
 
-   Copy the four SHAs from [`fixture-repository.ts`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts), or use your own commits if your copy has different ones.
+   Copy the five SHAs from [`fixture-repository.ts`](../../packages/adapter-canvas/test/e2e-cloud/support/fixture-repository.ts), or use your own commits if your copy has different ones.
 
-4. To run the AWS journey instead, set up your own account as in [AWS one-time setup](#aws-one-time-setup), and sign in to the test role through an AWS CLI profile, so the run proves the role's policy is enough. Then select AWS with `RADIUS_CLOUD_E2E_CLOUD` and name the role and clusters with the same variables CI reads, keeping the three fixture variables from step 3:
+4. To run the AWS journey instead, set up your own account as in [AWS one-time setup](#aws-one-time-setup), and sign in to the test role through an AWS CLI profile, so the run proves the role's policy is enough. Then select AWS with `RADIUS_CLOUD_E2E_CLOUD` and name the role and clusters with the same variables CI reads, keeping the six fixture variables from step 3:
 
    ```bash
    export AWS_PROFILE=<a profile that assumes the test role>
@@ -320,7 +321,7 @@ A local run uses your own Azure subscription and your own copy of the fixture re
 
 The run stops before it changes anything when:
 
-- Only some of the three `RADIUS_CLOUD_E2E_FIXTURE_*` variables are set. Set all three or none.
+- Only some of the six `RADIUS_CLOUD_E2E_FIXTURE_*` variables are set. Set all six or none.
 - Any of them is set while `CI` is set. They are for local runs only.
 
 The run signs in with your `gh` session only when `CI` isn't set and your copy's owner isn't `radius-project`. Otherwise it needs the fixture's GitHub App, which only CI has. No personal access token is used anywhere.

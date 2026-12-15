@@ -44,6 +44,7 @@ const deletionPorts: EnvironmentDeletionCoordinatorPorts = {
   runAz: unexpectedDeletion,
   readAzureIdentity: unexpectedDeletion,
   deleteGitHubEnvironment: unexpectedDeletion,
+  readGitHubEnvironmentExists: unexpectedDeletion,
   deleteStatePackage: unexpectedDeletion,
   recordRadiusEnvironmentDeleted: unexpectedDeletion,
   readRadiusEnvironmentDeleted: unexpectedDeletion,

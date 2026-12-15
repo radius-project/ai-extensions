@@ -4488,31 +4488,21 @@ const DELETE_RETRY_TERMINAL_STATES = Object.freeze([
   "succeeded_with_warnings"
 ]);
 
-function isSettledGuardedCredentialWarning(
-  op: {
-    request?: { azureDeleteDispatch?: { state: string } };
-    stages?: readonly { id: string; state: string }[];
-  },
-  stage: { id: string; state: string }
-): boolean {
-  return (
-    stage.id === STAGE_DELETE_CREDENTIAL &&
-    stage.state === "warning" &&
-    op.request?.azureDeleteDispatch?.state === "received" &&
-    op.stages?.some(
-      (entry) =>
-        entry.id === STAGE_DELETE_GITHUB_ENV &&
-        (entry.state === "succeeded" || entry.state === "warning")
-    ) === true
-  );
+// A delete stage ends in `warning` only after its own change converged: it
+// kept something on purpose, such as a shared credential or a state package a
+// newer environment uses, or only a local record could not be cleared. Running
+// it again acts on whatever the names reach now, which can be an environment
+// set up again since, so a retry never reopens it.
+function deleteStageSettled(stage: { state: string }): boolean {
+  return stage.state === "succeeded" || stage.state === "warning";
 }
 
 /**
  * Whether a terminal delete operation has unfinished teardown work to repeat.
  *
- * A successful stage is immutable evidence that its idempotent deletion already
- * converged, so retry starts at the first failed, warning, or skipped stage and
- * never reopens a fully successful deletion.
+ * A successful or warning stage is immutable evidence that its deletion
+ * already converged, so retry starts at the first other stage and never
+ * reopens a converged deletion.
  */
 export function canRetryDeletion(op: any): any {
   if (!op) return { ok: false, code: "unknown-operation" };
@@ -4523,9 +4513,7 @@ export function canRetryDeletion(op: any): any {
   if (!DELETE_RETRY_TERMINAL_STATES.includes(op.state))
     return { ok: false, code: "deletion-retry-not-retryable" };
   const stage = op.stages?.find(
-    (entry: { id: string; state: string }) =>
-      ["failed", "warning", "skipped"].includes(entry.state) &&
-      !isSettledGuardedCredentialWarning(op, entry)
+    (entry: { id: string; state: string }) => !deleteStageSettled(entry)
   );
   if (stage) {
     return {
@@ -4560,11 +4548,7 @@ export function applyDeletionRetry(op: any): any {
   const resetStages = new Set<string>();
   let resumeFrom = "";
   for (const stage of op.stages) {
-    if (
-      stage.state === "succeeded" ||
-      isSettledGuardedCredentialWarning(op, stage)
-    )
-      continue;
+    if (deleteStageSettled(stage)) continue;
     if (!resumeFrom) resumeFrom = stage.id;
     stage.state = "pending";
     resetStages.add(stage.id);

@@ -21,9 +21,6 @@ const HOST_PORT_CONNECTIONS = [
 ] as const;
 const MONGO = { connection: "mongo", type: "Radius.Data/mongoDatabases" };
 const SEARCH = { connection: "search", type: "Radius.AI/search" };
-// An OpenSearch Service endpoint names its region:
-// `<search|vpc>-<domain>-<id>.<region>.es.amazonaws.com`.
-const SEARCH_HOST_REGION = /\.([a-z]{2}(?:-[a-z]+)+-\d)\.es\.amazonaws\.com$/;
 
 export interface ConnectionTargets {
   // PostgreSQL, SQL Server, Redis, RabbitMQ, MongoDB, and Search, in that
@@ -117,11 +114,6 @@ export function readConnectionTargets(
   }));
   const mongo = url(MONGO.connection, "ENDPOINT", "mongodb");
   const search = url(SEARCH.connection, "ENDPOINT", "https");
-  const searchRegion = SEARCH_HOST_REGION.exec(search.hostname)?.[1];
-  if (!searchRegion)
-    throw new Error(
-      `Container ${container}'s CONNECTION_SEARCH_ENDPOINT host ${search.hostname} is not an OpenSearch Service endpoint (<name>.<region>.es.amazonaws.com).`
-    );
   const storage = url("storage", "ENDPOINT", "https");
   const models = url("models", "ENDPOINT", "https");
   return {
@@ -148,7 +140,7 @@ export function readConnectionTargets(
     search: {
       host: search.hostname,
       endpoint: search.origin,
-      region: searchRegion
+      region: value(SEARCH.connection, "REGION")
     },
     models: {
       model: value("models", "MODEL"),
