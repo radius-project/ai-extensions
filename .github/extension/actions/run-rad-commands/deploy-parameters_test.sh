@@ -333,7 +333,71 @@ grep -q "the secure parameters dbPassword would deploy without their stored valu
 PARAM_SECRETS_COLLECTED=true
 DEPLOY_PARAMS_JSON=""
 
+run_deploy_params_json_case() {
+    local parameters="$1"
+
+    reset_discovery
+    write_template "${parameters}"
+    load_declared_app_params "${APP_FILE}"
+    append_deploy_params_json_params >"${TEST_ROOT}/json-params.out"
+    if ((${#DEPLOY_JSON_APP_PARAMS[@]} > 0)); then
+        DEPLOY_ARGS+=("${DEPLOY_JSON_APP_PARAMS[@]}")
+    fi
+}
+
+# A model that no longer declares a parameter an earlier model stored, such as
+# a generated CA bundle, deploys with every other stored value unchanged. This
+# is the same on Azure and AWS, which share this action. rad deploy rejects an
+# undeclared parameter.
+DEPLOY_PARAMS_JSON='{"postgresPassword":"p=g w\"x","documentDbCaBundle":"random","registryUsername":"octocat"}'
+run_deploy_params_json_case \
+    '{"postgresPassword":{"type":"securestring"},"registryUsername":{"type":"string"}}'
+assert_param_present 'postgresPassword=p=g w"x'
+assert_param_present "registryUsername=octocat"
+assert_param_absent "documentDbCaBundle=random"
+[[ "${#DEPLOY_ARGS[@]}" == "4" ]] ||
+    fail "expected only the declared parameters, got ${DEPLOY_ARGS[*]}"
+grep -q "RADIUS_DEPLOY_PARAMS has documentDbCaBundle, which the application template doesn't declare" \
+    "${TEST_ROOT}/json-params.out" ||
+    fail "expected a notice that names the skipped key"
+grep -q "random" "${TEST_ROOT}/json-params.out" &&
+    fail "the notice must not print a stored value"
+
+# A key can't add a workflow command of its own.
+DEPLOY_PARAMS_JSON='{"bad\n::error::forged":"x","pct%":"y"}'
+run_deploy_params_json_case '{}'
+[[ "$(wc -l <"${TEST_ROOT}/json-params.out")" -eq 1 ]] ||
+    fail "expected the notice on one line"
+grep -q 'has bad ::error::forged pct%25,' "${TEST_ROOT}/json-params.out" ||
+    fail "expected escaped key names in the notice"
+
+# Names match without case, as ARM does, and keep the stored spelling.
+DEPLOY_PARAMS_JSON='{"MONGODBPASSWORD":"m0ngo"}'
+run_deploy_params_json_case '{"mongoDbPassword":{"type":"securestring"}}'
+assert_param_present "MONGODBPASSWORD=m0ngo"
+[[ ! -s "${TEST_ROOT}/json-params.out" ]] ||
+    fail "expected no notice when every key is declared"
+
+# Nothing stored: nothing passed.
+DEPLOY_PARAMS_JSON=""
+run_deploy_params_json_case '{"mongoDbPassword":{"type":"securestring"}}'
+[[ "${#DEPLOY_ARGS[@]}" == "0" ]] ||
+    fail "expected no parameters without RADIUS_DEPLOY_PARAMS"
+
+# The same model with the dropped key stored in the other format,
+# RADIUS_PARAM_*: only the declared secure parameter is passed.
+PARAM_SECRETS_JSON='{"RADIUS_PARAM_POSTGRESPASSWORD":"keep","RADIUS_PARAM_DOCUMENTDBCABUNDLE":"random"}'
+run_secret_params_case '{"postgresPassword":{"type":"securestring"}}'
+assert_param_present "postgresPassword=keep"
+[[ "${#DEPLOY_ARGS[@]}" == "2" ]] ||
+    fail "expected only postgresPassword from the parameter secrets, got ${DEPLOY_ARGS[*]}"
+PARAM_SECRETS_JSON=""
+
 action_file="${SCRIPT_DIR}/action.yml"
+[[ "$(grep -c 'append_deploy_params_json_params' "${action_file}")" == "2" ]] ||
+    fail "expected both deploy paths to pass only declared RADIUS_DEPLOY_PARAMS keys"
+grep -q '_pval=' "${action_file}" &&
+    fail "expected no deploy path to pass every RADIUS_DEPLOY_PARAMS key"
 [[ "$(grep -c 'append_param_secret_params' "${action_file}")" == "2" ]] ||
     fail "expected both deploy paths to pass parameter secrets"
 [[ "$(grep -c 'append_generated_app_params' "${action_file}")" == "2" ]] ||

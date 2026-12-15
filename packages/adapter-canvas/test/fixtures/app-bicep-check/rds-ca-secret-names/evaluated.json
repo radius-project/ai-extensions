@@ -1,0 +1,295 @@
+{
+  "bicep": "0.46.1 (545b338e2c), bicep console",
+  "contribFunction": "func rdsCaSecretName(resourceName string, engine ('mysql' | 'postgresql' | 'sqlserver' | 'mongodb')) string => '${length(resourceName) <= 43 && resourceName == toLower(resourceName) ? resourceName : '${toLower(take(resourceName, 29))}-${uniqueString(resourceName)}'}-${engine}-rds-ca'",
+  "wiringExpression": "'${length(db.name) <= 43 && db.name == toLower(db.name) ? db.name : '${toLower(take(db.name, 29))}-${uniqueString(db.name)}'}-<engine>-rds-ca'",
+  "names": [
+    {
+      "name": "db",
+      "engine": "mysql",
+      "contrib": "db-mysql-rds-ca",
+      "wiring": "db-mysql-rds-ca"
+    },
+    {
+      "name": "db",
+      "engine": "postgresql",
+      "contrib": "db-postgresql-rds-ca",
+      "wiring": "db-postgresql-rds-ca"
+    },
+    {
+      "name": "db",
+      "engine": "sqlserver",
+      "contrib": "db-sqlserver-rds-ca",
+      "wiring": "db-sqlserver-rds-ca"
+    },
+    {
+      "name": "db",
+      "engine": "mongodb",
+      "contrib": "db-mongodb-rds-ca",
+      "wiring": "db-mongodb-rds-ca"
+    },
+    {
+      "name": "orders-db",
+      "engine": "mysql",
+      "contrib": "orders-db-mysql-rds-ca",
+      "wiring": "orders-db-mysql-rds-ca"
+    },
+    {
+      "name": "orders-db",
+      "engine": "postgresql",
+      "contrib": "orders-db-postgresql-rds-ca",
+      "wiring": "orders-db-postgresql-rds-ca"
+    },
+    {
+      "name": "orders-db",
+      "engine": "sqlserver",
+      "contrib": "orders-db-sqlserver-rds-ca",
+      "wiring": "orders-db-sqlserver-rds-ca"
+    },
+    {
+      "name": "orders-db",
+      "engine": "mongodb",
+      "contrib": "orders-db-mongodb-rds-ca",
+      "wiring": "orders-db-mongodb-rds-ca"
+    },
+    {
+      "name": "Orders",
+      "engine": "mysql",
+      "contrib": "orders-dfj3e4nbaslju-mysql-rds-ca",
+      "wiring": "orders-dfj3e4nbaslju-mysql-rds-ca"
+    },
+    {
+      "name": "Orders",
+      "engine": "postgresql",
+      "contrib": "orders-dfj3e4nbaslju-postgresql-rds-ca",
+      "wiring": "orders-dfj3e4nbaslju-postgresql-rds-ca"
+    },
+    {
+      "name": "Orders",
+      "engine": "sqlserver",
+      "contrib": "orders-dfj3e4nbaslju-sqlserver-rds-ca",
+      "wiring": "orders-dfj3e4nbaslju-sqlserver-rds-ca"
+    },
+    {
+      "name": "Orders",
+      "engine": "mongodb",
+      "contrib": "orders-dfj3e4nbaslju-mongodb-rds-ca",
+      "wiring": "orders-dfj3e4nbaslju-mongodb-rds-ca"
+    },
+    {
+      "name": "MixedCase-DB",
+      "engine": "mysql",
+      "contrib": "mixedcase-db-ucsbygj52lgta-mysql-rds-ca",
+      "wiring": "mixedcase-db-ucsbygj52lgta-mysql-rds-ca"
+    },
+    {
+      "name": "MixedCase-DB",
+      "engine": "postgresql",
+      "contrib": "mixedcase-db-ucsbygj52lgta-postgresql-rds-ca",
+      "wiring": "mixedcase-db-ucsbygj52lgta-postgresql-rds-ca"
+    },
+    {
+      "name": "MixedCase-DB",
+      "engine": "sqlserver",
+      "contrib": "mixedcase-db-ucsbygj52lgta-sqlserver-rds-ca",
+      "wiring": "mixedcase-db-ucsbygj52lgta-sqlserver-rds-ca"
+    },
+    {
+      "name": "MixedCase-DB",
+      "engine": "mongodb",
+      "contrib": "mixedcase-db-ucsbygj52lgta-mongodb-rds-ca",
+      "wiring": "mixedcase-db-ucsbygj52lgta-mongodb-rds-ca"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "mysql",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-mysql-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-mysql-rds-ca"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "postgresql",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-postgresql-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-postgresql-rds-ca"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "sqlserver",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sqlserver-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sqlserver-rds-ca"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "mongodb",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-mongodb-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-mongodb-rds-ca"
+    },
+    {
+      "name": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "engine": "mysql",
+      "contrib": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-mysql-rds-ca",
+      "wiring": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-mysql-rds-ca"
+    },
+    {
+      "name": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "engine": "postgresql",
+      "contrib": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-postgresql-rds-ca",
+      "wiring": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-postgresql-rds-ca"
+    },
+    {
+      "name": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "engine": "sqlserver",
+      "contrib": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-sqlserver-rds-ca",
+      "wiring": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-sqlserver-rds-ca"
+    },
+    {
+      "name": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "engine": "mongodb",
+      "contrib": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-mongodb-rds-ca",
+      "wiring": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-mongodb-rds-ca"
+    },
+    {
+      "name": "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "mysql",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-mysql-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-mysql-rds-ca"
+    },
+    {
+      "name": "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "postgresql",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-postgresql-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-postgresql-rds-ca"
+    },
+    {
+      "name": "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "sqlserver",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-sqlserver-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-sqlserver-rds-ca"
+    },
+    {
+      "name": "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "engine": "mongodb",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-mongodb-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-mongodb-rds-ca"
+    },
+    {
+      "name": "customer-orders-database-primary-replica-west-2",
+      "engine": "mysql",
+      "contrib": "customer-orders-database-prim-4tk3ibrbdtnna-mysql-rds-ca",
+      "wiring": "customer-orders-database-prim-4tk3ibrbdtnna-mysql-rds-ca"
+    },
+    {
+      "name": "customer-orders-database-primary-replica-west-2",
+      "engine": "postgresql",
+      "contrib": "customer-orders-database-prim-4tk3ibrbdtnna-postgresql-rds-ca",
+      "wiring": "customer-orders-database-prim-4tk3ibrbdtnna-postgresql-rds-ca"
+    },
+    {
+      "name": "customer-orders-database-primary-replica-west-2",
+      "engine": "sqlserver",
+      "contrib": "customer-orders-database-prim-4tk3ibrbdtnna-sqlserver-rds-ca",
+      "wiring": "customer-orders-database-prim-4tk3ibrbdtnna-sqlserver-rds-ca"
+    },
+    {
+      "name": "customer-orders-database-primary-replica-west-2",
+      "engine": "mongodb",
+      "contrib": "customer-orders-database-prim-4tk3ibrbdtnna-mongodb-rds-ca",
+      "wiring": "customer-orders-database-prim-4tk3ibrbdtnna-mongodb-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxY",
+      "engine": "mysql",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-mysql-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-mysql-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxY",
+      "engine": "postgresql",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-postgresql-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-postgresql-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxY",
+      "engine": "sqlserver",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-sqlserver-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-sqlserver-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxY",
+      "engine": "mongodb",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-mongodb-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-mongodb-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-tail-that-runs-past-the-limit",
+      "engine": "mysql",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-mysql-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-mysql-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-tail-that-runs-past-the-limit",
+      "engine": "postgresql",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-postgresql-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-postgresql-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-tail-that-runs-past-the-limit",
+      "engine": "sqlserver",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-sqlserver-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-sqlserver-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-tail-that-runs-past-the-limit",
+      "engine": "mongodb",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-mongodb-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-mongodb-rds-ca"
+    },
+    {
+      "name": "mongo_1",
+      "engine": "mysql",
+      "contrib": "mongo_1-mysql-rds-ca",
+      "wiring": "mongo_1-mysql-rds-ca"
+    },
+    {
+      "name": "mongo_1",
+      "engine": "postgresql",
+      "contrib": "mongo_1-postgresql-rds-ca",
+      "wiring": "mongo_1-postgresql-rds-ca"
+    },
+    {
+      "name": "mongo_1",
+      "engine": "sqlserver",
+      "contrib": "mongo_1-sqlserver-rds-ca",
+      "wiring": "mongo_1-sqlserver-rds-ca"
+    },
+    {
+      "name": "mongo_1",
+      "engine": "mongodb",
+      "contrib": "mongo_1-mongodb-rds-ca",
+      "wiring": "mongo_1-mongodb-rds-ca"
+    },
+    {
+      "name": "Mongo-With-A-Very-Long-Name-That-Is-Over-The-Limit",
+      "engine": "mysql",
+      "contrib": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-mysql-rds-ca",
+      "wiring": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-mysql-rds-ca"
+    },
+    {
+      "name": "Mongo-With-A-Very-Long-Name-That-Is-Over-The-Limit",
+      "engine": "postgresql",
+      "contrib": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-postgresql-rds-ca",
+      "wiring": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-postgresql-rds-ca"
+    },
+    {
+      "name": "Mongo-With-A-Very-Long-Name-That-Is-Over-The-Limit",
+      "engine": "sqlserver",
+      "contrib": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-sqlserver-rds-ca",
+      "wiring": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-sqlserver-rds-ca"
+    },
+    {
+      "name": "Mongo-With-A-Very-Long-Name-That-Is-Over-The-Limit",
+      "engine": "mongodb",
+      "contrib": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-mongodb-rds-ca",
+      "wiring": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-mongodb-rds-ca"
+    }
+  ]
+}

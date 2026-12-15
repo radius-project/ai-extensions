@@ -521,13 +521,8 @@ runs:
                   exit 1
                 fi
                 EXTRA_PARAMS+=("${SECRET_APP_PARAMS[@]}")
-                if [ -n "$DEPLOY_PARAMS_JSON" ]; then
-                  while IFS= read -r _pname; do
-                    [ -z "$_pname" ] && continue
-                    _pval=$(printf '%s' "$DEPLOY_PARAMS_JSON" | jq -r --arg k "$_pname" '.[$k]' 2>/dev/null)
-                    EXTRA_PARAMS+=(--parameters "$_pname=$_pval")
-                  done < <(printf '%s' "$DEPLOY_PARAMS_JSON" | jq -r 'keys_unsorted[]' 2>/dev/null)
-                fi
+                append_deploy_params_json_params
+                EXTRA_PARAMS+=("${DEPLOY_JSON_APP_PARAMS[@]}")
                 start_live_deploy_progress "$APP_FILE" "$ENVIRONMENT"
               fi
               if ! record "$idx" "$cmd" rad "${CMD_ARGV[@]}" "${EXTRA_PARAMS[@]}"; then
@@ -580,16 +575,12 @@ runs:
           fi
           DEPLOY_PARAMS+=("${SECRET_APP_PARAMS[@]}")
           # Expand the application parameters JSON ({"name":"value", …}) into
-          # --parameters name=value pairs. Each value is read back from the JSON
-          # by key with jq so embedded '=', spaces, or newlines are preserved and
-          # never re-split by the shell.
-          if [ -n "$DEPLOY_PARAMS_JSON" ]; then
-            while IFS= read -r _pname; do
-              [ -z "$_pname" ] && continue
-              _pval=$(printf '%s' "$DEPLOY_PARAMS_JSON" | jq -r --arg k "$_pname" '.[$k]' 2>/dev/null)
-              DEPLOY_PARAMS+=(--parameters "$_pname=$_pval")
-            done < <(printf '%s' "$DEPLOY_PARAMS_JSON" | jq -r 'keys_unsorted[]' 2>/dev/null)
-          fi
+          # --parameters name=value pairs, for the parameters the template
+          # declares. Each value is read back from the JSON by key with jq so
+          # embedded '=', spaces, or newlines are preserved and never re-split
+          # by the shell.
+          append_deploy_params_json_params
+          DEPLOY_PARAMS+=("${DEPLOY_JSON_APP_PARAMS[@]}")
           # The recorded command string omits the parameters so secret values are
           # not written into the result artifact.
           start_live_deploy_progress "$APP_FILE" "$ENVIRONMENT"
