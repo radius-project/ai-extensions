@@ -14,9 +14,10 @@ import {
 // Read a committed recipe-pack snapshot from ./testdata. These are verbatim
 // copies of packs in radius-project/resource-types-contrib: the azure-aks pack
 // (recipe-packs/azure-aks/azure-aks.bicep) at c559e26e73e1964421e8b9b9c0a551dd47ce3372,
-// the commit the Radius v0.63.0 release pins; the kubernetes default pack
-// (recipe-packs/kubernetes/default.bicep) at main; and the aws-eks pack at the
-// commit AWS_EKS_RECIPE_PACK pins. They let the parser be
+// the commit the Radius v0.63.0 release pins, and as azure-aks-v0.62.0.bicep at
+// 0c3eaf14e7acc074420e78fda4d66c51541a8145, the commit Radius v0.62.0 pins; the
+// kubernetes default pack (recipe-packs/kubernetes/default.bicep) at main; and
+// the aws-eks pack at the commit AWS_EKS_RECIPE_PACK pins. They let the parser be
 // exercised against the real pack structure without any network I/O (hermetic).
 // To refresh: re-download each file's raw contents over the pinned ref and
 // overwrite it here, then update the expected tables below if entries changed.
@@ -509,6 +510,13 @@ describe("committed recipe-pack snapshots", () => {
       fixture: "azure-aks.bicep",
       expected: AZURE_EXPECTED
     },
+    // Older packs still use the AVM PostgreSQL source, and the Planned view
+    // must keep mapping them.
+    {
+      provider: "azure",
+      fixture: "azure-aks-v0.62.0.bicep",
+      expected: AZURE_EXPECTED
+    },
     {
       provider: "aws",
       fixture: "aws-eks.bicep",
@@ -520,7 +528,7 @@ describe("committed recipe-pack snapshots", () => {
       expected: KUBE_EXPECTED
     }
   ])(
-    "resolves every entry in the $provider pack to a concrete resource",
+    "resolves every entry in the $provider pack $fixture to a concrete resource",
     ({ provider, fixture, expected }) => {
       const source = readFixture(fixture);
       const entries = parseRecipePack(source);
