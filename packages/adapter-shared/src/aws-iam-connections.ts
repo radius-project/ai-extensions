@@ -113,8 +113,9 @@ export interface MissingAwsIamConnection {
 // as `[length(variables('names'))]`, `[length(createArray('a', 'b'))]`, or
 // `[length(range(0, length(variables('names'))))]`, and a variable built by a
 // `for` expression as an entry in `variables.copy`. The evaluator handles the
-// functions those forms use. Anything else, such as `parameters(...)`, is a
-// size known only at deployment, and the size is null.
+// functions those forms use, including `flatten`, which a spread compiles to.
+// Anything else, such as `parameters(...)`, is a size known only at
+// deployment, and the size is null.
 type Expression =
   | { kind: "number"; value: number }
   | { kind: "string"; value: string }
@@ -246,6 +247,11 @@ function loopSizer(variables: JsonObject): (count: unknown) => number | null {
         return isObject(first) ? Object.entries(first) : UNKNOWN;
       case "concat":
         return args.every(Array.isArray) ? args.flat(1) : UNKNOWN;
+      // Bicep compiles a spread, `[...a, 'b']`, to flatten(createArray(...)).
+      case "flatten":
+        return Array.isArray(first) && first.every(Array.isArray) ?
+            first.flat(1)
+          : UNKNOWN;
       case "take":
       case "skip":
         if (!Array.isArray(first) || !Number.isInteger(second)) return UNKNOWN;

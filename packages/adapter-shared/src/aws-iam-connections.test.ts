@@ -257,6 +257,11 @@ describe("missingAwsIamConnections", () => {
       { count: "[length(skip(variables('pair'), -1))]", size: 2 },
       { count: "[ length( createArray( 'it''s, ok' , 'b' ) ) ]", size: 2 },
       { count: "[length(createArray())]", size: 0 },
+      {
+        count:
+          "[length(flatten(createArray(variables('pair'), createArray('c'))))]",
+        size: 3
+      },
       { count: "[length(createArray(parameters('a'), 'b'))]", size: 2 }
     ])("sizes $count as $size", ({ count, size }) => {
       expect(missingAwsIamConnections(sized(count, size), IAM_TYPES)).toEqual(
@@ -281,6 +286,9 @@ describe("missingAwsIamConnections", () => {
       "[length(range('a', 2))]",
       "[length(items(variables('pair')))]",
       "[length(concat(variables('pair'), 'c'))]",
+      "[length(flatten(variables('pair')))]",
+      "[length(flatten('ab'))]",
+      "[length(union(variables('pair'), createArray('z')))]",
       "[length(take('ab', 1))]",
       "[length(skip(variables('pair'), 'x'))]",
       "[length(union(variables('pair'), variables('pair')))]",
