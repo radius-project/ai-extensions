@@ -29,9 +29,14 @@ jobs:
           application: \${{ inputs.application || 'unknown' }}
           app-file: \${{ env.APP_FILE }}
           rad-commands: \${{ inputs.rad_commands || vars.RADIUS_RAD_COMMANDS }}
+      - id: param-secrets
+        env:
+          RADIUS_SECRETS: \${{ toJSON(secrets) }}
+        run: jq 'with_entries(select(.key | startswith("RADIUS_PARAM_")))'
       - uses: radius-project/ai-extensions/.github/extension/actions/run-rad-commands@{{RADIUS_REF}}
         with:
           app-file: \${{ env.APP_FILE }}
+          param-secrets-file: \${{ steps.param-secrets.outputs.file }}
 `;
 
 export const deploymentTemplates: Readonly<Record<string, string>> = {
@@ -49,6 +54,10 @@ on:
         type: string
         default: unknown
       app_file:
+        type: string
+        required: false
+        default: ''
+      expected_provider:
         type: string
         required: false
         default: ''

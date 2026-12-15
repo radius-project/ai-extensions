@@ -312,6 +312,7 @@ describe("summarizeSessionEvents", () => {
       models: ["model-a", "model-b"],
       skills: ["radius-app-bicep"],
       tools: { bash: 2, view: 1 },
+      publishes: [],
       usage: {
         calls: 0,
         inputTokens: 0,
@@ -377,6 +378,40 @@ describe("summarizeSessionEvents", () => {
     expect(summary.skills).toEqual([
       "radius:radius-app-bicep",
       "radius-app-bicep"
+    ]);
+  });
+
+  it("records each write-app-origin.mjs command that exited with code 0", () => {
+    const run = (id, command) => ({
+      type: "tool.execution_start",
+      data: { toolName: "bash", toolCallId: id, arguments: { command } }
+    });
+    const exit = (id, shellExecution) => ({
+      type: "tool.execution_complete",
+      data: { toolCallId: id, success: true, shellExecution }
+    });
+    const publish = (stage, provider = "") =>
+      `node /p/validate-bicep.mjs r/app.bicep && node /p/write-app-origin.mjs r/app.bicep --stage ${stage}${provider && ` --provider ${provider}`} --keep-source .radius/app.origin.json && node /p/promote-app-model.mjs --staging r`;
+
+    const summary = summarizeSessionEvents(
+      jsonl([
+        run("model", publish("model")),
+        exit("model", { exitCode: 0 }),
+        run("failed", publish("plan", "azure")),
+        exit("failed", { exitCode: 1 }),
+        run("no-exit-code", publish("plan", "azure")),
+        exit("no-exit-code", undefined),
+        run("unfinished", publish("plan", "azure")),
+        run("other", "ls --stage plan --provider azure"),
+        exit("other", { exitCode: 0 }),
+        run("plan", publish("plan", "azure")),
+        exit("plan", { exitCode: 0 })
+      ])
+    );
+
+    expect(summary.publishes).toEqual([
+      { stage: "model", provider: undefined },
+      { stage: "plan", provider: "azure" }
     ]);
   });
 
