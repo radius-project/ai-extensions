@@ -31,6 +31,7 @@ import {
   createDeploymentTemplates,
   createDeploymentRepository,
   createDeploymentWorkflows,
+  type DeployWorkflowContract,
   deleteApplicationWorkflowFiles,
   deleteEnvironmentWorkflowFiles,
   renderDeleteWorkflowBundle
@@ -82,7 +83,7 @@ export function verifyDeploymentWorkflowInputs(
   repo: string,
   branch: string,
   environment: string
-): Promise<void> {
+): Promise<DeployWorkflowContract> {
   const repository = createDeploymentRepository({
     execute: cliExec,
     redactDiagnostic: redactGhCredentials
