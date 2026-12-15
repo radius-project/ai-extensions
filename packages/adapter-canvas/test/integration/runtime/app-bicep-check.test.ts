@@ -1153,7 +1153,7 @@ describe("MongoDB credentials secret", () => {
     assert.equal(found.length, 1);
     assert.match(
       found[0],
-      /^mongoDb: the MongoDB Recipes read the administrator password from the password key of a Radius\.Security\/secrets resource named "orders-db-mongodb-credentials", and the model has none\./u
+      /^mongoDb: the MongoDB Recipes read the administrator password from the password key of a Radius\.Security\/secrets resource named "orders-db-mongodb-credentials", and the file that declares mongoDb has none\./u
     );
     assert.match(
       found[0],
@@ -1235,6 +1235,111 @@ describe("MongoDB credentials secret", () => {
 
     assert.equal(found.length, 1);
     assert.match(found[0], /^usersDb: .* named "users-mongodb-credentials"/u);
+  });
+
+  function mongoModule(resources: object, parameters: object, values: object) {
+    return {
+      type: "Microsoft.Resources/deployments",
+      properties: {
+        parameters: values,
+        template: { resources, parameters }
+      }
+    };
+  }
+
+  it("checks a database in a local module against the module's own resources", async () => {
+    const found = await problems({
+      resources: {
+        data: {
+          type: "Microsoft.Resources/deployments",
+          properties: {
+            template: { resources: { mongoDb: mongo("mongo", ["shopApp"]) } }
+          }
+        },
+        mongoCredentials: credentials("mongo-mongodb-credentials")
+      },
+      parameters: { mongoDbPassword: securePassword }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^data\.mongoDb: .* named "mongo-mongodb-credentials", and the file that declares mongoDb has none\. Add it there/u
+    );
+  });
+
+  it("resolves a module's names from the values that its caller passes", async () => {
+    const module = (name: unknown) =>
+      mongoModule(
+        {
+          mongoDb: mongo("[parameters('name')]", ["mongoCredentials"]),
+          mongoCredentials: credentials(
+            "[format('{0}-mongodb-credentials', parameters('name'))]"
+          )
+        },
+        { name: { type: "string" }, mongoDbPassword: securePassword },
+        name === undefined ? {} : { name: { value: name } }
+      );
+
+    assert.deepEqual(
+      await problems({ resources: { data: module("mongo") } }),
+      []
+    );
+    const unknownSecretName = mongoModule(
+      {
+        mongoDb: mongo("mongo", ["mongoCredentials"]),
+        mongoCredentials: credentials(
+          "[format('{0}-mongodb-credentials', parameters('prefix'))]"
+        )
+      },
+      { prefix: { type: "string" }, mongoDbPassword: securePassword },
+      {}
+    );
+    const found = await problems({ resources: { data: unknownSecretName } });
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^data\.mongoDb: .*named "mongo-mongodb-credentials"/u
+    );
+
+    const literal = mongoModule(
+      {
+        mongoDb: mongo("[parameters('name')]", ["mongoCredentials"]),
+        mongoCredentials: credentials("orders-mongodb-credentials")
+      },
+      {
+        name: { type: "string", defaultValue: "unused" },
+        mongoDbPassword: securePassword
+      },
+      { name: { value: "[parameters('dbName')]" } }
+    );
+    assert.deepEqual(
+      await problems({
+        resources: { data: literal },
+        parameters: { dbName: { type: "string", defaultValue: "orders" } }
+      }),
+      []
+    );
+
+    for (const name of [undefined, "[reference('shopApp').name]"]) {
+      const unresolved = await problems({ resources: { data: module(name) } });
+      assert.equal(unresolved.length, 1);
+      assert.match(unresolved[0], /^data\.mongoDb\.name: /u);
+    }
+  });
+
+  it("ignores a module without a template", async () => {
+    assert.deepEqual(
+      await problems({
+        resources: {
+          remote: {
+            type: "Microsoft.Resources/deployments",
+            properties: { templateLink: {}, template: null }
+          }
+        }
+      }),
+      []
+    );
   });
 
   it("fails the check without the secret, and passes with it", () => {

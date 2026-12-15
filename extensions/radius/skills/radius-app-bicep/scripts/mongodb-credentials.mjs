@@ -22,12 +22,31 @@ const SECRET_TYPE = "Radius.Security/secrets@";
 const SUFFIX = "-mongodb-credentials";
 const MAXIMUM_NAME_LENGTH = 43;
 const PARAMETER_REFERENCE = /^\[parameters\('([^']+)'\)\]$/u;
+const FORMATTED_PARAMETER =
+  /^\[format\('([^'{}]*\{0\}[^'{}]*)', parameters\('([^']+)'\)\)\]$/u;
 
-// The string that a compiled name fixes, or null for an expression. A
+// The string that a compiled name fixes in a template, or null for an
+// expression. A name can come from a parameter, which a module's caller sets,
+// and Bicep compiles `'${name}-suffix'` to a format of that parameter. A
 // Kubernetes Secret name cannot contain `[`, so an escaped `[[` cannot name
 // one either.
-function literalName(value) {
-  return typeof value === "string" && !value.startsWith("[") ? value : null;
+function literalName(value, scope) {
+  if (typeof value !== "string") return null;
+  const formatted = FORMATTED_PARAMETER.exec(value);
+  if (formatted !== null) {
+    const name = parameterValue(formatted[2], scope);
+    return name === null ? null : formatted[1].replace("{0}", name);
+  }
+  const reference = PARAMETER_REFERENCE.exec(value);
+  if (reference !== null) return parameterValue(reference[1], scope);
+  return value.startsWith("[") ? null : value;
+}
+
+function parameterValue(name, scope) {
+  return (
+    scope.values.get(name) ??
+    literalName(scope.template.parameters?.[name]?.defaultValue, scope)
+  );
 }
 
 function ofType(resource, prefix) {
@@ -48,57 +67,89 @@ function fromSecureParameter(value, template) {
   );
 }
 
-function problemsFor(symbol, resource, secrets, template) {
-  const name = literalName(resource.properties?.name);
+// `dependsOn` names only resources of its own template, so the secret must be
+// in the same file as the database.
+function problemsFor(symbol, resource, secrets, scope) {
+  const at = `${scope.path}${symbol}`;
+  const name = literalName(resource.properties?.name, scope);
   if (
     name === null ||
     name.length > MAXIMUM_NAME_LENGTH ||
     name !== name.toLowerCase()
   )
     return [
-      `${symbol}.name: the MongoDB Recipes find the database's credentials secret by its name only when the name is a literal of at most ${MAXIMUM_NAME_LENGTH} characters with no uppercase letter. Give ${symbol} such a name.`
+      `${at}.name: the MongoDB Recipes find the database's credentials secret by its name only when the name is a literal of at most ${MAXIMUM_NAME_LENGTH} characters with no uppercase letter. Give ${symbol} such a name.`
     ];
   const expected = `${name}${SUFFIX}`;
   const found = secrets.find(
-    ([, secret]) => literalName(secret.properties?.name) === expected
+    ([, secret]) => literalName(secret.properties?.name, scope) === expected
   );
   if (found === undefined)
     return [
-      `${symbol}: the MongoDB Recipes read the administrator password from the password key of a Radius.Security/secrets resource named "${expected}", and the model has none. Add it with the database's codeReference and data: { password: { value: ${symbol}Password } }, where ${symbol}Password is a @secure() parameter with no default. Then add it to ${symbol}'s dependsOn.`
+      `${at}: the MongoDB Recipes read the administrator password from the password key of a Radius.Security/secrets resource named "${expected}", and the file that declares ${symbol} has none. Add it there with the database's codeReference and data: { password: { value: ${symbol}Password } }, where ${symbol}Password is a @secure() parameter with no default. Then add it to ${symbol}'s dependsOn.`
     ];
   const [secretSymbol, secret] = found;
   const problems = [];
   if (
     !fromSecureParameter(
       secret.properties?.properties?.data?.password?.value,
-      template
+      scope.template
     )
   )
     problems.push(
-      `${secretSymbol}.properties.data.password.value: set the MongoDB password from a @secure() parameter with no default, so that each deployment supplies it.`
+      `${scope.path}${secretSymbol}.properties.data.password.value: set the MongoDB password from a @secure() parameter with no default, so that each deployment supplies it.`
     );
   if (
     !Array.isArray(resource.dependsOn) ||
     !resource.dependsOn.includes(secretSymbol)
   )
     problems.push(
-      `${symbol}: add ${secretSymbol} to dependsOn. Without it, Radius can deploy the database before its credentials secret, and the Recipe fails when it does not find the secret.`
+      `${at}: add ${secretSymbol} to dependsOn. Without it, Radius can deploy the database before its credentials secret, and the Recipe fails when it does not find the secret.`
     );
   return problems;
 }
 
-/**
- * Each problem with the credentials secret of each MongoDB database in a
- * compiled model, as a line that names the resource and the fix.
- */
-export function mongoCredentialsProblems(template) {
-  const resources = Object.entries(template.resources ?? {});
+function templateProblems(scope) {
+  const resources = Object.entries(scope.template.resources ?? {});
   const secrets = resources.filter(([, resource]) =>
     ofType(resource, SECRET_TYPE)
   );
-  return resources
-    .filter(([, resource]) => ofType(resource, MONGO_TYPE))
-    .flatMap(([symbol, resource]) =>
-      problemsFor(symbol, resource, secrets, template)
-    );
+  const modules = resources.flatMap(([symbol, resource]) => {
+    const template = resource?.properties?.template;
+    if (
+      resource?.type !== "Microsoft.Resources/deployments" ||
+      template === null ||
+      typeof template !== "object"
+    )
+      return [];
+    const values = new Map();
+    for (const [name, argument] of Object.entries(
+      resource.properties.parameters ?? {}
+    )) {
+      const value = literalName(argument?.value, scope);
+      if (value !== null) values.set(name, value);
+    }
+    return templateProblems({
+      template,
+      path: `${scope.path}${symbol}.`,
+      values
+    });
+  });
+  return [
+    ...resources
+      .filter(([, resource]) => ofType(resource, MONGO_TYPE))
+      .flatMap(([symbol, resource]) =>
+        problemsFor(symbol, resource, secrets, scope)
+      ),
+    ...modules
+  ];
+}
+
+/**
+ * Each problem with the credentials secret of each MongoDB database in a
+ * compiled model and its local modules, as a line that names the resource and
+ * the fix.
+ */
+export function mongoCredentialsProblems(template) {
+  return templateProblems({ template, path: "", values: new Map() });
 }
