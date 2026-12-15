@@ -9,6 +9,8 @@ The Radius canvas deploys apps to Azure. A developer whose team runs on AWS and 
 
 This design adds AWS as a second provider with the same journey and screens as Azure: connect an account, create an environment on an existing EKS cluster, deploy, see the deployed graph, and delete. The hard part is the IAM role GitHub Actions uses to deploy, called the deploy identity: AWS has no per-environment object like Azure's federated credential, so environments share one role, its size limits, and its trust policy. Apps also need AWS credentials for services such as Amazon S3, which a recipe can't hand back as a key, so each container gets its own IAM role through EKS Pod Identity.
 
+AWS launches on Radius `edge`, with the canvas pinning the installer, the recipe pack, and the types app models compile against. Moving to a Radius release comes after launch.
+
 This is the engineering design for the [functional spec](./2026-09-aws-support-canvas.md). The cloud end-to-end tests have [their own design](./2026-11-aws-cloud-e2e.md).
 
 ## Background
@@ -85,6 +87,7 @@ Sharing one role causes problems that Azure's separate objects avoid:
 ### Goals
 
 - A developer can connect an AWS account, create an environment on an existing EKS cluster, deploy, see the deployed graph, and delete.
+- A developer can model an app for AWS, including custom types, against the same recipes the deploy uses.
 - A developer can use an IAM role their platform team owns, and Radius never deletes it.
 - A second environment in the same account reuses the repository's deploy identity and leaves the first one working, even when both are set up at once.
 - A deploy runs the app's backing services as AWS managed services.
@@ -309,9 +312,33 @@ The AWS workflows are committed only when the repository creates its first AWS e
 
 If the app restarts during setup, the setup is marked interrupted, and **Continue setup** runs **Authorize deploy identity** again under the lock. That stage only adds what's missing and re-reads the role and trust policy, which may have changed while setup was stopped. Setup then continues from the stage that stopped. A failed verify run is retried as a new run.
 
+### Modeling an app for AWS
+
+The Radius agent models an app in three stages, the same for both clouds:
+
+1. **Stage 1, `radius-app-model`,** describes the app with Radius types. It has no cloud.
+2. **Stage 2, `radius-app-plan`,** checks the model against the cloud's recipes.
+3. **Stage 3, `radius-app-complete`,** wires each container to what its resources return.
+
+Plan and Complete use the cloud the developer names, or else the one the model recorded in `.radius/app.origin.json`, or else Azure. A deploy to an AWS environment needs both, as on Azure.
+
+**Recipes.** Plan for AWS looks up each type in the same `aws-eks` pack the deploy uses, `AWS_EKS_RECIPE_PACK`, not the older pack a Radius release pins. Otherwise Plan would report services the deploy provides as missing. A type the pack doesn't have is reported as a gap. Plan also runs a check that flags values the AWS recipes reject, such as a MySQL database named `mysql` or a PostgreSQL username `admin`, so the model fails in seconds instead of in the deploy. Complete reads only the outputs each AWS recipe returns, because some AWS recipes return no key.
+
+**Types.** AWS app models compile against Radius main's types at a pinned commit, with the Radius Bicep extension pinned by digest, `AWS_RADIUS_TYPES`, so the types don't change under a model. The release's types don't have AWS outputs such as `region` and `awsIamPolicy`, so a model that reads them wouldn't compile. Azure models stay on the release's types. Stage 1 has no cloud, so it doesn't change the types, and a new model starts on the release's.
+
+### Custom types
+
+A developer can add a type the packs don't have. Plan writes its recipe and publishes it, and the deploy registers it.
+
+**One pack per cloud.** Custom recipes go in `.radius/custom-recipe-pack.bicep` for Azure and `.radius/custom-recipe-pack-aws.bicep` for AWS, and the deploy registers the one for the environment's cloud. An AWS recipe uses Bicep's `aws` extension and is published to `recipes/<type>-aws`, so it doesn't replace an Azure recipe for the same type. A recipe that needs the network declares `eksClusterName` and `subnetIds` in the AWS pack, and the deploy fills them in from the environment.
+
+**Services that accept only IAM credentials.** A custom recipe for such a service returns `awsIamPolicy`, the same as the built-in S3 recipe, and its type declares that output. A container gets those permissions only if it lists the resource in its `connections`, as described under [How apps get AWS credentials](#how-apps-get-aws-credentials). So Complete's `aws-iam-connection` check requires every container that uses such a resource to connect to it. When the resource is created in a loop whose size is known only at deploy, Bicep can't show a connection to each one, so the check sends the model back to Stage 1 to change the loop. A loop with a fixed size passes with a connection to each resource.
+
+**Published recipes are private.** GHCR makes a newly published package private, even in a public repository, and the deploy pulls recipes without signing in. So the developer makes the package public before deploying. This is the same on Azure, and is accepted for launch.
+
 ### Checking the target before anything changes
 
-The verify, deploy, and delete workflows run the same checks, as shared actions, before Radius starts. Each check only reads, has its own time limit, and fails with a coded error that names the problem and the fix:
+The verify, deploy, and delete workflows run the same checks, as shared actions, before Radius starts. The delete workflows run all of them except the subnet check. Each check only reads, has its own time limit, and fails with a coded error that names the problem and the fix:
 
 | Check                     | What it checks                                                                                                                                                                                                                          | Example error code                                                 |
 |---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------|
@@ -338,7 +365,18 @@ In verify, the canvas reads which step failed. A bad variable, account, or subne
 
 **Tokens.** Every 2 minutes, a background script on the runner gets a new GitHub token and updates the Kubernetes secret the control plane reads it from. It then uses that token to get a new EKS token, and writes it in two places, because Radius's Kubernetes clients read tokens in two ways. The Go clients (applications-rp, dynamic-rp, and the Terraform Kubernetes provider) keep their client for the whole deploy and re-read a token file every minute, so the kubeconfig points at the file with `tokenFile`. bicep-de's C# client ignores `tokenFile` but re-reads the kubeconfig on every operation, so the kubeconfig also holds the token inline, and the script updates it too. If the first refresh fails, the deploy stops. After a later failure, the script retries every 15 seconds. Azure's token refresh retries the same way.
 
-**Radius version.** Azure deploys install a Radius release. AWS deploys install Radius `edge` at a pinned commit, because the current release copies AWS request properties into its responses, including an RDS master password, and the fix and the `aws-eks` catalog entry are only on Radius main. AWS moves to the first release that has both. See [Recipes](#recipes).
+**Radius version.** Azure deploys install a Radius release. AWS launches on Radius `edge`, because no release yet has what AWS needs: the fix that keeps request secrets, such as an RDS master password, out of AWS responses, the `aws-eks` catalog entry, and AWS outputs such as `region` and `awsIamPolicy`. The canvas pins what it can:
+
+- The `edge` installer, by commit and checksum. That also fixes the contrib catalog it loads.
+- The `aws-eks` recipe pack, `AWS_EKS_RECIPE_PACK`. See [Recipes](#recipes).
+- The types AWS app models compile against, `AWS_RADIUS_TYPES`. See [Modeling an app for AWS](#modeling-an-app-for-aws).
+
+The CLI and control plane images still follow Radius main. Moving AWS to the first Radius release with all of these, and reading the pack from its catalog like Azure, comes after launch.
+
+**Secure parameters.** Before a deploy, the canvas generates a value for each `@secure()` parameter that has no default, such as a database password. Each value is its own GitHub environment secret, `RADIUS_PARAM_<NAME>`, created only when it's missing and never replaced, so an app that adds a secure parameter after its first deploy gets a value too. A GitHub secret can't be read back, so values can't be merged into one JSON secret. One deploy at a time creates them, holding a create-only variable, `RADIUS_PARAM_LOCK`, as a lock. Values the developer sets stay in `RADIUS_DEPLOY_PARAMS`, and win over a generated one with the same name. Two cases keep older pieces working:
+
+- **An older canvas.** The canvas writes `{}` to `RADIUS_DEPLOY_PARAMS` when it's missing. An older canvas then sees the environment as set up and, in the usual case, doesn't generate values in the old format. Its deploy stops for the missing parameter instead of replacing stored values. Every canvas that deploys to a shared environment still needs updating.
+- **Older workflows.** If the branch's deploy workflow predates `RADIUS_PARAM_*`, the canvas writes generated values into `RADIUS_DEPLOY_PARAMS` as before, and refuses one that would give a stored parameter a second value.
 
 **Unchanged values aren't resent.** Radius records a hash, called a fingerprint, of each write-only value such as a database password, so an unchanged redeploy doesn't send it to AWS again. Some services reject a resent value: Amazon MQ fails every redeploy. The key for these fingerprints lives in the control plane, which every deploy creates new on the runner. So the deploy keeps the key in the environment's state package, a private GHCR package:
 
@@ -371,11 +409,11 @@ The routes, secrets, persistent volume, and container image types use the Kubern
 
 The pack's parameters come from the environment: the EKS cluster name, the subnet IDs, the permissions boundary ARN, and the routes gateway and image registry that the Kubernetes recipes need. The AWS account and region come from the Radius environment.
 
-**How the canvas pins the pack.** Radius's contrib catalog pins each pack's version, and the Azure deploy reads its pack from there. Until AWS moves to a Radius release, the canvas reads the `aws-eks` pack from a pinned `resource-types-contrib` commit, in one place that both the deploy workflow and the planned graph use. The pack's recipes point at `:latest` images. So the deploy rewrites each `aws-eks-recipes` image to the tag published for the pinned commit, and each Kubernetes recipe to the catalog's pinned version, and refuses a pack with any reference it can't pin. Otherwise a recipe published after the pin could deploy with a pack it doesn't match. Moving AWS to a Radius release removes the pin and the rewrite: the deploy then reads the pack from that release's catalog, like Azure.
+**How the canvas pins the pack.** Radius's contrib catalog pins each pack's version, and the Azure deploy reads its pack from there. The `aws-eks` pack is released as v0.4.0, and Radius main's catalog pins it, but no Radius release does yet. So AWS launches with the canvas's own pin, `AWS_EKS_RECIPE_PACK`, a `resource-types-contrib` commit that Plan, the planned graph, and the deploy all read, so they agree on which recipes exist. The pack's recipes point at `:latest` images. So the deploy rewrites each `aws-eks-recipes` image to the tag published for the pinned commit, and each Kubernetes recipe to the catalog's pinned version, and refuses a pack with any reference it can't pin. Otherwise a recipe published after the pin could deploy with a pack it doesn't match. After launch, moving AWS to a Radius release removes the pin and the rewrite: the deploy then reads the pack from that release's catalog, like Azure.
 
 **Network access.** Each recipe that creates a VPC-based service builds a subnet group, or an endpoint, from the environment's subnets, and adds the service to the cluster's security group. Pods reach the service only if their traffic is allowed into that group: the nodes must be members of the cluster security group, or have rules that allow the service's port. EKS adds managed nodes to the cluster security group, except when a launch template sets its own security groups. Self-managed nodes, and pods with their own security groups, need the membership or rules set up by their owner. A security group of its own, open only on the service's port, would be tighter. But AWS generates a security group's ID, so Radius would create a new one on every redeploy. Each service moves to its own security group once the full AWS coverage work lets Radius redeploy resources whose ID AWS generates.
 
-**Types the pack doesn't have.** The canvas doesn't block a deploy that uses one. The planned graph shows that node as unresolved before the deploy. If the developer deploys anyway, that resource fails with Radius's error, the deployed graph marks it failed, and the rest of the app still deploys. A check before deploy would also block types that the repository's own custom recipes supply.
+**Types the pack doesn't have.** The canvas doesn't block a deploy that uses one. Plan reports the type as a gap, and the planned graph shows its node as unresolved. If the developer deploys anyway, that resource fails with Radius's error, the deployed graph marks it failed, and the rest of the app still deploys. A check before deploy would also block types that the repository's own custom recipes supply.
 
 ### How apps get AWS credentials
 
@@ -386,6 +424,8 @@ For each containers resource, the recipe creates:
 1. An app role named `radius-app-<name>-<hash>`, under the boundary's path and with the boundary attached. Its trust policy accepts only the Pod Identity service, for this cluster, namespace, and service account.
 2. A Kubernetes service account, and a Pod Identity association between it and the role.
 3. The Deployment, which runs as that service account and waits for the association, because a pod started before it gets no credentials.
+
+**Which region to call.** The S3 and Bedrock recipes return the service's `region`, and the app reads it. The OpenSearch recipe gets the same output in the next pack update the canvas pins. Until then, the app signs OpenSearch requests with `AWS_REGION`, which EKS sets to the cluster's region, the same region as the domain.
 
 **What the role can do.** A resource type whose apps need IAM credentials declares an `awsIamPolicy` output: a JSON policy scoped to the resource its recipe created. The S3 recipe returns one that allows the object API on its bucket. The containers recipe copies the statements of every connected resource into one inline policy on the app role. A container with no such connections gets a policy that denies everything. Removing a connection removes its statements on the next deploy. The boundary caps whatever these statements grant.
 
@@ -399,7 +439,7 @@ The deployed graph shows the Pod Identity association and the app role under the
 
 ### Application graph
 
-The planned graph reads the pinned `aws-eks` recipe pack, and shows each node whose recipe the canvas knows with its AWS service name, such as "Amazon RDS for MySQL". A container's node is the EKS cluster it runs on. A recipe the canvas doesn't know yet shows as unresolved.
+The planned graph reads the pinned `aws-eks` recipe pack, and shows each node backed by an AWS recipe with its AWS service name, such as "Amazon RDS for MySQL". A container's node is the EKS cluster it runs on. Types that use Kubernetes recipes show their Kubernetes object, and a recipe the canvas doesn't recognize shows as unresolved.
 
 The deployed graph shows each resource's status from the deploy, including the resource's own error when it fails. A deployed AWS resource links to its service's list in the AWS console, in the environment's region, for example the RDS databases list. The link opens the list, not the resource: the developer finds the resource there by its name, such as `mysql-<hash>`, which the details panel shows. AWS has no link format that opens a single resource for every service, and building one per service would mean keeping each service's own address and identifier rules current. GovCloud regions use the GovCloud console. Kubernetes resources, unknown types, and regions in China get no link, because a link to the wrong page is worse than none.
 
@@ -434,6 +474,10 @@ It keeps the deploy identity and the GitHub identity provider, because other env
 | Created by Radius       | Removed when no remaining environment in the repository uses that cluster and the trust policy names no other repository. Only an entry setup tagged is removed | The picker refuses this role for other repositories, and the repository's GitHub environments say which clusters are still in use |
 | Picked by the developer | Always kept                                                                                                                                                     | Another repository may use the same role on the same cluster, and Radius can't see that repository's environments                 |
 
+**Finishing a stopped delete.** After the delete workflow removes the Radius environment, the canvas sets the GitHub environment variable `RADIUS_ENVIRONMENT_DELETED` before it removes any AWS access. If the delete stops, a later delete from any session or machine skips the workflow it already ran when the variable is set and the environment's policy is already gone. A set variable with the policy still on the role means the environment may have been set up again, so the workflow runs again. It checks both again under the deploy identity lock, because setup may run in between. If it can't rule that out, the workflow runs again first, with its check for deployed apps. If the variable can't be read, the delete stops.
+
+**Retrying after setup reused the name.** The environment's state package is found by name. If setup created a new environment with the same name before a Retry of the delete reaches the state package, the Retry keeps the package, which the new environment now uses, and warns.
+
 The completion message names what was removed and what was kept, and where to find the final database snapshots. Once the last environment is gone, the trust policy accepts none of the subjects setup added for an environment, so no workflow in its GitHub environments can assume the deploy identity or use a kept access entry. Subjects setup added that don't name one environment stay, and the completion message names them. Trust a platform team added to a picked role also stays.
 
 ### Repositories set up before AWS
@@ -442,7 +486,8 @@ Turning on AWS adds AWS workflows and an AWS job to the shared dispatchers. Many
 
 - **An Azure environment** deploys and deletes with the Azure-only workflows. The canvas doesn't require the AWS ones, and doesn't commit anything.
 - **An AWS environment** needs the current `run-rad-commands-aws.yml` and `delete-aws.yml` on the default branch and the working branch, because older ones try to manage EKS access the deploy identity no longer has. The canvas updates them before it runs the workflow, and reads them back. If they still don't match, for example on a protected branch, it stops and asks for them to be committed through a pull request.
-- **Environment delete** tells the dispatcher which cloud the environment was set up for. If the GitHub environment changed clouds after the delete started, or has both Azure and AWS settings, the dispatcher fails instead of skipping a job and reporting success.
+- **AWS deploys, and environment deletes for either cloud,** tell the dispatcher which cloud the environment was set up for. Azure deploys don't, so older canvases keep working. If the GitHub environment changed clouds after the delete started, or has both Azure and AWS settings, the dispatcher fails instead of skipping a job and reporting success.
+- **A repository-level `AZURE_CLIENT_ID`.** The dispatchers pick Azure when they see `AZURE_CLIENT_ID`, and a repository variable is visible in every GitHub environment. So an AWS deploy or environment delete stops with `AZURE_CLIENT_ID_SET` and asks the developer to move `AZURE_CLIENT_ID` onto each Azure GitHub environment, where the canvas sets it.
 - **Committing workflows:** the canvas commits the provider workflows before the dispatcher, so a failed commit never leaves a dispatcher that points at a missing workflow.
 
 ### Hidden until it ships
@@ -453,7 +498,7 @@ The changes land in small pull requests, with AWS hidden from users until a fina
 - The server refuses to create or delete an AWS environment, and **Repair** runs no AWS command.
 - The AWS workflows aren't committed to any repository.
 - A developer-only switch, the `RADIUS_CANVAS_AWS=1` environment variable read when the extension starts, lifts all three, so the team can test against real AWS.
-- Hidden changes carry no release notes. Before AWS is turned on, deploys move to a Radius release and its catalog, as described under [Recipes](#recipes). The change that turns it on announces AWS.
+- Hidden changes carry no release notes. The change that turns AWS on announces it. AWS launches on Radius `edge`, as described under [Deploying](#deploying).
 
 ## Failure handling
 
@@ -490,7 +535,7 @@ The checks and their messages are in each section above: the CLI and account che
 
 ## Security
 
-- **No stored secrets.** Deploys use GitHub's OIDC token, apps use Pod Identity's short-lived credentials, and the profile and GitHub environment hold only IDs.
+- **No stored cloud credentials.** Deploys use GitHub's OIDC token, apps use Pod Identity's short-lived credentials, and the profile holds only IDs. The only secrets in the GitHub environment are the app's secure parameters.
 - **Scoped trust.** Each default subject names one repository and one GitHub environment, so a workflow in another repository, or outside a GitHub environment, can't assume the deploy identity. Setup refuses custom subjects that don't name the repository. A custom subject that names the repository but not the environment lets every workflow in the repository sign in, the same as that customization does on Azure.
 - **Ownership survives renames.** Roles, policies, and boundaries are tied to the repository ID, so a new repository at an old name can't take over another repository's role.
 - **Shared reach.** One deploy identity per repository means a workflow running in `dev` also has `prod`'s permissions and cluster access. Azure works the same way, because all environments share one app registration. Teams that need separation use separate AWS accounts, which get separate deploy identities.
@@ -516,7 +561,18 @@ The checks and their messages are in each section above: the CLI and account che
   - The access entry, boundary, and app-roles policy rules at environment delete, for a Radius-created and a picked deploy identity.
 - **Browser tests**: the deploy identity section, the role picker, cluster and subnet rules, and that AWS stays hidden with the switch off.
 - **Workflow tests**: the checks before a deploy with real scripts and faked AWS, the token refresher, the fingerprint key, the delete guard in `delete-environment-aws.yml`, and the Azure-only workflow sets.
-- **Cloud end-to-end tests**: AWS runs in the daily Cloud E2E job, as described in [AWS in the Cloud E2E tests](./2026-11-aws-cloud-e2e.md). The Azure journey runs there with the AWS switch on.
+- **Cloud end-to-end tests**: AWS runs in the daily Cloud E2E job, as described in [AWS in the Cloud E2E tests](./2026-11-aws-cloud-e2e.md). At launch:
+  - The nightly deploys every recipe in the pack, and checks that a pod can connect to each service.
+  - A failed deploy shows the failed resource in the graph, and the fixed app redeploys and deletes without force.
+  - The S3 case, a delete blocked by a bucket with objects, runs only when started by hand, because Radius retries that delete for about 41 minutes.
+  - Each stage's time limit is its named waits plus a reserve, each at least 1.4 times its longest measured time. The S3 case's blocked delete is the one exception: it gets less, to finish inside the 59 minutes a refreshed token lasts.
+  - The Azure journey runs with the AWS switch on.
+  - AWS on the Copilot app host comes after launch. That host runs only Azure.
+
+## Known gaps at launch
+
+- **The DocumentDB CA bundle.** For an app that uses MongoDB on AWS, Complete passes the public Amazon RDS CA bundle as a `@secure()` parameter with no default. The deploy fills it with a random value, so the app fails TLS verification and restarts, while the canvas reports the deploy as successful. The fix is still being worked out.
+- **The connection check only opens a TCP connection.** Cloud E2E's check for databases proves the network path, not TLS, credentials, or the database protocol. A problem like the CA bundle passes it.
 
 ## Open questions
 
