@@ -1202,6 +1202,38 @@ export function defaultFakeCliScenario(): FakeCliScenario {
   };
 }
 
+// The deployment lookup reads a failed run's jobs to learn whether it stopped
+// before "Set up control plane", the first step that changes anything.
+export function workflowJobsCommand(
+  runId: number,
+  setupConclusion: "skipped" | "success" | "failure"
+): FakeCliCommand {
+  return {
+    tool: "gh",
+    args: [
+      "api",
+      `/repos/${REPOSITORY}/actions/runs/${runId}/attempts/1/jobs?per_page=100`,
+      "--jq",
+      "{total_count, jobs: [.jobs[] | {status, steps: [(.steps // [])[] | {name, conclusion}]}]}"
+    ],
+    stdout: JSON.stringify({
+      total_count: 1,
+      jobs: [
+        {
+          status: "completed",
+          steps: [
+            {
+              name: "Verify EKS Access",
+              conclusion: setupConclusion === "skipped" ? "failure" : "success"
+            },
+            { name: "Set up control plane", conclusion: setupConclusion }
+          ]
+        }
+      ]
+    })
+  };
+}
+
 export function cleanupHistoryScenario(
   knownApplication: boolean
 ): FakeCliScenario {
@@ -1294,6 +1326,7 @@ export function cleanupHistoryScenario(
         }
       );
   }
+  scenario.commands.push(workflowJobsCommand(42, "failure"));
   for (const runId of [42, 41]) {
     const current = runId === 42;
     const workflow =

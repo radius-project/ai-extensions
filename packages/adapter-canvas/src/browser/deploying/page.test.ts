@@ -1045,6 +1045,47 @@ describe("deployments table", () => {
     }
   );
 
+  it.each([
+    [
+      "deploy",
+      "https://github.com/octo/app/actions/runs/50",
+      'The last deploy failed before it changed anything. <a href="https://github.com/octo/app/actions/runs/50" target="_blank" rel="noopener noreferrer" title="View the failed workflow run on GitHub">View failed run</a>'
+    ],
+    [
+      "delete",
+      `https://github.com/octo/app/actions/runs/51?${HOSTILE}`,
+      `The last delete failed before it changed anything. <a href="https://github.com/octo/app/actions/runs/51?&lt;img`
+    ],
+    [
+      "deploy",
+      "javascript:alert(1)",
+      "The last deploy failed before it changed anything.</span>"
+    ]
+  ])(
+    "keeps the running app deletable and notes a %s that failed before changes",
+    async (workflow, runUrl, note) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              ...knownDeployment("app", "dev", "success"),
+              preflightFailure: { workflow, runUrl }
+            }
+          ]
+        }
+      });
+      init(page);
+      await flushPromises();
+      const rows = page.tableBody.innerHTML;
+      expect(rows).toContain(`<td>Success<span class="rad-deploy-note">`);
+      expect(rows).toContain(note);
+      expect(rows).not.toContain("javascript:");
+      expect(rows).toMatch(
+        /class="rad-btn rad-btn--danger-outline js-del-dep" data-env="dev" data-app="app"/
+      );
+    }
+  );
+
   it("shows a placeholder row when there is no repository", async () => {
     const page = fixture({ repo: "" });
     initializeDeployingPage(page.browser.context, {
@@ -5135,6 +5176,85 @@ describe("delete completion poll", () => {
       await advance(page, 5 * 60 * 1000, 15_000);
       expect(polls).toBe(seen);
       expect(page.browser.clock.pending).toBe(0);
+    }
+  );
+
+  it.each([
+    ["its run", { success: true, runUrl: DELETE_RUN }, DELETE_RUN],
+    [
+      "a new note when no run was resolved",
+      { success: true },
+      "https://github.com/octo/app/actions/runs/10"
+    ]
+  ])(
+    "stops when the delete fails before changing anything, matched by %s",
+    async (_, dispatch, stoppedRun) => {
+      const { page, button } = await startDelete({
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1",
+          preflightFailure: { workflow: "delete", runUrl: PREVIOUS_RUN }
+        },
+        dispatch
+      });
+      let polls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        polls++;
+        return jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "success"),
+              deploymentId: "1",
+              preflightFailure: { workflow: "delete", runUrl: stoppedRun }
+            }
+          ]
+        });
+      });
+      await confirm(page, button);
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS);
+      const seen = polls;
+
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        "Deleting deployment of application <strong>app</strong> in environment <strong>dev</strong> failed before it changed anything. The application is still deployed."
+      );
+      expect(page.tableBody.innerHTML).toContain("<td>Success");
+      expect(page.tableBody.innerHTML).not.toContain("Deleting");
+      await advance(page, 5 * 60 * 1000, 15_000);
+      expect(polls).toBe(seen);
+      expect(page.browser.clock.pending).toBe(0);
+    }
+  );
+
+  it.each([
+    ["an earlier delete's note", "delete", PREVIOUS_RUN],
+    ["a deploy's note", "deploy", DELETE_RUN]
+  ])(
+    "keeps polling past %s when no run was resolved",
+    async (_, workflow, runUrl) => {
+      const { page, button } = await startDelete({
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1",
+          preflightFailure: { workflow: "delete", runUrl: PREVIOUS_RUN }
+        },
+        dispatch: { success: true }
+      });
+      page.browser.net.handle(freshListing(page.repo), () =>
+        jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "success"),
+              deploymentId: "1",
+              preflightFailure: { workflow, runUrl }
+            }
+          ]
+        })
+      );
+      await confirm(page, button);
+      await advance(page, 2 * IN_FLIGHT_LIST_REFRESH_MS);
+      expect(inlineMessage(page.inlineStatus)).not.toContain("failed");
+      expect(page.tableBody.innerHTML).toContain("Deleting");
+      expect(page.browser.clock.pending).toBeGreaterThan(0);
     }
   );
 
