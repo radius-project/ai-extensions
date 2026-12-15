@@ -23,8 +23,8 @@ export type RecipeImplementation =
 
 interface Options {
   resolveKubeRecipeCommit?: () => string;
-  // The aws-eks pack's release-pinned commit, which tags its Recipe images.
-  resolveAwsRecipeCommit?: () => string;
+  // The Recipe pack's commit, which tags its aws-eks-recipes and azure-aks-recipes images.
+  resolveRecipePackCommit?: () => string;
   fetchImpl?: typeof fetch;
   fetchTimeoutMs?: number;
   maxResponseBytes?: number;
@@ -170,7 +170,7 @@ export async function resolveRecipeImplementation(
   try {
     const source = registrationSource(definition);
     const match =
-      /^(ghcr\.io\/radius-project\/(?:kube-recipes|aws-eks-recipes)\/[a-z0-9-]+|mcr\.microsoft\.com\/bicep\/avm\/[a-z0-9/-]+)(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(sha256:[0-9a-f]{64}))$/u.exec(
+      /^(ghcr\.io\/radius-project\/(?:kube-recipes|aws-eks-recipes|azure-aks-recipes)\/[a-z0-9-]+|mcr\.microsoft\.com\/bicep\/avm\/[a-z0-9/-]+)(?::([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})|@(sha256:[0-9a-f]{64}))$/u.exec(
         source
       );
     const repository = match?.[1];
@@ -192,10 +192,11 @@ export async function resolveRecipeImplementation(
       reference = commit;
     }
     if (
-      repository.startsWith("ghcr.io/radius-project/aws-eks-recipes/") &&
+      (repository.startsWith("ghcr.io/radius-project/aws-eks-recipes/") ||
+        repository.startsWith("ghcr.io/radius-project/azure-aks-recipes/")) &&
       reference === "latest"
     ) {
-      const commit = options.resolveAwsRecipeCommit?.();
+      const commit = options.resolveRecipePackCommit?.();
       if (commit === undefined || !/^[0-9a-f]{40}$/u.test(commit)) {
         throw new Error(
           "Recipe latest reference requires its pack's release-pinned commit."
