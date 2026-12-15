@@ -14,11 +14,11 @@
 // The shared marketplace metadata.version is managed independently and plugin
 // version commands preserve it.
 //
-// The catalog on main is the manifest end users add. Each plugin entry's source
-// ref selects what a plain `marketplace add` installs: `<name>@edge` now, and a
-// released `<name>@<version>` after its stable launch. Edge publishes retarget
-// and restamp their throwaway catalog copy so the generated edge branch remains
-// independently installable after that switch.
+// The catalog on main is the manifest users add when they install from this
+// repo. Each plugin entry's source ref stays `<name>@edge`: installing from the
+// ai-extensions repo gives edge, by design, and the official release channel is
+// Awesome Copilot. Edge publishes retarget and restamp their throwaway catalog
+// copy so the generated edge branch is independently installable.
 //
 // Plugins version and release independently, so every per-plugin command takes
 // `--plugin <name>`; it may be omitted only while the repo ships exactly one.
