@@ -871,6 +871,46 @@ function checkLostConnections(template, baseline, app) {
   return failed;
 }
 
+// On AWS, a container gets IAM access to a resource only through a connection
+// to it: the `aws-eks` containers Recipe adds the `awsIamPolicy` of connected
+// resources to the container's role. Without one the model deploys and the
+// role denies every call. The types come from the `aws-eks` Recipes, the
+// resolved schemas, and the run's custom types. Returns null, after reporting,
+// when the custom types cannot be read.
+function checkAwsIamConnections(template, app, resolvedTypes, rules) {
+  const iamTypes = new Set([
+    ...rules.AWS_EKS_IAM_POLICY_TYPES,
+    ...rules.resolvedTypesWithAwsIamPolicy(resolvedTypes.types)
+  ]);
+  const customTypes = path.join(path.dirname(app), "custom-types.yaml");
+  try {
+    for (const type of rules.customTypesWithAwsIamPolicy(
+      readFileSync(customTypes, "utf8")
+    ))
+      iamTypes.add(type);
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      report(
+        `${app}: error checker-unavailable: ${customTypes} could not be read to find the custom types that grant AWS IAM access: ${error.message}`
+      );
+      return null;
+    }
+  }
+  const missing = rules.missingAwsIamConnections(template, iamTypes);
+  for (const finding of missing) {
+    const { container, target, reference, connection } = finding;
+    const fix = `connections: { ${connection}: { source: ${reference}.id, disableDefaultEnvVars: true } }`;
+    report(
+      finding.uncountedLoop ?
+        `${app}: error aws-iam-connection: ${container}: depends on every instance of ${target}, which gets its AWS IAM access through the container's role, and the number of instances is known only at deployment. Bicep can't connect a container to every instance of such a loop, so ${container}'s role can't get access to all of them and Stage 3 can't fix this. Abort the run, and report that Stage 1 must size ${target} from a literal array, a range of fixed numbers, or a variable built only from those, not from a parameter.`
+      : finding.everyInstance ?
+        `${app}: error aws-iam-connection: ${container}: uses every instance of ${target}, which gets its AWS IAM access through the container's role, and ${container} has no connection to ${reference}, so the role denies calls to it. Add a connection for each instance, such as \`${fix}\`, to ${container}.`
+      : `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`${fix}\` to ${container}.`
+    );
+  }
+  return missing.length > 0;
+}
+
 function checkRuntimeVariableExpansion(
   template,
   app,
@@ -1681,6 +1721,12 @@ async function check(
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
   const { mongoCredentialsProblems } =
     await import("./mongodb-credentials.mjs");
+  // Only a model completed for AWS must connect each container to the
+  // resources that grant it IAM access. Earlier stages cannot add connections.
+  const awsIamRules =
+    provider === "aws" && stage === "complete" ?
+      await import("./aws-iam-connections.mjs")
+    : null;
   const providerRules =
     provider === null ? null : await import("./provider-value-rules.mjs");
   const tlsCaRules =
@@ -1829,6 +1875,16 @@ async function check(
   for (const problem of tlsCaProblems) {
     report(`${app}: error ${problem}`);
   }
+  let awsIamConnection = false;
+  if (awsIamRules !== null) {
+    awsIamConnection = checkAwsIamConnections(
+      template,
+      app,
+      resolvedTypes,
+      awsIamRules
+    );
+    if (awsIamConnection === null) return EXIT_CHECK_UNAVAILABLE;
+  }
   return (
       securityRuleDisabled ||
         compilerFailed ||
@@ -1842,10 +1898,24 @@ async function check(
         misplacedSecureParameter ||
         missingMongoCredentials ||
         providerValue ||
+        awsIamConnection ||
         tlsCaProblems.length > 0
     ) ?
       EXIT_MODEL_INVALID
     : EXIT_SUCCESS;
+}
+
+// The value of an optional flag: null when it is absent, and undefined, after
+// reporting, when it has no allowed value.
+function optionValue(flag, allowed) {
+  const index = process.argv.indexOf(flag);
+  if (index === -1) return null;
+  const value = process.argv[index + 1];
+  if (!allowed.includes(value)) {
+    console.error(`${flag} must be ${allowed.join(", ")}.`);
+    return undefined;
+  }
+  return value;
 }
 
 async function main() {
@@ -1864,8 +1934,8 @@ async function main() {
     }
     baseline = path.resolve(value);
   }
-  // The provider whose value rules the model must meet. Without it, no
-  // provider rule is checked.
+  // The provider whose value rules the model must meet, and the stage whose
+  // rules it must meet. Without them, no provider or stage rule is checked.
   const providerFlag = process.argv.indexOf("--provider");
   let provider = null;
   if (providerFlag !== -1) {
@@ -1875,16 +1945,9 @@ async function main() {
       return EXIT_CHECK_UNAVAILABLE;
     }
   }
-  // The stage whose rules the model must meet. `complete` adds the TLS CA
-  // rules, for the provider when one is given.
-  const stageFlag = process.argv.indexOf("--stage");
-  let stage = null;
-  if (stageFlag !== -1) {
-    stage = process.argv[stageFlag + 1];
-    if (stage !== "model" && stage !== "plan" && stage !== "complete") {
-      console.error("--stage must be model, plan, or complete.");
-      return EXIT_CHECK_UNAVAILABLE;
-    }
+  const stage = optionValue("--stage", ["model", "plan", "complete"]);
+  if (stage === undefined) {
+    return EXIT_CHECK_UNAVAILABLE;
   }
   const run = readRunRecord(app);
   if (run === null) {

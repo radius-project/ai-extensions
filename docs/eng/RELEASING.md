@@ -12,11 +12,10 @@ Three things follow from that, and they are the things to understand before rele
 
 Every published ref is namespaced by plugin name - `releases/<plugin>/<channel>` for branches, `<plugin>@edge` for the one rolling tag, and `<plugin>@<version>` for a release - and [`scripts/plugins.mjs`](../../scripts/plugins.mjs) is the only place those names are built. Plugins are **discovered**, not configured: a directory under `plugins/` becomes a shippable plugin when `plugins/<name>/plugin.json` and `extensions/<name>/package.json` agree on its name, `plugins/<name>/README.md` exists, and that package defines a `test:artifact` script. Names are restricted to the ref-safe external-plugin form. Adding `plugins/radius-aws/` with its `extensions/radius-aws/` half needs no workflow change; each plugin versions, releases, and publishes independently.
 
-| Channel    | Install ref                                       | Version              | Refreshed                    |
-|------------|---------------------------------------------------|----------------------|------------------------------|
-| **edge**   | `releases/<plugin>/edge` (tag `<plugin>@edge`)    | `0.2.0-edge-0b33186` | every push to `main`         |
-| **stable** | `releases/<plugin>/latest`                        | `0.2.0`              | every release of that plugin |
-| **pinned** | `releases/<plugin>/v0.2.0` (tag `<plugin>@0.2.0`) | `0.2.0`              | created once by automation   |
+| Channel    | Install ref                                       | Version              | Refreshed                             |
+|------------|---------------------------------------------------|----------------------|---------------------------------------|
+| **edge**   | `releases/<plugin>/edge` (tag `<plugin>@edge`)    | `0.2.0-edge-0b33186` | every push to `main`                  |
+| **stable** | `releases/<plugin>/v0.2.0` (tag `<plugin>@0.2.0`) | `0.2.0`              | created once per release, never moved |
 
 A stable release publishes exactly one tag, `<plugin>@<version>`, and it points at the zero-parent artifact commit on `releases/<plugin>/v<version>`. Checking that tag out, or downloading the release's generated source archive, therefore yields the installable plugin rather than monorepo source; the commit that produced it is recorded in the artifact commit message and in the build attestation. There is no completion-marker tag and no moving `<plugin>@latest`: the stable install target is the branch.
 
@@ -54,7 +53,7 @@ Each plugin package owns a `build` script that assembles its own `.artifacts/<na
 
 Per-plugin commands take `--plugin <name>`. It may be omitted only while the repo ships exactly one plugin; the moment a second appears, every caller must say which one it means rather than silently acting on the wrong one.
 
-The catalog on `main` is the manifest end users add, and a release never rewrites it: both `version` and `source.ref` there are hand-managed, and every publish stamps its own generated copy instead. During the preview period an entry's `source.ref` is `<plugin>@edge`, which the edge publish restamps in a workspace that never reaches `main`. After a plugin's first stable release, changing its `source.ref` to that release's `<plugin>@<version>` makes stable the default for that plugin alone; because no stable ref moves, that field names the current stable version and is re-pointed when a newer one ships.
+The catalog on `main` is the manifest users add when they install from this repository, and a release never rewrites it: both `version` and `source.ref` there are hand-managed, and every publish stamps its own generated copy instead. Each entry's `source.ref` stays `<plugin>@edge`, which the edge publish restamps in a workspace that never reaches `main`. Installing from the ai-extensions repository gives edge, by design, for self-validation, previews, testing, and review. The official release channel is [Awesome Copilot](./RELEASE_RUNBOOK.md#update-the-awesome-copilot-listing). To install one exact release from this repository, run `marketplace add radius-project/ai-extensions#<plugin>@<version>`.
 
 ## Day-to-day: add a changeset
 
@@ -158,7 +157,7 @@ A release does **not** touch `.github/plugin/marketplace.json`. Changesets owns 
 
 Because the branch is an orphan, it carries **no monorepo source and no history** - a clone of `releases/<plugin>/edge` contains only the plugin artifact, root workflow/action assets, and the catalog. The complete workflow tree appears twice: under `plugins/<plugin>/workflows/` and at root `.github/extension/`, preserving the canonical repository paths on the self-contained branch. Generated `radius-project/ai-extensions/.github/extension/actions/...@<source-sha>` references resolve from the immutable source commit, not the orphan branch commit. Verification requires those two workflow trees to match and rejects any repository-root `extensions/<plugin>/` files. The commit message and built package independently record the full source SHA.
 
-The plugin source in [`.github/plugin/marketplace.json`](../../.github/plugin/marketplace.json) uses the canonical `path: plugins/<plugin>`. Each edge and stable publisher stamps that path again together with its own artifact ref and version, so stale tracked metadata cannot point at the omitted repository-root extension source. Each catalog entry follows its `<plugin>@edge` tag while that plugin is in preview; changing its ref to a released `<plugin>@<version>` makes stable the default later, for that plugin alone. This is why the build output can stay git-ignored on `main`.
+The plugin source in [`.github/plugin/marketplace.json`](../../.github/plugin/marketplace.json) uses the canonical `path: plugins/<plugin>`. Each edge and stable publisher stamps that path again together with its own artifact ref and version, so stale tracked metadata cannot point at the omitted repository-root extension source. Each catalog entry follows its `<plugin>@edge` tag: installing from the ai-extensions repository gives edge, by design, and the official release channel is Awesome Copilot. This is why the build output can stay git-ignored on `main`.
 
 Both `releases/<plugin>/edge` and `<plugin>@edge` are replaced wholesale on every push to `main`, so superseded bundles become unreferenced objects rather than permanent repository growth. See [docs/design/2026-07-canvas-bundle-publishing.md](../design/2026-07-canvas-bundle-publishing.md) for the full design.
 
@@ -187,7 +186,7 @@ Everything local that can fail - checks, manifest-driven dist validation, build,
 
 The versioned branch and its tag name the same orphan commit, so `marketplace add radius-project/ai-extensions#releases/radius/v0.1.0` and `#radius@0.1.0` install exactly the same tree, and neither redirects to edge. Its catalog points `source.ref` at that branch.
 
-> Each catalog entry follows its own `<plugin>@edge` during preview and switches to a released `<plugin>@<version>` after that plugin's first stable release; add an explicit generated marketplace branch to pin edge or one exact version independently of that default.
+> Installing from the ai-extensions repository gives edge, by design, and the official release channel is Awesome Copilot. Add an explicit generated marketplace branch or tag to pin edge or one exact version.
 
 ### Why a stable release publishes one tag
 

@@ -7,6 +7,7 @@ Each pattern shows one shape. Check the facts for your model with the type cards
 - A database whose credentials you choose
 - TLS to a managed database
 - A service whose Recipe makes the credential
+- An AWS service that uses IAM access
 - The Region of an AWS service
 - A credential property that takes a secret resource
 - The app's own secrets
@@ -108,6 +109,23 @@ Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recip
 - Part of a value that you compose: give the container a connection, `connections: { rediscache: { source: redisCache.id } }`, and use `$(CONNECTION_REDISCACHE_ACCESSKEY)` inside an env value. The containers Recipe sets `CONNECTION_<CONNECTION NAME>_<KEY>` for each property and secret of a connected resource, unless the connection sets `disableDefaultEnvVars: true`. Each name is the connection key and the key in upper case, with no `_` added: the connection `redisCache` and the key `accessKey` give `CONNECTION_REDISCACHE_ACCESSKEY`. In a plain env value, Kubernetes expands `$(NAME)` only for secret-backed variables and plain values whose names sort before it. Ordinary `CONNECTION_*` values come last, so a plain value cannot read them.
 
 Do not invent a password for these services.
+
+## An AWS service that uses IAM access
+
+On AWS, object storage, AI models, search, and each custom type that declares `awsIamPolicy` give the app access through its container's IAM role, not a key. The containers Recipe adds a resource's access to the role only when the container has a connection to it, so give each container that uses such a resource one, even when it also reads the resource's outputs. The predefined types get `awsIamPolicy` from the AWS deploy even when their type cards lack it, so a card without it is not a gap:
+
+```bicep
+connections: {
+  orders: {
+    source: ordersQueue.id
+    disableDefaultEnvVars: true
+  }
+}
+```
+
+This keeps the Stage 1 connection; it does not add one. Remove the Stage 1 `dependsOn` entry for the resource, as for any reference. Without the connection the model deploys, and the app's calls fail with `AccessDenied`. The check fails on it as `aws-iam-connection`.
+
+The pods get credentials for the role through EKS Pod Identity, and the app's AWS SDK finds them through its default credentials. Set the resource's identifiers, such as a bucket or queue name, a URL, and its Region, from its outputs. Do not add an access key, a secret key, or a profile setting. If the app's code works only with keys that it reads from its own settings, name that gap in your reply.
 
 ## The Region of an AWS service
 
