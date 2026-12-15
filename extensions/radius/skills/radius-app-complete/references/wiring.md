@@ -5,6 +5,7 @@ Each pattern shows one shape. Check the facts for your model with the type cards
 ## Contents
 
 - A database whose credentials you choose
+- TLS to a managed database
 - A service whose Recipe makes the credential
 - The Region of an AWS service
 - A credential property that takes a secret resource
@@ -49,7 +50,49 @@ env: {
 }
 ```
 
-The managed cloud databases require TLS by default. Turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them. A connection to a database does not pass its password to the container, so read it from your secret as above.
+A connection to a database does not pass its password to the container, so read it from your secret as above.
+
+## TLS to a managed database
+
+The managed cloud databases require TLS by default. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them.
+
+On Azure, turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Azure's database certificates chain to CAs that default trust stores have.
+
+On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Amazon RDS CA, which default trust stores lack, so a client that verifies the server fails without it. The Recipe of each of these types stores the CA bundle as `ca.pem` in a Kubernetes Secret. Mount it in each container that connects to the database, and point the client at the file:
+
+```bicep
+// On the containers resource, one volume for each of these databases that it connects to.
+// The Recipe names the Secret with this expression: copy it with your database's symbolic name.
+volumes: {
+  postgresDbCa: {
+    secretName: '${length(postgresDb.name) <= 43 && postgresDb.name == toLower(postgresDb.name) ? postgresDb.name : '${toLower(take(postgresDb.name, 29))}-${uniqueString(postgresDb.name)}'}-rds-ca'
+  }
+}
+// On each container that connects to it:
+volumeMounts: [
+  {
+    volumeName: 'postgresDbCa'
+    mountPath: '/etc/ssl/rds/postgres'
+  }
+]
+```
+
+Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/postgres/ca.pem`. Set it in the client's setting, in the form that its parser reads, and verify the server:
+
+| Client | Setting |
+| --- | --- |
+| libpq: psql, psycopg, pgx, Ruby pg | `sslmode=verify-full&sslrootcert=<file>` in the URL, or `PGSSLMODE=verify-full` and `PGSSLROOTCERT=<file>` |
+| node-postgres (`pg`) | `sslmode=verify-full&sslrootcert=<file>` in the connection string, or `ssl: { ca: <file contents> }`. It reads `sslmode=require` as `verify-full`, so `require` without the CA fails. |
+| Npgsql | `SSL Mode=VerifyFull;Root Certificate=<file>` |
+| mysql2 and mysql for Node.js | `ssl: { ca: <file contents> }` |
+| MySQL CLI and C clients, PyMySQL, mysqlclient | `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<file>`, or `ssl_ca=<file>` |
+| MongoDB drivers for Node.js, Python, and Go, mongosh | `tls=true&tlsCAFile=<file>` in the URI, or the app's own CA file setting |
+| tedious and mssql for Node.js | `options: { encrypt: true, cryptoCredentialsDetails: { ca: <file contents> } }` |
+| ODBC Driver 18, .NET on Linux (SqlClient, the MongoDB driver), Go `crypto/tls` | `SSL_CERT_FILE=<file>`. It replaces the system trust store, so use it only when the process makes no other TLS calls. |
+| JDBC | PostgreSQL: `sslmode=verify-full&sslrootcert=<file>`. MariaDB Connector/J: `serverSslCert=<file>`. MySQL Connector/J, the SQL Server driver, and the Java MongoDB driver read only a trust store (`trustCertificateKeyStoreUrl`, `trustStore`, `javax.net.ssl.trustStore`): when the image has `keytool`, build one from the file in `command` before the app starts. |
+| A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. |
+
+When the client can't take the file, name it as a gap. Never add a parameter or a secret for the CA: deploy fills a `@secure()` parameter that has no default with random characters. On Azure, add no such volume: no Azure Recipe creates the Secret.
 
 ## A service whose Recipe makes the credential
 

@@ -5900,3 +5900,405 @@ describe("security rules", () => {
     }
   );
 });
+
+describe("TLS CA rules of a completed model", () => {
+  const rules = pathToFileURL(
+    path.join(
+      root,
+      "extensions/radius/skills/radius-app-bicep/scripts/tls-ca-rules.mjs"
+    )
+  ).href;
+  const secretType = "Radius.Security/secrets@2025-08-01-preview";
+  const databaseTypes = [
+    "Radius.Data/mySqlDatabases",
+    "Radius.Data/postgreSqlDatabases",
+    "Radius.Data/sqlServerDatabases",
+    "Radius.Data/mongoDatabases"
+  ];
+  const canonical = (symbol: string) =>
+    `[format('{0}-rds-ca', if(and(lessOrEquals(length(reference('${symbol}').name), 43), equals(reference('${symbol}').name, toLower(reference('${symbol}').name))), reference('${symbol}').name, format('{0}-{1}', toLower(take(reference('${symbol}').name, 29)), uniqueString(reference('${symbol}').name))))]`;
+
+  function runComplete(compiled: string, args: string[]) {
+    const directory = temporaryDirectory();
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, ...fakeBicep(directory, sarif([]), 0, compiled) }
+    });
+  }
+  const aws = ["--provider", "aws", "--stage", "complete"];
+  const azure = ["--provider", "azure", "--stage", "complete"];
+
+  function database(type: string, name: string) {
+    return {
+      type: `${type}@2025-08-01-preview`,
+      properties: { name, properties: { codeReference: "src/db.ts#L1" } }
+    };
+  }
+
+  function web(volumes: object | undefined, mounts: string[], extra = {}) {
+    return {
+      type: containersType,
+      properties: {
+        name: "web",
+        properties: {
+          codeReference: "src/web.ts#L1",
+          containers: {
+            web: {
+              image: "example/web:latest",
+              volumeMounts: mounts.map((volumeName) => ({
+                volumeName,
+                mountPath: `/etc/ssl/rds/${volumeName}`
+              })),
+              ...extra
+            }
+          },
+          ...(volumes === undefined ? {} : { volumes })
+        }
+      },
+      dependsOn: ["db"]
+    };
+  }
+
+  describe("a real compiled model", () => {
+    it("passes on AWS with each database's CA Secret mounted", () => {
+      const result = runComplete(bicepFixture("rds-ca-mount"), aws);
+      assert.equal(result.status, 0, result.stderr);
+    });
+
+    it("fails the same model on Azure, where no Recipe creates the Secret", () => {
+      const result = runComplete(bicepFixture("rds-ca-mount"), azure);
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        /error rds-ca-mount: web\.properties\.volumes\.postgresDbCa: the Azure Recipes create no Amazon RDS CA Secret/u
+      );
+      assert.match(result.stderr, /web\.properties\.volumes\.mongoDbCa/u);
+    });
+
+    it("fails an invented CA parameter and the missing mount on AWS", () => {
+      const result = runComplete(bicepFixture("ca-parameter"), aws);
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        /error rds-ca-mount: admin: admin connects to the AWS MongoDB database mongoDb, .* in the Kubernetes Secret mongo-rds-ca\. Add `volumes: \{ mongoDbCa: \{ secretName: '\$\{length\(mongoDb\.name\) <= 43/u
+      );
+      assert.match(
+        result.stderr,
+        /error ca-parameter: parameters\.documentDbCaBundle: the @secure\(\) parameter "documentDbCaBundle" feeds a CA certificate \(its name, admin\.containers\.admin\.env\.MONGODB_TLS_CA_FILE\)\. Deploy fills a @secure\(\) parameter that has no default with random characters/u
+      );
+    });
+
+    it("fails only the CA parameter on Azure", () => {
+      const result = runComplete(bicepFixture("ca-parameter"), azure);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /error ca-parameter: /u);
+      assert.doesNotMatch(result.stderr, /rds-ca-mount/u);
+    });
+
+    it("checks neither rule before the complete stage", () => {
+      for (const args of [
+        ["--provider", "aws"],
+        ["--provider", "aws", "--stage", "plan"]
+      ]) {
+        const result = runComplete(bicepFixture("ca-parameter"), args);
+        assert.equal(result.status, 0, result.stderr);
+      }
+    });
+  });
+
+  it("refuses an unknown stage before compiling", () => {
+    const result = runComplete(template({}), ["--stage", "deploy"]);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /--stage must be model, plan, or complete\./u);
+  });
+
+  it.each(databaseTypes)(
+    "fails a connection to %s without the mount",
+    (type) => {
+      const result = runComplete(
+        template({ db: database(type, "orders"), web: web(undefined, []) }),
+        aws
+      );
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        /error rds-ca-mount: web: web connects to the AWS .* database db, .* Kubernetes Secret orders-rds-ca\./u
+      );
+    }
+  );
+
+  it.each([
+    ["the rule's expression", "Orders", canonical("db")],
+    ["a literal of the rule's result", "orders", "orders-rds-ca"],
+    [
+      "a literal of the rule's hashed result",
+      "Orders",
+      "orders-dfj3e4nbaslju-rds-ca"
+    ],
+    [
+      "a shorter expression that gives the same name",
+      "orders",
+      "[format('{0}-rds-ca', reference('db').name)]"
+    ],
+    [
+      "the expression for a name from a parameter default",
+      "[format('{0}-db', parameters('prefix'))]",
+      canonical("db")
+    ]
+  ])("accepts %s", (_, name, secretName) => {
+    const result = runComplete(
+      template(
+        {
+          db: database("Radius.Data/postgreSqlDatabases", name),
+          web: web({ dbCa: { secretName } }, ["DBCA"])
+        },
+        { prefix: { type: "string", defaultValue: "Orders" } }
+      ),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    [
+      "a shorter expression for a name the rule hashes",
+      "Orders",
+      "[format('{0}-rds-ca', reference('db').name)]"
+    ],
+    ["a literal for another name", "orders", "users-rds-ca"],
+    [
+      "an expression that reads a parameter without a default",
+      "orders",
+      "[parameters('caSecret')]"
+    ],
+    [
+      "a shorter expression when the name is unknown",
+      "[parameters('caSecret')]",
+      "[format('{0}-rds-ca', reference('db').name)]"
+    ]
+  ])("fails %s", (_, name, secretName) => {
+    const result = runComplete(
+      template(
+        {
+          db: database("Radius.Data/postgreSqlDatabases", name),
+          web: web({ dbCa: { secretName } }, ["dbCa"])
+        },
+        { caSecret: { type: "string" } }
+      ),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error rds-ca-mount: web: web connects to/u);
+  });
+
+  it("fails a CA volume that no container mounts", () => {
+    const result = runComplete(
+      template({
+        db: database("Radius.Data/mySqlDatabases", "orders"),
+        web: web({ dbCa: { secretName: "orders-rds-ca" } }, [])
+      }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error rds-ca-mount: web: the volume dbCa holds the Amazon RDS CA of db, and no container mounts it\./u
+    );
+  });
+
+  it("needs no mount for a service whose certificates default trust stores have", () => {
+    const result = runComplete(
+      template({
+        db: database("Radius.Data/redisCaches", "cache"),
+        web: web(undefined, [])
+      }),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("checks a local module with its own path", () => {
+    const result = runComplete(
+      template({
+        data: localModuleResources({
+          db: database("Radius.Data/mongoDatabases", "orders"),
+          web: web(undefined, [])
+        })
+      }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error rds-ca-mount: data\.web: web connects/u);
+  });
+
+  describe("a @secure() parameter that feeds a CA certificate", () => {
+    const secure = { type: "securestring" };
+    function secret(data: object) {
+      return {
+        type: secretType,
+        properties: {
+          name: "app-secrets",
+          properties: { codeReference: "src/secrets.ts#L1", data }
+        }
+      };
+    }
+    function app(env: object, data: object, mounts: object[] = []) {
+      return template(
+        {
+          appSecrets: secret(data),
+          web: {
+            type: containersType,
+            properties: {
+              name: "web",
+              properties: {
+                codeReference: "src/web.ts#L1",
+                containers: {
+                  web: {
+                    image: "example/web:latest",
+                    env,
+                    volumeMounts: mounts
+                  }
+                },
+                volumes: {
+                  secrets: { secretName: "[reference('appSecrets').name]" }
+                }
+              }
+            }
+          }
+        },
+        { blob: secure, sessionSecret: secure, tlsCertificate: secure }
+      );
+    }
+
+    it.each([
+      [
+        "a secret key that names a CA",
+        {},
+        { caBundle: { value: "[parameters('blob')]" } },
+        "appSecrets.data.caBundle"
+      ],
+      [
+        "a CA setting directly",
+        { NODE_EXTRA_CA_CERTS: { value: "[parameters('blob')]" } },
+        {},
+        "web.containers.web.env.NODE_EXTRA_CA_CERTS"
+      ],
+      [
+        "a CA setting through secretKeyRef",
+        {
+          SSL_CERT_FILE: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: "[reference('appSecrets').name]",
+                key: "blob"
+              }
+            }
+          }
+        },
+        { blob: { value: "[parameters('blob')]" } },
+        "web.containers.web.env.SSL_CERT_FILE"
+      ],
+      [
+        "a CA setting through a mounted file",
+        { tlsCAFile: { value: "/run/secrets/app/blob" } },
+        { blob: { value: "[parameters('blob')]" } },
+        "web.containers.web.env.tlsCAFile"
+      ]
+    ])("fails %s", (_, env, data, target) => {
+      const result = runComplete(
+        app(env, data, [
+          { volumeName: "secrets", mountPath: "/run/secrets/app/" }
+        ]),
+        azure
+      );
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        new RegExp(
+          `error ca-parameter: parameters\\.blob: the @secure\\(\\) parameter "blob" feeds a CA certificate \\(${escapeRegExp(target)}\\)`,
+          "u"
+        )
+      );
+    });
+
+    it("accepts the app's own secrets and its own certificate", () => {
+      const result = runComplete(
+        app(
+          {
+            SESSION_SECRET: { value: "[parameters('sessionSecret')]" },
+            TLS_CERT_FILE: { value: "/run/secrets/app/tlsCertificate" }
+          },
+          {
+            sessionSecret: { value: "[parameters('sessionSecret')]" },
+            tlsCertificate: { value: "[parameters('tlsCertificate')]" }
+          },
+          [{ volumeName: "secrets", mountPath: "/run/secrets/app" }]
+        ),
+        aws
+      );
+      assert.equal(result.status, 0, result.stderr);
+    });
+  });
+
+  it.each([
+    ["documentDbCaBundle", true],
+    ["ME_CONFIG_MONGODB_TLS_CA_FILE", true],
+    ["tlsCAFile", true],
+    ["PGSSLROOTCERT", true],
+    ["sslrootcert", true],
+    ["NODE_EXTRA_CA_CERTS", true],
+    ["SSL_CERT_FILE", true],
+    ["javaxNetSslTrustStore", true],
+    ["REQUESTS_CA_BUNDLE", true],
+    ["CACHE_TTL", false],
+    ["TLS_CERT_FILE", false],
+    ["DB_CERTIFICATE_KEY", false],
+    ["LOCALE", false]
+  ])("treats %s as a CA setting: %s", async (name, expected) => {
+    const { namesCaCertificate } = await import(rules);
+    assert.equal(namesCaCertificate(name), expected);
+  });
+
+  describe("the Recipes' Secret name rule", () => {
+    const evaluated = JSON.parse(
+      bicepFixture("rds-ca-secret-names", "evaluated.json")
+    ) as {
+      contribFunction: string;
+      wiringExpression: string;
+      names: { name: string; contrib: string; wiring: string }[];
+    };
+
+    it("gives the name that Bicep gives for the Recipes' function and wiring.md", async () => {
+      const { rdsCaSecretName } = await import(rules);
+      for (const { name, contrib, wiring } of evaluated.names) {
+        assert.equal(rdsCaSecretName(name), contrib, name);
+        assert.equal(wiring, contrib, name);
+      }
+    });
+
+    it("is the same expression in the Recipes, wiring.md, and the check", async () => {
+      const { rdsCaSecretExpression } = await import(rules);
+      assert.equal(rdsCaSecretExpression("db"), evaluated.wiringExpression);
+      assert.equal(
+        evaluated.contribFunction.replace(
+          /^func rdsCaSecretName\(resourceName string\) string => /u,
+          ""
+        ),
+        evaluated.wiringExpression.replaceAll("db.name", "resourceName")
+      );
+      const wiringDoc = fs.readFileSync(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-complete/references/wiring.md"
+        ),
+        "utf8"
+      );
+      assert.ok(
+        wiringDoc.includes(rdsCaSecretExpression("postgresDb")),
+        "wiring.md shows the rule's expression"
+      );
+    });
+  });
+});

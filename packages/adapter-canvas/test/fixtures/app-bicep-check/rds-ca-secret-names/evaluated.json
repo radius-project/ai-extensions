@@ -1,0 +1,67 @@
+{
+  "bicep": "0.46.1 (545b338e2c), bicep console",
+  "contribFunction": "func rdsCaSecretName(resourceName string) string => '${length(resourceName) <= 43 && resourceName == toLower(resourceName) ? resourceName : '${toLower(take(resourceName, 29))}-${uniqueString(resourceName)}'}-rds-ca'",
+  "wiringExpression": "'${length(db.name) <= 43 && db.name == toLower(db.name) ? db.name : '${toLower(take(db.name, 29))}-${uniqueString(db.name)}'}-rds-ca'",
+  "names": [
+    {
+      "name": "db",
+      "contrib": "db-rds-ca",
+      "wiring": "db-rds-ca"
+    },
+    {
+      "name": "orders-db",
+      "contrib": "orders-db-rds-ca",
+      "wiring": "orders-db-rds-ca"
+    },
+    {
+      "name": "Orders",
+      "contrib": "orders-dfj3e4nbaslju-rds-ca",
+      "wiring": "orders-dfj3e4nbaslju-rds-ca"
+    },
+    {
+      "name": "MixedCase-DB",
+      "contrib": "mixedcase-db-ucsbygj52lgta-rds-ca",
+      "wiring": "mixedcase-db-ucsbygj52lgta-rds-ca"
+    },
+    {
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rds-ca"
+    },
+    {
+      "name": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "contrib": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-rds-ca",
+      "wiring": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbb-zckfywtboxg2u-rds-ca"
+    },
+    {
+      "name": "Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "contrib": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-rds-ca",
+      "wiring": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaa-lbeeoc5dsyyvu-rds-ca"
+    },
+    {
+      "name": "customer-orders-database-primary-replica-west-2",
+      "contrib": "customer-orders-database-prim-4tk3ibrbdtnna-rds-ca",
+      "wiring": "customer-orders-database-prim-4tk3ibrbdtnna-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxY",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2zgf5smawa7pe-rds-ca"
+    },
+    {
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-tail-that-runs-past-the-limit",
+      "contrib": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-rds-ca",
+      "wiring": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6e7pqprpawmok-rds-ca"
+    },
+    {
+      "name": "mongo_1",
+      "contrib": "mongo_1-rds-ca",
+      "wiring": "mongo_1-rds-ca"
+    },
+    {
+      "name": "Mongo-With-A-Very-Long-Name-That-Is-Over-The-Limit",
+      "contrib": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-rds-ca",
+      "wiring": "mongo-with-a-very-long-name-t-b7t3goc46ixhq-rds-ca"
+    }
+  ]
+}

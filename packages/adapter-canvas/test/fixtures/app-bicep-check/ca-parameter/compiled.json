@@ -1,0 +1,122 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "languageVersion": "2.0",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.46.1.21595",
+      "templateHash": "5304194087642638187"
+    }
+  },
+  "parameters": {
+    "environment": {
+      "type": "string"
+    },
+    "documentDbCaBundle": {
+      "type": "securestring",
+      "metadata": {
+        "description": "Public PEM contents from https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem."
+      }
+    }
+  },
+  "imports": {
+    "radius": {
+      "provider": "Radius",
+      "version": "edge"
+    }
+  },
+  "resources": {
+    "app": {
+      "import": "radius",
+      "type": "Radius.Core/applications@2025-08-01-preview",
+      "properties": {
+        "name": "test-app",
+        "properties": {
+          "environment": "[parameters('environment')]"
+        }
+      }
+    },
+    "mongoDb": {
+      "import": "radius",
+      "type": "Radius.Data/mongoDatabases@2025-08-01-preview",
+      "properties": {
+        "name": "mongo",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "lib/db.js#L1"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "caSecret": {
+      "import": "radius",
+      "type": "Radius.Security/secrets@2025-08-01-preview",
+      "properties": {
+        "name": "admin-ui",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "config.default.js#L1",
+          "data": {
+            "bundle": {
+              "value": "[parameters('documentDbCaBundle')]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "admin": {
+      "import": "radius",
+      "type": "Radius.Compute/containers@2025-08-01-preview",
+      "properties": {
+        "name": "admin",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "config.default.js#L2",
+          "containers": {
+            "admin": {
+              "image": "example.invalid/admin:latest",
+              "env": {
+                "MONGO_URL": {
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "secretName": "[reference('mongoDb').properties.secrets.name]",
+                      "key": "connectionString"
+                    }
+                  }
+                },
+                "MONGODB_TLS_CA_FILE": {
+                  "value": "/run/secrets/admin-ui/bundle"
+                }
+              },
+              "volumeMounts": [
+                {
+                  "volumeName": "secrets",
+                  "mountPath": "/run/secrets/admin-ui"
+                }
+              ]
+            }
+          },
+          "volumes": {
+            "secrets": {
+              "secretName": "[reference('caSecret').name]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app",
+        "caSecret",
+        "mongoDb"
+      ]
+    }
+  }
+}

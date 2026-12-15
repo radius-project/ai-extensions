@@ -1,0 +1,164 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "languageVersion": "2.0",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.46.1.21595",
+      "templateHash": "7439868691076052434"
+    }
+  },
+  "parameters": {
+    "environment": {
+      "type": "string"
+    },
+    "postgresPassword": {
+      "type": "securestring"
+    }
+  },
+  "variables": {
+    "postgresUsername": "myadmin"
+  },
+  "imports": {
+    "radius": {
+      "provider": "Radius",
+      "version": "edge"
+    }
+  },
+  "resources": {
+    "app": {
+      "import": "radius",
+      "type": "Radius.Core/applications@2025-08-01-preview",
+      "properties": {
+        "name": "test-app",
+        "properties": {
+          "environment": "[parameters('environment')]"
+        }
+      }
+    },
+    "postgresDb": {
+      "import": "radius",
+      "type": "Radius.Data/postgreSqlDatabases@2025-08-01-preview",
+      "properties": {
+        "name": "orders-db",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "src/db.ts#L1",
+          "username": "[variables('postgresUsername')]",
+          "password": "[parameters('postgresPassword')]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "mongoDb": {
+      "import": "radius",
+      "type": "Radius.Data/mongoDatabases@2025-08-01-preview",
+      "properties": {
+        "name": "Catalog-Documents-Database-For-The-Storefront",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "src/catalog.ts#L1"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "appSecrets": {
+      "import": "radius",
+      "type": "Radius.Security/secrets@2025-08-01-preview",
+      "properties": {
+        "name": "app-secrets",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "src/db.ts#L2",
+          "data": {
+            "postgresPassword": {
+              "value": "[parameters('postgresPassword')]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "web": {
+      "import": "radius",
+      "type": "Radius.Compute/containers@2025-08-01-preview",
+      "properties": {
+        "name": "web",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]",
+          "codeReference": "src/web.ts#L1",
+          "containers": {
+            "web": {
+              "image": "example.invalid/web:latest",
+              "env": {
+                "DB_HOST": {
+                  "value": "[reference('postgresDb').properties.host]"
+                },
+                "DB_PASSWORD": {
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "secretName": "[reference('appSecrets').name]",
+                      "key": "postgresPassword"
+                    }
+                  }
+                },
+                "PGSSLMODE": {
+                  "value": "verify-full"
+                },
+                "PGSSLROOTCERT": {
+                  "value": "/etc/ssl/rds/orders-db/ca.pem"
+                },
+                "MONGO_URL": {
+                  "valueFrom": {
+                    "secretKeyRef": {
+                      "secretName": "[reference('mongoDb').properties.secrets.name]",
+                      "key": "connectionString"
+                    }
+                  }
+                },
+                "MONGO_TLS_CA_FILE": {
+                  "value": "/etc/ssl/rds/catalog/ca.pem"
+                }
+              },
+              "volumeMounts": [
+                {
+                  "volumeName": "postgresDbCa",
+                  "mountPath": "/etc/ssl/rds/orders-db"
+                },
+                {
+                  "volumeName": "mongoDbCa",
+                  "mountPath": "/etc/ssl/rds/catalog"
+                }
+              ]
+            }
+          },
+          "volumes": {
+            "postgresDbCa": {
+              "secretName": "[format('{0}-rds-ca', if(and(lessOrEquals(length(reference('postgresDb').name), 43), equals(reference('postgresDb').name, toLower(reference('postgresDb').name))), reference('postgresDb').name, format('{0}-{1}', toLower(take(reference('postgresDb').name, 29)), uniqueString(reference('postgresDb').name))))]"
+            },
+            "mongoDbCa": {
+              "secretName": "[format('{0}-rds-ca', if(and(lessOrEquals(length(reference('mongoDb').name), 43), equals(reference('mongoDb').name, toLower(reference('mongoDb').name))), reference('mongoDb').name, format('{0}-{1}', toLower(take(reference('mongoDb').name, 29)), uniqueString(reference('mongoDb').name))))]"
+            }
+          }
+        }
+      },
+      "dependsOn": [
+        "app",
+        "appSecrets",
+        "mongoDb",
+        "postgresDb"
+      ]
+    }
+  }
+}

@@ -1658,7 +1658,13 @@ function checkProviderValues(
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
-async function check(app, staged, baseline = null, provider = null) {
+async function check(
+  app,
+  staged,
+  baseline = null,
+  provider = null,
+  stage = null
+) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
   // reports the check as unavailable (exit 2) instead of failing to load
@@ -1667,6 +1673,8 @@ async function check(app, staged, baseline = null, provider = null) {
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
   const providerRules =
     provider === null ? null : await import("./provider-value-rules.mjs");
+  const tlsCaRules =
+    stage === "complete" ? await import("./tls-ca-rules.mjs") : null;
   try {
     await prepareGhcrBicep(app);
   } catch (error) {
@@ -1801,6 +1809,11 @@ async function check(app, staged, baseline = null, provider = null) {
       app,
       provider
     );
+  const tlsCaProblems =
+    tlsCaRules === null ? [] : tlsCaRules.tlsCaProblems(template, provider);
+  for (const problem of tlsCaProblems) {
+    report(`${app}: error ${problem}`);
+  }
   return (
       securityRuleDisabled ||
         compilerFailed ||
@@ -1812,7 +1825,8 @@ async function check(app, staged, baseline = null, provider = null) {
         usernameCopy ||
         lostConnection ||
         misplacedSecureParameter ||
-        providerValue
+        providerValue ||
+        tlsCaProblems.length > 0
     ) ?
       EXIT_MODEL_INVALID
     : EXIT_SUCCESS;
@@ -1845,13 +1859,24 @@ async function main() {
       return EXIT_CHECK_UNAVAILABLE;
     }
   }
+  // The stage whose rules the model must meet. `complete` adds the TLS CA
+  // rules, for the provider when one is given.
+  const stageFlag = process.argv.indexOf("--stage");
+  let stage = null;
+  if (stageFlag !== -1) {
+    stage = process.argv[stageFlag + 1];
+    if (stage !== "model" && stage !== "plan" && stage !== "complete") {
+      console.error("--stage must be model, plan, or complete.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false, baseline, provider);
+    return await check(app, false, baseline, provider, stage);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1877,7 +1902,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true, baseline, provider);
+  const status = await check(app, true, baseline, provider, stage);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.
