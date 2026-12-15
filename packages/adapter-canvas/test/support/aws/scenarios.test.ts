@@ -9,11 +9,13 @@ import {
   CLUSTER,
   completedSetup,
   createAwsScenario,
+  createDeleteOperation,
   deleteWorkflowProblem,
   ENVIRONMENT,
   REGION,
   ROLE,
   ROLE_ARN,
+  runDelete,
   type AwsScenario
 } from "./scenarios.js";
 
@@ -64,5 +66,25 @@ describe("the fake delete workflow", () => {
     const s = await setUp();
     s.aws.clusters.get(`${REGION}:${CLUSTER}`)?.entries.delete(ROLE_ARN);
     expect(deleteWorkflowProblem(s)).toMatch(/Unauthorized/);
+  });
+
+  it("refuses, as the real guard does, while an app is deployed, and changes nothing", async () => {
+    const s = await setUp();
+    s.appsDeployed = true;
+    const aws = s.aws.snapshot();
+    const op = createDeleteOperation(s);
+    await runDelete(s, op);
+    expect(op.state).toBe("action_required");
+    expect(s.aws.snapshot()).toEqual(aws);
+    expect(s.github.environment(ENVIRONMENT)).toBeDefined();
+  });
+
+  it("fails its preflight before its guard", async () => {
+    const s = await setUp();
+    s.appsDeployed = true;
+    s.aws.clusters.get(`${REGION}:${CLUSTER}`)?.entries.delete(ROLE_ARN);
+    const op = createDeleteOperation(s);
+    await runDelete(s, op);
+    expect(op.failure?.code).toBe("radius-env-delete-failed");
   });
 });
