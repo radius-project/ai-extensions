@@ -97,9 +97,6 @@ export function verifyDeploymentWorkflowInputs(
   }).verifyAppFileInput(repo, branch, environment);
 }
 
-// Removed from target repos so it cannot double-trigger beside the dispatcher.
-export const LEGACY_DEPLOY_WORKFLOW_FILE = "radius-deploy.yml";
-
 export interface ProviderWorkflowOptions {
   fetchTemplate?(file: string, ref: string): Promise<string>;
   // Commit the AWS provider workflows and keep the dispatchers' `aws:` jobs.

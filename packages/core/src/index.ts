@@ -374,7 +374,9 @@ export {
   DELETE_AZURE_FILE,
   DELETE_AWS_FILE,
   AWS_BICEP_TYPES,
-  AWS_RADIUS_TYPES
+  AWS_RADIUS_TYPES,
+  LEGACY_DEPLOY_WORKFLOW_FILE,
+  RADIUS_AUTHORED_WORKFLOW_PATHS
 } from "./workflows/index.js";
 export type {
   DeployWorkflowFiles,

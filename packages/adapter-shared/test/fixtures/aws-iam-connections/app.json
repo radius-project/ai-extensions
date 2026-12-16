@@ -6,7 +6,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.46.1.21595",
-      "templateHash": "2520775827783925833"
+      "templateHash": "1999273053286645802"
     }
   },
   "parameters": {
@@ -48,7 +48,8 @@
       "one": 1,
       "two": 2
     },
-    "joined": "[concat(take(variables('fixed'), 1), skip(variables('pair'), 1))]"
+    "joined": "[concat(take(variables('fixed'), 1), skip(variables('pair'), 1))]",
+    "spread": "[flatten(createArray(take(variables('fixed'), 1), createArray('z')))]"
   },
   "imports": {
     "radius": {
@@ -261,6 +262,42 @@
         "app"
       ]
     },
+    "fromSpread": {
+      "copy": {
+        "name": "fromSpread",
+        "count": "[length(variables('spread'))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('fromspread-{0}', uniqueString(string(variables('spread')[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
+    "fromInlineSpread": {
+      "copy": {
+        "name": "fromInlineSpread",
+        "count": "[length(flatten(createArray(variables('pair'), createArray('c'))))]"
+      },
+      "import": "radius",
+      "type": "Radius.Storage/objectStorage@2025-08-01-preview",
+      "properties": {
+        "name": "[format('frominlinespread-{0}', uniqueString(string(flatten(createArray(variables('pair'), createArray('c')))[copyIndex()])))]",
+        "properties": {
+          "environment": "[parameters('environment')]",
+          "application": "[reference('app').id]"
+        }
+      },
+      "dependsOn": [
+        "app"
+      ]
+    },
     "fromRangeOfParameter": {
       "copy": {
         "name": "fromRangeOfParameter",
@@ -387,6 +424,21 @@
             "fromJoined1": {
               "source": "[reference(format('fromJoined[{0}]', 1)).id]"
             },
+            "fromSpread0": {
+              "source": "[reference(format('fromSpread[{0}]', 0)).id]"
+            },
+            "fromSpread1": {
+              "source": "[reference(format('fromSpread[{0}]', 1)).id]"
+            },
+            "fromInlineSpread0": {
+              "source": "[reference(format('fromInlineSpread[{0}]', 0)).id]"
+            },
+            "fromInlineSpread1": {
+              "source": "[reference(format('fromInlineSpread[{0}]', 1)).id]"
+            },
+            "fromInlineSpread2": {
+              "source": "[reference(format('fromInlineSpread[{0}]', 2)).id]"
+            },
             "fromRangeOfParameter0": {
               "source": "[reference(format('fromRangeOfParameter[{0}]', 0)).id]"
             }
@@ -397,6 +449,7 @@
         "app",
         "bucket",
         "fromBuilt",
+        "fromInlineSpread",
         "fromItems",
         "fromJoined",
         "fromLiteral",
@@ -405,6 +458,7 @@
         "fromRangeOfLength",
         "fromRangeOfParameter",
         "fromRangeOfVariable",
+        "fromSpread",
         "fromVariable",
         "ranged"
       ]

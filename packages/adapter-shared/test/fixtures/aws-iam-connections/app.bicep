@@ -12,6 +12,7 @@ var nested = [for name in built: name]
 var two = 2
 var keyed = { one: 1, two: 2 }
 var joined = concat(take(fixed, 1), skip(pair, 1))
+var spread = [...take(fixed, 1), 'z']
 
 resource app 'Radius.Core/applications@2025-08-01-preview' = {
   name: 'app'
@@ -108,6 +109,22 @@ resource fromJoined 'Radius.Storage/objectStorage@2025-08-01-preview' = [for nam
   }
 }]
 
+resource fromSpread 'Radius.Storage/objectStorage@2025-08-01-preview' = [for name in spread: {
+  name: 'fromspread-${uniqueString(string(name))}'
+  properties: {
+    environment: environment
+    application: app.id
+  }
+}]
+
+resource fromInlineSpread 'Radius.Storage/objectStorage@2025-08-01-preview' = [for name in [...pair, 'c']: {
+  name: 'frominlinespread-${uniqueString(string(name))}'
+  properties: {
+    environment: environment
+    application: app.id
+  }
+}]
+
 resource fromRangeOfParameter 'Radius.Storage/objectStorage@2025-08-01-preview' = [for i in range(0, length(names)): {
   name: 'fromrangeofparameter-${uniqueString(string(i))}'
   properties: {
@@ -171,6 +188,11 @@ resource connected 'Radius.Compute/containers@2025-08-01-preview' = {
       fromItems1: { source: fromItems[1].id }
       fromJoined0: { source: fromJoined[0].id }
       fromJoined1: { source: fromJoined[1].id }
+      fromSpread0: { source: fromSpread[0].id }
+      fromSpread1: { source: fromSpread[1].id }
+      fromInlineSpread0: { source: fromInlineSpread[0].id }
+      fromInlineSpread1: { source: fromInlineSpread[1].id }
+      fromInlineSpread2: { source: fromInlineSpread[2].id }
       fromRangeOfParameter0: { source: fromRangeOfParameter[0].id }
     }
   }
@@ -185,6 +207,8 @@ resource connected 'Radius.Compute/containers@2025-08-01-preview' = {
     fromRangeOfVariable
     fromItems
     fromJoined
+    fromSpread
+    fromInlineSpread
     fromRangeOfParameter
   ]
 }
