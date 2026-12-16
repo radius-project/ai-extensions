@@ -1017,6 +1017,34 @@ describe("deployment workflow production bindings", () => {
     );
   });
 
+  it("uses the deploy's provider without reading the environment's", async () => {
+    const h = await protectedAzureOnlyBranch();
+    h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
+    const log = vi.fn();
+    await h.workflows.ensureOnBranch(
+      "owner/app",
+      "topic",
+      "dev",
+      log,
+      vi.fn(),
+      "azure"
+    );
+    expect(h.ports.commitFile).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+    h.ports.commitFile.mockResolvedValue(true);
+    const written = vi.fn();
+    await h.workflows.ensureOnBranch(
+      "owner/app",
+      "topic",
+      "dev",
+      vi.fn(),
+      written,
+      "aws"
+    );
+    expect(written).toHaveBeenCalledExactlyOnceWith(DEPLOY_AWS_FILE);
+    expect(h.ports.environmentProvider).not.toHaveBeenCalled();
+  });
+
   it("publishes the AWS workflow for an AWS environment on an open branch", async () => {
     const h = await protectedAzureOnlyBranch();
     h.ports.environmentProvider.mockResolvedValue("aws");

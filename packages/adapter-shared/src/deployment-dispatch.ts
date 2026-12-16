@@ -121,7 +121,8 @@ export interface DeployDispatchDependencies {
     branch: string,
     environment: string,
     log: (message: string) => void,
-    onWorkflowWritten: (file: string) => void
+    onWorkflowWritten: (file: string) => void,
+    provider: string
   ): Promise<void>;
   ensureWorkflowsCurrent(
     repo: string,
@@ -943,7 +944,8 @@ export function createDeployDispatchService(
           log,
           (file) => {
             if (file === deployWorkflowFile) publishedDispatcher = true;
-          }
+          },
+          provider
         );
         assertDispatchCurrent(request);
       } catch (e) {

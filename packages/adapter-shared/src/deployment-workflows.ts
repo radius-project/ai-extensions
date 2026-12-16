@@ -93,13 +93,16 @@ export function createDeploymentWorkflows(
   // A dispatcher committed before AWS has no AWS job. It still deploys Azure,
   // so a branch that declined the update keeps working until an environment
   // saved as AWS needs that job.
+  // A known deploy provider stands in for the environment's saved one.
   const awsFileUnneeded = async (
     dispatcherJobs: Record<string, unknown>[],
     repo: string,
-    environment: string
+    environment: string,
+    provider = ""
   ) =>
     !routesTo(dispatcherJobs, DEPLOY_AWS_FILE).length &&
-    (await ports.environmentProvider(repo, environment)) !== "aws";
+    (provider || (await ports.environmentProvider(repo, environment))) !==
+      "aws";
   const jobsOf = (workflow: Record<string, unknown>) =>
     Object.values(workflowRecord(workflow.jobs)).map((value) =>
       workflowRecord(value)
@@ -294,7 +297,8 @@ export function createDeploymentWorkflows(
     branch: string,
     environment: string,
     log: (message: string) => void,
-    onWorkflowWritten: (file: string) => void
+    onWorkflowWritten: (file: string) => void,
+    provider = ""
   ): Promise<void> {
     if (!repo || !branch) return;
     const presence = await Promise.all(
@@ -333,7 +337,8 @@ export function createDeploymentWorkflows(
             awsFileUnneeded(
               jobsOf(workflowRecord(parse(source))),
               repo,
-              environment
+              environment,
+              provider
             )
         )
         .catch(() => false);
