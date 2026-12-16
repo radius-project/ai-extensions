@@ -1734,7 +1734,30 @@ param registryPassword string
     assert.equal(result.status, 1);
     assert.match(
       result.stderr,
-      /error generated-parameter-value: parameter "key": deploy reads no rules from the model's source, but Bicep compiles minLength 32\./u
+      /error generated-parameter-value: parameter "key": deploy reads no rules from the model's source, but Bicep compiles @secure\(\), minLength 32\./u
+    );
+  });
+
+  it("fails rules and @secure() on a user-defined type, which deploy doesn't read", () => {
+    const directory = temporaryDirectory();
+    const result = runChecker(
+      directory,
+      fakeBicep(
+        directory,
+        sarif([]),
+        0,
+        JSON.stringify({
+          definitions: { Secret: { type: "securestring", minLength: 32 } },
+          parameters: { key: { $ref: "#/definitions/Secret" } },
+          resources: {}
+        })
+      ),
+      "@secure()\n@minLength(32)\ntype Secret = string\nparam key Secret\n"
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /parameter "key": deploy reads no rules from the model's source, but Bicep compiles @secure\(\), minLength 32\. Declare it with type string/u
     );
   });
 

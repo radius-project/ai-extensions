@@ -58,17 +58,21 @@ export interface BicepParam extends BicepParamValueRules {
 
 interface DecoratorScan {
   depth: number;
-  mode: "code" | "string" | "multiline";
+  mode: "code" | "string" | "multiline" | "comment";
 }
 
 // Tracks open brackets through one line of a decorator, skipping strings and
 // comments, so a decorator written over several lines stays one decorator.
 function scanDecoratorLine(line: string, scan: DecoratorScan): void {
   for (let index = 0; index < line.length; index++) {
-    if (scan.mode === "multiline") {
-      if (line.startsWith("'''", index)) {
+    const closing =
+      scan.mode === "multiline" ? "'''"
+      : scan.mode === "comment" ? "*/"
+      : null;
+    if (closing !== null) {
+      if (line.startsWith(closing, index)) {
         scan.mode = "code";
-        index += 2;
+        index += closing.length - 1;
       }
       continue;
     }
@@ -79,7 +83,10 @@ function scanDecoratorLine(line: string, scan: DecoratorScan): void {
       continue;
     }
     if (line.startsWith("//", index)) return;
-    if (line.startsWith("'''", index)) {
+    if (line.startsWith("/*", index)) {
+      scan.mode = "comment";
+      index++;
+    } else if (line.startsWith("'''", index)) {
       scan.mode = "multiline";
       index += 2;
     } else if (character === "'") scan.mode = "string";
@@ -200,13 +207,14 @@ export function parseBicepParams(source: unknown): BicepParam[] {
       let decorator = line;
       const scan: DecoratorScan = { depth: 0, mode: "code" };
       scanDecoratorLine(line, scan);
-      // A decorator or `param` line can't be inside a decorator, so an
-      // unclosed decorator never swallows the `@secure()` or declaration
-      // after it.
+      // Outside a string or comment, a decorator or `param` line can't be
+      // inside a decorator, so an unclosed decorator never swallows the
+      // `@secure()` or declaration after it.
       while (
         scan.depth > 0 &&
         index + 1 < lines.length &&
-        !/^(?:@|param\s)/.test(lines[index + 1].trim())
+        (scan.mode !== "code" ||
+          !/^(?:@|param\s)/.test(lines[index + 1].trim()))
       ) {
         index++;
         decorator += "\n" + lines[index];
@@ -218,10 +226,13 @@ export function parseBicepParams(source: unknown): BicepParam[] {
       const argument = decorator.slice(named[0].length);
       if (name === "secure") pending.secure = true;
       else if (name === "description") {
-        const desc = argument.match(
-          /^\(\s*(?:'''([\s\S]*?)'''|'([\s\S]*?)')\s*\)/
-        );
-        if (desc) pending.description = desc[1] ?? desc[2];
+        const { code, strings } = maskBicep(argument);
+        const desc = /^\(\s*\u0000(\d+)\u0000\s*\)/.exec(code);
+        if (desc) {
+          const literal = strings[Number(desc[1])];
+          const quotes = literal.startsWith("'''") ? 3 : 1;
+          pending.description = literal.slice(quotes, -quotes);
+        }
       } else if (name === "minLength") pending.minLength = lengthRule(argument);
       else if (name === "maxLength") pending.maxLength = lengthRule(argument);
       else if (name === "metadata")

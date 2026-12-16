@@ -1705,34 +1705,58 @@ function checkMongoCredentials(mongoCredentialsProblems, template, app) {
 
 // Deploy fills each string parameter that has no default with a random value
 // that meets its @minLength, @maxLength, and the format and bytes in its
-// @metadata. It reads those rules from the model's source, not the compiled
-// template, so a rule it can't meet, or reads differently from Bicep, fails
-// the deployment.
+// @metadata. It reads those rules, and @secure(), from the model's source, not
+// the compiled template, so a rule it can't meet, or a parameter it reads
+// differently from Bicep, fails the deployment or publishes a secret.
 function checkGeneratedParameterValues(valueRules, template, app) {
   const declared = new Map(
     valueRules
       .parseBicepParams(readFileSync(app, "utf8"))
       .map((param) => [param.name, param])
   );
-  const fields = ["minLength", "maxLength", "format", "bytes"];
+  const fields = ["secure", "minLength", "maxLength", "format", "bytes"];
   const shown = (rules) =>
     fields
-      .filter((field) => rules?.[field] !== undefined)
-      .map(
-        (field) =>
-          `${field} ${typeof rules[field] === "string" ? JSON.stringify(rules[field]) : String(rules[field])}`
+      .filter((field) => rules?.[field] !== undefined && rules[field] !== false)
+      .map((field) =>
+        field === "secure" ? "@secure()"
+        : typeof rules[field] === "string" ?
+          `${field} ${JSON.stringify(rules[field])}`
+        : `${field} ${String(rules[field])}`
       )
       .join(", ") || "no rules";
+  const definitions =
+    isPlainObject(template.definitions) ? template.definitions : {};
   let failed = false;
-  for (const [name, declaration] of Object.entries(template.parameters ?? {})) {
-    if (!isPlainObject(declaration)) continue;
+  for (const [name, parameter] of Object.entries(template.parameters ?? {})) {
+    if (!isPlainObject(parameter)) continue;
+    // A parameter of a user-defined type takes its type and rules from the
+    // definition it references.
+    const reference =
+      typeof parameter.$ref === "string" ?
+        /^#\/definitions\/([^/]+)$/.exec(parameter.$ref)?.[1]
+      : undefined;
+    const definition =
+      reference !== undefined && isPlainObject(definitions[reference]) ?
+        definitions[reference]
+      : {};
+    const declaration = {
+      ...definition,
+      ...parameter,
+      metadata: {
+        ...(isPlainObject(definition.metadata) ? definition.metadata : {}),
+        ...(isPlainObject(parameter.metadata) ? parameter.metadata : {})
+      }
+    };
     if (valueRules.WORKFLOW_MANAGED_PARAMS.has(name)) continue;
     if (declaration.defaultValue !== undefined) continue;
     if (declaration.type !== "string" && declaration.type !== "securestring")
       continue;
-    const metadata =
-      isPlainObject(declaration.metadata) ? declaration.metadata : {};
-    const compiled = { type: "string" };
+    const { metadata } = declaration;
+    const compiled = {
+      type: "string",
+      secure: declaration.type === "securestring"
+    };
     if (declaration.minLength !== undefined)
       compiled.minLength = declaration.minLength;
     if (declaration.maxLength !== undefined)
@@ -1753,13 +1777,20 @@ function checkGeneratedParameterValues(valueRules, template, app) {
       );
       continue;
     }
-    // A parameter without rules gets the same value however deploy reads it.
+    // Deploy passes no value for a parameter it doesn't find, so only the
+    // rules of a missing one matter.
     const read = declared.get(name);
-    if (fields.some((field) => !Object.is(read?.[field], compiled[field]))) {
+    const differs =
+      read === undefined ?
+        fields.some(
+          (field) => field !== "secure" && compiled[field] !== undefined
+        )
+      : fields.some((field) => !Object.is(read[field], compiled[field]));
+    if (differs) {
       failed = true;
       report(
         `${app}: error generated-parameter-value: parameter ${JSON.stringify(name)}: deploy reads ${read === undefined ? "no declaration" : shown(read)} from the model's source, but Bicep compiles ${shown(compiled)}. ` +
-          "Write each decorator on its own lines directly above the param, as @minLength(<n>), @maxLength(<n>), and @metadata({ format: '<format>', bytes: <n> }) with literal values."
+          "Declare it with type string, and write each decorator on its own lines directly above the param, as @secure(), @minLength(<n>), @maxLength(<n>), and @metadata({ format: '<format>', bytes: <n> }) with literal values."
       );
     }
   }

@@ -269,6 +269,35 @@ param key string`)[0]
     });
   });
 
+  it("keeps @secure() across a block comment or decorator-like text in a description", () => {
+    expect(
+      parseBicepParams(`@secure()
+@description(
+  /* 1) Encryption key */
+  'Key'
+)
+param first string
+@secure()
+@description('''
+@see the docs
+param x is not a declaration
+''')
+@metadata({ /* the app's encoding */ format: 'hex' })
+param second string`)
+    ).toEqual([
+      expect.objectContaining({
+        name: "first",
+        secure: true,
+        description: "Key"
+      }),
+      expect.objectContaining({
+        name: "second",
+        secure: true,
+        format: "hex"
+      })
+    ]);
+  });
+
   it("leaves the description empty when it isn't a string literal", () => {
     expect(
       parseBicepParams("@description(text)\nparam key string")[0].description
@@ -307,14 +336,24 @@ param value string`)[0]
     ["@metadata({ format: 42 })", { format: "42" }],
     ["@metadata({ format: 'h${x}' })", { format: "'h${x}'" }],
     ["@metadata({ bytes: '32' })", { bytes: NaN }],
-    ["@metadata('not an object')", { format: undefined, bytes: undefined }],
-    ["@metadata({ format: 'hex' /* open", { format: undefined }],
-    ["@metadata({ format: '''hex })", { format: undefined }]
+    ["@metadata('not an object')", { format: undefined, bytes: undefined }]
   ])("keeps a rule it can't read from %s", (decorator, expected) => {
     expect(rules(`${decorator}\nparam value string`)[0]).toMatchObject(
       expected
     );
   });
+
+  it.each([
+    "@metadata({ format: 'hex' /* open",
+    "@metadata({ format: '''hex })"
+  ])(
+    "reads no declaration inside the unclosed comment or string of %s",
+    (decorator) => {
+      expect(
+        parseBicepParams(`@secure()\n${decorator}\nparam key string`)
+      ).toEqual([]);
+    }
+  );
 
   it("never lets an unclosed decorator swallow the next decorator", () => {
     expect(
