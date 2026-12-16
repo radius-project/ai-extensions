@@ -90,45 +90,80 @@ function scanDecoratorLine(line: string, scan: DecoratorScan): void {
   if (scan.mode === "string") scan.mode = "code";
 }
 
-const BICEP_STRING = /'''[\s\S]*?'''|'(?:[^'\\\n]|\\.)*'/g;
 const PLACEHOLDER = /^\u0000(\d+)\u0000$/;
-const BICEP_COMMENT = /\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+
+// Decorator text with comments removed and each string literal replaced by a
+// placeholder that indexes `strings`. One pass, so model text can't make it
+// slow. An unterminated string or comment runs to the end of its line or of
+// the text.
+function maskBicep(text: string): { code: string; strings: string[] } {
+  const strings: string[] = [];
+  let code = "";
+  let index = 0;
+  const take = (end: number): void => {
+    strings.push(text.slice(index, end));
+    code += `\u0000${strings.length - 1}\u0000`;
+    index = end;
+  };
+  while (index < text.length) {
+    if (text.startsWith("//", index)) {
+      const end = text.indexOf("\n", index);
+      index = end === -1 ? text.length : end;
+    } else if (text.startsWith("/*", index)) {
+      const end = text.indexOf("*/", index + 2);
+      index = end === -1 ? text.length : end + 2;
+    } else if (text.startsWith("'''", index)) {
+      const end = text.indexOf("'''", index + 3);
+      take(end === -1 ? text.length : end + 3);
+    } else if (text[index] === "'") {
+      let end = index + 1;
+      while (end < text.length && text[end] !== "'" && text[end] !== "\n")
+        end += text[end] === "\\" ? 2 : 1;
+      take(text[end] === "'" ? end + 1 : end);
+    } else code += text[index++];
+  }
+  return { code, strings };
+}
 
 // The `format` and `bytes` keys at the top level of a `@metadata({ ... })`
 // object. A nested object's keys are not the parameter's.
 function metadataRules(
   text: string
 ): Pick<BicepParamValueRules, "format" | "bytes"> {
-  const strings: string[] = [];
-  let body = text.replace(BICEP_STRING, (literal) => {
-    strings.push(literal);
-    return `\u0000${strings.length - 1}\u0000`;
-  });
-  body = body.replace(BICEP_COMMENT, "");
-  const open = body.indexOf("{");
-  const close = body.lastIndexOf("}");
+  const { code, strings } = maskBicep(text);
+  const open = code.indexOf("{");
+  const close = code.lastIndexOf("}");
   if (open === -1 || close < open) return {};
-  body = body.slice(open + 1, close);
-  for (let previous = ""; previous !== body;) {
-    previous = body;
-    body = body.replace(/\{[^{}]*\}|\[[^[\]]*\]/g, "");
+  let body = "";
+  let depth = 0;
+  for (const character of code.slice(open + 1, close)) {
+    if ("{[".includes(character)) depth++;
+    else if ("}]".includes(character)) depth--;
+    else if (depth === 0) body += character;
   }
-  // A plain string is its text. Escapes and interpolation are left as source,
-  // which no supported rule matches.
+  // A plain string is its text. Escapes, interpolation, and an unterminated
+  // string are left as source, which no supported rule matches.
   const stringValue = (token: string): string | null => {
     const placeholder = PLACEHOLDER.exec(token);
     if (placeholder === null) return null;
     const literal = strings[Number(placeholder[1])];
-    const inner =
-      literal.startsWith("'''") ? literal.slice(3, -3) : literal.slice(1, -1);
-    return /\\|\$\{/.test(inner) ? literal : inner;
+    const quotes = literal.startsWith("'''") ? 3 : 1;
+    const inner = literal.slice(quotes, -quotes);
+    return (
+        literal.length < quotes * 2 ||
+          !literal.endsWith("'".repeat(quotes)) ||
+          /\\|\$\{/.test(inner)
+      ) ?
+        literal
+      : inner;
   };
   const rules: Pick<BicepParamValueRules, "format" | "bytes"> = {};
-  for (const entry of body.matchAll(
-    /(?:^|[,\n])\s*(\u0000\d+\u0000|[A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^,\n]*)/g
-  )) {
-    const key = stringValue(entry[1]) ?? entry[1];
-    const value = entry[2].trim();
+  for (const entry of body.split(/[,\n]/)) {
+    const separator = entry.indexOf(":");
+    if (separator === -1) continue;
+    const rawKey = entry.slice(0, separator).trim();
+    const key = stringValue(rawKey) ?? rawKey;
+    const value = entry.slice(separator + 1).trim();
     if (key === "format") rules.format = stringValue(value) ?? value;
     if (key === "bytes")
       rules.bytes = /^\d+$/.test(value) ? Number(value) : NaN;
@@ -136,12 +171,8 @@ function metadataRules(
   return rules;
 }
 
-// A length argument is an integer literal, so it holds no string a comment
-// marker could be part of.
 const lengthRule = (argument: string): number => {
-  const match = /^\(\s*(\d+)\s*\)$/.exec(
-    argument.replace(BICEP_COMMENT, "").trim()
-  );
+  const match = /^\(\s*(\d+)\s*\)$/.exec(maskBicep(argument).code.trim());
   return match === null ? NaN : Number(match[1]);
 };
 

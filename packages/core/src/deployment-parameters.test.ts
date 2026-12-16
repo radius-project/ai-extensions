@@ -307,7 +307,9 @@ param value string`)[0]
     ["@metadata({ format: 42 })", { format: "42" }],
     ["@metadata({ format: 'h${x}' })", { format: "'h${x}'" }],
     ["@metadata({ bytes: '32' })", { bytes: NaN }],
-    ["@metadata('not an object')", { format: undefined, bytes: undefined }]
+    ["@metadata('not an object')", { format: undefined, bytes: undefined }],
+    ["@metadata({ format: 'hex' /* open", { format: undefined }],
+    ["@metadata({ format: '''hex })", { format: undefined }]
   ])("keeps a rule it can't read from %s", (decorator, expected) => {
     expect(rules(`${decorator}\nparam value string`)[0]).toMatchObject(
       expected
