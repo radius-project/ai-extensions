@@ -1,0 +1,113 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
+---
+name: Radius - Verify Credentials
+on:
+  push:
+    branches:
+      - "radius/setup-**"
+    paths:
+      - ".github/workflows/radius-verify-credentials.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to verify'
+        required: true
+        default: '{{ENV}}'
+
+permissions:
+  id-token: write
+  contents: read
+  # Mirrors the run-rad-commands deploy workflow so the GHCR push-permission
+  # check below tests the same token capability the deploy will rely on.
+  packages: write
+
+# Every step only reads AWS and the cluster. Canvas classifies a failed run
+# by the failed step's name and the words in the log, so a bad variable or
+# subnet fails a step whose name it never treats as a bypassable cause.
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: ${{ inputs.environment || '{{ENV}}' }}
+    steps:
+      - name: Check AWS environment variables
+        timeout-minutes: 1
+        uses: radius-project/ai-extensions/.github/extension/actions/validate-aws-inputs@{{RADIUS_REF}}
+        with:
+          role-arn: ${{ vars.AWS_ROLE_ARN }}
+          account-id: ${{ vars.AWS_ACCOUNT_ID }}
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+          require-subnet-ids: "true"
+          app-boundary-arn: ${{ vars.AWS_APP_BOUNDARY_ARN }}
+          require-app-boundary-arn: "true"
+
+      - name: Configure AWS Credentials
+        timeout-minutes: 3
+        uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS Credentials
+        timeout-minutes: 2
+        run: |
+          aws sts get-caller-identity
+          echo "✅ AWS OIDC login successful"
+
+      - name: Check the deploy role's AWS account
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-account-check@{{RADIUS_REF}}
+        with:
+          account-id: ${{ vars.AWS_ACCOUNT_ID }}
+
+      - name: Verify AWS subnets
+        id: subnets
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-subnet-check@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+
+      # Canvas matches this step name to classify cluster failures.
+      - name: Verify EKS Access
+        timeout-minutes: 4
+        uses: radius-project/ai-extensions/.github/extension/actions/eks-preflight@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+
+      # Verify AWS subnets skips its check when it can't read the cluster, so
+      # Verify EKS Access reports and classifies that failure. If the cluster
+      # is readable now, check the subnets here, failing when it still can't
+      # be read, so verify never passes with unchecked subnets. Keep "EKS" and
+      # "AKS" out of this name: Canvas reads them as a cluster failure that
+      # the user may skip.
+      - name: Recheck AWS subnets
+        if: ${{ steps.subnets.outputs.checked == 'false' }}
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/aws-subnet-check@{{RADIUS_REF}}
+        with:
+          region: ${{ vars.AWS_REGION }}
+          cluster-name: ${{ vars.AWS_EKS_CLUSTER_NAME }}
+          subnet-ids: ${{ vars.RADIUS_SUBNET_IDS }}
+          require-cluster: "true"
+
+      - name: Verify GHCR package push permission
+        uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}
+        with:
+          state-registry: ${{ vars.RADIUS_STATE_REGISTRY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Summary
+        env:
+          # A workflow_dispatch input is user-controlled, so it reaches the
+          # shell as data rather than script text.
+          VERIFIED_ENVIRONMENT: ${{ inputs.environment || '{{ENV}}' }}
+        run: |
+          echo "## ✅ Credentials Verified" >> $GITHUB_STEP_SUMMARY
+          echo "Environment: $VERIFIED_ENVIRONMENT" >> $GITHUB_STEP_SUMMARY
+          echo "Provider: aws" >> $GITHUB_STEP_SUMMARY
+          echo "GHCR package push: ${GHCR_PUSH_CHECK:-unknown}" >> $GITHUB_STEP_SUMMARY
