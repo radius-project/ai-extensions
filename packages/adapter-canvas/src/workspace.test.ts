@@ -1813,6 +1813,31 @@ describe("workspaceSourceChangedSince", () => {
     }
   );
 
+  it("is false after Radius workflow syncs and a committed model refresh", async () => {
+    const { dir, first } = await checkout();
+    try {
+      for (const file of [
+        "radius-verify-credentials.yml",
+        "delete-environment-azure.yml",
+        "delete-aws.yml",
+        "run-rad-commands.yml"
+      ]) {
+        await writeWorkflows(dir, [file]);
+        commitAll(
+          dir,
+          `Update ${file} to match upstream Radius workflow templates`
+        );
+      }
+      await fs.mkdir(path.join(dir, ".radius"), { recursive: true });
+      await fs.writeFile(path.join(dir, ".radius", "app.origin.json"), "{}\n");
+      commitAll(dir, "Refresh the Radius model's source commit");
+
+      expect(await workspaceSourceChangedSince(dir, first)).toBe(false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("is false when a later commit removed the legacy Radius deploy workflow", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rad-drift-"));
     const git = (...args: string[]) => execFileSync("git", args, { cwd: dir });
