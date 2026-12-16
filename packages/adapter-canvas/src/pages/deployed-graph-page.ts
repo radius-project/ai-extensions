@@ -1,6 +1,7 @@
 import type { CanvasState } from "../shared.js";
 import { browserScriptTag } from "../browser/scripts.js";
 import { pageShell } from "./shell.js";
+import { missingRepositoryPage } from "./missing-repository.js";
 import { graphHeader, graphHeaderClose } from "./graph-header.js";
 import {
   ABANDON_DEPLOYMENT_DIALOG_HTML,
@@ -17,6 +18,7 @@ export function deployedGraphPage(state: CanvasState = {}): string {
     state.plannedRepo ||
     state.graphTargetRepo ||
     "";
+  if (!targetRepo) return missingRepositoryPage("Deployed Graph", state);
   const deployBranch =
     state.contextBranch || state.plannedBranch || state.graphBranch || "main";
   const targetBranch =

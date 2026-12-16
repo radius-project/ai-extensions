@@ -179,6 +179,19 @@ describe("liveness-source routes (SU-04)", () => {
     expect(recording.body).toBe('{"ok":true,"instanceId":"panel-a"}');
   });
 
+  it("reports a panel that is still restoring its repository", async () => {
+    const recording = await runPing(
+      dependencies({
+        getWorkspaceModelRevision: () => Promise.resolve(null),
+        readInstanceState: () => ({ contextRestoring: true })
+      })
+    );
+
+    expect(recording.body).toBe(
+      '{"ok":true,"instanceId":"panel-a","contextRestoring":true}'
+    );
+  });
+
   it("reports an unchanged rendered workspace model", async () => {
     const recording = await runPing(
       dependencies({

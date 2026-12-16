@@ -6,6 +6,7 @@ import { radiusMark } from "../ui.js";
 import { browserScriptTag } from "../browser/scripts.js";
 import { DEPLOYING_PAGE_STATE_ID } from "./browser-state-ids.js";
 import { pageShell } from "./shell.js";
+import { missingRepositoryPage } from "./missing-repository.js";
 import {
   ABANDON_DEPLOYMENT_DIALOG_HTML,
   DELETE_DEPLOYMENT_DIALOG_HTML
@@ -28,6 +29,8 @@ function deployLandingView(state: CanvasState): string {
     state?.graphTargetRepo ||
     state?.deployingRepo ||
     "";
+  if (!ctxRepo)
+    return missingRepositoryPage("Deployments", state, "deployments");
   const ctxBranch =
     state?.contextBranch ||
     state?.plannedBranch ||

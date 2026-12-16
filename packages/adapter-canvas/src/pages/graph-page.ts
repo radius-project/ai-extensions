@@ -2,6 +2,7 @@ import { escapeHtml, type CanvasState } from "../shared.js";
 import { isWorkspaceSelection } from "../workspace.js";
 import { browserScriptTag } from "../browser/scripts.js";
 import { pageShell } from "./shell.js";
+import { missingRepositoryPage } from "./missing-repository.js";
 import { graphHeader, graphHeaderClose } from "./graph-header.js";
 import {
   GRAPH_SAVE_WARNING_ID,
@@ -13,6 +14,7 @@ import { renderPageState } from "./page-state.js";
 export function graphPage(state: CanvasState = {}): string {
   const resources = state.graphResources || [];
   const targetRepo = state.graphTargetRepo || state.contextRepo || "";
+  if (!targetRepo) return missingRepositoryPage("Application Graph", state);
   const graphBranch = state.graphBranch || state.contextBranch || "main";
   const { saveWarning = "" } = modeledGraphSaveWarning(
     state,

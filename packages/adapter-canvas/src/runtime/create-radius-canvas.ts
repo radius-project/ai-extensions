@@ -179,7 +179,7 @@ export function createRadiusCanvas(
     }
   ];
 
-  return {
+  const canvas = {
     id: RADIUS_CANVAS_ID,
     displayName: RADIUS_CANVAS_DISPLAY_NAME,
     description: RADIUS_CANVAS_DESCRIPTION,
@@ -216,6 +216,29 @@ export function createRadiusCanvas(
         : page === "planned" ? "planned"
         : page === "graph" ? "graph"
         : entry.state.activeGraphView;
+      if (!deps.session.tryGet()) {
+        // The host restores a panel that was open before the extension
+        // restarted by calling open() while joinSession() is still in flight.
+        // The workspace context comes from the session, so answer with the URL
+        // now (the host may be waiting on this reply to finish the join) and
+        // resolve the context once the session attaches.
+        const restoringState = entry.state;
+        restoringState.contextRestoring = true;
+        void deps.session
+          .whenAttached()
+          .then(async () => {
+            if (isCurrentOpen()) await canvas.open(ctx);
+          })
+          .catch((error: unknown) => {
+            deps.logError(
+              `Could not restore the Radius canvas ${ctx.instanceId}: ${errorMessage(error)}`
+            );
+          })
+          .finally(() => {
+            delete restoringState.contextRestoring;
+          });
+        return { title: "Radius", url: entry.url };
+      }
       const previousExplicitContext =
         entry.state.contextBranchSource === "explicit" ?
           {
@@ -453,6 +476,7 @@ export function createRadiusCanvas(
       }
     }
   };
+  return canvas;
 }
 
 export type RadiusCanvas = ReturnType<typeof createRadiusCanvas>;

@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  HEARTBEAT_DISCONNECTED_AFTER_MS,
+  HEARTBEAT_DISCONNECTED_MESSAGE,
   HEARTBEAT_INTERVAL_MS,
   HEARTBEAT_MISS_THRESHOLD,
   HEARTBEAT_OVERLAY_ID,
+  HEARTBEAT_OVERLAY_MESSAGE_ID,
   HEARTBEAT_PING_PATH,
   HEARTBEAT_RELOAD_RETRY_MS,
   HEARTBEAT_REQUEST_TIMEOUT_MS,
@@ -17,13 +20,17 @@ import {
   jsonResponse
 } from "../../test/support/browser/fakes.js";
 import type { HttpResponse } from "./ports.js";
+import { RESTORING_REPOSITORY_NOTICE_ID } from "../pages/restoring-repository-id.js";
 
 function setup() {
   const browser = createFakeBrowser();
   const overlay = new FakeElement(HEARTBEAT_OVERLAY_ID);
   overlay.style.display = "none";
   browser.document.add(overlay);
-  return { ...browser, overlay };
+  const overlayMessage = new FakeElement(HEARTBEAT_OVERLAY_MESSAGE_ID);
+  overlayMessage.textContent = "Reconnecting to Radius…";
+  browser.document.add(overlayMessage);
+  return { ...browser, overlay, overlayMessage };
 }
 
 async function beat(
@@ -110,6 +117,71 @@ describe("heartbeat watchdog", () => {
     await beat(browser.clock);
     expect(browser.overlay.style.display).toBe("flex");
     expect(HEARTBEAT_MISS_THRESHOLD).toBe(2);
+  });
+
+  it.each([
+    [
+      "focus",
+      (browser: ReturnType<typeof setup>) => browser.page.dispatch("focus")
+    ],
+    [
+      "visibility",
+      (browser: ReturnType<typeof setup>) =>
+        browser.document.dispatch("visibilitychange")
+    ]
+  ])(
+    "shows recovery UI on the first failed ping after the user returns by %s",
+    async (_trigger, returnToPanel) => {
+      const browser = setup();
+      browser.net.handle(HEARTBEAT_PING_PATH, () =>
+        Promise.reject(new Error("offline"))
+      );
+      initializeHeartbeat(browser.context);
+
+      returnToPanel(browser);
+      await flushPromises();
+
+      expect(browser.net.calls).toHaveLength(1);
+      expect(browser.overlay.style.display).toBe("flex");
+    }
+  );
+
+  it("explains how to restart Radius once the outage outlasts the reconnect window", async () => {
+    const browser = setup();
+    browser.net.handle(HEARTBEAT_PING_PATH, () =>
+      Promise.reject(new Error("offline"))
+    );
+    initializeHeartbeat(browser.context);
+    await beat(browser.clock, HEARTBEAT_MISS_THRESHOLD);
+    expect(browser.overlay.style.display).toBe("flex");
+
+    const beatsBeforeWindow =
+      HEARTBEAT_DISCONNECTED_AFTER_MS / HEARTBEAT_INTERVAL_MS - 1;
+    await beat(browser.clock, beatsBeforeWindow);
+    expect(browser.overlayMessage.textContent).toBe("Reconnecting to Radius…");
+
+    await beat(browser.clock);
+    expect(browser.overlayMessage.textContent).toBe(
+      HEARTBEAT_DISCONNECTED_MESSAGE
+    );
+  });
+
+  it("reloads a restoring notice only once its panel has restored the repository", async () => {
+    const browser = setup();
+    browser.document.add(new FakeElement(RESTORING_REPOSITORY_NOTICE_ID));
+    let restoring = true;
+    browser.net.handle(HEARTBEAT_PING_PATH, () =>
+      jsonResponse(restoring ? { ok: true, contextRestoring: true } : {})
+    );
+    initializeHeartbeat(browser.context);
+
+    await beat(browser.clock, 2);
+    expect(browser.nav.reloads).toBe(0);
+
+    restoring = false;
+    await beat(browser.clock);
+    expect(browser.nav.reloads).toBe(1);
+    expect(browser.overlay.style.display).toBe("none");
   });
 
   it("treats a non-success status as a miss", async () => {

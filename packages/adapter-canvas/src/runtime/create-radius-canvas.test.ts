@@ -331,6 +331,80 @@ describe("RU-13: canvas open() — every page/default/state/title/URL", () => {
 
 // RU-14: workspace repo/branch resolution, including the different-repo
 // fallback and git-remote detection when no repo is supplied at all.
+describe("canvas open() before the session attaches", () => {
+  function setupUnattached() {
+    const fake = createFakeDependencies({
+      workspaceContext: {
+        workspacePath: "/ws",
+        repo: "acme/widgets",
+        branch: "feature/x"
+      }
+    });
+    const authoring = { openPanel: vi.fn(), closePanel: vi.fn() };
+    const canvas = createRadiusCanvas(fake.deps, authoring);
+    return { ...fake, canvas };
+  }
+
+  it("answers with the URL and resolves the repository once the session attaches", async () => {
+    const { canvas, deps, sessionHolder } = setupUnattached();
+
+    const result = await canvas.open(
+      ctx("radius-panel", { page: "environment" })
+    );
+
+    const entry = deps.servers.get("radius-panel")!;
+    expect(result).toEqual({ title: "Radius", url: entry.url });
+    expect(entry.state.contextRestoring).toBe(true);
+    expect(entry.state.contextRepo).toBeUndefined();
+    expect(deps.workspace.detectWorkspaceContext).not.toHaveBeenCalled();
+
+    sessionHolder.set(createFakeSession());
+    await vi.waitFor(() => {
+      expect(entry.state.contextRestoring).toBeUndefined();
+    });
+    expect(entry.state).toMatchObject({
+      contextRepo: "acme/widgets",
+      contextBranch: "feature/x",
+      contextBranchSource: "workspace"
+    });
+    expect(entry.page).toBe("environment");
+  });
+
+  it("does not restore a panel that closed before the session attached", async () => {
+    const { canvas, deps, sessionHolder } = setupUnattached();
+    await canvas.open(ctx("radius-panel", { page: "graph" }));
+    const entry = deps.servers.get("radius-panel")!;
+    await canvas.onClose(ctx("radius-panel"));
+
+    sessionHolder.set(createFakeSession());
+    await vi.waitFor(() => {
+      expect(entry.state.contextRestoring).toBeUndefined();
+    });
+
+    expect(deps.workspace.detectWorkspaceContext).not.toHaveBeenCalled();
+    expect(deps.servers.has("radius-panel")).toBe(false);
+  });
+
+  it("logs a restore that fails and stops reporting the panel as restoring", async () => {
+    const { canvas, deps, sessionHolder } = setupUnattached();
+    vi.mocked(deps.workspace.detectWorkspaceContext).mockRejectedValueOnce(
+      new Error("git is unavailable")
+    );
+    await canvas.open(ctx("radius-panel", { page: "graph" }));
+    const entry = deps.servers.get("radius-panel")!;
+
+    sessionHolder.set(createFakeSession());
+    await vi.waitFor(() => {
+      expect(entry.state.contextRestoring).toBeUndefined();
+    });
+
+    expect(deps.logError).toHaveBeenCalledWith(
+      "Could not restore the Radius canvas radius-panel: git is unavailable"
+    );
+    expect(entry.state.contextRepo).toBeUndefined();
+  });
+});
+
 describe("RU-14: workspace repo/branch resolution on open()", () => {
   it("uses the workspace branch when the input repo matches the workspace repo", async () => {
     const { canvas, deps } = setup({
