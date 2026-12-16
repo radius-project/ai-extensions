@@ -59,6 +59,9 @@ function fixture(
     // Templates for the workflows committed in the repository, when they
     // differ from the current ones.
     committedTemplates?: Readonly<Record<string, string>>;
+    // AWS on, with the branch's workflows from a Canvas with AWS off on a
+    // protected branch: the AWS workflow is missing and writes are refused.
+    protectedAzureBranch?: boolean;
   } = {}
 ) {
   const calls: string[][] = [];
@@ -292,6 +295,19 @@ function fixture(
         size: Buffer.byteLength(source)
       });
     } else if (
+      options.protectedAzureBranch &&
+      (args[2] === "PUT" ||
+        endpoint.startsWith(
+          `/repos/owner/app/contents/.github/workflows/${DEPLOY_AWS_FILE}?`
+        ))
+    ) {
+      const stderr =
+        args[2] === "PUT" ?
+          "gh: Could not create file: Changes must be made through a pull request. (HTTP 409)"
+        : "gh: Not Found (HTTP 404)";
+      callback(Object.assign(new Error(stderr), { code: 1 }), "", stderr);
+      return {};
+    } else if (
       options.dispatch &&
       endpoint.includes("/contents/") &&
       endpoint.includes(".yml")
@@ -369,7 +385,7 @@ function fixture(
   const sendNotice = vi.fn();
   const ports: ProductionDeploymentPorts = {
     reserveMutation: testDeploymentReservation(),
-    awsEnabled: false,
+    awsEnabled: Boolean(options.protectedAzureBranch),
     execute,
     readProcessEnv: () => ({}),
     ghCredentialSource: () => "injected",
@@ -1204,6 +1220,35 @@ describe("shared production deployment composition", () => {
         .every((args) => args.includes("app_file=models/repeat.bicep"))
     ).toBe(true);
     expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it("deploys Azure with AWS on from a protected branch without the AWS workflow, and without a publication warning", async () => {
+    const { runtime, calls, diagnostics } = fixture({
+      dispatch: "success",
+      environmentVariables: "AZURE_CLIENT_ID\tclient-id\n",
+      protectedAzureBranch: true
+    });
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "main",
+      environment: "dev"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect(calls.filter((args) => args[0] === "workflow")).toHaveLength(1);
+    expect(result.invocation.state.deployLogs).not.toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /Publishing deploy workflow|Could not publish deploy workflows/
+        )
+      ])
+    );
+    expect(diagnostics).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `could not create .github/workflows/${DEPLOY_AWS_FILE} on "main": gh: Could not create file: Changes must be made through a pull request. (HTTP 409)`
+      )
+    );
   });
 
   it("adds a model's new secure parameter to an environment deployed before it", async () => {

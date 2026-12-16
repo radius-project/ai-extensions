@@ -2001,8 +2001,15 @@ describe("deploy dispatch workflow publication and dispatch", () => {
           return gh.runGh(args, options);
         },
         runGhWithStdin: gh.runGhWithStdin,
-        ensureDeployWorkflowsOnBranch: (repo, branch, environment) => {
-          order.push(`publish:${repo}:${branch}:${environment}`);
+        ensureDeployWorkflowsOnBranch: (
+          repo,
+          branch,
+          environment,
+          _log,
+          _onWorkflowWritten,
+          provider
+        ) => {
+          order.push(`publish:${repo}:${branch}:${environment}:${provider}`);
           return Promise.resolve();
         },
         ensureWorkflowsCurrent: (
@@ -2023,7 +2030,7 @@ describe("deploy dispatch workflow publication and dispatch", () => {
     await service.prepareAndDispatch(input);
 
     expect(order).toEqual([
-      "publish:acme/widgets:feat:production",
+      "publish:acme/widgets:feat:production:aws",
       "sync:acme/widgets:production:aws:run-rad-commands.yml+run-rad-commands-azure.yml:feat",
       "dispatch"
     ]);

@@ -915,6 +915,151 @@ describe("deployment workflow production bindings", () => {
     );
   });
 
+  // The issue's repro: a protected branch whose workflows a Canvas with AWS
+  // off committed, deployed with AWS on.
+  async function protectedAzureOnlyBranch() {
+    const h = await azureOnlyBranch();
+    h.ports.ghOrThrow.mockImplementation(async ([, url]) =>
+      (
+        h.files.has(
+          `topic:${url.slice(url.indexOf(".github"), url.indexOf("?"))}`
+        )
+      ) ?
+        "sha"
+      : ""
+    );
+    h.ports.commitFile.mockReset();
+    h.ports.commitFile.mockRejectedValue(
+      new Error("Changes must be made through a pull request. (HTTP 409)")
+    );
+    h.ports.environmentProvider.mockClear();
+    return h;
+  }
+
+  it.each<[string, WorkflowEnvironmentProvider]>([
+    ["an Azure", "azure"],
+    ["an unconfigured", ""]
+  ])(
+    "publishes no AWS workflow for %s environment whose dispatcher has no AWS job",
+    async (_name, provider) => {
+      const h = await protectedAzureOnlyBranch();
+      h.ports.environmentProvider.mockResolvedValue(provider);
+      const log = vi.fn();
+      await expect(
+        h.workflows.ensureOnBranch("owner/app", "topic", "dev", log, vi.fn())
+      ).resolves.toBeUndefined();
+      expect(h.ports.commitFile).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+      expect(h.ports.environmentProvider).toHaveBeenCalledWith(
+        "owner/app",
+        "dev"
+      );
+    }
+  );
+
+  type AzureOnlyBranch = Awaited<ReturnType<typeof protectedAzureOnlyBranch>>;
+  it.each<[string, (h: AzureOnlyBranch) => void]>([
+    [
+      "an AWS environment",
+      (h) => {
+        h.ports.environmentProvider.mockResolvedValue("aws");
+      }
+    ],
+    [
+      "an unreadable environment provider",
+      (h) => {
+        h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
+      }
+    ],
+    [
+      "an unreadable dispatcher",
+      (h) => {
+        h.ports.readFile.mockRejectedValue(new Error("HTTP 502"));
+      }
+    ],
+    [
+      "an empty dispatcher",
+      (h) => {
+        h.ports.readFile.mockResolvedValue(" ");
+      }
+    ],
+    [
+      "a malformed dispatcher",
+      (h) => {
+        h.ports.readFile.mockResolvedValue("jobs: [");
+      }
+    ],
+    [
+      "a dispatcher that calls the AWS workflow",
+      (h) => {
+        h.files.set(
+          `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`,
+          `jobs:\n  aws:\n    uses: ./.github/workflows/${DEPLOY_AWS_FILE}\n`
+        );
+      }
+    ]
+  ])("still publishes the AWS workflow for %s", async (_name, arrange) => {
+    const h = await protectedAzureOnlyBranch();
+    arrange(h);
+    const log = vi.fn();
+    await expect(
+      h.workflows.ensureOnBranch("owner/app", "topic", "dev", log, vi.fn())
+    ).rejects.toThrow("Changes must be made through a pull request.");
+    expect(h.ports.commitFile).toHaveBeenCalledExactlyOnceWith(
+      "owner/app",
+      `.github/workflows/${DEPLOY_AWS_FILE}`,
+      expect.any(String),
+      "topic",
+      expect.any(String)
+    );
+    expect(log).toHaveBeenCalledWith(
+      `Publishing deploy workflow(s) to branch "topic": ${DEPLOY_AWS_FILE}`
+    );
+  });
+
+  it("uses the deploy's provider without reading the environment's", async () => {
+    const h = await protectedAzureOnlyBranch();
+    h.ports.environmentProvider.mockRejectedValue(new Error("HTTP 502"));
+    const log = vi.fn();
+    await h.workflows.ensureOnBranch(
+      "owner/app",
+      "topic",
+      "dev",
+      log,
+      vi.fn(),
+      "azure"
+    );
+    expect(h.ports.commitFile).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+    h.ports.commitFile.mockResolvedValue(true);
+    const written = vi.fn();
+    await h.workflows.ensureOnBranch(
+      "owner/app",
+      "topic",
+      "dev",
+      vi.fn(),
+      written,
+      "aws"
+    );
+    expect(written).toHaveBeenCalledExactlyOnceWith(DEPLOY_AWS_FILE);
+    expect(h.ports.environmentProvider).not.toHaveBeenCalled();
+  });
+
+  it("publishes the AWS workflow for an AWS environment on an open branch", async () => {
+    const h = await protectedAzureOnlyBranch();
+    h.ports.environmentProvider.mockResolvedValue("aws");
+    h.ports.commitFile.mockResolvedValue(true);
+    const written = vi.fn();
+    await h.workflows.ensureOnBranch(
+      "owner/app",
+      "topic",
+      "dev",
+      vi.fn(),
+      written
+    );
+    expect(written).toHaveBeenCalledExactlyOnceWith(DEPLOY_AWS_FILE);
+  });
+
   it("propagates publication refusal before dispatch can proceed", async () => {
     const { ports, workflows } = fixture();
     ports.ghOrThrow.mockResolvedValue("");
