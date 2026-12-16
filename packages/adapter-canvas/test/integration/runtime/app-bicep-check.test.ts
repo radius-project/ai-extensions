@@ -1633,6 +1633,121 @@ describe("MongoDB credentials secret", () => {
   });
 });
 
+describe("generated parameter values", () => {
+  // As Bicep 0.46.1 compiles the source: @description joins @metadata.
+  const source = `@secure()
+@minLength(64)
+@maxLength(64)
+@description('Encryption key')
+@metadata({
+  format: 'hex'
+})
+param credsKey string
+
+@secure()
+@sys.minLength(44)
+@metadata({ format: 'base64', bytes: 32 })
+param signingKey string
+
+@secure()
+@minLength(32)
+param sessionSecret string
+
+@maxLength(0)
+param label string = 'kept'
+
+@minLength(2)
+param ports array
+
+@secure()
+@maxLength(0)
+param registryPassword string
+`;
+  const parameters = {
+    credsKey: {
+      type: "securestring",
+      metadata: { format: "hex", description: "Encryption key" },
+      minLength: 64,
+      maxLength: 64
+    },
+    signingKey: {
+      type: "securestring",
+      metadata: { format: "base64", bytes: 32 },
+      minLength: 44
+    },
+    sessionSecret: { type: "securestring", minLength: 32 },
+    label: { type: "string", maxLength: 0, defaultValue: "kept" },
+    ports: { type: "array", minLength: 2 },
+    registryPassword: { type: "securestring", maxLength: 0 }
+  };
+  const run = (model: string, compiled: object) => {
+    const directory = temporaryDirectory();
+    return runChecker(
+      directory,
+      fakeBicep(directory, sarif([]), 0, template({}, compiled)),
+      model
+    );
+  };
+
+  it("passes rules deploy can meet and reads the same way", () => {
+    const result = run(source, parameters);
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    [
+      "an odd hex length",
+      { minLength: 33, maxLength: 33, metadata: { format: "hex" } },
+      "@minLength(33)\n@maxLength(33)\n@metadata({ format: 'hex' })",
+      "hex needs a length that is a multiple of 2, and its @minLength(33) and @maxLength(33) allows none"
+    ],
+    [
+      "a format deploy can't generate",
+      { metadata: { format: "uuid" } },
+      "@metadata({ format: 'uuid' })",
+      `its format "uuid" is not one deploy can generate: use 'hex' or 'base64'`
+    ],
+    [
+      "bytes that aren't a number",
+      { metadata: { format: "hex", bytes: "32" } },
+      "@metadata({ format: 'hex', bytes: '32' })",
+      "its bytes metadata must be a whole number of 1 or more"
+    ]
+  ])("fails %s", (_, rules, decorators, problem) => {
+    const result = run(`@secure()\n${decorators}\nparam key string\n`, {
+      key: { type: "securestring", ...rules }
+    });
+    assert.equal(result.status, 1);
+    assert.ok(
+      result.stderr.includes(
+        `error generated-parameter-value: parameter "key": deploy can't generate a value for it, because ${problem}.`
+      ),
+      result.stderr
+    );
+  });
+
+  it("fails rules that deploy reads differently from Bicep", () => {
+    const result = run(
+      `@secure()\n@minLength(32)\nresource x 'y' = {}\nparam key string\n`,
+      { key: { type: "securestring", minLength: 32 } }
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error generated-parameter-value: parameter "key": deploy reads no rules from the model's source, but Bicep compiles minLength 32\./u
+    );
+  });
+
+  it("fails a compiled rule on a parameter deploy can't find", () => {
+    const result = run("", { key: { type: "string", maxLength: 8 } });
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /parameter "key": deploy reads no declaration from the model's source, but Bicep compiles maxLength 8\./u
+    );
+  });
+});
+
 describe("managed Secret connection sources", () => {
   const managedSecretName = "[reference('cache').properties.secrets.name]";
 

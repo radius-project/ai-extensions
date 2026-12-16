@@ -61,7 +61,8 @@ const SOURCE_SCRIPTS = join(SOURCE_SKILLS, "radius-app-bicep", "scripts");
 const BUNDLED_SCRIPTS = [
   "show-radius-type.mjs",
   "prepare-ghcr-bicep.mjs",
-  "aws-iam-connections.mjs"
+  "aws-iam-connections.mjs",
+  "generated-parameter-values.mjs"
 ];
 const MODELING_STAGE_SKILLS = [
   "radius-app-model",

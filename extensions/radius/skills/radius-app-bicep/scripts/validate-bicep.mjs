@@ -1703,6 +1703,69 @@ function checkMongoCredentials(mongoCredentialsProblems, template, app) {
   return problems.length > 0;
 }
 
+// Deploy fills each string parameter that has no default with a random value
+// that meets its @minLength, @maxLength, and the format and bytes in its
+// @metadata. It reads those rules from the model's source, not the compiled
+// template, so a rule it can't meet, or reads differently from Bicep, fails
+// the deployment.
+function checkGeneratedParameterValues(valueRules, template, app) {
+  const declared = new Map(
+    valueRules
+      .parseBicepParams(readFileSync(app, "utf8"))
+      .map((param) => [param.name, param])
+  );
+  const fields = ["minLength", "maxLength", "format", "bytes"];
+  const shown = (rules) =>
+    fields
+      .filter((field) => rules?.[field] !== undefined)
+      .map(
+        (field) =>
+          `${field} ${typeof rules[field] === "string" ? JSON.stringify(rules[field]) : String(rules[field])}`
+      )
+      .join(", ") || "no rules";
+  let failed = false;
+  for (const [name, declaration] of Object.entries(template.parameters ?? {})) {
+    if (!isPlainObject(declaration)) continue;
+    if (valueRules.WORKFLOW_MANAGED_PARAMS.has(name)) continue;
+    if (declaration.defaultValue !== undefined) continue;
+    if (declaration.type !== "string" && declaration.type !== "securestring")
+      continue;
+    const metadata =
+      isPlainObject(declaration.metadata) ? declaration.metadata : {};
+    const compiled = { type: "string" };
+    if (declaration.minLength !== undefined)
+      compiled.minLength = declaration.minLength;
+    if (declaration.maxLength !== undefined)
+      compiled.maxLength = declaration.maxLength;
+    if (metadata.format !== undefined)
+      compiled.format =
+        typeof metadata.format === "string" ?
+          metadata.format
+        : JSON.stringify(metadata.format);
+    if (metadata.bytes !== undefined)
+      compiled.bytes = Number.isInteger(metadata.bytes) ? metadata.bytes : NaN;
+    const planned = valueRules.planGeneratedValue(compiled);
+    if (planned !== null && "problem" in planned) {
+      failed = true;
+      report(
+        `${app}: error generated-parameter-value: parameter ${JSON.stringify(name)}: deploy can't generate a value for it, because ${planned.problem}. ` +
+          "Set @minLength and @maxLength to the lengths the app accepts, and add @metadata({ format: 'hex' }) or @metadata({ format: 'base64', bytes: <n> }) only when the app decodes the value."
+      );
+      continue;
+    }
+    // A parameter without rules gets the same value however deploy reads it.
+    const read = declared.get(name);
+    if (fields.some((field) => !Object.is(read?.[field], compiled[field]))) {
+      failed = true;
+      report(
+        `${app}: error generated-parameter-value: parameter ${JSON.stringify(name)}: deploy reads ${read === undefined ? "no declaration" : shown(read)} from the model's source, but Bicep compiles ${shown(compiled)}. ` +
+          "Write each decorator on its own lines directly above the param, as @minLength(<n>), @maxLength(<n>), and @metadata({ format: '<format>', bytes: <n> }) with literal values."
+      );
+    }
+  }
+  return failed;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
@@ -1722,6 +1785,7 @@ async function check(
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
   const { mongoCredentialsProblems } =
     await import("./mongodb-credentials.mjs");
+  const valueRules = await import("./generated-parameter-values.mjs");
   // Only a model completed for AWS must connect each container to the
   // resources that grant it IAM access. Earlier stages cannot add connections.
   const awsIamRules =
@@ -1863,6 +1927,11 @@ async function check(
     template,
     app
   );
+  const ungeneratableParameter = checkGeneratedParameterValues(
+    valueRules,
+    template,
+    app
+  );
   const providerValue =
     providerRules !== null &&
     checkProviderValues(
@@ -1907,6 +1976,7 @@ async function check(
         lostConnection ||
         misplacedSecureParameter ||
         missingMongoCredentials ||
+        ungeneratableParameter ||
         providerValue ||
         awsIamConnection ||
         tlsCaProblems.length > 0
