@@ -7,7 +7,10 @@ import {
 } from "../../test/support/runtime/fakes.js";
 import type { CanvasGraphResource } from "../shared.js";
 import { GRAPH_MODELING_FAILURE_MESSAGE } from "../graph-progress-contract.js";
-import { createDeferred } from "../../test/support/browser/fakes.js";
+import {
+  createDeferred,
+  flushPromises
+} from "../../test/support/browser/fakes.js";
 
 interface CanvasContext {
   extensionId: string;
@@ -373,16 +376,91 @@ describe("canvas open() before the session attaches", () => {
   it("does not restore a panel that closed before the session attached", async () => {
     const { canvas, deps, sessionHolder } = setupUnattached();
     await canvas.open(ctx("radius-panel", { page: "graph" }));
-    const entry = deps.servers.get("radius-panel")!;
     await canvas.onClose(ctx("radius-panel"));
 
     sessionHolder.set(createFakeSession());
-    await vi.waitFor(() => {
-      expect(entry.state.contextRestoring).toBeUndefined();
-    });
+    await flushPromises();
 
     expect(deps.workspace.detectWorkspaceContext).not.toHaveBeenCalled();
     expect(deps.servers.has("radius-panel")).toBe(false);
+  });
+
+  it("keeps the panel restoring until the latest of several early opens resolves its context", async () => {
+    const { canvas, deps, sessionHolder } = setupUnattached();
+    const detection = createDeferred<{
+      workspacePath: string;
+      repo: string;
+      branch: string;
+    }>();
+    vi.mocked(deps.workspace.detectWorkspaceContext).mockReturnValueOnce(
+      detection.promise
+    );
+    await canvas.open(ctx("radius-panel", { page: "graph" }));
+    await canvas.open(ctx("radius-panel", { page: "environment" }));
+    const entry = deps.servers.get("radius-panel")!;
+
+    sessionHolder.set(createFakeSession());
+    await vi.waitFor(() => {
+      expect(deps.workspace.detectWorkspaceContext).toHaveBeenCalledOnce();
+    });
+    await flushPromises();
+    expect(entry.state.contextRestoring).toBe(true);
+
+    detection.resolve({
+      workspacePath: "/ws",
+      repo: "acme/widgets",
+      branch: "feature/x"
+    });
+    await vi.waitFor(() => {
+      expect(entry.state.contextRestoring).toBeUndefined();
+    });
+    expect(entry.state).toMatchObject({
+      contextRepo: "acme/widgets",
+      contextBranch: "feature/x"
+    });
+    expect(entry.page).toBe("environment");
+  });
+
+  it("keeps the panel restoring when a superseded restore fails while a newer open resolves", async () => {
+    const { canvas, deps, sessionHolder } = setupUnattached();
+    const superseded = createDeferred<{
+      workspacePath: string;
+      repo: string;
+      branch: string;
+    }>();
+    const latest = createDeferred<{
+      workspacePath: string;
+      repo: string;
+      branch: string;
+    }>();
+    vi.mocked(deps.workspace.detectWorkspaceContext)
+      .mockReturnValueOnce(superseded.promise)
+      .mockReturnValueOnce(latest.promise);
+    await canvas.open(ctx("radius-panel", { page: "graph" }));
+    const entry = deps.servers.get("radius-panel")!;
+    sessionHolder.set(createFakeSession());
+    await vi.waitFor(() => {
+      expect(deps.workspace.detectWorkspaceContext).toHaveBeenCalledOnce();
+    });
+
+    const reopened = canvas.open(ctx("radius-panel", { page: "deploying" }));
+    await vi.waitFor(() => {
+      expect(deps.workspace.detectWorkspaceContext).toHaveBeenCalledTimes(2);
+    });
+    superseded.reject(new Error("git is unavailable"));
+    await vi.waitFor(() => {
+      expect(deps.logError).toHaveBeenCalledOnce();
+    });
+    expect(entry.state.contextRestoring).toBe(true);
+
+    latest.resolve({
+      workspacePath: "/ws",
+      repo: "acme/widgets",
+      branch: "feature/x"
+    });
+    await reopened;
+    expect(entry.state.contextRestoring).toBeUndefined();
+    expect(entry.state.contextRepo).toBe("acme/widgets");
   });
 
   it("logs a restore that fails and stops reporting the panel as restoring", async () => {

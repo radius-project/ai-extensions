@@ -48,6 +48,9 @@ export function initializeHeartbeat(
   let downSince = 0;
   let misses = 0;
   let inFlight = false;
+  // Set when the user returned to the panel while a ping was already in
+  // flight, so that ping's failure is reported as urgently as its own would be.
+  let inFlightUserTriggered = false;
   let reloadRequestedAt: number | null = null;
   let activeAbort: AbortHandle | null = null;
   let workspaceModelRevision: string | null = null;
@@ -94,8 +97,10 @@ export function initializeHeartbeat(
   }
 
   function ping(userTriggered = false): Promise<void> {
+    if (inFlight && userTriggered) inFlightUserTriggered = true;
     if (!scope.active || inFlight) return Promise.resolve();
     inFlight = true;
+    inFlightUserTriggered = userTriggered;
     const abort = context.net.createAbort();
     activeAbort = abort;
     const deadline =
@@ -119,7 +124,7 @@ export function initializeHeartbeat(
         (response) => {
           if (!scope.active) return;
           if (!response.ok) {
-            recordMiss(userTriggered);
+            recordMiss(inFlightUserTriggered);
             return;
           }
           if (down && reloadDue()) {
@@ -153,7 +158,7 @@ export function initializeHeartbeat(
           });
         },
         () => {
-          if (scope.active) recordMiss(userTriggered);
+          if (scope.active) recordMiss(inFlightUserTriggered);
         }
       )
       .catch((error: unknown) => {

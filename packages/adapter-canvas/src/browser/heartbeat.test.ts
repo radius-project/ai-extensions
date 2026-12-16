@@ -146,6 +146,24 @@ describe("heartbeat watchdog", () => {
     }
   );
 
+  it("reports a failed in-flight ping urgently when the user returned while it was pending", async () => {
+    const browser = setup();
+    const pending = createDeferred<HttpResponse>();
+    browser.net.handle(HEARTBEAT_PING_PATH, () => pending.promise);
+    initializeHeartbeat(browser.context);
+
+    browser.clock.tick(HEARTBEAT_INTERVAL_MS);
+    await flushPromises();
+    browser.page.dispatch("focus");
+    await flushPromises();
+    expect(browser.net.calls).toHaveLength(1);
+
+    pending.reject(new Error("offline"));
+    await flushPromises();
+
+    expect(browser.overlay.style.display).toBe("flex");
+  });
+
   it("explains how to restart Radius once the outage outlasts the reconnect window", async () => {
     const browser = setup();
     browser.net.handle(HEARTBEAT_PING_PATH, () =>

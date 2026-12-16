@@ -221,9 +221,10 @@ export function createRadiusCanvas(
         // restarted by calling open() while joinSession() is still in flight.
         // The workspace context comes from the session, so answer with the URL
         // now (the host may be waiting on this reply to finish the join) and
-        // resolve the context once the session attaches.
-        const restoringState = entry.state;
-        restoringState.contextRestoring = true;
+        // resolve the context once the session attaches. Only the current open
+        // clears the flag, once it has resolved the context or failed to, so a
+        // superseded restore cannot end the wait early.
+        entry.state.contextRestoring = true;
         void deps.session
           .whenAttached()
           .then(async () => {
@@ -233,9 +234,6 @@ export function createRadiusCanvas(
             deps.logError(
               `Could not restore the Radius canvas ${ctx.instanceId}: ${errorMessage(error)}`
             );
-          })
-          .finally(() => {
-            delete restoringState.contextRestoring;
           });
         return { title: "Radius", url: entry.url };
       }
@@ -246,7 +244,13 @@ export function createRadiusCanvas(
             branch: entry.state.contextBranch
           }
         : undefined;
-      const workspace = await workspaceState();
+      let workspace;
+      try {
+        workspace = await workspaceState();
+      } catch (error) {
+        if (isCurrentOpen()) delete entry.state.contextRestoring;
+        throw error;
+      }
       if (!isCurrentOpen()) return { title: "Radius", url: entry.url };
       Object.assign(entry.state, workspace);
       const inputRepo = optionalString(input.repo);
@@ -305,6 +309,7 @@ export function createRadiusCanvas(
         }
         if (!isCurrentOpen()) return { title: "Radius", url: entry.url };
       }
+      delete entry.state.contextRestoring;
 
       if (page === "graph" || page === "planned") {
         deps.sourceRefs.prepareSourceRefResources(entry, page, {
