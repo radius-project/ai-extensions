@@ -139,6 +139,8 @@ Some types take a `Radius.Security/secrets` resource ID for a credential, such a
 
 Keys that the app needs and that no service creates, such as a session secret, an encryption key, or an admin password: take each from a `@secure()` parameter with no default, put them all in one `Radius.Security/secrets` resource, except a credential that a type takes as a secret resource ID, and read each with `secretKeyRef`.
 
+Deploy fills each such parameter with random characters. When the code checks a key's length or decodes it, state that on the parameter: `@minLength` and `@maxLength`, and `@metadata({ format: 'hex' })` or `@metadata({ format: 'base64', bytes: <n> })`. A 32-byte hex key takes `@minLength(64)`, `@maxLength(64)`, and `format: 'hex'`.
+
 ```bicep
 resource appSecrets 'Radius.Security/secrets@2025-08-01-preview' = {
   name: 'app-secrets'

@@ -1,3 +1,5 @@
+import type { BicepParamValueRules } from "./deployment-parameters.js";
+
 /** Deployment data shared by runtime owners and frontend projections. */
 export type DeploymentErrorKind =
   | "model-preflight-failed"
@@ -73,7 +75,7 @@ export type DeploymentState = {
   deployRepairAttempts?: number;
 };
 
-export interface DeploymentBicepParameter {
+export interface DeploymentBicepParameter extends BicepParamValueRules {
   name: string;
   type: string;
   secure: boolean;

@@ -279,7 +279,8 @@ async function assembleDist(bundleInputs) {
     entryPoints: [
       radiusTypeResolver,
       join(dirname(radiusTypeResolver), "prepare-ghcr-bicep.mjs"),
-      join(dirname(radiusTypeResolver), "aws-iam-connections.mjs")
+      join(dirname(radiusTypeResolver), "aws-iam-connections.mjs"),
+      join(dirname(radiusTypeResolver), "generated-parameter-values.mjs")
     ],
     outExtension: { ".js": ".mjs" },
     mainFields: ["module", "main"],
