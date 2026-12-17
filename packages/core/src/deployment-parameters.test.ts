@@ -410,14 +410,7 @@ describe("planGeneratedValue", () => {
       33
     ],
     ["hex bytes", { format: "hex", bytes: 16 }, "hex", 32, 16],
-    ["base64", { format: "base64" }, "base64", 44, 33],
-    [
-      "base64 under a maximum",
-      { maxLength: 30, format: "base64" },
-      "base64",
-      28,
-      21
-    ],
+    ["base64 bytes", { format: "base64", bytes: 33 }, "base64", 44, 33],
     [
       "base64 bytes with padding",
       { minLength: 44, maxLength: 44, format: "base64", bytes: 32 },
@@ -469,10 +462,19 @@ describe("planGeneratedValue", () => {
       { minLength: 33, maxLength: 33, format: "hex" },
       "hex needs a length that is a multiple of 2, and its @minLength(33) and @maxLength(33) allows none"
     ],
-    [
-      { minLength: 45, maxLength: 47, format: "base64" },
-      "base64 needs a length that is a multiple of 4, and its @minLength(45) and @maxLength(47) allows none"
-    ]
+    ...[
+      { format: "base64" },
+      { minLength: 44, maxLength: 44, format: "base64" },
+      { minLength: 44, format: "base64" },
+      { maxLength: 30, format: "base64" },
+      { minLength: 45, maxLength: 47, format: "base64" }
+    ].map(
+      (rules) =>
+        [
+          rules,
+          "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
+        ] as const
+    )
   ] as const)("reports %j", (rules, problem) => {
     expect(plan(rules)).toEqual({ problem });
   });
@@ -505,12 +507,22 @@ param visible string
 @minLength(32)
 param fine string
 @secure()
+@minLength(44)
+@maxLength(44)
+@metadata({ format: 'base64' })
+param sizeless string
+@secure()
+@metadata({ format: 'base64', bytes: 32 })
+param sized string
+@secure()
 @maxLength(0)
 param registryPassword string`);
 
     expect(secureParamProblems(params)).toEqual({
       broken:
-        "its @maxLength(0) allows only an empty value, which deploy can't store"
+        "its @maxLength(0) allows only an empty value, which deploy can't store",
+      sizeless:
+        "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
     });
   });
 });

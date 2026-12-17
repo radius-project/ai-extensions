@@ -282,17 +282,14 @@ export interface GeneratedValuePlan {
 
 const GENERATED_VALUE_FORMATS = ["hex", "base64"] as const;
 
-const DEFAULT_GENERATED_LENGTH: Record<GeneratedValueEncoding, number> = {
+// base64 always takes its size from `bytes`, so only these two take one from
+// the length rules.
+const DEFAULT_GENERATED_LENGTH = {
   // 18 random bytes, the length deploy generated before value rules.
   text: 24,
-  hex: 64,
-  base64: 44
-};
-const LENGTH_STEP: Record<GeneratedValueEncoding, number> = {
-  text: 1,
-  hex: 2,
-  base64: 4
-};
+  hex: 64
+} as const;
+const LENGTH_STEP = { text: 1, hex: 2 } as const;
 
 const encodedLength = (
   encoding: Exclude<GeneratedValueEncoding, "text">,
@@ -358,6 +355,13 @@ export function planGeneratedValue(
       };
     return { plan: { encoding, length, bytes } };
   }
+  // A base64 length fits more than one decoded size: 44 characters hold 31,
+  // 32, or 33 bytes. An app that decodes the key needs the size it expects.
+  if (encoding === "base64")
+    return {
+      problem:
+        "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
+    };
   const step = LENGTH_STEP[encoding];
   const target = Math.min(
     Math.max(DEFAULT_GENERATED_LENGTH[encoding], low),
@@ -377,10 +381,7 @@ export function planGeneratedValue(
     plan: {
       encoding,
       length,
-      bytes:
-        encoding === "hex" ? length / 2
-        : encoding === "base64" ? (length / 4) * 3
-        : Math.ceil((length * 3) / 4)
+      bytes: encoding === "hex" ? length / 2 : Math.ceil((length * 3) / 4)
     }
   };
 }

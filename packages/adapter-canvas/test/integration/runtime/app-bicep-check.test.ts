@@ -1708,6 +1708,12 @@ param registryPassword string
       `its format "uuid" is not one deploy can generate: use 'hex' or 'base64'`
     ],
     [
+      "base64 without bytes",
+      { minLength: 44, maxLength: 44, metadata: { format: "base64" } },
+      "@minLength(44)\n@maxLength(44)\n@metadata({ format: 'base64' })",
+      "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
+    ],
+    [
       "bytes that aren't a number",
       { metadata: { format: "hex", bytes: "32" } },
       "@metadata({ format: 'hex', bytes: '32' })",
