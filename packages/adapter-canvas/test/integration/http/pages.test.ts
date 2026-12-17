@@ -80,7 +80,48 @@ describe("canvas pages over real loopback HTTP", () => {
   });
 
   it.each([
-    ["graph", () => graphPage(entry.state), 'data-page="graph"'],
+    "graph",
+    "planned",
+    "graph-diff",
+    "deployed",
+    "credentials",
+    "environment",
+    "deploying"
+  ])(
+    "serves ?page=%s as a recovery notice while the panel has no repository",
+    async (page) => {
+      resetState({ contextBranch: "feature/x" });
+
+      const response = await get(`/?page=${page}`);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toContain('id="radius-missing-repository"');
+      expect(response.body).toContain(
+        "Ask Copilot in this session to reopen the Radius panel for your repository."
+      );
+      expect(response.body).not.toContain('<div hidden id="');
+    }
+  );
+
+  it("reports a restoring panel through the page and its ping until its repository resolves", async () => {
+    resetState({ contextRestoring: true });
+
+    const restoring = await get("/?page=environment");
+    expect(restoring.body).toContain('id="radius-restoring-repository"');
+    const restoringPing = await fetch(`${entry.baseUrl}/api/ping`);
+    expect(await restoringPing.json()).toMatchObject({
+      ok: true,
+      contextRestoring: true
+    });
+
+    resetState({ contextRepo: "octo/app" });
+    const restored = await get("/?page=environment");
+    expect(restored.body).toBe(environmentPage(entry.state));
+    const restoredPing = await fetch(`${entry.baseUrl}/api/ping`);
+    expect(await restoredPing.json()).not.toHaveProperty("contextRestoring");
+  });
+
+  it.each([
     ["planned", () => plannedGraphPage(entry.state), 'id="planned-subtitle"'],
     [
       "graph-diff",

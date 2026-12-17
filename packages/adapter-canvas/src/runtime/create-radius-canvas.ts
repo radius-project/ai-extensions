@@ -179,7 +179,7 @@ export function createRadiusCanvas(
     }
   ];
 
-  return {
+  const canvas = {
     id: RADIUS_CANVAS_ID,
     displayName: RADIUS_CANVAS_DISPLAY_NAME,
     description: RADIUS_CANVAS_DESCRIPTION,
@@ -216,6 +216,27 @@ export function createRadiusCanvas(
         : page === "planned" ? "planned"
         : page === "graph" ? "graph"
         : entry.state.activeGraphView;
+      if (!deps.session.tryGet()) {
+        // The host restores a panel that was open before the extension
+        // restarted by calling open() while joinSession() is still in flight.
+        // The workspace context comes from the session, so answer with the URL
+        // now (the host may be waiting on this reply to finish the join) and
+        // resolve the context once the session attaches. Only the current open
+        // clears the flag, once it has resolved the context or failed to, so a
+        // superseded restore cannot end the wait early.
+        entry.state.contextRestoring = true;
+        void deps.session
+          .whenAttached()
+          .then(async () => {
+            if (isCurrentOpen()) await canvas.open(ctx);
+          })
+          .catch((error: unknown) => {
+            deps.logError(
+              `Could not restore the Radius canvas ${ctx.instanceId}: ${errorMessage(error)}`
+            );
+          });
+        return { title: "Radius", url: entry.url };
+      }
       const previousExplicitContext =
         entry.state.contextBranchSource === "explicit" ?
           {
@@ -223,7 +244,13 @@ export function createRadiusCanvas(
             branch: entry.state.contextBranch
           }
         : undefined;
-      const workspace = await workspaceState();
+      let workspace;
+      try {
+        workspace = await workspaceState();
+      } catch (error) {
+        if (isCurrentOpen()) delete entry.state.contextRestoring;
+        throw error;
+      }
       if (!isCurrentOpen()) return { title: "Radius", url: entry.url };
       Object.assign(entry.state, workspace);
       const inputRepo = optionalString(input.repo);
@@ -403,6 +430,11 @@ export function createRadiusCanvas(
         }
       }
 
+      // A restored panel stays in the restoring state until this open has
+      // finished, including the comparison above. Clearing it earlier lets the
+      // page reload and start its own comparison of the same selection, which
+      // can finish first and then be overwritten by this one.
+      if (isCurrentOpen()) delete entry.state.contextRestoring;
       return { title: "Radius", url: entry.url };
     },
     onClose: async (ctx: CanvasContext) => {
@@ -453,6 +485,7 @@ export function createRadiusCanvas(
       }
     }
   };
+  return canvas;
 }
 
 export type RadiusCanvas = ReturnType<typeof createRadiusCanvas>;
