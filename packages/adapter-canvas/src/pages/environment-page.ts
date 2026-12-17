@@ -10,6 +10,10 @@ import {
   ENVIRONMENT_PAGE_STATE_ID
 } from "./browser-state-ids.js";
 import { pageShell } from "./shell.js";
+import {
+  missingRepositoryPage,
+  repositoryUnavailable
+} from "./missing-repository.js";
 import { safeExternalHref } from "./encoding.js";
 import { renderPageState } from "./page-state.js";
 import { environmentsPaneMarkup } from "./environment/environments-pane.js";
@@ -63,6 +67,8 @@ ${browserScriptTag("deploy-result-page")}`
   }
 
   const ctxRepo = state?.targetRepo || state?.contextRepo || "";
+  if (repositoryUnavailable(state, ctxRepo))
+    return missingRepositoryPage("Environments", state);
   const ctxBranch =
     state?.contextBranch ||
     state?.plannedBranch ||

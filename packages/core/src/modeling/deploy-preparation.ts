@@ -1,8 +1,8 @@
 // Whether a deploy of `.radius/app.bicep` needs the later modeling stages first.
 //
 // radius-app-model writes a model that shows the app's resources and
-// connections but cannot deploy yet. radius-app-plan (Azure only) and
-// radius-app-complete prepare it for one provider, and each records its stage
+// connections but cannot deploy yet. radius-app-plan and radius-app-complete
+// prepare it for one provider, and each records its stage
 // and provider in `.radius/app.origin.json` beside the model. The Deploy button
 // reads the record and model where it selects the model to deploy.
 //
@@ -21,15 +21,13 @@ export type DeployPreparationStage = "plan" | "complete";
 
 // The stages a stage-recorded model still needs before it deploys to
 // `provider`. A model is ready only after radius-app-complete checked it for
-// that provider. Only Azure has a plan stage, and its completion requires a
-// matching plan; a completion for AWS claims no plan.
+// that provider, and completion needs a plan for the same provider.
 export function stagesBeforeDeploy(
   origin: Pick<AppOrigin, "stage" | "provider">,
   provider: string
 ): DeployPreparationStage[] {
   if (origin.stage === "complete" && origin.provider === provider) return [];
-  if (provider !== "azure") return ["complete"];
-  return origin.stage !== "model" && origin.provider === "azure" ?
+  return origin.stage !== "model" && origin.provider === provider ?
       ["complete"]
     : ["plan", "complete"];
 }

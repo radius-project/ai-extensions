@@ -206,11 +206,11 @@ export async function runBoundAzureEnvironmentDeletion(
       ownership.assertOwner();
       return deleteGitHubEnvironmentIdempotent(repo, environment, github);
     },
-    deleteStatePackage: async ({ repo, environment }) => {
+    deleteStatePackage: async (input) => {
       await binding.assertRepository();
-      await assertEnvironmentAbsent(repo, environment);
+      await assertEnvironmentAbsent(input.repo, input.environment);
       ownership.assertOwner();
-      return deleteStatePackage({ repo, environment });
+      return deleteStatePackage(input);
     }
   });
 }

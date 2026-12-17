@@ -267,6 +267,13 @@ function report(message) {
   console.error(message);
 }
 
+// Outputs that the newer Radius types that AWS models compile against have,
+// and the release that Azure uses does not. A model completed for AWS can read
+// them in its settings, so planning it for Azure fails on them. The settings
+// belong to Stage 3, which rewrites them for Azure.
+const AWS_TYPES_OUTPUT =
+  /^The type "(?:(?:objectStorage|models|search)Properties" does not contain property "(region|awsIamPolicy)|objectStorageProperties" does not contain property "(protocol))"\./u;
+
 // What to write instead, for the diagnostics that have one correct answer.
 //
 // Bicep says what is wrong but not what to replace it with, and the linter
@@ -287,7 +294,15 @@ function report(message) {
 // produces it for a Radius type. Asserting the schema flag outright would state
 // a fact this function never checked, and would misattribute the cause for any
 // secure-annotated type that does not derive it from `x-radius-sensitive`.
-function repairHint(ruleId, text) {
+function repairHint(ruleId, text, provider) {
+  const match =
+    ruleId === "BCP053" && provider === "azure" ?
+      AWS_TYPES_OUTPUT.exec(text)
+    : null;
+  if (match !== null) {
+    const output = match[1] ?? match[2];
+    return ` The Azure types do not have ${output}, which the AWS types do, so this model's settings were completed for AWS. Remove each setting that reads ${output}, then run radius-app-complete for Azure, which wires those settings again from what the Azure Recipes return.`;
+  }
   if (ruleId === "BCP037" && /\bcodeReference\b/u.test(text)) {
     return " For a Radius.Resources custom type, add the optional codeReference string property to custom-types.yaml and republish custom-types.tgz before compiling again.";
   }
@@ -303,7 +318,7 @@ function repairHint(ruleId, text) {
   return "";
 }
 
-function printDiagnostic(result) {
+function printDiagnostic(result, provider) {
   const physical = result.locations?.[0]?.physicalLocation;
   const source = physical?.artifactLocation?.uri;
   const region = physical?.region;
@@ -332,7 +347,7 @@ function printDiagnostic(result) {
       result.message.text
     : "Bicep reported a diagnostic.";
   report(
-    `${location ? `${location}: ` : ""}${level}${rule}: ${text}${repairHint(result.ruleId, text)}`
+    `${location ? `${location}: ` : ""}${level}${rule}: ${text}${repairHint(result.ruleId, text, provider)}`
   );
 }
 
@@ -854,6 +869,46 @@ function checkLostConnections(template, baseline, app) {
     failed = true;
   }
   return failed;
+}
+
+// On AWS, a container gets IAM access to a resource only through a connection
+// to it: the `aws-eks` containers Recipe adds the `awsIamPolicy` of connected
+// resources to the container's role. Without one the model deploys and the
+// role denies every call. The types come from the `aws-eks` Recipes, the
+// resolved schemas, and the run's custom types. Returns null, after reporting,
+// when the custom types cannot be read.
+function checkAwsIamConnections(template, app, resolvedTypes, rules) {
+  const iamTypes = new Set([
+    ...rules.AWS_EKS_IAM_POLICY_TYPES,
+    ...rules.resolvedTypesWithAwsIamPolicy(resolvedTypes.types)
+  ]);
+  const customTypes = path.join(path.dirname(app), "custom-types.yaml");
+  try {
+    for (const type of rules.customTypesWithAwsIamPolicy(
+      readFileSync(customTypes, "utf8")
+    ))
+      iamTypes.add(type);
+  } catch (error) {
+    if (error.code !== "ENOENT") {
+      report(
+        `${app}: error checker-unavailable: ${customTypes} could not be read to find the custom types that grant AWS IAM access: ${error.message}`
+      );
+      return null;
+    }
+  }
+  const missing = rules.missingAwsIamConnections(template, iamTypes);
+  for (const finding of missing) {
+    const { container, target, reference, connection } = finding;
+    const fix = `connections: { ${connection}: { source: ${reference}.id, disableDefaultEnvVars: true } }`;
+    report(
+      finding.uncountedLoop ?
+        `${app}: error aws-iam-connection: ${container}: depends on every instance of ${target}, which gets its AWS IAM access through the container's role, and the number of instances is known only at deployment. Bicep can't connect a container to every instance of such a loop, so ${container}'s role can't get access to all of them and Stage 3 can't fix this. Abort the run, and report that Stage 1 must size ${target} from a literal array, a range of fixed numbers, or a variable built only from those, not from a parameter.`
+      : finding.everyInstance ?
+        `${app}: error aws-iam-connection: ${container}: uses every instance of ${target}, which gets its AWS IAM access through the container's role, and ${container} has no connection to ${reference}, so the role denies calls to it. Add a connection for each instance, such as \`${fix}\`, to ${container}.`
+      : `${app}: error aws-iam-connection: ${container}: uses ${reference}, which gets its AWS IAM access through the container's role, and ${container} has no connection to it, so the role denies every call. Add \`${fix}\` to ${container}.`
+    );
+  }
+  return missing.length > 0;
 }
 
 function checkRuntimeVariableExpansion(
@@ -1589,16 +1644,189 @@ function compileModel(app) {
   });
 }
 
+function checkProviderValues(
+  providerValueProblems,
+  template,
+  app,
+  provider,
+  parentPath = "",
+  parameterValues = new Map()
+) {
+  const problems = providerValueProblems(
+    template,
+    provider,
+    parentPath,
+    parameterValues
+  );
+  for (const problem of problems) {
+    report(`${app}: error provider-value: ${problem}`);
+  }
+  let failed = problems.length > 0;
+  for (const [symbol, resource] of Object.entries(template.resources ?? {})) {
+    if (resource?.type !== "Microsoft.Resources/deployments") {
+      continue;
+    }
+    const nestedTemplate = resource?.properties?.template;
+    if (!isPlainObject(nestedTemplate)) {
+      continue;
+    }
+    const nestedParameterValues = new Map();
+    for (const [name, argument] of Object.entries(
+      resource?.properties?.parameters ?? {}
+    )) {
+      nestedParameterValues.set(
+        name,
+        resolveTemplateString(argument?.value, template, parameterValues)
+      );
+    }
+    if (
+      checkProviderValues(
+        providerValueProblems,
+        nestedTemplate,
+        app,
+        provider,
+        parentPath ? `${parentPath}.${symbol}` : symbol,
+        nestedParameterValues
+      )
+    ) {
+      failed = true;
+    }
+  }
+  return failed;
+}
+
+function checkMongoCredentials(mongoCredentialsProblems, template, app) {
+  const problems = mongoCredentialsProblems(template);
+  for (const problem of problems) {
+    report(`${app}: error mongodb-credentials: ${problem}`);
+  }
+  return problems.length > 0;
+}
+
+// Deploy fills each string parameter that has no default with a random value
+// that meets its @minLength, @maxLength, and the format and bytes in its
+// @metadata. It reads those rules, and @secure(), from the model's source, not
+// the compiled template, so a rule it can't meet, or a parameter it reads
+// differently from Bicep, fails the deployment or publishes a secret.
+function checkGeneratedParameterValues(valueRules, template, app) {
+  const declared = new Map(
+    valueRules
+      .parseBicepParams(readFileSync(app, "utf8"))
+      .map((param) => [param.name, param])
+  );
+  const fields = ["secure", "minLength", "maxLength", "format", "bytes"];
+  const shown = (rules) =>
+    fields
+      .filter((field) => rules?.[field] !== undefined && rules[field] !== false)
+      .map((field) =>
+        field === "secure" ? "@secure()"
+        : typeof rules[field] === "string" ?
+          `${field} ${JSON.stringify(rules[field])}`
+        : `${field} ${String(rules[field])}`
+      )
+      .join(", ") || "no rules";
+  const definitions =
+    isPlainObject(template.definitions) ? template.definitions : {};
+  let failed = false;
+  for (const [name, parameter] of Object.entries(template.parameters ?? {})) {
+    if (!isPlainObject(parameter)) continue;
+    // A parameter of a user-defined type takes its type and rules from the
+    // definition it references.
+    const reference =
+      typeof parameter.$ref === "string" ?
+        /^#\/definitions\/([^/]+)$/.exec(parameter.$ref)?.[1]
+      : undefined;
+    const definition =
+      reference !== undefined && isPlainObject(definitions[reference]) ?
+        definitions[reference]
+      : {};
+    const declaration = {
+      ...definition,
+      ...parameter,
+      metadata: {
+        ...(isPlainObject(definition.metadata) ? definition.metadata : {}),
+        ...(isPlainObject(parameter.metadata) ? parameter.metadata : {})
+      }
+    };
+    if (valueRules.WORKFLOW_MANAGED_PARAMS.has(name)) continue;
+    if (declaration.defaultValue !== undefined) continue;
+    if (declaration.type !== "string" && declaration.type !== "securestring")
+      continue;
+    const { metadata } = declaration;
+    const compiled = {
+      type: "string",
+      secure: declaration.type === "securestring"
+    };
+    if (declaration.minLength !== undefined)
+      compiled.minLength = declaration.minLength;
+    if (declaration.maxLength !== undefined)
+      compiled.maxLength = declaration.maxLength;
+    if (metadata.format !== undefined)
+      compiled.format =
+        typeof metadata.format === "string" ?
+          metadata.format
+        : JSON.stringify(metadata.format);
+    if (metadata.bytes !== undefined)
+      compiled.bytes = Number.isInteger(metadata.bytes) ? metadata.bytes : NaN;
+    const planned = valueRules.planGeneratedValue(compiled);
+    if (planned !== null && "problem" in planned) {
+      failed = true;
+      report(
+        `${app}: error generated-parameter-value: parameter ${JSON.stringify(name)}: deploy can't generate a value for it, because ${planned.problem}. ` +
+          "Set @minLength and @maxLength to the lengths the app accepts, and add @metadata({ format: 'hex' }) or @metadata({ format: 'base64', bytes: <n> }) only when the app decodes the value."
+      );
+      continue;
+    }
+    // Deploy passes no value for a parameter it doesn't find, so only the
+    // rules of a missing one matter.
+    const read = declared.get(name);
+    const differs =
+      read === undefined ?
+        fields.some(
+          (field) => field !== "secure" && compiled[field] !== undefined
+        )
+      : fields.some((field) => !Object.is(read[field], compiled[field]));
+    if (differs) {
+      failed = true;
+      report(
+        `${app}: error generated-parameter-value: parameter ${JSON.stringify(name)}: deploy reads ${read === undefined ? "no declaration" : shown(read)} from the model's source, but Bicep compiles ${shown(compiled)}. ` +
+          "Declare it with type string, and write each decorator on its own lines directly above the param, as @secure(), @minLength(<n>), @maxLength(<n>), and @metadata({ format: '<format>', bytes: <n> }) with literal values."
+      );
+    }
+  }
+  return failed;
+}
+
 // Compiles the model and distinguishes model diagnostics from a check that
 // could not produce a reliable verdict. The budget wraps it rather than living
 // inside it.
-async function check(app, staged, baseline = null) {
+async function check(
+  app,
+  staged,
+  baseline = null,
+  provider = null,
+  stage = null,
+  recipes = null
+) {
   // Loaded before anything is spawned rather than imported statically, so an
   // installation missing the sibling module reaches the catch below main() and
   // reports the check as unavailable (exit 2) instead of failing to load
   // (exit 1), without leaving a compile running.
   const securityRuleModule = await import("./bicep-security-rules.mjs");
   const { prepareGhcrBicep } = await import("./prepare-ghcr-bicep.mjs");
+  const { mongoCredentialsProblems } =
+    await import("./mongodb-credentials.mjs");
+  const valueRules = await import("./generated-parameter-values.mjs");
+  // Only a model completed for AWS must connect each container to the
+  // resources that grant it IAM access. Earlier stages cannot add connections.
+  const awsIamRules =
+    provider === "aws" && stage === "complete" ?
+      await import("./aws-iam-connections.mjs")
+    : null;
+  const providerRules =
+    provider === null ? null : await import("./provider-value-rules.mjs");
+  const tlsCaRules =
+    stage === "complete" ? await import("./tls-ca-rules.mjs") : null;
   try {
     await prepareGhcrBicep(app);
   } catch (error) {
@@ -1651,7 +1879,7 @@ async function check(app, staged, baseline = null) {
   }
 
   if (notice) console.error(notice[0].trimEnd());
-  compilerFindings.forEach(printDiagnostic);
+  for (const finding of compilerFindings) printDiagnostic(finding, provider);
   const compilerFailed = compilerFindings.some(isFailure);
   if (compiled.status !== EXIT_SUCCESS) {
     if (compilerFailed) {
@@ -1725,6 +1953,48 @@ async function check(app, staged, baseline = null) {
     app,
     resolvedTypes
   );
+  const missingMongoCredentials = checkMongoCredentials(
+    mongoCredentialsProblems,
+    template,
+    app
+  );
+  const ungeneratableParameter = checkGeneratedParameterValues(
+    valueRules,
+    template,
+    app
+  );
+  const providerValue =
+    providerRules !== null &&
+    checkProviderValues(
+      providerRules.providerValueProblems,
+      template,
+      app,
+      provider
+    );
+  if (tlsCaRules !== null) {
+    console.error(
+      recipes === "supplied" ?
+        "TLS CA checks skipped: --recipes supplied, so the target Environment's own Recipes give each database's CA."
+      : "TLS CA checks: the provider's managed Recipes."
+    );
+  }
+  const tlsCaProblems =
+    tlsCaRules === null ?
+      []
+    : tlsCaRules.tlsCaProblems(template, provider, "", recipes ?? "managed");
+  for (const problem of tlsCaProblems) {
+    report(`${app}: error ${problem}`);
+  }
+  let awsIamConnection = false;
+  if (awsIamRules !== null) {
+    awsIamConnection = checkAwsIamConnections(
+      template,
+      app,
+      resolvedTypes,
+      awsIamRules
+    );
+    if (awsIamConnection === null) return EXIT_CHECK_UNAVAILABLE;
+  }
   return (
       securityRuleDisabled ||
         compilerFailed ||
@@ -1735,10 +2005,28 @@ async function check(app, staged, baseline = null) {
         incompatibleAggregateSecretAlias ||
         usernameCopy ||
         lostConnection ||
-        misplacedSecureParameter
+        misplacedSecureParameter ||
+        missingMongoCredentials ||
+        ungeneratableParameter ||
+        providerValue ||
+        awsIamConnection ||
+        tlsCaProblems.length > 0
     ) ?
       EXIT_MODEL_INVALID
     : EXIT_SUCCESS;
+}
+
+// The value of an optional flag: null when it is absent, and undefined, after
+// reporting, when it has no allowed value.
+function optionValue(flag, allowed) {
+  const index = process.argv.indexOf(flag);
+  if (index === -1) return null;
+  const value = process.argv[index + 1];
+  if (!allowed.includes(value)) {
+    console.error(`${flag} must be ${allowed.join(", ")}.`);
+    return undefined;
+  }
+  return value;
 }
 
 async function main() {
@@ -1757,13 +2045,34 @@ async function main() {
     }
     baseline = path.resolve(value);
   }
+  // The provider whose value rules the model must meet, and the stage whose
+  // rules it must meet. Without them, no provider or stage rule is checked.
+  const providerFlag = process.argv.indexOf("--provider");
+  let provider = null;
+  if (providerFlag !== -1) {
+    provider = process.argv[providerFlag + 1];
+    if (provider !== "azure" && provider !== "aws") {
+      console.error("--provider must be azure or aws.");
+      return EXIT_CHECK_UNAVAILABLE;
+    }
+  }
+  const stage = optionValue("--stage", ["model", "plan", "complete"]);
+  if (stage === undefined) {
+    return EXIT_CHECK_UNAVAILABLE;
+  }
+  // Whose Recipes the model is completed for: the provider's managed pack, or
+  // the target Environment's own. The TLS CA rules describe the managed pack.
+  const recipes = optionValue("--recipes", ["managed", "supplied"]);
+  if (recipes === undefined) {
+    return EXIT_CHECK_UNAVAILABLE;
+  }
   const run = readRunRecord(app);
   if (run === null) {
     if (process.argv[3] === "--require-staged") {
       console.error("Radius validation requires a staged run record.");
       return EXIT_CHECK_UNAVAILABLE;
     }
-    return await check(app, false, baseline);
+    return await check(app, false, baseline, provider, stage, recipes);
   }
 
   // Fail closed: a staged run whose record cannot be parsed or read has no
@@ -1789,7 +2098,7 @@ async function main() {
     return EXIT_CHECK_UNAVAILABLE;
   }
 
-  const status = await check(app, true, baseline);
+  const status = await check(app, true, baseline, provider, stage, recipes);
   // An unavailable check produced no new model verdict, so keep the last model
   // failure for comparison with the next completed validation. Success clears
   // it because there is no longer a failed model to compare.

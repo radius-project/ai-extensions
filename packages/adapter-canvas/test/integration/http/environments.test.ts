@@ -9,7 +9,10 @@ import { createCanvasServer } from "../../../src/server/create-canvas-server.js"
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
 import { createEnvironmentsRoutes } from "../../../src/server/routes/environments.js";
 import { createEnvironmentListingCache } from "../../../src/server/services/environment-listing-cache.js";
-import { deleteGitHubEnvironmentIdempotent } from "../../../src/server/services/github-environment.js";
+import {
+  deleteGitHubEnvironmentIdempotent,
+  githubEnvironmentStaysListed
+} from "../../../src/server/services/github-environment.js";
 import {
   runEnvironmentDeletion,
   type DeletionOperation
@@ -952,8 +955,12 @@ describe("the async delete route through its background runner", () => {
           task = runEnvironmentDeletion(operation, {
             deleteRadiusEnvironment: workflow.run,
             runAz: unexpectedCleanup,
+            recordRadiusEnvironmentDeleted: unexpectedCleanup,
+            readRadiusEnvironmentDeleted: unexpectedCleanup,
+            readAwsEnvironmentPolicy: unexpectedCleanup,
             withCredentialProvenanceLock: unexpectedCleanup,
             deleteGitHubEnvironment: unexpectedCleanup,
+            readGitHubEnvironmentExists: unexpectedCleanup,
             deleteStatePackage: unexpectedCleanup,
             reportStatePackageDeletionFailure: unexpectedCleanup,
             readCredentialProvenance: unexpectedCleanup,
@@ -1088,6 +1095,16 @@ describe("the async delete route through its background runner", () => {
           removeAwsEnvironmentAccess: async () => {
             throw new Error("unexpected AWS role cleanup");
           },
+          // The listing the runner reads after its GitHub delete no longer
+          // names dev.
+          readGitHubEnvironmentExists: ({ repo, environment }) =>
+            githubEnvironmentStaysListed(repo, environment, {
+              runGh: async (args) => {
+                harness.commands.push(["gh", ...args]);
+                return { code: 0, stdout: "" };
+              },
+              sleep: async () => {}
+            }),
           deleteStatePackage: async () => {
             if (packageFailure) {
               throw new Error(
@@ -1098,6 +1115,15 @@ describe("the async delete route through its background runner", () => {
           },
           reportStatePackageDeletionFailure: async (failure) => {
             reportedPackageFailures.push(failure);
+          },
+          recordRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record");
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record read");
+          },
+          readAwsEnvironmentPolicy: async () => {
+            throw new Error("unexpected AWS policy read");
           },
           withCredentialProvenanceLock: (work) => work(),
           runAz: async (args) => {
@@ -1307,8 +1333,18 @@ describe("the async delete route through its background runner", () => {
           removeAwsEnvironmentAccess: async () => {
             throw new Error("unexpected AWS role cleanup");
           },
+          readGitHubEnvironmentExists: async () => false,
           deleteStatePackage: async () => "deleted",
           reportStatePackageDeletionFailure: async () => {},
+          recordRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record");
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            throw new Error("unexpected deleted record read");
+          },
+          readAwsEnvironmentPolicy: async () => {
+            throw new Error("unexpected AWS policy read");
+          },
           withCredentialProvenanceLock: (work) => work(),
           runAz: async (args) => {
             const credential = {
@@ -1579,8 +1615,20 @@ describe("the async delete route through its background runner", () => {
           },
           readRepositoryId: async () => 42,
           removeAwsEnvironmentAccess: access.remove,
+          readGitHubEnvironmentExists: async () => false,
           deleteStatePackage: async () => "deleted",
           reportStatePackageDeletionFailure: async () => {},
+          recordRadiusEnvironmentDeleted: async () => {
+            awsCommands.push(["github", "record-deleted"]);
+            return "recorded";
+          },
+          readRadiusEnvironmentDeleted: async () => {
+            awsCommands.push(["github", "read-deleted"]);
+            return "not_recorded";
+          },
+          readAwsEnvironmentPolicy: async () => {
+            throw new Error("unexpected AWS policy read");
+          },
           withCredentialProvenanceLock: async () => {
             throw new Error("unexpected credential lock");
           },
@@ -1647,6 +1695,11 @@ describe("the async delete route through its background runner", () => {
     );
     expect(order.indexOf("github delete-environment")).toBeLessThan(
       order.indexOf("iam delete-policy")
+    );
+    // Recorded before the first AWS change, for a deletion in another session.
+    expect(order.indexOf("github record-deleted")).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("github record-deleted")).toBeLessThan(
+      order.indexOf("iam delete-role-policy")
     );
   });
 });

@@ -5,6 +5,10 @@ import type { CanvasState } from "../shared.js";
 import { isWorkspaceSelection } from "../workspace.js";
 import { browserScriptTag } from "../browser/scripts.js";
 import { pageShell } from "./shell.js";
+import {
+  missingRepositoryPage,
+  repositoryUnavailable
+} from "./missing-repository.js";
 import { graphHeader, graphHeaderClose } from "./graph-header.js";
 import { PLANNED_GRAPH_STATE_ID } from "./browser-state-ids.js";
 import { renderPageState } from "./page-state.js";
@@ -12,6 +16,8 @@ import { renderPageState } from "./page-state.js";
 export function plannedGraphPage(state: CanvasState = {}): string {
   const targetRepo =
     state?.plannedRepo || state?.graphTargetRepo || state?.contextRepo || "";
+  if (repositoryUnavailable(state, targetRepo))
+    return missingRepositoryPage("Planned Graph", state);
   const provider = state?.plannedProvider || state?.deployProvider || "azure";
   const plannedResources = state?.plannedResources || [];
   const graphBranch = state?.plannedBranch || state?.contextBranch || "main";

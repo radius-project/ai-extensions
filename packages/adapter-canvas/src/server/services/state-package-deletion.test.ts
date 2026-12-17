@@ -36,8 +36,13 @@ describe("createStatePackageDeletion", () => {
     await expect(
       deleteStatePackage({ repo: "octo/app", environment: "dev" })
     ).rejects.toThrow("missing delete:packages");
+    const onDeleteRequest = vi.fn(async () => {});
     await expect(
-      deleteStatePackage({ repo: "octo/app", environment: "dev" })
+      deleteStatePackage({
+        repo: "octo/app",
+        environment: "dev",
+        onDeleteRequest
+      })
     ).resolves.toBe("deleted");
 
     expect(getCredentials).toHaveBeenNthCalledWith(1, { fresh: true });
@@ -48,8 +53,12 @@ describe("createStatePackageDeletion", () => {
         targetRepository: "octo/app",
         registry: "ghcr.io/octo/app-radius-state-dev",
         credentials: expect.objectContaining({ token: "refreshed-token" }),
-        ghCommandPresentation: BARE_GH_COMMAND_PRESENTATION
+        ghCommandPresentation: BARE_GH_COMMAND_PRESENTATION,
+        onDeleteRequest
       })
+    );
+    expect(deletePackage.mock.calls[0]?.[0]).not.toHaveProperty(
+      "onDeleteRequest"
     );
   });
 

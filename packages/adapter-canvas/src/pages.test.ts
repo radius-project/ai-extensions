@@ -307,8 +307,8 @@ describe("delete-deployment confirmation is uniform", () => {
   ];
 
   it.each([
-    ["deployedGraphPage", () => deployedGraphPage({})],
-    ["deployingPage", () => deployingPage({})]
+    ["deployedGraphPage", () => deployedGraphPage({ contextRepo: "acme/app" })],
+    ["deployingPage", () => deployingPage({ contextRepo: "acme/app" })]
   ])("%s renders the shared dialog", (_name, render) => {
     const html = render();
     expect(html).toContain('class="rad-ddlg"');
@@ -317,7 +317,7 @@ describe("delete-deployment confirmation is uniform", () => {
   });
 
   it("the Deployed graph page no longer ships a one-click confirm", () => {
-    const html = deployedGraphPage({});
+    const html = deployedGraphPage({ contextRepo: "acme/app" });
     expect(html).not.toContain("deployed-delete-confirm");
     expect(html).not.toContain("deployed-delete-cancel");
     expect(html).not.toContain("Are you sure you want to delete");
@@ -332,7 +332,9 @@ describe("delete-deployment confirmation is uniform", () => {
         html.indexOf("</div>", html.indexOf('id="deploy-delete-body"'))
       );
     };
-    expect(extract(deployedGraphPage({}))).toBe(extract(deployingPage({})));
+    expect(extract(deployedGraphPage({ contextRepo: "acme/app" }))).toBe(
+      extract(deployingPage({ contextRepo: "acme/app" }))
+    );
   });
 });
 

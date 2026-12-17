@@ -24,6 +24,7 @@ function dispatchDependencies(
 ): DeployDispatchDependencies {
   return {
     id: () => "execution",
+    environmentProvider: async () => "",
     deployWorkflowFile: "run-rad-commands.yml",
     deployWorkflowFiles: ["run-rad-commands.yml"],
     branchNotPushedKind: "branch-not-pushed",
@@ -54,7 +55,7 @@ function dispatchDependencies(
     buildAppGraphRadCommand: () => "rad app graph",
     ensureDeployWorkflowsOnBranch: async () => {},
     ensureWorkflowsCurrent: async () => ({ created: [], updated: [] }),
-    verifyAppFileInput: async () => {},
+    verifyAppFileInput: async () => ({ parameterSecrets: true }),
     sleep: async () => {},
     latestWorkflowRunId: async () => 7,
     classifyDeployDispatchFailure,
@@ -194,6 +195,8 @@ describe("shared deployment without a frontend", () => {
         "app_file=.radius/app.bicep",
         "-f",
         "correlation_id=dep-execution",
+        "-f",
+        "expected_provider=aws",
         "--repo",
         "example/app",
         "-f",

@@ -1803,9 +1803,19 @@ describe("environment deletion session reporting coordinator", () => {
         deleteGitHubEnvironment: vi.fn(async () => ({
           outcome: "deleted" as const
         })),
+        readGitHubEnvironmentExists: vi.fn(async () => false),
         deleteStatePackage: vi.fn(async () => {
           throw new Error("missing delete:packages");
         }),
+        recordRadiusEnvironmentDeleted: async () => {
+          throw new Error("unexpected deleted record");
+        },
+        readRadiusEnvironmentDeleted: async () => {
+          throw new Error("unexpected deleted record read");
+        },
+        readAwsEnvironmentPolicy: async () => {
+          throw new Error("unexpected AWS policy read");
+        },
         withCredentialProvenanceLock: (work) => work(),
         readCredentialProvenance: vi.fn(() => []),
         removeCredentialProvenance: vi.fn(async () => {}),

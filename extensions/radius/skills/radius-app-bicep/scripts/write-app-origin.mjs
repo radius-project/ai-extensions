@@ -40,6 +40,9 @@ const RADIUS_EXTENSION_PREFIXES = [
   "br:ghcr.io/radius-project/bicep-types-radius:"
 ];
 const RADIUS_VERSION_TAG = /^[0-9A-Za-z][0-9A-Za-z._-]*$/u;
+// An edge build pinned by digest, as AWS models pin it. It records as `edge`.
+const RADIUS_EDGE_DIGEST =
+  /^br:ghcr\.io\/radius-project\/bicep-types-radius@sha256:[0-9a-f]{64}$/u;
 
 function fail(message) {
   console.error(message);
@@ -117,6 +120,7 @@ function readRadiusVersion(configPath) {
     };
   }
   const value = pin.trim();
+  if (RADIUS_EDGE_DIGEST.test(value)) return { version: "edge", problem: "" };
   const prefix = RADIUS_EXTENSION_PREFIXES.find((item) =>
     value.startsWith(item)
   );
@@ -223,6 +227,10 @@ if (provider && !PROVIDERS.includes(provider)) {
   fail(`--provider must be one of ${PROVIDERS.join(", ")}, not "${provider}".`);
 }
 if (provider && !stage) fail("--provider needs --stage.");
+// Plan and Complete check the model for one provider, so their record names it.
+if ((stage === "plan" || stage === "complete") && !provider) {
+  fail(`--stage ${stage} needs --provider.`);
+}
 
 const app = path.resolve(positional() || ".radius/app.bicep");
 let model = "";

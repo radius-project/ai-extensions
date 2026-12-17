@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { AWS_BICEP_TYPES, AWS_RADIUS_TYPES } from "@radius-project/core";
 import {
   STAGING_DIR_PREFIX,
   STAGING_RUN_RECORD
@@ -971,6 +972,39 @@ describe("network and cache behavior", () => {
     expect(fs.readFileSync(unrelatedFile, "utf8")).toBe("keep");
   });
 
+  it("keeps the release cache that an AWS run reads its Recipes from", async () => {
+    const cacheRoot = temporaryDirectory();
+    seedCache(cacheRoot, AWS_RADIUS_TYPES.commit);
+    seedCache(cacheRoot);
+    const newer = path.join(cacheRoot, "a".repeat(40));
+    const older = path.join(cacheRoot, "b".repeat(40));
+    fs.mkdirSync(newer);
+    fs.mkdirSync(older);
+    fs.utimesSync(older, new Date(1_000), new Date(1_000));
+    fs.utimesSync(
+      path.join(cacheRoot, commit),
+      new Date(2_000),
+      new Date(2_000)
+    );
+
+    await resolver.resolveRadiusTypes(["Radius.Core/applications"], {
+      ...managedIdentityOptions(),
+      cacheRoot,
+      provider: "aws",
+      warn: () => {},
+      fetchImpl: async () => {
+        throw new Error("network should not be used");
+      }
+    });
+
+    expect(fs.existsSync(path.join(cacheRoot, commit))).toBe(true);
+    expect(fs.existsSync(path.join(cacheRoot, AWS_RADIUS_TYPES.commit))).toBe(
+      true
+    );
+    expect(fs.existsSync(newer)).toBe(true);
+    expect(fs.existsSync(older)).toBe(false);
+  });
+
   it("lets two managed Radius versions reuse the same cache", async () => {
     const cacheRoot = temporaryDirectory();
     const previousCommit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1366,6 +1400,289 @@ describe("network and cache behavior", () => {
       }
     });
     expect(calls.some((url) => url.includes("ghcr.io"))).toBe(false);
+  });
+
+  it("reads AWS Recipes from the pack that the AWS deploy pins, not the release's pack", async () => {
+    const calls: string[] = [];
+    const { AWS_EKS_RECIPE_PACK } = await import(
+      pathToFileURL(
+        path.join(root, "packages/core/src/modeling/recipe-pack.ts")
+      ).href
+    );
+    const deployCommit: string = AWS_EKS_RECIPE_PACK.ref;
+    const releaseCommit = "c".repeat(40);
+    const awsPackPath = "recipe-packs/aws-eks/aws-eks.bicep";
+    const awsPack = `resource awsEks 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'aws-eks'
+  properties: {
+    recipes: {
+      'Radius.Data/postgreSqlDatabases': {
+        kind: 'bicep'
+        source: 'ghcr.io/radius-project/aws-eks-recipes/postgresqldatabases:latest'
+      }
+    }
+  }
+}
+`;
+    const sourceFetch = fixtureFetch(calls, {
+      defaults: fixtureDefaults.replace(
+        "recipePacks:\n",
+        `recipePacks:\n  - name: aws-eks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${releaseCommit}\n`
+      )
+    });
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases", "Radius.Compute/containerImages"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        provider: "aws",
+        fetchImpl: async (url: string) => {
+          if (url.endsWith(`/${deployCommit}/${awsPackPath}`)) {
+            calls.push(url);
+            return new Response(awsPack);
+          }
+          if (url.startsWith("https://ghcr.io/token?")) {
+            calls.push(url);
+            return Response.json({ token: "anonymous-fixture" });
+          }
+          return sourceFetch(url);
+        }
+      }
+    );
+
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      provenance: "aws-deploy-pin",
+      recipePack: "aws-eks",
+      commit: deployCommit,
+      path: awsPackPath,
+      implementation: { status: "unavailable" }
+    });
+    expect(contract.resources[1].recipe).toMatchObject({
+      status: "notFound",
+      provenance: "aws-deploy-pin",
+      recipePack: "aws-eks",
+      message:
+        'The managed AWS Recipe pack does not contain a Recipe definition for "Radius.Compute/containerImages".'
+    });
+    expect(calls).toContain(
+      `https://ghcr.io/v2/radius-project/aws-eks-recipes/postgresqldatabases/manifests/${deployCommit}`
+    );
+    expect(calls.some((url) => url.includes(releaseCommit))).toBe(false);
+    expect(calls.some((url) => url.endsWith(`/${recipePackPath}`))).toBe(false);
+  });
+
+  it("reads azure-aks-recipes at the azure-aks pack commit that the release pins", async () => {
+    const calls: string[] = [];
+    const packCommit = "e".repeat(40);
+    const azurePack = `resource azureAks 'Radius.Core/recipePacks@2025-08-01-preview' = {
+  name: 'azure-aks'
+  properties: {
+    recipes: {
+      'Radius.Data/postgreSqlDatabases': {
+        kind: 'bicep'
+        source: 'ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest'
+      }
+    }
+  }
+}
+`;
+    // The Radius.Data entry keeps its own ref, so only the pack's ref can
+    // select the image tag.
+    const defaults = fixtureDefaults.replace(
+      `  - name: azure\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${resourceTypesContribCommit}\n`,
+      `  - name: azure-aks\n    repo: github.com/radius-project/resource-types-contrib\n    ref: ${packCommit}\n`
+    );
+    expect(defaults).not.toBe(fixtureDefaults);
+    const sourceFetch = fixtureFetch(calls, { defaults });
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        fetchImpl: async (url: string) => {
+          if (url.endsWith(`/${packCommit}/${azureAksRecipePackPath}`)) {
+            calls.push(url);
+            return new Response(azurePack);
+          }
+          if (url.startsWith("https://ghcr.io/token?")) {
+            calls.push(url);
+            return Response.json({ token: "anonymous-fixture" });
+          }
+          return sourceFetch(url);
+        }
+      }
+    );
+
+    expect(contract.resources[0].recipe).toMatchObject({
+      status: "available",
+      provenance: "managed-release-default",
+      recipePack: "azure-aks",
+      commit: packCommit,
+      path: azureAksRecipePackPath,
+      implementation: {
+        status: "unavailable",
+        message: expect.stringContaining("HTTP 404")
+      }
+    });
+    expect(calls.filter((url) => url.includes("/manifests/"))).toEqual([
+      `https://ghcr.io/v2/radius-project/azure-aks-recipes/postgresqldatabases/manifests/${packCommit}`
+    ]);
+  });
+
+  // Radius releases before v0.63.0 pin Azure packs whose PostgreSQL entry is
+  // the AVM module with an inline administratorLogin mapping.
+  it.each([
+    { recipePack: "azure", packPath: recipePackPath },
+    { recipePack: "azure-aks", packPath: azureAksRecipePackPath }
+  ])(
+    "keeps reading the AVM PostgreSQL Recipe from a pre-0.63 $recipePack pack",
+    async ({ recipePack, packPath }) => {
+      const calls: string[] = [];
+      const avm =
+        "mcr.microsoft.com/bicep/avm/res/db-for-postgre-sql/flexible-server";
+      const defaults = fixtureDefaults.replace(
+        "  - name: azure\n",
+        `  - name: ${recipePack}\n`
+      );
+      const template = {
+        $schema:
+          "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+        parameters: { administratorLogin: { type: "string", nullable: true } },
+        resources: {
+          flexibleServer: {
+            type: "Microsoft.DBforPostgreSQL/flexibleServers",
+            properties: {
+              administratorLogin: "[parameters('administratorLogin')]"
+            }
+          }
+        }
+      };
+      const text = JSON.stringify(template);
+      const templateDigest = `sha256:${createHash("sha256").update(text).digest("hex")}`;
+      const manifest = JSON.stringify({
+        schemaVersion: 2,
+        layers: [
+          {
+            mediaType: "application/vnd.ms.bicep.module.layer.v1+json",
+            digest: templateDigest,
+            size: Buffer.byteLength(text)
+          }
+        ]
+      });
+      const manifestDigest = `sha256:${createHash("sha256").update(manifest).digest("hex")}`;
+      const sourceFetch = fixtureFetch(calls, { defaults });
+      const contract = await resolver.resolveRadiusTypes(
+        ["Radius.Data/postgreSqlDatabases"],
+        {
+          ...managedIdentityOptions(),
+          cacheRoot: temporaryDirectory(),
+          fetchImpl: async (url: string) => {
+            if (url === avmManifestUrl) {
+              calls.push(url);
+              return new Response(manifest);
+            }
+            if (
+              url ===
+              avmManifestUrl.replace(
+                "/manifests/0.15.2",
+                `/blobs/${templateDigest}`
+              )
+            ) {
+              calls.push(url);
+              return new Response(text);
+            }
+            return sourceFetch(url);
+          }
+        }
+      );
+
+      expect(contract.resources[0].recipe).toMatchObject({
+        status: "available",
+        provenance: "managed-release-default",
+        recipePack,
+        commit: resourceTypesContribCommit,
+        path: packPath,
+        definition: fixturePostgreSqlRecipeDefinition,
+        implementation: {
+          status: "available",
+          source: `${avm}:0.15.2`,
+          selectedSource: `${avm}:0.15.2`,
+          resolvedSource: `${avm}@${manifestDigest}`,
+          sourceIsDigest: false,
+          manifestDigest,
+          templateDigest,
+          template
+        }
+      });
+      expect(calls.some((url) => new URL(url).hostname === "ghcr.io")).toBe(
+        false
+      );
+    }
+  );
+
+  it("reports the aws-eks pack as unavailable when the deploy's pin cannot be read", async () => {
+    const warnings: string[] = [];
+    const contract = await resolver.resolveRadiusTypes(
+      ["Radius.Data/postgreSqlDatabases"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        provider: "aws",
+        warn: (warning: string) => warnings.push(warning),
+        fetchImpl: fixtureFetch([])
+      }
+    );
+
+    expect(contract.resources[0].recipe).toEqual({
+      status: "unavailable",
+      provenance: "aws-deploy-pin",
+      recipePack: "aws-eks",
+      message: expect.stringContaining("Source request failed with HTTP 404.")
+    });
+    expect(warnings).toEqual([
+      expect.stringContaining(
+        "Warning: could not resolve the managed AWS Recipe pack: Source request failed with HTTP 404."
+      )
+    ]);
+  });
+
+  it("reads the AWS types at their pinned commit and the Recipes at the managed release", async () => {
+    const index = (at: string) =>
+      `${generatedRoot}/${at}/hack/bicep-types-radius/generated/index.json`;
+    const awsCalls: string[] = [];
+    const awsCache = temporaryDirectory();
+    const aws = await resolver.resolveRadiusTypes(
+      ["Radius.Compute/containers"],
+      {
+        ...managedIdentityOptions(),
+        cacheRoot: awsCache,
+        provider: "aws",
+        warn: () => {},
+        fetchImpl: fixtureFetch(awsCalls)
+      }
+    );
+
+    expect(aws.extension).toBe(identity.extension);
+    expect(awsCalls).toContain(index(AWS_RADIUS_TYPES.commit));
+    expect(awsCalls).not.toContain(index(commit));
+    expect(awsCalls).toContain(`${generatedRoot}/${commit}/${defaultsPath}`);
+    expect(
+      fs.existsSync(cacheFile(awsCache, "index.json", AWS_RADIUS_TYPES.commit))
+    ).toBe(true);
+
+    for (const provider of ["azure", undefined]) {
+      const calls: string[] = [];
+      await resolver.resolveRadiusTypes(["Radius.Compute/containers"], {
+        ...managedIdentityOptions(),
+        cacheRoot: temporaryDirectory(),
+        provider,
+        recipes: provider !== undefined,
+        fetchImpl: fixtureFetch(calls)
+      });
+      expect(calls).toContain(index(commit));
+      expect(calls).not.toContain(index(AWS_RADIUS_TYPES.commit));
+    }
   });
 
   it("loads no Recipe data when Recipes are not requested", async () => {
@@ -1931,7 +2248,7 @@ describe("command boundary", () => {
     let stderr = "";
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2014,7 +2331,13 @@ describe("command boundary", () => {
       let stderr = "";
 
       const status = await resolver.main(
-        ["--staging", staging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          staging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -2087,7 +2410,7 @@ describe("command boundary", () => {
     let stderr = "";
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2219,7 +2542,18 @@ describe("command boundary", () => {
       ["--staging", "/tmp/staging"],
       ["Radius.Core/applications"],
       ["--begin"],
-      ["--begin", "--staging", "/tmp/staging", "Radius.Core/applications"]
+      ["--begin", "--staging", "/tmp/staging", "Radius.Core/applications"],
+      ["--begin", "--provider", "gcp", "Radius.Core/applications"],
+      ["--begin", "--provider", "Radius.Core/applications"],
+      ["--staging", "/tmp/staging", "Radius.Core/applications"],
+      [
+        "--begin",
+        "--provider",
+        "aws",
+        "--provider",
+        "aws",
+        "Radius.Core/applications"
+      ]
     ]) {
       let stdout = "";
       let stderr = "";
@@ -2545,7 +2879,7 @@ describe("command boundary", () => {
     let configured = "";
     const staging = stagingDirectory();
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2609,7 +2943,7 @@ describe("command boundary", () => {
     let stderr = "";
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2717,7 +3051,7 @@ describe("command boundary", () => {
     };
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2764,6 +3098,8 @@ describe("command boundary", () => {
 
     const status = await resolver.main(
       [
+        "--provider",
+        "azure",
         "--staging",
         staging,
         "Radius.Core/applications",
@@ -2794,9 +3130,55 @@ describe("command boundary", () => {
     expect(stderr).toBe("");
     expect(writeConfig).toHaveBeenCalledExactlyOnceWith(
       staging,
-      identity.extension
+      identity.extension,
+      "azure"
     );
   });
+
+  it.each([
+    [["--provider", "aws"], AWS_RADIUS_TYPES.extension],
+    [["--provider", "azure"], identity.extension],
+    [["--no-recipes"], AWS_RADIUS_TYPES.extension]
+  ])(
+    "stages the Radius types that %j needs over an AWS model",
+    async (flags, expected) => {
+      const root = temporaryDirectory();
+      const staging = stagingDirectory(root);
+      fs.writeFileSync(
+        path.join(root, ".radius", "bicepconfig.json"),
+        JSON.stringify({ extensions: { radius: AWS_RADIUS_TYPES.extension } })
+      );
+      fs.writeFileSync(
+        path.join(root, ".radius", "app.origin.json"),
+        JSON.stringify({ radiusVersion: "edge" })
+      );
+      let stdout = "";
+      let stderr = "";
+      const status = await resolver.main(
+        [...flags, "--staging", staging, "Radius.Core/applications"],
+        {
+          stdout: { write: (value: string) => (stdout += value) },
+          stderr: { write: (value: string) => (stderr += value) },
+          resolve: async () => ({
+            contractVersion: 1,
+            extension: identity.extension,
+            resources: [],
+            notFound: []
+          })
+        }
+      );
+
+      expect({ status, stderr }).toEqual({ status: 0, stderr: "" });
+      temporaryDirectories.add(
+        path.dirname(stdout.trimEnd().split(": ").at(-1) ?? "")
+      );
+      expect(
+        JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        ).extensions.radius
+      ).toBe(expected);
+    }
+  );
 
   it.each([false, true])(
     "resolves a legacy pin upgrade and can abort without publishing (staged evidence invalid: %s)",
@@ -2836,7 +3218,13 @@ describe("command boundary", () => {
       let stderr = "";
 
       const status = await resolver.main(
-        ["--staging", staging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          staging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -2909,7 +3297,7 @@ describe("command boundary", () => {
     );
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },
@@ -2941,7 +3329,13 @@ describe("command boundary", () => {
     const resolutionStaging = stagingDirectory();
     expect(
       await resolver.main(
-        ["--staging", resolutionStaging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          resolutionStaging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -2958,7 +3352,13 @@ describe("command boundary", () => {
     const configStaging = stagingDirectory();
     expect(
       await resolver.main(
-        ["--staging", configStaging, "Radius.Core/applications"],
+        [
+          "--provider",
+          "azure",
+          "--staging",
+          configStaging,
+          "Radius.Core/applications"
+        ],
         {
           stdout: { write: (value: string) => (stdout += value) },
           stderr: { write: (value: string) => (stderr += value) },
@@ -3003,6 +3403,8 @@ describe("command boundary", () => {
         "--import",
         offlineNetwork,
         script,
+        "--provider",
+        "azure",
         "--staging",
         staging,
         "Radius.Core/applications",
@@ -3079,6 +3481,8 @@ describe("command boundary", () => {
         "--import",
         offlineNetwork,
         script,
+        "--provider",
+        "azure",
         "--staging",
         staging,
         "Radius.Data/postgreSqlDatabases",
@@ -3149,6 +3553,105 @@ describe("command boundary", () => {
 });
 
 describe("staged Bicep configuration", () => {
+  it("registers the pinned AWS extension for AWS only", async () => {
+    const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
+    const awsRadius = AWS_RADIUS_TYPES.extension;
+    const extensionsFor = async (
+      provider: string,
+      current?: Record<string, unknown>,
+      extension = radius
+    ) => {
+      const root = temporaryDirectory();
+      const staging = stagingDirectory(root);
+      if (current !== undefined)
+        fs.writeFileSync(
+          path.join(root, ".radius", "bicepconfig.json"),
+          JSON.stringify({ extensions: current })
+        );
+      await resolver.writeStagedBicepConfig(staging, extension, provider);
+      return JSON.parse(
+        fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+      ).extensions;
+    };
+
+    // The AWS resource types come from AWS_BICEP_TYPES, not the CLI's
+    // release, whose AWS types lack ones the edge runtime deploys.
+    expect(await extensionsFor("aws")).toEqual({
+      radius: awsRadius,
+      aws: AWS_BICEP_TYPES.extension
+    });
+    expect(await extensionsFor("aws", undefined, identity.extension)).toEqual({
+      radius: awsRadius,
+      aws: AWS_BICEP_TYPES.extension
+    });
+    expect(await extensionsFor("azure")).toEqual({ radius });
+    const release = "br:ghcr.io/radius-project/bicep-types-aws:0.63";
+    expect(await extensionsFor("azure", { aws: release })).toEqual({
+      radius,
+      aws: release
+    });
+    // A configured AWS extension is kept, even one Bicep will reject.
+    expect(await extensionsFor("aws", { aws: 1 })).toEqual({
+      radius: awsRadius,
+      aws: 1
+    });
+    expect(await extensionsFor("aws", { aws: "br:example.io/aws:1" })).toEqual({
+      radius: awsRadius,
+      aws: "br:example.io/aws:1"
+    });
+    expect(
+      await extensionsFor(
+        "aws",
+        { aws: "br:example.io/aws:1" },
+        identity.extension
+      )
+    ).toEqual({ radius: awsRadius, aws: "br:example.io/aws:1" });
+    expect(
+      await extensionsFor("aws", {
+        aws: "br:ghcr.io/radius-project/bicep-types-aws:0.62"
+      })
+    ).toEqual({
+      radius: awsRadius,
+      aws: "br:ghcr.io/radius-project/bicep-types-aws:0.62"
+    });
+  });
+
+  it.each([
+    [
+      "the CLI's release tag that edge modeling wrote",
+      (release: string) => release
+    ],
+    ["with whitespace", (release: string) => ` ${release} `],
+    [
+      "an earlier digest pin",
+      () => `br:ghcr.io/radius-project/bicep-types-aws@sha256:${"c".repeat(64)}`
+    ]
+  ])(
+    "moves an AWS extension modeling wrote, %s, to the pin on AWS only",
+    async (_, written: (release: string) => string) => {
+      const radius = "br:ghcr.io/radius-project/bicep-types-radius:0.63";
+      const aws = written("br:ghcr.io/radius-project/bicep-types-aws:0.63");
+      const extensionsFor = async (provider: string) => {
+        const root = temporaryDirectory();
+        const staging = stagingDirectory(root);
+        fs.writeFileSync(
+          path.join(root, ".radius", "bicepconfig.json"),
+          JSON.stringify({ extensions: { radius, aws } })
+        );
+        await resolver.writeStagedBicepConfig(staging, radius, provider);
+        return JSON.parse(
+          fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8")
+        ).extensions;
+      };
+
+      expect(await extensionsFor("aws")).toEqual({
+        radius: AWS_RADIUS_TYPES.extension,
+        aws: AWS_BICEP_TYPES.extension
+      });
+      expect(await extensionsFor("azure")).toEqual({ radius, aws });
+    }
+  );
+
   it("creates a minimal config and fills a blank Radius alias", async () => {
     const root = temporaryDirectory();
     const staging = stagingDirectory(root);
@@ -3574,6 +4077,124 @@ describe("updating Radius-owned release pins", () => {
     expect(fs.readFileSync(current, "utf8")).toBe(currentText);
   });
 
+  const awsPin = AWS_RADIUS_TYPES.extension;
+  const olderAwsPin = `br:ghcr.io/radius-project/bicep-types-radius@sha256:${"1".repeat(64)}`;
+  const staged = (staging: string) =>
+    JSON.parse(fs.readFileSync(path.join(staging, "bicepconfig.json"), "utf8"))
+      .extensions.radius;
+
+  it.each([
+    ["the managed release", identity.extension, origin("0.60")],
+    ["an older release with no origin record", `${registry}:0.59`, null],
+    ["a saved edge pin", edge, origin("edge")],
+    ["an older AWS types pin", olderAwsPin, origin("edge")],
+    ["the AWS types pin", awsPin, null]
+  ])(
+    "pins the AWS types over %s for an AWS run",
+    async (_label, pin, originText) => {
+      const { staging, current, currentText } = arrange({
+        pin,
+        origin: originText
+      });
+
+      await resolver.writeStagedBicepConfig(staging, identity.extension, "aws");
+      await resolver.writeStagedBicepConfig(staging, identity.extension, "aws");
+
+      expect(staged(staging)).toBe(awsPin);
+      expect(fs.readFileSync(current, "utf8")).toBe(currentText);
+    }
+  );
+
+  it.each([
+    ["its own pin", edge, null],
+    ["a saved older AWS types pin", olderAwsPin, origin("edge")]
+  ])(
+    "pins the AWS types over %s with an edge CLI",
+    async (_label, pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
+
+      await resolver.writeStagedBicepConfig(staging, edge, "aws");
+
+      expect(staged(staging)).toBe(awsPin);
+    }
+  );
+
+  it("leaves an older AWS types pin the last run did not save for an edge CLI", async () => {
+    const { staging } = arrange({ pin: olderAwsPin, origin: null });
+
+    await expect(
+      resolver.writeStagedBicepConfig(staging, edge, "aws")
+    ).rejects.toThrow(/cannot be updated automatically/u);
+  });
+
+  it("moves a saved AWS types pin back to the managed release for an Azure run", async () => {
+    const { staging } = arrange({ pin: awsPin, origin: origin("edge") });
+
+    await resolver.writeStagedBicepConfig(staging, identity.extension, "azure");
+
+    expect(staged(staging)).toBe(identity.extension);
+  });
+
+  it.each([
+    ["the AWS types pin", awsPin, origin("edge")],
+    ["an older AWS types pin with no origin record", olderAwsPin, null]
+  ])(
+    "keeps %s for a run without a provider",
+    async (_label, pin, originText) => {
+      const { staging } = arrange({ pin, origin: originText });
+
+      await resolver.writeStagedBicepConfig(staging, identity.extension);
+
+      expect(staged(staging)).toBe(pin);
+    }
+  );
+
+  it("still moves a saved edge tag for a run without a provider", async () => {
+    const { staging } = arrange({ pin: edge, origin: origin("edge") });
+
+    await resolver.writeStagedBicepConfig(staging, identity.extension);
+
+    expect(staged(staging)).toBe(identity.extension);
+  });
+
+  it.each([
+    ["an edge pin the last run did not save", edge, origin("0.60"), "aws"],
+    ["a local package", "./radius.tgz", origin(""), "aws"],
+    [
+      "an AWS types pin the last run did not save",
+      awsPin,
+      origin("0.60"),
+      "azure"
+    ]
+  ])(
+    "leaves %s unchanged and fails",
+    async (_label, pin, originText, provider) => {
+      const { staging } = arrange({ pin, origin: originText });
+      const target = provider === "aws" ? awsPin : identity.extension;
+
+      await expect(
+        resolver.writeStagedBicepConfig(staging, identity.extension, provider)
+      ).rejects.toThrow(
+        `cannot be updated automatically to managed Radius extension "${target}"`
+      );
+      expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+    }
+  );
+
+  it("never moves a release pin newer than the managed CLI to the AWS types", async () => {
+    const { staging } = arrange({
+      pin: `${registry}:0.61`,
+      origin: origin("0.61")
+    });
+
+    await expect(
+      resolver.writeStagedBicepConfig(staging, identity.extension, "aws")
+    ).rejects.toThrow(
+      `is newer than the managed Radius CLI's ("${identity.extension}")`
+    );
+    expect(fs.existsSync(path.join(staging, "bicepconfig.json"))).toBe(false);
+  });
+
   it.each([
     [identity.extension, origin("0.60")],
     [`${registry}:latest`, null],
@@ -3870,7 +4491,7 @@ describe("staged resolved types", () => {
     };
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: () => {} },
@@ -3898,7 +4519,7 @@ describe("staged resolved types", () => {
     const staging = stagingDirectory();
 
     const status = await resolver.main(
-      ["--staging", staging, "Radius.Core/applications"],
+      ["--provider", "azure", "--staging", staging, "Radius.Core/applications"],
       {
         stdout: { write: (value: string) => (stdout += value) },
         stderr: { write: (value: string) => (stderr += value) },

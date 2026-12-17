@@ -1,7 +1,8 @@
 import {
   ensureAzureServicePrincipal,
   assertSetupExecutionActive,
-  isSetupExecutionInterrupted
+  isSetupExecutionInterrupted,
+  LEGACY_DEPLOY_WORKFLOW_FILE
 } from "@radius-project/core";
 import { createAzureRecoveryPort } from "../server/services/azure-setup-recovery.js";
 import type { RemediationView } from "@radius-project/core";
@@ -56,7 +57,6 @@ import type {
   SetupCleanupOutcome,
   SetupCleanupResult
 } from "../operations.js";
-import { LEGACY_DEPLOY_WORKFLOW_FILE } from "../infra.js";
 import { explainRepoAccessForEnvSetup } from "../deploy.js";
 import { honorStopBoundary } from "../server/services/operation-stop-boundary.js";
 import { runWorkflowRollback } from "../server/services/workflow-rollback.js";

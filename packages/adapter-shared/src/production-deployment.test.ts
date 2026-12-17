@@ -20,6 +20,7 @@ import {
   stripWorkflowRunTrigger
 } from "@radius-project/core";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
+import { workflowsBeforeParameterSecrets } from "../test/fixtures/workflows-before-parameter-secrets.js";
 import {
   createDeploymentDeferred,
   testDeploymentReservation
@@ -29,6 +30,11 @@ import {
   type ProductionDeploymentPorts
 } from "./index.js";
 import type { DeploymentGraphRecovery } from "./deployment-monitor.js";
+import type { DeployCommandResult } from "./deployment-dispatch.js";
+import {
+  createGitHubEnvironmentFake,
+  type GitHubEnvironmentFake
+} from "../test/support/github-environment.js";
 
 type Runtime = ReturnType<typeof createProductionDeploymentRuntime>;
 const runtimes: Runtime[] = [];
@@ -44,9 +50,18 @@ function fixture(
     dispatch?: "success" | "failure" | "timeout";
     azure?: boolean;
     variableResponse?: string;
+    // The environment variables list, as `name\tvalue` lines.
+    environmentVariables?: string;
     models?: Readonly<Record<string, string>>;
     conclusions?: Readonly<Record<string, "success" | "failure">>;
     live?: boolean;
+    github?: GitHubEnvironmentFake;
+    // Templates for the workflows committed in the repository, when they
+    // differ from the current ones.
+    committedTemplates?: Readonly<Record<string, string>>;
+    // AWS on, with the branch's workflows from a Canvas with AWS off on a
+    // protected branch: the AWS workflow is missing and writes are refused.
+    protectedAzureBranch?: boolean;
   } = {}
 ) {
   const calls: string[][] = [];
@@ -60,7 +75,7 @@ function fixture(
   const generated = generateDeployWorkflow(
     "dev",
     ".radius/app.bicep",
-    deploymentTemplates
+    options.committedTemplates ?? deploymentTemplates
   );
   delete generated[DEPLOY_AWS_FILE];
   generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
@@ -74,6 +89,35 @@ function fixture(
     callback
   ) => {
     calls.push(args);
+    const github = options.github;
+    const parameterSecretCall =
+      command === "gh" &&
+      ((args[0] === "secret" && args[1] === "set") ||
+        (args[0] === "api" &&
+          /\/environments\/[^/]+\/(secrets|variables(\/RADIUS_PARAM_LOCK)?)(\?|$)/.test(
+            args[1] === "-X" ? args[3] : args[1]
+          ) &&
+          !args[1].endsWith("/variables?per_page=100")));
+    if (github && parameterSecretCall) {
+      const finish = (result: DeployCommandResult) =>
+        callback(
+          result.code === 0 ?
+            null
+          : Object.assign(new Error(result.stderr), { code: result.code }),
+          result.stdout,
+          result.stderr
+        );
+      if (args[0] === "secret")
+        return {
+          stdin: {
+            end: (value?: string) => {
+              void github.runGhWithStdin(args, value ?? "").then(finish);
+            }
+          }
+        };
+      void github.runGh(args).then(finish);
+      return {};
+    }
     const endpoint = args[1];
     const requestedRunId = Number(
       endpoint.match(/\/actions\/runs\/(\d+)/)?.[1] ?? runId
@@ -91,7 +135,7 @@ function fixture(
           `/repos/owner/app/environments/${environment}/variables?per_page=100`
       )
     ) {
-      stdout = "";
+      stdout = options.environmentVariables ?? "";
     } else if (
       ["dev", "prod"].some(
         (environment) =>
@@ -251,6 +295,19 @@ function fixture(
         size: Buffer.byteLength(source)
       });
     } else if (
+      options.protectedAzureBranch &&
+      (args[2] === "PUT" ||
+        endpoint.startsWith(
+          `/repos/owner/app/contents/.github/workflows/${DEPLOY_AWS_FILE}?`
+        ))
+    ) {
+      const stderr =
+        args[2] === "PUT" ?
+          "gh: Could not create file: Changes must be made through a pull request. (HTTP 409)"
+        : "gh: Not Found (HTTP 404)";
+      callback(Object.assign(new Error(stderr), { code: 1 }), "", stderr);
+      return {};
+    } else if (
       options.dispatch &&
       endpoint.includes("/contents/") &&
       endpoint.includes(".yml")
@@ -328,7 +385,7 @@ function fixture(
   const sendNotice = vi.fn();
   const ports: ProductionDeploymentPorts = {
     reserveMutation: testDeploymentReservation(),
-    awsEnabled: false,
+    awsEnabled: Boolean(options.protectedAzureBranch),
     execute,
     readProcessEnv: () => ({}),
     ghCredentialSource: () => "injected",
@@ -364,6 +421,7 @@ describe("shared production deployment composition", () => {
         azure: boundary === "azure",
         ...(boundary === "stdin" ?
           {
+            github: createGitHubEnvironmentFake(),
             models: {
               ".radius/app.bicep":
                 "@secure()\nparam password string\nresource app 'Radius.Core/applications@2025-08-01-preview' = {\n name: 'modeled-app'\n}"
@@ -387,10 +445,6 @@ describe("shared production deployment composition", () => {
             boundary === "stdout" ? "private diagnostic" : "",
             boundary === "stdout" ? "" : "private diagnostic"
           );
-          return {};
-        }
-        if (boundary === "stdin" && args[1]?.endsWith("/secrets")) {
-          callback(null, "", "");
           return {};
         }
         h.ports.execute(command, args, options, callback);
@@ -1051,6 +1105,31 @@ describe("shared production deployment composition", () => {
     await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
   });
 
+  it("refuses a deploy with no prior target to an AWS environment before changing anything", async () => {
+    const { runtime, calls, diagnostics } = fixture({
+      dispatch: "success",
+      environmentVariables:
+        "AWS_ROLE_ARN\tarn:aws:iam::123456789012:role/radius-deploy\n"
+    });
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+    expect(result.invocation.target.provider).toBe("azure");
+    expect(result.invocation.state).toMatchObject({
+      deployStatus: "failed",
+      deployErrorKind: "workflow-preflight-failed",
+      deployError:
+        'Environment "dev" is set up for AWS, but this deploy asked for Azure, so nothing was deployed. Deploy again with provider "aws".'
+    });
+    expect(calls.some((args) => args[0] === "workflow")).toBe(false);
+    expect(calls.some((args) => args.includes("PUT"))).toBe(false);
+    expect(diagnostics).not.toHaveBeenCalled();
+  });
+
   it("uses the actual default branch and refuses a missing branch result", async () => {
     const { runtime } = fixture();
     const result = await runtime.start({
@@ -1141,6 +1220,136 @@ describe("shared production deployment composition", () => {
         .every((args) => args.includes("app_file=models/repeat.bicep"))
     ).toBe(true);
     expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it("deploys Azure with AWS on from a protected branch without the AWS workflow, and without a publication warning", async () => {
+    const { runtime, calls, diagnostics } = fixture({
+      dispatch: "success",
+      environmentVariables: "AZURE_CLIENT_ID\tclient-id\n",
+      protectedAzureBranch: true
+    });
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "main",
+      environment: "dev"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect(calls.filter((args) => args[0] === "workflow")).toHaveLength(1);
+    expect(result.invocation.state.deployLogs).not.toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /Publishing deploy workflow|Could not publish deploy workflows/
+        )
+      ])
+    );
+    expect(diagnostics).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `could not create .github/workflows/${DEPLOY_AWS_FILE} on "main": gh: Could not create file: Changes must be made through a pull request. (HTTP 409)`
+      )
+    );
+  });
+
+  it("adds a model's new secure parameter to an environment deployed before it", async () => {
+    // #1472. Through the real parser, generator, partition, and gh bindings.
+    const github = createGitHubEnvironmentFake({
+      secrets: {
+        RADIUS_DEPLOY_PARAMS: '{"postgresPassword":"legacy"}',
+        RADIUS_PARAM_POSTGRESPASSWORD: "stored"
+      }
+    });
+    const { runtime, calls } = fixture({
+      dispatch: "success",
+      github,
+      models: {
+        "models/mongo.bicep": [
+          "@secure()",
+          "param postgresPassword string",
+          "@secure()",
+          "param mongoDbPassword string",
+          "@secure()",
+          "param apiKey string = 'from-default'",
+          "resource app 'Radius.Core/applications@2025-08-01-preview' = {",
+          "  name: 'modeled-app'",
+          "}"
+        ].join("\n")
+      }
+    });
+
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev",
+      appFile: "models/mongo.bicep"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect([...github.secrets.keys()].sort()).toEqual([
+      "RADIUS_DEPLOY_PARAMS",
+      "RADIUS_PARAM_MONGODBPASSWORD",
+      "RADIUS_PARAM_POSTGRESPASSWORD"
+    ]);
+    expect(github.secrets.get("RADIUS_DEPLOY_PARAMS")).toBe(
+      '{"postgresPassword":"legacy"}'
+    );
+    expect(github.secrets.get("RADIUS_PARAM_POSTGRESPASSWORD")).toBe("stored");
+    // Amazon DocumentDB's master password rule: 8 to 99 characters, and no
+    // '/', '@', '"', or space.
+    expect(github.secrets.get("RADIUS_PARAM_MONGODBPASSWORD")).toMatch(
+      /^[^/@" ]{8,99}$/
+    );
+    expect(github.variables.size).toBe(0);
+    const written = calls.findIndex((args) => args[0] === "secret");
+    expect(written).toBeGreaterThan(-1);
+    expect(written).toBeLessThan(
+      calls.findIndex((args) => args[0] === "workflow")
+    );
+    const dispatched = calls.find((args) => args[0] === "workflow") ?? [];
+    expect(dispatched.join(" ")).not.toContain(
+      github.secrets.get("RADIUS_PARAM_MONGODBPASSWORD")
+    );
+  });
+
+  it("writes RADIUS_DEPLOY_PARAMS for a branch that kept the workflows from before parameter secrets", async () => {
+    // A protected branch declines the workflow update, so the dispatched run
+    // reads secure parameters only from RADIUS_DEPLOY_PARAMS.
+    const github = createGitHubEnvironmentFake();
+    const { runtime, calls } = fixture({
+      dispatch: "success",
+      github,
+      committedTemplates: workflowsBeforeParameterSecrets,
+      models: {
+        "models/app.bicep": [
+          "@secure()",
+          "param password string",
+          "resource app 'Radius.Core/applications@2025-08-01-preview' = {",
+          "  name: 'modeled-app'",
+          "}"
+        ].join("\n")
+      }
+    });
+
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev",
+      appFile: "models/app.bicep"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect([...github.secrets.keys()]).toEqual(["RADIUS_DEPLOY_PARAMS"]);
+    expect(
+      JSON.parse(github.secrets.get("RADIUS_DEPLOY_PARAMS") ?? "{}")
+    ).toEqual({ password: expect.stringMatching(/^[^/@" ]{8,99}$/) });
+    expect(github.variables.size).toBe(0);
+    expect(calls.findIndex((args) => args[0] === "secret")).toBeLessThan(
+      calls.findIndex((args) => args[0] === "workflow")
+    );
   });
 
   it("observes a confirmed failure without dispatching or requesting another repair", async () => {

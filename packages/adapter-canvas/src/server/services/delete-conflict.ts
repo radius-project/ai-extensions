@@ -123,7 +123,11 @@ export async function probeDeleteConflict(
   );
   if (refusal) return { state: "unknown", detail: refusal.error };
 
-  const runId = deploymentRunId(request.repo, current.runUrl);
+  // Force proof must come from the run a delete would name.
+  const runId = deploymentRunId(
+    request.repo,
+    (current.deleteAnchor ?? current).runUrl
+  );
   if (!runId) {
     return {
       state: "unknown",

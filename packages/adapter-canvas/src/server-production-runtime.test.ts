@@ -44,7 +44,11 @@ const deletionPorts: EnvironmentDeletionCoordinatorPorts = {
   runAz: unexpectedDeletion,
   readAzureIdentity: unexpectedDeletion,
   deleteGitHubEnvironment: unexpectedDeletion,
+  readGitHubEnvironmentExists: unexpectedDeletion,
   deleteStatePackage: unexpectedDeletion,
+  recordRadiusEnvironmentDeleted: unexpectedDeletion,
+  readRadiusEnvironmentDeleted: unexpectedDeletion,
+  readAwsEnvironmentPolicy: unexpectedDeletion,
   withCredentialProvenanceLock: (work) => work(),
   readCredentialProvenance: () => {
     throw new Error("Unexpected credential provenance read");
@@ -354,6 +358,7 @@ describe("production canvas server runtime", () => {
     const entry = await server.getOrCreateServer("pages", "environment");
 
     try {
+      entry.state.contextRepo = "fixture/app";
       entry.state.deployStatus = "in_progress";
       const implicit = await fetch(entry.baseUrl);
       expect(implicit.status).toBe(200);

@@ -35,6 +35,10 @@ import {
   statePackageDeletionFailureMessage,
   type EnvironmentDeletionPorts
 } from "./environment-deletion.js";
+import {
+  deleteGitHubEnvironmentIdempotent,
+  githubEnvironmentStaysListed
+} from "./github-environment.js";
 
 function makeOp(
   overrides: {
@@ -154,6 +158,11 @@ function makePorts(
     removeAwsDeployIdentityLock: vi.fn(async () => {
       throw new Error("unexpected AWS lock removal");
     }),
+    recordRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
+    readRadiusEnvironmentDeleted: vi.fn(async () => "not_recorded" as const),
+    readAwsEnvironmentPolicy: vi.fn(async () => {
+      throw new Error("unexpected AWS policy read");
+    }),
     withCredentialProvenanceLock: async (work) => work(),
     readAzureIdentity: vi.fn(async () => ({
       tenantId: "tenant-1",
@@ -162,6 +171,7 @@ function makePorts(
     deleteGitHubEnvironment: vi.fn(async () => ({
       outcome: "deleted" as const
     })),
+    readGitHubEnvironmentExists: vi.fn(async () => false),
     deleteStatePackage: vi.fn(async () => "deleted" as const),
     reportStatePackageDeletionFailure: vi.fn(async () => {}),
     readCredentialProvenance: vi.fn(() => []),
@@ -257,7 +267,352 @@ describe("runEnvironmentDeletion — azure happy path", () => {
   });
 });
 
+function credential(id: string) {
+  return {
+    id,
+    name: "github-octo-app-dev-mutable",
+    subject: "",
+    issuer: "https://token.actions.githubusercontent.com",
+    audiences: ["api://AzureADTokenExchange"]
+  };
+}
+
 describe("runEnvironmentDeletion — GHCR state package", () => {
+  // GitHub and GHCR as an Azure deletion sees them, through the real GitHub
+  // environment delete and list helpers. The list can lag a delete by `lag`
+  // reads, as a read replica might.
+  function packageWorld() {
+    const world = {
+      environments: new Set(["dev"]),
+      statePackage: true,
+      lag: 0,
+      staleReads: 0,
+      stale: [] as string[],
+      listFailures: 0,
+      // "unsent" fails before the request goes out, as a failed package
+      // check does; "refused" is GitHub rejecting the DELETE for access.
+      packageFault: null as "unsent" | "refused" | "answer lost" | null,
+      beforePackageDelete: null as (() => void) | null,
+      credentials: [credential("c1")],
+      provenance: createdProvenance()
+    };
+    const runGh = async (args: string[]) => {
+      const path = args.find((arg) => arg.startsWith("/repos/")) ?? "";
+      if (args.includes("DELETE")) {
+        world.stale = [...world.environments];
+        world.staleReads = world.lag;
+        world.environments.delete(decodeURIComponent(path.split("/").at(-1)!));
+        return { code: 0, stdout: "" };
+      }
+      if (args.includes("--paginate")) {
+        if (world.listFailures > 0) {
+          world.listFailures -= 1;
+          return { code: 1, stdout: "", stderr: "HTTP 502" };
+        }
+        const names =
+          world.staleReads > 0 ? world.stale : [...world.environments];
+        if (world.staleReads > 0) world.staleReads -= 1;
+        return { code: 0, stdout: names.join("\n") };
+      }
+      throw new Error(`unexpected gh ${args.join(" ")}`);
+    };
+    const deleteStatePackage = vi.fn(
+      async ({
+        onDeleteRequest
+      }: Parameters<EnvironmentDeletionPorts["deleteStatePackage"]>[0]) => {
+        world.beforePackageDelete?.();
+        world.beforePackageDelete = null;
+        const fault = world.packageFault;
+        world.packageFault = null;
+        if (fault === "unsent") throw new Error("package is public");
+        await onDeleteRequest("sending");
+        if (fault === "refused") {
+          await onDeleteRequest("refused");
+          throw new Error("missing delete:packages");
+        }
+        if (!world.statePackage) return "not_found" as const;
+        world.statePackage = false;
+        if (fault === "answer lost") throw new Error("socket hang up");
+        return "deleted" as const;
+      }
+    );
+    const ports = makePorts({
+      readCredentialProvenance: () => world.provenance,
+      removeCredentialProvenance: vi.fn(async (_clientId, credentialId) => {
+        world.provenance = world.provenance.filter(
+          (record) => record.credentialId !== credentialId
+        );
+      }),
+      deleteGitHubEnvironment: ({ repo, environment }) =>
+        deleteGitHubEnvironmentIdempotent(repo, environment, {
+          runGh,
+          invalidateEnvListCache: () => {}
+        }),
+      readGitHubEnvironmentExists: ({ repo, environment }) =>
+        githubEnvironmentStaysListed(repo, environment, {
+          runGh,
+          sleep: async () => {}
+        }),
+      deleteStatePackage
+    });
+    // The app registration's federated credentials, as az reads them.
+    ports.runAz = vi.fn(async (args: string[]) => {
+      const id = args[args.indexOf("--federated-credential-id") + 1];
+      if (args.includes("list")) return ok(JSON.stringify(world.credentials));
+      const live = world.credentials.find((credential) => credential.id === id);
+      if (args.includes("show")) {
+        return live ? ok(JSON.stringify(live)) : fail("ResourceNotFound");
+      }
+      if (args.includes("delete")) {
+        world.credentials = world.credentials.filter((entry) => entry !== live);
+        return ok("");
+      }
+      return ok("[]");
+    });
+    return { world, ports, deleteStatePackage };
+  }
+
+  // What setup of dev again leaves: the GitHub environment, the package it
+  // adopts, and a new federated credential with its provenance.
+  function setUpAgain(world: ReturnType<typeof packageWorld>["world"]) {
+    world.environments.add("dev");
+    world.statePackage = true;
+    world.credentials.push(credential("c2"));
+    world.provenance.push({ ...createdProvenance()[0], credentialId: "c2" });
+  }
+
+  function warningCode(op: { steps: Array<{ kind?: unknown }> }) {
+    return (
+      op.steps.find((step) => step.kind === "warning") as
+        { warning?: { code?: string } } | undefined
+    )?.warning?.code;
+  }
+
+  it("deletes the package on a first attempt, even when the list lags the GitHub delete", async () => {
+    const { world, ports } = packageWorld();
+    world.lag = 2;
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.environments.has("dev")).toBe(false);
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded");
+  });
+
+  it("keeps the package when the list still names the environment after every read", async () => {
+    const { world, ports, deleteStatePackage } = packageWorld();
+    world.lag = 4;
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(deleteStatePackage).not.toHaveBeenCalled();
+    expect(world.statePackage).toBe(true);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(warningCode(op)).toBe("state-package-environment-exists");
+  });
+
+  it.each([
+    ["unsent", "state-package-environment-exists"],
+    ["refused", "state-package-environment-exists"],
+    ["answer lost", "state-package-may-be-lost"]
+  ] as const)(
+    "keeps the package of an environment set up again before Retry deletion, and says what may have happened (package delete %s)",
+    async (fault, code) => {
+      const { world, ports, deleteStatePackage } = packageWorld();
+      world.packageFault = fault;
+      const op = makeOp();
+
+      await runEnvironmentDeletion(op, ports);
+
+      expect(op.state).toBe("failed_partial");
+      expect(op.failure.code).toBe("state-package-delete-failed");
+      expect(world.environments.has("dev")).toBe(false);
+
+      // Setup creates the GitHub environment, then adopts or creates the
+      // package.
+      world.environments.add("dev");
+      world.statePackage = true;
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+
+      expect(deleteStatePackage).toHaveBeenCalledOnce();
+      expect(world.statePackage).toBe(true);
+      expect(op.state).toBe("succeeded_with_warnings");
+      expect(stage(op, STAGE_DELETE_STATE_PACKAGE)).toBe("warning");
+      expect(warningCode(op)).toBe(code);
+    }
+  );
+
+  it("warns on Retry when setup adopted the package before a delete whose answer was lost", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => setUpAgain(world);
+    world.packageFault = "answer lost";
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(op.failure.code).toBe("state-package-delete-failed");
+    expect(world.statePackage).toBe(false);
+    beginRetryAttempt(op, "deletion");
+    applyDeletionRetry(op);
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.environments.has("dev")).toBe(true);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(warningCode(op)).toBe("state-package-may-be-lost");
+  });
+
+  it("warns after a restart during the check that follows the package delete", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => setUpAgain(world);
+    let saved = "";
+    const persist = vi.fn(async () => {
+      saved = JSON.stringify(toPersistedOperation(op));
+    });
+    let reads = 0;
+    let reachedCheck = () => {};
+    const atCheck = new Promise<void>((resolve) => {
+      reachedCheck = resolve;
+    });
+    const op = makeOp();
+
+    // The process exits while the check after the delete waits on GitHub.
+    void runEnvironmentDeletion(op, {
+      ...ports,
+      persist,
+      readGitHubEnvironmentExists: async (input) => {
+        reads += 1;
+        if (reads === 1) return ports.readGitHubEnvironmentExists(input);
+        reachedCheck();
+        return new Promise<boolean>(() => {});
+      }
+    });
+    await atCheck;
+    expect(world.statePackage).toBe(false);
+
+    const restored = reconcileRestoredOperation(
+      fromPersistedOperation(JSON.parse(saved))
+    );
+    expect(stage(restored, STAGE_DELETE_STATE_PACKAGE)).toBe("pending");
+    await runEnvironmentDeletion(restored, ports);
+
+    expect(restored.state).toBe("succeeded_with_warnings");
+    expect(warningCode(restored)).toBe("state-package-may-be-lost");
+  });
+
+  it("stops without deleting when the environment list can't be read, then deletes on Retry", async () => {
+    const { world, ports, deleteStatePackage } = packageWorld();
+    world.listFailures = 1;
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(deleteStatePackage).not.toHaveBeenCalled();
+    expect(world.statePackage).toBe(true);
+    expect(op.state).toBe("failed_partial");
+    expect(op.failure.code).toBe("state-package-owner-unconfirmed");
+    expect(op.failure.message).toContain("HTTP 502");
+    expect(op.failure.message).toContain("Radius didn't delete it");
+    expect(ports.reportStatePackageDeletionFailure).not.toHaveBeenCalled();
+
+    beginRetryAttempt(op, "deletion");
+    applyDeletionRetry(op);
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded");
+  });
+
+  it("warns when the environment is set up again between the check and the delete", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => {
+      world.environments.add("dev");
+    };
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(stage(op, STAGE_DELETE_STATE_PACKAGE)).toBe("warning");
+    expect(warningCode(op)).toBe("state-package-environment-created");
+  });
+
+  it("warns when it can't check for a new environment after the delete", async () => {
+    const { world, ports } = packageWorld();
+    world.beforePackageDelete = () => {
+      world.listFailures = 1;
+    };
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, ports);
+
+    expect(world.statePackage).toBe(false);
+    expect(op.state).toBe("succeeded_with_warnings");
+    expect(warningCode(op)).toBe("state-package-environment-unchecked");
+  });
+
+  it("does not check again after finding no package to delete", async () => {
+    const { world, ports } = packageWorld();
+    world.statePackage = false;
+    const readGitHubEnvironmentExists = vi.fn(
+      ports.readGitHubEnvironmentExists
+    );
+    const op = makeOp();
+
+    await runEnvironmentDeletion(op, {
+      ...ports,
+      readGitHubEnvironmentExists
+    });
+
+    expect(readGitHubEnvironmentExists).toHaveBeenCalledOnce();
+    expect(op.state).toBe("succeeded");
+  });
+
+  // A stage that ends in warning made its change, then kept something or
+  // couldn't clear a local record. Retry deletion must not run it again,
+  // because its names may now reach an environment set up again since.
+  it.each([
+    ["credential", STAGE_DELETE_CREDENTIAL],
+    ["GitHub environment", STAGE_DELETE_GITHUB_ENV]
+  ])(
+    "keeps everything of an environment set up again before Retry deletion, after a %s stage warning",
+    async (_label, warned) => {
+      const { world, ports } = packageWorld();
+      const local = vi.fn(async () => {
+        throw new Error("disk locked");
+      });
+      if (warned === STAGE_DELETE_CREDENTIAL) {
+        ports.removeCredentialProvenance = local;
+      } else {
+        ports.clearEnvironmentCredentialProvenance = local;
+      }
+      world.packageFault = "refused";
+      const op = makeOp();
+
+      await runEnvironmentDeletion(op, ports);
+
+      expect(stage(op, warned)).toBe("warning");
+      expect(op.failure.code).toBe("state-package-delete-failed");
+      expect(world.credentials).toEqual([]);
+      expect(world.environments.has("dev")).toBe(false);
+
+      setUpAgain(world);
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+
+      expect(world.credentials).toEqual([credential("c2")]);
+      expect(world.environments.has("dev")).toBe(true);
+      expect(world.statePackage).toBe(true);
+      expect(stage(op, warned)).toBe("warning");
+      expect(op.state).toBe("succeeded_with_warnings");
+      expect(canRetryDeletion(op)).toMatchObject({ ok: false });
+    }
+  );
   it("treats a manually deleted package as converged", async () => {
     const op = makeOp();
     const ports = makePorts({
@@ -1462,6 +1817,697 @@ describe("runEnvironmentDeletion — AWS", () => {
       });
     }
   );
+
+  describe("the record that the Radius environment is deleted", () => {
+    const radiusStageOf = (op: {
+      stages: Array<{ id: string; state: string }>;
+    }) =>
+      op.stages.find((stage) => stage.id === STAGE_DELETE_RADIUS_ENV)?.state;
+    const LOCK = {
+      policyArn: "arn:aws:iam::123456789012:policy/radius-lock-x",
+      policyId: "ANPALOCK"
+    };
+    // Behaves like the real port: it takes the lock and calls `onLocked`
+    // before any change, and a throw from `onLocked` ends the removal.
+    const removingUnderLock = (result: Removal, events: string[] = []) =>
+      vi.fn(async (input: RemovalInput) => {
+        events.push("lock");
+        await input.onLocked?.(LOCK);
+        events.push("change");
+        if (result.ok) await input.whileLocked(result);
+        events.push("release");
+        input.onReleased?.();
+        return result;
+      });
+
+    it("is written under the lock, after the workflow and before the first AWS change", async () => {
+      const op = makeAwsOp();
+      const order: string[] = [];
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(async () => {
+          order.push("read");
+          return "not_recorded" as const;
+        }),
+        deleteRadiusEnvironment: vi.fn(async () => {
+          order.push("radius");
+          return { outcome: "deleted" as const };
+        }),
+        recordRadiusEnvironmentDeleted: vi.fn(async () => {
+          order.push("record");
+          return "recorded" as const;
+        }),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing, order),
+        deleteGitHubEnvironment: vi.fn(async () => {
+          order.push("github");
+          return { outcome: "deleted" as const };
+        })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(order).toEqual([
+        "read",
+        "radius",
+        "lock",
+        "record",
+        "change",
+        "github",
+        "release"
+      ]);
+      expect(ports.recordRadiusEnvironmentDeleted).toHaveBeenCalledWith({
+        repo: "octo/app",
+        environment: "dev"
+      });
+      expect(ports.readRadiusEnvironmentDeleted).toHaveBeenCalledWith({
+        repo: "octo/app",
+        environment: "dev"
+      });
+      expect(ports.readAwsEnvironmentPolicy).not.toHaveBeenCalled();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("isn't needed once the GitHub environment is gone", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        recordRadiusEnvironmentDeleted: vi.fn(
+          async () => "environment_missing" as const
+        ),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing),
+        deleteGitHubEnvironment: vi.fn(async () => ({
+          outcome: "not_found" as const
+        }))
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.removeAwsEnvironmentAccess).toHaveBeenCalledOnce();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("stops before any AWS change when GitHub refuses it, and Retry deletion runs the workflow again before it records", async () => {
+      const op = makeAwsOp();
+      const events: string[] = [];
+      const recordRadiusEnvironmentDeleted = vi
+        .fn<EnvironmentDeletionPorts["recordRadiusEnvironmentDeleted"]>()
+        .mockRejectedValueOnce(new Error("HTTP 403: Resource not accessible"))
+        .mockResolvedValue("recorded");
+      const ports = makePorts({
+        recordRadiusEnvironmentDeleted,
+        removeAwsEnvironmentAccess: vi.fn(async (input: RemovalInput) => {
+          events.push("lock");
+          try {
+            await input.onLocked?.(LOCK);
+            events.push("change");
+            await input.whileLocked(nothing);
+            return nothing;
+          } finally {
+            events.push("release");
+          }
+        })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(events).toEqual(["lock", "release"]);
+      expect(op.state).toBe("failed_partial");
+      expect(op.failure).toMatchObject({
+        code: "radius-env-delete-unrecorded",
+        stage: STAGE_DELETE_AWS_ROLE_ACCESS,
+        message:
+          "Radius deleted the Radius environment, but GitHub refused to record that on the GitHub environment (HTTP 403: Resource not accessible), so Radius changed nothing in AWS. Retry the deletion."
+      });
+      expect(radiusStageOf(op)).toBe("succeeded");
+      expect(ports.deleteGitHubEnvironment).not.toHaveBeenCalled();
+
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+      expect(op.state).toBe("succeeded");
+      // The record never landed, so a setup could have run since. The first
+      // hold changes nothing, and the workflow runs again before the second.
+      expect(events).toEqual([
+        "lock",
+        "release",
+        "lock",
+        "release",
+        "lock",
+        "change",
+        "release"
+      ]);
+      expect(ports.deleteRadiusEnvironment).toHaveBeenCalledTimes(2);
+      expect(recordRadiusEnvironmentDeleted).toHaveBeenCalledTimes(2);
+    });
+
+    it("isn't written again by a retry that only rechecks the role before deleting the GitHub environment", async () => {
+      const op = makeAwsOp();
+      setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
+      setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "succeeded");
+      const ports = makePorts({
+        removeAwsEnvironmentAccess: removingUnderLock(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.removeAwsEnvironmentAccess).toHaveBeenCalledOnce();
+      expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("lets a later deletion skip the workflow once the role's policy is gone", async () => {
+      const op = makeAwsOp();
+      const order: string[] = [];
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
+        readAwsEnvironmentPolicy: vi.fn(async () => {
+          order.push("policy");
+          return { ok: true as const, present: false };
+        }),
+        recordRadiusEnvironmentDeleted: vi.fn(async () => {
+          order.push("record");
+          return "recorded" as const;
+        }),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.readAwsEnvironmentPolicy).toHaveBeenCalledWith({
+        roleArn: ROLE_ARN,
+        repoId: 42,
+        environment: "dev"
+      });
+      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+      // Checked again once the lock is held, before the first change.
+      expect(order).toEqual([
+        "policy",
+        "lock",
+        "policy",
+        "record",
+        "change",
+        "release"
+      ]);
+      expect(ports.readRadiusEnvironmentDeleted).toHaveBeenCalledTimes(2);
+      expect(radiusStageOf(op)).toBe("succeeded");
+      expect(
+        op.steps.find(
+          (step: { stage: string }) => step.stage === STAGE_DELETE_RADIUS_ENV
+        )
+      ).toMatchObject({
+        kind: "observation",
+        state: "succeeded",
+        label:
+          "An earlier deletion already deleted the Radius environment and started removing its AWS access"
+      });
+      expect(op.state).toBe("succeeded");
+    });
+
+    it.each([
+      // Each read in turn: before the lock, under it, then before the
+      // workflow on the second pass.
+      [
+        "the record is cleared",
+        ["recorded", "not_recorded", "not_recorded"],
+        [true]
+      ],
+      [
+        "the policy is back",
+        ["recorded", "recorded", "not_recorded"],
+        [true, false]
+      ]
+    ] as const)(
+      "runs the workflow when, by the time the lock is held, %s",
+      async (_label, records, policiesGone) => {
+        const op = makeAwsOp();
+        const order: string[] = [];
+        const recorded = [...records];
+        const gone = [...policiesGone];
+        const ports = makePorts({
+          readRadiusEnvironmentDeleted: vi.fn(
+            async () => recorded.shift() ?? "not_recorded"
+          ),
+          readAwsEnvironmentPolicy: vi.fn(async () => ({
+            ok: true as const,
+            present: !(gone.shift() ?? false)
+          })),
+          deleteRadiusEnvironment: vi.fn(async () => {
+            order.push("radius");
+            return { outcome: "deleted" as const };
+          }),
+          recordRadiusEnvironmentDeleted: vi.fn(async () => {
+            order.push("record");
+            return "recorded" as const;
+          }),
+          removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
+        });
+        await runEnvironmentDeletion(op, ports);
+        // The first hold changes nothing; the workflow then runs, and the
+        // second hold records and changes the role.
+        expect(order).toEqual([
+          "lock",
+          "radius",
+          "lock",
+          "record",
+          "change",
+          "release"
+        ]);
+        expect(op.state).toBe("succeeded");
+        expect(op.steps.map((step: { label: string }) => step.label)).toEqual(
+          expect.arrayContaining([
+            "An earlier deletion already deleted the Radius environment and started removing its AWS access",
+            "The environment may have been set up again since the delete workflow ran, so it runs the workflow again"
+          ])
+        );
+      }
+    );
+
+    it("checks the skip again under the lock on a resumed deletion that skipped before it stopped", async () => {
+      const op = makeAwsOp();
+      setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
+      op.context = { ...op.context, awsDeletePastWorkflow: true };
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi
+          .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
+          .mockResolvedValueOnce("not_recorded")
+          .mockResolvedValue("not_recorded"),
+        readAwsEnvironmentPolicy: vi.fn(async () => ({
+          ok: true as const,
+          present: true
+        })),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.deleteRadiusEnvironment).toHaveBeenCalledOnce();
+      expect(ports.readRadiusEnvironmentDeleted).toHaveBeenCalledTimes(2);
+      expect(op.state).toBe("succeeded");
+    });
+
+    it.each([
+      [
+        "the record",
+        {
+          readRadiusEnvironmentDeleted: vi
+            .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
+            .mockResolvedValueOnce("recorded")
+            .mockRejectedValueOnce(new Error("HTTP 502"))
+            .mockResolvedValue("recorded")
+        },
+        "radius-env-delete-record-unreadable"
+      ],
+      [
+        "the policy",
+        {
+          readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
+          readAwsEnvironmentPolicy: vi
+            .fn<EnvironmentDeletionPorts["readAwsEnvironmentPolicy"]>()
+            .mockResolvedValueOnce({ ok: true, present: false })
+            .mockResolvedValueOnce({ ok: false, message: "Throttling." })
+            .mockResolvedValue({ ok: true, present: false })
+        },
+        "aws-environment-policy-unreadable"
+      ]
+    ] as const)(
+      "stops before any AWS change when %s can't be read under the lock, and Retry deletion checks again",
+      async (_label, over, code) => {
+        const op = makeAwsOp();
+        const order: string[] = [];
+        const ports = makePorts({
+          readAwsEnvironmentPolicy: vi.fn(async () => ({
+            ok: true as const,
+            present: false
+          })),
+          ...over,
+          removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
+        });
+        await runEnvironmentDeletion(op, ports);
+        expect(order).toEqual(["lock"]);
+        expect(op.state).toBe("failed_partial");
+        expect(op.failure).toMatchObject({
+          code,
+          stage: STAGE_DELETE_AWS_ROLE_ACCESS
+        });
+        expect(radiusStageOf(op)).toBe("succeeded");
+        expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+
+        beginRetryAttempt(op, "deletion");
+        applyDeletionRetry(op);
+        await runEnvironmentDeletion(op, ports);
+        expect(order).toEqual(["lock", "lock", "change", "release"]);
+        expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+        expect(op.state).toBe("succeeded");
+      }
+    );
+
+    it("stops before any AWS change when the environment changes again after the workflow restarted", async () => {
+      const op = makeAwsOp();
+      const order: string[] = [];
+      const recorded = [
+        "recorded",
+        "not_recorded",
+        "recorded",
+        "not_recorded"
+      ] as const;
+      const reads: Array<(typeof recorded)[number]> = [...recorded];
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(
+          async () => reads.shift() ?? "not_recorded"
+        ),
+        readAwsEnvironmentPolicy: vi.fn(async () => ({
+          ok: true as const,
+          present: false
+        })),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(order).toEqual(["lock", "lock"]);
+      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+      expect(op.state).toBe("failed_partial");
+      expect(op.failure).toMatchObject({
+        code: "aws-environment-changed",
+        stage: STAGE_DELETE_RADIUS_ENV,
+        message:
+          "The environment was set up again twice while Radius was deleting it, so Radius stopped before changing anything in AWS. Retry the deletion."
+      });
+      expect(radiusStageOf(op)).toBe("failed");
+    });
+
+    it.each([
+      ["another deletion removed it with the policy", false, 0],
+      ["it was deleted by hand and the policy is still there", true, 1]
+    ])(
+      "counts a GitHub environment that is gone as recorded, and still needs the policy gone, when %s",
+      async (_label, present, workflows) => {
+        const op = makeAwsOp();
+        const ports = makePorts({
+          readRadiusEnvironmentDeleted: vi.fn(
+            async () => "environment_missing" as const
+          ),
+          readAwsEnvironmentPolicy: vi.fn(async () => ({
+            ok: true as const,
+            present
+          })),
+          deleteRadiusEnvironment: vi.fn(async () => ({
+            outcome: "failed" as const,
+            detail: "The GitHub environment doesn't exist."
+          })),
+          recordRadiusEnvironmentDeleted: vi.fn(
+            async () => "environment_missing" as const
+          ),
+          removeAwsEnvironmentAccess: removingUnderLock(nothing),
+          deleteGitHubEnvironment: vi.fn(async () => ({
+            outcome: "not_found" as const
+          }))
+        });
+        await runEnvironmentDeletion(op, ports);
+        expect(ports.deleteRadiusEnvironment).toHaveBeenCalledTimes(workflows);
+        if (present) {
+          expect(op.failure?.code).toBe("radius-env-delete-failed");
+          expect(ports.removeAwsEnvironmentAccess).not.toHaveBeenCalled();
+        } else {
+          // Checked before the lock and again under it.
+          expect(ports.readAwsEnvironmentPolicy).toHaveBeenCalledTimes(2);
+          expect(op.state).toBe("succeeded");
+        }
+      }
+    );
+
+    it.each([
+      ["after it skipped the workflow", true],
+      ["after its own workflow ran", false]
+    ])(
+      "is checked again under the lock by a Retry that only deletes the GitHub environment again, %s, and runs the workflow once a setup restored the environment",
+      async (_label, skipped) => {
+        const op = makeAwsOp();
+        if (skipped) {
+          addStep(op, {
+            stage: STAGE_DELETE_RADIUS_ENV,
+            kind: "observation",
+            label:
+              "An earlier deletion already deleted the Radius environment and started removing its AWS access",
+            state: "succeeded"
+          });
+        }
+        setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
+        setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "succeeded");
+        op.context = { ...op.context, awsDeletePastWorkflow: true };
+        const order: string[] = [];
+        const ports = makePorts({
+          readRadiusEnvironmentDeleted: vi.fn(
+            async () => "not_recorded" as const
+          ),
+          deleteRadiusEnvironment: vi.fn(async () => {
+            order.push("radius");
+            return {
+              outcome: "apps_present" as const,
+              detail: "Environment 'dev' still has 1 deployed application(s)."
+            };
+          }),
+          removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
+        });
+        await runEnvironmentDeletion(op, ports);
+        expect(order).toEqual(["lock", "radius"]);
+        expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+        expect(ports.deleteGitHubEnvironment).not.toHaveBeenCalled();
+        expect(op.state).toBe("action_required");
+        expect(op.context.awsDeletePastWorkflow).toBe(false);
+      }
+    );
+
+    it("is checked again under the lock by a Retry after the deletion stopped between its workflow and the lock, and runs the workflow again", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        removeAwsEnvironmentAccess: vi
+          .fn<EnvironmentDeletionPorts["removeAwsEnvironmentAccess"]>()
+          .mockResolvedValueOnce({
+            ok: false,
+            message: "No active AWS CLI session."
+          })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(op.failure?.code).toBe("aws-role-access-delete-failed");
+      expect(op.context.awsDeletePastWorkflow).toBe(true);
+
+      // A setup in another session ran since; nothing was recorded, and
+      // that looks the same as no setup at all, so the workflow runs again.
+      const order: string[] = [];
+      ports.deleteRadiusEnvironment = vi.fn(async () => {
+        order.push("radius");
+        return {
+          outcome: "apps_present" as const,
+          detail: "Environment 'dev' still has 1 deployed application(s)."
+        };
+      });
+      ports.removeAwsEnvironmentAccess = removingUnderLock(nothing, order);
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+      expect(order).toEqual(["lock", "radius"]);
+      expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+      expect(op.state).toBe("action_required");
+    });
+
+    it("treats a workflow that found no Radius environment like one that deleted it, on a Retry and in the run that follows", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        deleteRadiusEnvironment: vi.fn(async () => ({
+          outcome: "not_found" as const
+        })),
+        removeAwsEnvironmentAccess: vi
+          .fn<EnvironmentDeletionPorts["removeAwsEnvironmentAccess"]>()
+          .mockResolvedValueOnce({ ok: false, message: "Lock busy." })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(op.context.awsDeletePastWorkflow).toBe(true);
+
+      const order: string[] = [];
+      ports.deleteRadiusEnvironment = vi.fn(async () => {
+        order.push("radius");
+        return { outcome: "not_found" as const };
+      });
+      ports.recordRadiusEnvironmentDeleted = vi.fn(async () => {
+        order.push("record");
+        return "recorded" as const;
+      });
+      ports.removeAwsEnvironmentAccess = removingUnderLock(nothing, order);
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+      // The recheck finds nothing recorded, the workflow runs again, and the
+      // hold right after it records without checking again.
+      expect(order).toEqual([
+        "lock",
+        "radius",
+        "lock",
+        "record",
+        "change",
+        "release"
+      ]);
+      expect(op.failure).toBeNull();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("goes on deleting the GitHub environment on such a Retry while the record is there and the policy is gone", async () => {
+      const op = makeAwsOp();
+      setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
+      setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "succeeded");
+      op.context = { ...op.context, awsDeletePastWorkflow: true };
+      const order: string[] = [];
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
+        readAwsEnvironmentPolicy: vi.fn(async () => ({
+          ok: true as const,
+          present: false
+        })),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing, order),
+        deleteGitHubEnvironment: vi.fn(async () => {
+          order.push("github");
+          return { outcome: "deleted" as const };
+        })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(order).toEqual(["lock", "change", "github", "release"]);
+      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+      expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("saves that the deletion is recorded before it writes the record", async () => {
+      const op = makeAwsOp();
+      const saved: unknown[] = [];
+      const ports = makePorts({
+        persist: vi.fn(async () => {
+          saved.push(op.context?.awsDeletePastWorkflow);
+        }),
+        recordRadiusEnvironmentDeleted: vi.fn(async () => {
+          expect(saved.at(-1)).toBe(true);
+          return "recorded" as const;
+        }),
+        removeAwsEnvironmentAccess: removingUnderLock(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.recordRadiusEnvironmentDeleted).toHaveBeenCalledOnce();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("isn't checked again under the lock in the hold that records the deletion", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        removeAwsEnvironmentAccess: removingUnderLock(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.readRadiusEnvironmentDeleted).toHaveBeenCalledOnce();
+      expect(ports.readAwsEnvironmentPolicy).not.toHaveBeenCalled();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("runs the workflow while the role still has the policy", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
+        readAwsEnvironmentPolicy: vi.fn(async () => ({
+          ok: true as const,
+          present: true
+        })),
+        removeAwsEnvironmentAccess: removing(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.deleteRadiusEnvironment).toHaveBeenCalledOnce();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it("is read again by Retry deletion, so a record cleared since runs the workflow", async () => {
+      const op = makeAwsOp();
+      const readRadiusEnvironmentDeleted = vi
+        .fn<EnvironmentDeletionPorts["readRadiusEnvironmentDeleted"]>()
+        .mockResolvedValueOnce("recorded")
+        .mockResolvedValue("not_recorded");
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted,
+        readAwsEnvironmentPolicy: vi.fn(async () => ({
+          ok: false as const,
+          message: "No active AWS CLI session."
+        })),
+        removeAwsEnvironmentAccess: removing(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(op.failure?.code).toBe("aws-environment-policy-unreadable");
+
+      beginRetryAttempt(op, "deletion");
+      applyDeletionRetry(op);
+      await runEnvironmentDeletion(op, ports);
+      expect(readRadiusEnvironmentDeleted).toHaveBeenCalledTimes(2);
+      expect(ports.readAwsEnvironmentPolicy).toHaveBeenCalledOnce();
+      expect(ports.deleteRadiusEnvironment).toHaveBeenCalledOnce();
+      expect(op.state).toBe("succeeded");
+    });
+
+    it.each([
+      ["a new deletion", false, "failed"],
+      ["a deletion that already made changes", true, "failed_partial"]
+    ])(
+      "stops %s before changing anything when the policy can't be read",
+      async (_label, changed, state) => {
+        const op = makeAwsOp();
+        if (changed) {
+          addStep(op, {
+            stage: STAGE_DELETE_RADIUS_ENV,
+            kind: "mutation",
+            label: "Deleting the Radius environment on the cluster",
+            state: "running"
+          });
+        }
+        const ports = makePorts({
+          readRadiusEnvironmentDeleted: vi.fn(async () => "recorded" as const),
+          readAwsEnvironmentPolicy: vi.fn(async () => ({
+            ok: false as const,
+            message: "No active AWS CLI session."
+          }))
+        });
+        await runEnvironmentDeletion(op, ports);
+        expect(op.state).toBe(state);
+        expect(op.failure).toMatchObject({
+          code: "aws-environment-policy-unreadable",
+          stage: STAGE_DELETE_RADIUS_ENV,
+          message:
+            "An earlier deletion of this environment already deleted its Radius environment, but Radius couldn't check whether it also started removing the environment's AWS access. No active AWS CLI session. Radius stopped before making further changes. Fix that, then delete the environment again."
+        });
+        expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+        expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+        expect(ports.removeAwsEnvironmentAccess).not.toHaveBeenCalled();
+      }
+    );
+
+    it("stops before changing anything when GitHub can't say whether it is there", async () => {
+      const op = makeAwsOp();
+      const ports = makePorts({
+        readRadiusEnvironmentDeleted: vi.fn(async () => {
+          throw new Error("HTTP 502");
+        })
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(op.state).toBe("failed");
+      expect(op.failure).toMatchObject({
+        code: "radius-env-delete-record-unreadable",
+        stage: STAGE_DELETE_RADIUS_ENV,
+        message:
+          "Could not read the GitHub environment's RADIUS_ENVIRONMENT_DELETED variable (HTTP 502), so Radius couldn't tell whether an earlier deletion already deleted the Radius environment. Radius stopped before making further changes. Delete the environment again."
+      });
+      expect(ports.readAwsEnvironmentPolicy).not.toHaveBeenCalled();
+      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+      expect(ports.removeAwsEnvironmentAccess).not.toHaveBeenCalled();
+    });
+
+    it("is neither read nor written for an Azure environment", async () => {
+      const op = makeOp();
+      const ports = makePorts();
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.deleteRadiusEnvironment).toHaveBeenCalledOnce();
+      expect(ports.readRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+      expect(ports.readAwsEnvironmentPolicy).not.toHaveBeenCalled();
+      expect(ports.recordRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+    });
+
+    it("isn't read once this deletion's own workflow finished", async () => {
+      const op = makeAwsOp();
+      setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
+      const ports = makePorts({
+        removeAwsEnvironmentAccess: removing(nothing)
+      });
+      await runEnvironmentDeletion(op, ports);
+      expect(ports.readRadiusEnvironmentDeleted).not.toHaveBeenCalled();
+      expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+      expect(op.state).toBe("succeeded");
+    });
+  });
 });
 
 describe("runEnvironmentDeletion — best-effort warnings", () => {
@@ -2107,6 +3153,15 @@ describe("runEnvironmentDeletion — fallbacks and optional ports", () => {
       removeAwsEnvironmentAccess: vi.fn(async () => {
         throw new Error("unexpected AWS role cleanup");
       }),
+      recordRadiusEnvironmentDeleted: vi.fn(async () => {
+        throw new Error("unexpected deleted record");
+      }),
+      readRadiusEnvironmentDeleted: vi.fn(async () => {
+        throw new Error("unexpected deleted record read");
+      }),
+      readAwsEnvironmentPolicy: vi.fn(async () => {
+        throw new Error("unexpected AWS policy read");
+      }),
       withCredentialProvenanceLock: async (work) => work(),
       runAz,
       readAzureIdentity: vi.fn(async () => ({
@@ -2116,6 +3171,7 @@ describe("runEnvironmentDeletion — fallbacks and optional ports", () => {
       deleteGitHubEnvironment: vi.fn(async () => ({
         outcome: "deleted" as const
       })),
+      readGitHubEnvironmentExists: vi.fn(async () => false),
       deleteStatePackage: vi.fn(async () => "deleted" as const),
       reportStatePackageDeletionFailure: vi.fn(async () => {}),
       // Provenance proves Radius created this credential, so it is eligible for
@@ -2237,9 +3293,11 @@ describe("runEnvironmentDeletion — heartbeat", () => {
   });
 });
 
-// The GitHub environment changed to AWS after delete admitted it as Azure. The
-// run's outcome comes from the real dispatcher's provider detection, given the
-// inputs Radius dispatched and the variables the environment now has.
+// The GitHub environment no longer names only the provider delete admitted:
+// it changed to AWS after an Azure admission, or an AWS environment's
+// repository also has AZURE_CLIENT_ID. The run's outcome comes from the real
+// dispatcher's provider detection, given the inputs Radius dispatched and the
+// variables the run sees.
 describe.skipIf(process.platform === "win32")(
   "runEnvironmentDeletion — provider drift after admission",
   () => {
@@ -2249,7 +3307,16 @@ describe.skipIf(process.platform === "win32")(
         "utf8"
       );
 
-    async function detect(dispatcher: string, args: readonly string[]) {
+    // Runs the dispatcher's real detect step and returns the provider job it
+    // selects, or null when the step fails the run.
+    async function detect(
+      dispatcher: string,
+      args: readonly string[],
+      vars: { AZURE_CLIENT_ID: string; AWS_ROLE_ARN: string } = {
+        AZURE_CLIENT_ID: "",
+        AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/drifted"
+      }
+    ): Promise<string | null> {
       const script: string = parse(dispatcher).jobs.detect.steps[0].run;
       const directory = await mkdtemp(join(tmpdir(), "radius-drift-"));
       try {
@@ -2264,15 +3331,77 @@ describe.skipIf(process.platform === "win32")(
           env: {
             PATH: process.env.PATH,
             EXPECTED_PROVIDER: input("expected_provider"),
-            AZURE_CLIENT_ID: "",
-            AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/drifted",
+            ...vars,
             GITHUB_OUTPUT: "output"
           }
         });
-        return run.status === 0;
+        if (run.status !== 0) return null;
+        const output = await readFile(join(directory, "output"), "utf8");
+        return /^provider=(\w+)$/mu.exec(output)?.[1] ?? null;
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
+    }
+
+    // A delete whose run outcome is decided by the real dispatcher's detect
+    // step: the run succeeds when the step selects any provider job.
+    function deletionThroughDispatcher(
+      workflows: Record<string, string>,
+      committed: Record<string, string>,
+      vars?: Parameters<typeof detect>[2]
+    ) {
+      const seen: { args: string[]; selected: string | null } = {
+        args: [],
+        selected: null
+      };
+      const deleteRadiusEnvironment = createRadiusEnvironmentWorkflowDeletion({
+        workflowFiles: [
+          "delete-environment.yml",
+          "delete-environment-azure.yml",
+          "delete-environment-aws.yml"
+        ],
+        ensureWorkflowsCurrent: async () => ({ created: [] }),
+        generateDeleteWorkflow: async () => workflows,
+        getDefaultBranch: async () => "main",
+        fetchFileFromRepo: async (_repo, path) =>
+          committed[path.split("/").pop() ?? ""] ?? null,
+        runGh: async (args) => {
+          seen.args = args;
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        processEnv: {},
+        findWorkflowRun: async () => "99",
+        getRunDetail: async () => {
+          seen.selected = await detect(
+            committed["delete-environment.yml"],
+            seen.args,
+            vars
+          );
+          const passed = seen.selected !== null;
+          return {
+            status: "completed",
+            conclusion: passed ? "success" : "failure",
+            steps: [
+              {
+                name: "Determine provider from environment variables",
+                conclusion: passed ? "success" : "failure"
+              }
+            ]
+          };
+        },
+        // Provider detection fails before anything is deleted, so the run
+        // uploads no delete result.
+        listWorkflowArtifacts: async () => [],
+        downloadWorkflowArtifact: async () => {
+          throw new Error("Unexpected artifact download");
+        },
+        sleep: async () => {},
+        now: () => 1_000_000,
+        random: () => 0.5,
+        errorMessage: (error) =>
+          error instanceof Error ? error.message : String(error)
+      });
+      return { deleteRadiusEnvironment, seen };
     }
 
     it.each(["AWS-aware", "pre-AWS"] as const)(
@@ -2284,53 +3413,9 @@ describe.skipIf(process.platform === "win32")(
         });
         const committed =
           set === "pre-AWS" ? azureOnlyDeleteWorkflows(generated) : generated;
-        let dispatched: string[] = [];
-        const deleteRadiusEnvironment = createRadiusEnvironmentWorkflowDeletion(
-          {
-            workflowFiles: [
-              "delete-environment.yml",
-              "delete-environment-azure.yml",
-              "delete-environment-aws.yml"
-            ],
-            ensureWorkflowsCurrent: async () => ({ created: [] }),
-            generateDeleteWorkflow: async () => generated,
-            getDefaultBranch: async () => "main",
-            fetchFileFromRepo: async (_repo, path) =>
-              committed[path.split("/").pop() ?? ""] ?? null,
-            runGh: async (args) => {
-              dispatched = args;
-              return { code: 0, stdout: "", stderr: "" };
-            },
-            processEnv: {},
-            findWorkflowRun: async () => "99",
-            getRunDetail: async () => {
-              const passed = await detect(
-                committed["delete-environment.yml"],
-                dispatched
-              );
-              return {
-                status: "completed",
-                conclusion: passed ? "success" : "failure",
-                steps: [
-                  {
-                    name: "Determine provider from environment variables",
-                    conclusion: passed ? "success" : "failure"
-                  }
-                ]
-              };
-            },
-            // Provider detection fails before anything is deleted, so the run
-            // uploads no delete result.
-            listWorkflowArtifacts: async () => [],
-            downloadWorkflowArtifact: async () => {
-              throw new Error("Unexpected artifact download");
-            },
-            sleep: async () => {},
-            now: () => 1_000_000,
-            random: () => 0.5,
-            errorMessage: (error) =>
-              error instanceof Error ? error.message : String(error)
-          }
+        const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
+          generated,
+          committed
         );
         const op = makeOp();
         const runAz = vi.fn(async (_args: string[]) => ok("[]"));
@@ -2354,8 +3439,93 @@ describe.skipIf(process.platform === "win32")(
         expect(runAz.mock.calls.some(([args]) => args.includes("delete"))).toBe(
           false
         );
-        expect(dispatched).toContain("expected_provider=azure");
+        expect(seen.args).toContain("expected_provider=azure");
       }
     );
+
+    function awsOp() {
+      const op = createOperation({
+        provider: "aws",
+        repo: "octo/app",
+        environment: "dev",
+        kind: OPERATION_KIND_DELETE,
+        stages: buildDeleteStages({
+          includeAzureCleanup: false,
+          includeAwsCleanup: true
+        })
+      });
+      op.request = {
+        repo: "octo/app",
+        repoId: 42,
+        environment: "dev",
+        provider: "aws",
+        roleArn: "arn:aws:iam::123456789012:role/radius-deploy-octo-app",
+        region: "us-west-2",
+        cluster: "shop"
+      };
+      return op;
+    }
+
+    // Repository variables show through to the environment's jobs, so the
+    // dispatcher sees AZURE_CLIENT_ID for an environment saved as AWS.
+    it("stops before any cleanup when an AWS environment's repository also has AZURE_CLIENT_ID", async () => {
+      const generated = await generateDeleteWorkflow("dev", {
+        includeAws: true,
+        fetchTemplate: readTemplate
+      });
+      const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
+        generated,
+        generated,
+        {
+          AZURE_CLIENT_ID: "repo-level-client-id",
+          AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/radius-deploy-octo-app"
+        }
+      );
+      const op = awsOp();
+      const removeAwsEnvironmentAccess = vi.fn();
+      const deleteGitHubEnvironment = vi.fn();
+      const deleteStatePackage = vi.fn();
+      const ports = makePorts({
+        deleteRadiusEnvironment,
+        removeAwsEnvironmentAccess,
+        deleteGitHubEnvironment,
+        deleteStatePackage
+      });
+
+      await runEnvironmentDeletion(op, ports);
+
+      expect(seen.args).toContain("expected_provider=aws");
+      expect(seen.selected).toBeNull();
+      expect(stage(op, STAGE_DELETE_RADIUS_ENV)).toBe("failed");
+      expect(op.state).toBe("failed_partial");
+      expect(removeAwsEnvironmentAccess).not.toHaveBeenCalled();
+      expect(deleteGitHubEnvironment).not.toHaveBeenCalled();
+      expect(deleteStatePackage).not.toHaveBeenCalled();
+    });
+
+    it("runs the AWS job for an AWS environment", async () => {
+      const generated = await generateDeleteWorkflow("dev", {
+        includeAws: true,
+        fetchTemplate: readTemplate
+      });
+      const { deleteRadiusEnvironment, seen } = deletionThroughDispatcher(
+        generated,
+        generated,
+        {
+          AZURE_CLIENT_ID: "",
+          AWS_ROLE_ARN: "arn:aws:iam::123456789012:role/radius-deploy-octo-app"
+        }
+      );
+
+      expect(
+        await deleteRadiusEnvironment({
+          repo: "octo/app",
+          environment: "dev",
+          provider: "aws"
+        })
+      ).toEqual({ outcome: "deleted" });
+      expect(seen.args).toContain("expected_provider=aws");
+      expect(seen.selected).toBe("aws");
+    });
   }
 );

@@ -12,10 +12,12 @@ import {
 } from "./recipe-pack.js";
 
 // Read a committed recipe-pack snapshot from ./testdata. These are verbatim
-// copies of the packs in radius-project/resource-types-contrib@main
-// (recipe-packs/azure-aks/azure-aks.bicep and
-// recipe-packs/kubernetes/default.bicep), plus the aws-eks pack at the commit
-// AWS_EKS_RECIPE_PACK pins. They let the parser be
+// copies of packs in radius-project/resource-types-contrib: the azure-aks pack
+// (recipe-packs/azure-aks/azure-aks.bicep) at c559e26e73e1964421e8b9b9c0a551dd47ce3372,
+// the commit the Radius v0.63.0 release pins, and as azure-aks-v0.62.0.bicep at
+// 0c3eaf14e7acc074420e78fda4d66c51541a8145, the commit Radius v0.62.0 pins; the
+// kubernetes default pack (recipe-packs/kubernetes/default.bicep) at main; and
+// the aws-eks pack at the commit AWS_EKS_RECIPE_PACK pins. They let the parser be
 // exercised against the real pack structure without any network I/O (hermetic).
 // To refresh: re-download each file's raw contents over the pinned ref and
 // overwrite it here, then update the expected tables below if entries changed.
@@ -69,6 +71,14 @@ describe("normalizeRecipeSource", () => {
     ).toBe("aws-eks-recipes/mysqldatabases");
   });
 
+  it("anchors an azure-aks recipe on its namespace", () => {
+    expect(
+      normalizeRecipeSource(
+        "ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest"
+      )
+    ).toBe("azure-aks-recipes/postgresqldatabases");
+  });
+
   it("returns an empty string for an empty source", () => {
     expect(normalizeRecipeSource("")).toBe("");
   });
@@ -82,6 +92,22 @@ describe("deriveConcreteResource", () => {
     expect(c?.type).toBe("Microsoft.DBforMySQL/flexibleServers");
     expect(c?.provider).toBe("azure");
     expect(c?.name).toBe("flexibleServers");
+  });
+
+  // The planned graph labels the Azure PostgreSQL node with this service name.
+  it("names the Azure service the azure-aks PostgreSQL recipe deploys", () => {
+    expect(
+      deriveConcreteResource(
+        "ghcr.io/radius-project/azure-aks-recipes/postgresqldatabases:latest",
+        "azure"
+      )
+    ).toEqual({
+      name: "flexibleServers",
+      type: "Microsoft.DBforPostgreSQL/flexibleServers",
+      displayType: "Azure Database for PostgreSQL",
+      provider: "azure",
+      apiVersion: ""
+    });
   });
 
   it("maps a kube-recipe to its primary Kubernetes object", () => {
@@ -186,7 +212,7 @@ describe("deriveConcreteResource", () => {
     (recipe, type, displayType, name) => {
       expect(
         deriveConcreteResource(
-          `ghcr.io/radius-project/aws-eks-recipes/${recipe}:900d7f49d5883cfd158b6846a64cdb670e22c966`,
+          `ghcr.io/radius-project/aws-eks-recipes/${recipe}:1e1e5464c68cb629d0548be6f3b1979e2152d2ec`,
           "aws"
         )
       ).toEqual({ name, type, displayType, provider: "aws", apiVersion: "" });
@@ -484,6 +510,13 @@ describe("committed recipe-pack snapshots", () => {
       fixture: "azure-aks.bicep",
       expected: AZURE_EXPECTED
     },
+    // Keeps the AVM PostgreSQL map entry tested: this pack, which Radius
+    // v0.62.0 pins, still uses that source.
+    {
+      provider: "azure",
+      fixture: "azure-aks-v0.62.0.bicep",
+      expected: AZURE_EXPECTED
+    },
     {
       provider: "aws",
       fixture: "aws-eks.bicep",
@@ -495,7 +528,7 @@ describe("committed recipe-pack snapshots", () => {
       expected: KUBE_EXPECTED
     }
   ])(
-    "resolves every entry in the $provider pack to a concrete resource",
+    "resolves every entry in the $provider pack $fixture to a concrete resource",
     ({ provider, fixture, expected }) => {
       const source = readFixture(fixture);
       const entries = parseRecipePack(source);

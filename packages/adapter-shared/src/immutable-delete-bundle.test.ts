@@ -17,6 +17,7 @@ import {
   renderDeleteWorkflowBundle
 } from "./delete-workflow-templates.js";
 import { executeImmutableApplicationDelete } from "./immutable-application-delete.js";
+import type { DeploymentRow } from "@radius-project/core";
 import { createDeploymentMutationClaims } from "./deployment-mutation-claims.js";
 import { createApplicationDeleteRecovery } from "./application-delete-recovery.js";
 import { createDeploymentDeferred } from "../test/support/deployment.js";
@@ -157,7 +158,7 @@ describe("unregistered immutable application deletion", () => {
         },
         verifyIdentity,
         resolveDeployment: vi.fn(
-          async (): Promise<typeof deployment | null> => deployment
+          async (): Promise<DeploymentRow | null> => deployment
         ),
         send,
         redact: (value: string) => value
@@ -233,6 +234,39 @@ describe("unregistered immutable application deletion", () => {
       runId: 99
     });
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it("refuses when the newest record behind a restored row moves before dispatch", async () => {
+    const { request, send } = await execution();
+    const restored: DeploymentRow = {
+      ...deployment,
+      deploymentId: "6",
+      runUrl: `https://github.com/${repo}/actions/runs/11`,
+      deleteAnchor: {
+        deploymentId: "7",
+        runUrl: deployment.runUrl,
+        runAttempt: 1
+      }
+    };
+    request.selection = {
+      ...deployment,
+      deploymentId: restored.deploymentId,
+      runUrl: restored.runUrl
+    };
+    request.github.resolveDeployment
+      .mockResolvedValueOnce(restored)
+      .mockResolvedValue({
+        ...restored,
+        deleteAnchor: {
+          deploymentId: "8",
+          runUrl: deployment.runUrl,
+          runAttempt: 1
+        }
+      });
+    await expect(executeImmutableApplicationDelete(request)).rejects.toThrow(
+      "could not be revalidated"
+    );
+    expect(send).not.toHaveBeenCalled();
   });
 
   it("reconciles an earlier delete after the deployment and bundle are gone", async () => {
@@ -892,7 +926,7 @@ describe("immutable delete bundle", () => {
       required: false,
       default: ""
     });
-    expect(guard.env).toEqual({
+    expect(guard.env).toMatchObject({
       AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
       AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
       EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
@@ -904,6 +938,45 @@ describe("immutable delete bundle", () => {
         ["azure", "", "", 1],
         ["aws", "configured", "", 1],
         ["", "", "configured", 0]
+      ] as const) {
+        const run = spawnSync("bash", ["-e", "-c", guard.run], {
+          encoding: "utf8",
+          env: {
+            EXPECTED_PROVIDER: expected,
+            AZURE_CLIENT_ID: azure,
+            AWS_ROLE_ARN: aws
+          }
+        });
+        expect(run.status, run.stderr).toBe(status);
+      }
+    }
+  });
+
+  it("rechecks the AWS execution job after provider detection", async () => {
+    const { workflows } = await fixture(true);
+    const dispatcher = parse(workflows["delete-environment.yml"]);
+    const provider = parse(workflows["delete-environment-aws.yml"]);
+    const guard = provider.jobs.delete.steps[0];
+    expect(dispatcher.jobs.aws.with.expected_provider).toBe(
+      "${{ inputs.expected_provider }}"
+    );
+    expect(provider.on.workflow_call.inputs.expected_provider).toMatchObject({
+      type: "string",
+      required: false,
+      default: ""
+    });
+    expect(guard.env).toMatchObject({
+      AZURE_CLIENT_ID: "${{ vars.AZURE_CLIENT_ID }}",
+      AWS_ROLE_ARN: "${{ vars.AWS_ROLE_ARN }}",
+      EXPECTED_PROVIDER: "${{ inputs.expected_provider }}"
+    });
+    if (process.platform !== "win32") {
+      for (const [expected, azure, aws, status] of [
+        ["aws", "", "configured", 0],
+        ["aws", "repo-level", "configured", 1],
+        ["aws", "", "", 1],
+        ["azure", "", "configured", 1],
+        ["", "configured", "configured", 0]
       ] as const) {
         const run = spawnSync("bash", ["-e", "-c", guard.run], {
           encoding: "utf8",
@@ -1166,7 +1239,11 @@ describe.skipIf(process.platform === "win32")(
       ["azure", "", "configured", null],
       ["azure", "configured", "configured", null],
       ["azure", "", "", null],
-      ["aws", "", "configured", null],
+      ["aws", "", "configured", "aws"],
+      ["aws", "configured", "configured", null],
+      ["aws", "configured", "", null],
+      ["aws", "", "", null],
+      ["gcp", "configured", "", null],
       ["", "", "configured", "aws"],
       ["", "configured", "configured", "azure"],
       ["", "", "", null]

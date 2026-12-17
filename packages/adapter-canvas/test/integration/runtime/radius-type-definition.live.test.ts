@@ -52,6 +52,7 @@ const adminLoginTypes = new Set<string>([
 ]);
 const ADMIN_LOGIN_MAPPING =
   /^\s*administratorLogin:\s*'\{\{context\.resource\.properties\.username\}\}'\s*(?:\/\/.*)?$/mu;
+const CONTEXT_PROPERTIES = "[parameters('context').resource.properties]";
 
 interface ResolvedResource {
   type: string;
@@ -60,7 +61,43 @@ interface ResolvedResource {
       properties?: { properties?: Record<string, Record<string, unknown>> };
     };
   };
-  recipe?: { status?: string; definition?: unknown };
+  recipe?: {
+    status?: string;
+    definition?: unknown;
+    implementation?: { status?: string; template?: unknown };
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+// A Recipe that owns the mapping passes the resource's username to an
+// administratorLogin parameter, either straight from the Recipe context or
+// through a variable that holds the context's resource properties.
+function templateMapsAdminLogin(template: unknown): boolean {
+  if (!isRecord(template)) return false;
+  const variables = isRecord(template.variables) ? template.variables : {};
+  const usernames = new Set([
+    "[parameters('context').resource.properties.username]",
+    ...Object.entries(variables)
+      .filter(([, value]) => value === CONTEXT_PROPERTIES)
+      .map(([name]) => `[variables('${name}').username]`)
+  ]);
+  const visit = (value: unknown): boolean => {
+    if (Array.isArray(value)) return value.some(visit);
+    if (!isRecord(value)) return false;
+    const login = value.administratorLogin;
+    if (
+      isRecord(login) &&
+      typeof login.value === "string" &&
+      usernames.has(login.value)
+    ) {
+      return true;
+    }
+    return Object.values(value).some(visit);
+  };
+  return visit(template.resources);
 }
 
 describe.skipIf(!LIVE)("live generated Radius definition compatibility", () => {
@@ -157,18 +194,79 @@ describe.skipIf(!LIVE)("live generated Radius definition compatibility", () => {
         }
 
         if (adminLoginTypes.has(resource.type)) {
-          expect(
-            resource.recipe?.status,
-            `${GUIDANCE} keeps the existing username on refresh because the Azure pack maps it to administratorLogin for ${resource.type}`
-          ).toBe("available");
-          expect(
-            resource.recipe?.definition,
-            `${GUIDANCE} keeps the existing username on refresh because the Azure pack maps it to administratorLogin for ${resource.type}`
-          ).toMatch(ADMIN_LOGIN_MAPPING);
+          const reason = `${GUIDANCE} keeps the existing username on refresh because the Azure pack or its Recipe maps it to administratorLogin for ${resource.type}`;
+          expect(resource.recipe?.status, reason).toBe("available");
+          // The pack registration can map the username itself, or leave the
+          // mapping to the Recipe, as the azure-aks-recipes PostgreSQL Recipe does.
+          const definition = resource.recipe?.definition;
+          if (
+            typeof definition !== "string" ||
+            !ADMIN_LOGIN_MAPPING.test(definition)
+          ) {
+            expect(resource.recipe?.implementation?.status, reason).toBe(
+              "available"
+            );
+            expect(
+              templateMapsAdminLogin(resource.recipe?.implementation?.template),
+              reason
+            ).toBe(true);
+          }
         }
       }
     } finally {
       fs.rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("keeps the AWS reserved words the same as the AWS Recipes at the deploy's pin", async () => {
+    const { AWS_EKS_RECIPE_PACK, RECIPE_PACK_REPO } = await import(
+      pathToFileURL(
+        path.join(root, "packages/core/src/modeling/recipe-pack.ts")
+      ).href
+    );
+    const { AWS_RESERVED_WORDS } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/provider-value-rules.mjs"
+        )
+      ).href
+    );
+    const recipeFiles: Record<string, string> = {
+      mySqlDatabases: "aws-rds-mysql.bicep",
+      postgreSqlDatabases: "aws-rds-postgresql.bicep",
+      sqlServerDatabases: "aws-rds-sqlserver.bicep"
+    };
+
+    for (const [type, lists] of Object.entries(
+      AWS_RESERVED_WORDS as Record<string, Record<string, Set<string>>>
+    )) {
+      const url = `https://raw.githubusercontent.com/${RECIPE_PACK_REPO}/${AWS_EKS_RECIPE_PACK.ref}/Data/${type}/recipes/aws/bicep/${recipeFiles[type]}`;
+      const response = await fetch(url, {
+        signal: AbortSignal.timeout(30_000)
+      });
+      expect(response.status, url).toBe(200);
+      const recipe = await response.text();
+
+      for (const [variable, words] of Object.entries(lists)) {
+        // A word list is a ''' string that the Recipe splits on spaces, and a
+        // short list is an array of quoted words.
+        const block = new RegExp(
+          `^var ${variable} = (?:filter\\(split\\(replace\\(replace\\('''([^]*?)'''|\\[([^\\]]*)\\])`,
+          "mu"
+        ).exec(recipe);
+        expect(block, `${url} has no ${variable}`).not.toBeNull();
+        const upstream =
+          block?.[1] !== undefined ?
+            block[1].trim().split(/\s+/u)
+          : [...(block?.[2] ?? "").matchAll(/'([^']*)'/gu)].map(
+              (match) => match[1]
+            );
+        expect(
+          [...words].sort(),
+          `provider-value-rules.mjs copies ${variable} from ${url}`
+        ).toEqual([...new Set(upstream)].sort());
+      }
     }
   }, 120_000);
 });

@@ -744,6 +744,1039 @@ describe("connections kept from the published model", () => {
   });
 });
 
+describe("provider value rules", () => {
+  const mySqlType = "Radius.Data/mySqlDatabases@2025-08-01-preview";
+
+  function runWithProvider(
+    args: string[],
+    compiled = template({
+      db: radiusResource(mySqlType, {
+        database: "mysql",
+        username: "myadmin"
+      })
+    })
+  ) {
+    const directory = temporaryDirectory();
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        ...fakeBicep(directory, sarif([]), 0, compiled)
+      }
+    });
+  }
+
+  it("fails on a value that the selected provider rejects", () => {
+    const azure = runWithProvider(["--provider", "azure"]);
+    assert.equal(azure.status, 1);
+    assert.match(
+      azure.stderr,
+      /error provider-value: db\.properties\.database: "mysql" is a schema that Azure creates on every MySQL flexible server\. If the app reads this value from a setting/u
+    );
+
+    const aws = runWithProvider(["--provider", "aws"]);
+    assert.equal(aws.status, 1);
+    assert.match(
+      aws.stderr,
+      /db\.properties\.database: "mysql" is a reserved word in Amazon RDS for MySQL\./u
+    );
+
+    const none = runWithProvider([]);
+    assert.equal(none.status, 0, none.stderr);
+  });
+
+  it("checks a local module with the value that its caller passes", () => {
+    const result = runWithProvider(
+      ["--provider", "aws"],
+      template(
+        {
+          data: localModuleResources(
+            {
+              db: radiusResource(mySqlType, {
+                database: "[parameters('databaseName')]",
+                username: "myadmin"
+              })
+            },
+            { databaseName: { type: "string" } },
+            { databaseName: { value: "[parameters('name')]" } }
+          )
+        },
+        { name: { type: "string", defaultValue: "mysql" } }
+      )
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error provider-value: data\.db\.properties\.database: "mysql" is a reserved word in Amazon RDS for MySQL\./u
+    );
+  });
+
+  it("refuses an unknown provider before compiling", () => {
+    const result = runWithProvider(["--provider", "gcp"]);
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /--provider must be azure or aws\./u);
+  });
+
+  describe("an AWS output that the Azure types lack", () => {
+    // Bicep's text for each AWS output that an AWS-completed model can read.
+    const missing = (type: string, property: string) => ({
+      ruleId: "BCP053",
+      level: "error",
+      message: {
+        text: `The type "${type}Properties" does not contain property "${property}". Available properties include "application", "environment".`
+      }
+    });
+
+    function runWithFindings(args: string[], findings: unknown[]) {
+      const directory = temporaryDirectory();
+      const app = path.join(directory, "app.bicep");
+      fs.writeFileSync(app, "");
+      return spawnSync(process.execPath, [checker, app, ...args], {
+        encoding: "utf8",
+        env: { ...process.env, ...fakeBicep(directory, sarif(findings), 1) }
+      });
+    }
+
+    it.each([
+      ["objectStorage", "region"],
+      ["objectStorage", "awsIamPolicy"],
+      ["models", "region"],
+      ["models", "awsIamPolicy"],
+      ["search", "awsIamPolicy"],
+      ["search", "region"],
+      ["objectStorage", "protocol"]
+    ])(
+      "tells an Azure plan to remove the %s %s setting and complete for Azure",
+      (type, property) => {
+        const result = runWithFindings(
+          ["--provider", "azure"],
+          [missing(type, property)]
+        );
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(
+          result.stderr,
+          new RegExp(
+            `error BCP053: The type "${type}Properties" does not contain property "${property}"\\..* The Azure types do not have ${property}, which the AWS types do, so this model's settings were completed for AWS\\. Remove each setting that reads ${property}, then run radius-app-complete for Azure`,
+            "u"
+          )
+        );
+      }
+    );
+
+    it.each([
+      [
+        "an AWS plan",
+        ["--provider", "aws"],
+        missing("objectStorage", "region")
+      ],
+      ["a run without a provider", [], missing("models", "region")],
+      [
+        "another property",
+        ["--provider", "azure"],
+        missing("objectStorage", "accountKey")
+      ],
+      [
+        "a property that only object storage has",
+        ["--provider", "azure"],
+        missing("models", "protocol")
+      ],
+      [
+        "another type",
+        ["--provider", "azure"],
+        missing("containers", "region")
+      ],
+      [
+        "another rule",
+        ["--provider", "azure"],
+        { ...missing("objectStorage", "region"), ruleId: "BCP083" }
+      ]
+    ])("gives no AWS hint for %s", (_label, args, finding) => {
+      const result = runWithFindings(args, [finding]);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /does not contain property/u);
+      assert.doesNotMatch(result.stderr, /which the AWS types do/u);
+    });
+  });
+
+  it.each([
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "[parameters('name')]", username: "myadmin" },
+      ['database: "data" is a reserved word in Amazon RDS for PostgreSQL']
+    ],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "[variables('chosen')]", username: "[variables('loop')]" },
+      ['database: "data" is a reserved word in Amazon RDS for PostgreSQL']
+    ],
+    [
+      "aws",
+      "Radius.Data/mySqlDatabases",
+      { database: "a".repeat(64), username: "app_user".padEnd(32, "x") },
+      []
+    ],
+    [
+      "aws",
+      "Radius.Data/mySqlDatabases",
+      { database: "a".repeat(65), username: "a".repeat(33) },
+      [
+        `database: "${"a".repeat(65)}" must be 1 to 64 characters`,
+        `username: "${"a".repeat(33)}" must be 1 to 32 characters`
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/mySqlDatabases",
+      { database: "", username: "1admin" },
+      [
+        'database: "" must be 1 to 64 characters',
+        'username: "1admin" must be 1 to 32 characters'
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "a".repeat(123), username: "a_".repeat(64) },
+      []
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "_app", username: "app-user" },
+      [
+        'database: "_app" must be 1 to 123 characters',
+        'username: "app-user" must be 1 to 128 characters'
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "a".repeat(124), username: "a".repeat(129) },
+      [
+        `database: "${"a".repeat(124)}" must be 1 to 123 characters`,
+        `username: "${"a".repeat(129)}" must be 1 to 128 characters`
+      ]
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o", modelVersion: "2024-11-20" },
+      []
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o", modelVersion: "[parameters('version')]" },
+      []
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o" },
+      ['model: "gpt-4o" is not gpt-5, gpt-5-mini, or gpt-5-nano']
+    ],
+    [
+      "azure",
+      "Radius.AI/models",
+      { model: "gpt-4o", modelVersion: "2025-08-07" },
+      ['model: "gpt-4o" is not gpt-5, gpt-5-mini, or gpt-5-nano']
+    ],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "postgres", username: "pg_app" },
+      [
+        'username: "pg_app" starts with pg_, which PostgreSQL reserves for its roles. Do not rename a username'
+      ]
+    ],
+    [
+      "azure",
+      "Radius.Data/postgreSqlDatabases",
+      { database: "postgres", username: "[format('{0}', 'x')]" },
+      ['database: "postgres" already exists on every Azure Database']
+    ],
+    [
+      "azure",
+      "Radius.Data/mySqlDatabases",
+      { database: "app", username: "admin" },
+      ['username: "admin" is reserved by Azure Database for MySQL']
+    ],
+    [
+      "azure",
+      "Radius.Data/mySqlDatabases",
+      { database: "app", username: "Admin" },
+      []
+    ],
+    [
+      "aws",
+      "Radius.Data/sqlServerDatabases",
+      { database: "Model", username: "user" },
+      [
+        'database: "Model" is a system database name in Amazon RDS for SQL Server',
+        'username: "user" is a reserved word in Amazon RDS for SQL Server'
+      ]
+    ],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { initSql: "CREATE TABLE secret_table (id int);" },
+      ["initSql: the value is not supported by the AWS Recipe"]
+    ],
+    [
+      "aws",
+      "Radius.Messaging/rabbitMQ",
+      { queue: "amq.jobs", username: "Guest" },
+      [
+        'username: "Guest" is reserved by Amazon MQ',
+        'queue: "amq.jobs" must be 1 to 255 bytes'
+      ]
+    ],
+    [
+      "azure",
+      "Radius.Storage/objectStorage",
+      { containerName: "app--files" },
+      ['containerName: "app--files" must be 3 to 63 lowercase']
+    ]
+  ])("on %s, checks %s %o", async (provider, type, properties, expected) => {
+    const { providerValueProblems } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/provider-value-rules.mjs"
+        )
+      ).href
+    );
+    const problems: string[] = providerValueProblems(
+      {
+        resources: {
+          db: radiusResource(`${type}@2025-08-01-preview`, properties)
+        },
+        parameters: { name: { type: "string", defaultValue: "data" } },
+        variables: {
+          chosen: "[parameters('name')]",
+          loop: "[variables('loopBack')]",
+          loopBack: "[variables('loop')]"
+        }
+      },
+      provider
+    );
+
+    assert.equal(problems.length, expected.length, problems.join("\n"));
+    for (const [index, text] of expected.entries())
+      assert.ok(
+        problems[index].startsWith(`db.properties.${text}`),
+        problems[index]
+      );
+    assert.ok(problems.every((problem) => !problem.includes("secret_table")));
+  });
+});
+
+describe("AWS IAM connections", () => {
+  const bucketType = "Radius.Storage/objectStorage@2025-08-01-preview";
+  const queueType = "Radius.Resources/queues@2025-08-01-preview";
+  const topicType = "Radius.Messaging/topics@2025-08-01-preview";
+  const awsComplete = ["--provider", "aws", "--stage", "complete"];
+  const customTypes = [
+    "namespace: Radius.Resources",
+    "types:",
+    "  queues:",
+    "    apiVersions:",
+    "      '2025-08-01-preview':",
+    "        schema:",
+    "          properties:",
+    "            awsIamPolicy: { type: string, readOnly: true }",
+    ""
+  ].join("\n");
+
+  function runWith(
+    model: object,
+    args: string[],
+    files: Record<string, string> = {},
+    prepare: (directory: string) => void = () => {}
+  ) {
+    const directory = temporaryDirectory();
+    const env = fakeBicep(directory, sarif([]), 0, template(model));
+    for (const [name, text] of Object.entries(files))
+      fs.writeFileSync(path.join(directory, name), text);
+    prepare(directory);
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, ...env }
+    });
+  }
+
+  function web(dependsOn: string[], connections?: object) {
+    return {
+      ...(connections === undefined ?
+        containerEnv({})
+      : containerConnections(connections)),
+      dependsOn
+    };
+  }
+
+  const bucket = radiusResource(bucketType, {});
+  const queue = radiusResource(queueType, {});
+
+  it("fails a model completed for AWS whose container only depends on its object storage", () => {
+    const result = runWith({ bucket, web: web(["bucket"]) }, awsComplete);
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error aws-iam-connection: web: uses bucket, which gets its AWS IAM access through the container's role/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ bucket: \{ source: bucket\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  it("fails for a custom type that declares awsIamPolicy, and passes once each use is connected", () => {
+    const files = { "custom-types.yaml": customTypes };
+    const missing = runWith(
+      {
+        bucket,
+        queue,
+        web: web(["bucket", "queue"], {
+          bucket: { source: "[reference('bucket').id]" }
+        })
+      },
+      awsComplete,
+      files
+    );
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /web: uses queue/u);
+    assert.doesNotMatch(missing.stderr, /web: uses bucket/u);
+
+    const connected = runWith(
+      {
+        bucket,
+        queue,
+        web: web(["bucket", "queue"], {
+          bucket: { source: "[reference('bucket').id]" },
+          queue: {
+            source: "[reference('queue').id]",
+            disableDefaultEnvVars: true
+          }
+        })
+      },
+      awsComplete,
+      files
+    );
+    assert.equal(connected.status, 0, connected.stderr);
+  });
+
+  it("asks for a connection to each instance when a container uses a whole loop", () => {
+    const result = runWith(
+      {
+        buckets: {
+          ...radiusResource(bucketType, {}),
+          copy: { name: "buckets", count: "[length(range(0, 2))]" }
+        },
+        web: web(["buckets"], {
+          buckets0: {
+            source: "[reference(format('buckets[{0}]', 0)).id]"
+          }
+        })
+      },
+      awsComplete
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /web: uses every instance of buckets, .* no connection to buckets\[1\]/u
+    );
+    assert.match(
+      result.stderr,
+      /connections: \{ buckets1: \{ source: buckets\[1\]\.id, disableDefaultEnvVars: true \} \}/u
+    );
+  });
+
+  // Complete always compares with the published model, so a whole-loop
+  // dependency must stay. These run both checks together.
+  function runAgainstPublished(model: object, published: object) {
+    const baselineDirectory = temporaryDirectory();
+    fakeBicep(baselineDirectory, sarif([]), 0, template(published));
+    fs.writeFileSync(path.join(baselineDirectory, "app.bicep"), "");
+    return runWith(model, [
+      "--baseline",
+      path.join(baselineDirectory, "app.bicep"),
+      ...awsComplete
+    ]);
+  }
+
+  function loop(count: string) {
+    return {
+      ...radiusResource(bucketType, {}),
+      copy: { name: "buckets", count }
+    };
+  }
+
+  const eachInstance = {
+    buckets0: { source: "[reference(format('buckets[{0}]', 0)).id]" },
+    buckets1: { source: "[reference(format('buckets[{0}]', 1)).id]" }
+  };
+
+  it("passes a published whole-loop dependency kept with a connection to each instance", () => {
+    const buckets = loop("[length(range(0, 2))]");
+    const result = runAgainstPublished(
+      { buckets, web: web(["buckets"], eachInstance) },
+      { buckets, web: web(["buckets"]) }
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("sends a loop sized at deployment back to Stage 1 instead of asking for a change that loses a connection", () => {
+    const buckets = loop("[length(parameters('names'))]");
+    const published = { buckets, web: web(["buckets"]) };
+
+    const kept = runAgainstPublished(
+      { buckets, web: web(["buckets"], eachInstance) },
+      published
+    );
+    assert.equal(kept.status, 1);
+    assert.match(
+      kept.stderr,
+      /web: depends on every instance of buckets, .* known only at deployment\. Bicep can't connect a container to every instance of such a loop, .* Abort the run, and report that Stage 1 must size buckets from a literal array, a range of fixed numbers, or a variable built only from those, not from a parameter\./u
+    );
+    assert.doesNotMatch(kept.stderr, /connection-lost/u);
+
+    const replaced = runAgainstPublished(
+      {
+        buckets,
+        web: web(
+          ["[format('buckets[{0}]', 0)]", "[format('buckets[{0}]', 1)]"],
+          eachInstance
+        )
+      },
+      published
+    );
+    assert.equal(replaced.status, 1);
+    assert.match(replaced.stderr, /error connection-lost: web/u);
+  });
+
+  it("fails for a resolved type whose staged schema declares awsIamPolicy", () => {
+    const result = runWith(
+      { topic: radiusResource(topicType, {}), web: web(["topic"]) },
+      awsComplete,
+      {},
+      (directory) => {
+        stagedRun(directory);
+        stagedResolvedTypes(
+          directory,
+          resolvedTypes({
+            [topicType]: { topic: false, awsIamPolicy: false }
+          })
+        );
+      }
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error aws-iam-connection: web: uses topic/u);
+  });
+
+  it.each([
+    { name: "no provider or stage", args: [] },
+    { name: "Azure", args: ["--provider", "azure", "--stage", "complete"] },
+    { name: "an AWS plan", args: ["--provider", "aws", "--stage", "plan"] },
+    { name: "AWS without a stage", args: ["--provider", "aws"] }
+  ])("does not require the connection for $name", ({ args }) => {
+    const result = runWith(
+      { bucket, queue, web: web(["bucket", "queue"]) },
+      args,
+      { "custom-types.yaml": customTypes }
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    {
+      flag: "--provider",
+      value: "gcp",
+      message: /--provider must be azure or aws\./u
+    },
+    {
+      flag: "--provider",
+      value: undefined,
+      message: /--provider must be azure or aws\./u
+    },
+    {
+      flag: "--stage",
+      value: "deploy",
+      message: /--stage must be model, plan, complete\./u
+    }
+  ])("refuses $flag $value before compiling", ({ flag, value, message }) => {
+    const result = runWith(
+      { bucket, web: web(["bucket"]) },
+      value === undefined ? [flag] : [flag, value]
+    );
+
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, message);
+  });
+
+  it("stops as unavailable when custom-types.yaml cannot be read", () => {
+    const result = runWith({ bucket, web: web(["bucket"]) }, awsComplete, {
+      "custom-types.yaml": "types: ["
+    });
+
+    assert.equal(result.status, 2);
+    assert.match(
+      result.stderr,
+      /error checker-unavailable: .*custom-types\.yaml could not be read to find the custom types that grant AWS IAM access: custom-types\.yaml is not valid YAML/u
+    );
+  });
+});
+
+describe("MongoDB credentials secret", () => {
+  const mongoType = "Radius.Data/mongoDatabases@2025-08-01-preview";
+  const secretType = "Radius.Security/secrets@2025-08-01-preview";
+  const securePassword = { type: "securestring" };
+
+  function mongo(name: unknown, dependsOn?: unknown) {
+    const resource = radiusResource(mongoType, {});
+    return {
+      ...resource,
+      properties: { name, ...resource.properties },
+      ...(dependsOn === undefined ? {} : { dependsOn })
+    };
+  }
+
+  function credentials(
+    name: string,
+    value: unknown = "[parameters('mongoDbPassword')]"
+  ) {
+    const resource = radiusResource(secretType, {
+      data: { password: { value } }
+    });
+    return { ...resource, properties: { name, ...resource.properties } };
+  }
+
+  const complete = {
+    resources: {
+      mongoDb: mongo("mongo", ["shopApp", "mongoCredentials"]),
+      mongoCredentials: credentials("mongo-mongodb-credentials")
+    },
+    parameters: { mongoDbPassword: securePassword }
+  };
+
+  async function problems(model: object): Promise<string[]> {
+    const { mongoCredentialsProblems } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/mongodb-credentials.mjs"
+        )
+      ).href
+    );
+    return mongoCredentialsProblems(model);
+  }
+
+  it("accepts a database that depends on its secret from a secure parameter", async () => {
+    assert.deepEqual(await problems(complete), []);
+  });
+
+  it("accepts a name of exactly 43 lowercase characters", async () => {
+    const name = "a".repeat(43);
+    assert.deepEqual(
+      await problems({
+        ...complete,
+        resources: {
+          mongoDb: mongo(name, ["mongoCredentials"]),
+          mongoCredentials: credentials(`${name}-mongodb-credentials`)
+        }
+      }),
+      []
+    );
+  });
+
+  it("ignores a model without MongoDB", async () => {
+    assert.deepEqual(await problems({}), []);
+    assert.deepEqual(
+      await problems({ resources: { other: { type: 42 }, none: null } }),
+      []
+    );
+  });
+
+  it("names the secret that a database without one needs", async () => {
+    const found = await problems({
+      resources: { mongoDb: mongo("orders-db", ["shopApp"]) }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^mongoDb: the MongoDB Recipes read the administrator password from the password key of a Radius\.Security\/secrets resource named "orders-db-mongodb-credentials", and the file that declares mongoDb has none\./u
+    );
+    assert.match(
+      found[0],
+      /data: \{ password: \{ value: mongoDbPassword \} \}, where mongoDbPassword is a @secure\(\) parameter with no default\. Then add it to mongoDb's dependsOn\.$/u
+    );
+  });
+
+  it("requires the dependsOn entry for the secret", async () => {
+    for (const dependsOn of [undefined, ["shopApp"]]) {
+      const found = await problems({
+        ...complete,
+        resources: {
+          ...complete.resources,
+          mongoDb: mongo("mongo", dependsOn)
+        }
+      });
+
+      assert.deepEqual(found, [
+        "mongoDb: add mongoCredentials to dependsOn. Without it, Radius can deploy the database before its credentials secret, and the Recipe fails when it does not find the secret."
+      ]);
+    }
+  });
+
+  it.each([
+    ["a literal", "secret-value", { mongoDbPassword: securePassword }],
+    [
+      "a secure parameter with a default",
+      "[parameters('mongoDbPassword')]",
+      { mongoDbPassword: { ...securePassword, defaultValue: "secret-value" } }
+    ],
+    [
+      "a plain string parameter",
+      "[parameters('mongoDbPassword')]",
+      { mongoDbPassword: { type: "string" } }
+    ],
+    ["an undeclared parameter", "[parameters('mongoDbPassword')]", undefined],
+    ["no value", null, { mongoDbPassword: securePassword }]
+  ])("rejects a password from %s", async (_label, value, parameters) => {
+    const found = await problems({
+      resources: {
+        mongoDb: mongo("mongo", ["mongoCredentials"]),
+        mongoCredentials: credentials("mongo-mongodb-credentials", value)
+      },
+      ...(parameters === undefined ? {} : { parameters })
+    });
+
+    assert.deepEqual(found, [
+      "mongoCredentials.properties.data.password.value: set the MongoDB password from a @secure() parameter with no default, so that each deployment supplies it."
+    ]);
+  });
+
+  it.each([
+    ["an expression", "[parameters('mongoName')]"],
+    ["a missing name", undefined],
+    ["44 characters", "a".repeat(44)],
+    ["an uppercase letter", "Mongo"]
+  ])("rejects a database name with %s", async (_label, name) => {
+    const found = await problems({
+      resources: { mongoDb: mongo(name, ["mongoCredentials"]) }
+    });
+
+    assert.deepEqual(found, [
+      "mongoDb.name: the MongoDB Recipes find the database's credentials secret by its name only when the name is a literal of at most 43 characters with no uppercase letter. Give mongoDb such a name."
+    ]);
+  });
+
+  it("matches each database to the secret with its own name", async () => {
+    const found = await problems({
+      resources: {
+        ordersDb: mongo("orders", ["ordersCredentials"]),
+        ordersCredentials: credentials("orders-mongodb-credentials"),
+        usersDb: mongo("users", ["ordersCredentials"]),
+        usersCredentials: credentials(
+          "[format('{0}-mongodb-credentials', 'users')]"
+        )
+      },
+      parameters: { mongoDbPassword: securePassword }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(found[0], /^usersDb: .* named "users-mongodb-credentials"/u);
+  });
+
+  function mongoModule(resources: object, parameters: object, values: object) {
+    return {
+      type: "Microsoft.Resources/deployments",
+      properties: {
+        parameters: values,
+        template: { resources, parameters }
+      }
+    };
+  }
+
+  it("checks a database in a local module against the module's own resources", async () => {
+    const found = await problems({
+      resources: {
+        data: {
+          type: "Microsoft.Resources/deployments",
+          properties: {
+            template: { resources: { mongoDb: mongo("mongo", ["shopApp"]) } }
+          }
+        },
+        mongoCredentials: credentials("mongo-mongodb-credentials")
+      },
+      parameters: { mongoDbPassword: securePassword }
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^data\.mongoDb: .* named "mongo-mongodb-credentials", and the file that declares mongoDb has none\. Add it there/u
+    );
+  });
+
+  it("resolves a module's names from the values that its caller passes", async () => {
+    const module = (name: unknown) =>
+      mongoModule(
+        {
+          mongoDb: mongo("[parameters('name')]", ["mongoCredentials"]),
+          mongoCredentials: credentials(
+            "[format('{0}-mongodb-credentials', parameters('name'))]"
+          )
+        },
+        { name: { type: "string" }, mongoDbPassword: securePassword },
+        name === undefined ? {} : { name: { value: name } }
+      );
+
+    assert.deepEqual(
+      await problems({ resources: { data: module("mongo") } }),
+      []
+    );
+    const unknownSecretName = mongoModule(
+      {
+        mongoDb: mongo("mongo", ["mongoCredentials"]),
+        mongoCredentials: credentials(
+          "[format('{0}-mongodb-credentials', parameters('prefix'))]"
+        )
+      },
+      { prefix: { type: "string" }, mongoDbPassword: securePassword },
+      {}
+    );
+    const found = await problems({ resources: { data: unknownSecretName } });
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^data\.mongoDb: .*named "mongo-mongodb-credentials"/u
+    );
+
+    const literal = mongoModule(
+      {
+        mongoDb: mongo("[parameters('name')]", ["mongoCredentials"]),
+        mongoCredentials: credentials("orders-mongodb-credentials")
+      },
+      {
+        name: { type: "string", defaultValue: "unused" },
+        mongoDbPassword: securePassword
+      },
+      { name: { value: "[parameters('dbName')]" } }
+    );
+    assert.deepEqual(
+      await problems({
+        resources: { data: literal },
+        parameters: { dbName: { type: "string", defaultValue: "orders" } }
+      }),
+      []
+    );
+
+    for (const name of [undefined, "[reference('shopApp').name]"]) {
+      const unresolved = await problems({ resources: { data: module(name) } });
+      assert.equal(unresolved.length, 1);
+      assert.match(unresolved[0], /^data\.mongoDb\.name: /u);
+    }
+  });
+
+  it("ignores a module without a template", async () => {
+    assert.deepEqual(
+      await problems({
+        resources: {
+          remote: {
+            type: "Microsoft.Resources/deployments",
+            properties: { templateLink: {}, template: null }
+          }
+        }
+      }),
+      []
+    );
+  });
+
+  it("fails the check without the secret, and passes with it", () => {
+    const run = (model: typeof complete) => {
+      const directory = temporaryDirectory();
+      return runChecker(
+        directory,
+        fakeBicep(
+          directory,
+          sarif([]),
+          0,
+          template(model.resources, model.parameters)
+        )
+      );
+    };
+
+    const missing = run({
+      ...complete,
+      resources: { mongoDb: mongo("mongo", ["shopApp"]) }
+    } as typeof complete);
+    assert.equal(missing.status, 1);
+    assert.match(
+      missing.stderr,
+      /app\.bicep: error mongodb-credentials: mongoDb: the MongoDB Recipes read the administrator password/u
+    );
+
+    const passed = run(complete);
+    assert.equal(passed.status, 0, passed.stderr);
+  });
+});
+
+describe("generated parameter values", () => {
+  // As Bicep 0.46.1 compiles the source: @description joins @metadata.
+  const source = `@secure()
+@minLength(64)
+@maxLength(64)
+@description('Encryption key')
+@metadata({
+  format: 'hex'
+})
+param credsKey string
+
+@secure()
+@sys.minLength(44)
+@metadata({ format: 'base64', bytes: 32 })
+param signingKey string
+
+@secure()
+@minLength(32)
+param sessionSecret string
+
+@maxLength(0)
+param label string = 'kept'
+
+@minLength(2)
+param ports array
+
+@secure()
+@maxLength(0)
+param registryPassword string
+`;
+  const parameters = {
+    credsKey: {
+      type: "securestring",
+      metadata: { format: "hex", description: "Encryption key" },
+      minLength: 64,
+      maxLength: 64
+    },
+    signingKey: {
+      type: "securestring",
+      metadata: { format: "base64", bytes: 32 },
+      minLength: 44
+    },
+    sessionSecret: { type: "securestring", minLength: 32 },
+    label: { type: "string", maxLength: 0, defaultValue: "kept" },
+    ports: { type: "array", minLength: 2 },
+    registryPassword: { type: "securestring", maxLength: 0 }
+  };
+  const run = (model: string, compiled: object) => {
+    const directory = temporaryDirectory();
+    return runChecker(
+      directory,
+      fakeBicep(directory, sarif([]), 0, template({}, compiled)),
+      model
+    );
+  };
+
+  it("passes rules deploy can meet and reads the same way", () => {
+    const result = run(source, parameters);
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    [
+      "an odd hex length",
+      { minLength: 33, maxLength: 33, metadata: { format: "hex" } },
+      "@minLength(33)\n@maxLength(33)\n@metadata({ format: 'hex' })",
+      "hex needs a length that is a multiple of 2, and its @minLength(33) and @maxLength(33) allows none"
+    ],
+    [
+      "a format deploy can't generate",
+      { metadata: { format: "uuid" } },
+      "@metadata({ format: 'uuid' })",
+      `its format "uuid" is not one deploy can generate: use 'hex' or 'base64'`
+    ],
+    [
+      "base64 without bytes",
+      { minLength: 44, maxLength: 44, metadata: { format: "base64" } },
+      "@minLength(44)\n@maxLength(44)\n@metadata({ format: 'base64' })",
+      "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
+    ],
+    [
+      "bytes that aren't a number",
+      { metadata: { format: "hex", bytes: "32" } },
+      "@metadata({ format: 'hex', bytes: '32' })",
+      "its bytes metadata must be a whole number of 1 or more"
+    ]
+  ])("fails %s", (_, rules, decorators, problem) => {
+    const result = run(`@secure()\n${decorators}\nparam key string\n`, {
+      key: { type: "securestring", ...rules }
+    });
+    assert.equal(result.status, 1);
+    assert.ok(
+      result.stderr.includes(
+        `error generated-parameter-value: parameter "key": deploy can't generate a value for it, because ${problem}.`
+      ),
+      result.stderr
+    );
+  });
+
+  it("fails rules that deploy reads differently from Bicep", () => {
+    const result = run(
+      `@secure()\n@minLength(32)\nresource x 'y' = {}\nparam key string\n`,
+      { key: { type: "securestring", minLength: 32 } }
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error generated-parameter-value: parameter "key": deploy reads no rules from the model's source, but Bicep compiles @secure\(\), minLength 32\./u
+    );
+  });
+
+  it("fails rules and @secure() on a user-defined type, which deploy doesn't read", () => {
+    const directory = temporaryDirectory();
+    const result = runChecker(
+      directory,
+      fakeBicep(
+        directory,
+        sarif([]),
+        0,
+        JSON.stringify({
+          definitions: { Secret: { type: "securestring", minLength: 32 } },
+          parameters: { key: { $ref: "#/definitions/Secret" } },
+          resources: {}
+        })
+      ),
+      "@secure()\n@minLength(32)\ntype Secret = string\nparam key Secret\n"
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /parameter "key": deploy reads no rules from the model's source, but Bicep compiles @secure\(\), minLength 32\. Declare it with type string/u
+    );
+  });
+
+  it("fails a compiled rule on a parameter deploy can't find", () => {
+    const result = run("", { key: { type: "string", maxLength: 8 } });
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /parameter "key": deploy reads no declaration from the model's source, but Bicep compiles maxLength 8\./u
+    );
+  });
+});
+
 describe("managed Secret connection sources", () => {
   const managedSecretName = "[reference('cache').properties.secrets.name]";
 
@@ -5568,4 +6601,928 @@ describe("security rules", () => {
       });
     }
   );
+});
+
+describe("TLS CA rules of a completed model", () => {
+  const rules = pathToFileURL(
+    path.join(
+      root,
+      "extensions/radius/skills/radius-app-bicep/scripts/tls-ca-rules.mjs"
+    )
+  ).href;
+  const secretType = "Radius.Security/secrets@2025-08-01-preview";
+  const databaseTypes = [
+    ["Radius.Data/mySqlDatabases", "mysql"],
+    ["Radius.Data/postgreSqlDatabases", "postgresql"],
+    ["Radius.Data/sqlServerDatabases", "sqlserver"],
+    ["Radius.Data/mongoDatabases", "mongodb"]
+  ];
+  const canonical = (symbol: string, engine = "postgresql") =>
+    `[format('{0}-${engine}-rds-ca', if(and(lessOrEquals(length(reference('${symbol}').name), 43), equals(reference('${symbol}').name, toLower(reference('${symbol}').name))), reference('${symbol}').name, format('{0}-{1}', toLower(take(reference('${symbol}').name, 29)), uniqueString(reference('${symbol}').name))))]`;
+
+  function runComplete(compiled: string, args: string[]) {
+    const directory = temporaryDirectory();
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, ...fakeBicep(directory, sarif([]), 0, compiled) }
+    });
+  }
+  // The rules in process, the way the checker reports them.
+  async function checkRules(compiled: string, args: string[]) {
+    const { tlsCaProblems } = (await import(rules)) as {
+      tlsCaProblems: (template: unknown, provider: string) => string[];
+    };
+    const problems = tlsCaProblems(JSON.parse(compiled), args[1]);
+    return {
+      status: problems.length > 0 ? 1 : 0,
+      stderr: problems.map((problem) => `error ${problem}`).join("\n")
+    };
+  }
+  const aws = ["--provider", "aws", "--stage", "complete"];
+  const azure = ["--provider", "azure", "--stage", "complete"];
+
+  function database(type: string, name: string) {
+    return {
+      type: `${type}@2025-08-01-preview`,
+      properties: { name, properties: { codeReference: "src/db.ts#L1" } }
+    };
+  }
+
+  function web(volumes: object | undefined, mounts: string[], extra = {}) {
+    return {
+      type: containersType,
+      properties: {
+        name: "web",
+        properties: {
+          codeReference: "src/web.ts#L1",
+          containers: {
+            web: {
+              image: "example/web:latest",
+              volumeMounts: mounts.map((volumeName) => ({
+                volumeName,
+                mountPath: `/etc/ssl/rds/${volumeName}`
+              })),
+              ...extra
+            }
+          },
+          ...(volumes === undefined ? {} : { volumes })
+        }
+      },
+      dependsOn: ["db"]
+    };
+  }
+
+  describe("a real compiled model", () => {
+    it("passes on AWS with each database's CA Secret mounted", () => {
+      const result = runComplete(bicepFixture("rds-ca-mount"), aws);
+      assert.equal(result.status, 0, result.stderr);
+    });
+
+    it("fails the same model on Azure, where no Recipe creates the Secret", () => {
+      const result = runComplete(bicepFixture("rds-ca-mount"), azure);
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        /error rds-ca-mount: web\.properties\.volumes\.postgresDbCa: the Azure Recipes create no Amazon RDS CA Secret/u
+      );
+      assert.match(result.stderr, /web\.properties\.volumes\.mongoDbCa/u);
+    });
+
+    it("fails an invented CA parameter and the missing mount on AWS", () => {
+      const result = runComplete(bicepFixture("ca-parameter"), aws);
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        /error rds-ca-mount: admin: admin connects to the AWS MongoDB database mongoDb, .* in the Kubernetes Secret mongo-mongodb-rds-ca\. Add `volumes: \{ mongoDbCa: \{ secretName: '\$\{length\(mongoDb\.name\) <= 43/u
+      );
+      assert.match(
+        result.stderr,
+        /error ca-parameter: parameters\.documentDbCaBundle: the @secure\(\) parameter "documentDbCaBundle" feeds the CA of a managed database client \(admin\.containers\.admin\.env\.MONGODB_TLS_CA_FILE\)\. Deploy fills a @secure\(\) parameter that has no default with random characters/u
+      );
+    });
+
+    it("fails only the CA parameter on Azure", () => {
+      const result = runComplete(bicepFixture("ca-parameter"), azure);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /error ca-parameter: /u);
+      assert.doesNotMatch(result.stderr, /rds-ca-mount/u);
+    });
+
+    it("checks neither rule before the complete stage", () => {
+      for (const args of [
+        ["--provider", "aws"],
+        ["--provider", "aws", "--stage", "plan"]
+      ]) {
+        const result = runComplete(bicepFixture("ca-parameter"), args);
+        assert.equal(result.status, 0, result.stderr);
+      }
+    });
+  });
+
+  it.each(databaseTypes)(
+    "fails a connection to %s without the mount",
+    async (type, engine) => {
+      const result = await checkRules(
+        template({ db: database(type, "orders"), web: web(undefined, []) }),
+        aws
+      );
+      assert.equal(result.status, 1);
+      assert.match(
+        result.stderr,
+        new RegExp(
+          `error rds-ca-mount: web: web connects to the AWS .* database db, .* Kubernetes Secret orders-${engine}-rds-ca\\. .*-${engine}-rds-ca' \\} \\}\``,
+          "u"
+        )
+      );
+    }
+  );
+
+  it("needs one Secret for each type when two databases share a name", async () => {
+    const model = (volumes: object) =>
+      template({
+        db: database("Radius.Data/mySqlDatabases", "orders"),
+        pg: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: {
+          ...web(volumes, Object.keys(volumes)),
+          dependsOn: ["db", "pg"]
+        }
+      });
+    assert.equal(
+      (
+        await checkRules(
+          model({
+            dbCa: { secretName: canonical("db", "mysql") },
+            pgCa: { secretName: canonical("pg") }
+          }),
+          aws
+        )
+      ).status,
+      0
+    );
+    const result = await checkRules(
+      model({ dbCa: { secretName: "orders-mysql-rds-ca" } }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /web connects to the AWS PostgreSQL database pg, .* Kubernetes Secret orders-postgresql-rds-ca\./u
+    );
+    assert.doesNotMatch(result.stderr, /database db,/u);
+    // Two volumes of one type's Secret don't cover the other type.
+    const twice = await checkRules(
+      model({
+        dbCa: { secretName: canonical("db", "mysql") },
+        pgCa: { secretName: canonical("pg", "mysql") }
+      }),
+      aws
+    );
+    assert.equal(twice.status, 1);
+    assert.match(twice.stderr, /database pg,/u);
+    assert.doesNotMatch(twice.stderr, /database db,/u);
+  });
+
+  it.each([
+    ["the rule's expression", "Orders", canonical("db")],
+    ["a literal of the rule's result", "orders", "orders-postgresql-rds-ca"],
+    [
+      "a literal of the rule's hashed result",
+      "Orders",
+      "orders-dfj3e4nbaslju-postgresql-rds-ca"
+    ],
+    [
+      "a shorter expression that gives the same name",
+      "orders",
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
+    ],
+    [
+      "the expression for a name from a parameter default",
+      "[format('{0}-db', parameters('prefix'))]",
+      canonical("db")
+    ]
+  ])("accepts %s", async (_, name, secretName) => {
+    const result = await checkRules(
+      template(
+        {
+          db: database("Radius.Data/postgreSqlDatabases", name),
+          web: web({ dbCa: { secretName } }, ["DBCA"])
+        },
+        { prefix: { type: "string", defaultValue: "Orders" } }
+      ),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    [
+      "a shorter expression for a name the rule hashes",
+      "Orders",
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
+    ],
+    ["a literal for another name", "orders", "users-postgresql-rds-ca"],
+    [
+      "an expression that reads a parameter without a default",
+      "orders",
+      "[parameters('caSecret')]"
+    ],
+    [
+      "a shorter expression when a parameter in the name has no default",
+      "[format('{0}-db', parameters('caSecret'))]",
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
+    ],
+    [
+      "a name built from another parameter without a default",
+      "[format('{0}-db', parameters('caSecret'))]",
+      "[format('{0}-db-postgresql-rds-ca', parameters('caSecret'))]"
+    ],
+    [
+      "a shorter expression when the name is unknown",
+      "[parameters('caSecret')]",
+      "[format('{0}-postgresql-rds-ca', reference('db').name)]"
+    ]
+  ])("fails %s", async (_, name, secretName) => {
+    const result = await checkRules(
+      template(
+        {
+          db: database("Radius.Data/postgreSqlDatabases", name),
+          web: web({ dbCa: { secretName } }, ["dbCa"])
+        },
+        { caSecret: { type: "string" } }
+      ),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error rds-ca-mount: web: web connects to/u);
+  });
+
+  it.each([
+    "[format(1)]",
+    "[if('yes', 'orders-postgresql-rds-ca', 'x')]",
+    "[if(and('yes'), 'orders-postgresql-rds-ca', 'x')]",
+    "[if(equals(parameters('caSecret'), 'x'), 'orders-postgresql-rds-ca', 'x')]",
+    "[if(lessOrEquals('a', 1), 'orders-postgresql-rds-ca', 'x')]",
+    "[format('{0}-postgresql-rds-ca', toLower(length(1)))]",
+    "[format('{0}-postgresql-rds-ca', take(1, 2))]",
+    "[format('{0}-postgresql-rds-ca', take('orders', 'x'))]",
+    "[uniqueString()]",
+    "[concat('orders', '-postgresql-rds-ca')]",
+    "[format('orders-postgresql-rds-ca]",
+    "[format('orders' + '-postgresql-rds-ca')]",
+    "[-]",
+    "[]",
+    "[,]",
+    "[orders]",
+    "[format('orders-postgresql-rds-ca'",
+    "[format('orders-postgresql-rds-ca').name]",
+    "[format('{0}-postgresql-rds-ca', reference('db').()]",
+    "[format('{0}-postgresql-rds-ca', reference('db').id)]",
+    "[format('orders-postgresql-rds-ca') 'x']",
+    "[format('{0}-postgresql-rds-ca', reference(1).name)]",
+    "[format('{0}-postgresql-rds-ca', reference('missing').name)]",
+    "[variables('missing')]",
+    "[parameters('loop')]",
+    "[[orders-postgresql-rds-ca]",
+    42
+  ])("fails a CA volume name it can't match: %s", async (secretName) => {
+    const result = await checkRules(
+      template(
+        {
+          db: database("Radius.Data/postgreSqlDatabases", "orders"),
+          web: web({ dbCa: { secretName } }, ["dbCa"])
+        },
+        {
+          caSecret: { type: "string" },
+          loop: { type: "string", defaultValue: "[parameters('loopBack')]" },
+          loopBack: { type: "string", defaultValue: "[parameters('loop')]" }
+        }
+      ),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error rds-ca-mount: web: web connects to/u);
+  });
+
+  it("matches a name from a variable and an escaped literal", async () => {
+    const result = await checkRules(
+      template(
+        {
+          db: database(
+            "Radius.Data/postgreSqlDatabases",
+            "[variables('dbName')]"
+          ),
+          web: web({ dbCa: { secretName: "[variables('caName')]" } }, ["dbCa"])
+        },
+        {},
+        {
+          dbName: "[[orders",
+          caName:
+            "[format('{0}-postgresql-rds-ca', toLower(take(reference('db').name, 99)))]"
+        }
+      ),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("checks a database in a resource loop against every name", async () => {
+    const looped = (secretName: string) =>
+      template({
+        db: {
+          ...database(
+            "Radius.Data/mySqlDatabases",
+            "[format('db-{0}', copyIndex())]"
+          ),
+          copy: { name: "db", count: 2 }
+        },
+        web: {
+          ...web({ dbCa: { secretName } }, ["dbCa"]),
+          dependsOn: ["[format('db[{0}]', 0)]"]
+        }
+      });
+    assert.equal(
+      (await checkRules(looped(canonical("db[0]", "mysql")), aws)).status,
+      0
+    );
+    const result = await checkRules(looped("db-0-postgresql-rds-ca"), aws);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /in the Kubernetes Secret\. Add/u);
+  });
+
+  it("reports the same problems in process as the checker", async () => {
+    for (const fixture of ["rds-ca-mount", "ca-parameter"]) {
+      for (const args of [aws, azure]) {
+        const spawned = runComplete(bicepFixture(fixture), args);
+        const direct = await checkRules(bicepFixture(fixture), args);
+        assert.equal(direct.status, spawned.status, `${fixture} ${args[1]}`);
+        for (const line of direct.stderr.split("\n").filter(Boolean))
+          assert.ok(spawned.stderr.includes(line), line);
+      }
+    }
+  });
+
+  it("reads a quote inside a string literal", async () => {
+    const model = (secretName: string) =>
+      template({
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: web({ dbCa: { secretName } }, ["dbCa"])
+      });
+    assert.equal(
+      (
+        await checkRules(
+          model("[format('{0}''-postgresql-rds-ca', 'orders')]"),
+          aws
+        )
+      ).status,
+      1
+    );
+    assert.equal(
+      (
+        await checkRules(
+          model("[format('{0}-postgresql-rds-ca', 'orders')]"),
+          aws
+        )
+      ).status,
+      0
+    );
+  });
+
+  it("skips shapes that are not a Radius model without failing", async () => {
+    const result = await checkRules(
+      template({
+        untyped: { properties: {} },
+        primitive: 5,
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        bare: { type: containersType, dependsOn: ["db"] },
+        odd: {
+          type: containersType,
+          properties: {
+            name: "odd",
+            properties: {
+              containers: {
+                a: { volumeMounts: "dbCa", env: "x" },
+                b: { volumeMounts: [{ mountPath: 1 }, null] }
+              },
+              volumes: {
+                dbCa: null,
+                primitiveCa: {
+                  secretName:
+                    "[format('{0}-postgresql-rds-ca', reference('primitive').name)]"
+                }
+              }
+            }
+          },
+          dependsOn: ["db"]
+        },
+        secrets: { type: secretType, properties: { properties: {} } }
+      }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /rds-ca-mount: bare: bare connects/u);
+    assert.match(result.stderr, /rds-ca-mount: odd: odd connects/u);
+    assert.deepEqual(await checkRules(JSON.stringify({}), aws), {
+      status: 0,
+      stderr: ""
+    });
+  });
+
+  it("checks Azure volumes and CA parameters in a local module", async () => {
+    const module = localModuleResources(
+      {
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: web(
+          {
+            data: { emptyDir: {} },
+            dbCa: {
+              secretName: "[format('{0}-postgresql-rds-ca', parameters('db'))]"
+            }
+          },
+          ["dbCa"],
+          { env: { PGSSLROOTCERT: { value: "[parameters('rootCaPem')]" } } }
+        )
+      },
+      { db: { type: "string" }, rootCaPem: { type: "securestring" } }
+    );
+    const result = await checkRules(template({ data: module }), azure);
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error rds-ca-mount: data\.web\.properties\.volumes\.dbCa: the Azure Recipes/u
+    );
+    assert.doesNotMatch(result.stderr, /volumes\.data:/u);
+    assert.match(
+      result.stderr,
+      /error ca-parameter: data\.parameters\.rootCaPem: /u
+    );
+  });
+
+  it("ignores a CA path outside every mount", async () => {
+    const result = await checkRules(
+      template(
+        {
+          appSecrets: {
+            type: secretType,
+            properties: {
+              name: "app-secrets",
+              properties: {
+                data: { blob: { value: "[parameters('blob')]" } }
+              }
+            }
+          },
+          web: {
+            type: containersType,
+            properties: {
+              name: "web",
+              properties: {
+                containers: {
+                  web: {
+                    env: { SSL_CERT_FILE: { value: "/etc/other/blob" } },
+                    volumeMounts: [
+                      { volumeName: "secrets", mountPath: "/run/secrets" }
+                    ]
+                  }
+                },
+                volumes: { secrets: { secretName: "app-secrets" } }
+              }
+            }
+          }
+        },
+        { blob: { type: "securestring" } }
+      ),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("fails a CA volume that no container mounts", async () => {
+    const result = await checkRules(
+      template({
+        db: database("Radius.Data/mySqlDatabases", "orders"),
+        web: web({ dbCa: { secretName: "orders-mysql-rds-ca" } }, [])
+      }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error rds-ca-mount: web: the volume dbCa holds the Amazon RDS CA of db, and no container mounts it\./u
+    );
+  });
+
+  it("needs no mount for a service whose certificates default trust stores have", async () => {
+    const result = await checkRules(
+      template({
+        db: database("Radius.Data/redisCaches", "cache"),
+        web: web(undefined, [])
+      }),
+      aws
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("checks a local module with its own path", async () => {
+    const result = await checkRules(
+      template({
+        data: localModuleResources({
+          db: database("Radius.Data/mongoDatabases", "orders"),
+          web: web(undefined, [])
+        })
+      }),
+      aws
+    );
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /error rds-ca-mount: data\.web: web connects/u);
+  });
+
+  describe("Recipes that the target Environment supplies", () => {
+    it("enforces every rule by default and skips them with --recipes supplied", async () => {
+      const { tlsCaProblems } = (await import(rules)) as {
+        tlsCaProblems: (
+          template: unknown,
+          provider: string,
+          parentPath?: string,
+          recipes?: string
+        ) => string[];
+      };
+      const noMount = JSON.parse(
+        template({
+          db: database("Radius.Data/postgreSqlDatabases", "orders"),
+          web: web(undefined, [])
+        })
+      );
+      const invented = JSON.parse(bicepFixture("ca-parameter"));
+      const leftover = JSON.parse(bicepFixture("rds-ca-mount"));
+      assert.match(tlsCaProblems(noMount, "aws").join("\n"), /rds-ca-mount/u);
+      assert.match(tlsCaProblems(invented, "aws").join("\n"), /ca-parameter/u);
+      assert.match(
+        tlsCaProblems(leftover, "azure").join("\n"),
+        /rds-ca-mount/u
+      );
+      for (const [model, provider] of [
+        [noMount, "aws"],
+        [invented, "aws"],
+        [leftover, "azure"]
+      ] as const) {
+        assert.deepEqual(tlsCaProblems(model, provider, "", "supplied"), []);
+        assert.notDeepEqual(tlsCaProblems(model, provider, "", "managed"), []);
+      }
+    });
+
+    it("prints the mode, and still fails a managed-pack model with no mount", () => {
+      const model = template({
+        db: database("Radius.Data/postgreSqlDatabases", "orders"),
+        web: web(undefined, [])
+      });
+      const managed = runComplete(model, aws);
+      assert.equal(managed.status, 1);
+      assert.match(
+        managed.stderr,
+        /TLS CA checks: the provider's managed Recipes\./u
+      );
+      assert.match(managed.stderr, /error rds-ca-mount: web: web connects/u);
+      const explicit = runComplete(model, [...aws, "--recipes", "managed"]);
+      assert.equal(explicit.status, 1);
+      const supplied = runComplete(model, [...aws, "--recipes", "supplied"]);
+      assert.equal(supplied.status, 0, supplied.stderr);
+      assert.match(
+        supplied.stderr,
+        /TLS CA checks skipped: --recipes supplied, so the target Environment's own Recipes give each database's CA\./u
+      );
+      const unknown = runComplete(model, [...aws, "--recipes", "custom"]);
+      assert.equal(unknown.status, 2);
+      assert.match(unknown.stderr, /--recipes must be managed, supplied\./u);
+    });
+  });
+
+  it.each([
+    ["AWS", aws],
+    ["Azure", azure]
+  ])(
+    "accepts a supplied company CA for an outside service on %s",
+    async (_, args) => {
+      const result = await checkRules(
+        template(
+          {
+            companyCa: {
+              type: secretType,
+              properties: {
+                name: "company-ca",
+                properties: {
+                  codeReference: "src/http.ts#L1",
+                  data: { "ca.pem": { value: "[parameters('companyCa')]" } }
+                }
+              }
+            },
+            web: {
+              type: containersType,
+              properties: {
+                name: "web",
+                properties: {
+                  codeReference: "src/web.ts#L1",
+                  containers: {
+                    web: {
+                      image: "example/web:latest",
+                      env: {
+                        NODE_EXTRA_CA_CERTS: { value: "/etc/company-ca/ca.pem" }
+                      },
+                      volumeMounts: [
+                        {
+                          volumeName: "companyCa",
+                          mountPath: "/etc/company-ca"
+                        }
+                      ]
+                    }
+                  },
+                  volumes: {
+                    companyCa: { secretName: "[reference('companyCa').name]" }
+                  }
+                }
+              }
+            }
+          },
+          { companyCa: { type: "securestring" } }
+        ),
+        args
+      );
+      assert.deepEqual(result, { status: 0, stderr: "" });
+    }
+  );
+
+  describe("a @secure() parameter that feeds a CA certificate", () => {
+    const secure = { type: "securestring" };
+    function secret(data: object) {
+      return {
+        type: secretType,
+        properties: {
+          name: "app-secrets",
+          properties: { codeReference: "src/secrets.ts#L1", data }
+        }
+      };
+    }
+    function app(
+      env: object,
+      data: object,
+      mounts: object[] = [],
+      withDatabase = true
+    ) {
+      return template(
+        {
+          appSecrets: secret(data),
+          ...(withDatabase ?
+            { db: database("Radius.Data/postgreSqlDatabases", "orders") }
+          : {}),
+          web: {
+            ...(withDatabase ? { dependsOn: ["db"] } : {}),
+            type: containersType,
+            properties: {
+              name: "web",
+              properties: {
+                codeReference: "src/web.ts#L1",
+                containers: {
+                  web: {
+                    image: "example/web:latest",
+                    env,
+                    volumeMounts: mounts
+                  }
+                },
+                volumes: {
+                  secrets: { secretName: "[reference('appSecrets').name]" }
+                }
+              }
+            }
+          }
+        },
+        {
+          blob: secure,
+          sessionSecret: secure,
+          tlsCertificate: secure,
+          trustStorePassword: secure
+        }
+      );
+    }
+
+    it.each([
+      [
+        "a mounted secret key that names a CA",
+        {},
+        { caBundle: { value: "[parameters('blob')]" } },
+        "web.containers.web.volumeMounts /run/secrets/app/, key caBundle"
+      ],
+      [
+        "a CA setting directly",
+        { NODE_EXTRA_CA_CERTS: { value: "[parameters('blob')]" } },
+        {},
+        "web.containers.web.env.NODE_EXTRA_CA_CERTS"
+      ],
+      [
+        "a CA setting through secretKeyRef",
+        {
+          SSL_CERT_FILE: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: "[reference('appSecrets').name]",
+                key: "blob"
+              }
+            }
+          }
+        },
+        { blob: { value: "[parameters('blob')]" } },
+        "web.containers.web.env.SSL_CERT_FILE"
+      ],
+      [
+        "a CA secret key that another setting reads",
+        {
+          PGOPTIONS_FILE: {
+            valueFrom: {
+              secretKeyRef: {
+                secretName: "[reference('appSecrets').name]",
+                key: "rdsCaPem"
+              }
+            }
+          }
+        },
+        { rdsCaPem: { value: "[parameters('blob')]" } },
+        "web.containers.web.env.PGOPTIONS_FILE"
+      ],
+      [
+        "a CA setting through a mounted file",
+        { tlsCAFile: { value: "/run/secrets/app/blob" } },
+        { blob: { value: "[parameters('blob')]" } },
+        "web.containers.web.env.tlsCAFile"
+      ]
+    ])("fails %s", async (_, env, data, target) => {
+      for (const args of [aws, azure]) {
+        const result = await checkRules(
+          app(env, data, [
+            { volumeName: "secrets", mountPath: "/run/secrets/app/" }
+          ]),
+          args
+        );
+        assert.equal(result.status, 1);
+        assert.match(
+          result.stderr,
+          new RegExp(
+            `error ca-parameter: parameters\\.blob: the @secure\\(\\) parameter "blob" feeds the CA of a managed database client \\([^)]*${escapeRegExp(target)}`,
+            "u"
+          )
+        );
+        // The same wiring for a client of no managed database is the app's
+        // own CA input, such as one the user supplies for an outside service.
+        assert.deepEqual(
+          await checkRules(
+            app(
+              env,
+              data,
+              [{ volumeName: "secrets", mountPath: "/run/secrets/app/" }],
+              false
+            ),
+            args
+          ),
+          { status: 0, stderr: "" }
+        );
+      }
+    });
+
+    it("accepts the app's own secrets, its own certificate, and a trust store password", async () => {
+      const result = await checkRules(
+        app(
+          {
+            SESSION_SECRET: { value: "[parameters('sessionSecret')]" },
+            JAVAX_NET_SSL_TRUSTSTORE_PASSWORD: {
+              value: "[parameters('trustStorePassword')]"
+            },
+            KAFKA_SSL_TRUSTSTORE_PASSWORD: {
+              valueFrom: {
+                secretKeyRef: {
+                  secretName: "[reference('appSecrets').name]",
+                  key: "trustStorePassword"
+                }
+              }
+            },
+            TLS_CERT_FILE: { value: "/run/secrets/app/tlsCertificate" }
+          },
+          {
+            sessionSecret: { value: "[parameters('sessionSecret')]" },
+            tlsCertificate: { value: "[parameters('tlsCertificate')]" },
+            trustStorePassword: { value: "[parameters('trustStorePassword')]" }
+          },
+          [{ volumeName: "secrets", mountPath: "/run/secrets/app" }]
+        ),
+        azure
+      );
+      // A database client's own secrets and trust store password are not
+      // its CA.
+      assert.equal(result.status, 0, result.stderr);
+    });
+  });
+
+  it.each([
+    ["documentDbCaBundle", true],
+    ["ME_CONFIG_MONGODB_TLS_CA_FILE", true],
+    ["tlsCAFile", true],
+    ["PGSSLROOTCERT", true],
+    ["sslrootcert", true],
+    ["NODE_EXTRA_CA_CERTS", true],
+    ["SSL_CERT_FILE", true],
+    ["javaxNetSslTrustStore", true],
+    ["REQUESTS_CA_BUNDLE", true],
+    ["CACHE_TTL", false],
+    ["recordsCachePassword", false],
+    ["cardsCatalogApiKey", false],
+    ["REWARDS_CACHE_TOKEN", false],
+    ["replicaPath", false],
+    ["rdsCaBundle", true],
+    ["truststorePassword", false],
+    ["trustStorePassword", false],
+    ["KAFKA_SSL_TRUSTSTORE_PASSWORD", false],
+    ["javaxNetSslTrustStorePassword", false],
+    ["caKeyPassphrase", false],
+    ["TLS_CA_KEY", true],
+    ["CA_PWD", false],
+    ["trustStorePass", false],
+    ["caToken", true],
+    ["caSecret", true],
+    ["caPasswd", false],
+    ["truststorePasswordFile", false],
+    ["keystorePassword", false],
+    ["caPemPassphrase", false],
+    ["trustStore", true],
+    ["rdsCaSecret", true],
+    ["caCertSecret", true],
+    ["documentDbCaSecret", true],
+    ["tlsCaKey", true],
+    ["caBundleSecret", true],
+    ["CA_FILE", true],
+    ["TLS_CERT_FILE", false],
+    ["DB_CERTIFICATE_KEY", false],
+    ["LOCALE", false]
+  ])("treats %s as a CA setting: %s", async (name, expected) => {
+    const { namesCaCertificate } = await import(rules);
+    assert.equal(namesCaCertificate(name), expected);
+  });
+
+  describe("the Recipes' Secret name rule", () => {
+    const evaluated = JSON.parse(
+      bicepFixture("rds-ca-secret-names", "evaluated.json")
+    ) as {
+      contribFunction: string;
+      wiringExpression: string;
+      names: {
+        name: string;
+        engine: string;
+        contrib: string;
+        wiring: string;
+      }[];
+    };
+
+    it("gives the name that Bicep gives for the Recipes' function and wiring.md", async () => {
+      const { rdsCaSecretName } = await import(rules);
+      for (const { name, engine, contrib, wiring } of evaluated.names) {
+        assert.equal(rdsCaSecretName(name, engine), contrib, name);
+        assert.equal(wiring, contrib, name);
+      }
+      assert.deepEqual(
+        new Set(evaluated.names.map(({ engine }) => engine)),
+        new Set(databaseTypes.map(([, engine]) => engine))
+      );
+    });
+
+    it("is the same expression in the Recipes, wiring.md, and the check", async () => {
+      const { rdsCaSecretExpression } = await import(rules);
+      assert.equal(
+        rdsCaSecretExpression("db", "<engine>"),
+        evaluated.wiringExpression
+      );
+      assert.equal(
+        evaluated.contribFunction.replace(
+          /^func rdsCaSecretName\(resourceName string, engine \('mysql' \| 'postgresql' \| 'sqlserver' \| 'mongodb'\)\) string => /u,
+          ""
+        ),
+        evaluated.wiringExpression
+          .replaceAll("db.name", "resourceName")
+          .replace("<engine>", "${engine}")
+      );
+      const wiringDoc = fs.readFileSync(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-complete/references/wiring.md"
+        ),
+        "utf8"
+      );
+      assert.ok(
+        wiringDoc.includes(rdsCaSecretExpression("postgresDb", "postgresql")),
+        "wiring.md shows the rule's expression"
+      );
+      // mysql2 checks the host name only with verifyIdentity.
+      assert.ok(
+        wiringDoc.includes(
+          "`ssl: { ca: <file contents>, verifyIdentity: true }`"
+        ),
+        "wiring.md has mysql2 verify the host name"
+      );
+    });
+  });
 });

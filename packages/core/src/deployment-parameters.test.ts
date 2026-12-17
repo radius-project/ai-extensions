@@ -7,6 +7,8 @@ import {
   partitionParams,
   buildDeployRadCommand,
   buildAppGraphRadCommand,
+  planGeneratedValue,
+  secureParamProblems,
   type BicepParam
 } from "./deployment-parameters.js";
 
@@ -179,6 +181,352 @@ param decorated int`;
   });
 });
 
+describe("parseBicepParams value rules", () => {
+  const rules = (source: string) =>
+    parseBicepParams(source).map(
+      ({ name, secure, minLength, maxLength, format, bytes }) => ({
+        name,
+        secure,
+        minLength,
+        maxLength,
+        format,
+        bytes
+      })
+    );
+
+  it("reads length rules and a format written on one line or several", () => {
+    expect(
+      rules(`@secure()
+@minLength(64)
+@maxLength( 64 )
+@description('Encryption key')
+@metadata({
+  // The app decodes it.
+  format: 'hex'
+  owner: 'team'
+})
+param credsKey string
+
+@sys.secure()
+@sys.minLength(44)
+@sys.metadata({ 'format': 'base64', bytes: 32 })
+param signingKey string`)
+    ).toEqual([
+      {
+        name: "credsKey",
+        secure: true,
+        minLength: 64,
+        maxLength: 64,
+        format: "hex",
+        bytes: undefined
+      },
+      {
+        name: "signingKey",
+        secure: true,
+        minLength: 44,
+        maxLength: undefined,
+        format: "base64",
+        bytes: 32
+      }
+    ]);
+  });
+
+  it("keeps a multi-line decorator from dropping @secure()", () => {
+    expect(
+      rules(`@secure()
+@description('''
+A secret (with parentheses).
+''')
+@allowed([
+  'a'
+])
+param secret string`)
+    ).toEqual([
+      {
+        name: "secret",
+        secure: true,
+        minLength: undefined,
+        maxLength: undefined,
+        format: undefined,
+        bytes: undefined
+      }
+    ]);
+  });
+
+  it("reads a multi-line description and strings with escapes or parentheses", () => {
+    expect(
+      parseBicepParams(`@secure()
+@description(\'\'\'
+Key (hex).
+\'\'\')
+@metadata({ note: 'it\\'s (open', /* hex */ format: \'\'\'hex\'\'\' })
+@ unknown()
+param key string`)[0]
+    ).toMatchObject({
+      secure: true,
+      description: "\nKey (hex).\n",
+      format: "hex"
+    });
+  });
+
+  it("keeps @secure() across a block comment or decorator-like text in a description", () => {
+    expect(
+      parseBicepParams(`@secure()
+@description(
+  /* 1) Encryption key */
+  'Key'
+)
+param first string
+@secure()
+@description('''
+@see the docs
+param x is not a declaration
+''')
+@metadata({ /* the app's encoding */ format: 'hex' })
+param second string`)
+    ).toEqual([
+      expect.objectContaining({
+        name: "first",
+        secure: true,
+        description: "Key"
+      }),
+      expect.objectContaining({
+        name: "second",
+        secure: true,
+        format: "hex"
+      })
+    ]);
+  });
+
+  it("leaves the description empty when it isn't a string literal", () => {
+    expect(
+      parseBicepParams("@description(text)\nparam key string")[0].description
+    ).toBe("");
+  });
+
+  it("reads length rules with a trailing comment", () => {
+    expect(
+      rules(`@secure()
+@minLength(32) // the app's minimum
+@maxLength(128) /* ARM limit */
+param key string`)[0]
+    ).toMatchObject({ minLength: 32, maxLength: 128 });
+  });
+
+  it("ends a malformed string at its line", () => {
+    expect(
+      rules(`@secure()
+@metadata({ note: 'unterminated
+  format: 'hex'
+})
+param key string`)[0]
+    ).toMatchObject({ secure: true, format: "hex" });
+  });
+
+  it("ignores keys of a nested metadata object", () => {
+    expect(
+      rules(`@metadata({ docs: { format: 'markdown', bytes: 2 }, list: [{ format: 'x' }], note: 'format: hex' })
+param value string`)[0]
+    ).toMatchObject({ format: undefined, bytes: undefined });
+  });
+
+  it.each([
+    ["@minLength(n)", { minLength: NaN }],
+    ["@maxLength(-1)", { maxLength: NaN }],
+    ["@metadata({ format: 42 })", { format: "42" }],
+    ["@metadata({ format: 'h${x}' })", { format: "'h${x}'" }],
+    ["@metadata({ bytes: '32' })", { bytes: NaN }],
+    ["@metadata('not an object')", { format: undefined, bytes: undefined }]
+  ])("keeps a rule it can't read from %s", (decorator, expected) => {
+    expect(rules(`${decorator}\nparam value string`)[0]).toMatchObject(
+      expected
+    );
+  });
+
+  it.each([
+    "@metadata({ format: 'hex' /* open",
+    "@metadata({ format: '''hex })"
+  ])(
+    "reads no declaration inside the unclosed comment or string of %s",
+    (decorator) => {
+      expect(
+        parseBicepParams(`@secure()\n${decorator}\nparam key string`)
+      ).toEqual([]);
+    }
+  );
+
+  it("never lets an unclosed decorator swallow the next decorator", () => {
+    expect(
+      rules(`@description('unclosed'
+@secure()
+param key string`)[0]
+    ).toMatchObject({ name: "key", secure: true });
+  });
+
+  it("never lets an unclosed decorator swallow the next declaration", () => {
+    expect(
+      rules(`@secure()
+@metadata({
+param first string
+param second string`)
+    ).toEqual([
+      expect.objectContaining({ name: "first", secure: true }),
+      expect.objectContaining({ name: "second", secure: false })
+    ]);
+  });
+});
+
+describe("planGeneratedValue", () => {
+  const plan = (
+    rules: Omit<Parameters<typeof planGeneratedValue>[0], "type">
+  ) => planGeneratedValue({ type: "string", ...rules });
+
+  it.each([
+    ["no rules, the value deploy always generated", {}, "text", 24, 18],
+    ["a minimum only", { minLength: 32 }, "text", 32, 24],
+    ["a maximum only", { maxLength: 16 }, "text", 16, 12],
+    ["an exact length", { minLength: 30, maxLength: 30 }, "text", 30, 23],
+    ["a minimum of zero", { minLength: 0 }, "text", 24, 18],
+    ["hex", { format: "hex" }, "hex", 64, 32],
+    [
+      "an exact hex length",
+      { minLength: 32, maxLength: 32, format: "hex" },
+      "hex",
+      32,
+      16
+    ],
+    [
+      "hex under an odd maximum",
+      { maxLength: 33, format: "hex" },
+      "hex",
+      32,
+      16
+    ],
+    [
+      "hex over an odd minimum",
+      { minLength: 65, format: "hex" },
+      "hex",
+      66,
+      33
+    ],
+    ["hex bytes", { format: "hex", bytes: 16 }, "hex", 32, 16],
+    ["base64 bytes", { format: "base64", bytes: 33 }, "base64", 44, 33],
+    [
+      "base64 bytes with padding",
+      { minLength: 44, maxLength: 44, format: "base64", bytes: 32 },
+      "base64",
+      44,
+      32
+    ]
+  ] as const)("plans %s", (_, rules, encoding, length, bytes) => {
+    expect(plan(rules)).toEqual({ plan: { encoding, length, bytes } });
+  });
+
+  it.each([
+    [{ minLength: NaN }, "deploy can't read its @minLength"],
+    [{ maxLength: 1.5 }, "deploy can't read its @maxLength"],
+    [
+      { maxLength: 0 },
+      "its @maxLength(0) allows only an empty value, which deploy can't store"
+    ],
+    [
+      { minLength: 40, maxLength: 32 },
+      "its @minLength(40) is greater than its @maxLength(32)"
+    ],
+    [
+      { format: "uuid" },
+      "its format \"uuid\" is not one deploy can generate: use 'hex' or 'base64'"
+    ],
+    [{ bytes: 32 }, "its bytes metadata needs a format: 'hex' or 'base64'"],
+    [
+      { format: "hex", bytes: 0 },
+      "its bytes metadata must be a whole number of 1 or more"
+    ],
+    [
+      { format: "hex", bytes: NaN },
+      "its bytes metadata must be a whole number of 1 or more"
+    ],
+    [
+      { minLength: 64, maxLength: 64, format: "hex", bytes: 16 },
+      "16 bytes in hex are 32 characters, which its @minLength(64) and @maxLength(64) doesn't allow"
+    ],
+    [
+      { minLength: 64, format: "base64", bytes: 32 },
+      "32 bytes in base64 are 44 characters, which its @minLength(64) doesn't allow"
+    ],
+    [
+      { maxLength: 40, format: "base64", bytes: 32 },
+      "32 bytes in base64 are 44 characters, which its @maxLength(40) doesn't allow"
+    ],
+    [
+      { minLength: 33, maxLength: 33, format: "hex" },
+      "hex needs a length that is a multiple of 2, and its @minLength(33) and @maxLength(33) allows none"
+    ],
+    ...[
+      { format: "base64" },
+      { minLength: 44, maxLength: 44, format: "base64" },
+      { minLength: 44, format: "base64" },
+      { maxLength: 30, format: "base64" },
+      { minLength: 45, maxLength: 47, format: "base64" }
+    ].map(
+      (rules) =>
+        [
+          rules,
+          "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
+        ] as const
+    )
+  ] as const)("reports %j", (rules, problem) => {
+    expect(plan(rules)).toEqual({ problem });
+  });
+
+  it.each(["int", "bool", "object", "array", "string[]"])(
+    "leaves a %s parameter to its own generation",
+    (type) => {
+      expect(planGeneratedValue({ type, minLength: 99 })).toBeNull();
+    }
+  );
+
+  it("plans a nullable string", () => {
+    expect(planGeneratedValue({ type: "string?", minLength: 32 })).toEqual({
+      plan: { encoding: "text", length: 32, bytes: 24 }
+    });
+  });
+});
+
+describe("secureParamProblems", () => {
+  it("reports only secure parameters that need a generated value", () => {
+    const params = parseBicepParams(`@secure()
+@maxLength(0)
+param broken string
+@secure()
+@maxLength(0)
+param defaulted string = 'x'
+@maxLength(0)
+param visible string
+@secure()
+@minLength(32)
+param fine string
+@secure()
+@minLength(44)
+@maxLength(44)
+@metadata({ format: 'base64' })
+param sizeless string
+@secure()
+@metadata({ format: 'base64', bytes: 32 })
+param sized string
+@secure()
+@maxLength(0)
+param registryPassword string`);
+
+    expect(secureParamProblems(params)).toEqual({
+      broken:
+        "its @maxLength(0) allows only an empty value, which deploy can't store",
+      sizeless:
+        "base64 needs bytes metadata, the number of bytes the app decodes, such as @metadata({ format: 'base64', bytes: 32 })"
+    });
+  });
+});
+
 describe("partitionParams", () => {
   it("splits resolved values by the secure flag and keeps unknown names public", () => {
     expect(
@@ -244,6 +592,56 @@ param defaulted string = 'from-bicep'`);
       numeric: "7",
       enabled: "false"
     });
+  });
+});
+
+describe("resolveDeployParams value rules", () => {
+  const source = `@secure()
+@minLength(64)
+@maxLength(64)
+@metadata({ format: 'hex' })
+param credsKey string
+@secure()
+@minLength(33)
+@maxLength(33)
+@metadata({ format: 'hex' })
+param brokenKey string
+param port int`;
+
+  it("passes the plan for each generated value, and none for other types", () => {
+    const calls: unknown[] = [];
+    resolveParameters(parseBicepParams(source), {}, (param, plan) => {
+      calls.push([param.name, plan]);
+      return "value";
+    });
+
+    expect(calls).toEqual([
+      ["credsKey", { encoding: "hex", length: 64, bytes: 32 }],
+      ["port", null]
+    ]);
+  });
+
+  it("leaves out a secure parameter it can't generate, and uses a supplied one", () => {
+    const params = parseBicepParams(source);
+
+    expect(resolveDeployParams(params)).toEqual({
+      credsKey: "generated-parameter-value",
+      port: "generated-parameter-value"
+    });
+    expect(resolveDeployParams(params, { brokenKey: "given" }).brokenKey).toBe(
+      "given"
+    );
+  });
+
+  it("refuses a parameter that isn't secure and can't be generated", () => {
+    expect(() =>
+      resolveDeployParams(
+        parseBicepParams(`@maxLength(0)
+param label string`)
+      )
+    ).toThrow(
+      `Deploy can't generate a value for the parameter "label": its @maxLength(0) allows only an empty value, which deploy can't store. Give it a default or fix its rules in the model.`
+    );
   });
 });
 

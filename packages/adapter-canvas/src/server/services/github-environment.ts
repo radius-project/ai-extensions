@@ -103,16 +103,12 @@ function looksLikeNotFound(stderr: string | undefined): boolean {
   return /HTTP 404|not found/i.test(stderr || "");
 }
 
-// Confirm the environment is absent by reading a COMPLETE environment listing
-// through the same executor that ran the delete. An unreadable listing (any
-// non-zero exit) or one that still names the environment is treated as "not
-// confirmed absent", so a permission-masked 404 can never be recorded as a
-// successful idempotent deletion.
-export async function confirmGitHubEnvironmentAbsent(
+// Read a COMPLETE environment listing through `runGh`, or the reason it could
+// not be read. Any non-zero exit, timeout, or missing output is unreadable.
+async function readGitHubEnvironmentNames(
   repo: string,
-  environment: string,
-  ports: GitHubEnvironmentDeletionPorts
-): Promise<{ absent: boolean; detail?: string }> {
+  ports: Pick<GitHubEnvironmentDeletionPorts, "runGh">
+): Promise<{ ok: true; names: string[] } | { ok: false; detail: string }> {
   const listing = await ports.runGh(buildGitHubEnvironmentListArgs(repo));
   const code = Number(listing.code);
   if (
@@ -121,20 +117,42 @@ export async function confirmGitHubEnvironmentAbsent(
     code !== 0 ||
     typeof listing.stdout !== "string"
   ) {
+    return { ok: false, detail: (listing.stderr || "").trim() };
+  }
+  return {
+    ok: true,
+    names: listing.stdout
+      .split(/\r?\n/)
+      .map((name) => name.trim())
+      .filter(Boolean)
+  };
+}
+
+function listsEnvironment(names: string[], environment: string): boolean {
+  const target = environment.trim().toLowerCase();
+  return names.some((name) => name.toLowerCase() === target);
+}
+
+// Confirm the environment is absent by reading a COMPLETE environment listing
+// through the same executor that ran the delete. An unreadable listing (any
+// non-zero exit) or one that still names the environment is treated as "not
+// confirmed absent", so a permission-masked 404 can never be recorded as a
+// successful idempotent deletion.
+export async function confirmGitHubEnvironmentAbsent(
+  repo: string,
+  environment: string,
+  ports: Pick<GitHubEnvironmentDeletionPorts, "runGh">
+): Promise<{ absent: boolean; detail?: string }> {
+  const listing = await readGitHubEnvironmentNames(repo, ports);
+  if (!listing.ok) {
     return {
       absent: false,
       detail:
-        (listing.stderr || "").trim() ||
+        listing.detail ||
         "GitHub returned 404 for the delete, but the repository's environment list could not be read to confirm the environment is gone. The 404 may be masking a permission problem."
     };
   }
-  const target = environment.trim().toLowerCase();
-  const stillListed = listing.stdout
-    .split(/\r?\n/)
-    .map((name) => name.trim())
-    .filter(Boolean)
-    .some((name) => name.toLowerCase() === target);
-  if (stillListed) {
+  if (listsEnvironment(listing.names, environment)) {
     return {
       absent: false,
       detail:
@@ -143,6 +161,35 @@ export async function confirmGitHubEnvironmentAbsent(
     };
   }
   return { absent: true };
+}
+
+/**
+ * Whether the repository's complete environment list still names
+ * `environment` after reading it again at each of `delays`. One read that
+ * leaves it out answers false at once, so only an environment that stays
+ * listed, not a list that lags a delete, answers true. Throws when a read
+ * fails, so an unreadable list never reads as absent.
+ */
+export async function githubEnvironmentStaysListed(
+  repo: string,
+  environment: string,
+  ports: Pick<GitHubEnvironmentDeletionPorts, "runGh"> & {
+    sleep(milliseconds: number): Promise<void>;
+  },
+  delays: readonly number[] = [500, 1000, 2000]
+): Promise<boolean> {
+  for (const delay of [0, ...delays]) {
+    if (delay > 0) await ports.sleep(delay);
+    const listing = await readGitHubEnvironmentNames(repo, ports);
+    if (!listing.ok) {
+      throw new Error(
+        listing.detail ||
+          `GitHub didn't return the environment list of ${repo}.`
+      );
+    }
+    if (!listsEnvironment(listing.names, environment)) return false;
+  }
+  return true;
 }
 
 // Delete the GitHub Environment. Idempotent, but never trusts a bare 404: GitHub

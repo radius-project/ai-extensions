@@ -32,6 +32,7 @@ materializer
 matrixed
 Mosquitto
 Nithya
+Npgsql
 oras
 pgvector
 pgweb

@@ -7,6 +7,10 @@ import { browserScriptTag } from "../browser/scripts.js";
 import { DEPLOYING_PAGE_STATE_ID } from "./browser-state-ids.js";
 import { pageShell } from "./shell.js";
 import {
+  missingRepositoryPage,
+  repositoryUnavailable
+} from "./missing-repository.js";
+import {
   ABANDON_DEPLOYMENT_DIALOG_HTML,
   DELETE_DEPLOYMENT_DIALOG_HTML
 } from "./fragments.js";
@@ -28,6 +32,8 @@ function deployLandingView(state: CanvasState): string {
     state?.graphTargetRepo ||
     state?.deployingRepo ||
     "";
+  if (repositoryUnavailable(state, ctxRepo))
+    return missingRepositoryPage("Deployments", state, "deployments");
   const ctxBranch =
     state?.contextBranch ||
     state?.plannedBranch ||
@@ -149,6 +155,9 @@ ${confirmDialogMarkup()}
   .rad-monitor-link { color:var(--rad-link); text-decoration:underline; font-weight:600; font-size:14px; cursor:pointer; }
   .rad-monitor-link:hover { color:var(--rad-link-hover); }
   .rad-cell-empty { color:var(--rad-text-tertiary); }
+  .rad-deploy-note { display:block; margin-top:4px; font-size:12px; line-height:1.4; color:var(--rad-text-secondary); }
+  .rad-deploy-note a { color:var(--rad-link); text-decoration:underline; }
+  .rad-deploy-note a:hover { color:var(--rad-link-hover); }
   /* Inline status banner (Figma: green success / red error with dismiss). */
   .rad-inline { align-items:center; gap:12px; }
   .rad-inline__icon { flex:0 0 auto; font-size:16px; line-height:1; }

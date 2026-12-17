@@ -95,12 +95,22 @@ function actionByName(
   return action;
 }
 
+export interface RuntimeSdkHarnessJoin {
+  // Panels the host restores by calling open() while joinSession() is still in
+  // flight, as it does for canvases that were open before an extension restart.
+  restoredCanvases?: Array<{
+    instanceId: string;
+    input?: Record<string, unknown>;
+  }>;
+}
+
 export async function createRuntimeSdkHarness(
   options: FakeDependenciesOptions = {},
   configure?: (
     dependencies: ReturnType<typeof createFakeDependencies>["deps"],
     session: ReturnType<typeof createFakeSession>
-  ) => void
+  ) => void,
+  join: RuntimeSdkHarnessJoin = {}
 ) {
   const fake = createFakeDependencies(options);
   let canvasDeclaration: CanvasDeclaration | undefined;
@@ -181,7 +191,14 @@ export async function createRuntimeSdkHarness(
     canvasDeclaration = declaration;
     return declaration;
   });
-  const joinSession = vi.fn(async () => session);
+  const restoredOpens: Array<PromiseSettledResult<unknown>> = [];
+  const joinSession = vi.fn(async () => {
+    for (const { instanceId, input } of join.restoredCanvases ?? []) {
+      const [result] = await Promise.allSettled([host.open(instanceId, input)]);
+      restoredOpens.push(result);
+    }
+    return session;
+  });
 
   configure?.(fake.deps, session);
   extension = await bootstrapRadiusExtension(fake.deps, {
@@ -221,6 +238,7 @@ export async function createRuntimeSdkHarness(
     registration,
     createCanvas,
     joinSession,
-    routedOpens
+    routedOpens,
+    restoredOpens
   };
 }

@@ -1,6 +1,8 @@
 export const RADIUS_EXTENSION_REGISTRY = "br:biceptypes.azurecr.io/radius";
 export const RADIUS_GHCR_EXTENSION_REGISTRY =
   "br:ghcr.io/radius-project/bicep-types-radius";
+const RADIUS_GHCR_DIGEST_REF =
+  /^br:ghcr\.io\/radius-project\/bicep-types-radius@sha256:[0-9a-f]{64}$/u;
 
 // Releases through v0.62.0 published their versioned types to ACR. Later
 // releases must publish the matching GHCR channel before the CLI pin advances.
@@ -88,10 +90,15 @@ export function radiusExtensionRefForRelease(
 // `br:biceptypes.azurecr.io/radius:0.60`. This is the form the origin record
 // saves as `radiusVersion`. Returns "" for a reference outside the Radius
 // registry, such as a local package, since it names no Radius version.
+//
+// A GHCR reference by digest reads as `edge`: Radius publishes each release
+// under a tag, and modeling pins an edge build by digest for AWS
+// (AWS_RADIUS_TYPES in packages/core/src/workflows/aws-radius-release.ts).
 export function radiusVersionFromExtensionRef(
   ref: string | null | undefined
 ): string {
   const value = ref?.trim() ?? "";
+  if (RADIUS_GHCR_DIGEST_REF.test(value)) return "edge";
   for (const registry of [
     RADIUS_EXTENSION_REGISTRY,
     RADIUS_GHCR_EXTENSION_REGISTRY

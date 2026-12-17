@@ -1,6 +1,7 @@
 import { parse as parseYaml } from "yaml";
 import {
   assertSetupExecutionActive,
+  LEGACY_DEPLOY_WORKFLOW_FILE,
   type SetupEnvironmentPorts
 } from "@radius-project/core";
 import { encodeWorkflowContent } from "@radius-project/adapter-shared";
@@ -23,7 +24,6 @@ import {
 import { createWorkflowScopeGhRunner } from "./create-environment-gh-runner.js";
 import { bindWorkflowFileCommitterPorts } from "./create-environment-workflow-committer.js";
 import { describeMergeRequiredTerminal } from "../../verification-plan.js";
-import { LEGACY_DEPLOY_WORKFLOW_FILE } from "../../infra.js";
 import { discoverAutomaticVerificationRun } from "./automatic-verification-run.js";
 import { runVerificationDispatch } from "./verification-dispatch.js";
 import {

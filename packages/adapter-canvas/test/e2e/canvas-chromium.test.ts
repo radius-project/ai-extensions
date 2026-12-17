@@ -31,7 +31,8 @@ import {
   type CanvasHarness,
   type FakeCliCall,
   type FakeCliCommand,
-  type FakeCliScenario
+  type FakeCliScenario,
+  workflowJobsCommand
 } from "./support/canvas-harness.js";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import {
@@ -41,6 +42,10 @@ import {
 } from "@radius-project/core";
 import { pendingEnvironment } from "@radius-project/adapter-shared/test-support/workflow-observation";
 import { COMMAND_RUN_LABEL } from "../../src/browser/command-action.js";
+import {
+  HEARTBEAT_DISCONNECTED_MESSAGE,
+  HEARTBEAT_INTERVAL_MS
+} from "../../src/browser/heartbeat.js";
 import { AWS_SUBNET_NOTE } from "../../src/browser/environment/aws-infrastructure.js";
 import {
   awsAppBoundary,
@@ -1692,6 +1697,73 @@ test.describe("Radius Canvas in Chromium", () => {
           call.args.some((arg) => arg.includes("/statuses"))
       )
     ).toBe(false);
+  });
+
+  test("keeps the running app deletable after a deploy that failed before changing anything @safety", async ({
+    page,
+    canvas
+  }) => {
+    const scenario = defaultFakeCliScenario();
+    const findCommand = (endpoint: string, jq?: string) => {
+      const command = scenario.commands.find(
+        (candidate) =>
+          candidate.args?.includes(endpoint) &&
+          (jq === undefined || candidate.args.at(-1) === jq)
+      );
+      if (!command?.args) throw new Error(`Missing CLI fixture: ${endpoint}`);
+      return command;
+    };
+    findCommand(
+      `/repos/${REPOSITORY}/deployments?per_page=100&environment=fixture-environment`
+    ).stdout = "dep-stopped\ndep-1\n";
+    const status = findCommand(
+      `/repos/${REPOSITORY}/deployments/dep-1/statuses?per_page=1`,
+      '(.[0].state // "") + "\\t" + (.[0].log_url // .[0].target_url // "") + "\\t" + (.[0].description // "")'
+    );
+    const run = findCommand(
+      `/repos/${REPOSITORY}/actions/runs/1`,
+      '(.path // "") + "\\t" + (.status // "") + "\\t" + (.conclusion // "") + "\\t" + ((.run_attempt // 0) | tostring) + "\\t" + (.head_sha // "") + "\\t" + (.display_title // "") + "\\t" + ((.id // 0) | tostring) + "\\t" + (.repository.full_name // "") + "\\t" + (.event // "")'
+    );
+    const failedRun = `https://github.com/${REPOSITORY}/actions/runs/5`;
+    scenario.commands.push(
+      {
+        ...status,
+        args: status.args?.map((arg) => arg.replace("dep-1", "dep-stopped")),
+        stdout: `failure\t${failedRun}\t`
+      },
+      {
+        ...run,
+        args: run.args?.map((arg) => arg.replace("/runs/1", "/runs/5")),
+        stdout: `.github/workflows/run-rad-commands.yml\tcompleted\tfailure\t1\t${"a".repeat(40)}\t\t5\t${REPOSITORY}\tworkflow_dispatch`
+      },
+      workflowJobsCommand(5, "skipped")
+    );
+    await canvas.setScenario(scenario);
+    await gotoCanvas(page, canvas, "deploying");
+    const row = page
+      .locator("#deploy-table-body tr")
+      .filter({ hasText: "fixture-environment" });
+    await expect(row).toContainText("radius-app");
+    await expect(row).toContainText(
+      "SuccessThe last deploy failed before it changed anything."
+    );
+    const note = row.getByRole("link", { name: "View failed run" });
+    await expect(note).toHaveAttribute("href", failedRun);
+    await expect(row.getByRole("link", { name: "View Run" })).toHaveAttribute(
+      "href",
+      `https://github.com/${REPOSITORY}/actions/runs/1`
+    );
+    const deletion = row.getByRole("button", { name: "Delete Deployment" });
+    await expect(deletion).toBeEnabled();
+    await note.focus();
+    await expect(note).toBeFocused();
+    expect(
+      (await new AxeBuilder({ page }).include("#deploy-table-body").analyze())
+        .violations
+    ).toEqual([]);
+    expect((await canvas.cliCalls()).some(isApplicationDeleteDispatch)).toBe(
+      false
+    );
   });
 
   for (const surface of ["deploying", "deployed"] as const) {
@@ -11195,6 +11267,7 @@ test.describe("Radius Canvas in Chromium", () => {
     };
     scenario.commands.unshift(
       download,
+      workflowJobsCommand(42, "success"),
       {
         tool: "gh",
         args: [
@@ -12313,17 +12386,36 @@ test.describe("Radius Canvas in Chromium", () => {
     };
 
     pingStatus = 503;
-    await focusForPing();
     await expect(overlay).toBeHidden();
+    // Returning to the panel is when a stopped extension matters, so the first
+    // failed focus ping already reports the outage.
     await focusForPing();
     await expect(overlay).toBeVisible();
-    expect(navigations - initialNavigations).toBe(0);
-    // Absolute, not a delta: with the clock paused these two focus pings are
-    // the only ones that may exist. A delta check absorbs a ping the test never
-    // asked for, which is the class of failure #541 started as.
-    expect(await readCounter("__radiusStartedHeartbeatPings")).toBe(
-      baselinePings + 2
+    await expect(page.locator("#radius-reconnect-message")).toHaveText(
+      "Reconnecting to Radius…"
     );
+    expect(navigations - initialNavigations).toBe(0);
+    // Absolute, not a delta: with the clock paused this focus ping is the only
+    // one that may exist. A delta check absorbs a ping the test never asked
+    // for, which is the class of failure #541 started as.
+    expect(await readCounter("__radiusStartedHeartbeatPings")).toBe(
+      baselinePings + 1
+    );
+    // An outage that outlasts the reconnect window tells the user how to
+    // restart Radius instead of spinning without an explanation.
+    const reconnectMessage = page.locator("#radius-reconnect-message");
+    // Each step lets one interval ping start and fail before the next, so the
+    // in-flight guard cannot swallow the ping that crosses the window.
+    await expect
+      .poll(async () => {
+        const text = await reconnectMessage.textContent();
+        if (text !== HEARTBEAT_DISCONNECTED_MESSAGE) {
+          await page.clock.runFor(HEARTBEAT_INTERVAL_MS);
+        }
+        return text;
+      })
+      .toBe(HEARTBEAT_DISCONNECTED_MESSAGE);
+    expect(navigations - initialNavigations).toBe(0);
 
     pingStatus = 200;
     // Dispatching from a timer keeps page.evaluate from racing the execution
@@ -12336,5 +12428,51 @@ test.describe("Radius Canvas in Chromium", () => {
     await page.clock.runFor(0);
     await page.waitForURL(`${canvas.baseUrl}/?page=planned`);
     await expect.poll(() => navigations - initialNavigations).toBe(1);
+  });
+
+  test("explains a panel without a repository and shows the page once a restored panel resolves it", async ({
+    page,
+    canvas
+  }) => {
+    const repositoryFields = {
+      contextRepo: "",
+      targetRepo: "",
+      graphTargetRepo: "",
+      plannedRepo: "",
+      deployingRepo: ""
+    };
+    const restoredFields = {
+      contextRepo: canvas.entry.state.contextRepo,
+      targetRepo: canvas.entry.state.targetRepo,
+      graphTargetRepo: canvas.entry.state.graphTargetRepo,
+      plannedRepo: canvas.entry.state.plannedRepo,
+      deployingRepo: canvas.entry.state.deployingRepo
+    };
+    Object.assign(canvas.entry.state, repositoryFields);
+    const notice = page.locator("#radius-restoring-repository");
+
+    await gotoCanvas(page, canvas, "environment");
+    await expect(page.getByRole("alert")).toHaveText(
+      "This Radius panel has no repository, so it can't show or change environments, credentials, deployments, or application graphs. Ask Copilot in this session to reopen the Radius panel for your repository."
+    );
+    await expect(page.locator("#env-subtabs")).toHaveCount(0);
+    await expectNoWcagViolations(page);
+
+    canvas.entry.state.contextRestoring = true;
+    await gotoCanvas(page, canvas, "environment");
+    await expect(notice).toHaveText("Restoring this panel's repository…");
+    await expectNoWcagViolations(page);
+
+    // The heartbeat reloads the notice on its next healthy ping once the
+    // restore has finished. Focus starts that ping now instead of waiting for
+    // the interval, and dispatching it from a timer keeps page.evaluate from
+    // racing the reload.
+    delete canvas.entry.state.contextRestoring;
+    Object.assign(canvas.entry.state, restoredFields);
+    await page.evaluate(
+      "setTimeout(() => window.dispatchEvent(new Event('focus')), 0)"
+    );
+    await expect(page.locator("#env-subtabs")).toBeVisible();
+    await expect(notice).toHaveCount(0);
   });
 });
