@@ -10,6 +10,15 @@ import { pageShell } from "./shell.js";
 
 export const MISSING_REPOSITORY_NOTICE_ID = "radius-missing-repository";
 
+// A restored panel's state is still settling until its open finishes, so a
+// page waits for that instead of starting requests of its own.
+export function repositoryUnavailable(
+  state: CanvasState,
+  repo: string
+): boolean {
+  return !repo || state.contextRestoring === true;
+}
+
 export function missingRepositoryPage(
   title: string,
   state: CanvasState,

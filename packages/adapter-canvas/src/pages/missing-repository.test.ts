@@ -58,10 +58,15 @@ describe("repository-scoped pages without a repository", () => {
     }
   );
 
-  it.each(RENDERERS)(
-    "%s waits for a restored panel's repository instead",
-    (_name, render, _entry, controlId) => {
-      const html = render({ contextRestoring: true });
+  it.each(
+    RENDERERS.flatMap(([name, render, entry, controlId]) => [
+      [`${name} before`, render, entry, controlId, ""],
+      [`${name} after`, render, entry, controlId, "acme/widgets"]
+    ])
+  )(
+    "%s the restoring panel resolves its repository waits for the restore to finish",
+    (_name, render, _entry, controlId, contextRepo) => {
+      const html = render({ contextRestoring: true, contextRepo });
 
       expect(html).toContain(
         `<div id="${RESTORING_REPOSITORY_NOTICE_ID}" class="status info" role="status">Restoring this panel's repository…</div>`

@@ -309,7 +309,6 @@ export function createRadiusCanvas(
         }
         if (!isCurrentOpen()) return { title: "Radius", url: entry.url };
       }
-      delete entry.state.contextRestoring;
 
       if (page === "graph" || page === "planned") {
         deps.sourceRefs.prepareSourceRefResources(entry, page, {
@@ -431,6 +430,11 @@ export function createRadiusCanvas(
         }
       }
 
+      // A restored panel stays in the restoring state until this open has
+      // finished, including the comparison above. Clearing it earlier lets the
+      // page reload and start its own comparison of the same selection, which
+      // can finish first and then be overwritten by this one.
+      if (isCurrentOpen()) delete entry.state.contextRestoring;
       return { title: "Radius", url: entry.url };
     },
     onClose: async (ctx: CanvasContext) => {

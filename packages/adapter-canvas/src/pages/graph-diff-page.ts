@@ -4,7 +4,10 @@
 import { escapeHtml, type CanvasState } from "../shared.js";
 import { workspaceBranchForRepo } from "../workspace.js";
 import { pageShell } from "./shell.js";
-import { missingRepositoryPage } from "./missing-repository.js";
+import {
+  missingRepositoryPage,
+  repositoryUnavailable
+} from "./missing-repository.js";
 import { graphHeader, graphHeaderClose } from "./graph-header.js";
 import { GRAPH_DIFF_SUBTITLE } from "./fragments.js";
 import { GRAPH_DIFF_STATE_ID } from "./browser-state-ids.js";
@@ -19,7 +22,8 @@ const MODELING_REFRESH_BUTTON =
 
 export function graphDiffPage(state: CanvasState = {}): string {
   const targetRepo = state?.diffTargetRepo || state?.contextRepo || "";
-  if (!targetRepo) return missingRepositoryPage("Graph Diff", state);
+  if (repositoryUnavailable(state, targetRepo))
+    return missingRepositoryPage("Graph Diff", state);
   const resources = state?.diffResources || [];
   const baseBranch = state?.diffBase || "main";
   const headBranch = state?.diffHead || "";
