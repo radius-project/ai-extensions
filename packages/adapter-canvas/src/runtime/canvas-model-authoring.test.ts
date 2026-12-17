@@ -120,7 +120,7 @@ describe("createCanvasModelAuthoring", () => {
          import { join } from "node:path";
          const [, , appFile, flag] = process.argv;
          if (flag !== "--require-staged" ||
-             realpathSync(appFile) !== realpathSync(join(process.cwd(), ".radius", ".staging-managed-fixture", "app.bicep")) ||
+             realpathSync.native(appFile) !== realpathSync.native(join(process.cwd(), ".radius", ".staging-managed-fixture", "app.bicep")) ||
              readFileSync(appFile, "utf8") !== "fixture model") {
            throw new Error("Unexpected validator inputs");
          }

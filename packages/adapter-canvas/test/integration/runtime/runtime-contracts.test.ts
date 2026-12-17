@@ -1826,7 +1826,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
               join(stage, "app.bicep"),
               "--require-staged"
             ],
-            expect.objectContaining({ cwd: "/workspace" })
+            expect.objectContaining({ cwd: resolve("/workspace") })
           );
           expect(promote).toHaveBeenCalledOnce();
         }
@@ -2662,7 +2662,7 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
             join(stage, "app.bicep"),
             "--require-staged"
           ],
-          expect.objectContaining({ cwd: "/workspace" })
+          expect.objectContaining({ cwd: resolve("/workspace") })
         );
         expect(promote).toHaveBeenCalledOnce();
       });

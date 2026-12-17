@@ -8,6 +8,7 @@
 // everything that actually touches the outside world (servers, github,
 // workspace/git, rad, fetch, fs, execFile, the SDK session) is faked.
 
+import { join } from "node:path";
 import { vi } from "vitest";
 import type { Mock } from "vitest";
 import { computeGraphDiff } from "@radius-project/core";
@@ -469,7 +470,7 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
       )
     },
     beginManagedModel: vi.fn((workspace: string) => ({
-      stagingDir: `${workspace}/.radius/.staging-managed-test`,
+      stagingDir: join(workspace, ".radius", ".staging-managed-test"),
       artifact: () => {
         throw new Error("No test publication artifact configured");
       },
