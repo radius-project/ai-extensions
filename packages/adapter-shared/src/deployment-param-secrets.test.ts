@@ -16,7 +16,10 @@ function setup(
 ) {
   const logs: string[] = [];
   const sleeps: number[] = [];
-  const provision = (secretParams: Record<string, string>) =>
+  const provision = (
+    secretParams: Record<string, string>,
+    unsatisfied?: Record<string, string>
+  ) =>
     provisionDeployParamSecrets(
       {
         id: () => options.id ?? "token-a",
@@ -34,6 +37,7 @@ function setup(
         branch: "topic",
         parameterSecrets: true,
         secretParams,
+        unsatisfied,
         log: (message) => logs.push(message),
         assertCurrent: options.assertCurrent ?? (() => {})
       }
@@ -514,6 +518,86 @@ describe("provisioning deploy parameter secrets", () => {
   });
 });
 
+describe("secure parameters deploy can't generate", () => {
+  const credsKey = {
+    credsKey:
+      "hex needs a length that is a multiple of 2, and its @minLength(33) and @maxLength(33) allows none"
+  };
+
+  it("stops before taking the lock or writing anything when the environment doesn't store one", async () => {
+    const github = markedEnvironment();
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" }, credsKey)).toBe(
+      `Deploy can't generate a value for the secure parameter "credsKey": ${credsKey.credsKey}. Store a value that meets its rules as the environment secret RADIUS_PARAM_CREDSKEY (gh secret set RADIUS_PARAM_CREDSKEY --env dev --repo acme/widgets), or fix the parameter's rules in the model, then retry. The deploy was not started.`
+    );
+    expect(github.calls).toHaveLength(1);
+    expect(github.secrets.has("RADIUS_PARAM_DBPASSWORD")).toBe(false);
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("names every missing one", async () => {
+    const github = markedEnvironment();
+    const { provision } = setup(github);
+
+    const message = await provision(
+      {},
+      {
+        ...credsKey,
+        credsIv: "its @minLength(40) is greater than its @maxLength(32)"
+      }
+    );
+
+    expect(message).toMatch(
+      /"credsKey".*RADIUS_PARAM_CREDSKEY.*"credsIv".*RADIUS_PARAM_CREDSIV.*The deploy was not started\.$/u
+    );
+  });
+
+  it("uses a value the user stored and still creates the others", async () => {
+    const github = markedEnvironment({
+      secrets: { RADIUS_PARAM_CREDSKEY: "stored-by-hand" }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" }, credsKey)).toBeNull();
+    expect(secretWrites(github)).toEqual(["RADIUS_PARAM_DBPASSWORD"]);
+    expect(github.secrets.get("RADIUS_PARAM_CREDSKEY")).toBe("stored-by-hand");
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("writes the marker when only a stored value is needed", async () => {
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_CREDSKEY: "stored-by-hand" }
+    });
+    const { provision } = setup(github);
+
+    expect(await provision({}, credsKey)).toBeNull();
+    expect(Object.fromEntries(github.secrets)).toEqual({
+      RADIUS_DEPLOY_PARAMS: "{}",
+      RADIUS_PARAM_CREDSKEY: "stored-by-hand"
+    });
+  });
+
+  it("stops if the stored value disappears while another deploy holds the lock", async () => {
+    const github = markedEnvironment({
+      secrets: { RADIUS_PARAM_CREDSKEY: "stored-by-hand" },
+      variables: { [LOCK]: "token-other" },
+      intercept: (args) => {
+        if (args[2] === "POST") github.secrets.delete("RADIUS_PARAM_CREDSKEY");
+        return undefined;
+      }
+    });
+    const { provision, sleeps } = setup(github);
+
+    expect(await provision({ dbPassword: "generated" }, credsKey)).toMatch(
+      /^Deploy can't generate a value for the secure parameter "credsKey"/u
+    );
+    expect(sleeps).toEqual([]);
+    expect(secretWrites(github)).toEqual([]);
+    expect(github.variables.get(LOCK)).toBe("token-other");
+  });
+});
+
 describe("the RADIUS_DEPLOY_PARAMS marker for Canvas versions from before parameter secrets", () => {
   it("is written as {} before any parameter secret on a new environment", async () => {
     const github = createGitHubEnvironmentFake();
@@ -582,7 +666,10 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     env: NodeJS.ProcessEnv = {}
   ) {
     const logs: string[] = [];
-    const provision = (secretParams: Record<string, string>) =>
+    const provision = (
+      secretParams: Record<string, string>,
+      unsatisfied?: Record<string, string>
+    ) =>
       provisionDeployParamSecrets(
         {
           id: () => "token-a",
@@ -597,6 +684,7 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
           branch: "topic",
           parameterSecrets: false,
           secretParams,
+          unsatisfied,
           log: (message) => logs.push(message),
           assertCurrent: () => {}
         }
@@ -635,6 +723,38 @@ describe("provisioning RADIUS_DEPLOY_PARAMS for workflows from before parameter 
     expect(logs).toEqual([
       '⚠ The deploy workflows on branch "topic" read secure parameters only from RADIUS_DEPLOY_PARAMS, which can\'t be changed here. If the deploy fails for a missing parameter (dbPassword), update the Radius deploy workflows on branch "topic" (commit the current templates, using a pull request if the branch is protected), then retry.'
     ]);
+  });
+
+  it("refuses to create RADIUS_DEPLOY_PARAMS without a parameter deploy can't generate", async () => {
+    const github = createGitHubEnvironmentFake();
+    const { provision } = legacy(github);
+
+    expect(
+      await provision(
+        { dbPassword: "generated" },
+        {
+          credsKey:
+            "its @maxLength(0) allows only an empty value, which deploy can't store"
+        }
+      )
+    ).toBe(
+      'Deploy can\'t generate a value for the secure parameter "credsKey": its @maxLength(0) allows only an empty value, which deploy can\'t store. The deploy workflows on branch "topic" read secure parameters only from RADIUS_DEPLOY_PARAMS, so fix the parameter\'s rules in the model, or update the Radius deploy workflows on branch "topic" (commit the current templates, using a pull request if the branch is protected), then retry. The deploy was not started.'
+    );
+    expect(github.secrets.size).toBe(0);
+    expect(github.variables.size).toBe(0);
+  });
+
+  it("names a parameter deploy can't generate when RADIUS_DEPLOY_PARAMS exists", async () => {
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_DEPLOY_PARAMS: '{"credsKey":"kept"}' }
+    });
+    const { provision, logs } = legacy(github);
+
+    expect(
+      await provision({ dbPassword: "new" }, { credsKey: "unused" })
+    ).toBeNull();
+    expect(secretWrites(github)).toEqual([]);
+    expect(logs[0]).toContain("for a missing parameter (dbPassword, credsKey)");
   });
 
   it("refuses rather than give a parameter a second value", async () => {

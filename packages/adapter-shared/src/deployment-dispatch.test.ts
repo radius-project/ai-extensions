@@ -11,10 +11,13 @@ import {
   type DeployCommandResult,
   type DeployDispatchDependencies
 } from "./deployment-dispatch.js";
-import type {
-  DeploymentBicepParameter as BicepParam,
-  DeploymentState as CanvasState
+import {
+  appParams,
+  partitionParams,
+  type DeploymentBicepParameter as BicepParam,
+  type DeploymentState as CanvasState
 } from "@radius-project/core";
+import { resolveDeployParams } from "./deployment-parameters.js";
 import type {
   GitHubJsonResponse,
   GitHubJsonRunner
@@ -1505,6 +1508,110 @@ describe("deploy dispatch rad commands and secrets", () => {
     expect(state.deployErrorKind).toBe("workflow-preflight-failed");
     expect(state.deployError).toContain("old workflow contract");
     expect(gh.calls).toEqual([]);
+  });
+
+  // The real parse, generation, and partition, as production wires them.
+  const realParamService = (
+    github: ReturnType<typeof createGitHubEnvironmentFake>,
+    model: string
+  ) =>
+    createDeployDispatchService(
+      dependencies({
+        ...github,
+        fetchFileForSelection: async () => model,
+        appParams,
+        resolveDeployParams: (params) => resolveDeployParams(params),
+        partitionParams
+      })
+    );
+  const dispatched = (github: ReturnType<typeof createGitHubEnvironmentFake>) =>
+    github.calls.some((args) => args[0] === "workflow");
+
+  describe.each([
+    {
+      rule: "an odd hex length",
+      decorators:
+        "@minLength(33)\n@maxLength(33)\n@metadata({ format: 'hex' })",
+      problem: "hex needs a length that is a multiple of 2"
+    },
+    {
+      rule: "base64 without bytes",
+      decorators:
+        "@minLength(44)\n@maxLength(44)\n@metadata({ format: 'base64' })",
+      problem:
+        "base64 needs bytes metadata, the number of bytes the app decodes"
+    }
+  ])("a secure parameter with $rule", ({ decorators, problem }) => {
+    const model = `@secure()\n${decorators}\nparam credsKey string`;
+
+    it("stops before dispatch when the environment doesn't store it", async () => {
+      const { input, state } = request();
+      const github = createGitHubEnvironmentFake();
+
+      expect(
+        await realParamService(github, model).prepareAndDispatch(input)
+      ).toEqual({ dispatched: false });
+      expect(state.deployErrorKind).toBe("model-preflight-failed");
+      expect(state.deployError).toContain(
+        `Deploy can't generate a value for the secure parameter "credsKey": ${problem}`
+      );
+      expect(state.deployError).toContain("RADIUS_PARAM_CREDSKEY");
+      expect(github.secrets.size).toBe(0);
+      expect(dispatched(github)).toBe(false);
+    });
+
+    it("dispatches with the value the environment stores", async () => {
+      const { input, state } = request();
+      const github = createGitHubEnvironmentFake({
+        secrets: { RADIUS_PARAM_CREDSKEY: "stored-by-hand" }
+      });
+
+      await realParamService(github, model).prepareAndDispatch(input);
+
+      expect(state.deployError ?? "").toBe("");
+      expect(github.secrets.get("RADIUS_PARAM_CREDSKEY")).toBe(
+        "stored-by-hand"
+      );
+      expect(dispatched(github)).toBe(true);
+    });
+  });
+
+  it("stores generated values for base64 with bytes, hex, and no format, and keeps a stored one", async () => {
+    const { input, state } = request();
+    const github = createGitHubEnvironmentFake({
+      secrets: { RADIUS_PARAM_KEPT: "stored-by-hand" }
+    });
+
+    await realParamService(
+      github,
+      `@secure()
+@metadata({ format: 'base64', bytes: 32 })
+param signingKey string
+@secure()
+@minLength(64)
+@maxLength(64)
+@metadata({ format: 'hex' })
+param credsKey string
+@secure()
+@minLength(32)
+param sessionSecret string
+@secure()
+@metadata({ format: 'base64', bytes: 32 })
+param kept string`
+    ).prepareAndDispatch(input);
+
+    expect(state.deployError ?? "").toBe("");
+    expect(dispatched(github)).toBe(true);
+    const signingKey = github.secrets.get("RADIUS_PARAM_SIGNINGKEY") ?? "";
+    expect(signingKey).toMatch(/^[A-Za-z0-9+/]{43}=$/);
+    expect(Buffer.from(signingKey, "base64")).toHaveLength(32);
+    expect(github.secrets.get("RADIUS_PARAM_CREDSKEY")).toMatch(
+      /^[0-9a-f]{64}$/
+    );
+    expect(github.secrets.get("RADIUS_PARAM_SESSIONSECRET")).toMatch(
+      /^[A-Za-z0-9_-]{32}$/
+    );
+    expect(github.secrets.get("RADIUS_PARAM_KEPT")).toBe("stored-by-hand");
   });
 
   it("reports a thrown secret operation as preflight failure, not remote uncertainty", async () => {
