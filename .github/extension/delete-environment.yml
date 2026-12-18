@@ -47,11 +47,16 @@ jobs:
   # Bind to the GitHub Environment so environment-scoped variables are visible and
   # pick the provider from whichever identifying variable is set. A job that calls
   # a reusable workflow (`uses:`) can't bind an environment itself, so this check
-  # happens here first.
+  # happens here first. `deployment: false` keeps the environment's variables
+  # without writing a GitHub deployment record: app delete requires the
+  # environment's newest record to be the app's own, so an environment delete,
+  # even a refused one, must not add one.
   detect:
     name: Detect provider
     runs-on: ubuntu-24.04
-    environment: ${{ inputs.environment || '{{ENV}}' }}
+    environment:
+      name: ${{ inputs.environment || '{{ENV}}' }}
+      deployment: false
     outputs:
       provider: ${{ steps.detect.outputs.provider }}
     steps:

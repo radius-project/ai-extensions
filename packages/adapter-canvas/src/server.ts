@@ -265,6 +265,7 @@ import {
   withCredentialProvenanceLock
 } from "./credential-provenance.js";
 import type { GitHubEnvDeletionOutcome } from "./server/services/environment-deletion.js";
+import { holdMutationDuringEnvironmentDeletion } from "./server/services/environment-deletion-mutation.js";
 import { createDeploymentAbandonmentService } from "./server/services/deployment-abandonment.js";
 import type { DeploymentRow } from "./server/services/deployment-resolver.js";
 
@@ -2363,6 +2364,7 @@ export function createProductionCanvasServerRuntime(
       resolveEnvDeployment(repo, environment, appName),
     logError: (message) => console.error(message),
     discoverEnvironmentTarget: createEnvironmentTargetReader(runCommand),
+    reserveMutation: (target) => options.reserveDeploymentMutation(target),
     activeDeleteOperation: (repo, environment) => {
       return matchDeleteOperationEnvironment(
         operations.running(repo),
@@ -2475,11 +2477,14 @@ export function createProductionCanvasServerRuntime(
           > = createInstanceRequestCoordinator(
             instanceId,
             () => baseUrl,
-            environmentDeletionPorts ??
-              productionEnvironmentDeletionPorts(
-                awsEnabled,
-                awsEnvironmentAccess
-              ),
+            holdMutationDuringEnvironmentDeletion(
+              environmentDeletionPorts ??
+                productionEnvironmentDeletionPorts(
+                  awsEnabled,
+                  awsEnvironmentAccess
+                ),
+              options.reserveDeploymentMutation
+            ),
             {
               awsEnabled,
               executionOwner,
