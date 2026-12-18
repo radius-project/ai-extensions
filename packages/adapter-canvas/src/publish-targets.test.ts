@@ -74,7 +74,11 @@ test("resolveRadiusArtifactTarget uses the fallback when no value is given", () 
 });
 
 test("resolveRadiusArtifactTarget verifies the nearest existing parent for a new nested target", () => {
-  const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ws-parent-"));
+  // The resolver returns a canonical path. On macOS the temporary directory
+  // is under /var, a link to /private/var.
+  const ws = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), "ws-parent-"))
+  );
   try {
     fs.mkdirSync(path.join(ws, ".radius", "existing"), { recursive: true });
     assert.equal(

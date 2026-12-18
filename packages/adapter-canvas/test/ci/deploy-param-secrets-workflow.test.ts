@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { commandActionBeforeParameterSecrets } from "../../../adapter-shared/test/fixtures/workflows-before-parameter-secrets.js";
+import { bashStepPath } from "../support/bash.js";
 
 const EXTENSION = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -82,10 +83,14 @@ function runBash(
 ): { status: number | null; stdout: string; stderr: string } {
   const file = path.join(cwd, "step.sh");
   writeFileSync(file, script);
+  const environment = { PATH: process.env.PATH ?? "", HOME: cwd, ...env };
   const result = spawnSync(
     "bash",
     ["--noprofile", "--norc", "-eo", "pipefail", file],
-    { cwd, env: { PATH: process.env.PATH ?? "", HOME: cwd, ...env } }
+    {
+      cwd,
+      env: { ...environment, PATH: bashStepPath(environment.PATH, cwd) }
+    }
   );
   return {
     status: result.status,

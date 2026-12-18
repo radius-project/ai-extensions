@@ -25,6 +25,7 @@ fixes, features) as long as they follow a few guidelines:
 
 - [Node.js](https://nodejs.org/) 24 (the active major is recorded in [`.node-version`](./.node-version))
 - [pnpm](https://pnpm.io/), using the exact version selected by `packageManager` in the root [`package.json`](./package.json)
+- Bash 4.4 or later on `PATH`, for the tests that run the extension's GitHub Actions bash steps as GitHub's Ubuntu runners do. macOS ships bash 3.2 as `/bin/bash`, so install a newer bash with [Homebrew](https://brew.sh/) (`brew install bash`). Most of those tests find it anywhere on `PATH`. The cluster sweep tests in `cloud-e2e-azure-cluster-sweep.test.ts` skip unless the first `bash` on `PATH` is bash 4 or later.
 
 From the repository root, install the declared package manager with npm. This command works in Bash and PowerShell:
 

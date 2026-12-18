@@ -14,6 +14,7 @@ import { createDeploymentTemplates } from "@radius-project/adapter-shared";
 import { DEPLOY_AWS_FILE, DEPLOY_AZURE_FILE } from "@radius-project/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
+import { bashStepPath } from "../support/bash.js";
 
 // One model carries a custom recipe pack per cloud, and each deploy attaches
 // only its own cloud's pack. These tests generate the deploy workflows the way
@@ -181,7 +182,10 @@ esac
     env: {
       ...process.env,
       ...actionEnv(action, caller),
-      PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+      PATH: bashStepPath(
+        `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+        workDir
+      ),
       BICEP_BIN: path.join(bin, "bicep"),
       GITHUB_ACTION_PATH: actionDir
     }
