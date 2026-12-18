@@ -539,10 +539,12 @@ export async function hasRadiusApplicationModel(
   );
   if (radiusModel?.trim()) return true;
 
+  // A root app.bicep that links outside the workspace is refused. It may belong
+  // to another tool, so the refusal means no Radius model, not a Radius warning.
   const legacyModel = await readWorkspaceFile(
     workspacePath,
     WORKSPACE_BICEP_PATHS[1]
-  );
+  ).catch(() => null);
   return legacyModel ? isLegacyRadiusAppModel(legacyModel) : false;
 }
 

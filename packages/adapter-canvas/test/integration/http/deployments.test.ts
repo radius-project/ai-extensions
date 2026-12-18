@@ -7,7 +7,7 @@ import { createTestMutationClaims } from "../../support/server/mutation-claims.j
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -82,6 +82,7 @@ import {
   type WorkflowExecution
 } from "@radius-project/adapter-shared";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
+import { fetchWorkspaceFile } from "../../../src/workspace.js";
 import { createDeployOutcomeService } from "../../../src/server/services/deploy-outcome.js";
 import {
   DEPLOY_COMPLETED_UNCONFIRMED_MESSAGE,
@@ -4915,6 +4916,50 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
     expect(h.runtime.owner.hasActiveWork()).toBe(false);
     expect(h.monitorCalls).toEqual([]);
+  });
+
+  it("refuses a workspace model that links outside the workspace without reading GitHub", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "radius-deploy-link-"));
+    const workspace = join(parent, "workspace");
+    try {
+      await mkdir(join(workspace, ".radius"), { recursive: true });
+      await writeFile(join(parent, "outside.bicep"), "outside model");
+      await symlink(
+        join(parent, "outside.bicep"),
+        join(workspace, ".radius", "app.bicep"),
+        "file"
+      );
+      const h = startDeploy(undefined, {
+        readModelForSelection: createDeployModelSource({
+          readWorkspace: fetchWorkspaceFile,
+          readRepository: async () => {
+            throw new Error("A refused workspace model must not read GitHub");
+          },
+          redactDiagnostic: String
+        })
+      });
+      const entry = await container!.getOrCreate("panel-a");
+      Object.assign(entry.state, {
+        workspacePath: workspace,
+        workspaceRepo: "acme/widgets",
+        workspaceBranch: "feat"
+      });
+      const response = await post(
+        entry.baseUrl,
+        "/api/deploy",
+        deployBody({ appFile: undefined })
+      );
+      expect(response.status).toBe(503);
+      expect(await response.json()).toEqual({
+        error:
+          "Could not resolve the application model: Path escapes workspace: .radius/app.bicep"
+      });
+      expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+      expect(h.runtime.owner.hasActiveWork()).toBe(false);
+      expect(h.monitorCalls).toEqual([]);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
+    }
   });
 
   it.each([null, 42, "../app.bicep", ""])(

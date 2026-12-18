@@ -1191,12 +1191,15 @@ export function saveGraphJson(
 // realPathWithin - the real path of `file`, which must stay inside `root` once
 // symlinks are followed. The `..` checks on references cannot see symlinks, and
 // `radArtifactsDir` may be a workspace `.radius/` holding repository content.
+// The JavaScript resolver is used on purpose: the native one fails on some
+// Windows volumes, and this runs for every compile with a bicepconfig.json. It
+// keeps a link target's letter case, so a link that differs only in case is refused.
 function realPathWithin(root: string, file: string, label: string): string {
   const realRoot = fs.realpathSync(root);
   const realFile = fs.realpathSync(file);
   if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep))
     throw new Error(
-      `${label} resolves outside ${root}; Radius does not compile files from outside the workspace.`
+      `${label} resolves outside ${root}. Radius compiles only files inside that directory.`
     );
   return realFile;
 }
