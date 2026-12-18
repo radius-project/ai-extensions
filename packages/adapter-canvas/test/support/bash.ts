@@ -38,6 +38,9 @@ function isSupported(version: string | undefined): boolean {
  * link to the first bash 4.4 or later on `searchPath` is made in a new
  * directory under `scratchDirectory`, which the caller removes, and that
  * directory is put first. Throws when `searchPath` has no bash 4.4 or later.
+ * The fallback is POSIX-only: it looks for a file named `bash`, not
+ * `bash.exe`, so on Windows this throws unless the first `bash` on
+ * `searchPath` is already 4.4 or later.
  */
 export function bashStepPath(
   searchPath: string,
