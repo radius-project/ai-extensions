@@ -22,6 +22,12 @@ export interface DeploymentToolsPorts {
   readModelOnGitHub: ReturnType<typeof createDeployModelSource>;
 }
 
+// The deploy workflow reads the branch on GitHub, so the agent publishes the
+// prepared model and deploys again itself, after the user agrees.
+function publishAndRedeploy(branch: string): string {
+  return `Ask the user once whether you may commit .radius/ and push branch \`${branch}\`. After a yes, commit only .radius/, push the branch, and call radius_deploy again.`;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -96,11 +102,11 @@ export function createDeploymentTools(ports: DeploymentToolsPorts) {
                       check.fromWorkspace ? "" : (
                         ` in a Copilot session on branch \`${target.branch}\` of ${target.repo}`
                       );
-                    refusal = `${preparationNeeds({ target, stages: check.stages })} Run them${where} with \`--provider ${target.provider}\`, then commit and push .radius/, and deploy again.`;
+                    refusal = `${preparationNeeds({ target, stages: check.stages })} Run them${where} with \`--provider ${target.provider}\` first. ${publishAndRedeploy(target.branch)}`;
                     throw new Error(refusal);
                   }
                   if (check.kind === "not-on-github") {
-                    refusal = `The model in this workspace is ready, but branch \`${target.branch}\` on GitHub does not have it yet. Commit and push .radius/, then deploy again. Nothing was deployed.`;
+                    refusal = `The model in this workspace is ready, but branch \`${target.branch}\` on GitHub does not have it yet. Nothing was deployed. ${publishAndRedeploy(target.branch)}`;
                     throw new Error(refusal);
                   }
                   return check.path;
