@@ -5,6 +5,12 @@ export const ABANDONED_DEPLOYMENT_DESCRIPTION =
 
 export type DeploymentApplicationIdentity =
   | { state: "known"; application: string }
+  /**
+   * The run is still running and hasn't published its identity yet.
+   * `application` is the name the run's title declares: shown to the user,
+   * never trusted to authorize a delete.
+   */
+  | { state: "pending"; reason: string; application?: string }
   | { state: "unavailable"; reason: string; readFailed?: boolean };
 
 export const DELETE_FAILED_STATUS = "delete-failed";
@@ -156,7 +162,10 @@ export function deploymentIdentityRefusal(
   if (!row) return null;
   if (row.identity?.state !== "known")
     return {
-      status: row.identity?.readFailed ? 503 : 409,
+      status:
+        row.identity?.state === "unavailable" && row.identity.readFailed ?
+          503
+        : 409,
       error:
         row.identity?.reason ||
         "The deployment's application identity is unavailable."

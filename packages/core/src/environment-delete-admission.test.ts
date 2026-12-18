@@ -58,6 +58,11 @@ describe("environment delete admission", () => {
     [undefined, false, undefined],
     [{ state: "unavailable", reason: "Ambiguous" }, false, "Ambiguous"],
     [
+      { state: "pending", reason: "Still running", application: "app" },
+      false,
+      "Still running"
+    ],
+    [
       { state: "unavailable", reason: "Unreadable", readFailed: true },
       true,
       "Unreadable"

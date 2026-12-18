@@ -46,7 +46,7 @@ describe("run-scoped deployment application identity", () => {
   it("refuses an artifact that lacks its identity payload", async () => {
     const h = fixture();
     h.downloadWorkflowArtifact.mockResolvedValue({});
-    expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject({
       state: "unavailable",
       reason: expect.stringContaining("missing")
     });
@@ -55,7 +55,7 @@ describe("run-scoped deployment application identity", () => {
   it("uses matching run evidence rather than artifact names or default models", async () => {
     const h = fixture();
     h.artifact.name = "radius-deploy-status-dev-wrong";
-    expect(await h.read("org/app", "dev", 42, "deploy")).toEqual({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toEqual({
       state: "known",
       application: "custom"
     });
@@ -78,7 +78,7 @@ describe("run-scoped deployment application identity", () => {
       ...h.progress,
       runId: undefined
     });
-    expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject({
       state: "known"
     });
     expect(h.downloadWorkflowArtifact).toHaveBeenCalledWith(
@@ -99,7 +99,7 @@ describe("run-scoped deployment application identity", () => {
       ...h.progress,
       ...change
     });
-    expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject({
       state: "unavailable"
     });
   });
@@ -115,9 +115,11 @@ describe("run-scoped deployment application identity", () => {
         h.listWorkflowArtifacts.mockResolvedValue(
           Array.from({ length: 10 }, (_, id) => ({ ...h.artifact, id }))
         );
-      expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
-        state: "unavailable"
-      });
+      expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject(
+        {
+          state: "unavailable"
+        }
+      );
       expect(h.downloadWorkflowArtifact).not.toHaveBeenCalled();
     }
   );
@@ -137,7 +139,7 @@ describe("run-scoped deployment application identity", () => {
         })
       });
 
-    expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject({
       state: "unavailable",
       reason: expect.stringContaining("conflicting")
     });
@@ -157,7 +159,7 @@ describe("run-scoped deployment application identity", () => {
         })
       })
       .mockResolvedValueOnce(h.files);
-    expect(await h.read("org/app", "dev", 42, "deploy")).toEqual({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toEqual({
       state: "known",
       application: "Custom"
     });
@@ -182,10 +184,12 @@ describe("run-scoped deployment application identity", () => {
             sequence
           })
         });
-      expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
-        state: "known",
-        application: "custom"
-      });
+      expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject(
+        {
+          state: "known",
+          application: "custom"
+        }
+      );
     }
   );
   it.each(["list", "download"] as const)(
@@ -195,21 +199,71 @@ describe("run-scoped deployment application identity", () => {
       if (phase === "list")
         h.listWorkflowArtifacts.mockRejectedValue(new Error("private denied"));
       else h.downloadWorkflowArtifact.mockRejectedValue("private denied");
-      expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
-        state: "unavailable",
-        readFailed: true,
-        reason: expect.stringContaining("[redacted] denied")
-      });
+      expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject(
+        {
+          state: "unavailable",
+          readFailed: true,
+          reason: expect.stringContaining("[redacted] denied")
+        }
+      );
     }
   );
   it("does not cache missing or unreadable evidence", async () => {
     const h = fixture();
     h.downloadWorkflowArtifact.mockResolvedValueOnce(null);
-    expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject({
       state: "unavailable"
     });
-    expect(await h.read("org/app", "dev", 42, "deploy")).toMatchObject({
+    expect(await h.read("org/app", "dev", 42, "deploy", false)).toMatchObject({
       state: "known"
+    });
+  });
+  it.each(["deploy", "delete"] as const)(
+    "reports a running %s run without identity evidence as pending, not missing or expired",
+    async (workflow) => {
+      const h = fixture();
+      h.listWorkflowArtifacts.mockResolvedValue([]);
+      const pending = {
+        state: "pending",
+        reason:
+          "The workflow run is in progress and hasn't reported its application yet."
+      };
+      expect(await h.read("org/app", "dev", 42, workflow, true)).toEqual(
+        pending
+      );
+      expect(await h.read("org/app", "dev", 42, workflow, false)).toEqual({
+        state: "unavailable",
+        reason:
+          "Application identity is unavailable; the run's identity artifact is missing or expired."
+      });
+    }
+  );
+  it("still refuses mismatched or unreadable evidence while the run is running", async () => {
+    const h = fixture();
+    h.files[DEPLOY_STATUS_FILES.progress] = JSON.stringify({
+      ...h.progress,
+      environment: "other"
+    });
+    expect(await h.read("org/app", "dev", 42, "deploy", true)).toMatchObject({
+      state: "unavailable",
+      reason: expect.stringContaining("does not match")
+    });
+    h.downloadWorkflowArtifact.mockResolvedValue(null);
+    expect(await h.read("org/app", "dev", 42, "deploy", true)).toMatchObject({
+      state: "unavailable",
+      readFailed: true
+    });
+    h.listWorkflowArtifacts.mockRejectedValue(new Error("denied"));
+    expect(await h.read("org/app", "dev", 42, "deploy", true)).toMatchObject({
+      state: "unavailable",
+      readFailed: true
+    });
+  });
+  it("reports a running run's published identity as known", async () => {
+    const h = fixture();
+    expect(await h.read("org/app", "dev", 42, "deploy", true)).toEqual({
+      state: "known",
+      application: "custom"
     });
   });
   it.each(["application", "container"])(
@@ -224,7 +278,7 @@ describe("run-scoped deployment application identity", () => {
           output: "wrong-app"
         })
       });
-      expect(await h.read("org/app", "dev", 42, "delete")).toMatchObject(
+      expect(await h.read("org/app", "dev", 42, "delete", false)).toMatchObject(
         resourceType === "application" ?
           { state: "known", application: "deleted-app" }
         : { state: "unavailable" }

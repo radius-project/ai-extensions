@@ -150,6 +150,20 @@ describe("deployment record selection", () => {
           "custom"
         )
       ).toEqual({ status: 503, error: "denied" });
+      expect(
+        deploymentIdentityRefusal(
+          {
+            ...row,
+            status: "pending",
+            identity: {
+              state: "pending",
+              reason: "still running",
+              application: "custom"
+            }
+          },
+          "custom"
+        )
+      ).toEqual({ status: 409, error: "still running" });
     });
     it.each([
       undefined,

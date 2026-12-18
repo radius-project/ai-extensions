@@ -3,6 +3,7 @@ import {
   ABANDONED_DEPLOYMENT_DESCRIPTION,
   type DeploymentApplicationIdentity
 } from "@radius-project/core";
+import { createDeploymentIdentityReader } from "./deployment-identity.js";
 import { createDeploymentLookup } from "./deployment-lookup.js";
 import { cleanupMarker } from "./deployment-cleanup-marker.js";
 import { createDeploymentRepository } from "./deployment-repository.js";
@@ -164,6 +165,7 @@ interface RecordFixture {
   headSha?: string;
   runId?: number;
   runRepository?: string;
+  runTitle?: string;
   runError?: Error;
   /** Jobs pages per attempt; by default every attempt reached control plane setup. */
   jobs?: readonly unknown[] | Error;
@@ -277,7 +279,7 @@ function resolver(
           record.runConclusion ?? "",
           record.runAttempt ?? "",
           record.headSha ?? "",
-          "",
+          record.runTitle ?? "",
           record.runId ?? runMatch[1],
           record.runRepository ?? REPO,
           "workflow_dispatch"
@@ -1945,5 +1947,128 @@ describe("repository application-name compatibility", () => {
       unavailable: true
     });
     h.assertReads();
+  });
+});
+
+describe("a run that hasn't reported its application yet", () => {
+  const PENDING_REASON =
+    "The workflow run is in progress and hasn't reported its application yet.";
+  const runningDelete: RecordFixture = {
+    ...activeRecord,
+    runPath: DELETE_WORKFLOW,
+    runTitle: "Radius - Delete dev [radius:v1 app=todo] dep-abc"
+  };
+  const runningDeploy: RecordFixture = {
+    ...activeRecord,
+    runTitle: "Radius - Deploy dev [radius:v1 app=todo] dep-abc"
+  };
+  // The real identity reader over a run with no artifacts yet.
+  const listWithoutArtifacts = (record: RecordFixture) => {
+    const h = resolver(["7"], { "7": record });
+    const listWorkflowArtifacts = vi.fn(async () => []);
+    const lookup = createDeploymentLookup({
+      repository: unexpectedRepository,
+      ghOrThrow: h.ghOrThrow,
+      readApplicationIdentity: createDeploymentIdentityReader({
+        listWorkflowArtifacts,
+        downloadWorkflowArtifact: () => {
+          throw new Error("Unexpected artifact download");
+        },
+        redactDiagnostic: String
+      }),
+      deployWorkflowFile: DEPLOY_WORKFLOW,
+      deleteWorkflowFile: DELETE_WORKFLOW
+    });
+    return { list: () => lookup.listEnvDeployment(REPO, ENVIRONMENT, "") };
+  };
+
+  it.each([
+    ["deploy", runningDeploy, "pending"],
+    ["delete", runningDelete, "deleting"]
+  ] as const)(
+    "shows a running %s with the application its title declares",
+    async (_workflow, record, status) => {
+      const { deployment } = await listWithoutArtifacts(record).list();
+      expect(deployment).toMatchObject({
+        app: "",
+        status,
+        identity: {
+          state: "pending",
+          reason: PENDING_REASON,
+          application: "todo"
+        }
+      });
+    }
+  );
+
+  it.each([
+    [
+      "an unknown application",
+      "Radius - Deploy dev [radius:v1 app=unknown] dep-abc"
+    ],
+    [
+      "another environment",
+      "Radius - Deploy prod [radius:v1 app=todo] dep-abc"
+    ],
+    ["the other workflow", "Radius - Delete dev [radius:v1 app=todo] dep-abc"],
+    ["no marker", "Radius - Deploy dev"],
+    ["no title", undefined]
+  ])("names no application when the title has %s", async (_case, runTitle) => {
+    const { deployment } = await listWithoutArtifacts({
+      ...runningDeploy,
+      runTitle
+    }).list();
+    expect(deployment?.identity).toEqual({
+      state: "pending",
+      reason: PENDING_REASON
+    });
+  });
+
+  it.each([
+    ["completed", "failure"],
+    ["", ""]
+  ])(
+    "keeps a finished or unreadable run (status %j) without evidence missing or expired",
+    async (runStatus, runConclusion) => {
+      const { deployment } = await listWithoutArtifacts({
+        ...runningDeploy,
+        state: "failure",
+        runStatus,
+        runConclusion
+      }).list();
+      expect(deployment?.identity).toEqual({
+        state: "unavailable",
+        reason:
+          "Application identity is unavailable; the run's identity artifact is missing or expired."
+      });
+    }
+  );
+
+  it("does not use the title to override evidence the run already published", async () => {
+    const h = resolver(["7"], { "7": runningDeploy });
+    const readApplicationIdentity = vi.fn(
+      async (): Promise<DeploymentApplicationIdentity> => ({
+        state: "unavailable",
+        reason: "Mismatch"
+      })
+    );
+    const { deployment } = await createDeploymentLookup({
+      repository: unexpectedRepository,
+      ghOrThrow: h.ghOrThrow,
+      readApplicationIdentity,
+      deployWorkflowFile: DEPLOY_WORKFLOW,
+      deleteWorkflowFile: DELETE_WORKFLOW
+    }).listEnvDeployment(REPO, ENVIRONMENT, "");
+    expect(deployment?.identity).toEqual({
+      state: "unavailable",
+      reason: "Mismatch"
+    });
+    expect(readApplicationIdentity).toHaveBeenCalledWith(
+      REPO,
+      ENVIRONMENT,
+      42,
+      "deploy",
+      true
+    );
   });
 });

@@ -1046,6 +1046,44 @@ describe("deployments table", () => {
   );
 
   it.each([
+    ["pending", "todo", "todo"],
+    ["deleting", "todo", "todo"],
+    ["pending", undefined, "Waiting for workflow"],
+    ["pending", HOSTILE, "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"]
+  ])(
+    "shows a %s run that hasn't reported its application as in progress (%s)",
+    async (status, application, shown) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              app: "",
+              environment: "dev",
+              status,
+              runUrl: "https://github.com/octo/app/actions/runs/8",
+              identity: {
+                state: "pending",
+                reason: "The workflow run is in progress.",
+                ...(application === undefined ? {} : { application })
+              }
+            }
+          ]
+        }
+      });
+      init(page);
+      await flushPromises();
+      const html = page.tableBody.innerHTML;
+      expect(html).toContain(`<td class="rad-table__env">${shown}</td>`);
+      expect(html).toContain("<span>The workflow run is in progress.</span>");
+      expect(html).not.toContain("Application identity unavailable");
+      expect(html).not.toContain("missing or expired");
+      expect(html).not.toContain("Monitor Graph");
+      expect(html).toContain('js-del-dep" disabled');
+      expect(html).not.toContain("js-cleanup-dep");
+    }
+  );
+
+  it.each([
     [
       "deploy",
       "https://github.com/octo/app/actions/runs/50",

@@ -63,7 +63,8 @@ export async function admitEnvironmentDelete<Operation>(
     if (identity?.state !== "known") {
       return {
         kind: "identity-unavailable",
-        readFailed: identity?.readFailed === true,
+        readFailed:
+          identity?.state === "unavailable" && identity.readFailed === true,
         reason: identity?.reason
       };
     }

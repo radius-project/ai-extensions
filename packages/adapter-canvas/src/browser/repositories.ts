@@ -86,7 +86,12 @@ export interface DeploymentInfo {
     runUrl: string;
   };
   diagnostic?: string;
-  identity?: { state: "known" } | { state: "unavailable"; reason: string };
+  identity?:
+    | { state: "known" }
+    // The run hasn't reported its application yet; `application` is only the
+    // name its title declares, for display.
+    | { state: "pending"; reason: string; application?: string }
+    | { state: "unavailable"; reason: string };
   // A newer run that failed before changing anything; this row stays current.
   preflightFailure?: { workflow: "deploy" | "delete"; runUrl: string };
   recovery?: {
@@ -202,6 +207,7 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
         app.trim() !== "" &&
         readString(identity, "application").trim().toLowerCase() ===
           app.trim().toLowerCase();
+      const declared = readString(identity, "application").trim();
       const recovery = readRecord(entry, "recovery");
       const runId = readNumber(recovery, "runId");
       const runAttempt = readNumber(recovery, "runAttempt");
@@ -281,8 +287,15 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
           }
         : {}),
         identity:
-          known ?
-            { state: "known" }
+          known ? { state: "known" }
+          : readString(identity, "state") === "pending" ?
+            {
+              state: "pending",
+              reason:
+                readString(identity, "reason") ||
+                "The workflow run is in progress and hasn't reported its application yet.",
+              ...(declared ? { application: declared } : {})
+            }
           : {
               state: "unavailable",
               reason:
