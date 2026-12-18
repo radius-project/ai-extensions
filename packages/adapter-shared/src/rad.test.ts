@@ -2195,6 +2195,21 @@ describe("writeBicepCompileConfig", () => {
       );
     });
 
+    // POSIX reports ENOTDIR when a regular file is used as a directory.
+    const itPosix = process.platform === "win32" ? it.skip : it;
+    itPosix(
+      "refuses an artifacts path that is not a directory instead of deriving a config",
+      () => {
+        const notDirectory = path.join(outside, "not-a-directory");
+        fs.writeFileSync(notDirectory, "");
+
+        expect(() =>
+          writeBicepCompileConfig(dir, notDirectory, undefined, DERIVED)
+        ).toThrow(/^ENOTDIR/);
+        expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
+      }
+    );
+
     it("compiles with links that stay inside the artifacts directory", () => {
       fs.mkdirSync(path.join(ws, "shared"));
       fs.writeFileSync(
