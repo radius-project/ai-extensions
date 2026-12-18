@@ -4041,6 +4041,15 @@ describe("environments — real loopback", () => {
     }
   });
 
+  // The headers the environment page sends with a mutation, carrying this
+  // server's own nonce, so a nonce-required route reaches its handler.
+  const pageMutationHeaders = (): Record<string, string> => ({
+    "Content-Type": "application/json",
+    Origin: new URL(baseUrl).origin,
+    "Sec-Fetch-Site": "same-origin",
+    "X-Radius-Mutation-Nonce": String(entry?.state.browserMutationNonce ?? "")
+  });
+
   it("answers GET list-environments with no-store and an empty list", async () => {
     const res = await fetch(baseUrl + "/api/list-environments");
     expect(res.status).toBe(200);
@@ -4717,7 +4726,7 @@ describe("environments — real loopback", () => {
     // active-app check or DELETE — the fail-closed guard, on the wire.
     const res = await fetch(baseUrl + "/api/delete-environment", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: pageMutationHeaders(),
       body: JSON.stringify({ repo: "octo/app" })
     });
     expect(res.status).toBe(400);
@@ -4858,7 +4867,7 @@ describe("environments — real loopback", () => {
     // a global 500. This is the malformed-input path over a real socket.
     const res = await fetch(baseUrl + "/api/delete-environment", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: pageMutationHeaders(),
       body: "not json"
     });
     expect(res.status).toBe(400);

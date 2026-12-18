@@ -2056,6 +2056,11 @@ describe("initializeEnvironmentPage", () => {
       repo: "octo/app",
       environment: "dev"
     });
+    // The page threads its own mutation nonce to the delete request, because
+    // the server refuses a delete without it.
+    expect(deleteCall?.init?.headers).toMatchObject({
+      "X-Radius-Mutation-Nonce": "browser-nonce"
+    });
     // The optimistic delete record opens the shared progress panel while the
     // operation is tracked.
     expect(page.elements[PROGRESS_IDS.panel].style.display).toBe("");

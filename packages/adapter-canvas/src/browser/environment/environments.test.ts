@@ -103,7 +103,7 @@ function renderPage(repo = "octo/app", withoutInfraSelection = false) {
   };
   const initialized = initializeEnvironmentPane(
     browser.context,
-    { repo, decisions, confirmDialog },
+    { repo, mutationNonce: "page-nonce", decisions, confirmDialog },
     withoutInfraSelection ?
       { ...dependencies, preserveInfraSelection: undefined }
     : dependencies
@@ -154,6 +154,7 @@ function renderRequiredOnly() {
     browser.context,
     {
       repo: "octo/app",
+      mutationNonce: "page-nonce",
       decisions: { confirm: () => true, notify: () => {} }
     },
     {
@@ -396,6 +397,7 @@ describe("environment pane initialization", () => {
       browser.context,
       {
         repo: "octo/app",
+        mutationNonce: "page-nonce",
         decisions: { confirm: () => true, notify: () => {} }
       },
       {
@@ -453,6 +455,7 @@ describe("environment pane initialization", () => {
       page.browser.context,
       {
         repo: "octo/app",
+        mutationNonce: "page-nonce",
         decisions: { confirm: () => true, notify: () => {} }
       },
       {
@@ -1095,7 +1098,9 @@ describe("environment rows after a rollback", () => {
 
 describe("deleteEnvironmentMessage", () => {
   const AZURE_MESSAGE =
-    'This deletes the GitHub environment "dev", removes the Radius environment from the cluster, and permanently deletes the environment\'s federated credential from its Azure app registration (which may be shared). Applications already deployed to it must be deleted first.';
+    'This permanently deletes the GitHub environment "dev", the Radius environment on its cluster, and the environment\'s private GHCR state package, which stores its Radius state.\n\n' +
+    "It also deletes the environment's federated credential from its Azure app registration, but only if Radius created that credential for this environment, no other environment uses it, and it is unchanged since Radius created it. Otherwise Radius keeps the credential and lists it in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n" +
+    "Applications already deployed to it must be deleted first.";
 
   it.each([
     ["an Azure environment", { provider: "azure" }],
@@ -1105,22 +1110,22 @@ describe("deleteEnvironmentMessage", () => {
     expect(deleteEnvironmentMessage("dev", environment)).toBe(AZURE_MESSAGE);
   });
 
-  it("names the cluster and the IAM cleanup for an AWS environment", () => {
+  it("names the cluster, the state package, and the IAM cleanup for an AWS environment", () => {
     expect(
       deleteEnvironmentMessage("dev", {
         provider: "aws",
         config: { cluster: "eks-1" }
       })
     ).toBe(
-      "This deletes the GitHub environment \"dev\" and removes the Radius environment from eks-1. It removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on eks-1 when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them. Applications already deployed to it must be deleted first."
+      'This permanently deletes the GitHub environment "dev", the Radius environment on eks-1, and the environment\'s private GHCR state package, which stores its Radius state.\n\n' +
+        "It removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on eks-1 when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them.\n\n" +
+        "Applications already deployed to it must be deleted first."
     );
   });
 
   it("falls back to a generic cluster name when an AWS environment has none recorded", () => {
     const message = deleteEnvironmentMessage("dev", { provider: "aws" });
-    expect(message).toContain(
-      "removes the Radius environment from its EKS cluster."
-    );
+    expect(message).toContain("the Radius environment on its EKS cluster,");
     expect(message).toContain("the role's access entry on its EKS cluster");
     expect(message).not.toContain("federated credential");
   });
@@ -1165,10 +1170,8 @@ describe("environment deletion", () => {
     rows.remove.dispatch("click");
     expect(page.confirmDialog.show).toHaveBeenCalledOnce();
     expect(page.confirmDialog.show.mock.calls[0][0].message).toContain("ghost");
-    // The confirm copy warns about the full blast radius: cluster teardown and
-    // the shared app-registration credential, not just the GitHub environment.
-    expect(page.confirmDialog.show.mock.calls[0][0].message).toContain(
-      "federated credential"
+    expect(page.confirmDialog.show.mock.calls[0][0].message).toBe(
+      deleteEnvironmentMessage("ghost", undefined)
     );
   });
 
@@ -1194,7 +1197,7 @@ describe("environment deletion", () => {
     rows.remove.dispatch("click");
 
     const message = page.confirmDialog.show.mock.calls[0][0].message;
-    expect(message).toContain("removes the Radius environment from eks-1");
+    expect(message).toContain("the Radius environment on eks-1");
     expect(message).toContain("repository-scoped permission policy");
     expect(message).not.toContain("Azure app registration");
   });
@@ -1216,6 +1219,10 @@ describe("environment deletion", () => {
     expect(JSON.parse(String(call?.init?.body))).toEqual({
       repo: "octo/app",
       environment: "dev"
+    });
+    expect(call?.init?.headers).toEqual({
+      "Content-Type": "application/json",
+      "X-Radius-Mutation-Nonce": "page-nonce"
     });
     // Success hands off to the shared progress panel (with the row's provider)
     // instead of refreshing the table, so cleanup and any failure surface the

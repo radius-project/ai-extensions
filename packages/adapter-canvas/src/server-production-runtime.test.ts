@@ -304,6 +304,65 @@ describe("production canvas server runtime", () => {
     }
   });
 
+  it("refuses environment deletion without the open panel's nonce before any external read", async () => {
+    const cliExec = vi.fn(() => {
+      throw new Error("An untrusted delete must not reach GitHub");
+    });
+    const server = createTestCanvasServerRuntime({
+      ...createTestMutationClaims(),
+      deploymentRuntime: createTestDeploymentRuntime(),
+      awsEnabled: false,
+      executionOwner: createEnvironmentExecutionOwner(),
+      accountContext: accountContext(),
+      environmentDeletionPorts: deletionPorts,
+      cliExec,
+      serverDependencies: {
+        preferredPort: async () => 0,
+        prepareIdentity: () => {}
+      }
+    });
+    const target = JSON.stringify({ repo: "octo/app", environment: "dev" });
+
+    try {
+      const closed = await server.getOrCreateServer(
+        "delete-env",
+        "environment"
+      );
+      const staleNonce = closed.state.browserMutationNonce;
+      await server.stopServer("delete-env", true);
+      const entry = await server.getOrCreateServer("delete-env", "environment");
+      expect(entry.state.browserMutationNonce).not.toBe(staleNonce);
+      const deleteEnvironment = (nonce: unknown, body = target) =>
+        fetch(`${entry.baseUrl}/api/delete-environment`, {
+          method: "POST",
+          headers: mutationHeaders(entry.baseUrl, nonce),
+          body
+        });
+
+      for (const nonce of ["", "not-this-panel", staleNonce]) {
+        const refused = await deleteEnvironment(nonce);
+        expect(refused.status).toBe(403);
+        expect(await json(refused)).toEqual({
+          error: "This browser mutation request is not trusted.",
+          code: "browser-mutation-validation-failed"
+        });
+      }
+      expect(cliExec).not.toHaveBeenCalled();
+      expect(operations.all()).toEqual([]);
+
+      const admitted = await deleteEnvironment(
+        entry.state.browserMutationNonce,
+        "{}"
+      );
+      expect(admitted.status).toBe(400);
+      expect(await json(admitted)).toEqual({
+        error: "repo and environment are required."
+      });
+    } finally {
+      await server.stopServer("delete-env", true);
+    }
+  });
+
   it("exercises safe read contracts and operation lookup failures repeatedly", async () => {
     const server = runtime();
     const entry = await server.getOrCreateServer("reads", "environment");

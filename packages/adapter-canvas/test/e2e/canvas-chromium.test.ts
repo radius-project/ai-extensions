@@ -3494,13 +3494,26 @@ test.describe("Radius Canvas in Chromium", () => {
     // modal driven with the deletion copy.
     const confirmTitle = page.locator("#env-confirm-title");
     await expect(confirmTitle).toHaveText("Delete environment?");
+    const confirmMessage = page.locator("#env-confirm-message");
+    await expect(confirmMessage).toContainText(
+      "the environment's private GHCR state package"
+    );
+    await expect(confirmMessage).toContainText(
+      "but only if Radius created that credential for this environment"
+    );
     const deleteAccepted = page.waitForResponse(
       (response) =>
         new URL(response.url()).pathname === "/api/delete-environment" &&
         response.request().method() === "POST"
     );
     await page.getByRole("button", { name: "Delete environment" }).click();
-    const { operationId } = (await (await deleteAccepted).json()) as {
+    const accepted = await deleteAccepted;
+    // The route refuses a delete without this panel's nonce, so the 202 is
+    // only reachable because the page sent it.
+    expect(accepted.request().headers()["x-radius-mutation-nonce"]).toBe(
+      canvas.entry.state.browserMutationNonce
+    );
+    const { operationId } = (await accepted.json()) as {
       operationId: string;
     };
     expect(operationId).toMatch(/^op_/);
