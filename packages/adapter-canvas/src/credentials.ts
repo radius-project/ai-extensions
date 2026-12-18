@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolvePluginRoot } from "./plugin-root.js";
+import { errorMessage } from "./runtime/util.js";
 
 export interface CredentialProfile {
   [key: string]: unknown;
@@ -92,10 +93,19 @@ try {
   if (isRecord(stored)) sharedCredentials = stored;
 } catch {}
 
-export function saveCredentials(): void {
+// Throws when the file cannot be written, so that no caller reports a change
+// that is not on disk.
+export function saveCredentials(
+  credentials: SharedCredentials = sharedCredentials
+): void {
   try {
-    writeFileSync(CREDS_FILE, JSON.stringify(sharedCredentials, null, 2));
-  } catch {}
+    writeFileSync(CREDS_FILE, JSON.stringify(credentials, null, 2));
+  } catch (error) {
+    throw new Error(
+      `Could not write the Radius credentials file: ${errorMessage(error)}`,
+      { cause: error }
+    );
+  }
 }
 
 // ── Credential profiles ──────────────────────────────────────────────────────
@@ -118,7 +128,21 @@ export function listCredentialProfiles(repo: string): CredentialProfile[] {
   return Array.isArray(list) ? list.filter(isRecord) : [];
 }
 
-// Upsert a profile by name (case-insensitive) for a repo, then persist.
+// Writes the repo's new profile list to the file first, and changes memory
+// only after the write succeeds. A failed write throws and leaves the stored
+// profile lists as they were, so the list never shows a change that the file
+// does not have.
+function storeProfiles(repo: string, profiles: unknown[]): void {
+  const root = profilesRoot();
+  saveCredentials({
+    ...sharedCredentials,
+    profiles: { ...root, [repo]: profiles }
+  });
+  root[repo] = profiles;
+}
+
+// Upsert a profile by name (case-insensitive) for a repo and write it to the
+// credentials file. Throws if the write fails.
 export function saveCredentialProfile(
   repo: string,
   profile: CredentialProfileInput | null | undefined
@@ -128,9 +152,8 @@ export function saveCredentialProfile(
   // persisted as an empty-string profile name.
   const name = String(profile.name || "").trim();
   if (!name) return null;
-  const root = profilesRoot();
+  // A copy, so the edits below do not reach memory before the write succeeds.
   const list = listCredentialProfiles(repo);
-  root[repo] = list;
   const entry: CredentialProfile = {
     name,
     provider: profile.provider === "aws" ? "aws" : "azure",
@@ -150,10 +173,11 @@ export function saveCredentialProfile(
   );
   if (idx >= 0) list[idx] = { ...list[idx], ...entry };
   else list.push(entry);
-  saveCredentials();
+  storeProfiles(repo, list);
   return entry;
 }
 
+// Throws if the credentials file write fails.
 export function deleteCredentialProfile(repo: string, name: unknown): boolean {
   const root = profilesRoot();
   const list = root[repo];
@@ -166,7 +190,6 @@ export function deleteCredentialProfile(repo: string, name: unknown): boolean {
     if (matches) deleted = true;
     return !matches;
   });
-  root[repo] = next;
-  saveCredentials();
+  storeProfiles(repo, next);
   return deleted;
 }

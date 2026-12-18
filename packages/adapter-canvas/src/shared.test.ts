@@ -1,7 +1,15 @@
 // Tests for credential-profile persistence (Environments → Credentials tab) and
 // for the instance-scoped graph build record.
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   listCredentialProfiles,
   saveCredentialProfile,
@@ -172,6 +180,99 @@ describe("credential profiles", () => {
     saveCredentialProfile(REPO, { name: "gone", provider: "aws" });
     expect(deleteCredentialProfile(REPO, "gone")).toBe(true);
     expect(listCredentialProfiles(REPO)).toEqual([]);
+  });
+});
+
+describe("credential file writes", () => {
+  const WRITE_FAILURE = expect.objectContaining({
+    message: expect.stringMatching(
+      /^Could not write the Radius credentials file: \S/
+    ),
+    cause: expect.any(Error)
+  });
+  let directory = "";
+  let file = "";
+
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(tmpdir(), "radius-credentials-"));
+    file = path.join(directory, "credentials.json");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  // The module reads the file path once, when it loads, so each case loads
+  // its own copy against a temporary file.
+  async function loadStore(stored: unknown) {
+    writeFileSync(file, JSON.stringify(stored));
+    vi.stubEnv("RADIUS_CREDENTIALS_FILE", file);
+    vi.resetModules();
+    return import("./credentials.js");
+  }
+
+  function readFile(): unknown {
+    return JSON.parse(readFileSync(file, "utf8"));
+  }
+
+  // A directory at the file's path makes the next write fail on any platform.
+  function blockWrites(): void {
+    rmSync(file);
+    mkdirSync(file);
+  }
+
+  it("writes saved and deleted profiles and keeps the other stored data", async () => {
+    const store = await loadStore({
+      azure: { tenantId: "t1" },
+      profiles: { "octo/other": [{ name: "other" }], [REPO]: [{ name: "a" }] }
+    });
+
+    store.saveCredentialProfile(REPO, { name: "b" });
+    expect(readFile()).toEqual({
+      azure: { tenantId: "t1" },
+      profiles: {
+        "octo/other": [{ name: "other" }],
+        [REPO]: [{ name: "a" }, expect.objectContaining({ name: "b" })]
+      }
+    });
+
+    expect(store.deleteCredentialProfile(REPO, "a")).toBe(true);
+    expect(readFile()).toEqual({
+      azure: { tenantId: "t1" },
+      profiles: {
+        "octo/other": [{ name: "other" }],
+        [REPO]: [expect.objectContaining({ name: "b" })]
+      }
+    });
+  });
+
+  it("throws and keeps the profiles when a save cannot be written", async () => {
+    const store = await loadStore({
+      profiles: { [REPO]: [{ name: "kept", region: "old" }] }
+    });
+    blockWrites();
+
+    expect(() => store.saveCredentialProfile(REPO, { name: "added" })).toThrow(
+      WRITE_FAILURE
+    );
+    expect(() =>
+      store.saveCredentialProfile(REPO, { name: "KEPT", region: "new" })
+    ).toThrow(WRITE_FAILURE);
+    expect(store.listCredentialProfiles(REPO)).toEqual([
+      { name: "kept", region: "old" }
+    ]);
+  });
+
+  it("throws and keeps the profile when a delete cannot be written", async () => {
+    const store = await loadStore({ profiles: { [REPO]: [{ name: "kept" }] } });
+    blockWrites();
+
+    expect(() => store.deleteCredentialProfile(REPO, "kept")).toThrow(
+      WRITE_FAILURE
+    );
+    expect(store.listCredentialProfiles(REPO)).toEqual([{ name: "kept" }]);
   });
 });
 describe("graph build record", () => {
