@@ -872,22 +872,26 @@ function checkLostConnections(template, baseline, app) {
 }
 
 // Every Radius.Compute/routes resource attaches to one shared Gateway. When two
-// route matches claim the same requests, the Gateway API sends them to the
-// older route, or to the earlier rule of one route, so the other workload never
-// receives them, and the deployment still succeeds (#681).
+// route rules claim the same requests, the Gateway sends them to only one of
+// the rules' workloads, and the deployment still succeeds (#681).
 //
 // The modeling skill gives each route a distinct path or host name. This check
 // decides "distinct" with the Gateway API's precedence: a longer path prefix
 // wins over a shorter one, and a route that names a host wins that host from a
-// route that names none, so those pairs are separate. Two matches overlap only
-// with the same path prefix, ignoring a trailing slash, on the same host name
-// or on no host name. The managed routes Recipe passes the Gateway only the
-// path of each rule's first match and the route's host names, so the check
+// route that names none, so those pairs are separate. Two HTTP rules overlap
+// only with the same path prefix, ignoring a trailing slash, on the same host
+// name or on no host name. The managed routes Recipe passes the Gateway only
+// the path of each rule's first match and the route's host names, so the check
 // compares only those, and a method, header, or query match does not separate
-// two routes. HTTP and TLS routes use separate listeners, and a TLS route
-// matches on host names only. The managed Gateway has no TCP or UDP listener,
-// so those kinds are not checked.
-function checkRouteOverlaps(template, app) {
+// two rules. HTTP and TLS routes use separate listeners. A TLS rule matches
+// only on its route's host names, and Contour gives the connections for a host
+// to one TLS rule, so two TLS rules on the same host names overlap, also in one
+// route. The managed Gateway has no TCP or UDP listener, so those kinds are not
+// checked.
+//
+// Routes belong to Stage 1, so in a later stage the message asks the agent to
+// report the overlap instead of changing a route.
+function checkRouteOverlaps(template, app, laterStage) {
   const claims = new Map();
   collectRouteClaims(template, claims);
   let failed = false;
@@ -898,11 +902,18 @@ function checkRouteOverlaps(template, app) {
       names.length === 2 ?
         names.join(" and ")
       : `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`;
-    const requests = kind === "TLS" ? "TLS connections" : `path ${path}`;
+    const tls = kind === "TLS";
+    const requests = tls ? "TLS connections" : `path ${path}`;
     const hostName =
       host === null ? "with no host name" : `on host name ${host}`;
+    const remedy =
+      laterStage ?
+        "Routes belong to Stage 1, so this stage must not change them. Abort the run as for a check that exits 2, and report these routes for Stage 1 to fix."
+      : tls ?
+        "A TLS route matches only on host names, so give each workload its own route with the host name that the app's deployment files, such as an Ingress, give it. If they give none, ask the user how clients tell these workloads apart. If you cannot ask, abort the run and report these routes. Do not invent a host name, and keep a route for each workload that the deployment exposes."
+      : "Give each route the path or host name that the app's deployment files, such as an Ingress, give its workload. If they give none, ask the user how clients tell these workloads apart. If you cannot ask, abort the run and report these routes. Do not invent a path or a host name, and keep a route for each workload that the deployment exposes.";
     report(
-      `${app}: error route-overlap: ${routes} claim ${requests} ${hostName}. All routes share one Gateway, which sends these requests to only one of them, and the deployment does not fail. Give each route the path or host name that the app's deployment files, such as an Ingress, give its workload. If they give none, ask the user how clients tell these workloads apart. If you cannot ask, abort the run and report these routes. Do not invent a path or a host name, and keep a route for each workload that the deployment exposes.`
+      `${app}: error route-overlap: ${routes} claim ${requests} ${hostName}. All routes share one Gateway, which sends these ${tls ? "connections" : "requests"} to only one of them, and the deployment does not fail. ${remedy}`
     );
     failed = true;
   }
@@ -910,7 +921,7 @@ function checkRouteOverlaps(template, app) {
 }
 
 // Adds each request that a route rule claims to `claims`, keyed by what the
-// Gateway compares. A resource loop counts as one route.
+// Gateway compares.
 function collectRouteClaims(
   template,
   claims,
@@ -931,9 +942,14 @@ function collectRouteClaims(
   const value = (raw, normalize) =>
     routeValue(raw, template, parameterValues, parentPath, normalize);
   for (const [symbol, resource] of Object.entries(template.resources ?? {})) {
-    // A resource that deploys only under a condition may never meet the other
-    // routes, as with two routes that each claim the root for one setting.
-    if (resource?.condition !== undefined && resource.condition !== true) {
+    // A conditional resource or a resource loop may deploy no instance, as
+    // with two routes that each claim the root for one setting. Bicep compiles
+    // every loop count to an expression, even for a literal array, so the check
+    // cannot tell how many instances a loop deploys.
+    if (
+      (resource?.condition !== undefined && resource.condition !== true) ||
+      resource?.copy !== undefined
+    ) {
       continue;
     }
     const resourcePath = parentPath ? `${parentPath}.${symbol}` : symbol;
@@ -946,7 +962,7 @@ function collectRouteClaims(
         )) {
           nestedParameterValues.set(
             name,
-            resolveTemplateString(argument?.value, template, parameterValues)
+            routeLiteral(argument?.value, template, parameterValues)
           );
         }
         collectRouteClaims(
@@ -970,9 +986,18 @@ function collectRouteClaims(
       route.kind === undefined ?
         "HTTP"
       : value(route.kind, (text) => text).text;
+    // Bicep compiles `hostnames: [for ...]` to a property loop. Its host names
+    // are known only at deployment and can be none, so they overlap only the
+    // same loop in the same template.
+    const hostLoop =
+      Array.isArray(route.copy) ?
+        route.copy.find((loop) => loop?.name === "hostnames")
+      : undefined;
     const { hostnames } = route;
     const hosts =
-      (
+      hostLoop !== undefined ?
+        [{ key: [parentPath, hostLoop], text: hostLoop.input }]
+      : (
         hostnames === undefined ||
         hostnames === null ||
         (Array.isArray(hostnames) && hostnames.length === 0)
@@ -981,15 +1006,18 @@ function collectRouteClaims(
       : (Array.isArray(hostnames) ? hostnames : [hostnames]).map((host) =>
           value(host, (text) => text.toLowerCase())
         );
-    if (kind === "TLS") {
-      for (const host of hosts) claim(kind, host, null, resourcePath);
+    if ((kind !== "HTTP" && kind !== "TLS") || !Array.isArray(route.rules)) {
+      continue;
     }
-    if (kind !== "HTTP" || !Array.isArray(route.rules)) continue;
     route.rules.forEach((rule, index) => {
-      const match = Array.isArray(rule?.matches) ? rule.matches[0] : undefined;
-      if (!isPlainObject(match)) return;
-      // The routes Recipe matches the root when the match gives no path.
-      const path = value(match.httpPath ?? "/", pathPrefix);
+      let path = null;
+      if (kind === "HTTP") {
+        const match =
+          Array.isArray(rule?.matches) ? rule.matches[0] : undefined;
+        if (!isPlainObject(match)) return;
+        // The routes Recipe matches the root when the match gives no path.
+        path = value(match.httpPath ?? "/", pathPrefix);
+      }
       for (const host of hosts) {
         claim(kind, host, path, `${resourcePath}.properties.rules[${index}]`);
       }
@@ -1002,12 +1030,34 @@ function collectRouteClaims(
 // expression in the same template, because each call of a module can pass a
 // different value.
 function routeValue(raw, template, parameterValues, scope, normalize) {
-  const resolved = resolveTemplateString(raw, template, parameterValues);
-  if (typeof resolved === "string" && !resolved.startsWith("[")) {
-    const text = normalize(resolved);
+  const literal = routeLiteral(raw, template, parameterValues);
+  if (literal !== null) {
+    const text = normalize(literal);
     return { key: text, text };
   }
   return { key: [scope, raw], text: raw };
+}
+
+// The literal that a route value has in every deployment, or null when an
+// expression decides it. Unlike resolveTemplateString, it never puts the text
+// of an expression in place of its value: "/[toLower(parameters('name'))]" is
+// the same text in every call of a module, but not the same path.
+function routeLiteral(value, template, parameterValues) {
+  if (typeof value !== "string") return null;
+  if (!isArmExpression(value)) return value;
+  const parameter = /^\[parameters\('([^']+)'\)\]$/u.exec(value);
+  const formatted =
+    /^\[format\('([^']*\{0\}[^']*)', parameters\('([^']+)'\)\)\]$/u.exec(value);
+  const name = parameter?.[1] ?? formatted?.[2];
+  if (name === undefined) return null;
+  const argument =
+    parameterValues.has(name) ?
+      parameterValues.get(name)
+    : template.parameters?.[name]?.defaultValue;
+  if (typeof argument !== "string" || isArmExpression(argument)) return null;
+  return formatted === null ? argument : (
+      formatted[1].replace("{0}", () => argument)
+    );
 }
 
 // A PathPrefix match ignores a trailing slash: /admin and /admin/ are the same.
@@ -2093,7 +2143,10 @@ async function check(
     app
   );
   const usernameCopy = checkUsernameCopies(template, app);
-  const routeOverlap = checkRouteOverlaps(template, app);
+  // radius-app-model passes neither flag, radius-app-plan passes only
+  // --provider, and radius-app-complete passes --stage complete.
+  const laterStage = stage === null ? provider !== null : stage !== "model";
+  const routeOverlap = checkRouteOverlaps(template, app, laterStage);
   const lostConnection =
     baselineTemplate !== null &&
     checkLostConnections(template, baselineTemplate, app);

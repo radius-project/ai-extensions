@@ -5522,12 +5522,51 @@ describe("route overlaps", () => {
     };
   }
 
-  function check(compiledOutput: string) {
+  function check(compiledOutput: string, args: string[] = []) {
     const directory = temporaryDirectory();
-    return runChecker(
-      directory,
-      fakeBicep(directory, sarif([]), 0, compiledOutput)
-    );
+    const env = fakeBicep(directory, sarif([]), 0, compiledOutput);
+    const app = path.join(directory, "app.bicep");
+    fs.writeFileSync(app, "");
+    return spawnSync(process.execPath, [checker, app, ...args], {
+      encoding: "utf8",
+      env: { ...process.env, ...env }
+    });
+  }
+
+  // The compiled form of `hostnames: [for d in domains: '<prefix>.${d}']`.
+  function hostLoop(prefix: string) {
+    return {
+      copy: [
+        {
+          name: "hostnames",
+          count: "[length(parameters('domains'))]",
+          input: `[format('${prefix}.{0}', parameters('domains')[copyIndex('hostnames')])]`
+        }
+      ]
+    };
+  }
+
+  // The compiled form of a resource in a loop over `(cond ? [0] : [])`, which
+  // deploys at most one instance.
+  function optional(resource: object, symbol: string, deployed: boolean) {
+    const instances =
+      deployed ?
+        "createArray(0), createArray()"
+      : "createArray(), createArray(0)";
+    return {
+      ...resource,
+      copy: {
+        name: symbol,
+        count: `[length(if(parameters('showAdmin'), ${instances}))]`
+      }
+    };
+  }
+
+  // A module route whose path is `'/${pathSegment}'`, as Bicep compiles it.
+  function siteRoute() {
+    return route([
+      rule({ httpPath: "[format('/{0}', parameters('pathSegment'))]" })
+    ]);
   }
 
   // What each finding claims: the routes, the requests, and the host name.
@@ -5654,6 +5693,12 @@ describe("route overlaps", () => {
       route([rule()], { kind: undefined }),
       route([rule()]),
       "path / with no host name"
+    ],
+    [
+      "the same host name loop",
+      route([rule()], hostLoop("shop")),
+      route([rule()], hostLoop("shop")),
+      "path / on host name [format('shop.{0}', parameters('domains')[copyIndex('hostnames')])]"
     ]
   ])("fails two routes with %s", (_name, admin, web, claim) => {
     const result = check(template({ adminRoute: admin, webRoute: web }));
@@ -5664,7 +5709,7 @@ describe("route overlaps", () => {
     ]);
   });
 
-  it("fails two TLS routes without host names", () => {
+  it("fails two TLS routes without host names, and asks only for host names", () => {
     const result = check(
       template({
         adminRoute: route([rule()], { kind: "TLS" }),
@@ -5674,8 +5719,62 @@ describe("route overlaps", () => {
 
     assert.equal(result.status, 1);
     assert.deepEqual(overlaps(result.stderr), [
-      "adminRoute and webRoute claim TLS connections with no host name"
+      "adminRoute.properties.rules[0] and webRoute.properties.rules[0] claim TLS connections with no host name"
     ]);
+    assert.match(
+      result.stderr,
+      /All routes share one Gateway, which sends these connections to only one of them, and the deployment does not fail\. A TLS route matches only on host names, so give each workload its own route with the host name that the app's deployment files, such as an Ingress, give it\. If they give none, ask the user how clients tell these workloads apart\. If you cannot ask, abort the run and report these routes\. Do not invent a host name, and keep a route for each workload that the deployment exposes\.$/mu
+    );
+  });
+
+  // Contour gives the connections for a host to one TLS rule, so the other
+  // rule's workload receives none.
+  it("names two TLS rules of one route on the same host name", () => {
+    const result = check(
+      template({
+        tlsRoute: route([rule(), rule()], {
+          kind: "TLS",
+          hostnames: ["tls.example.com"]
+        })
+      })
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "tlsRoute.properties.rules[0] and tlsRoute.properties.rules[1] claim TLS connections on host name tls.example.com"
+    ]);
+  });
+
+  it.each([
+    ["Stage 2", ["--provider", "azure"]],
+    ["Stage 3", ["--provider", "azure", "--stage", "complete"]]
+  ])("tells %s to report the routes for Stage 1", (_stage, args) => {
+    const result = check(
+      template({ adminRoute: route([rule()]), webRoute: route([rule()]) }),
+      args
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "adminRoute.properties.rules[0] and webRoute.properties.rules[0] claim path / with no host name"
+    ]);
+    assert.match(
+      result.stderr,
+      /the deployment does not fail\. Routes belong to Stage 1, so this stage must not change them\. Abort the run as for a check that exits 2, and report these routes for Stage 1 to fix\.$/mu
+    );
+  });
+
+  it("asks Stage 1 to change the routes when it names its stage", () => {
+    const result = check(
+      template({ adminRoute: route([rule()]), webRoute: route([rule()]) }),
+      ["--stage", "model", "--provider", "azure"]
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /the deployment does not fail\. Give each route the path or host name/u
+    );
   });
 
   it.each([
@@ -5729,6 +5828,40 @@ describe("route overlaps", () => {
       route([
         { ...rule(), matches: [{ httpPath: "/admin" }, { httpPath: "/" }] }
       ]),
+      route([rule()])
+    ],
+    [
+      "different host name loops",
+      route([rule()], hostLoop("admin")),
+      route([rule()], hostLoop("shop"))
+    ],
+    [
+      "a host name loop, which can be empty, and no host name",
+      route([rule()], hostLoop("admin")),
+      route([rule()])
+    ],
+    [
+      "TLS routes with different host name loops",
+      route([rule()], { kind: "TLS", ...hostLoop("admin") }),
+      route([rule()], { kind: "TLS", ...hostLoop("shop") })
+    ],
+    [
+      "TLS routes without rules, which the Gateway gives no connections",
+      route([], { kind: "TLS" }),
+      route([], { kind: "TLS" })
+    ],
+    [
+      "routes in loops of which only one deploys",
+      optional(route([rule()]), "adminRoute", false),
+      optional(route([rule()]), "webRoute", true)
+    ],
+    [
+      "a route in a module loop",
+      optional(
+        localModuleResources({ siteRoute: route([rule()]) }),
+        "adminSite",
+        false
+      ),
       route([rule()])
     ]
   ])("passes %s", (_name, admin, web) => {
@@ -5801,7 +5934,10 @@ describe("route overlaps", () => {
     ]);
   });
 
-  it("passes one route module called twice with different host names", () => {
+  // Array arguments are not resolved, so this passes whatever host names the
+  // two calls pass. It guards against comparing the module's own parameter
+  // expression across calls.
+  it("passes two calls of one route module whose host names are an unresolved array", () => {
     const site = (hostnames: string[]) =>
       localModuleResources(
         {
@@ -5821,6 +5957,65 @@ describe("route overlaps", () => {
     );
 
     assert.equal(result.status, 0, result.stderr);
+  });
+
+  it.each([
+    [
+      "a parameter whose default is an expression",
+      (serviceName: string) =>
+        localModuleResources(
+          { siteRoute: siteRoute() },
+          {
+            serviceName: { type: "string" },
+            pathSegment: {
+              type: "string",
+              defaultValue: "[toLower(parameters('serviceName'))]"
+            }
+          },
+          { serviceName: { value: serviceName } }
+        )
+    ],
+    [
+      "a variable of the module that calls it",
+      (serviceName: string) =>
+        localModuleResources(
+          {
+            siteRoute: localModuleResources(
+              { siteRoute: siteRoute() },
+              { pathSegment: { type: "string" } },
+              { pathSegment: { value: "[variables('segment')]" } }
+            )
+          },
+          { serviceName: { type: "string" } },
+          { serviceName: { value: serviceName } },
+          { segment: "[toLower(parameters('serviceName'))]" }
+        )
+    ]
+  ])(
+    "passes two calls of one route module whose path comes from %s",
+    (_name, site) => {
+      const result = check(
+        template({ adminSite: site("Admin"), shopSite: site("Shop") })
+      );
+
+      assert.equal(result.status, 0, result.stderr);
+    }
+  );
+
+  it("compares two calls of one route module whose path is a literal argument", () => {
+    const site = () =>
+      localModuleResources(
+        { siteRoute: siteRoute() },
+        { pathSegment: { type: "string" } },
+        { pathSegment: { value: "admin" } }
+      );
+
+    const result = check(template({ adminSite: site(), shopSite: site() }));
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "adminSite.siteRoute.properties.rules[0] and shopSite.siteRoute.properties.rules[0] claim path /admin with no host name"
+    ]);
   });
 
   it("compares a local module's route with the host name its caller passes", () => {
