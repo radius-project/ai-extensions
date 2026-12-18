@@ -839,7 +839,7 @@ describe("provider value rules", () => {
     assert.equal(result.status, 1);
     assert.match(
       result.stderr,
-      /error provider-value: data\.db\.properties\.tls: the check can't resolve this value, so it may be "optional", which lets a client connect without TLS/u
+      /error provider-value: data\.db\.properties\.tls: the check can't resolve this value, so it may be "optional", which lets a client connect without TLS.*Replace it only with the literal string that it always gives.*If that is "optional", or you can't tell: Do not change it\. Abort the run/u
     );
   });
 

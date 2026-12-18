@@ -458,7 +458,7 @@ export function providerValueProblems(
       const value = propertyValue(property);
       if (value === null && FAIL_CLOSED.has(property)) {
         problems.push(
-          `${resourcePath}.properties.${property}: the check can't resolve this value, so it may be "optional", which ${problemOf("optional", propertyValue)}. Write ${property} as a literal string and run the check again.`
+          `${resourcePath}.properties.${property}: the check can't resolve this value, so it may be "optional", which ${problemOf("optional", propertyValue)}. Replace it only with the literal string that it always gives, and run the check again. If that is "optional", or you can't tell: ${fixFor(property)}`
         );
         continue;
       }
