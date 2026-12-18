@@ -813,6 +813,36 @@ describe("provider value rules", () => {
     );
   });
 
+  it("fails closed on Azure for a module tls that its caller passes from a variable", () => {
+    const compiled = JSON.parse(
+      template({
+        data: localModuleResources(
+          {
+            db: radiusResource(mySqlType, {
+              database: "app",
+              username: "myadmin",
+              tls: "[parameters('tls')]"
+            })
+          },
+          { tls: { type: "string" } },
+          { tls: { value: "[variables('policy')]" } }
+        )
+      })
+    ) as Record<string, unknown>;
+    compiled.variables = { policy: "optional" };
+
+    const result = runWithProvider(
+      ["--provider", "azure"],
+      JSON.stringify(compiled)
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error provider-value: data\.db\.properties\.tls: the check can't resolve this value, so it may be "optional", which lets a client connect without TLS/u
+    );
+  });
+
   it("refuses an unknown provider before compiling", () => {
     const result = runWithProvider(["--provider", "gcp"]);
     assert.equal(result.status, 2);
@@ -1056,6 +1086,25 @@ describe("provider value rules", () => {
       ['tls: "optional" lets a client connect without TLS']
     ],
     ["azure", "Radius.Data/mySqlDatabases", { tls: "required" }, []],
+    [
+      "azure",
+      "Radius.Data/mySqlDatabases",
+      { tls: "[if(true(), 'optional', 'required')]" },
+      ['tls: the check can\'t resolve this value, so it may be "optional"']
+    ],
+    [
+      "azure",
+      "Radius.Data/postgreSqlDatabases",
+      { tls: "[format('opt{0}', 'ional')]" },
+      ["tls: the check can't resolve this value"]
+    ],
+    ["azure", "Radius.Data/postgreSqlDatabases", { database: "app" }, []],
+    [
+      "aws",
+      "Radius.Data/postgreSqlDatabases",
+      { tls: "[if(true(), 'optional', 'required')]" },
+      []
+    ],
     ["aws", "Radius.Data/postgreSqlDatabases", { tls: "optional" }, []],
     ["aws", "Radius.Data/mySqlDatabases", { tls: "optional" }, []]
   ])("on %s, checks %s %o", async (provider, type, properties, expected) => {

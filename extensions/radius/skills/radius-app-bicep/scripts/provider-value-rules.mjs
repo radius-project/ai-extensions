@@ -218,6 +218,10 @@ const azureTls = (value) =>
     "lets a client connect without TLS, and the Azure Recipe makes the server reachable from the internet, so the password and data would cross it unencrypted"
   : undefined;
 
+// Properties whose rule guards security, so a value that the check can't
+// resolve is reported instead of skipped.
+const FAIL_CLOSED = new Set(["tls"]);
+
 // For each provider and type, a function for each property that returns why a
 // value breaks the rule, or undefined. Its second argument reads another
 // property of the same resource, as literalValue returns it, or undefined when
@@ -385,7 +389,7 @@ function fixFor(property) {
     return "Do not rename a username: abort the run and report the conflict.";
   if (property === "initSql") return "Abort the run and report the conflict.";
   if (property === "tls")
-    return "Do not change it. Abort the run and report the conflict: the user can run the database in the cluster with radius-app-model, or change the source so that the client uses TLS. Ask before you change the source.";
+    return "Do not change it. Abort the run and report the conflict: the user can ask radius-app-model to run the database in the cluster, or change the source so that the client uses TLS. Ask before you change the source.";
   return "If the app reads this value from a setting, change it to a value that meets the rule. Otherwise keep it, abort the run, and report the conflict.";
 }
 
@@ -452,6 +456,12 @@ export function providerValueProblems(
     const resourcePath = parentPath ? `${parentPath}.${symbol}` : symbol;
     for (const [property, problemOf] of Object.entries(rules[type])) {
       const value = propertyValue(property);
+      if (value === null && FAIL_CLOSED.has(property)) {
+        problems.push(
+          `${resourcePath}.properties.${property}: the check can't resolve this value, so it may be "optional", which ${problemOf("optional", propertyValue)}. Write ${property} as a literal string and run the check again.`
+        );
+        continue;
+      }
       if (typeof value !== "string") continue;
       const problem = problemOf(value, propertyValue);
       if (problem === undefined) continue;
