@@ -64,7 +64,7 @@ export function createDeploymentTools(ports: DeploymentToolsPorts) {
         let refusal: string | undefined;
         const result: unknown = await ports.runtime.start(input, {
           workspace,
-          ...(!input.attemptId && input.appFile === undefined ?
+          ...(!input.attemptId ?
             {
               modelSelection: {
                 resolve: async (target) => {

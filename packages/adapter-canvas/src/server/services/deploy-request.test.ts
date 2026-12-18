@@ -436,6 +436,24 @@ describe("deployment HTTP request adapter", () => {
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
       h.finished.resolve();
     });
+
+    it.each([".radius/app.bicep", "./.radius/app.bicep"])(
+      "refuses a named %j as it refuses the Deploy button's model",
+      async (appFile) => {
+        const h = harness();
+        h.dependencies.readModelForSelection.mockImplementation(
+          files({ stage: "model" })
+        );
+        const named = await h.service.deploy({
+          instanceId: "panel",
+          body: body({ provider: "azure", appFile })
+        });
+        expect(named.status).toBe(409);
+        expect(named).toEqual(await deploy(h));
+        expect(h.dependencies.queuePreparation).toHaveBeenCalledTimes(2);
+        expectNoDeployment(h);
+      }
+    );
   });
 
   it.each([
@@ -698,7 +716,7 @@ describe("deployment HTTP request adapter", () => {
     h.checked.mockImplementation(() => check.promise);
     const result = h.service.deploy({
       instanceId: "panel",
-      body: body({ appFile: ".radius/app.bicep" })
+      body: body({ appFile: "app.bicep" })
     });
     h.close();
     check.resolve(null);

@@ -4696,8 +4696,9 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       managed: "model",
       metadata: { encoding: "none", size: 1_048_577, content: "" },
       root: true,
-      selected: ".radius/app.bicep",
-      dispatched: false
+      selected: undefined,
+      dispatched: false,
+      refused: true
     },
     {
       name: "truncated managed never uses root",
@@ -4886,8 +4887,6 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
         ).toContain(`deploy ${selected}`);
       } else {
         expect(calls).toEqual([]);
-        if (appFile === ".radius/app.bicep")
-          expect(reads).toEqual([".radius/app.bicep"]);
         expect(h.stateOf("panel-a").deployErrorKind).toBe(
           "model-preflight-failed"
         );

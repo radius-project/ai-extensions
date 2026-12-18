@@ -232,7 +232,7 @@ describe("panel-independent deployment runtime", () => {
     }
   );
 
-  it.each([undefined, "models/custom.bicep"])(
+  it.each([undefined, ".radius/app.bicep", "models/custom.bicep"])(
     "keeps repeat intent separate from pinned repair identity (%s)",
     async (appFile) => {
       const h = fixture({}, async ({ entry }) => {
@@ -258,7 +258,10 @@ describe("panel-independent deployment runtime", () => {
       expect(repair.invocation.state.deployAttempt?.appFile).toBe(selected);
       expect(repair.invocation.state.deployParams?.appFile).toBe(appFile);
       expect(repair.invocation.attemptId).toBe(first.invocation.attemptId);
-      expect(resolve).toHaveBeenCalledTimes(appFile ? 0 : 1);
+      // Only the first start checks the model. The repair does not.
+      expect(resolve).toHaveBeenCalledTimes(
+        appFile === "models/custom.bicep" ? 0 : 1
+      );
     }
   );
 
@@ -364,15 +367,77 @@ describe("panel-independent deployment runtime", () => {
     }
   );
 
-  it("never replaces an explicit file using host model selection", async () => {
+  it("never consults host model selection for another explicit file", async () => {
     const h = fixture();
     const resolve = vi.fn(async () => "other.bicep");
-    const result = await h.runtime.start(target, {
-      modelSelection: { resolve, isCurrent: () => false }
-    });
+    const result = await h.runtime.start(
+      { ...target, appFile: "models/custom.bicep" },
+      { modelSelection: { resolve, isCurrent: () => false } }
+    );
     expect(result.ok).toBe(true);
     expect(resolve).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["explicit", "other.bicep"],
+    ["explicit", null],
+    ["inherited", "other.bicep"],
+    ["inherited", null]
+  ] as const)(
+    "checks an %s .radius/app.bicep but never replaces it with %j",
+    async (source, selected) => {
+      const h = fixture();
+      if (source === "inherited") {
+        const first = await h.runtime.start(target);
+        if (!first.ok) throw new Error(first.error);
+        await expect.poll(() => h.runtime.owner.hasActiveWork()).toBe(false);
+      }
+      const resolve = vi.fn(async () => selected);
+      const result = await h.runtime.start(
+        source === "explicit" ? target : (
+          { repo: target.repo, environment: target.environment }
+        ),
+        { modelSelection: { resolve, isCurrent: () => true } }
+      );
+      if (!result.ok) throw new Error(result.error);
+      expect(resolve).toHaveBeenCalledExactlyOnceWith(target);
+      expect(result.invocation.target.appFile).toBe(".radius/app.bicep");
+      expect(result.invocation.state.deployParams?.appFile).toBe(
+        ".radius/app.bicep"
+      );
+    }
+  );
+
+  it.each(["explicit", "inherited"] as const)(
+    "refuses an %s .radius/app.bicep that the model check refuses",
+    async (source) => {
+      const h = fixture();
+      const refuse = async (): Promise<string> => {
+        throw new Error("The model needs radius-app-plan.");
+      };
+      if (source === "inherited") {
+        const first = await h.runtime.start(target);
+        if (!first.ok) throw new Error(first.error);
+        await expect.poll(() => h.runtime.owner.hasActiveWork()).toBe(false);
+      }
+      const result = await h.runtime.start(
+        source === "explicit" ? target : (
+          { repo: target.repo, environment: target.environment }
+        ),
+        { modelSelection: { resolve: refuse, isCurrent: () => true } }
+      );
+      expect(result).toEqual({
+        ok: false,
+        status: 503,
+        error:
+          "Could not resolve the application model: The model needs radius-app-plan."
+      });
+      expect(h.createExecution).toHaveBeenCalledTimes(
+        source === "inherited" ? 1 : 0
+      );
+      expect(h.runtime.owner.hasActiveWork()).toBe(false);
+    }
+  );
 
   it.each(["retained", "retired"] as const)(
     "resolves a new selection without reusing a %s prior model",
