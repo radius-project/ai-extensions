@@ -3703,6 +3703,61 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(page.locator("#env-progress-panel")).toBeHidden();
   });
 
+  test("shows a refused environment delete in the page error banner, not in a browser dialog @safety", async ({
+    page,
+    canvas
+  }) => {
+    // An environment without an Azure or AWS identity cannot be deleted, so
+    // the delete route refuses it before any operation starts.
+    await setScenarioWithoutActiveDeployment(canvas, []);
+    const dialogs: string[] = [];
+    page.on("dialog", (dialog) => {
+      dialogs.push(dialog.message());
+      dialog.dismiss().catch(() => undefined);
+    });
+    const refusal = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/delete-environment" &&
+        response.request().method() === "POST"
+    );
+
+    await gotoCanvas(page, canvas, "environment");
+    const deleteEnvironment = page.locator(".js-delete-env").first();
+    await deleteEnvironment.click();
+    await expect(page.locator("#env-confirm-title")).toHaveText(
+      "Delete environment?"
+    );
+    await page.getByRole("button", { name: "Delete environment" }).click();
+
+    expect((await refusal).status()).toBe(400);
+    const banner = page.locator("#env-error-banner");
+    await expect(banner).toBeVisible();
+    await expect(page.locator("#env-error-banner-text")).toHaveText(
+      /^Deleting this environment isn't supported: .* "fixture-environment" was not deleted\.$/
+    );
+    await expect(deleteEnvironment).toBeEnabled();
+    await expect(page.locator("#env-progress-panel")).toBeHidden();
+    expect(dialogs).toEqual([]);
+    await expectNoWcagViolations(page);
+
+    // The next attempt is refused for a different reason. Its dialog explains
+    // it, and the first refusal must not stay on the page behind it.
+    await canvas.setScenario(defaultFakeCliScenario());
+    const conflict = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/delete-environment" &&
+        response.request().method() === "POST"
+    );
+    await deleteEnvironment.click();
+    await page.getByRole("button", { name: "Delete environment" }).click();
+    expect((await conflict).status()).toBe(409);
+    await expect(page.locator("#env-confirm-title")).toHaveText(
+      "Delete the application first"
+    );
+    await page.getByRole("button", { name: "Stay here" }).click();
+    await expect(banner).toBeHidden();
+  });
+
   test("does not expose a pre-existing credential cache in browser state, requests, logs, or artifacts @safety", async ({
     page,
     canvas
@@ -6560,6 +6615,119 @@ test.describe("Radius Canvas in Chromium", () => {
         await expect(page.locator("#aws-region")).toBeEditable();
       } finally {
         releaseSave();
+        await page.unrouteAll({ behavior: "wait" });
+        await prepareCredentialStoreIsolation();
+      }
+    });
+
+    test("shows credential save errors in the form, not in a browser dialog @safety", async ({
+      page,
+      canvas
+    }) => {
+      const dialogs: string[] = [];
+      page.on("dialog", (dialog) => {
+        dialogs.push(dialog.message());
+        dialog.dismiss().catch(() => undefined);
+      });
+      await openAwsCredentialForm(page, canvas);
+      await page.locator("#btn-verify-aws").click();
+      await expect(page.locator("#save-cred-btn")).toBeEnabled();
+      const saveError = page.locator("#cred-save-error");
+      await expect(saveError).toBeHidden();
+
+      await page.locator("#cred-name-input").fill("");
+      await page.locator("#save-cred-btn").click();
+      await expect(saveError).toBeVisible();
+      await expect(saveError).toHaveAttribute("role", "alert");
+      await expect(saveError).toHaveText("Please enter a profile name.");
+      await expectNoWcagViolations(page);
+
+      // The save route checks the AWS session again, so credentials that
+      // expire after verification fail the save on the server.
+      const expired = defaultFakeCliScenario();
+      const sts = expired.commands.find(
+        (command) => command.tool === "aws" && command.argsPrefix?.[0] === "sts"
+      );
+      if (!sts) throw new Error("AWS STS command is not modeled");
+      sts.exitCode = 254;
+      sts.stdout = "";
+      sts.stderr =
+        "An error occurred (ExpiredToken) when calling the GetCallerIdentity operation: The security token included in the request is expired";
+      await canvas.setScenario(expired);
+      try {
+        await page.locator("#cred-name-input").fill("aws-verification");
+        await expect(saveError).toBeHidden();
+        await page.locator("#save-cred-btn").click();
+        await expect(saveError).toHaveText(
+          "Could not save profile: The AWS credentials have expired. Refresh your configured credential provider, then verify again."
+        );
+        await expect(page.locator("#save-cred-btn")).toBeEnabled();
+
+        // Following the message, the user refreshes the session and verifies
+        // again. The old error must not stay above the enabled Save button.
+        await canvas.setScenario(defaultFakeCliScenario());
+        await page.locator("#btn-verify-aws").click();
+        await expect(page.locator("#cred-verify-status")).toContainText(
+          "Credentials verified"
+        );
+        await expect(saveError).toBeHidden();
+        await page.locator("#save-cred-btn").click();
+        await expect(page.locator("#cred-success-banner")).toContainText(
+          "Successfully created credential profile aws-verification"
+        );
+        await expect(saveError).toBeHidden();
+        expect(dialogs).toEqual([]);
+      } finally {
+        await prepareCredentialStoreIsolation();
+      }
+    });
+
+    test("shows a failed profile delete above the profile table and clears the creation banner @safety", async ({
+      page,
+      canvas
+    }) => {
+      const dialogs: string[] = [];
+      page.on("dialog", (dialog) => {
+        dialogs.push(dialog.message());
+        dialog.dismiss().catch(() => undefined);
+      });
+      await openAwsCredentialForm(page, canvas);
+      await page.locator("#btn-verify-aws").click();
+      await page.locator("#save-cred-btn").click();
+      const created = page.locator("#cred-success-banner");
+      await expect(created).toContainText(
+        "Successfully created credential profile aws-verification"
+      );
+      const row = page.locator("tr", { hasText: "aws-verification" });
+      const deleteProfile = row.getByRole("button", { name: "Delete Profile" });
+      const deleteError = page.locator("#cred-delete-error");
+      const confirmDelete = page
+        .getByRole("dialog", { name: "Delete credential profile?" })
+        .getByRole("button", { name: "Delete profile", exact: true });
+      // The delete request never reaches the server, as when the canvas
+      // process has stopped.
+      await page.route("**/api/delete-credential-profile", (route) =>
+        route.abort("failed")
+      );
+      try {
+        await deleteProfile.click();
+        await confirmDelete.click();
+        await expect(deleteError).toBeVisible();
+        await expect(deleteError).toHaveAttribute("role", "alert");
+        await expect(deleteError).toHaveText(
+          "Could not delete the credential profile. Please try again."
+        );
+        await expect(created).toBeHidden();
+        await expect(deleteProfile).toBeEnabled();
+        await expectNoWcagViolations(page);
+
+        await page.unrouteAll({ behavior: "wait" });
+        await deleteProfile.click();
+        await confirmDelete.click();
+        await expect(row).toHaveCount(0);
+        await expect(deleteError).toBeHidden();
+        expect(dialogs).toEqual([]);
+      } finally {
         await page.unrouteAll({ behavior: "wait" });
         await prepareCredentialStoreIsolation();
       }

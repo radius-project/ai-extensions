@@ -124,6 +124,8 @@ const REQUIRED_ELEMENTS = [
   "cred-success-banner",
   "cred-success-banner-text",
   "cred-success-banner-close",
+  "cred-delete-error",
+  "cred-save-error",
   "cred-verify-status",
   "cred-verify-hint",
   "cred-ghcr-status",

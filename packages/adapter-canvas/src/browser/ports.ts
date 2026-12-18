@@ -212,7 +212,6 @@ export interface DownloadPort {
 
 export interface DialogPort {
   confirm(message: string): boolean;
-  notify(message: string): void;
 }
 
 export interface LoggerPort {
