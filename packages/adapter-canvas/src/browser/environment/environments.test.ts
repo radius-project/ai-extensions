@@ -1098,8 +1098,8 @@ describe("environment rows after a rollback", () => {
 
 describe("deleteEnvironmentMessage", () => {
   const AZURE_MESSAGE =
-    'This permanently deletes the GitHub environment "dev", the Radius environment on its cluster, and the environment\'s private GHCR state package, which stores its Radius state.\n\n' +
-    "It also deletes the environment's federated credentials from its Azure app registration, but only those that Radius can prove it created for this environment alone and that are unchanged since. Radius keeps any other credential and lists it in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n" +
+    'This permanently deletes the GitHub environment "dev", the Radius environment on its cluster, and the environment\'s GHCR state package, which stores its Radius state.\n\n' +
+    "It also deletes the environment's federated credentials from its Azure app registration, but only those that Radius can prove it created for this environment alone and that are unchanged since. Radius keeps any other credential and shows a warning in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n" +
     "Applications already deployed to it must be deleted first.";
 
   it.each([
@@ -1117,8 +1117,8 @@ describe("deleteEnvironmentMessage", () => {
         config: { cluster: "eks-1" }
       })
     ).toBe(
-      'This permanently deletes the GitHub environment "dev", the Radius environment on eks-1, and the environment\'s private GHCR state package, which stores its Radius state.\n\n' +
-        "It removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on eks-1 when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them.\n\n" +
+      'This permanently deletes the GitHub environment "dev", the Radius environment on eks-1, and the environment\'s GHCR state package, which stores its Radius state.\n\n' +
+        "From the deploy IAM role, it removes this environment's trust subjects and permission policy, and the environment's app permissions boundary if Radius created it. It removes the repository's app-roles policy only when no other environment of the repository uses the role, and the role's access entry on eks-1 only when nothing else uses it. It keeps the role, the account's GitHub identity provider, and any trust subject that other environments or repositories may also present. The progress panel lists what it removed and what it kept.\n\n" +
         "Applications already deployed to it must be deleted first."
     );
   });
@@ -1198,7 +1198,7 @@ describe("environment deletion", () => {
 
     const message = page.confirmDialog.show.mock.calls[0][0].message;
     expect(message).toContain("the Radius environment on eks-1");
-    expect(message).toContain("repository-scoped permission policy");
+    expect(message).toContain("app permissions boundary");
     expect(message).not.toContain("Azure app registration");
   });
 

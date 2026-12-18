@@ -2,4 +2,4 @@
 "radius": patch
 ---
 
-**Fixed:** The Delete environment confirmation now lists every permanent effect. It says the environment's private GHCR state package is deleted, and that Radius deletes the environment's Azure federated credentials only when it can prove it created them for this environment alone and they have not changed. Before, it did not mention the state package and said the credential was always deleted.
+**Fixed:** The Delete environment confirmation now says that deletion also permanently deletes the environment's GHCR state package. For Azure, it says Radius deletes only the federated credentials it can prove it created for this environment alone and that are unchanged, and warns in the progress panel about any it keeps. For AWS, it names the IAM items Radius removes from the deploy role and when it keeps them. Before, it did not mention the state package, said the Azure credential was always deleted, and gave an incomplete list of the AWS changes.

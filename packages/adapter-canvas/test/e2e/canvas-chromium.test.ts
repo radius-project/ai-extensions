@@ -3496,7 +3496,7 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(confirmTitle).toHaveText("Delete environment?");
     const confirmMessage = page.locator("#env-confirm-message");
     await expect(confirmMessage).toContainText(
-      "the environment's private GHCR state package"
+      "and the environment's GHCR state package"
     );
     await expect(confirmMessage).toContainText(
       "but only those that Radius can prove it created for this environment alone"
@@ -7326,7 +7326,7 @@ test.describe("Radius Canvas in Chromium", () => {
       const confirmTitle = page.locator("#env-confirm-title");
       await expect(confirmTitle).toHaveText("Delete environment?");
       await expect(page.locator("#env-confirm-message")).toContainText(
-        "and the role's access entry on fixture-eks when nothing else can use it"
+        "and the role's access entry on fixture-eks only when nothing else uses it"
       );
       const deleteAccepted = page.waitForResponse(
         (response) =>
