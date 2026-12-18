@@ -47,6 +47,8 @@ import {
   AWS_REPAIR_STATUS_ID,
   COPILOT_DEPLOY_PATH,
   COPILOT_DEPLOY_POLL_MS,
+  COPILOT_NOT_STARTED_NOTE,
+  COPILOT_START_SOFT_LIMIT_MS,
   COPILOT_PUBLISH_BUTTON_ID,
   COPILOT_PUBLISH_STATUS_ID,
   DEPLOY_STATUS_PATH,
@@ -3100,7 +3102,10 @@ describe("deploy flow", () => {
         expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
         expect(page.progressSubtitle.innerHTML).not.toContain("dev failed");
         expect(inlineMessage(page.inlineStatus)).toBe("");
-        expect(page.deployBtn.disabled).toBe(true);
+        // The newer wait still blocks Deploy until its own soft limit.
+        expect(page.deployBtn.disabled).toBe(
+          ticks * DEPLOY_WORKFLOW_POLL_MS < COPILOT_START_SOFT_LIMIT_MS
+        );
       }
     );
 
@@ -3516,6 +3521,45 @@ describe("deploy flow", () => {
         expect(page.deployBtn.disabled).toBe(false);
       }
     );
+
+    it("says Copilot hasn't started after a while, re-enables Deploy, and keeps watching", async () => {
+      // Also without the note's markup, Deploy still works again.
+      {
+        const bare = await handOff("", {
+          withProgressModal: false,
+          withProgressModalElement: false
+        });
+        bare.page.deployBtn.dispatch("click");
+        await flushPromises();
+        bare.page.browser.clock.tick(COPILOT_START_SOFT_LIMIT_MS);
+        await flushPromises();
+        expect(bare.page.deployBtn.disabled).toBe(false);
+      }
+
+      const { page, polls, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      const limit = COPILOT_START_SOFT_LIMIT_MS / COPILOT_DEPLOY_POLL_MS;
+      for (let count = 1; count < limit; count++) await tick();
+      expect(page.deployBtn.disabled).toBe(true);
+      expect(page.failRepairNote.textContent).not.toBe(
+        COPILOT_NOT_STARTED_NOTE
+      );
+
+      await tick();
+
+      expect(page.failRepairNote.textContent).toBe(COPILOT_NOT_STARTED_NOTE);
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.deployBtn.disabled).toBe(false);
+      expect(page.deployBtn.getAttribute("title")).toBeNull();
+      const seen = polls();
+      report({ generation: 4, status: "in_progress", runUrl: "" });
+      await tick();
+      expect(polls()).toBe(seen + 1);
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+    });
 
     it("treats a hand-off without a generation as waiting for any deploy", async () => {
       const { page, report, tick } = await handOff();

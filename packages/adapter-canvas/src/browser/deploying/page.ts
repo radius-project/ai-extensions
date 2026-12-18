@@ -76,6 +76,12 @@ export const COPILOT_PUBLISH_STATUS_ID = "deploy-copilot-publish-status";
 // minutes on the modeling stages first, so the page waits until it starts or
 // the user closes the dialog.
 export const COPILOT_DEPLOY_POLL_MS = 5000;
+// After this long without a deploy from Copilot, the dialog says so and
+// Deploy works again, but the page keeps watching: the user may still be
+// answering Copilot's question, or a stage may still be running.
+export const COPILOT_START_SOFT_LIMIT_MS = 5 * 60 * 1000;
+export const COPILOT_NOT_STARTED_NOTE =
+  "Copilot hasn't started a deploy yet. Check the chat.";
 
 // Safety caps: a deploy-status poll that goes this many ticks without the
 // server confirming the same deploy is still running falls back to whatever
@@ -1707,7 +1713,18 @@ export function initializeDeployingPage(
     let startNotified = false;
     let ticks = 0;
     const refreshList = createInFlightListRefresh();
+    let waitedTicks = 0;
     const poll = entry.every(COPILOT_DEPLOY_POLL_MS, () => {
+      const current = copilotWait;
+      if (
+        current?.preparing &&
+        ++waitedTicks * COPILOT_DEPLOY_POLL_MS >= COPILOT_START_SOFT_LIMIT_MS
+      ) {
+        current.preparing = false;
+        if (failRepairNote)
+          failRepairNote.textContent = COPILOT_NOT_STARTED_NOTE;
+        refreshDeployBtn();
+      }
       if (started && ++ticks > DEPLOY_WORKFLOW_POLL_LIMIT) {
         stopCopilotWait();
         if (progressModal) progressModal.style.display = "none";
