@@ -205,6 +205,26 @@ describe("direct deployment tools", () => {
       }
     );
 
+    it("refuses a repeat that inherits a named .radius/app.bicep once the model needs later stages", async () => {
+      const { tools, runtime, readModel } = fixture();
+      readModel.mockResolvedValue({ status: "missing" });
+      expect(await tools.start(target)).toContain("started");
+      await expect.poll(() => runtime.owner.hasActiveWork()).toBe(false);
+      const first = runtime.owner.lookup();
+      if (first.kind !== "found") throw new Error("Missing first deployment");
+      expect(first.invocation.state.deployParams?.appFile).toBe(
+        ".radius/app.bicep"
+      );
+      readModel.mockImplementation(files({ stage: "model" }));
+      expect(
+        await tools.start({
+          repo: target.repo,
+          environment: target.environment
+        })
+      ).toContain("needs radius-app-plan, then radius-app-complete for azure");
+      expect(runtime.owner.lookup()).toEqual(first);
+    });
+
     it("deploys a ready model that GitHub has", async () => {
       const { tools, readModel, readModelOnGitHub } = fixture();
       const ready = files({ stage: "complete", provider: "azure" });
