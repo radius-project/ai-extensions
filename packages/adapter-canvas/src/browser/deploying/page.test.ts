@@ -3124,6 +3124,67 @@ describe("deploy flow", () => {
       }
     );
 
+    it("does not let a closed deploy's late hand-off take over a newer dialog", async () => {
+      const { page, polls } = await handOff();
+      const first = createDeferred<HttpResponse>();
+      page.browser.net.handle(DEPLOY_PATH, () => first.promise);
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      page.browser.net.handle(DEPLOY_PATH, () => new Promise(() => {}));
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+
+      first.resolve(
+        jsonResponse(
+          { error: HANDED, severity: "info", copilot: { since: 3 } },
+          false,
+          409
+        )
+      );
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).not.toContain("Copilot is getting");
+      expect(polls()).toBe(0);
+    });
+
+    it("stops following Copilot's deploy when the user starts another one", async () => {
+      const { page, polls, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+      await tick();
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      const seen = polls();
+      page.browser.net.handle(DEPLOY_PATH, () => new Promise(() => {}));
+
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      await tick();
+
+      expect(polls()).toBe(seen);
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+    });
+
+    it("replaces an earlier wait with a newer hand-off", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+      await tick();
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.browser.clock.intervals).toBe(1);
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+    });
+
     it("keeps a dialog closed before the hand-off answered, and says Copilot took over", async () => {
       const { page, polls } = await handOff();
       const answer = createDeferred<HttpResponse>();

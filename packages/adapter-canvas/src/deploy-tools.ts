@@ -184,7 +184,7 @@ export function deployPreparationPrompt(
       `, and then deploy to environment \`${environment}\`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.`,
     `Run \`git branch --show-current\` again, and if it does not print \`${branch}\`, tell the user that the workspace changed branch and nothing was deployed, and stop. ` +
       (paths ?
-        `If \`${status}\` still lists files, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. Then run \`${push}\`.`
+        `Run \`${status}\` again. If it lists a file the user did not approve, ask again before you continue. If it lists files, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. Then run \`${push}\`.`
       : `Then run \`${push}\`.`) +
       " Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
     `Call the radius_deploy tool with repo ${JSON.stringify(repo)}, branch ${JSON.stringify(branch)}, environment ${JSON.stringify(environment)}, and provider ${JSON.stringify(provider)}. Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.`

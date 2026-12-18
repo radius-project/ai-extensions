@@ -504,6 +504,10 @@ export function initializeDeployingPage(
   let hasApplications = false;
   let hasEnvironments = false;
   const overrides = new Map<string, DeploymentOverride>();
+  // Advanced whenever the user closes the deploy dialog or starts another
+  // deploy, so a late answer can tell whether its dialog is still the one on
+  // screen.
+  let dialogTurn = 0;
   // The dialog's wait for a deploy that Copilot starts in the chat. Deploy is
   // blocked until that deploy starts; after that its pending row blocks it.
   let copilotWait: {
@@ -1662,6 +1666,8 @@ export function initializeDeployingPage(
     since: number;
     message: string;
   }): void => {
+    // One wait at a time: a newer hand-off replaces the one still followed.
+    stopCopilotWait();
     resetDeployModal();
     if (progressTitle) {
       progressTitle.innerHTML = `Copilot is getting <strong>${escapeBrowserHtml(wait.app)}</strong> ready to deploy to <strong>${escapeBrowserHtml(wait.environment)}</strong>`;
@@ -1966,6 +1972,7 @@ export function initializeDeployingPage(
 
   if (backBtn) {
     entry.on(backBtn, "click", () => {
+      dialogTurn++;
       stopCopilotWait();
       if (progressModal) progressModal.style.display = "none";
       resetDeployModal();
@@ -1976,6 +1983,7 @@ export function initializeDeployingPage(
   if (progressModal) {
     entry.on(progressModal, "click", (event) => {
       if (event.target === progressModal) {
+        dialogTurn++;
         stopCopilotWait();
         progressModal.style.display = "none";
         resetDeployModal();
@@ -2000,6 +2008,9 @@ export function initializeDeployingPage(
     const app = appSelect.value;
     if (!options.repo || !environment || !app) return;
     const provider = providerFor(providers, environment);
+    const turn = ++dialogTurn;
+    // The dialog follows one deploy: a new one stops following Copilot's.
+    stopCopilotWait();
     resetDeployModal();
     // Optimistically show this row as "Pending" for the duration of the run;
     // a real GitHub deployment record doesn't exist until the job starts.
@@ -2199,7 +2210,7 @@ export function initializeDeployingPage(
         overrides.delete(key);
         const copilot = readRecord(result.payload, "copilot");
         // A dialog the user closed while the request was out stays closed.
-        if (copilot && progressModal?.style.display !== "none") {
+        if (copilot && turn === dialogTurn) {
           waitForCopilotDeploy({
             app,
             environment,
