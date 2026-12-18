@@ -1099,7 +1099,7 @@ describe("environment rows after a rollback", () => {
 describe("deleteEnvironmentMessage", () => {
   const AZURE_MESSAGE =
     'This permanently deletes the GitHub environment "dev", the Radius environment on its cluster, and the environment\'s private GHCR state package, which stores its Radius state.\n\n' +
-    "It also deletes the environment's federated credential from its Azure app registration, but only if Radius created that credential for this environment, no other environment uses it, and it is unchanged since Radius created it. Otherwise Radius keeps the credential and lists it in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n" +
+    "It also deletes the environment's federated credentials from its Azure app registration, but only those that Radius can prove it created for this environment alone and that are unchanged since. Radius keeps any other credential and lists it in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n" +
     "Applications already deployed to it must be deleted first.";
 
   it.each([

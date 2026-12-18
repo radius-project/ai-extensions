@@ -3499,7 +3499,7 @@ test.describe("Radius Canvas in Chromium", () => {
       "the environment's private GHCR state package"
     );
     await expect(confirmMessage).toContainText(
-      "but only if Radius created that credential for this environment"
+      "but only those that Radius can prove it created for this environment alone"
     );
     const deleteAccepted = page.waitForResponse(
       (response) =>

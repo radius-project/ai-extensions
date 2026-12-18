@@ -234,7 +234,8 @@ function normalizeNamespace(value: string | undefined): string {
 // The delete confirmation names what leaves the cloud account and what stays.
 // Every deletion also deletes the environment's GHCR state package, and an
 // Azure deletion deletes a federated credential only when its provenance proves
-// it belongs to this environment alone (credential-provenance.ts).
+// it belongs to this environment alone and is unchanged
+// (planCredentialReclamation in credential-provenance.ts).
 export function deleteEnvironmentMessage(
   name: string,
   environment:
@@ -246,7 +247,7 @@ export function deleteEnvironmentMessage(
     const cluster = environment.config?.cluster || "its EKS cluster";
     return `This permanently deletes the GitHub environment "${name}", the Radius environment on ${cluster}, and the environment's private GHCR state package, which stores its Radius state.\n\nIt removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on ${cluster} when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them.\n\n${applications}`;
   }
-  return `This permanently deletes the GitHub environment "${name}", the Radius environment on its cluster, and the environment's private GHCR state package, which stores its Radius state.\n\nIt also deletes the environment's federated credential from its Azure app registration, but only if Radius created that credential for this environment, no other environment uses it, and it is unchanged since Radius created it. Otherwise Radius keeps the credential and lists it in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n${applications}`;
+  return `This permanently deletes the GitHub environment "${name}", the Radius environment on its cluster, and the environment's private GHCR state package, which stores its Radius state.\n\nIt also deletes the environment's federated credentials from its Azure app registration, but only those that Radius can prove it created for this environment alone and that are unchanged since. Radius keeps any other credential and lists it in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n${applications}`;
 }
 
 export function findNamespaceConflict(
