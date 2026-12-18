@@ -64,7 +64,12 @@ import { createSelectedNamespaceClaimsPorts } from "../../src/server/services/cr
 import { DIFF_RETRY_MS } from "../../src/browser/pages/graph-diff-page.js";
 import { GRAPH_RETRY_MAX_MS } from "../../src/browser/pages/graph-page.js";
 import { PLAN_RETRY_MS } from "../../src/browser/pages/planned-graph-page.js";
-import { DEPLOYED_GRAPH_POLL_MS } from "../../src/browser/pages/deployed-graph-page.js";
+import {
+  DEPLOYED_GRAPH_POLL_MS,
+  DEPLOYED_STATE_POLL_FAST_WINDOW_MS,
+  DEPLOYED_STATE_POLL_MS,
+  DEPLOYED_STATE_POLL_SLOW_MS
+} from "../../src/browser/pages/deployed-graph-page.js";
 import {
   ARTIFACT_PAGE_SIZE,
   DEPLOY_COMPLETED_UNCONFIRMED_MESSAGE,
@@ -592,9 +597,12 @@ async function seed(canvas: CanvasHarness): Promise<void> {
 // and processed in real time before the next check is scheduled. Step the
 // clock until exactly one more listing arrives and the page has had time to
 // act on it, so neither a slow answer nor an extra listing goes unnoticed.
+// The Deployments page asks for a fresh listing; the Deployed graph page reads
+// the cached one.
 async function nextDeleteCheck(
   page: Page,
-  listings: readonly { fresh: boolean }[]
+  listings: readonly { fresh: boolean }[],
+  fresh = true
 ): Promise<void> {
   const before = listings.length;
   await expect
@@ -608,7 +616,7 @@ async function nextDeleteCheck(
     .toBe(before + 1);
   await page.waitForTimeout(LISTING_LATENCY_MS + 300);
   expect(listings).toHaveLength(before + 1);
-  expect(listings.at(-1)?.fresh).toBe(true);
+  expect(listings.at(-1)?.fresh).toBe(fresh);
 }
 
 async function expectNoMoreDeleteChecks(
@@ -10934,11 +10942,14 @@ test.describe("Radius Canvas in Chromium", () => {
         }
       ]
     };
-    const listings: string[] = [];
+    const listings: { fresh: boolean }[] = [];
+    let graphLoads = 0;
     await page.clock.install();
     await routeDeployedPage(page, () => null);
     await page.route("**/api/list-deployments**", async (route) => {
-      listings.push(route.request().url());
+      listings.push({
+        fresh: new URL(route.request().url()).searchParams.get("fresh") === "1"
+      });
       await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
       await route.fulfill({
         status: 200,
@@ -10946,57 +10957,49 @@ test.describe("Radius Canvas in Chromium", () => {
         body: JSON.stringify({ ...listing, deleteLogin: "fixture-user" })
       });
     });
-    const nextCheck = async (): Promise<void> => {
-      const before = listings.length;
-      await expect
-        .poll(
-          async () => {
-            if (listings.length === before) await page.clock.fastForward(1000);
-            return listings.length;
-          },
-          { intervals: [50], timeout: 20_000 }
-        )
-        .toBe(before + 1);
-      await page.waitForTimeout(LISTING_LATENCY_MS + 300);
-    };
+    await page.route("**/api/deployed-graph**", async (route) => {
+      graphLoads++;
+      await route.fallback();
+    });
+    const pageNow = (): Promise<number> => page.evaluate(() => Date.now());
 
     await gotoCanvas(page, canvas, "deployed");
     const action = page.locator("#deployed-delete-btn");
-    await expect(page.locator("#deployed-inline-status")).toContainText(
+    const inline = page.locator("#deployed-inline-status");
+    await expect(inline).toContainText(
       "Could not identify GitHub deployment 12"
     );
     await expect(action).toBeDisabled();
     await expect.poll(() => listings.length).toBe(1);
-    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
     listing = { deployments: [row("")] };
-    await nextCheck();
+    await nextDeleteCheck(page, listings, false);
+    await expect(inline).toBeHidden();
     await expect(action).toHaveText("Delete Deployment");
     await expect(action).toBeDisabled();
 
-    // One jump past three minutes fires the pending check, after which the
+    // One jump past the fast window fires the pending check, after which the
     // page checks once a minute rather than every few seconds.
-    await page.clock.fastForward(200_000);
-    await expect.poll(() => listings.length).toBe(3);
-    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
-    await page.clock.fastForward(50_000);
-    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
-    expect(listings).toHaveLength(3);
-    await nextCheck();
+    const beforeJump = listings.length;
+    await page.clock.fastForward(DEPLOYED_STATE_POLL_FAST_WINDOW_MS);
+    await expect.poll(() => listings.length).toBe(beforeJump + 1);
+    const windowEnd = await pageNow();
+    await nextDeleteCheck(page, listings, false);
+    expect((await pageNow()) - windowEnd).toBeGreaterThanOrEqual(
+      DEPLOYED_STATE_POLL_SLOW_MS - DEPLOYED_STATE_POLL_MS
+    );
 
     listing = { deployments: [row("radius-app")] };
-    await nextCheck();
+    await nextDeleteCheck(page, listings, false);
     await expect(action).toHaveText("Deleting…");
 
+    const graphLoadsBefore = graphLoads;
     listing = { deployments: [] };
-    await nextCheck();
+    await nextDeleteCheck(page, listings, false);
     await expect(action).toHaveText("Deploy Application");
-    const stopped = listings.length;
-    for (let minute = 0; minute < 5; minute++) {
-      await page.clock.fastForward(60_000);
-      await page.waitForTimeout(50);
-    }
-    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
-    expect(listings).toHaveLength(stopped);
+    await expect(inline).toBeHidden();
+    // The deleted deployment's graph is replaced without a reload.
+    await expect.poll(() => graphLoads).toBe(graphLoadsBefore + 1);
+    await expectNoMoreDeleteChecks(page, listings);
   });
 
   // The forced delete starts on the Deployed graph page and is followed on the
