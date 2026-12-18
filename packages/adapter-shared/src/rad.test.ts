@@ -2158,6 +2158,43 @@ describe("writeBicepCompileConfig", () => {
       expect(fs.existsSync(path.join(dir, "custom-types.tgz"))).toBe(false);
     });
 
+    it("refuses a bicepconfig.json link that does not resolve instead of deriving a config", () => {
+      fs.symlinkSync(
+        path.join(outside, "missing.json"),
+        path.join(ws, "bicepconfig.json"),
+        "file"
+      );
+
+      expect(() =>
+        writeBicepCompileConfig(dir, ws, undefined, DERIVED)
+      ).toThrow(
+        /^bicepconfig\.json in .* is a symlink that cannot be resolved\.$/
+      );
+      expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
+    });
+
+    it("refuses an extension artifact link that does not resolve instead of skipping it", () => {
+      fs.symlinkSync(
+        path.join(outside, "missing.tgz"),
+        path.join(ws, "custom-types.tgz"),
+        "file"
+      );
+      fs.writeFileSync(
+        path.join(ws, "bicepconfig.json"),
+        JSON.stringify({
+          extensions: { radius: DERIVED, customTypes: "./custom-types.tgz" }
+        })
+      );
+      const log = vi.fn();
+
+      expect(() => writeBicepCompileConfig(dir, ws, log, DERIVED)).toThrow(
+        /^Extension artifact \.\/custom-types\.tgz in .* is a symlink that cannot be resolved\.$/
+      );
+      expect(log).not.toHaveBeenCalledWith(
+        expect.stringContaining("extension artifact not found")
+      );
+    });
+
     it("compiles with links that stay inside the artifacts directory", () => {
       fs.mkdirSync(path.join(ws, "shared"));
       fs.writeFileSync(

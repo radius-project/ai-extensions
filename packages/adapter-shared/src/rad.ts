@@ -1188,15 +1188,38 @@ export function saveGraphJson(
   }
 }
 
-// realPathWithin - the real path of `file`, which must stay inside `root` once
-// symlinks are followed. The `..` checks on references cannot see symlinks, and
-// `radArtifactsDir` may be a workspace `.radius/` holding repository content.
+// realPathWithin - the real path of `file`, or null when no file is there. The
+// real path must stay inside `root` once symlinks are followed: the `..` checks
+// on references cannot see symlinks, and `radArtifactsDir` may be a workspace
+// `.radius/` holding repository content. A symlink that cannot be resolved is
+// refused rather than treated as missing.
 // The JavaScript resolver is used on purpose: the native one fails on some
 // Windows volumes, and this runs for every compile with a bicepconfig.json. It
 // keeps a link target's letter case, so a link that differs only in case is refused.
-function realPathWithin(root: string, file: string, label: string): string {
+function realPathWithin(
+  root: string,
+  file: string,
+  label: string
+): string | null {
+  try {
+    fs.lstatSync(file);
+  } catch (err) {
+    if (err instanceof Error && "code" in err && err.code === "ENOENT")
+      return null;
+    throw err;
+  }
   const realRoot = fs.realpathSync(root);
-  const realFile = fs.realpathSync(file);
+  let realFile: string;
+  try {
+    realFile = fs.realpathSync(file);
+  } catch (err) {
+    throw new Error(
+      `${label} in ${root} is a symlink that cannot be resolved.`,
+      {
+        cause: err
+      }
+    );
+  }
   if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep))
     throw new Error(
       `${label} resolves outside ${root}. Radius compiles only files inside that directory.`
@@ -1209,7 +1232,8 @@ function realPathWithin(root: string, file: string, label: string): string {
 // into the compile dir, preserving its relative path so bicep resolves it next
 // to bicepconfig.json. Refuses absolute or `..`-escaping references and is
 // best-effort: a missing file or copy error is logged and skipped. An artifact
-// that is a symlink to a file outside `srcRoot` fails the compile instead.
+// that is a symlink outside `srcRoot`, or one that cannot be resolved, fails the
+// compile instead.
 function copyLocalExtensionArtifact(
   srcRoot: string,
   destRoot: string,
@@ -1222,11 +1246,11 @@ function copyLocalExtensionArtifact(
     return;
   }
   const src = path.resolve(srcRoot, rel);
-  if (!fs.existsSync(src)) {
+  const realSrc = realPathWithin(srcRoot, src, `Extension artifact ${ref}`);
+  if (realSrc === null) {
     log(`Warning: extension artifact not found, skipping copy: ${src}`);
     return;
   }
-  const realSrc = realPathWithin(srcRoot, src, `Extension artifact ${ref}`);
   try {
     const dest = path.resolve(destRoot, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -1259,15 +1283,15 @@ function readRepositoryBicepConfig(
   log: Logger
 ): RepositoryBicepConfig {
   if (!radArtifactsDir) return { kind: "absent" };
-  const wsConfigPath = path.join(radArtifactsDir, "bicepconfig.json");
-  if (!fs.existsSync(wsConfigPath)) return { kind: "absent" };
-  // Outside the catch: a config that escapes fails the compile rather than
-  // falling back to the derived reference like an unreadable one.
+  // Outside the catch: a config that escapes or cannot be resolved fails the
+  // compile rather than falling back to the derived reference like an
+  // unreadable one.
   const configFile = realPathWithin(
     radArtifactsDir,
-    wsConfigPath,
+    path.join(radArtifactsDir, "bicepconfig.json"),
     "bicepconfig.json"
   );
+  if (configFile === null) return { kind: "absent" };
   try {
     const parsed = readBicepConfigJsonc(fs.readFileSync(configFile, "utf8"));
     if (isPlainObject(parsed)) return { kind: "parsed", config: parsed };
@@ -1319,7 +1343,8 @@ function requireRadiusExtensionRef(ref: string, reason: string): string {
  * backfilled from `radiusExtensionRef` only when the repo config omits it, so
  * `extension radius` resolves; nothing else in the repo config is rewritten.
  * A bicepconfig.json or local extension artifact whose real path is outside
- * `radArtifactsDir` (a symlink out of the directory) is refused with an error.
+ * `radArtifactsDir` (a symlink out of the directory), or that is a symlink that
+ * cannot be resolved, is refused with an error.
  *
  * `radiusExtensionRef` is the reference derived from the rad binary that will
  * run the compile (see {@link resolveRadiusExtensionRef}). It is used only when

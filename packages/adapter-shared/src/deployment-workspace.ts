@@ -54,10 +54,52 @@ export function safeWorkspacePath(
   return resolved;
 }
 
+function errorCode(error: unknown): unknown {
+  return error && typeof error === "object" && "code" in error ?
+      error.code
+    : undefined;
+}
+
+/**
+ * The path of `repoPath` under the real workspace root, which may not exist.
+ * Checks real paths, because lexical confinement alone permits symlink escapes.
+ * Throws when the path, or its nearest existing ancestor, resolves outside the
+ * workspace, and when a symlink on the path cannot be resolved.
+ */
+export async function confineWorkspacePath(
+  root: string,
+  repoPath: string,
+  label = "Path"
+): Promise<string> {
+  const actualRoot = await fs.realpath(root);
+  const candidate = safeWorkspacePath(actualRoot, repoPath);
+  let ancestor = candidate;
+  for (;;) {
+    try {
+      const actual = await fs.realpath(ancestor);
+      if (actual !== actualRoot && !actual.startsWith(actualRoot + path.sep))
+        throw new Error(`${label} escapes workspace: ${repoPath}`);
+      return candidate;
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT") throw error;
+      try {
+        await fs.lstat(ancestor);
+      } catch (entryError) {
+        if (errorCode(entryError) !== "ENOENT") throw entryError;
+        ancestor = path.dirname(ancestor);
+        continue;
+      }
+      // The entry exists but does not resolve: a dangling symlink.
+      throw new Error(`${label} is unreadable: ${repoPath}`, { cause: error });
+    }
+  }
+}
+
 /**
  * Reads a workspace file, or returns null when it is absent or unreadable so
- * callers can fall back to the remote copy. Throws when a symlink in the path
- * resolves outside the workspace: that is a refusal, not a missing file.
+ * callers can fall back to the remote copy. Throws when a symlink on the path
+ * resolves outside the workspace or cannot be resolved: that is a refusal, not
+ * a missing file.
  */
 export async function readWorkspaceFile(
   workspacePath: string | null | undefined,
@@ -65,17 +107,14 @@ export async function readWorkspaceFile(
 ): Promise<string | null> {
   if (!workspacePath || !repoPath) return null;
   let root: string;
-  let file: string;
   try {
-    file = await fs.realpath(safeWorkspacePath(workspacePath, repoPath));
     root = await fs.realpath(workspacePath);
+    safeWorkspacePath(root, repoPath);
   } catch {
     // Retain the existing optional workspace read and remote-source fallback.
     return null;
   }
-  // safeWorkspacePath checks only the path text, which cannot see symlinks.
-  if (file !== root && !file.startsWith(root + path.sep))
-    throw new Error(`Path escapes workspace: ${repoPath}`);
+  const file = await confineWorkspacePath(root, repoPath);
   try {
     return await fs.readFile(file, "utf8");
   } catch {

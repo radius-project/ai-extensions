@@ -97,38 +97,52 @@ describe("deployment workspace file and Git bindings", () => {
     }
   });
 
-  it("refuses files that resolve outside the workspace through symlinks", async () => {
+  it("refuses symlinks that resolve outside the workspace or do not resolve", async () => {
     const parent = await fs.mkdtemp(
       path.join(os.tmpdir(), "radius-deploy-links-")
     );
     const root = path.join(parent, "workspace");
     const outside = path.join(parent, "outside");
+    const sibling = path.join(parent, "workspace-outside");
     const directoryLink = process.platform === "win32" ? "junction" : "dir";
+    const link = (target: string, repoPath: string) =>
+      fs.symlink(target, path.join(root, repoPath), "file");
     try {
       await fs.mkdir(path.join(root, ".radius"), { recursive: true });
       await fs.mkdir(outside);
+      await fs.mkdir(sibling);
       await fs.writeFile(path.join(outside, "app.bicep"), "outside model");
-      await fs.symlink(
-        path.join(outside, "app.bicep"),
-        path.join(root, ".radius", "app.bicep"),
-        "file"
-      );
-      await fs.symlink(
+      await fs.writeFile(path.join(sibling, "app.bicep"), "sibling model");
+      await link(path.join(outside, "app.bicep"), ".radius/app.bicep");
+      await link(
         path.join("..", "..", "outside", "app.bicep"),
-        path.join(root, ".radius", "relative.bicep"),
-        "file"
+        ".radius/relative.bicep"
+      );
+      await link(path.join(sibling, "app.bicep"), ".radius/sibling.bicep");
+      await link(path.join(outside, "missing.bicep"), ".radius/gone.bicep");
+      await link(path.join(root, "missing.bicep"), ".radius/dangling.bicep");
+      await link(
+        path.join(root, ".radius", "loop.bicep"),
+        ".radius/loop.bicep"
       );
       await fs.symlink(outside, path.join(root, "linked"), directoryLink);
 
-      for (const repoPath of [
-        ".radius/app.bicep",
-        ".radius/relative.bicep",
-        "linked/app.bicep"
+      for (const [repoPath, message] of [
+        [".radius/app.bicep", "Path escapes workspace"],
+        [".radius/relative.bicep", "Path escapes workspace"],
+        [".radius/sibling.bicep", "Path escapes workspace"],
+        ["linked/app.bicep", "Path escapes workspace"],
+        ["linked/missing.bicep", "Path escapes workspace"],
+        [".radius/gone.bicep", "Path is unreadable"],
+        [".radius/dangling.bicep", "Path is unreadable"]
       ]) {
         await expect(readWorkspaceFile(root, repoPath)).rejects.toThrow(
-          `Path escapes workspace: ${repoPath}`
+          `${message}: ${repoPath}`
         );
       }
+      await expect(
+        readWorkspaceFile(root, ".radius/loop.bicep")
+      ).rejects.toMatchObject({ code: "ELOOP" });
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
     }
@@ -148,11 +162,6 @@ describe("deployment workspace file and Git bindings", () => {
         path.join(root, ".radius", "app.bicep"),
         "file"
       );
-      await fs.symlink(
-        path.join(root, "missing.bicep"),
-        path.join(root, ".radius", "dangling.bicep"),
-        "file"
-      );
       await fs.symlink(root, path.join(parent, "alias"), directoryLink);
 
       expect(await readWorkspaceFile(root, ".radius/app.bicep")).toBe(
@@ -161,10 +170,11 @@ describe("deployment workspace file and Git bindings", () => {
       expect(
         await readWorkspaceFile(path.join(parent, "alias"), ".radius/app.bicep")
       ).toBe("inside model");
-      expect(
-        await readWorkspaceFile(root, ".radius/dangling.bicep")
-      ).toBeNull();
+      expect(await readWorkspaceFile(root, ".radius/missing.bicep")).toBeNull();
       expect(await readWorkspaceFile(root, ".radius")).toBeNull();
+      expect(
+        await readWorkspaceFile(path.join(parent, "missing"), "app.bicep")
+      ).toBeNull();
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
     }

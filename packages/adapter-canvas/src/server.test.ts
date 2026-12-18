@@ -276,7 +276,19 @@ describe("workspaceModelRevision", () => {
       await fs.writeFile(outside, "edited outside model");
       expect(await workspaceModelRevision(state)).toBe(refused);
 
+      // A link that no longer resolves is refused too, not replaced by the
+      // root model.
+      await fs.writeFile(path.join(workspace, "app.bicep"), "root model");
+      await fs.rm(outside);
+      const dangling = await workspaceModelRevision(state);
+      expect(dangling).toMatch(/^[0-9a-f]{64}$/);
+      expect(dangling).not.toBe(graphDefinitionHash("root model", ""));
+
       await fs.rm(model);
+      expect(await workspaceModelRevision(state)).toBe(
+        graphDefinitionHash("root model", "")
+      );
+      await fs.rm(path.join(workspace, "app.bicep"));
       expect(await workspaceModelRevision(state)).toBeNull();
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
