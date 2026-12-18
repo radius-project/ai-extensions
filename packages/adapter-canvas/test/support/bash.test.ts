@@ -81,6 +81,17 @@ describe.skipIf(process.platform === "win32")("bashStepPath", () => {
     );
   });
 
+  it("accepts bash 5.0, whose minor version is below 4", () => {
+    const { searchPath, scratch } = fixture([
+      "3.2.57(1)-release",
+      "5.0.0(1)-release"
+    ]);
+
+    expect(versionOnPath(bashStepPath(searchPath, scratch))).toBe(
+      "GNU bash, version 5.0.0(1)-release (fake)"
+    );
+  });
+
   it.each([
     {
       case: "only older bash",
