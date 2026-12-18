@@ -169,7 +169,13 @@ export async function assertArtifactRecipePublication(recipeTarget) {
     file: ".radius/recipe.bicep",
     target: recipeTarget
   });
-  if (!String(published).startsWith(`Published recipe to ${recipeTarget}.`)) {
+  // subprocess.mjs answers the anonymous pull check with GHCR's 401.
+  if (
+    !String(published).startsWith(`Published recipe to ${recipeTarget}.`) ||
+    !String(published).includes(
+      "GHCR refused an anonymous pull with HTTP 401. Before the app deploys, make the package ghcr.io/fixture/app/recipe public: open https://github.com/users/fixture/packages/container/app%2Frecipe/settings,"
+    )
+  ) {
     throw new Error(`The packaged standalone publisher failed: ${published}`);
   }
 }

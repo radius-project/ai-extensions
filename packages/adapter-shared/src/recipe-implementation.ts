@@ -30,6 +30,23 @@ interface Options {
   maxResponseBytes?: number;
 }
 
+export interface AnonymousPull {
+  readonly status: "pullable" | "denied" | "unknown";
+  // What the registry answered, or why nothing was checked, as a sentence.
+  readonly reason: string;
+}
+
+export class RecipeRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(
+      `Recipe artifact request failed with HTTP ${status} or an unexpected redirect.`
+    );
+    this.status = status;
+  }
+}
+
 function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -123,9 +140,7 @@ async function request(
       });
     }
     if (!response.ok || response.redirected) {
-      throw new Error(
-        `Recipe artifact request failed with HTTP ${response.status} or an unexpected redirect.`
-      );
+      throw new RecipeRequestError(response.status);
     }
     if (Number(response.headers.get("content-length")) > maxResponseBytes) {
       await response.body?.cancel();
@@ -160,6 +175,139 @@ async function request(
     clearTimeout(timer);
     controller.abort();
   }
+}
+
+async function anonymousGhcrAuthorization(
+  name: string,
+  options: Options
+): Promise<string> {
+  const tokenResponse = await request(
+    `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
+    "application/json",
+    undefined,
+    undefined,
+    options
+  );
+  const token = parseObject(tokenResponse.bytes).token;
+  if (
+    typeof token !== "string" ||
+    token.length === 0 ||
+    /[\r\n]/u.test(token)
+  ) {
+    throw new Error("Recipe registry did not return an anonymous pull token.");
+  }
+  return `Bearer ${token}`;
+}
+
+// Requests a manifest as a client without credentials. GHCR first needs an
+// anonymous pull token.
+async function anonymousManifest(
+  host: string,
+  name: string,
+  reference: string,
+  options: Options
+) {
+  const authorization =
+    host === "ghcr.io" ?
+      await anonymousGhcrAuthorization(name, options)
+    : undefined;
+  const manifest = await request(
+    `https://${host}/v2/${name}/manifests/${reference}`,
+    MANIFEST_MEDIA_TYPE,
+    authorization,
+    undefined,
+    options
+  );
+  return { authorization, manifest };
+}
+
+const OCI_PATH_COMPONENT = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/u;
+const OCI_TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
+
+const PULLABLE: AnonymousPull = {
+  status: "pullable",
+  reason: "GHCR served the manifest without credentials."
+};
+
+/**
+ * Classify an error that an anonymous GHCR pull threw. Only a refusal, HTTP
+ * 401, 403, or 404, is `denied`. Every other failure is `unknown`.
+ */
+export function classifyAnonymousPullFailure(error: unknown): AnonymousPull {
+  if (error instanceof RecipeRequestError) {
+    return [401, 403, 404].includes(error.status) ?
+        {
+          status: "denied",
+          reason: `GHCR refused an anonymous pull with HTTP ${error.status}.`
+        }
+      : {
+          status: "unknown",
+          reason: `GHCR answered an anonymous pull with HTTP ${error.status}.`
+        };
+  }
+  let reason =
+    "The anonymous pull from GHCR failed with a network error or an unreadable response.";
+  if (error instanceof SyntaxError)
+    reason = "GHCR answered an anonymous pull with malformed JSON.";
+  else if (error instanceof Error && error.name === "AbortError")
+    reason = "The anonymous pull from GHCR timed out.";
+  // Only this module's own messages are safe to repeat; fetch errors are not.
+  else if (error instanceof Error && error.message.startsWith("Recipe "))
+    reason = `The anonymous pull from GHCR failed: ${error.message}`;
+  return { status: "unknown", reason };
+}
+
+/**
+ * Check whether a client without credentials can pull a Bicep Recipe, as a
+ * deploy pulls it. `reference` is `<registry>/<name>:<tag>` or
+ * `<registry>/<name>@sha256:<digest>`.
+ *
+ * Only ghcr.io is checked. Cluster nodes can pull from other registries, such
+ * as an attached ACR or ECR, with their own identity, so an anonymous failure
+ * there proves nothing.
+ *
+ * The check asks only for an OCI image manifest, which `rad bicep publish`
+ * writes. GHCR answers 404 for a public container image whose manifest is an
+ * image index or a Docker manifest, so do not use this check for images.
+ */
+export async function checkAnonymousPull(
+  reference: string,
+  options: Pick<
+    Options,
+    "fetchImpl" | "fetchTimeoutMs" | "maxResponseBytes"
+  > = {}
+): Promise<AnonymousPull> {
+  const slash = reference.indexOf("/");
+  // Host names are case-insensitive; OCI repository names are lowercase.
+  const registry = reference.slice(0, slash).toLowerCase();
+  if (slash > 0 && registry !== "ghcr.io") {
+    return {
+      status: "unknown",
+      reason: `Anonymous pulls are checked only on ghcr.io, so ${registry} was not checked.`
+    };
+  }
+  const path = reference.slice(slash + 1);
+  const at = path.indexOf("@");
+  const split = at >= 0 ? at : path.lastIndexOf(":");
+  const name = path.slice(0, split);
+  const version = path.slice(split + 1);
+  if (
+    slash <= 0 ||
+    split <= 0 ||
+    !(at >= 0 ? DIGEST.test(version) : OCI_TAG.test(version)) ||
+    !name.split("/").every((part) => OCI_PATH_COMPONENT.test(part))
+  ) {
+    return {
+      status: "unknown",
+      reason: `${reference} is not an OCI reference with a tag or digest, so it was not checked.`
+    };
+  }
+  try {
+    await anonymousManifest(registry, name, version, options);
+  } catch (error) {
+    return classifyAnonymousPullFailure(error);
+  }
+  return PULLABLE;
 }
 
 /** Read public first-party Recipe artifacts without using local registry credentials. */
@@ -216,34 +364,8 @@ export async function resolveRecipeImplementation(
     ) {
       throw new Error("Recipe source contains an invalid repository path.");
     }
-    let authorization: string | undefined;
-    if (host === "ghcr.io") {
-      const tokenResponse = await request(
-        `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
-        "application/json",
-        undefined,
-        undefined,
-        options
-      );
-      const token = parseObject(tokenResponse.bytes).token;
-      if (
-        typeof token !== "string" ||
-        token.length === 0 ||
-        /[\r\n]/u.test(token)
-      ) {
-        throw new Error(
-          "Recipe registry did not return an anonymous pull token."
-        );
-      }
-      authorization = `Bearer ${token}`;
-    }
-    const manifestResponse = await request(
-      `https://${host}/v2/${name}/manifests/${reference}`,
-      MANIFEST_MEDIA_TYPE,
-      authorization,
-      undefined,
-      options
-    );
+    const { authorization, manifest: manifestResponse } =
+      await anonymousManifest(host, name, reference, options);
     const manifestDigest = digest(manifestResponse.bytes);
     if (
       (match[3] && match[3] !== manifestDigest) ||

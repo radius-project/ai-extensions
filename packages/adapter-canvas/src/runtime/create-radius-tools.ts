@@ -12,6 +12,7 @@ import {
 } from "@radius-project/core";
 import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
 import { createManagedModelPublication } from "./managed-model-publication.js";
+import { publishedRecipeResult } from "./published-recipe-result.js";
 import { errorMessage, optionalString } from "./util.js";
 import {
   createGraphContextHelpers,
@@ -424,7 +425,10 @@ export function createRadiusTools(
           if (result.kind === "missing") {
             return `Recipe file not found at ${result.path}. Author it first (see the radius-app-plan custom-recipes reference), then re-run this tool.`;
           }
-          return `Published recipe to ${result.reference}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type.`;
+          return publishedRecipeResult(
+            result.reference,
+            await deps.checkAnonymousPull(result.reference.replace(/^br:/u, ""))
+          );
         } catch (err) {
           return `⚠️ Could not publish the recipe: ${errorMessage(err)}`;
         }

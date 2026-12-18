@@ -1325,6 +1325,27 @@ describe("RU-10: radius_publish_recipe", () => {
     expect(result).toContain("Published recipe to");
   });
 
+  it("checks the published reference without br: and reports a refusal", async () => {
+    const { tools, deps } = setup();
+    deps.checkAnonymousPull = vi.fn(async () => ({
+      status: "denied" as const,
+      reason: "GHCR refused an anonymous pull with HTTP 401."
+    }));
+    const result = await findTool(tools, "radius_publish_recipe").handler({
+      file: ".radius/recipe.bicep",
+      target: "br:ghcr.io/acme/widgets/recipe:v1"
+    });
+    expect(deps.checkAnonymousPull).toHaveBeenCalledWith(
+      "ghcr.io/acme/widgets/recipe:v1"
+    );
+    expect(result).toContain(
+      "The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull with HTTP 401."
+    );
+    expect(result).toContain(
+      "https://github.com/users/acme/packages/container/widgets%2Frecipe/settings"
+    );
+  });
+
   it("surfaces a publish failure as a friendly warning", async () => {
     const { tools, deps } = setup();
     (deps.rad.runRadBicepPublish as ReturnType<typeof vi.fn>).mockRejectedValue(
