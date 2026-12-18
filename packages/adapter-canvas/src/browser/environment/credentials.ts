@@ -540,6 +540,19 @@ export function initializeCredentialsPane(
     );
   };
 
+  // Shown in the page rather than with `alert`, which the Copilot app's canvas
+  // host drops without showing the user anything.
+  const showInlineError = (element: DomElement, message: string): void => {
+    element.textContent = message;
+    element.hidden = false;
+    element.scrollIntoView({ block: "nearest" });
+  };
+
+  const clearInlineError = (element: DomElement): void => {
+    element.hidden = true;
+    element.textContent = "";
+  };
+
   const resetVerification = (): void => {
     formToken += 1;
     credVerified = null;
@@ -552,6 +565,7 @@ export function initializeCredentialsPane(
     credVerifyStatus.style.display = "none";
     credVerifyStatus.innerHTML = "";
     credVerifyHint.style.display = "";
+    clearInlineError(credSaveError);
     updateSaveState();
   };
 
@@ -564,19 +578,6 @@ export function initializeCredentialsPane(
       message
     )}</span>`;
     mountCommandAction(credVerifyAction, remediation, "cred-verify");
-  };
-
-  // Shown in the page rather than with `alert`, which the Copilot app's canvas
-  // host drops without showing the user anything.
-  const showInlineError = (element: DomElement, message: string): void => {
-    element.textContent = message;
-    element.hidden = false;
-    element.scrollIntoView({ block: "nearest" });
-  };
-
-  const clearInlineError = (element: DomElement): void => {
-    element.hidden = true;
-    element.textContent = "";
   };
 
   const markVerified = (verified: VerifiedCredentials): void => {
@@ -733,7 +734,6 @@ export function initializeCredentialsPane(
     setSaving(false);
     credSuccessBanner.style.display = "none";
     clearInlineError(credDeleteError);
-    clearInlineError(credSaveError);
     credFormTitle.textContent = "Create Credential Profile";
     saveCredBtn.textContent = saveLabel();
     cancelCredBtn.textContent =
@@ -801,6 +801,7 @@ export function initializeCredentialsPane(
   };
 
   const confirmCredentialDelete = (name: string, button: DomElement): void => {
+    credSuccessBanner.style.display = "none";
     clearInlineError(credDeleteError);
     setButtonState(button, true, "Checking usage…");
     // Rows are only wired after a repository-scoped fetch succeeds, so a row
@@ -882,6 +883,7 @@ export function initializeCredentialsPane(
   for (const input of [awsAccountId, awsRegion]) {
     scope.on(input, "input", () => resetVerification());
   }
+  scope.on(credNameInput, "input", () => clearInlineError(credSaveError));
 
   scope.on(newCredBtn, "click", () => showCredentialsForm("standalone"));
   scope.on(cancelCredBtn, "click", () => {

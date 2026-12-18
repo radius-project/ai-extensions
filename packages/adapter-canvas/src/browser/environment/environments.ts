@@ -427,6 +427,8 @@ export function initializeEnvironmentPane(
     provider: string,
     button: DomElement
   ): void => {
+    // A new delete replaces whatever an earlier action reported.
+    hideTerminalBanners();
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(ENVIRONMENT_DELETE_PATH, {

@@ -1045,6 +1045,18 @@ describe("row actions", () => {
     expectNoInlineError(page.elements.credDeleteError);
   });
 
+  it("hides the creation success banner when a delete starts", async () => {
+    const { page, rows } = await readyTable();
+    page.elements.credSuccessBanner.style.display = "flex";
+    page.browser.net.handle(CREDENTIAL_DELETE_PATH, () =>
+      jsonResponse({ error: "profile in use" })
+    );
+    rows.remove.dispatch("click");
+    await flushPromises();
+    expect(page.elements.credSuccessBanner.style.display).toBe("none");
+    expectInlineError(page.elements.credDeleteError, "profile in use");
+  });
+
   it("ignores a late delete response after teardown", async () => {
     const { page, rows } = await readyTable();
     const pending = createDeferred<HttpResponse>();
@@ -1552,6 +1564,53 @@ describe("AWS verification", () => {
     page.elements.credProviderSelect.value = "aws";
     page.elements.credProviderSelect.dispatch("change");
   }
+
+  it.each([
+    [
+      "verification restarts",
+      (page: ReturnType<typeof renderPage>) =>
+        page.elements.btnVerifyAws.dispatch("click")
+    ],
+    [
+      "the account ID changes",
+      (page: ReturnType<typeof renderPage>) =>
+        page.elements.awsAccountId.dispatch("input")
+    ],
+    [
+      "the provider changes",
+      (page: ReturnType<typeof renderPage>) => {
+        page.elements.credProviderSelect.value = "azure";
+        page.elements.credProviderSelect.dispatch("change");
+      }
+    ],
+    [
+      "the profile name changes",
+      (page: ReturnType<typeof renderPage>) =>
+        page.elements.credNameInput.dispatch("input")
+    ]
+  ])("clears a save error when %s", async (_trigger, act) => {
+    const page = renderPage();
+    await openAwsForm(page);
+    page.elements.credNameInput.value = "acme-aws";
+    fillValidAwsFields(page);
+    page.browser.net.handle(VERIFY_AWS_PATH, () =>
+      jsonResponse({ success: true, accountId: "111122223333" })
+    );
+    page.elements.btnVerifyAws.dispatch("click");
+    await flushPromises();
+    page.browser.net.handle(CREDENTIAL_SAVE_PATH, () =>
+      jsonResponse({ error: "The AWS credentials have expired." }, false, 400)
+    );
+    page.elements.saveCredBtn.dispatch("click");
+    await flushPromises();
+    expectInlineError(
+      page.elements.credSaveError,
+      "Could not save profile: The AWS credentials have expired."
+    );
+
+    act(page);
+    expectNoInlineError(page.elements.credSaveError);
+  });
 
   it("requires a profile name before verifying", async () => {
     const page = renderPage();

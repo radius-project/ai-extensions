@@ -1343,6 +1343,76 @@ describe("environment deletion", () => {
     ]);
   });
 
+  it("hides earlier outcome banners as soon as a new delete starts", async () => {
+    const { page, rows } = await readyDelete();
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+      jsonResponse({ error: "Env A delete refused." }, false, 400)
+    );
+    rows.remove.dispatch("click");
+    await flushPromises();
+    expect(page.elements.errorText.textContent).toBe("Env A delete refused.");
+
+    for (const banner of [
+      page.elements.success,
+      page.elements.warning,
+      page.elements.action
+    ]) {
+      banner.style.display = "flex";
+    }
+    const pending = createDeferred<HttpResponse>();
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () => pending.promise);
+    rows.remove.dispatch("click");
+    expect(rows.remove.textContent).toBe("Deleting…");
+    for (const banner of [
+      page.elements.error,
+      page.elements.success,
+      page.elements.warning,
+      page.elements.action
+    ]) {
+      expect(banner.style.display).toBe("none");
+    }
+
+    pending.resolve(
+      jsonResponse({ error: "Env B delete refused." }, false, 400)
+    );
+    await flushPromises();
+    expect(page.elements.error.style.display).toBe("flex");
+    expect(page.elements.errorText.textContent).toBe("Env B delete refused.");
+    expect(page.elements.success.style.display).toBe("none");
+  });
+
+  it("leaves no earlier error behind when the next delete is refused for a deployed app", async () => {
+    const { page, rows } = await readyDelete();
+    page.confirmDialog.show
+      .mockReset()
+      .mockImplementationOnce(confirm)
+      .mockImplementationOnce(confirm)
+      .mockImplementation(() => {});
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+      jsonResponse({ error: "Env A delete refused." }, false, 400)
+    );
+    rows.remove.dispatch("click");
+    await flushPromises();
+    expect(page.elements.error.style.display).toBe("flex");
+
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+      jsonResponse(
+        { code: "app-deployed", error: "Delete the app first." },
+        false,
+        409
+      )
+    );
+    rows.remove.dispatch("click");
+    await flushPromises();
+
+    // The conflict dialog explains the refusal, and its "Stay here" choice
+    // closes it. The page must not still show the earlier environment's error.
+    expect(page.confirmDialog.show.mock.calls[2][0].title).toBe(
+      "Delete the application first"
+    );
+    expect(page.elements.error.style.display).toBe("none");
+  });
+
   it("restores the row and reports a request failure", async () => {
     const { page, rows } = await readyDelete();
     page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
