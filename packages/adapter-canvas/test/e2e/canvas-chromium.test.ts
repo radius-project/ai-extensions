@@ -1537,6 +1537,42 @@ test.describe("Radius Canvas in Chromium", () => {
     );
   });
 
+  test("shows a running deploy that hasn't reported its application as in progress @safety", async ({
+    page,
+    canvas
+  }) => {
+    const scenario = defaultFakeCliScenario();
+    const run = scenario.commands.find(
+      (command) =>
+        command.args?.[1] === `/repos/${REPOSITORY}/actions/runs/1` &&
+        command.args.includes("--jq")
+    );
+    const artifacts = scenario.commands.find((command) =>
+      command.args?.includes(
+        `/repos/${REPOSITORY}/actions/runs/1/artifacts?per_page=100`
+      )
+    );
+    if (!run || !artifacts) throw new Error("Missing run fixtures");
+    run.stdout = `.github/workflows/run-rad-commands.yml\tin_progress\t\t1\t${"a".repeat(40)}\tRadius - Deploy fixture-environment [radius:v1 app=radius-app] dep-fixture\t1\t${REPOSITORY}\tworkflow_dispatch`;
+    artifacts.stdout = "HTTP/2 200\n\n" + JSON.stringify({ artifacts: [] });
+    await canvas.setScenario(scenario);
+    await gotoCanvas(page, canvas, "deploying");
+    const table = page.locator("#deploy-table-body");
+    await expect(table).toContainText(
+      "The workflow run is in progress and hasn't reported its application yet."
+    );
+    await expect(table.locator("td.rad-table__env")).toHaveText("radius-app");
+    await expect(table).not.toContainText("Application identity unavailable");
+    await expect(table).not.toContainText("missing or expired");
+    await expect(
+      page.getByRole("button", { name: "Delete Deployment" })
+    ).toBeDisabled();
+    await expect(page.getByRole("link", { name: "Monitor Graph" })).toHaveCount(
+      0
+    );
+    await expectNoWcagViolations(page);
+  });
+
   test("keeps an active deployment and a healthy environment visible despite an older missing run @safety", async ({
     page,
     canvas

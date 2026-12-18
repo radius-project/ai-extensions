@@ -1041,6 +1041,44 @@ describe("deployments table", () => {
   );
 
   it.each([
+    ["pending", "todo", "todo"],
+    ["deleting", "todo", "todo"],
+    ["pending", undefined, "Waiting for workflow"],
+    ["pending", HOSTILE, "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"]
+  ])(
+    "shows a %s run that hasn't reported its application as in progress (%s)",
+    async (status, application, shown) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              app: "",
+              environment: "dev",
+              status,
+              runUrl: "https://github.com/octo/app/actions/runs/8",
+              identity: {
+                state: "pending",
+                reason: "The workflow run is in progress.",
+                ...(application === undefined ? {} : { application })
+              }
+            }
+          ]
+        }
+      });
+      init(page);
+      await flushPromises();
+      const html = page.tableBody.innerHTML;
+      expect(html).toContain(`<td class="rad-table__env">${shown}</td>`);
+      expect(html).toContain("<span>The workflow run is in progress.</span>");
+      expect(html).not.toContain("Application identity unavailable");
+      expect(html).not.toContain("missing or expired");
+      expect(html).not.toContain("Monitor Graph");
+      expect(html).toContain('js-del-dep" disabled');
+      expect(html).not.toContain("js-cleanup-dep");
+    }
+  );
+
+  it.each([
     [
       "deploy",
       "https://github.com/octo/app/actions/runs/50",
@@ -5502,6 +5540,56 @@ describe("in-flight listing refresh", () => {
       else init(page);
       await flushPromises();
       expect(page.tableBody.innerHTML).toContain("Could not identify");
+
+      recorded = true;
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS, step);
+      expect(page.tableBody.innerHTML).toContain(
+        "https://github.com/octo/app/actions/runs/7"
+      );
+      const settled = calls;
+      await advance(page, 5 * 60 * 1000, step);
+      expect(calls).toBe(settled);
+    }
+  );
+
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "keeps refreshing %s past a starting record that has no run link yet",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      const startingDeploy = {
+        deployments: [
+          {
+            app: "",
+            environment: "dev",
+            status: "pending",
+            deploymentId: "5",
+            runUrl: "",
+            identity: {
+              state: "pending",
+              reason:
+                "A workflow run is starting and hasn't reported its application yet."
+            }
+          }
+        ]
+      };
+      let recorded = false;
+      let calls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        calls++;
+        return jsonResponse(recorded ? recordedDeploy : startingDeploy);
+      });
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain(
+        "A workflow run is starting and hasn&#39;t reported its application yet."
+      );
+      expect(page.tableBody.innerHTML).not.toContain(
+        "Application identity unavailable"
+      );
 
       recorded = true;
       await advance(page, IN_FLIGHT_LIST_REFRESH_MS, step);

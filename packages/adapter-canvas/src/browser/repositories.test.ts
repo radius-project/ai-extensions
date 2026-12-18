@@ -1292,6 +1292,29 @@ describe("deployment listings", () => {
       expect(row.preflightFailure).toEqual(kept ? preflightFailure : undefined);
     }
   );
+  it.each([
+    [
+      { state: "pending", reason: "Still running", application: " todo " },
+      { state: "pending", reason: "Still running", application: "todo" }
+    ],
+    [
+      { state: "pending", application: "" },
+      {
+        state: "pending",
+        reason:
+          "The workflow run is in progress and hasn't reported its application yet."
+      }
+    ]
+  ])("keeps a pending identity display-only (%j)", (identity, expected) => {
+    const [row] = parseDeploymentListing({
+      deployments: [
+        { app: "todo", environment: "dev", status: "pending", identity }
+      ]
+    });
+    expect(row.app).toBe("");
+    expect(row.identity).toEqual(expected);
+  });
+
   it("retains unknown application rows while dropping entries without an environment", () => {
     expect(
       parseDeploymentListing({
