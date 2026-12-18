@@ -268,10 +268,14 @@ export function classifyAnonymousPullFailure(error: unknown): AnonymousPull {
  */
 export async function checkAnonymousPull(
   reference: string,
-  options: Options = {}
+  options: Pick<
+    Options,
+    "fetchImpl" | "fetchTimeoutMs" | "maxResponseBytes"
+  > = {}
 ): Promise<AnonymousPull> {
   const slash = reference.indexOf("/");
-  const registry = reference.slice(0, slash);
+  // Host names are case-insensitive; OCI repository names are lowercase.
+  const registry = reference.slice(0, slash).toLowerCase();
   if (slash > 0 && registry !== "ghcr.io") {
     return {
       status: "unknown",

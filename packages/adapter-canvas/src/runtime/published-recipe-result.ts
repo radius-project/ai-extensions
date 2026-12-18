@@ -12,9 +12,11 @@ export function publishedRecipeResult(
     case "pullable":
       return `${published} GHCR serves it without credentials, so the deploy can pull it.`;
     case "denied": {
-      const path = reference.slice(
-        "br:ghcr.io/".length,
-        reference.lastIndexOf(":")
+      // The target ends in :<tag> or @sha256:<digest>.
+      const target = reference.replace(/^br:ghcr\.io\//iu, "");
+      const path = target.slice(
+        0,
+        target.includes("@") ? target.indexOf("@") : target.lastIndexOf(":")
       );
       return `${published} The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and ${pull.reason} Before the app deploys, make the package ghcr.io/${path} public: open ${packageSettingsUrl(path)}, and under Danger Zone choose Change visibility, then Public. Anyone can then pull the Recipe, and GitHub cannot make a public package private again. Tell the user this step.`;
     }

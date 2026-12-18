@@ -682,6 +682,22 @@ describe("checkAnonymousPull", () => {
     }
   );
 
+  it("checks a ghcr.io host written in uppercase", async () => {
+    const fetchImpl = ghcrManifest(401);
+    expect(
+      await checkAnonymousPull("GHCR.IO/contoso/shop/recipes/widgets:v1", {
+        fetchImpl
+      })
+    ).toEqual({
+      status: "denied",
+      reason: "GHCR refused an anonymous pull with HTTP 401."
+    });
+    expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://ghcr.io/token?service=ghcr.io&scope=repository%3Acontoso%2Fshop%2Frecipes%2Fwidgets%3Apull",
+      "https://ghcr.io/v2/contoso/shop/recipes/widgets/manifests/v1"
+    ]);
+  });
+
   it.each([
     [401, 200, "denied", "GHCR refused an anonymous pull with HTTP 401."],
     [403, 200, "denied", "GHCR refused an anonymous pull with HTTP 403."],

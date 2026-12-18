@@ -38,6 +38,20 @@ describe("publishedRecipeResult", () => {
     expect(result).not.toContain("Change visibility");
   });
 
+  it("names the package of a digest target without the digest", () => {
+    const digest = `sha256:${"1".repeat(64)}`;
+    const result = publishedRecipeResult(
+      `br:ghcr.io/contoso/shop/recipes/widgets@${digest}`,
+      {
+        status: "denied",
+        reason: "GHCR refused an anonymous pull with HTTP 401."
+      }
+    );
+    expect(result).toContain(
+      "make the package ghcr.io/contoso/shop/recipes/widgets public: open https://github.com/users/contoso/packages/container/shop%2Frecipes%2Fwidgets/settings,"
+    );
+  });
+
   it.each([
     ["br:ghcr.io/contoso/shop:2.0.1", "shop"],
     [
