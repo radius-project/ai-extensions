@@ -1183,7 +1183,7 @@ function dispatchDeploy(
         const copilot = readRecord(payload, "copilot");
         if (copilot) {
           context.nav.assign(
-            `${deployingPage}&copilot=${encodeURIComponent(String(readNumber(copilot, "since") ?? 0))}`
+            `${deployingPage}&branch=${encodeURIComponent(request.branch)}&copilot=${encodeURIComponent(String(readNumber(copilot, "since") ?? 0))}`
           );
           return;
         }

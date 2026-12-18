@@ -504,8 +504,14 @@ export function initializeDeployingPage(
   let hasApplications = false;
   let hasEnvironments = false;
   const overrides = new Map<string, DeploymentOverride>();
-  // The dialog's wait for a deploy that Copilot starts in the chat.
-  let copilotWait: ScopeTimer | null = null;
+  // The dialog's wait for a deploy that Copilot starts in the chat. Deploy is
+  // blocked until that deploy starts; after that its pending row blocks it.
+  let copilotWait: {
+    poll: ScopeTimer;
+    key: string;
+    preparing: boolean;
+    hide: ScopeTimer | null;
+  } | null = null;
   // Environments whose own deployment record is in lastRecords, kept in step
   // with every change to it. A row added only for an environment's diagnostic
   // is not that record: it carries no run link, so an in-flight deploy keeps
@@ -598,8 +604,8 @@ export function initializeDeployingPage(
       !(options.repo && appSelect.value && selectedEnvironment) ||
       Boolean(blockedStatus) ||
       !environmentReady ||
-      copilotWait !== null;
-    if (copilotWait !== null) {
+      Boolean(copilotWait?.preparing);
+    if (copilotWait?.preparing) {
       deployBtn.setAttribute(
         "title",
         "Copilot is deploying in the chat. Close the dialog to deploy again."
@@ -1640,7 +1646,11 @@ export function initializeDeployingPage(
   // `since`, then follows it. Closing the dialog only stops the waiting;
   // Copilot keeps going in the chat.
   const stopCopilotWait = (): void => {
-    if (copilotWait) entry.cancel(copilotWait);
+    if (copilotWait) {
+      entry.cancel(copilotWait.poll);
+      if (copilotWait.hide) entry.cancel(copilotWait.hide);
+      overrides.delete(copilotWait.key);
+    }
     copilotWait = null;
     refreshDeployBtn();
   };
@@ -1648,6 +1658,7 @@ export function initializeDeployingPage(
   const waitForCopilotDeploy = (wait: {
     app: string;
     environment: string;
+    branch: string;
     since: number;
     message: string;
   }): void => {
@@ -1665,15 +1676,19 @@ export function initializeDeployingPage(
     }
     if (progressModal) progressModal.style.display = "flex";
     const key = opKey(wait.app, wait.environment);
-    const path = `${COPILOT_DEPLOY_PATH}?repo=${encodeURIComponent(options.repo)}&environment=${encodeURIComponent(wait.environment)}`;
+    const path = `${COPILOT_DEPLOY_PATH}?repo=${encodeURIComponent(options.repo)}&environment=${encodeURIComponent(wait.environment)}&branch=${encodeURIComponent(wait.branch)}`;
     let started = false;
     let startNotified = false;
     let ticks = 0;
     const refreshList = createInFlightListRefresh();
     const poll = entry.every(COPILOT_DEPLOY_POLL_MS, () => {
       if (started && ++ticks > DEPLOY_WORKFLOW_POLL_LIMIT) {
-        overrides.delete(key);
         stopCopilotWait();
+        if (progressModal) progressModal.style.display = "none";
+        showInline(
+          "error",
+          "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
+        );
         void loadDeployments(true);
         return;
       }
@@ -1681,13 +1696,15 @@ export function initializeDeployingPage(
         .fetch(path)
         .then((response) => response.json())
         .then((payload) => {
-          if (!entry.active || copilotWait !== poll) return;
+          const current = copilotWait;
+          if (!entry.active || current?.poll !== poll) return;
           const generation = readNumber(payload, "generation") ?? 0;
           if (generation <= wait.since) return;
           const status = readString(payload, "status");
           const runUrl = readString(payload, "runUrl");
           if (!started) {
             started = true;
+            current.preparing = false;
             overrides.set(key, {
               app: wait.app,
               environment: wait.environment,
@@ -1703,9 +1720,9 @@ export function initializeDeployingPage(
             }
             if (progressLinks) progressLinks.style.display = "flex";
             if (progressFailActions) progressFailActions.style.display = "none";
+            refreshDeployBtn();
           }
           if (status === "failed") {
-            overrides.delete(key);
             stopCopilotWait();
             showDeployFailed({
               app: wait.app,
@@ -1728,7 +1745,6 @@ export function initializeDeployingPage(
             return;
           }
           if (status === "complete" || status === "success") {
-            overrides.delete(key);
             stopCopilotWait();
             if (progressModal) progressModal.style.display = "none";
             if (!startNotified) {
@@ -1748,12 +1764,18 @@ export function initializeDeployingPage(
               `Deployment of application <strong>${escapeBrowserHtml(wait.app)}</strong> to environment <strong>${escapeBrowserHtml(wait.environment)}</strong> has started.`,
               true
             );
+            // As for a deploy started here: the list follows it from now on,
+            // and a failure opens the dialog again.
+            current.hide = entry.after(DEPLOY_AUTO_HIDE_MS, () => {
+              current.hide = null;
+              if (progressModal) progressModal.style.display = "none";
+            });
           }
           refreshList(ticks * COPILOT_DEPLOY_POLL_MS);
         })
         .catch(() => {});
     });
-    copilotWait = poll;
+    copilotWait = { poll, key, preparing: true, hide: null };
     refreshDeployBtn();
   };
 
@@ -1797,6 +1819,7 @@ export function initializeDeployingPage(
             waitForCopilotDeploy({
               app: details.app,
               environment: details.environment,
+              branch: details.errorBranch,
               since: readNumber(payload, "since") ?? details.generation,
               message: `Copilot is publishing branch ${details.errorBranch} in the chat. It asks you before it commits and pushes, and then it deploys.`
             });
@@ -1857,6 +1880,7 @@ export function initializeDeployingPage(
     waitForCopilotDeploy({
       app,
       environment,
+      branch: queryValue(context.nav.search, "branch"),
       since: generation,
       message:
         "Copilot is getting the app ready to deploy in the chat. It asks you before it commits and pushes, and then it deploys."
@@ -2174,10 +2198,12 @@ export function initializeDeployingPage(
         cancelAutoHide();
         overrides.delete(key);
         const copilot = readRecord(result.payload, "copilot");
-        if (copilot) {
+        // A dialog the user closed while the request was out stays closed.
+        if (copilot && progressModal?.style.display !== "none") {
           waitForCopilotDeploy({
             app,
             environment,
+            branch: deployBranch,
             since: readNumber(copilot, "since") ?? 0,
             message: readString(result.payload, "error")
           });

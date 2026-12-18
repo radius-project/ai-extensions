@@ -1111,7 +1111,8 @@ export function handleDeployCopilotStatus(
 ): void {
   const result = dependencies.deployCopilot.status({
     repo: context.url.searchParams.get("repo") || "",
-    environment: context.url.searchParams.get("environment") || ""
+    environment: context.url.searchParams.get("environment") || "",
+    branch: context.url.searchParams.get("branch") || ""
   });
   context.json(result.status, result.body, { "Cache-Control": "no-store" });
 }

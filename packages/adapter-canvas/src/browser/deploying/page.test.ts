@@ -2867,7 +2867,7 @@ describe("deploy flow", () => {
   });
 
   describe("a deploy Copilot takes over in the chat", () => {
-    const COPILOT_STATUS = `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev`;
+    const COPILOT_STATUS = `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`;
     const HANDED =
       "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is making it ready to deploy and publishing it in the chat. It asks you before it commits and pushes, and then it deploys.";
 
@@ -2958,6 +2958,12 @@ describe("deploy flow", () => {
       expect(inlineMessage(page.inlineStatus)).toBe(
         "Deployment of application <strong>app</strong> to environment <strong>dev</strong> has started."
       );
+      // As for a deploy started here, the dialog steps aside once it runs.
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      expect(page.progressModal.style.display).toBe("none");
+      expect(page.deployBtn.getAttribute("title")).not.toBe(
+        "Copilot is deploying in the chat. Close the dialog to deploy again."
+      );
 
       report({ generation: 4, status: "complete" });
       await tick();
@@ -3026,13 +3032,42 @@ describe("deploy flow", () => {
       }
     );
 
+    it("drops the pending row when the user closes the dialog while following", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "" });
+      await tick();
+      expect(page.tableBody.innerHTML).toContain("Pending");
+
+      page.backBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.tableBody.innerHTML).not.toContain("Pending");
+      expect(page.browser.clock.pending).toBe(0);
+    });
+
+    it("cancels the dialog's hide when the user closes it first", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+      await tick();
+      expect(page.browser.clock.timeouts).toBeGreaterThan(0);
+
+      page.backBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.browser.clock.pending).toBe(0);
+    });
+
     it("ignores a status that lands after the dialog was closed", async () => {
       const { page, report } = await handOff();
       const answer = createDeferred<HttpResponse>();
       page.deployBtn.dispatch("click");
       await flushPromises();
       page.browser.net.handle(
-        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev`,
+        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`,
         () => answer.promise
       );
       page.browser.clock.tick(COPILOT_DEPLOY_POLL_MS);
@@ -3051,7 +3086,7 @@ describe("deploy flow", () => {
     it("keeps waiting through an unreadable status", async () => {
       const { page, polls, tick } = await handOff();
       page.browser.net.handle(
-        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev`,
+        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`,
         () => Promise.reject(new Error("offline"))
       );
       page.deployBtn.dispatch("click");
@@ -3063,20 +3098,52 @@ describe("deploy flow", () => {
       expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
     });
 
-    it("stops following a started deploy that never finishes", async () => {
-      const { page, report, tick } = await handOff();
+    it.each([
+      ["with", {}],
+      ["without", { withProgressModal: false, withProgressModalElement: false }]
+    ] as const)(
+      "stops following a started deploy that never finishes, %s the dialog",
+      async (_label, options) => {
+        const { page, report, tick } = await handOff("", options);
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        report({ generation: 4, status: "in_progress", runUrl: "" });
+        await tick();
+        for (let count = 0; count < DEPLOY_WORKFLOW_POLL_LIMIT; count++)
+          await tick();
+        expect(page.browser.clock.intervals).toBe(1);
+        await tick();
+
+        expect(page.browser.clock.intervals).toBe(0);
+        expect(page.deployBtn.disabled).toBe(false);
+        expect(page.tableBody.innerHTML).not.toContain("Pending");
+        expect(page.progressModal.style.display).not.toBe("flex");
+        expect(inlineMessage(page.inlineStatus)).toBe(
+          "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
+        );
+      }
+    );
+
+    it("keeps a dialog closed before the hand-off answered, and says Copilot took over", async () => {
+      const { page, polls } = await handOff();
+      const answer = createDeferred<HttpResponse>();
+      page.browser.net.handle(DEPLOY_PATH, () => answer.promise);
       page.deployBtn.dispatch("click");
       await flushPromises();
-      report({ generation: 4, status: "in_progress", runUrl: "" });
-      await tick();
-      for (let count = 0; count < DEPLOY_WORKFLOW_POLL_LIMIT; count++)
-        await tick();
-      expect(page.browser.clock.intervals).toBe(1);
-      await tick();
+      page.progressModal.dispatch("click", { target: page.progressModal });
+      answer.resolve(
+        jsonResponse(
+          { error: HANDED, severity: "info", copilot: { since: 3 } },
+          false,
+          409
+        )
+      );
+      await flushPromises();
 
-      expect(page.browser.clock.intervals).toBe(0);
+      expect(page.progressModal.style.display).toBe("none");
+      expect(inlineMessage(page.inlineStatus)).toBe(HANDED);
+      expect(polls()).toBe(0);
       expect(page.deployBtn.disabled).toBe(false);
-      expect(page.tableBody.innerHTML).not.toContain("Pending");
     });
 
     it.each(["failed", "complete"])(
@@ -3088,8 +3155,9 @@ describe("deploy flow", () => {
         });
         page.deployBtn.dispatch("click");
         await flushPromises();
-        report({ generation: 4, status: "in_progress", runUrl: "" });
+        report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
         await tick();
+        page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
         report({ generation: 4, status: outcome, error: "rad deploy failed" });
         await tick();
 
@@ -3113,7 +3181,7 @@ describe("deploy flow", () => {
 
     it("resumes the wait for a graph page's Deploy that Copilot took over", async () => {
       const { page, report, tick } = await handOff(
-        "&application=app&environment=dev&copilot=3"
+        "&application=app&environment=dev&branch=feature&copilot=3"
       );
 
       expect(page.progressModal.style.display).toBe("flex");
@@ -3306,7 +3374,7 @@ describe("deploy flow", () => {
       }));
       let copilot: unknown = { generation: 7, status: "failed" };
       page.browser.net.handle(
-        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev`,
+        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`,
         () => jsonResponse(copilot)
       );
 

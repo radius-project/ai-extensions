@@ -1974,7 +1974,7 @@ describe("planned deployment dispatch", () => {
       );
 
       expect(browser.nav.assigned).toEqual([
-        `/?page=deploying&application=store&environment=dev&copilot=${since}`
+        `/?page=deploying&application=store&environment=dev&branch=feature&copilot=${since}`
       ]);
       expect(report).not.toHaveBeenCalled();
     }

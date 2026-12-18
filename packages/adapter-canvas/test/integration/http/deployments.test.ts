@@ -4762,7 +4762,7 @@ describe("Deploy hands an unpublished model to Copilot real-loopback HIT", () =>
     ]);
     const status = await statusOf(
       entry.baseUrl,
-      "repo=acme%2Fwidgets&environment=production"
+      "repo=acme%2Fwidgets&environment=production&branch=feat"
     );
     expect(status.status).toBe(200);
     expect(status.headers.get("cache-control")).toBe("no-store");

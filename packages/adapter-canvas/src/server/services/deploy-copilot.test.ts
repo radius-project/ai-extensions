@@ -20,6 +20,8 @@ afterEach(async () => {
 });
 
 const TARGET = { repo: "acme/widgets", environment: "dev" };
+// A status read that accepts a deploy of any branch.
+const ANY = { ...TARGET, branch: "" };
 
 function failedPush(extra: Partial<CanvasState> = {}): CanvasState {
   return {
@@ -118,7 +120,7 @@ describe("createDeployCopilotService", () => {
   describe("status", () => {
     it("reports generation 0 when the runtime knows no deploy of the target", () => {
       const h = harness();
-      expect(h.service.status(TARGET)).toEqual({
+      expect(h.service.status(ANY)).toEqual({
         status: 200,
         body: { generation: 0 }
       });
@@ -129,11 +131,11 @@ describe("createDeployCopilotService", () => {
       const h = harness();
       const invocation = await h.deploy();
       await vi.waitFor(() =>
-        expect(h.service.status(TARGET).body).toMatchObject({
+        expect(h.service.status(ANY).body).toMatchObject({
           status: "in_progress"
         })
       );
-      expect(h.service.status(TARGET)).toEqual({
+      expect(h.service.status(ANY)).toEqual({
         status: 200,
         body: {
           generation: invocation.generation,
@@ -151,23 +153,36 @@ describe("createDeployCopilotService", () => {
       ).toBe(invocation.generation);
       h.finish();
       await vi.waitFor(() =>
-        expect(h.service.status(TARGET).body).toMatchObject({
+        expect(h.service.status(ANY).body).toMatchObject({
           status: "failed",
           error: "The deploy failed.",
           errorKind: "workflow-preflight-failed"
         })
       );
-      expect(h.service.status({ ...TARGET, environment: "prod" })).toEqual({
+      expect(h.service.status({ ...ANY, environment: "prod" })).toEqual({
         status: 200,
         body: { generation: 0 }
       });
+    });
+
+    it("reads another branch's deploy to the environment as no deploy yet", async () => {
+      const h = harness();
+      const invocation = await h.deploy();
+      expect(h.service.status({ ...TARGET, branch: "main" })).toEqual({
+        status: 200,
+        body: { generation: 0 }
+      });
+      expect(
+        h.service.status({ ...TARGET, branch: "feature" }).body
+      ).toMatchObject({ generation: invocation.generation });
+      h.finish();
     });
 
     it("reports a deploy whose monitor has not set a status as pending", async () => {
       const h = harness(undefined, "");
       await h.deploy();
       await vi.waitFor(() =>
-        expect(h.service.status(TARGET).body).toMatchObject({
+        expect(h.service.status(ANY).body).toMatchObject({
           status: "pending",
           runUrl: ""
         })
@@ -176,9 +191,9 @@ describe("createDeployCopilotService", () => {
     });
 
     it.each([
-      { repo: "", environment: "dev" },
-      { repo: "not a repo", environment: "dev" },
-      { repo: "acme/widgets", environment: " " }
+      { repo: "", environment: "dev", branch: "" },
+      { repo: "not a repo", environment: "dev", branch: "" },
+      { repo: "acme/widgets", environment: " ", branch: "feature" }
     ])("refuses an invalid target $repo $environment", (target) => {
       expect(harness().service.status(target)).toEqual({
         status: 400,

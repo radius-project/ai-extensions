@@ -2641,12 +2641,14 @@ describe("/api/deploy/copilot", () => {
     );
     const { context: ctx, recording } = context(
       "GET",
-      "/api/deploy/copilot?repo=octo%2Ftodolist&environment=dev"
+      "/api/deploy/copilot?repo=octo%2Ftodolist&environment=dev&branch=feature"
     );
 
     await routes["GET /api/deploy/copilot"](ctx);
 
-    expect(calls).toEqual([{ repo: "octo/todolist", environment: "dev" }]);
+    expect(calls).toEqual([
+      { repo: "octo/todolist", environment: "dev", branch: "feature" }
+    ]);
     expect(recording.status).toBe(200);
     expect(recording.headers).toMatchObject(JSON_HEADERS);
     expect(JSON.parse(recording.body)).toEqual({
@@ -2674,7 +2676,7 @@ describe("/api/deploy/copilot", () => {
 
     await routes["GET /api/deploy/copilot"](ctx);
 
-    expect(calls).toEqual([{ repo: "", environment: "" }]);
+    expect(calls).toEqual([{ repo: "", environment: "", branch: "" }]);
     expect(recording.status).toBe(400);
   });
 

@@ -163,11 +163,6 @@ export function deployPreparationPrompt(
   const commands = publish.remediation.displayCommand.split("\n");
   const push = commands[commands.length - 1];
   const paths = publish.remediation.params.paths;
-  const pathList = paths
-    .split(",")
-    .filter((path) => path !== "")
-    .map((path) => `\`${path}\``)
-    .join(", ");
   const skills = preparationSkills(preparation);
   const steps = [
     `In this session's workspace, run \`git branch --show-current\`. If it does not print \`${branch}\`, tell the user that the workspace is on another branch, and stop.`
@@ -180,11 +175,17 @@ export function deployPreparationPrompt(
         : "Radius could not find a Node.js runtime for the skill scripts. Stop and ask the user how to run Node.js; never install it.") +
         " If a stage fails or stops, tell the user which stage stopped and why, and that nothing was deployed, and stop."
     );
+  const status = `git status --porcelain -uall -- ${paths.split(",").join(" ")}`;
   steps.push(
-    `The deploy runs on GitHub Actions from branch \`${branch}\` as it is on GitHub. Ask the user once whether you may ${paths ? `commit ${pathList} and ` : ""}push \`${branch}\` to GitHub, and then deploy to environment \`${environment}\`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.`,
-    (paths ?
-      `Run \`git status --porcelain -uall -- ${paths.split(",").join(" ")}\`. If it prints anything, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. Then run \`${push}\`.`
-    : `Run \`${push}\`.`) +
+    `The deploy runs on GitHub Actions from branch \`${branch}\` as it is on GitHub. ` +
+      (paths ?
+        `Run \`${status}\` to list the files you would commit. Ask the user once whether you may commit them, naming each file, and push \`${branch}\` to GitHub`
+      : `Ask the user once whether you may push \`${branch}\` to GitHub`) +
+      `, and then deploy to environment \`${environment}\`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.`,
+    `Run \`git branch --show-current\` again, and if it does not print \`${branch}\`, tell the user that the workspace changed branch and nothing was deployed, and stop. ` +
+      (paths ?
+        `If \`${status}\` still lists files, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. Then run \`${push}\`.`
+      : `Then run \`${push}\`.`) +
       " Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
     `Call the radius_deploy tool with repo ${JSON.stringify(repo)}, branch ${JSON.stringify(branch)}, environment ${JSON.stringify(environment)}, and provider ${JSON.stringify(provider)}. Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.`
   );

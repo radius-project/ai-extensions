@@ -970,7 +970,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(h.prompts).toHaveLength(2);
     // The page waits for exactly this deploy.
     const waited = await fetch(
-      `${entry.baseUrl}/api/deploy/copilot?repo=acme%2Fwidgets&environment=production`
+      `${entry.baseUrl}/api/deploy/copilot?repo=acme%2Fwidgets&environment=production&branch=feature`
     );
     expect(await waited.json()).toMatchObject({
       generation: admitted.invocation.generation

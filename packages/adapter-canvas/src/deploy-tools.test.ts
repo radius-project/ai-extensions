@@ -189,8 +189,8 @@ describe("deployPreparationPrompt", () => {
         "",
         "1. In this session's workspace, run `git branch --show-current`. If it does not print `feature`, tell the user that the workspace is on another branch, and stop.",
         '2. Run these skills on `.radius/app.bicep` in order, each with `--provider azure`: radius-app-plan, then radius-app-complete. Before each one, read `.radius/app.origin.json`, and skip the skill when the record already has its `stage`, or `"complete"`, with `"provider": "azure"`. Run each skill script with "/opt/node/bin/node" in place of `node`; quote it, and in PowerShell start the command with `&`. Never install Node.js. If a stage fails or stops, tell the user which stage stopped and why, and that nothing was deployed, and stop.',
-        "3. The deploy runs on GitHub Actions from branch `feature` as it is on GitHub. Ask the user once whether you may commit `.radius` and push `feature` to GitHub, and then deploy to environment `dev`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.",
-        "4. Run `git status --porcelain -uall -- .radius`. If it prints anything, run these commands in order:",
+        "3. The deploy runs on GitHub Actions from branch `feature` as it is on GitHub. Run `git status --porcelain -uall -- .radius` to list the files you would commit. Ask the user once whether you may commit them, naming each file, and push `feature` to GitHub, and then deploy to environment `dev`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.",
+        "4. Run `git branch --show-current` again, and if it does not print `feature`, tell the user that the workspace changed branch and nothing was deployed, and stop. If `git status --porcelain -uall -- .radius` still lists files, run these commands in order:",
         "",
         "```console",
         "git add -- .radius",
@@ -225,10 +225,10 @@ describe("deployPreparationPrompt", () => {
   it("only pushes when there is nothing to commit", () => {
     const { prompt: text } = prompt({ target, stages: [], paths: [] });
     expect(text).toContain(
-      "Ask the user once whether you may push `feature` to GitHub,"
+      "Ask the user once whether you may push `feature` to GitHub, and then deploy"
     );
     expect(text).toContain(
-      "3. Run `git push -u origin feature`. Run them from this session's workspace."
+      "and stop. Then run `git push -u origin feature`. Run them from this session's workspace."
     );
     expect(text).not.toContain("git add");
     expect(text).not.toContain("git status");
@@ -240,7 +240,6 @@ describe("deployPreparationPrompt", () => {
       stages: [],
       paths: ["app.origin.json", ".radius", "src/secret.ts"]
     });
-    expect(text).toContain("commit `.radius`, `app.origin.json` and push");
     expect(text).toContain(
       "git status --porcelain -uall -- .radius app.origin.json"
     );

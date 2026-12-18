@@ -25,7 +25,12 @@ export interface DeployCopilotResult {
 }
 
 export interface DeployCopilotService {
-  status(input: { repo: string; environment: string }): DeployCopilotResult;
+  // `branch` limits the answer to a deploy of that branch; "" accepts any.
+  status(input: {
+    repo: string;
+    environment: string;
+    branch: string;
+  }): DeployCopilotResult;
   publish(input: {
     instanceId: string;
     generation: number;
@@ -55,7 +60,7 @@ export function createDeployCopilotService(
       "createDeployCopilotService requires runtime.owner.lookupTarget."
     );
   return {
-    status({ repo, environment }) {
+    status({ repo, environment, branch }) {
       if (!dependencies.isValidRepoSlug(repo) || !environment.trim())
         return {
           status: 400,
@@ -67,7 +72,12 @@ export function createDeployCopilotService(
         repo,
         environment
       });
-      if (found.kind !== "found")
+      // Another branch's deploy to the same environment is not the one the
+      // page waits for, so it reads as no deploy yet.
+      if (
+        found.kind !== "found" ||
+        (branch !== "" && found.invocation.target.branch !== branch)
+      )
         return { status: 200, body: { generation: 0 } };
       const { invocation } = found;
       const state = invocation.state;
