@@ -1040,7 +1040,24 @@ describe("provider value rules", () => {
       "Radius.Storage/objectStorage",
       { containerName: "app--files" },
       ['containerName: "app--files" must be 3 to 63 lowercase']
-    ]
+    ],
+    [
+      "azure",
+      "Radius.Data/postgreSqlDatabases",
+      { tls: "optional" },
+      [
+        'tls: "optional" lets a client connect without TLS, and the Azure Recipe makes the server reachable from the internet, so the password and data would cross it unencrypted. Do not change it. Abort the run'
+      ]
+    ],
+    [
+      "azure",
+      "Radius.Data/mySqlDatabases",
+      { tls: "[variables('tlsPolicy')]" },
+      ['tls: "optional" lets a client connect without TLS']
+    ],
+    ["azure", "Radius.Data/mySqlDatabases", { tls: "required" }, []],
+    ["aws", "Radius.Data/postgreSqlDatabases", { tls: "optional" }, []],
+    ["aws", "Radius.Data/mySqlDatabases", { tls: "optional" }, []]
   ])("on %s, checks %s %o", async (provider, type, properties, expected) => {
     const { providerValueProblems } = await import(
       pathToFileURL(
@@ -1059,7 +1076,8 @@ describe("provider value rules", () => {
         variables: {
           chosen: "[parameters('name')]",
           loop: "[variables('loopBack')]",
-          loopBack: "[variables('loop')]"
+          loopBack: "[variables('loop')]",
+          tlsPolicy: "optional"
         }
       },
       provider
@@ -6739,33 +6757,25 @@ describe("TLS CA rules of a completed model", () => {
     }
   );
 
-  it.each([
-    ["Radius.Data/mySqlDatabases", "'optional'", 0],
-    ["Radius.Data/postgreSqlDatabases", "'optional'", 0],
-    ["Radius.Data/postgreSqlDatabases", "[variables('dbTls')]", 0],
-    ["Radius.Data/postgreSqlDatabases", "'required'", 1],
-    ["Radius.Data/postgreSqlDatabases", "[parameters('dbTls')]", 1]
-  ])(
-    "for %s with tls %s, needs the mount only when TLS may be required",
-    async (type, tls, status) => {
+  it.each(["Radius.Data/mySqlDatabases", "Radius.Data/postgreSqlDatabases"])(
+    "still needs the mount for %s with tls optional, where a client may verify TLS",
+    async (type) => {
       const db = database(type, "orders");
-      const value = tls.startsWith("'") ? tls.slice(1, -1) : tls;
-      const model = JSON.parse(
+      const result = await checkRules(
         template({
           db: {
             ...db,
             properties: {
               ...db.properties,
-              properties: { ...db.properties.properties, tls: value }
+              properties: { ...db.properties.properties, tls: "optional" }
             }
           },
           web: web(undefined, [])
-        })
-      ) as Record<string, unknown>;
-      model.variables = { dbTls: "optional" };
-      model.parameters = { dbTls: { type: "string" } };
-      const result = await checkRules(JSON.stringify(model), aws);
-      assert.equal(result.status, status, result.stderr);
+        }),
+        aws
+      );
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /rds-ca-mount: web: web connects/u);
     }
   );
 

@@ -210,6 +210,14 @@ function rdsPostgresName(value) {
     : undefined;
 }
 
+// The Azure database Recipes make the server reachable from the internet, so
+// `tls: 'optional'`, which Stage 1 sets for a client that can't use TLS, would
+// let that client send its password and data over the internet unencrypted.
+const azureTls = (value) =>
+  value === "optional" ?
+    "lets a client connect without TLS, and the Azure Recipe makes the server reachable from the internet, so the password and data would cross it unencrypted"
+  : undefined;
+
 // For each provider and type, a function for each property that returns why a
 // value breaks the rule, or undefined. Its second argument reads another
 // property of the same resource, as literalValue returns it, or undefined when
@@ -228,7 +236,8 @@ const PROVIDERS = {
           "must be 1 to 63 ASCII letters or digits in Azure Database for PostgreSQL"
         : AZURE_POSTGRES_USERNAMES.has(value) ?
           "is reserved by Azure Database for PostgreSQL"
-        : undefined
+        : undefined,
+      tls: azureTls
     },
     "Radius.Data/mySqlDatabases": {
       database: (value) =>
@@ -240,7 +249,8 @@ const PROVIDERS = {
           "must be 1 to 32 characters in Azure Database for MySQL"
         : AZURE_MYSQL_USERNAMES.has(value) ?
           "is reserved by Azure Database for MySQL"
-        : undefined
+        : undefined,
+      tls: azureTls
     },
     "Radius.Data/sqlServerDatabases": {
       database: (value) =>
@@ -374,6 +384,8 @@ function fixFor(property) {
   if (property === "username")
     return "Do not rename a username: abort the run and report the conflict.";
   if (property === "initSql") return "Abort the run and report the conflict.";
+  if (property === "tls")
+    return "Do not change it. Abort the run and report the conflict: the user can run the database in the cluster with radius-app-model, or change the source so that the client uses TLS. Ask before you change the source.";
   return "If the app reads this value from a setting, change it to a value that meets the rule. Otherwise keep it, abort the run, and report the conflict.";
 }
 
