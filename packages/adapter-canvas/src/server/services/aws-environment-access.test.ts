@@ -1918,25 +1918,43 @@ describe("AWS environment access removal of the cluster's access entry", () => {
     const h = withEnvironments({ prod: awsEnvironment("shop", [PROD]) });
     const result = await remove(h);
     expect(result.ok && result.kept).toContain(
-      `${ENTRY}, because environment prod still uses that cluster`
+      `${ENTRY}, because environment prod still uses this role on that cluster`
     );
     expect(h.find("eks delete-access-entry")).toBeUndefined();
   });
 
   it("removes the entry when another environment on the cluster uses another role", async () => {
-    const h = withEnvironments({
-      prod: {
-        ...awsEnvironment("shop", [PROD]),
-        AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`
+    const h = harness(
+      radiusRole([DEV]),
+      githubSubjects(true),
+      undefined,
+      undefined,
+      {
+        prod: {
+          ...awsEnvironment("shop", [PROD]),
+          AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`
+        }
       }
-    });
+    );
     expect(await remove(h)).toMatchObject({
       ok: true,
       removed: expect.arrayContaining([`access entry for ${ROLE} on shop`])
     });
   });
 
-  // `repository_owner:octo:environment:prod` is presented by every
+  it("keeps the entry while the role still trusts an environment on the cluster that uses another role", async () => {
+    const h = withEnvironments({
+      prod: {
+        ...awsEnvironment("shop", [PROD]),
+        AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`
+      }
+    });
+    const result = await remove(h);
+    expect(result.ok && result.kept).toContain(
+      `${ENTRY}, because the role's trust policy still lets in environment prod, which uses that cluster with another deploy role. ${BY_HAND}`
+    );
+    expect(h.find("eks delete-access-entry")).toBeUndefined();
+  });
   // repository of octo, not only this one.
   it.each([
     ["an owner-wide subject", "repository_owner:octo:environment:prod"],

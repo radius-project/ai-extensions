@@ -33,6 +33,7 @@ import {
 const ACCOUNT = "123456789012";
 const ROLE = "radius-deploy-octo-shop";
 const ROLE_ARN = `arn:aws:iam::${ACCOUNT}:role/${ROLE}`;
+const OTHER_ROLE_ARN = `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`;
 const DEV = "repo:octo/shop:environment:dev";
 const PROD = "repo:octo/shop:environment:prod";
 // The ID-based form a repository without immutable subjects also presents.
@@ -1972,7 +1973,7 @@ describe("removeAwsEnvironmentFromRole", () => {
           ok: true,
           kept: [
             ...KEPT,
-            `${ENTRY}, because environment prod still uses that cluster`
+            `${ENTRY}, because environment prod still uses this role on that cluster`
           ]
         });
         expect(aws.find("eks delete-access-entry")).toBeUndefined();
@@ -1987,22 +1988,34 @@ describe("removeAwsEnvironmentFromRole", () => {
         environments: [onShop, { ...onShop, name: "qa" }]
       });
       expect(result.ok && result.kept).toContain(
-        `${ENTRY}, because environments prod, qa still use that cluster`
+        `${ENTRY}, because environments prod, qa still use this role on that cluster`
       );
     });
 
     it.each([
       [
         "the role named in another case",
-        `arn:aws:iam::${ACCOUNT}:role/${ROLE.toUpperCase()}`
+        `arn:aws:iam::${ACCOUNT}:role/${ROLE.toUpperCase()}`,
+        "this role on that cluster"
       ],
-      ["the role under a path", `arn:aws:iam::${ACCOUNT}:role/team/${ROLE}`],
-      ["no role", ""],
-      ["a role ARN Radius can't read", ROLE]
+      [
+        "the role under a path",
+        `arn:aws:iam::${ACCOUNT}:role/team/${ROLE}`,
+        "this role on that cluster"
+      ],
+      ["no role", "", "that cluster with an AWS_ROLE_ARN Radius can't read"],
+      [
+        "a role ARN Radius can't read",
+        ROLE,
+        "that cluster with an AWS_ROLE_ARN Radius can't read"
+      ]
     ])(
       "keeps the entry while another environment on the cluster records %s",
-      async (_label, roleArn) => {
-        const aws = fakeAws(lastEnvironment);
+      async (_label, roleArn, reason) => {
+        const aws = fakeAws({
+          ...lastEnvironment,
+          "iam get-role": ok(managedRole([DEV]))
+        });
         const result = await remove(aws, {
           ok: true,
           environments: [
@@ -2010,11 +2023,23 @@ describe("removeAwsEnvironmentFromRole", () => {
           ]
         });
         expect(result.ok && result.kept).toContain(
-          `${ENTRY}, because environment prod still uses that cluster`
+          `${ENTRY}, because environment prod still uses ${reason}`
         );
         expect(aws.find("eks delete-access-entry")).toBeUndefined();
       }
     );
+
+    it("names the environments that use this role before those whose role Radius can't read", async () => {
+      const aws = fakeAws(lastEnvironment);
+      const onShop = { ...prod, region: "us-west-2", cluster: "shop" };
+      const result = await remove(aws, {
+        ok: true,
+        environments: [{ ...onShop, name: "qa", roleArn: "" }, onShop]
+      });
+      expect(result.ok && result.kept).toContain(
+        `${ENTRY}, because environment prod still uses this role on that cluster`
+      );
+    });
 
     it.each([
       ["another role", `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`],
@@ -2044,6 +2069,72 @@ describe("removeAwsEnvironmentFromRole", () => {
           removed: expect.arrayContaining([`access entry for ${ROLE} on shop`])
         });
         expect(aws.find("eks delete-access-entry")).toBeDefined();
+      }
+    );
+
+    it("keeps the entry while the role still trusts an environment on the cluster that uses another role", async () => {
+      const aws = fakeAws(lastEnvironment);
+      const result = await remove(aws, {
+        ok: true,
+        environments: [
+          {
+            ...prod,
+            cluster: "shop",
+            region: "us-west-2",
+            roleArn: OTHER_ROLE_ARN
+          }
+        ]
+      });
+      expect(result.ok && result.kept).toContain(
+        `${ENTRY}, because the role's trust policy still lets in environment prod, which uses that cluster with another deploy role. ${BY_HAND}`
+      );
+      expect(aws.find("eks delete-access-entry")).toBeUndefined();
+    });
+
+    it("names only the environments on the cluster with another role that the role still trusts", async () => {
+      const QA = "repo:octo/shop:environment:qa";
+      const aws = fakeAws({
+        ...lastEnvironment,
+        "iam get-role": ok(managedRole([DEV, PROD, QA]))
+      });
+      const onShop = {
+        ...prod,
+        cluster: "shop",
+        region: "us-west-2",
+        roleArn: OTHER_ROLE_ARN
+      };
+      const result = await remove(aws, {
+        ok: true,
+        environments: [
+          onShop,
+          { ...onShop, name: "qa", trustSubjects: [QA] },
+          {
+            ...onShop,
+            name: "test",
+            trustSubjects: ["repo:octo/shop:environment:test"]
+          }
+        ]
+      });
+      expect(result.ok && result.kept).toContain(
+        `${ENTRY}, because the role's trust policy still lets in environments prod, qa, which use that cluster with another deploy role. ${BY_HAND}`
+      );
+    });
+
+    it.each([
+      ["another role", OTHER_ROLE_ARN],
+      ["a role ARN Radius can't read", ROLE]
+    ])(
+      "removes the entry while the role still trusts an environment on another cluster with %s",
+      async (_label, roleArn) => {
+        const aws = fakeAws(lastEnvironment);
+        const result = await remove(aws, {
+          ok: true,
+          environments: [{ ...prod, roleArn }]
+        });
+        expect(result).toMatchObject({
+          ok: true,
+          removed: expect.arrayContaining([`access entry for ${ROLE} on shop`])
+        });
       }
     );
 
@@ -3448,6 +3539,33 @@ describe("rollbackAwsSetupChanges", () => {
     }));
     expect(outcomes(result).entry).toBe("deleted");
     expect(writes(aws)).toContain("eks delete-access-entry");
+  });
+
+  it("keeps an access entry while the role still trusts an environment on the cluster that uses another role", async () => {
+    const aws = fakeAws({
+      ...fullRollback,
+      "iam get-role": createdRole([DEV, OTHER])
+    });
+    const result = await rollback(aws, all, async () => ({
+      ok: true,
+      environments: [
+        {
+          name: "prod",
+          accountId: ACCOUNT,
+          region: "us-west-2",
+          cluster: "shop",
+          roleArn: OTHER_ROLE_ARN,
+          trustSubjects: [OTHER]
+        }
+      ]
+    }));
+    expect(result.find((entry) => entry.key === "entry")).toMatchObject({
+      outcome: "skipped",
+      detail: expect.stringContaining(
+        "still lets in environment prod, which uses that cluster with another deploy role"
+      )
+    });
+    expect(writes(aws)).not.toContain("eks delete-access-entry");
   });
 
   it("reports an access entry already gone", async () => {

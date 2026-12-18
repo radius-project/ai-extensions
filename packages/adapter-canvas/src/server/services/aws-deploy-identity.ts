@@ -1293,17 +1293,14 @@ function usesCluster(
   );
 }
 
-// IAM role names are unique in an account whatever their path or case. A role
-// the other environment did not record, or that Radius can't read, counts as
-// the same, as in `usesCluster`.
-function usesRole(environment: AwsEnvironmentUsage, roleArn: string): boolean {
-  const listed = parseAwsRoleArn(environment.roleArn);
-  const target = parseAwsRoleArn(roleArn);
-  if (!listed || !target) return true;
+type AwsRole = NonNullable<ReturnType<typeof parseAwsRoleArn>>;
+
+// IAM role names are unique in an account whatever their path or case.
+function sameAwsRole(left: AwsRole, right: AwsRole): boolean {
   return (
-    listed.partition === target.partition &&
-    listed.accountId === target.accountId &&
-    sameText(listed.roleName, target.roleName)
+    left.partition === right.partition &&
+    left.accountId === right.accountId &&
+    sameText(left.roleName, right.roleName)
   );
 }
 
@@ -1420,6 +1417,9 @@ interface AccessEntryRequest extends AccessEntryTarget {
   repo: string;
   repository: AwsRepositoryIdLookup;
   role: Record<string, unknown>;
+  // The deploy role whose trust is checked. The other environments' roles are
+  // compared with it.
+  deployRole: AwsRole;
   accountId: string;
   // The role's trust after this environment's subjects are removed.
   remainingTrust: PolicyDocument;
@@ -1428,8 +1428,10 @@ interface AccessEntryRequest extends AccessEntryTarget {
 // Remove the deploy identity's access entry on the environment's cluster when
 // nothing else can use it. EKS grants the entry to whoever assumes the role,
 // so it stays while another environment of the repository uses the role on
-// the cluster, or while the role's trust lets in anyone those environments did
-// not record.
+// the cluster, while the role still trusts an environment on the cluster that
+// names another role, or while its trust lets in anyone the repository's
+// environments on other clusters did not record. An environment whose role
+// Radius can't read counts as using it.
 // A picked role is never cleaned up, because another repository may use it on
 // the same cluster and Radius cannot see that repository's environments. Only
 // an entry setup tagged is removed, so one an administrator made stays.
@@ -1483,23 +1485,59 @@ async function removeUnusedAccessEntry(
       text: `Kept ${entry}, because Radius couldn't read this repository's environments (${listing.reason}). ${byHand}`
     };
   }
-  const sharing = listing.environments
-    .filter(
-      (environment) =>
-        usesCluster(environment, { accountId, region, cluster }) &&
-        usesRole(environment, request.roleArn)
-    )
+  // True or false when the environment's AWS_ROLE_ARN names this role or
+  // another, and null when Radius can't read it.
+  const usesThisRole = (environment: AwsEnvironmentUsage): boolean | null => {
+    const listed = parseAwsRoleArn(environment.roleArn);
+    return listed === null ? null : sameAwsRole(listed, request.deployRole);
+  };
+  const onThisCluster = listing.environments.filter((environment) =>
+    usesCluster(environment, { accountId, region, cluster })
+  );
+  const sharing = onThisCluster
+    .filter((environment) => usesThisRole(environment) === true)
     .map((environment) => environment.name);
   if (sharing.length > 0) {
     return {
       kind: "kept",
-      text: `${entry}, because ${namesList(sharing)} that cluster`
+      text: `${entry}, because ${namesList(sharing)} this role on that cluster`
     };
   }
-  const recorded = listing.environments.flatMap(
-    (environment) => environment.trustSubjects
-  );
-  if (!trustAllowsOnlySubjects(request.remainingTrust, accountId, recorded)) {
+  const unknownRole = onThisCluster
+    .filter((environment) => usesThisRole(environment) === null)
+    .map((environment) => environment.name);
+  if (unknownRole.length > 0) {
+    return {
+      kind: "kept",
+      text: `${entry}, because ${namesList(unknownRole)} that cluster with an AWS_ROLE_ARN Radius can't read`
+    };
+  }
+  // Any environment still on the cluster names another role. One that the
+  // role still trusts could assume it and reach the cluster with this entry.
+  const trusted = trustedGitHubSubjects(request.remainingTrust, accountId);
+  const otherRole = onThisCluster
+    .filter((environment) =>
+      environment.trustSubjects.some((subject) => trusted.includes(subject))
+    )
+    .map((environment) => environment.name);
+  if (otherRole.length > 0) {
+    const which =
+      otherRole.length === 1 ?
+        `environment ${otherRole[0]}, which uses`
+      : `environments ${otherRole.join(", ")}, which use`;
+    return {
+      kind: "kept",
+      text: `${entry}, because the role's trust policy still lets in ${which} that cluster with another deploy role. ${byHand}`
+    };
+  }
+  // Environments on other clusters don't use this entry, whatever role they
+  // name, so their subjects are accounted for.
+  const elsewhere = listing.environments
+    .filter(
+      (environment) => !usesCluster(environment, { accountId, region, cluster })
+    )
+    .flatMap((environment) => environment.trustSubjects);
+  if (!trustAllowsOnlySubjects(request.remainingTrust, accountId, elsewhere)) {
     return {
       kind: "kept",
       text: `${entry}, because the role's trust policy lets in more than this repository's other environments. ${byHand}`
@@ -1770,9 +1808,7 @@ export async function removeAwsEnvironmentFromRole(
   if (
     typeof role.Arn !== "string" ||
     !fetched ||
-    fetched.partition !== parsed.partition ||
-    fetched.accountId !== accountId ||
-    fetched.roleName.toLowerCase() !== roleName.toLowerCase()
+    !sameAwsRole(fetched, parsed)
   ) {
     return {
       ok: false,
@@ -1901,6 +1937,7 @@ export async function removeAwsEnvironmentFromRole(
       repository: { ok: true, repoId: request.repoId },
       role,
       roleArn: role.Arn,
+      deployRole: fetched,
       accountId,
       remainingTrust: policy
     },
@@ -2245,6 +2282,7 @@ export async function rollbackAwsSetupChanges(
             repo: request.repo,
             repository: request.repository,
             role,
+            deployRole: parsed,
             accountId,
             remainingTrust: policy
           },
