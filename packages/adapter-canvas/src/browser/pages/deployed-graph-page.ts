@@ -115,6 +115,10 @@ function isTerminalDeployStatus(value: string): boolean {
   return value === "complete" || value === "success" || value === "failed";
 }
 
+function isTransientDeploymentStatus(value: string | undefined): boolean {
+  return value === "pending" || value === "deleting";
+}
+
 function parseDeployments(payload: unknown): DeploymentState[] {
   return readArray(payload, "deployments")
     .map((deployment) => ({
@@ -247,9 +251,15 @@ export function initializeDeployedGraphPage(
   };
 
   const scheduleStatePolling = (load: () => Promise<void>): void => {
-    const current = selectedStatus();
+    // A run that has not reported its application yet is listed without one,
+    // which shows the selection as unverified. The row's status is still the
+    // run's own, so the page follows it until the run reports or ends.
     const active =
-      current === "pending" || current === "deleting" || deploymentStatesStale;
+      isTransientDeploymentStatus(selectedStatus()) ||
+      isTransientDeploymentStatus(
+        deployments.get(deploymentKey("", selectedEnvironment()))
+      ) ||
+      deploymentStatesStale;
     if (!active) {
       stopStatePolling();
       return;

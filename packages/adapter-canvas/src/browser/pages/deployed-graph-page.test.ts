@@ -1718,6 +1718,57 @@ describe("initializeDeployedGraphPage", () => {
     expect(browser.clock.timeouts).toBe(0);
   });
 
+  it("follows a delete whose run has not reported its application yet until it finishes", async () => {
+    const { browser, action } = fixture();
+    const unreported = {
+      app: "",
+      environment: "dev",
+      status: "deleting",
+      identity: { state: "unavailable", reason: "Artifact missing" }
+    };
+    let rows: unknown[] = [unreported];
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({ deployments: rows })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    expect(action.textContent).toBe("Delete Deployment");
+    expect(action.disabled).toBe(true);
+    expect(browser.clock.timeouts).toBe(1);
+
+    rows = [{ app: "app", environment: "dev", status: "deleting" }];
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+    expect(action.textContent).toBe("Deleting…");
+
+    rows = [];
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+    expect(action.textContent).toBe("Deploy Application");
+    expect(browser.clock.timeouts).toBe(0);
+  });
+
+  it("does not poll an unverified deployment whose run has finished", async () => {
+    const { browser, action } = fixture();
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deployments: [
+          {
+            app: "",
+            environment: "dev",
+            status: "success",
+            identity: { state: "unavailable", reason: "Artifact expired" }
+          }
+        ]
+      })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+
+    expect(action.disabled).toBe(true);
+    expect(browser.clock.timeouts).toBe(0);
+  });
+
   it("checks every 4 seconds for two minutes, then once a minute, and stops after 30 minutes", async () => {
     const { browser, action } = fixture({
       deployments: [{ app: "app", environment: "dev", status: "deleting" }]
