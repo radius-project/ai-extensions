@@ -25,8 +25,10 @@ import { DEPLOYED_GRAPH_STATE_ID } from "../../pages/browser-state-ids.js";
 import {
   DEPLOYED_GRAPH_POLL_MS,
   DEPLOYED_LOG_POLL_MS,
-  DEPLOYED_STATE_POLL_LIMIT,
+  DEPLOYED_STATE_POLL_FAST_WINDOW_MS,
+  DEPLOYED_STATE_POLL_MAX_MS,
   DEPLOYED_STATE_POLL_MS,
+  DEPLOYED_STATE_POLL_SLOW_MS,
   initializeDeployedGraphPage
 } from "./deployed-graph-page.js";
 
@@ -1680,23 +1682,144 @@ describe("initializeDeployedGraphPage", () => {
     expect(browser.clock.timeouts).toBeGreaterThan(0);
   });
 
-  it("stops polling deployment state once the poll limit is reached", async () => {
-    const { browser } = fixture({
-      deployments: [{ app: "app", environment: "dev", status: "pending" }]
+  it("keeps following a delete that runs longer than three minutes until it finishes", async () => {
+    const { browser, action } = fixture({
+      deployments: [{ app: "app", environment: "dev", status: "deleting" }]
+    });
+    let deleted = false;
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deployments:
+          deleted ?
+            []
+          : [{ app: "app", environment: "dev", status: "deleting" }]
+      })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    expect(action.textContent).toBe("Deleting…");
+
+    for (
+      let elapsed = 0;
+      elapsed < 10 * 60_000;
+      elapsed += DEPLOYED_STATE_POLL_MS
+    ) {
+      browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+      await flushPromises();
+    }
+    expect(action.textContent).toBe("Deleting…");
+    expect(browser.clock.timeouts).toBe(1);
+
+    deleted = true;
+    browser.clock.tick(DEPLOYED_STATE_POLL_SLOW_MS);
+    await flushPromises();
+
+    expect(action.textContent).toBe("Deploy Application");
+    expect(browser.clock.timeouts).toBe(0);
+  });
+
+  it("checks every 4 seconds for two minutes, then once a minute, and stops after 30 minutes", async () => {
+    const { browser, action } = fixture({
+      deployments: [{ app: "app", environment: "dev", status: "deleting" }]
+    });
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    const checks = () =>
+      browser.net.calls.filter(
+        ({ url }) => url === "/api/list-deployments?repo=octo%2Fapp"
+      ).length - 1;
+
+    for (
+      let elapsed = 0;
+      elapsed < DEPLOYED_STATE_POLL_FAST_WINDOW_MS;
+      elapsed += DEPLOYED_STATE_POLL_MS
+    ) {
+      browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+      await flushPromises();
+    }
+    expect(checks()).toBe(30);
+
+    browser.clock.tick(DEPLOYED_STATE_POLL_SLOW_MS - 1);
+    await flushPromises();
+    expect(checks()).toBe(30);
+    browser.clock.tick(1);
+    await flushPromises();
+    expect(checks()).toBe(31);
+
+    for (
+      let elapsed = 0;
+      elapsed < DEPLOYED_STATE_POLL_MAX_MS;
+      elapsed += DEPLOYED_STATE_POLL_SLOW_MS
+    ) {
+      browser.clock.tick(DEPLOYED_STATE_POLL_SLOW_MS);
+      await flushPromises();
+    }
+
+    // 30 checks in the first two minutes, then one a minute up to minute 30.
+    expect(checks()).toBe(58);
+    expect(browser.clock.timeouts).toBe(0);
+    expect(action.textContent).toBe("Deleting…");
+  });
+
+  it("starts a new check window when the selected deployment becomes transient again", async () => {
+    const { browser, appSelect } = fixture({
+      deployments: [
+        { app: "app", environment: "dev", status: "deleting" },
+        { app: "other-app", environment: "dev", status: "success" }
+      ]
     });
     browser.net.handle(
-      "/api/deployed-graph?repo=octo%2Fapp&application=app&environment=dev",
+      "/api/deployed-graph?repo=octo%2Fapp&application=other-app&environment=dev",
       () => jsonResponse({ resources: [], mode: "greyed" })
     );
     initializeDeployedGraphPage(browser.context, globals());
     await flushPromises();
-
-    for (let index = 0; index < DEPLOYED_STATE_POLL_LIMIT; index++) {
+    for (
+      let elapsed = 0;
+      elapsed < DEPLOYED_STATE_POLL_FAST_WINDOW_MS;
+      elapsed += DEPLOYED_STATE_POLL_MS
+    ) {
       browser.clock.tick(DEPLOYED_STATE_POLL_MS);
       await flushPromises();
     }
 
+    appSelect.value = "other-app";
+    appSelect.dispatch("change");
     expect(browser.clock.timeouts).toBe(0);
+    appSelect.value = "app";
+    appSelect.dispatch("change");
+    await flushPromises();
+    const checks = () =>
+      browser.net.calls.filter(
+        ({ url }) => url === "/api/list-deployments?repo=octo%2Fapp"
+      ).length;
+    const before = checks();
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+
+    expect(checks()).toBe(before + 1);
+  });
+
+  it("keeps one state check scheduled when the selection moves between transient deployments", async () => {
+    const { browser, appSelect } = fixture({
+      deployments: [
+        { app: "app", environment: "dev", status: "deleting" },
+        { app: "other-app", environment: "dev", status: "pending" }
+      ]
+    });
+    browser.net.handle(
+      "/api/deployed-graph?repo=octo%2Fapp&application=other-app&environment=dev",
+      () => jsonResponse({ resources: [], mode: "greyed" })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    expect(browser.clock.timeouts).toBe(1);
+
+    appSelect.value = "other-app";
+    appSelect.dispatch("change");
+    await flushPromises();
+
+    expect(browser.clock.timeouts).toBe(1);
   });
 
   it("stops polling deployment state once the deployment leaves a transient status", async () => {

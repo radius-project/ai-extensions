@@ -47,7 +47,14 @@ export const DEPLOYED_GRAPH_POLL_MS = 15_000;
 export const DEPLOYED_PROGRESS_STEPS_ID = "deployed-progress-steps";
 export const DEPLOYED_STATE_POLL_MS = 4_000;
 export const DEPLOYED_LOG_POLL_MS = 1_500;
-export const DEPLOYED_STATE_POLL_LIMIT = 45;
+// A deploy or delete that creates or removes managed cloud resources can run
+// for many minutes, so the page follows a pending or deleting deployment for as
+// long as the Deployments page does. Each check can rebuild the deployment
+// listing from GitHub, so after the first minutes the checks slow down to one
+// a minute.
+export const DEPLOYED_STATE_POLL_FAST_WINDOW_MS = 2 * 60 * 1000;
+export const DEPLOYED_STATE_POLL_SLOW_MS = 60_000;
+export const DEPLOYED_STATE_POLL_MAX_MS = 30 * 60 * 1000;
 
 interface DeployedPageState {
   repo: string;
@@ -161,7 +168,7 @@ export function initializeDeployedGraphPage(
   const deploymentDiagnostics = new Map<string, string>();
   let preparingCleanup = false;
   let cleanupGeneration = 0;
-  let statePolls = 0;
+  let statePollStartedAt: number | null = null;
   let stateTimer: ScopeTimer | null = null;
   let graphTimer: ScopeTimer | null = null;
   let logTimer: ScopeTimer | null = null;
@@ -236,7 +243,7 @@ export function initializeDeployedGraphPage(
   const stopStatePolling = (): void => {
     if (stateTimer !== null) entry.cancel(stateTimer);
     stateTimer = null;
-    statePolls = 0;
+    statePollStartedAt = null;
   };
 
   const scheduleStatePolling = (load: () => Promise<void>): void => {
@@ -247,10 +254,17 @@ export function initializeDeployedGraphPage(
       stopStatePolling();
       return;
     }
-    if (stateTimer !== null || statePolls >= DEPLOYED_STATE_POLL_LIMIT) return;
-    stateTimer = entry.after(DEPLOYED_STATE_POLL_MS, () => {
+    if (stateTimer !== null) return;
+    const now = context.clock.now();
+    if (statePollStartedAt === null) statePollStartedAt = now;
+    const elapsed = now - statePollStartedAt;
+    if (elapsed >= DEPLOYED_STATE_POLL_MAX_MS) return;
+    const delay =
+      elapsed < DEPLOYED_STATE_POLL_FAST_WINDOW_MS ?
+        DEPLOYED_STATE_POLL_MS
+      : DEPLOYED_STATE_POLL_SLOW_MS;
+    stateTimer = entry.after(delay, () => {
       stateTimer = null;
-      statePolls++;
       void load().then(() => {
         if (entry.active) refreshControls();
       });
