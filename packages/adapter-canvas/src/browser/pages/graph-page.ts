@@ -69,6 +69,13 @@ export const GRAPH_RETRY_TITLE =
   "Plan Deployment is unavailable until the application model compiles. Click Refresh to try again.";
 export const GRAPH_RETRY_HINT =
   ' Deployment planning is unavailable until the application model compiles. To try again, click "Refresh".';
+// When the branch has no model, the same control starts modeling instead. The
+// canvas never starts it on its own.
+export const GRAPH_GENERATE_LABEL = "Generate model";
+export const GRAPH_GENERATE_TITLE =
+  "Plan Deployment is unavailable until the branch has an application model. Click Generate model to create one with Copilot.";
+export const GRAPH_GENERATE_HINT =
+  ' Deployment planning is unavailable until the branch has an application model. To create one with Copilot, click "Generate model".';
 
 interface GraphPageState {
   repo: string;
@@ -127,9 +134,10 @@ export function initializeGraphPage(
     "radiusSetGraphLoading"
   );
   const setError = requireBrowserFunction(globalScope, "radiusSetGraphError");
-  // Whether the primary button currently offers Refresh. It is set when a
-  // failure is shown and cleared by a ready model or a new branch selection.
-  let retryRecommended = false;
+  // What the primary button currently offers in place of its own action:
+  // Refresh after a failure, or Generate model when the branch has no model.
+  // Cleared by a ready model or a new branch selection.
+  let retryControl: "refresh" | "generate" | null = null;
   let showingRetry = false;
   let requestActive = false;
   // Whether the selected branch's model has compiled. It starts pending even
@@ -146,16 +154,23 @@ export function initializeGraphPage(
   const syncPrimaryButton = (): void => {
     if (!button) return;
     const mode = button.dataset.mode;
+    const generate = retryControl === "generate";
+    const label = generate ? GRAPH_GENERATE_LABEL : GRAPH_RETRY_LABEL;
     if (modelingRefresh) {
-      modelingRefresh.hidden = !retryRecommended || mode !== "create-env";
+      modelingRefresh.hidden = retryControl === null || mode !== "create-env";
       modelingRefresh.disabled = requestActive;
+      modelingRefresh.textContent = label;
     }
-    if (retryRecommended && mode !== "create-env") {
+    if (retryControl !== null && mode !== "create-env") {
       showingRetry = true;
-      button.textContent = GRAPH_RETRY_LABEL;
+      button.textContent = label;
       button.disabled = requestActive;
-      button.setAttribute("title", GRAPH_RETRY_TITLE);
-      if (hint) hint.textContent = GRAPH_RETRY_HINT;
+      button.setAttribute(
+        "title",
+        generate ? GRAPH_GENERATE_TITLE : GRAPH_RETRY_TITLE
+      );
+      if (hint)
+        hint.textContent = generate ? GRAPH_GENERATE_HINT : GRAPH_RETRY_HINT;
       return;
     }
     if (showingRetry) {
@@ -176,7 +191,7 @@ export function initializeGraphPage(
   // Report a failure once, on the graph surface. The surface owns the content
   // area, so writing there also clears whatever loading state was showing.
   const showFailure = (message: string): void => {
-    retryRecommended = true;
+    retryControl = "refresh";
     syncPrimaryButton();
     showGraphModelingFailure(context, setError, message, {
       containerId: "graph-container",
@@ -202,6 +217,19 @@ export function initializeGraphPage(
   let followWorkspaceBranch = page.followWorkspaceBranch;
   let graphFromWorkspace = page.localSource;
   let refreshLoadedGraph: (() => void) | null = null;
+
+  // Nothing failed: the branch has no model and nobody asked for one. Clear the
+  // surface and offer to generate it.
+  const showModelMissing = (message: string): void => {
+    modelState = "failed";
+    retryControl = "generate";
+    syncPrimaryButton();
+    controller?.destroy();
+    controller = null;
+    const wrapper = context.dom.byId("graph-container-wrapper");
+    if (wrapper) wrapper.innerHTML = '<div id="graph-container"></div>';
+    showStatus(context, message, "info");
+  };
 
   const stopProgress = (): void => {
     if (progress !== null) entry.cancel(progress);
@@ -444,7 +472,7 @@ export function initializeGraphPage(
           showSaveWarning(readString(payload, "saveWarning"));
           modelState = "ready";
           const stopped = readString(payload, "authoringStopped");
-          retryRecommended = Boolean(stopped);
+          retryControl = stopped ? "refresh" : null;
           syncPrimaryButton();
           stopProgress();
           showLoadedGraph(stopped);
@@ -461,6 +489,8 @@ export function initializeGraphPage(
         // server owns how long that wait may last and drops `needsAppBicep`
         // when it expires, which lands the answer on the error path below.
         if (readBoolean(payload, "needsAppBicep")) {
+          // The requested run is under way, so stop offering to start it.
+          if (retryControl === "generate") retryControl = null;
           showStatus(
             context,
             "Copilot is generating .radius/app.bicep with the Radius app-model skill…",
@@ -470,6 +500,12 @@ export function initializeGraphPage(
             retry = null;
             load({ continuing: true });
           });
+          return;
+        }
+        const missing = readString(payload, "modelMissing");
+        if (missing) {
+          stopProgress();
+          showModelMissing(missing);
           return;
         }
         const error = readString(payload, "error");
@@ -517,7 +553,7 @@ export function initializeGraphPage(
       showSaveWarning("");
       stopRequest();
       modelState = "pending";
-      retryRecommended = false;
+      retryControl = null;
       syncPrimaryButton();
       if (branchSelect.value) {
         load();
@@ -591,7 +627,7 @@ export function initializeGraphPage(
             showSaveWarning(readString(payload, "saveWarning"));
             modelState = "ready";
             const stopped = readString(payload, "authoringStopped");
-            retryRecommended = Boolean(stopped);
+            retryControl = stopped ? "refresh" : null;
             syncPrimaryButton();
             stopProgress();
             showStatus(context, stopped || "Application graph ready.", "info");
@@ -602,8 +638,12 @@ export function initializeGraphPage(
             showGuidance();
             return;
           }
+          const missing = readString(payload, "modelMissing");
           const unsupported = unsupportedGraphModelMessage(payload);
-          if (unsupported) {
+          if (missing) {
+            stopProgress();
+            showModelMissing(missing);
+          } else if (unsupported) {
             modelState = "failed";
             syncPrimaryButton();
             stopProgress();
@@ -611,6 +651,10 @@ export function initializeGraphPage(
               `Unable to refresh the application graph: ${unsupported}`
             );
           } else if (readBoolean(payload, "needsAppBicep")) {
+            if (retryControl === "generate") {
+              retryControl = null;
+              syncPrimaryButton();
+            }
             // A preloaded graph refresh can discover that the model disappeared
             // just like the initial load can. The server owns how long that wait
             // may last and drops `needsAppBicep` when it expires, which lands the
@@ -632,7 +676,7 @@ export function initializeGraphPage(
             if (error) {
               if (readBoolean(payload, "modelingFailed")) {
                 modelState = "failed";
-                retryRecommended = true;
+                retryControl = "refresh";
                 syncPrimaryButton();
               }
               showStatus(

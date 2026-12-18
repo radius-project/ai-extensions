@@ -52,7 +52,10 @@ import {
   settleDeployStatuses
 } from "../../../src/deploy-artifacts.js";
 import type { CanvasGraphResource, CanvasState } from "../../../src/shared.js";
-import { GRAPH_APP_BICEP_IDLE_TIMEOUT_MS } from "../../../src/graph-progress-contract.js";
+import {
+  GRAPH_APP_BICEP_IDLE_TIMEOUT_MS,
+  appModelMissingMessage
+} from "../../../src/graph-progress-contract.js";
 import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
 import { createEnvironmentExecutionOwner } from "../../../src/runtime/environment-execution-owner.js";
 import { AUTHORING_REVISION_POLL_MS } from "../../../src/runtime/model-authoring-owner.js";
@@ -567,7 +570,9 @@ describe("graph concurrency through production HTTP routes", () => {
         h = await concurrentGraphRuntime(workspace);
         h.entry.state.canvasInstanceId = "graph-races";
         sdk.servers.set("graph-races", h.entry);
-        expect(await (await h.load()).json()).toMatchObject({
+        expect(
+          await (await h.load({ retryModeling: true })).json()
+        ).toMatchObject({
           needsAppBicep: true
         });
         await completed.promise;
@@ -636,6 +641,27 @@ describe("graph concurrency through production HTTP routes", () => {
     }
   );
 
+  it("offers Generate model through the production routes without an authoring lifecycle", async () => {
+    const workspace = mkdtempSync(path.join(tmpdir(), "radius-handoff-http-"));
+    let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+    const handoff = vi.fn(async () => {});
+    setAppBicepHandoff(handoff);
+    try {
+      initCommittedGraphWorkspace(workspace);
+      writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+      h = await concurrentGraphRuntime(workspace);
+      for (const route of ["load-graph", "plan-graph"] as const)
+        expect(await (await h.load({}, route)).json()).toMatchObject({
+          modelMissing: expect.stringContaining("No application model exists")
+        });
+      expect(handoff).not.toHaveBeenCalled();
+    } finally {
+      setAppBicepHandoff(null);
+      await h?.close();
+      rmSync(workspace, { force: true, recursive: true });
+    }
+  });
+
   it("reports a rejected modeling handoff to the next poll and respects explicit retry", async () => {
     const workspace = mkdtempSync(path.join(tmpdir(), "radius-handoff-http-"));
     let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
@@ -646,9 +672,9 @@ describe("graph concurrency through production HTTP routes", () => {
       initCommittedGraphWorkspace(workspace);
       writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
       h = await concurrentGraphRuntime(workspace);
-      expect(await (await h.load()).json()).toMatchObject({
-        needsAppBicep: true
-      });
+      expect(
+        await (await h.load({ retryModeling: true })).json()
+      ).toMatchObject({ needsAppBicep: true });
       expect(await (await h.load()).json()).toMatchObject({
         needsAppBicep: true
       });
@@ -764,7 +790,11 @@ describe("graph concurrency through production HTTP routes", () => {
             plannedEnvironment: "fixture-env",
             plannedResources: cached
           });
-        expect(await (await h.load(request, route)).json()).toMatchObject({
+        expect(
+          await (
+            await h.load({ ...request, retryModeling: true }, route)
+          ).json()
+        ).toMatchObject({
           needsAppBicep: true
         });
         expect(h.entry.state.plannedResources ?? undefined).toEqual(cached);
@@ -813,15 +843,16 @@ describe("graph concurrency through production HTTP routes", () => {
         if (retry === "saved source") {
           revision = "saved-source-2";
           now += AUTHORING_REVISION_POLL_MS;
+          // A source edit lifts the stop, but modeling starts again only when
+          // the user asks for it.
+          expect(await (await h.load(request, route)).json()).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(handoff).toHaveBeenCalledOnce();
         }
         expect(
           await (
-            await h.load(
-              retry === "refresh" ?
-                { ...request, retryModeling: true }
-              : request,
-              route
-            )
+            await h.load({ ...request, retryModeling: true }, route)
           ).json()
         ).toMatchObject({
           needsAppBicep: true

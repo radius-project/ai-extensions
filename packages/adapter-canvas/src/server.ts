@@ -303,6 +303,9 @@ interface AppBicepHandoffInput {
   isCurrent?: () => boolean;
   environmentKey?: string;
   userRequested?: boolean;
+  // Set when the route rendered a model and only wants it checked for drift.
+  // A model that is gone by the time the runtime reads it must not be authored.
+  freshnessOnly?: boolean;
 }
 
 export interface DeployRepairHandoffInput {
@@ -801,9 +804,9 @@ async function ensureWorkflowsCurrent(
 }
 
 // no access to the SDK `session`, so when a graph/generate route finds no
-// app.bicep it delegates through this hook, which injects a user turn asking the
-// agent to run the radius-app-model skill. This is what makes branch/repo
-// selection (not just canvas open) trigger generation automatically.
+// app.bicep and the user selected Generate model, it delegates through this
+// hook, which injects a user turn asking the agent to run the radius-app-model
+// skill.
 let appBicepHandoff: AppBicepHandoff | null = null;
 export function setAppBicepHandoff(fn: AppBicepHandoff | null): void {
   appBicepHandoff = fn;
@@ -978,7 +981,8 @@ function triggerAppBicepHandoff(
   isCurrent?: () => boolean,
   environmentKey?: string,
   onFailure?: (message: string) => void,
-  userRequested?: boolean
+  userRequested?: boolean,
+  freshnessOnly?: boolean
 ): void {
   const handoff = appBicepHandoff;
   if (!handoff || !repo) return;
@@ -995,7 +999,8 @@ function triggerAppBicepHandoff(
         state: entry?.state,
         isCurrent,
         environmentKey,
-        ...(userRequested === undefined ? {} : { userRequested })
+        ...(userRequested === undefined ? {} : { userRequested }),
+        ...(freshnessOnly ? { freshnessOnly } : {})
       })
     )
     .catch((error: unknown) => {
@@ -2200,7 +2205,18 @@ export function createProductionCanvasServerRuntime(
     isCurrentSourceRef: (entry, expectedToken) =>
       isCurrentSourceRefToken(entry.state, "graph", expectedToken),
     triggerAppBicepHandoff: (entry, repo, branch, isCurrent) =>
-      triggerAppBicepHandoff(entry, repo, branch, "graph", "graph", isCurrent),
+      triggerAppBicepHandoff(
+        entry,
+        repo,
+        branch,
+        "graph",
+        "graph",
+        isCurrent,
+        undefined,
+        undefined,
+        undefined,
+        true
+      ),
     triggerGraphRepairHandoff: (entry, request) =>
       triggerGraphRepairHandoff(entry, request),
     clearGraphRepairAttempt: (entry) =>
@@ -2276,6 +2292,9 @@ export function createProductionCanvasServerRuntime(
       observeModelingRun: observeServerWorkspaceModelingRun,
       isAuthoringCancelled: (input) =>
         authoringLifecycle?.isCancelled(input) ?? Promise.resolve(false),
+      modelingInFlight: (state, repo, branches) =>
+        authoringLifecycle?.modelingInFlight(state, repo, branches) ??
+        Promise.resolve(false),
       readBranchSourceRevision: (entry, repo, branch) =>
         readSelectedSourceRevision(entry.state, repo, branch, {
           isWorkspaceSelection,

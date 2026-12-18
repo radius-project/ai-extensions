@@ -4567,6 +4567,44 @@ test.describe("Radius Canvas in Chromium", () => {
     }
   });
 
+  test("offers Generate model instead of starting modeling for a branch with no model @safety", async ({
+    page,
+    canvas
+  }) => {
+    await fs.unlink(path.join(canvas.workspacePath, ".radius", "app.bicep"));
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    const requests: { userRequested?: boolean }[] = [];
+    canvas.setAppBicepHandoff(async ({ userRequested }) => {
+      requests.push({ userRequested });
+    });
+    try {
+      await gotoCanvas(page, canvas, "graph");
+      await expect(page.locator("#graph-status")).toHaveText(
+        `No application model exists for ${REPOSITORY} on branch ${WORKTREE_BRANCH}. Select Generate model to create one with Copilot.`
+      );
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(generate).toBeEnabled();
+      await page.reload();
+      await expect(generate).toBeVisible();
+      expect(requests).toEqual([]);
+      await expectNoWcagViolations(page);
+
+      await generate.click();
+      await expect.poll(() => requests).toEqual([{ userRequested: true }]);
+      await expect(page.locator("#graph-status")).toContainText(
+        "Copilot is generating"
+      );
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
   test("announces a rejected modeling handoff without waiting for authoring timeout @safety", async ({
     page,
     canvas
@@ -4581,6 +4619,9 @@ test.describe("Radius Canvas in Chromium", () => {
     });
     try {
       await gotoCanvas(page, canvas, "graph");
+      await page
+        .getByRole("button", { name: "Generate model", exact: true })
+        .click();
       await expect(page.getByRole("alert")).toContainText(
         "The workspace application model origin is unreadable."
       );
@@ -4691,6 +4732,16 @@ test.describe("Radius Canvas in Chromium", () => {
         "// saved edit\n"
       );
       await page.reload();
+      // The saved edit lifts the failure, but modeling waits for the user.
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(page.locator("#graph-status")).toContainText(
+        "No application model exists"
+      );
+      expect(handoffs).toBe(0);
+      await generate.click();
       await expect.poll(() => handoffs).toBe(1);
       await expect
         .poll(
@@ -4787,6 +4838,13 @@ test.describe("Radius Canvas in Chromium", () => {
       await expect(alert).toContainText("Recipe unavailable for first.");
       expect(handoffs).toEqual([]);
       await page.locator("#planned-env").selectOption("second");
+      await expect(page.locator("#plan-status")).toContainText(
+        "No application model exists"
+      );
+      expect(handoffs).toEqual([]);
+      await page
+        .getByRole("button", { name: "Generate model", exact: true })
+        .click();
       await expect.poll(() => handoffs).toEqual(['["azure","second"]']);
       await page.reload();
       await expect(alert).toContainText("Recipe unavailable for second.");

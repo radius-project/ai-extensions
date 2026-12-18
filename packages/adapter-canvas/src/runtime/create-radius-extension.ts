@@ -25,7 +25,10 @@ import {
   createModelingActivity,
   observeWorkspaceModelingRun
 } from "./modeling-activity.js";
-import { createMissingModelHandoffClaims } from "./missing-model-handoff-claims.js";
+import {
+  createMissingModelHandoffClaims,
+  missingModelHandoffTarget
+} from "./missing-model-handoff-claims.js";
 import {
   RADIUS_CANVAS_INSTANCE_ID,
   RADIUS_SESSION_START_CONTEXT
@@ -266,7 +269,16 @@ export function createRadiusExtension(
       authoring.owner.currentRun(repo, branches, state.workspacePath)
         ?.stagingDir,
     selectionChanged: authoring.selectionChanged,
-    isCancelled: handOffAppModel.isCancelled
+    isCancelled: handOffAppModel.isCancelled,
+    modelingInFlight: async (state, repo, branches) =>
+      missingModelHandoffs.current(
+        missingModelHandoffTarget(repo, branches)
+      ) !== null ||
+      modelingActivity.inFlight(repo, branches, {
+        repo: state.workspaceRepo || "",
+        branch: state.workspaceBranch || "",
+        path: state.workspacePath
+      })
   });
   deps.hostCallbacks.setAppBicepHandoff(
     ({
@@ -277,7 +289,8 @@ export function createRadiusExtension(
       state,
       isCurrent,
       environmentKey,
-      userRequested
+      userRequested,
+      freshnessOnly
     }) => {
       const panelIsCurrent = state && authoring.capturePanel(state);
       return handOffAppModel({
@@ -289,7 +302,8 @@ export function createRadiusExtension(
         isCurrent: () =>
           panelIsCurrent?.() !== false && isCurrent?.() !== false,
         environmentKey,
-        userRequested
+        userRequested,
+        freshnessOnly
       });
     }
   );

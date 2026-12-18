@@ -1164,6 +1164,28 @@ describe("createAppModelHandoff", () => {
     expect(sent[0].displayPrompt).toContain("Generating the application model");
   });
 
+  it("does not author a model that disappeared before a drift check read it", async () => {
+    const state: CanvasState = {};
+    const { handOff, sent, announced } = harness({
+      statuses: { feat: modelStatus("a/b", "feat", { status: "missing" }) }
+    });
+
+    await handOff({
+      repo: "a/b",
+      branches: ["feat"],
+      page: "graph",
+      state,
+      freshnessOnly: true
+    });
+
+    expect(sent).toEqual([]);
+    expect(announced).toEqual([]);
+    expect(state.appBicepHandoffKeys).toBeUndefined();
+
+    await handOff({ repo: "a/b", branches: ["feat"], page: "graph", state });
+    expect(sent).toHaveLength(1);
+  });
+
   it.each([
     {
       name: "a diff that includes the requested branch waits for its run",

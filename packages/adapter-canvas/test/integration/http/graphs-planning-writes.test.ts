@@ -20,7 +20,10 @@ import { createCanvasServer } from "../../../src/server/create-canvas-server.js"
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
 import { createGraphsPlanningWritesRoutes } from "../../../src/server/routes/graphs-planning-writes.js";
 import { createGraphPlanningWorkflows } from "../../../src/server/routes/graph-workflows.js";
-import { GRAPH_MODELING_FAILURE_MESSAGE } from "../../../src/graph-progress-contract.js";
+import {
+  GRAPH_MODELING_FAILURE_MESSAGE,
+  appModelMissingMessage
+} from "../../../src/graph-progress-contract.js";
 import {
   createGraphPipeline,
   type AppBicepSelection,
@@ -74,6 +77,16 @@ interface Harness {
   script: PipelineScript;
   setEntryMissing(missing: boolean): void;
   advanceClock(ms: number): void;
+}
+
+// Modeling writes only the branch checked out in the workspace.
+function checkOut(harness: Harness, branch = "main"): Harness {
+  Object.assign(harness.state, {
+    workspacePath: "/workspace",
+    workspaceRepo: "octo/app",
+    workspaceBranch: branch
+  });
+  return harness;
 }
 
 function selectionOf(
@@ -159,6 +172,7 @@ function start(
         triggerAppBicepHandoff: () => {},
         observeModelingRun: () => Promise.resolve(null),
         isAuthoringCancelled: async () => false,
+        modelingInFlight: async () => false,
         readBranchSourceRevision: (_entry, _repo, branch) =>
           Promise.resolve(active.commits?.[branch] ?? ""),
         triggerGraphRepairHandoff: () => ({
@@ -582,14 +596,27 @@ describe("graphs-planning writes real-loopback HIT", () => {
     expect(body).not.toContain("not-a-hash");
   });
 
-  it("answers the app-bicep handoff payload when the branch has no model", async () => {
-    start({ selections: { main: selectionOf("main", null) } });
+  it("offers Generate model, then answers the app-bicep handoff payload once requested", async () => {
+    checkOut(start({ selections: { main: selectionOf("main", null) } }));
     const entry = await container!.getOrCreate("panel-a");
+
+    const offered = await post(
+      entry.baseUrl,
+      "/api/load-graph",
+      '{"repo":"octo/app"}'
+    );
+
+    expect(offered.status).toBe(200);
+    expect(await offered.json()).toEqual({
+      modelMissing: appModelMissingMessage("octo/app", "main"),
+      repo: "octo/app",
+      branch: "main"
+    });
 
     const response = await post(
       entry.baseUrl,
       "/api/load-graph",
-      '{"repo":"octo/app"}'
+      '{"repo":"octo/app","retryModeling":true}'
     );
 
     expect(response.status).toBe(200);
@@ -663,11 +690,12 @@ describe("graphs-planning writes real-loopback HIT", () => {
     expect(harness.state.appModelFailures).not.toEqual({});
   });
 
-  it("restarts modeling once the branch commit changes after a terminal failure", async () => {
+  it("offers modeling again once the branch commit changes after a terminal failure", async () => {
     const harness = start({
       selections: { main: selectionOf("main", null) },
       commits: { main: "sha-2" }
     });
+    checkOut(harness);
     harness.state.appModelFailures = {
       "octo/app::main": {
         attemptToken: "attempt-1",
@@ -687,7 +715,9 @@ describe("graphs-planning writes real-loopback HIT", () => {
     );
 
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ needsAppBicep: true });
+    expect(await response.json()).toMatchObject({
+      modelMissing: appModelMissingMessage("octo/app", "main")
+    });
     expect(harness.state.appModelFailures).toEqual({});
   });
 
@@ -711,6 +741,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
         },
         commits: { main: "sha-1" }
       });
+      checkOut(harness);
       harness.state.appModelFailures = {
         "octo/app::main": {
           attemptToken: "attempt-1",
@@ -757,6 +788,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
       selections: { main: selectionOf("main", null) },
       commits: { main: "sha-1" }
     });
+    checkOut(harness);
     harness.state.appModelFailures = {
       "octo/app::main": {
         attemptToken: "attempt-1",
@@ -782,8 +814,9 @@ describe("graphs-planning writes real-loopback HIT", () => {
       appModelAuthoringFailed: true
     });
     expect(await (await plan("production")).json()).toMatchObject({
-      needsAppBicep: true
+      modelMissing: appModelMissingMessage("octo/app", "main")
     });
+    expect(harness.state.appModelFailures).toEqual({});
   });
 
   it("keeps a graph failure fenced when the planned view opens over HTTP", async () => {
@@ -827,6 +860,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
       selections: { main: selectionOf("main", null) },
       commits: { main: "" }
     });
+    checkOut(harness);
     harness.state.appModelFailures = {
       "octo/app::main": {
         attemptToken: "attempt-1",
@@ -855,7 +889,9 @@ describe("graphs-planning writes real-loopback HIT", () => {
     ).toBe("source-1");
     expect(await (await load()).json()).toMatchObject({ modelingFailed: true });
     harness.script.commits = { main: "source-2" };
-    expect(await (await load()).json()).toMatchObject({ needsAppBicep: true });
+    expect(await (await load()).json()).toMatchObject({
+      modelMissing: appModelMissingMessage("octo/app", "main")
+    });
     expect(harness.state.appModelFailures).toEqual({});
   });
 
@@ -869,6 +905,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
         selections: { main: selectionOf("main", null) },
         commits: { main: current }
       });
+      checkOut(harness);
       harness.state.appModelFailures = {
         "octo/app::main": {
           attemptToken: "attempt-1",
@@ -895,7 +932,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
       });
       harness.script.commits = { main: `${current}-changed` };
       expect(await (await load()).json()).toMatchObject({
-        needsAppBicep: true
+        modelMissing: appModelMissingMessage("octo/app", "main")
       });
     }
   );
@@ -1049,12 +1086,12 @@ describe("graphs-planning writes real-loopback HIT", () => {
     const response = await post(
       entry.baseUrl,
       "/api/load-graph",
-      '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true}'
+      '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true,"retryModeling":true}'
     );
 
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
-      needsAppBicep: true,
+      modelMissing: appModelMissingMessage("octo/app", "new-name"),
       branch: "new-name",
       resolvedBranch: "new-name"
     });
@@ -1064,19 +1101,17 @@ describe("graphs-planning writes real-loopback HIT", () => {
     expect(harness.state.graphFollowsWorkspaceBranch).toBe(true);
     expect(harness.state.plannedFollowsWorkspaceBranch).toBe(true);
 
-    const startedAt =
-      harness.state.graphProgressRecords?.graph?.graphProgressStartedAtMs;
-    harness.advanceClock(5_000);
     const retry = await post(
       entry.baseUrl,
       "/api/load-graph",
-      '{"repo":"octo/app","branch":"new-name","followWorkspaceBranch":true,"restartWait":true}'
+      '{"repo":"octo/app","branch":"new-name","followWorkspaceBranch":true,"restartWait":true,"retryModeling":true}'
     );
 
     expect(retry.status).toBe(200);
-    expect(
-      harness.state.graphProgressRecords?.graph?.graphProgressStartedAtMs
-    ).toBe(startedAt);
+    expect(await retry.json()).toMatchObject({
+      needsAppBicep: true,
+      branch: "new-name"
+    });
   });
 
   it("does not hand off generation when the live workspace branch is unavailable", async () => {
