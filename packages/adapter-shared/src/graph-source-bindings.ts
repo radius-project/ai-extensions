@@ -1,5 +1,4 @@
 import { promises as fs } from "node:fs";
-import path from "node:path";
 import {
   type GraphSourceIdentity,
   type GraphSourceRead,
@@ -9,7 +8,7 @@ import {
 import type { DeploymentCommandExecutor } from "./deployment-command-bindings.js";
 import { createDeploymentRepository } from "./deployment-repository.js";
 import {
-  safeWorkspacePath,
+  confineWorkspacePath,
   toSafeRepoRelPath
 } from "./deployment-workspace.js";
 import { stageGraphArtifacts } from "./graph-artifacts.js";
@@ -82,42 +81,7 @@ export async function confinedGraphPath(
   root: string,
   repoPath: string
 ): Promise<string> {
-  const normalized = safePath(repoPath);
-  const actualRoot = await fs.realpath(root);
-  const candidate = safeWorkspacePath(actualRoot, normalized);
-  let ancestor = candidate;
-  for (;;) {
-    try {
-      const actual = await fs.realpath(ancestor);
-      if (actual !== actualRoot && !actual.startsWith(actualRoot + path.sep))
-        throw new Error(`Graph path escapes workspace: ${repoPath}`);
-      return candidate;
-    } catch (error) {
-      if (
-        !error ||
-        typeof error !== "object" ||
-        !("code" in error) ||
-        error.code !== "ENOENT"
-      )
-        throw error;
-      try {
-        await fs.lstat(ancestor);
-      } catch (entryError) {
-        if (
-          !entryError ||
-          typeof entryError !== "object" ||
-          !("code" in entryError) ||
-          entryError.code !== "ENOENT"
-        )
-          throw entryError;
-        ancestor = path.dirname(ancestor);
-        continue;
-      }
-      throw new Error(`Graph path is unreadable: ${repoPath}`, {
-        cause: error
-      });
-    }
-  }
+  return await confineWorkspacePath(root, safePath(repoPath), "Graph path");
 }
 
 export function createGraphSourceBindings(

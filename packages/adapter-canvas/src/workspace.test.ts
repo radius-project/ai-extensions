@@ -1233,6 +1233,30 @@ describe("hasRadiusApplicationModel", () => {
       await Promise.all([emptyWorkspace.cleanup(), missingWorkspace.cleanup()]);
     }
   });
+
+  it("refuses a .radius model linked outside the workspace but ignores a linked root app.bicep", async () => {
+    const outside = await workspace({ "app.bicep": "extension radius\n" });
+    const rootLink = await workspace({});
+    const radiusLink = await workspace({ ".radius/README.md": "" });
+    try {
+      const target = path.join(outside.dir, "app.bicep");
+      await fs.symlink(target, path.join(rootLink.dir, "app.bicep"), "file");
+      await fs.symlink(
+        target,
+        path.join(radiusLink.dir, ".radius", "app.bicep"),
+        "file"
+      );
+
+      expect(await hasRadiusApplicationModel(rootLink.dir)).toBe(false);
+      await expect(hasRadiusApplicationModel(radiusLink.dir)).rejects.toThrow(
+        "Path escapes workspace: .radius/app.bicep"
+      );
+    } finally {
+      await Promise.all(
+        [outside, rootLink, radiusLink].map((item) => item.cleanup())
+      );
+    }
+  });
 });
 
 // The origin record records the commit a model was generated from, and this
