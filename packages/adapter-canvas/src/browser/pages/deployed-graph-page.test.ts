@@ -1740,12 +1740,78 @@ describe("initializeDeployedGraphPage", () => {
     browser.clock.tick(DEPLOYED_STATE_POLL_MS);
     await flushPromises();
     expect(action.textContent).toBe("Deleting…");
+    const graphLoads = () =>
+      browser.net.calls.filter(({ url }) =>
+        url.startsWith("/api/deployed-graph?")
+      ).length;
+    expect(graphLoads()).toBe(1);
 
     rows = [];
     browser.clock.tick(DEPLOYED_STATE_POLL_MS);
     await flushPromises();
     expect(action.textContent).toBe("Deploy Application");
     expect(browser.clock.timeouts).toBe(0);
+    // The deleted deployment's graph is replaced without a reload.
+    expect(graphLoads()).toBe(2);
+  });
+
+  it("does not reload the graph when the check limit ends the follow", async () => {
+    const { browser } = fixture({
+      deployments: [{ app: "app", environment: "dev", status: "deleting" }]
+    });
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    for (
+      let elapsed = 0;
+      elapsed <= DEPLOYED_STATE_POLL_MAX_MS;
+      elapsed += DEPLOYED_STATE_POLL_SLOW_MS
+    ) {
+      browser.clock.tick(DEPLOYED_STATE_POLL_SLOW_MS);
+      await flushPromises();
+    }
+
+    expect(browser.clock.timeouts).toBe(0);
+    expect(
+      browser.net.calls.filter(({ url }) =>
+        url.startsWith("/api/deployed-graph?")
+      )
+    ).toHaveLength(1);
+  });
+
+  it("checks a newly selected transient deployment at the fast cadence", async () => {
+    const { browser, appSelect } = fixture({
+      deployments: [
+        { app: "app", environment: "dev", status: "deleting" },
+        { app: "other-app", environment: "dev", status: "pending" }
+      ]
+    });
+    browser.net.handle(
+      "/api/deployed-graph?repo=octo%2Fapp&application=other-app&environment=dev",
+      () => jsonResponse({ resources: [], mode: "greyed" })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    for (
+      let elapsed = 0;
+      elapsed < DEPLOYED_STATE_POLL_FAST_WINDOW_MS;
+      elapsed += DEPLOYED_STATE_POLL_MS
+    ) {
+      browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+      await flushPromises();
+    }
+    const checks = () =>
+      browser.net.calls.filter(
+        ({ url }) => url === "/api/list-deployments?repo=octo%2Fapp"
+      ).length;
+
+    appSelect.value = "other-app";
+    appSelect.dispatch("change");
+    await flushPromises();
+    const before = checks();
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+
+    expect(checks()).toBe(before + 1);
   });
 
   it("does not poll an unverified deployment whose run has finished", async () => {
@@ -1809,6 +1875,227 @@ describe("initializeDeployedGraphPage", () => {
     await flushPromises();
     expect(action.textContent).toBe("Deploy Application");
     expect(browser.clock.timeouts).toBe(0);
+    expect(inlineStatus.style.display).toBe("none");
+    expect(inlineStatus.textContent).toBe("");
+  });
+
+  it("keeps a message that is not the lookup error when a later check clears the error", async () => {
+    const { browser, appSelect, inlineStatus } = fixture({
+      deployments: [
+        { app: "app", environment: "dev", status: "success" },
+        { app: "other-app", environment: "dev", status: "success" }
+      ]
+    });
+    const lookupError = {
+      environment: "dev",
+      kind: "error",
+      message: "Could not identify GitHub deployment 7 for environment dev."
+    };
+    let diagnostics = [lookupError];
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deployments: [],
+        environmentDiagnostics: diagnostics
+      })
+    );
+    browser.net.handle(
+      "/api/deployed-graph?repo=octo%2Fapp&application=other-app&environment=dev",
+      () => jsonResponse({ resources: [], mode: "greyed" })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    expect(inlineStatus.textContent).toContain("Could not identify");
+
+    inlineStatus.textContent = "The deployment or GitHub account changed.";
+    diagnostics = [];
+    appSelect.value = "other-app";
+    appSelect.dispatch("change");
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+
+    expect(inlineStatus.textContent).toBe(
+      "The deployment or GitHub account changed."
+    );
+  });
+
+  it("does not retry a failed lookup that names no environment", async () => {
+    const { browser } = fixture({ envListing: "empty" });
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deployments: [],
+        environmentDiagnostics: [
+          { environment: "", kind: "error", message: "Lookup failed." }
+        ]
+      })
+    );
+    browser.net.handle(
+      "/api/deployed-graph?repo=octo%2Fapp&application=app",
+      () => jsonResponse({ resources: [], mode: "greyed" })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+
+    expect(browser.clock.timeouts).toBe(0);
+  });
+
+  it.each([
+    ["while the cleanup request is loading", "during"],
+    ["before the cleanup request and lands after it", "before"],
+    ["before the cleanup request and fails after it", "before-fails"]
+  ] as const)(
+    "keeps the cleanup result when a background check runs %s",
+    async (_label, order) => {
+      const { browser, action, stopTrackingAction, inlineStatus } = fixture();
+      const lookupError = {
+        deployments: [],
+        environmentDiagnostics: [
+          {
+            environment: "dev",
+            kind: "error",
+            message:
+              "Could not identify GitHub deployment 7 for environment dev."
+          }
+        ]
+      };
+      const { createDialog } = createConfirmingDialog();
+      browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+        jsonResponse(lookupError)
+      );
+      initializeDeployedGraphPage(
+        browser.context,
+        globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+      );
+      await flushPromises();
+      expect(stopTrackingAction.textContent).toBe("Load cleanup details");
+      const check = createDeferred<HttpResponse>();
+      browser.net.handle(
+        "/api/list-deployments?repo=octo%2Fapp",
+        () => check.promise
+      );
+      const cleanup = createDeferred<HttpResponse>();
+      browser.net.handle(
+        "/api/deployment-cleanup-details",
+        () => cleanup.promise
+      );
+
+      if (order !== "during") {
+        browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+        await flushPromises();
+      }
+      stopTrackingAction.dispatch("click");
+      await flushPromises();
+      if (order === "during") {
+        browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+        await flushPromises();
+        check.resolve(jsonResponse(lookupError));
+        await flushPromises();
+      }
+      cleanup.resolve(jsonResponse({ deployment: null, prepared: false }));
+      await flushPromises();
+      if (order === "before") check.resolve(jsonResponse(lookupError));
+      if (order === "before-fails") check.reject(new Error("offline"));
+      await flushPromises();
+
+      expect(inlineStatus.textContent).toBe(
+        "History verified. No deployment remains tracked."
+      );
+      expect(action.textContent).toBe("Deploy Application");
+      expect(browser.clock.timeouts).toBe(0);
+    }
+  );
+
+  it("keeps one check scheduled when an earlier check lands after cleanup finds a running delete", async () => {
+    const { browser, stopTrackingAction, inlineStatus } = fixture();
+    const lookupError = {
+      deployments: [],
+      environmentDiagnostics: [
+        {
+          environment: "dev",
+          kind: "error",
+          message: "Could not identify GitHub deployment 8 for environment dev."
+        }
+      ]
+    };
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse(lookupError)
+    );
+    browser.net.handle("/api/deployment-cleanup-details", () =>
+      jsonResponse({
+        deployment: {
+          app: "",
+          environment: "dev",
+          status: "deleting",
+          deploymentId: "8",
+          runUrl: "https://github.com/octo/app/actions/runs/43",
+          identity: { state: "unavailable", reason: "Artifact missing" }
+        },
+        prepared: false
+      })
+    );
+    const { createDialog } = createConfirmingDialog();
+    initializeDeployedGraphPage(
+      browser.context,
+      globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+    );
+    await flushPromises();
+    const check = createDeferred<HttpResponse>();
+    browser.net.handle(
+      "/api/list-deployments?repo=octo%2Fapp",
+      () => check.promise
+    );
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+
+    stopTrackingAction.dispatch("click");
+    await flushPromises();
+    check.resolve(jsonResponse(lookupError));
+    await flushPromises();
+
+    expect(inlineStatus.textContent).toBe(
+      "History verified. Load cleanup details for the current run to confirm external cleanup."
+    );
+    expect(browser.clock.timeouts).toBe(1);
+  });
+
+  it("stops retrying a failed lookup once cleanup verifies that nothing remains", async () => {
+    const { browser, action, stopTrackingAction, inlineStatus } = fixture();
+    // The server keeps answering from a listing it cached before the cleanup.
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deployments: [],
+        environmentDiagnostics: [
+          {
+            environment: "dev",
+            kind: "error",
+            message:
+              "Could not identify GitHub deployment 7 for environment dev."
+          }
+        ]
+      })
+    );
+    browser.net.handle("/api/deployment-cleanup-details", () =>
+      jsonResponse({ deployment: null, prepared: false })
+    );
+    const { createDialog } = createConfirmingDialog();
+    initializeDeployedGraphPage(
+      browser.context,
+      globals({ radiusCreateDeleteDeploymentDialog: createDialog })
+    );
+    await flushPromises();
+
+    stopTrackingAction.dispatch("click");
+    await flushPromises();
+    expect(inlineStatus.textContent).toBe(
+      "History verified. No deployment remains tracked."
+    );
+    expect(browser.clock.timeouts).toBe(0);
+    browser.clock.tick(DEPLOYED_STATE_POLL_SLOW_MS);
+    await flushPromises();
+
+    expect(inlineStatus.textContent).toBe(
+      "History verified. No deployment remains tracked."
+    );
+    expect(action.textContent).toBe("Deploy Application");
   });
 
   it("does not poll an environment whose history is only incomplete", async () => {

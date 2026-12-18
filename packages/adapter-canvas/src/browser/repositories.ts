@@ -297,13 +297,16 @@ export function parseDeploymentListing(payload: unknown): DeploymentInfo[] {
 export function parseDeploymentDiagnostics(payload: unknown): {
   environment: string;
   message: string;
+  // The environment's history lookup failed, rather than being incomplete.
+  failed: boolean;
 }[] {
   return readArray(payload, "environmentDiagnostics")
     .map((entry) => ({
       environment: readString(entry, "environment"),
       message:
         readString(entry, "message") ||
-        "Deployment history could not be verified."
+        "Deployment history could not be verified.",
+      failed: readString(entry, "kind") === "error"
     }))
     .filter((entry) => entry.environment !== "");
 }

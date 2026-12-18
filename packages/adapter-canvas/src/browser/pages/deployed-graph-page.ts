@@ -141,6 +141,15 @@ function setInline(
   element.textContent = message;
 }
 
+// Hides the inline status only while it still shows `message`, so a message
+// that replaced it since is left for the user to read.
+function clearInline(context: BrowserContext, message: string): void {
+  const element = context.dom.byId("deployed-inline-status");
+  if (!element || element.textContent !== message) return;
+  element.style.display = "none";
+  element.textContent = "";
+}
+
 export function initializeDeployedGraphPage(
   context: BrowserContext,
   globalScope: unknown
@@ -169,13 +178,20 @@ export function initializeDeployedGraphPage(
   let hasEnvironments = false;
   let environmentsUnavailable = false;
   let deploymentStatesStale = false;
-  const deploymentDiagnostics = new Map<string, string>();
-  // Environments whose history lookup failed in the last listing, as opposed
-  // to ones whose history is only incomplete.
-  const failedLookups = new Set<string>();
+  const deploymentDiagnostics = new Map<
+    string,
+    { message: string; failed: boolean }
+  >();
+  // The lookup error the last listing showed in the inline status, if any.
+  let shownDiagnostic = "";
   let preparingCleanup = false;
+  // Counts cleanup requests, so a background check that overlapped one is
+  // recognised when it lands.
+  let cleanupRequests = 0;
   let cleanupGeneration = 0;
   let statePollStartedAt: number | null = null;
+  // The application and environment the current check window belongs to.
+  let statePollTarget = "";
   let stateTimer: ScopeTimer | null = null;
   let graphTimer: ScopeTimer | null = null;
   let logTimer: ScopeTimer | null = null;
@@ -253,7 +269,9 @@ export function initializeDeployedGraphPage(
     statePollStartedAt = null;
   };
 
-  const scheduleStatePolling = (load: () => Promise<void>): void => {
+  const scheduleStatePolling = (): void => {
+    const environment = selectedEnvironment();
+    const target = deploymentKey(selectedApplication(), environment);
     // A run that has not reported its application yet is listed without one,
     // which shows the selection as unverified. The row's status is still the
     // run's own, so the page follows it until the run reports or ends. A
@@ -262,12 +280,19 @@ export function initializeDeployedGraphPage(
     const active =
       isTransientDeploymentStatus(selectedStatus()) ||
       isTransientDeploymentStatus(
-        deployments.get(deploymentKey("", selectedEnvironment()))
+        deployments.get(deploymentKey("", environment))
       ) ||
-      failedLookups.has(selectedEnvironment()) ||
+      deploymentDiagnostics.get(environment)?.failed === true ||
       deploymentStatesStale;
-    if (!active) {
-      stopStatePolling();
+    // Each selected deployment gets its own window, starting fast.
+    if (!active || target !== statePollTarget) stopStatePolling();
+    if (!active) return;
+    statePollTarget = target;
+    // A check that lands while cleanup details load would replace their
+    // result, so checks wait for the cleanup request to finish.
+    if (preparingCleanup) {
+      if (stateTimer !== null) entry.cancel(stateTimer);
+      stateTimer = null;
       return;
     }
     if (stateTimer !== null) return;
@@ -281,8 +306,16 @@ export function initializeDeployedGraphPage(
       : DEPLOYED_STATE_POLL_SLOW_MS;
     stateTimer = entry.after(delay, () => {
       stateTimer = null;
-      void load().then(() => {
-        if (entry.active) refreshControls();
+      void loadDeploymentStates(true).then(() => {
+        if (!entry.active) return;
+        refreshControls();
+        // The followed deployment finished, so the graph shows what the
+        // environment runs now, such as nothing after a delete.
+        if (
+          statePollStartedAt === null &&
+          target === deploymentKey(selectedApplication(), selectedEnvironment())
+        )
+          loadGraph();
       });
     });
   };
@@ -308,7 +341,7 @@ export function initializeDeployedGraphPage(
         recoveryTargets.get(deploymentKey("", environment));
       const available =
         (!!target?.cleanupSelection &&
-          !["pending", "deleting"].includes(deploymentStatus) &&
+          !isTransientDeploymentStatus(deploymentStatus) &&
           (deploymentStatus !== "success" ||
             target.identity?.state !== "known")) ||
         deploymentStatus === "delete-failed" ||
@@ -330,15 +363,21 @@ export function initializeDeployedGraphPage(
           `Application: ${application}\nEnvironment: ${environment}`
         : "";
     }
-    scheduleStatePolling(loadDeploymentStates);
+    scheduleStatePolling();
   };
 
   let deleteLogin: string | undefined;
-  const loadDeploymentStates = (): Promise<void> =>
-    context.net
+  const loadDeploymentStates = (background = false): Promise<void> => {
+    const cleanupsBefore = cleanupRequests;
+    // A background check sent before a cleanup request started can describe
+    // the history from before it, so the cleanup result is kept instead.
+    const overlappedCleanup = (): boolean =>
+      background && cleanupsBefore !== cleanupRequests;
+    return context.net
       .fetch(`/api/list-deployments?repo=${encodeURIComponent(page.repo)}`)
       .then((response) => response.json())
       .then((payload) => {
+        if (overlappedCleanup()) return;
         cleanupGeneration++;
         const error = readString(payload, "error");
         if (error) {
@@ -349,11 +388,10 @@ export function initializeDeployedGraphPage(
         deleteLogin = readString(payload, "deleteLogin") || undefined;
         deploymentDiagnostics.clear();
         for (const diagnostic of parseDeploymentDiagnostics(payload))
-          deploymentDiagnostics.set(diagnostic.environment, diagnostic.message);
-        failedLookups.clear();
-        for (const diagnostic of readArray(payload, "environmentDiagnostics"))
-          if (readString(diagnostic, "kind") === "error")
-            failedLookups.add(readString(diagnostic, "environment"));
+          deploymentDiagnostics.set(diagnostic.environment, {
+            message: diagnostic.message,
+            failed: diagnostic.failed
+          });
         for (const previous of recoveryTargets.values())
           if (!deploymentDiagnostics.has(previous.environment))
             forgetEnvironmentDeployments(previous.environment);
@@ -368,13 +406,17 @@ export function initializeDeployedGraphPage(
             deployment.status
           );
         }
-        const message = deploymentDiagnostics.get(selectedEnvironment());
+        const message =
+          deploymentDiagnostics.get(selectedEnvironment())?.message ?? "";
         if (message) setInline(context, "error", message);
+        else if (shownDiagnostic) clearInline(context, shownDiagnostic);
+        shownDiagnostic = message;
       })
       .catch((error: unknown) => {
-        deploymentStatesStale = true;
+        if (!overlappedCleanup()) deploymentStatesStale = true;
         context.logger.error("Radius deployment states could not load.", error);
       });
+  };
 
   const stopGraphPolling = (): void => {
     if (graphTimer !== null) entry.cancel(graphTimer);
@@ -1118,6 +1160,7 @@ export function initializeDeployedGraphPage(
         return;
       }
       preparingCleanup = true;
+      cleanupRequests++;
       const generation = cleanupGeneration;
       refreshControls();
       setInline(context, "info", "Loading cleanup details…");
