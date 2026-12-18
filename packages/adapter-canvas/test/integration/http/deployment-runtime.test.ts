@@ -973,7 +973,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       "git ls-remote --exit-code origin refs/heads/feature",
       "git fetch origin refs/heads/feature",
       "git log --oneline HEAD..FETCH_HEAD",
-      "git merge --no-edit FETCH_HEAD",
+      "git merge --no-edit --signoff FETCH_HEAD",
       "git push -u origin feature"
     ]) {
       expect(publish).toContain(`\`${line}\``);
@@ -983,6 +983,12 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     }
     // The merge keeps the workspace's own commit as it was.
     expect(h.git("rev-parse", "HEAD^1")).toBe(modelCommit);
+    // Both commits carry a sign-off, so a branch that enforces DCO accepts
+    // the push.
+    for (const commit of [modelCommit, "HEAD"])
+      expect(
+        h.git("log", "-1", "--format=%(trailers:key=Signed-off-by)", commit)
+      ).toBe("Signed-off-by: Radius Fixture <radius-fixture@example.invalid>");
     expect(h.git("log", "-1", "--format=%s", modelCommit)).toBe(
       "Add Radius application model"
     );

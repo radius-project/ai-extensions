@@ -194,10 +194,10 @@ describe("deployPreparationPrompt", () => {
         "",
         "```console",
         "git add -- .radius",
-        'git commit -m "Add Radius application model" -- .radius',
+        'git commit --signoff -m "Add Radius application model" -- .radius',
         "```",
         "",
-        "Stage and commit only these paths. If the branch is on GitHub, run `git fetch origin refs/heads/feature` and `git log --oneline HEAD..FETCH_HEAD` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run `git merge --no-edit FETCH_HEAD`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run `git merge --abort`, tell the user, and stop. Then run `git push -u origin feature`. Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
+        "Stage and commit only these paths. If the branch is on GitHub, run `git fetch origin refs/heads/feature` and `git log --oneline HEAD..FETCH_HEAD` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run `git merge --no-edit --signoff FETCH_HEAD`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run `git merge --abort`, tell the user, and stop. Then run `git push -u origin feature`. Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
         '5. Call the radius_deploy tool with repo "acme/widgets", branch "feature", environment "dev", and provider "azure". Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.'
       ].join("\n")
     );

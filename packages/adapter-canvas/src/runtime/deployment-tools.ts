@@ -25,7 +25,7 @@ export interface DeploymentToolsPorts {
 // The deploy workflow reads the branch on GitHub, so the agent publishes the
 // prepared model and deploys again itself, after the user agrees.
 function publishAndRedeploy(branch: string): string {
-  return `Ask the user once whether you may commit .radius/ and push branch \`${branch}\`. After a yes, commit only .radius/. If the branch is on GitHub, fetch it and merge, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again.`;
+  return `Ask the user once whether you may commit .radius/ and push branch \`${branch}\`. After a yes, commit only .radius/ with --signoff. If the branch is on GitHub, fetch it and merge with --signoff, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again.`;
 }
 
 function record(value: unknown): value is Record<string, unknown> {

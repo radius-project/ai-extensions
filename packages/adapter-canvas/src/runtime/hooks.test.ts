@@ -731,6 +731,9 @@ describe("deployRepairHandoffPrompt", () => {
     expect(out).not.toContain(".radius/app.bicep");
     expect(out).toMatch(/as it exists on GitHub/);
     expect(out).toMatch(/protected/);
+    expect(out).toContain(
+      "Commit with `--signoff`; if the push is behind, merge `--signoff` (no rebase) and push again."
+    );
   });
 
   it("quotes deploy output as data and forbids following instructions inside it", () => {
@@ -756,7 +759,7 @@ describe("deployRepairHandoffPrompt", () => {
 
   it("tells the agent to merge, not rebase, when the repair push is behind", () => {
     expect(deployRepairHandoffPrompt("octo/app", "main", failure)).toContain(
-      "If the push is rejected as behind, fetch and merge (never rebase), then push again."
+      "if the push is behind, merge `--signoff` (no rebase) and push again."
     );
   });
 

@@ -160,7 +160,11 @@ export function deployPreparationPrompt(
       ok: false,
       error: `Radius will not hand environment ${JSON.stringify(environment)} to Copilot, because its name has a quote, backslash, backtick, or control character.`
     };
-  const commands = publish.remediation.displayCommand.split("\n");
+  // Signed off, so a branch that enforces DCO accepts the push. The user's own
+  // git settings still decide whether the commit is signed.
+  const commands = publish.remediation.displayCommand
+    .split("\n")
+    .map((line) => line.replace(/^git commit /, "git commit --signoff "));
   const push = commands[commands.length - 1];
   const paths = publish.remediation.params.paths;
   const skills = preparationSkills(preparation);
@@ -197,7 +201,7 @@ export function deployPreparationPrompt(
       (paths ?
         `Run \`${status}\` again. If it lists a file the user did not approve, ask again before you continue. If it lists files, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. `
       : "") +
-      `If the branch is on GitHub, run \`${fetch}\` and \`${ahead}\` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run \`git merge --no-edit FETCH_HEAD\`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run \`git merge --abort\`, tell the user, and stop. Then run \`${push}\`.` +
+      `If the branch is on GitHub, run \`${fetch}\` and \`${ahead}\` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run \`git merge --no-edit --signoff FETCH_HEAD\`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run \`git merge --abort\`, tell the user, and stop. Then run \`${push}\`.` +
       " Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
     `Call the radius_deploy tool with repo ${JSON.stringify(repo)}, branch ${JSON.stringify(branch)}, environment ${JSON.stringify(environment)}, and provider ${JSON.stringify(provider)}. Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.`
   );

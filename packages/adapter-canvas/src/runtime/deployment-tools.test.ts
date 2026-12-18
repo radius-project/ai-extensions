@@ -151,12 +151,12 @@ describe("direct deployment tools", () => {
       [
         "needs later stages",
         { stage: "model" },
-        "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them with `--provider azure` first. Ask the user once whether you may commit .radius/ and push branch `topic`. After a yes, commit only .radius/. If the branch is on GitHub, fetch it and merge, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again."
+        "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them with `--provider azure` first. Ask the user once whether you may commit .radius/ and push branch `topic`. After a yes, commit only .radius/ with --signoff. If the branch is on GitHub, fetch it and merge with --signoff, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again."
       ],
       [
         "is ready but not on GitHub",
         { stage: "complete", provider: "azure" },
-        "Could not start the deploy: The model in this workspace is ready, but branch `topic` on GitHub does not have it yet. Nothing was deployed. Ask the user once whether you may commit .radius/ and push branch `topic`. After a yes, commit only .radius/. If the branch is on GitHub, fetch it and merge, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again."
+        "Could not start the deploy: The model in this workspace is ready, but branch `topic` on GitHub does not have it yet. Nothing was deployed. Ask the user once whether you may commit .radius/ and push branch `topic`. After a yes, commit only .radius/ with --signoff. If the branch is on GitHub, fetch it and merge with --signoff, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again."
       ]
     ])(
       "refuses a model that %s, as the Deploy button does",
@@ -172,7 +172,7 @@ describe("direct deployment tools", () => {
       const { tools, readModel } = fixture();
       readModel.mockImplementation(files({ stage: "model" }, false));
       expect(await tools.start({ environment: "dev" })).toBe(
-        "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them in a Copilot session on branch `topic` of fixture/app with `--provider azure` first. Ask the user once whether you may commit .radius/ and push branch `topic`. After a yes, commit only .radius/. If the branch is on GitHub, fetch it and merge, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again."
+        "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them in a Copilot session on branch `topic` of fixture/app with `--provider azure` first. Ask the user once whether you may commit .radius/ and push branch `topic`. After a yes, commit only .radius/ with --signoff. If the branch is on GitHub, fetch it and merge with --signoff, never rebase, any commits it has that this workspace lacks, such as the deploy workflows Radius adds. Then push the branch and call radius_deploy again."
       );
     });
 
