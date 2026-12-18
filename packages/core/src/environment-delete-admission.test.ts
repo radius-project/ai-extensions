@@ -60,7 +60,7 @@ describe("environment delete admission", () => {
     [
       { state: "pending", reason: "Still running", application: "app" },
       false,
-      "Still running"
+      "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes."
     ],
     [
       { state: "unavailable", reason: "Unreadable", readFailed: true },

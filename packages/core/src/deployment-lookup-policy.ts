@@ -146,6 +146,11 @@ export function selectDeploymentRecord(
   };
 }
 
+/** Refusal text for a mutation that waits on a run still in progress. */
+export function pendingRunRefusal(kept: string): string {
+  return `A deploy or delete run is still in progress in this environment. ${kept} Try again after the run finishes.`;
+}
+
 export function deploymentIdentityRefusal(
   row: DeploymentRow | null,
   application: string,
@@ -160,6 +165,8 @@ export function deploymentIdentityRefusal(
       error: "The deployment changed. Refresh the listing before trying again."
     };
   if (!row) return null;
+  if (row.identity?.state === "pending")
+    return { status: 409, error: pendingRunRefusal("Nothing was changed.") };
   if (row.identity?.state !== "known")
     return {
       status:

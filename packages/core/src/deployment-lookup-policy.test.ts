@@ -163,7 +163,11 @@ describe("deployment record selection", () => {
           },
           "custom"
         )
-      ).toEqual({ status: 409, error: "still running" });
+      ).toEqual({
+        status: 409,
+        error:
+          "A deploy or delete run is still in progress in this environment. Nothing was changed. Try again after the run finishes."
+      });
     });
     it.each([
       undefined,
