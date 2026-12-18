@@ -871,6 +871,154 @@ function checkLostConnections(template, baseline, app) {
   return failed;
 }
 
+// Every Radius.Compute/routes resource attaches to one shared Gateway. When two
+// route matches claim the same requests, the Gateway API sends them to the
+// older route, or to the earlier rule of one route, so the other workload never
+// receives them, and the deployment still succeeds (#681).
+//
+// The modeling skill gives each route a distinct path or host name. This check
+// decides "distinct" with the Gateway API's precedence: a longer path prefix
+// wins over a shorter one, and a route that names a host wins that host from a
+// route that names none, so those pairs are separate. Two matches overlap only
+// with the same path prefix, ignoring a trailing slash, on the same host name
+// or on no host name. The managed routes Recipe passes the Gateway only the
+// path of each rule's first match and the route's host names, so the check
+// compares only those, and a method, header, or query match does not separate
+// two routes. HTTP and TLS routes use separate listeners, and a TLS route
+// matches on host names only. The managed Gateway has no TCP or UDP listener,
+// so those kinds are not checked.
+function checkRouteOverlaps(template, app) {
+  const claims = new Map();
+  collectRouteClaims(template, claims);
+  let failed = false;
+  for (const { kind, host, path, owners } of claims.values()) {
+    if (owners.size < 2) continue;
+    const names = [...owners];
+    const routes =
+      names.length === 2 ?
+        names.join(" and ")
+      : `${names.slice(0, -1).join(", ")}, and ${names.at(-1)}`;
+    const requests = kind === "TLS" ? "TLS connections" : `path ${path}`;
+    const hostName =
+      host === null ? "with no host name" : `on host name ${host}`;
+    report(
+      `${app}: error route-overlap: ${routes} claim ${requests} ${hostName}. All routes share one Gateway, which sends these requests to only one of them, and the deployment does not fail. Give each route the path or host name that the app's deployment files, such as an Ingress, give its workload. If they give none, ask the user how clients tell these workloads apart. If you cannot ask, abort the run and report these routes. Do not invent a path or a host name, and keep a route for each workload that the deployment exposes.`
+    );
+    failed = true;
+  }
+  return failed;
+}
+
+// Adds each request that a route rule claims to `claims`, keyed by what the
+// Gateway compares. A resource loop counts as one route.
+function collectRouteClaims(
+  template,
+  claims,
+  parentPath = "",
+  parameterValues = new Map()
+) {
+  const claim = (kind, host, path, owner) => {
+    const key = JSON.stringify([kind, host?.key ?? null, path?.key ?? null]);
+    const entry = claims.get(key) ?? {
+      kind,
+      host: host?.text ?? null,
+      path: path?.text ?? null,
+      owners: new Set()
+    };
+    entry.owners.add(owner);
+    claims.set(key, entry);
+  };
+  const value = (raw, normalize) =>
+    routeValue(raw, template, parameterValues, parentPath, normalize);
+  for (const [symbol, resource] of Object.entries(template.resources ?? {})) {
+    // A resource that deploys only under a condition may never meet the other
+    // routes, as with two routes that each claim the root for one setting.
+    if (resource?.condition !== undefined && resource.condition !== true) {
+      continue;
+    }
+    const resourcePath = parentPath ? `${parentPath}.${symbol}` : symbol;
+    if (resource?.type === "Microsoft.Resources/deployments") {
+      const nestedTemplate = resource?.properties?.template;
+      if (isPlainObject(nestedTemplate)) {
+        const nestedParameterValues = new Map();
+        for (const [name, argument] of Object.entries(
+          resource?.properties?.parameters ?? {}
+        )) {
+          nestedParameterValues.set(
+            name,
+            resolveTemplateString(argument?.value, template, parameterValues)
+          );
+        }
+        collectRouteClaims(
+          nestedTemplate,
+          claims,
+          resourcePath,
+          nestedParameterValues
+        );
+      }
+      continue;
+    }
+    if (
+      typeof resource?.type !== "string" ||
+      !resource.type.startsWith("Radius.Compute/routes@")
+    ) {
+      continue;
+    }
+    const route = resource?.properties?.properties;
+    if (!isPlainObject(route)) continue;
+    const kind =
+      route.kind === undefined ?
+        "HTTP"
+      : value(route.kind, (text) => text).text;
+    const { hostnames } = route;
+    const hosts =
+      (
+        hostnames === undefined ||
+        hostnames === null ||
+        (Array.isArray(hostnames) && hostnames.length === 0)
+      ) ?
+        [null]
+      : (Array.isArray(hostnames) ? hostnames : [hostnames]).map((host) =>
+          value(host, (text) => text.toLowerCase())
+        );
+    if (kind === "TLS") {
+      for (const host of hosts) claim(kind, host, null, resourcePath);
+    }
+    if (kind !== "HTTP" || !Array.isArray(route.rules)) continue;
+    route.rules.forEach((rule, index) => {
+      const match = Array.isArray(rule?.matches) ? rule.matches[0] : undefined;
+      if (!isPlainObject(match)) return;
+      // The routes Recipe matches the root when the match gives no path.
+      const path = value(match.httpPath ?? "/", pathPrefix);
+      for (const host of hosts) {
+        claim(kind, host, path, `${resourcePath}.properties.rules[${index}]`);
+      }
+    });
+  }
+}
+
+// A route value as the Gateway compares it: the normalized literal, or an
+// expression that stays unresolved. An expression overlaps only the same
+// expression in the same template, because each call of a module can pass a
+// different value.
+function routeValue(raw, template, parameterValues, scope, normalize) {
+  const resolved = resolveTemplateString(raw, template, parameterValues);
+  if (typeof resolved === "string" && !resolved.startsWith("[")) {
+    const text = normalize(resolved);
+    return { key: text, text };
+  }
+  return { key: [scope, raw], text: raw };
+}
+
+// A PathPrefix match ignores a trailing slash: /admin and /admin/ are the same.
+function pathPrefix(path) {
+  let prefix = path;
+  while (prefix.length > 1 && prefix.endsWith("/")) {
+    prefix = prefix.slice(0, -1);
+  }
+  return prefix;
+}
+
 // On AWS, a container gets IAM access to a resource only through a connection
 // to it: the `aws-eks` containers Recipe adds the `awsIamPolicy` of connected
 // resources to the container's role. Without one the model deploys and the
@@ -1945,6 +2093,7 @@ async function check(
     app
   );
   const usernameCopy = checkUsernameCopies(template, app);
+  const routeOverlap = checkRouteOverlaps(template, app);
   const lostConnection =
     baselineTemplate !== null &&
     checkLostConnections(template, baselineTemplate, app);
@@ -2004,6 +2153,7 @@ async function check(
         unresolvedRuntimeVariable ||
         incompatibleAggregateSecretAlias ||
         usernameCopy ||
+        routeOverlap ||
         lostConnection ||
         misplacedSecureParameter ||
         missingMongoCredentials ||

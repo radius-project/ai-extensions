@@ -5504,6 +5504,351 @@ describe("provisioned username copies", () => {
   });
 });
 
+describe("route overlaps", () => {
+  const routesType = "Radius.Compute/routes@2025-08-01-preview";
+
+  function route(rules: unknown[], properties: object = {}) {
+    return radiusResource(routesType, { kind: "HTTP", rules, ...properties });
+  }
+
+  function rule(match: object = { httpPath: "/" }) {
+    return {
+      matches: [match],
+      destinationContainer: {
+        resourceId: "[reference('web').id]",
+        containerName: "web",
+        containerPort: 3000
+      }
+    };
+  }
+
+  function check(compiledOutput: string) {
+    const directory = temporaryDirectory();
+    return runChecker(
+      directory,
+      fakeBicep(directory, sarif([]), 0, compiledOutput)
+    );
+  }
+
+  // What each finding claims: the routes, the requests, and the host name.
+  function overlaps(stderr: string): string[] {
+    return stderr
+      .split("\n")
+      .filter((line) => line.includes("error route-overlap"))
+      .map((line) =>
+        line
+          .replace(/^.*error route-overlap: /u, "")
+          .replace(/\. All routes .*$/u, "")
+      );
+  }
+
+  type CapturedRoute = {
+    hostnames?: string[];
+    rules: { matches: { httpPath?: string }[] }[];
+  };
+
+  type CapturedModel = {
+    resources: Record<string, { properties: { properties: CapturedRoute } }>;
+  };
+
+  // The storefront and the admin site of a real generated model both claim
+  // the root with no host name. The model also fails a later MongoDB check, so
+  // these cases assert only route findings.
+  it("names both routes that claim the root in the captured aks-store-demo model", () => {
+    const result = check(bicepFixture("aks-store-demo-after"));
+
+    assert.deepEqual(overlaps(result.stderr), [
+      "storeAdminRoute.properties.rules[0] and storeFrontRoute.properties.rules[0] claim path / with no host name"
+    ]);
+    assert.match(
+      result.stderr,
+      /All routes share one Gateway, which sends these requests to only one of them, and the deployment does not fail\. Give each route the path or host name that the app's deployment files, such as an Ingress, give its workload\. If they give none, ask the user how clients tell these workloads apart\. If you cannot ask, abort the run and report these routes\. Do not invent a path or a host name, and keep a route for each workload that the deployment exposes\.$/mu
+    );
+  });
+
+  it.each([
+    [
+      "its own path",
+      (admin: CapturedRoute) => {
+        admin.rules[0].matches[0].httpPath = "/admin";
+      }
+    ],
+    [
+      "its own host name",
+      (admin: CapturedRoute) => {
+        admin.hostnames = ["admin.example.com"];
+      }
+    ]
+  ])(
+    "accepts the captured aks-store-demo model once the admin site has %s",
+    (_name, separate) => {
+      const compiled = JSON.parse(
+        bicepFixture("aks-store-demo-after")
+      ) as CapturedModel;
+      separate(compiled.resources.storeAdminRoute.properties.properties);
+
+      const result = check(JSON.stringify(compiled));
+
+      // Exit 2 would mean the check stopped without a verdict.
+      assert.notEqual(result.status, 2, result.stderr);
+      assert.deepEqual(overlaps(result.stderr), []);
+    }
+  );
+
+  it.each([
+    [
+      "the same path with and without a trailing slash",
+      route([rule({ httpPath: "/admin" })]),
+      route([rule({ httpPath: "/admin/" })]),
+      "path /admin with no host name"
+    ],
+    [
+      "no path, which the routes Recipe matches as the root",
+      route([rule({})]),
+      route([rule()]),
+      "path / with no host name"
+    ],
+    [
+      "an empty host name list and none",
+      route([rule()], { hostnames: [] }),
+      route([rule()]),
+      "path / with no host name"
+    ],
+    [
+      "one shared host name in a different case",
+      route([rule()], { hostnames: ["Shop.Example.com"] }),
+      route([rule()], { hostnames: ["admin.example.com", "shop.example.com"] }),
+      "path / on host name shop.example.com"
+    ],
+    [
+      "the same host name list parameter",
+      route([rule()], { hostnames: "[parameters('hosts')]" }),
+      route([rule()], { hostnames: "[parameters('hosts')]" }),
+      "path / on host name [parameters('hosts')]"
+    ],
+    [
+      "the same unresolved path",
+      route([rule({ httpPath: "[parameters('basePath')]" })]),
+      route([rule({ httpPath: "[parameters('basePath')]" })]),
+      "path [parameters('basePath')] with no host name"
+    ],
+    [
+      "the same path and different headers, which the routes Recipe drops",
+      route([
+        rule({
+          httpPath: "/",
+          httpHeaders: [{ name: "x-site", value: "admin" }]
+        })
+      ]),
+      route([rule()]),
+      "path / with no host name"
+    ],
+    [
+      "a condition that is always true",
+      { ...route([rule()]), condition: true },
+      route([rule()]),
+      "path / with no host name"
+    ],
+    [
+      "no kind, which the routes type defaults to HTTP",
+      route([rule()], { kind: undefined }),
+      route([rule()]),
+      "path / with no host name"
+    ]
+  ])("fails two routes with %s", (_name, admin, web, claim) => {
+    const result = check(template({ adminRoute: admin, webRoute: web }));
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      `adminRoute.properties.rules[0] and webRoute.properties.rules[0] claim ${claim}`
+    ]);
+  });
+
+  it("fails two TLS routes without host names", () => {
+    const result = check(
+      template({
+        adminRoute: route([rule()], { kind: "TLS" }),
+        webRoute: route([rule()], { kind: "TLS" })
+      })
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "adminRoute and webRoute claim TLS connections with no host name"
+    ]);
+  });
+
+  it.each([
+    [
+      "a path and a longer path under it",
+      route([rule()]),
+      route([rule({ httpPath: "/admin" })])
+    ],
+    [
+      "different host names",
+      route([rule()], { hostnames: ["admin.example.com"] }),
+      route([rule()], { hostnames: ["shop.example.com"] })
+    ],
+    [
+      "a host name and no host name",
+      route([rule()], { hostnames: ["admin.example.com"] }),
+      route([rule()])
+    ],
+    [
+      "a wildcard host name and a host name that it covers",
+      route([rule()], { hostnames: ["*.example.com"] }),
+      route([rule()], { hostnames: ["shop.example.com"] })
+    ],
+    [
+      "an HTTP route and a TLS route, which use separate listeners",
+      route([rule()]),
+      route([rule()], { kind: "TLS" })
+    ],
+    [
+      "TCP routes, which the managed Gateway does not serve",
+      route([rule()], { kind: "TCP" }),
+      route([rule()], { kind: "TCP" })
+    ],
+    [
+      "different unresolved paths",
+      route([rule({ httpPath: "[parameters('adminPath')]" })]),
+      route([rule({ httpPath: "[parameters('shopPath')]" })])
+    ],
+    [
+      "a route that deploys only under a condition",
+      { ...route([rule()]), condition: "[parameters('showAdmin')]" },
+      route([rule()])
+    ],
+    [
+      "a module without an inline template",
+      { type: "Microsoft.Resources/deployments", properties: {} },
+      route([rule()])
+    ],
+    [
+      "a later match in a rule, which the routes Recipe drops",
+      route([
+        { ...rule(), matches: [{ httpPath: "/admin" }, { httpPath: "/" }] }
+      ]),
+      route([rule()])
+    ]
+  ])("passes %s", (_name, admin, web) => {
+    const result = check(template({ adminRoute: admin, webRoute: web }));
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  // An existing route has no properties in the compiled template, and the
+  // source-reference check reports it, so this asserts only route findings.
+  it("skips an existing route and a rule without matches", () => {
+    const result = check(
+      template({
+        adminRoute: route([{ destinationContainer: {} }]),
+        sharedRoute: {
+          type: routesType,
+          existing: true,
+          properties: { name: "shared-route" }
+        },
+        shopRoute: route([rule()]),
+        webRoute: route([rule()])
+      })
+    );
+
+    assert.deepEqual(overlaps(result.stderr), [
+      "shopRoute.properties.rules[0] and webRoute.properties.rules[0] claim path / with no host name"
+    ]);
+  });
+
+  it("names two rules of one route that claim the same path", () => {
+    const result = check(
+      template({ webRoute: route([rule(), rule({ httpPath: "/" })]) })
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "webRoute.properties.rules[0] and webRoute.properties.rules[1] claim path / with no host name"
+    ]);
+  });
+
+  it("names every route that claims the same requests", () => {
+    const result = check(
+      template({
+        adminRoute: route([rule()]),
+        shopRoute: route([rule()]),
+        webRoute: route([rule()])
+      })
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "adminRoute.properties.rules[0], shopRoute.properties.rules[0], and webRoute.properties.rules[0] claim path / with no host name"
+    ]);
+  });
+
+  it("compares a route in a local module that takes no parameters", () => {
+    const result = check(
+      template({
+        shopRoute: route([rule()]),
+        frontend: {
+          type: "Microsoft.Resources/deployments",
+          properties: { template: { resources: { webRoute: route([rule()]) } } }
+        }
+      })
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "shopRoute.properties.rules[0] and frontend.webRoute.properties.rules[0] claim path / with no host name"
+    ]);
+  });
+
+  it("passes one route module called twice with different host names", () => {
+    const site = (hostnames: string[]) =>
+      localModuleResources(
+        {
+          siteRoute: route([rule()], {
+            hostnames: "[parameters('hostnames')]"
+          })
+        },
+        { hostnames: { type: "array" } },
+        { hostnames: { value: hostnames } }
+      );
+
+    const result = check(
+      template({
+        storefront: site(["shop.example.com"]),
+        admin: site(["admin.example.com"])
+      })
+    );
+
+    assert.equal(result.status, 0, result.stderr);
+  });
+
+  it("compares a local module's route with the host name its caller passes", () => {
+    const result = check(
+      template(
+        {
+          shopRoute: route([rule()], { hostnames: ["[parameters('host')]"] }),
+          frontend: localModuleResources(
+            {
+              webRoute: route([rule()], {
+                hostnames: ["[parameters('siteHost')]"]
+              })
+            },
+            { siteHost: { type: "string" } },
+            { siteHost: { value: "[parameters('host')]" } }
+          )
+        },
+        { host: { type: "string", defaultValue: "shop.example.com" } }
+      )
+    );
+
+    assert.equal(result.status, 1);
+    assert.deepEqual(overlaps(result.stderr), [
+      "shopRoute.properties.rules[0] and frontend.webRoute.properties.rules[0] claim path / on host name shop.example.com"
+    ]);
+  });
+});
+
 describe("secure parameter targets", () => {
   it("reports compiler warnings and every compiled-output policy failure from one attempt", () => {
     const directory = temporaryDirectory();
