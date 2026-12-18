@@ -5,6 +5,12 @@ export const ABANDONED_DEPLOYMENT_DESCRIPTION =
 
 export type DeploymentApplicationIdentity =
   | { state: "known"; application: string }
+  /**
+   * The run is still running and hasn't published its identity yet.
+   * `application` is the name the run's title declares: shown to the user,
+   * never trusted to authorize a delete.
+   */
+  | { state: "pending"; reason: string; application?: string }
   | { state: "unavailable"; reason: string; readFailed?: boolean };
 
 export const DELETE_FAILED_STATUS = "delete-failed";
@@ -67,6 +73,11 @@ export interface DeploymentRecord {
   runEvent?: string;
   runRepository?: string;
   runId?: number;
+  /**
+   * GitHub created this record moments ago and hasn't posted the status that
+   * links its run yet.
+   */
+  starting?: boolean;
 }
 
 export function classifyDeploymentWorkflow(
@@ -113,6 +124,20 @@ export function selectDeploymentRecord(
     record.description === ABANDONED_DEPLOYMENT_DESCRIPTION
   )
     return null;
+  if (record.workflow === "unknown" && record.starting)
+    return {
+      app: "",
+      identity: {
+        state: "pending",
+        reason:
+          "A workflow run is starting and hasn't reported its application yet."
+      },
+      environment: context.environment,
+      provider: context.provider,
+      status: "pending",
+      deploymentId: record.id,
+      runUrl: ""
+    };
   if (record.workflow === "unknown") {
     throw new Error(
       `Could not identify GitHub deployment ${record.id} for environment ${context.environment}.`
@@ -140,6 +165,11 @@ export function selectDeploymentRecord(
   };
 }
 
+/** Refusal text for a mutation that waits on a run still in progress. */
+export function pendingRunRefusal(kept: string): string {
+  return `A deploy or delete run is still in progress in this environment. ${kept} Try again after the run finishes.`;
+}
+
 export function deploymentIdentityRefusal(
   row: DeploymentRow | null,
   application: string,
@@ -154,9 +184,14 @@ export function deploymentIdentityRefusal(
       error: "The deployment changed. Refresh the listing before trying again."
     };
   if (!row) return null;
+  if (row.identity?.state === "pending")
+    return { status: 409, error: pendingRunRefusal("Nothing was changed.") };
   if (row.identity?.state !== "known")
     return {
-      status: row.identity?.readFailed ? 503 : 409,
+      status:
+        row.identity?.state === "unavailable" && row.identity.readFailed ?
+          503
+        : 409,
       error:
         row.identity?.reason ||
         "The deployment's application identity is unavailable."

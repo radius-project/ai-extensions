@@ -1,4 +1,7 @@
-import type { DeploymentApplicationIdentity } from "./deployment-lookup-policy.js";
+import {
+  pendingRunRefusal,
+  type DeploymentApplicationIdentity
+} from "./deployment-lookup-policy.js";
 
 export interface EnvironmentDeleteTarget {
   provider: string;
@@ -63,8 +66,12 @@ export async function admitEnvironmentDelete<Operation>(
     if (identity?.state !== "known") {
       return {
         kind: "identity-unavailable",
-        readFailed: identity?.readFailed === true,
-        reason: identity?.reason
+        readFailed:
+          identity?.state === "unavailable" && identity.readFailed === true,
+        reason:
+          identity?.state === "pending" ?
+            pendingRunRefusal("The environment was not deleted.")
+          : identity?.reason
       };
     }
     return {

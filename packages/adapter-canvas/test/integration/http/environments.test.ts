@@ -581,6 +581,40 @@ describe("environment listing configuration over HTTP", () => {
     }
   );
 
+  it("refuses environment deletion while a run hasn't reported its application", async () => {
+    const h = await start(
+      {},
+      {
+        resolveEnvDeployment: async () => ({
+          app: "",
+          environment: "dev",
+          status: "pending",
+          provider: "azure",
+          deploymentId: "100",
+          runUrl: "https://github.com/octo/app/actions/runs/42",
+          identity: {
+            state: "pending",
+            reason:
+              "The workflow run is in progress and hasn't reported its application yet.",
+            application: "todo"
+          }
+        })
+      }
+    );
+    const response = await h.deleteEnvironment("dev");
+    expect(response).toMatchObject({
+      status: 409,
+      body: {
+        code: "app-identity-unavailable",
+        environment: "dev",
+        error:
+          "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes."
+      }
+    });
+    expect(response.body).not.toHaveProperty("app");
+    expect(h.commands).toEqual([]);
+  });
+
   // The namespace reaches the Edit form as serialized `config.namespace` on
   // this route's response, so the contract is asserted through the real
   // loopback server rather than only at the handler.
