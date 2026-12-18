@@ -334,7 +334,6 @@ export function initializeEnvironmentPage(
       mutationNonce: state.mutationNonce,
       ghCommandPresentation: state.ghCommandPresentation,
       awsEnabled: state.awsEnabled,
-      decisions: context.dialogs,
       ...(confirmDialog ? { confirmDialog } : {})
     },
     {
@@ -364,7 +363,6 @@ export function initializeEnvironmentPage(
     context,
     {
       repo: state.repo,
-      decisions: context.dialogs,
       ...(confirmDialog ? { confirmDialog } : {})
     },
     {

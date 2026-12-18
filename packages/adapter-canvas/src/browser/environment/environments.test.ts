@@ -92,10 +92,6 @@ function renderPage(repo = "octo/app", withoutInfraSelection = false) {
     preserveInfraSelection: vi.fn(),
     startDeleteProgress: vi.fn()
   };
-  const decisions = {
-    confirm: vi.fn(() => true),
-    notify: vi.fn()
-  };
   const confirmDialog = {
     show: vi.fn(confirm),
     close: vi.fn(),
@@ -103,7 +99,7 @@ function renderPage(repo = "octo/app", withoutInfraSelection = false) {
   };
   const initialized = initializeEnvironmentPane(
     browser.context,
-    { repo, decisions, confirmDialog },
+    { repo, confirmDialog },
     withoutInfraSelection ?
       { ...dependencies, preserveInfraSelection: undefined }
     : dependencies
@@ -117,7 +113,6 @@ function renderPage(repo = "octo/app", withoutInfraSelection = false) {
     environmentTab,
     credentialTab,
     dependencies,
-    decisions,
     confirmDialog,
     controller: initialized
   };
@@ -152,10 +147,7 @@ function renderRequiredOnly() {
   browser.document.addSelectorAll("#env-subtabs .rad-subtab", [tab]);
   const initialized = initializeEnvironmentPane(
     browser.context,
-    {
-      repo: "octo/app",
-      decisions: { confirm: () => true, notify: () => {} }
-    },
+    { repo: "octo/app" },
     {
       loadCredentialTable() {},
       loadProfiles() {
@@ -394,10 +386,7 @@ describe("environment pane initialization", () => {
     const browser = createFakeBrowser();
     const initialized = initializeEnvironmentPane(
       browser.context,
-      {
-        repo: "octo/app",
-        decisions: { confirm: () => true, notify: () => {} }
-      },
+      { repo: "octo/app" },
       {
         loadCredentialTable() {},
         loadProfiles() {},
@@ -451,10 +440,7 @@ describe("environment pane initialization", () => {
     const page = renderRequiredOnly();
     const second = initializeEnvironmentPane(
       page.browser.context,
-      {
-        repo: "octo/app",
-        decisions: { confirm: () => true, notify: () => {} }
-      },
+      { repo: "octo/app" },
       {
         loadCredentialTable() {},
         loadProfiles() {},
@@ -1232,10 +1218,18 @@ describe("environment deletion", () => {
   });
 
   it.each([
-    ["HTTP error", jsonResponse({ error: "Denied" }, false, 500)],
-    ["success-shaped error", jsonResponse({ error: "Still active" })],
-    ["malformed refusal", jsonResponse({}, false, 500)]
-  ])("fails closed on %s", async (_name, response) => {
+    ["HTTP error", jsonResponse({ error: "Denied" }, false, 500), "Denied"],
+    [
+      "success-shaped error",
+      jsonResponse({ error: "Still active" }),
+      "Still active"
+    ],
+    [
+      "malformed refusal",
+      jsonResponse({}, false, 500),
+      "Could not delete the environment."
+    ]
+  ])("fails closed on %s", async (_name, response, message) => {
     const { page, rows } = await readyDelete();
     page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () => response);
 
@@ -1244,7 +1238,8 @@ describe("environment deletion", () => {
 
     expect(rows.remove.disabled).toBe(false);
     expect(rows.remove.textContent).toBe("Delete Env");
-    expect(page.decisions.notify).toHaveBeenCalled();
+    expect(page.elements.error.style.display).toBe("flex");
+    expect(page.elements.errorText.textContent).toBe(message);
     expect(
       page.browser.net.calls.filter((entry) =>
         entry.url.includes(ENVIRONMENT_LIST_PATH)
@@ -1359,7 +1354,8 @@ describe("environment deletion", () => {
 
     expect(rows.remove.disabled).toBe(false);
     expect(rows.remove.textContent).toBe("Delete Env");
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expect(page.elements.error.style.display).toBe("flex");
+    expect(page.elements.errorText.textContent).toBe(
       "Could not delete the environment. Please try again."
     );
   });
@@ -1389,7 +1385,8 @@ describe("environment deletion", () => {
     failure.page.controller.teardown();
     pendingFailure.reject(new Error("late"));
     await flushPromises();
-    expect(failure.page.decisions.notify).not.toHaveBeenCalled();
+    expect(failure.page.elements.error.style.display).not.toBe("flex");
+    expect(failure.page.elements.errorText.textContent).toBe("");
   });
 
   it("ignores clicks on a disabled Delete button", async () => {

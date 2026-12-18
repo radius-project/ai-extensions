@@ -60,14 +60,8 @@ export interface EnvironmentPaneDependencies {
   startDeleteProgress(environment: string, provider: string): void;
 }
 
-export interface EnvironmentDecisionPort {
-  confirm?(message: string): boolean;
-  notify(message: string): void;
-}
-
 export interface EnvironmentPaneOptions {
   repo: string;
-  decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
 
@@ -470,9 +464,7 @@ export function initializeEnvironmentPane(
               });
               return;
             }
-            options.decisions.notify(
-              error || "Could not delete the environment."
-            );
+            showError(error || "Could not delete the environment.");
             return;
           }
           // The request was accepted; deletion now runs as a tracked
@@ -484,9 +476,7 @@ export function initializeEnvironmentPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Env");
-          options.decisions.notify(
-            "Could not delete the environment. Please try again."
-          );
+          showError("Could not delete the environment. Please try again.");
         }
       );
   };

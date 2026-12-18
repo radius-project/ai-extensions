@@ -26,6 +26,7 @@ export function credentialsPaneMarkup(
     <span id="cred-success-banner-text" class="rad-cred-banner__text"></span>
     <button type="button" id="cred-success-banner-close" class="rad-cred-banner__close" aria-label="Dismiss">×</button>
   </div>
+  <div id="cred-delete-error" class="status error" role="alert" hidden style="margin:0 0 16px;"></div>
   <button id="new-cred-btn" class="rad-btn rad-btn--primary" style="margin:0 0 16px;">New Credential Profile</button>
   <div class="rad-table-wrap">
     <table class="rad-table">

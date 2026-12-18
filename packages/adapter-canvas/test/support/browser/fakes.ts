@@ -678,16 +678,11 @@ export class FakeDownloads implements DownloadPort {
 
 export class FakeDialogs implements DialogPort {
   readonly confirmations: string[] = [];
-  readonly notifications: string[] = [];
   nextConfirmation = false;
 
   confirm(message: string): boolean {
     this.confirmations.push(message);
     return this.nextConfirmation;
-  }
-
-  notify(message: string): void {
-    this.notifications.push(message);
   }
 }
 
@@ -795,7 +790,6 @@ export function createFakeBrowserScope() {
       clipboard: { writeText: (text: string) => browser.clipboard.write(text) }
     },
     confirm: (message: string) => browser.dialogs.confirm(message),
-    alert: (message: string) => browser.dialogs.notify(message),
     console: {
       error: (message: string, detail: unknown) =>
         browser.logger.error(message, detail)

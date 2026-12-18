@@ -31,7 +31,10 @@ import {
   jsonResponse,
   textResponse
 } from "../../../test/support/browser/fakes.js";
-import type { FakeBrowser } from "../../../test/support/browser/fakes.js";
+import type {
+  FakeBrowser,
+  FakeElement
+} from "../../../test/support/browser/fakes.js";
 import type { HttpResponse } from "../ports.js";
 
 function confirm(options: EnvironmentConfirmOptions) {
@@ -39,6 +42,16 @@ function confirm(options: EnvironmentConfirmOptions) {
     throw new Error("Expected confirmation callback.");
   }
   return options.onConfirm();
+}
+
+function expectInlineError(element: FakeElement, message: string): void {
+  expect(element.hidden).toBe(false);
+  expect(element.textContent).toBe(message);
+}
+
+function expectNoInlineError(element: FakeElement): void {
+  expect(element.hidden).toBe(true);
+  expect(element.textContent).toBe("");
 }
 
 function buildElements() {
@@ -58,6 +71,7 @@ function buildElements() {
     credSuccessBanner: createFakeElement("cred-success-banner"),
     credSuccessBannerText: createFakeElement("cred-success-banner-text"),
     credSuccessBannerClose: createFakeElement("cred-success-banner-close"),
+    credDeleteError: createFakeElement("cred-delete-error"),
     credNameInput: createFakeInput("cred-name-input"),
     azTenantId: createFakeInput("az-tenant-id"),
     azSubId: createFakeInput("az-sub-id"),
@@ -66,6 +80,7 @@ function buildElements() {
     credVerifyStatus: createFakeElement("cred-verify-status"),
     credVerifyHint: createFakeElement("cred-verify-hint"),
     saveCredBtn: createFakeInput("save-cred-btn"),
+    credSaveError: createFakeElement("cred-save-error"),
     btnVerifyAzure: createFakeInput("btn-verify-azure"),
     btnVerifyAws: createFakeInput("btn-verify-aws"),
     credGhcrStatus: createFakeElement("cred-ghcr-status"),
@@ -78,6 +93,8 @@ function buildElements() {
   elements.credForm.style.display = "none";
   elements.credPanelAws.style.display = "none";
   elements.credSuccessBanner.style.display = "none";
+  elements.credDeleteError.hidden = true;
+  elements.credSaveError.hidden = true;
   elements.credVerifyStatus.style.display = "none";
   elements.credGhcrCommandRow.style.display = "none";
   elements.credGhcrRetry.style.display = "none";
@@ -94,10 +111,6 @@ function renderPage(repo = "octo/app", awsEnabled = false) {
     openEnvironmentForm: vi.fn(),
     credentialCreated: vi.fn()
   };
-  const decisions = {
-    confirm: vi.fn(() => true),
-    notify: vi.fn()
-  };
   const confirmDialog = {
     show: vi.fn(confirm),
     close: vi.fn(),
@@ -105,7 +118,7 @@ function renderPage(repo = "octo/app", awsEnabled = false) {
   };
   const initialized = initializeCredentialsPane(
     browser.context,
-    { repo, mutationNonce: "test-nonce", awsEnabled, decisions, confirmDialog },
+    { repo, mutationNonce: "test-nonce", awsEnabled, confirmDialog },
     dependencies
   );
   if (!isCredentialsPaneController(initialized)) {
@@ -115,7 +128,6 @@ function renderPage(repo = "octo/app", awsEnabled = false) {
     browser,
     elements,
     dependencies,
-    decisions,
     confirmDialog,
     controller: initialized
   };
@@ -646,11 +658,7 @@ describe("credentials pane initialization", () => {
     browser.document.add(createFakeElement("cred-form"));
     const initialized = initializeCredentialsPane(
       browser.context,
-      {
-        repo: "octo/app",
-        mutationNonce: "test-nonce",
-        decisions: { confirm: () => true, notify: () => {} }
-      },
+      { repo: "octo/app", mutationNonce: "test-nonce" },
       {
         selectEnvironmentsSubtab: () => {},
         openEnvironmentForm: () => {},
@@ -669,11 +677,7 @@ describe("credentials pane initialization", () => {
 
     const second = initializeCredentialsPane(
       page.browser.context,
-      {
-        repo: "octo/app",
-        mutationNonce: "test-nonce",
-        decisions: page.decisions
-      },
+      { repo: "octo/app", mutationNonce: "test-nonce" },
       page.dependencies
     );
     expect(isCredentialsPaneController(second)).toBe(false);
@@ -982,7 +986,7 @@ describe("row actions", () => {
     await flushPromises();
     expect(rows.remove.disabled).toBe(false);
     expect(rows.remove.textContent).toBe("Delete Profile");
-    expect(page.decisions.notify).toHaveBeenCalledWith("profile in use");
+    expectInlineError(page.elements.credDeleteError, "profile in use");
     expect(page.browser.net.calls).toHaveLength(3);
   });
 
@@ -994,7 +998,8 @@ describe("row actions", () => {
     rows.remove.dispatch("click");
     await flushPromises();
     expect(rows.remove.disabled).toBe(false);
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expectInlineError(
+      page.elements.credDeleteError,
       "Could not delete the credential profile."
     );
     expect(page.browser.net.calls).toHaveLength(3);
@@ -1008,7 +1013,8 @@ describe("row actions", () => {
     rows.remove.dispatch("click");
     await flushPromises();
     expect(rows.remove.disabled).toBe(false);
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expectInlineError(
+      page.elements.credDeleteError,
       "Could not delete the credential profile. Please try again."
     );
     expect(page.browser.net.calls).toHaveLength(3);
@@ -1023,7 +1029,7 @@ describe("row actions", () => {
     page.controller.teardown();
     pending.resolve(jsonResponse({ success: true }));
     await flushPromises();
-    expect(page.decisions.notify).not.toHaveBeenCalled();
+    expectNoInlineError(page.elements.credDeleteError);
     expect(page.browser.net.calls).toHaveLength(3);
   });
 
@@ -1036,7 +1042,7 @@ describe("row actions", () => {
     page.controller.teardown();
     pending.reject(new Error("late network failure"));
     await expect(flushPromises()).resolves.not.toThrow();
-    expect(page.decisions.notify).not.toHaveBeenCalled();
+    expectNoInlineError(page.elements.credDeleteError);
   });
 });
 
@@ -1731,7 +1737,8 @@ describe("AWS verification", () => {
       if (outcome === "success") {
         expect(page.elements.credSuccessBanner.style.display).toBe("flex");
       } else {
-        expect(page.decisions.notify).toHaveBeenCalledWith(
+        expectInlineError(
+          page.elements.credSaveError,
           outcome === "server-error" ?
             "Could not save profile: account changed"
           : "Could not save the credential profile. Please try again."
@@ -1984,7 +1991,8 @@ describe("saving a credential profile", () => {
   it("requires a profile name", () => {
     const page = renderPage();
     page.elements.saveCredBtn.dispatch("click");
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expectInlineError(
+      page.elements.credSaveError,
       "Please enter a profile name."
     );
   });
@@ -1993,7 +2001,8 @@ describe("saving a credential profile", () => {
     const page = renderPage();
     page.elements.credNameInput.value = "acme";
     page.elements.saveCredBtn.dispatch("click");
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expectInlineError(
+      page.elements.credSaveError,
       "Please verify your credentials first."
     );
   });
@@ -2111,7 +2120,8 @@ describe("saving a credential profile", () => {
     );
     page.elements.saveCredBtn.dispatch("click");
     await flushPromises();
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expectInlineError(
+      page.elements.credSaveError,
       "Could not save profile: name already exists"
     );
     expect(page.elements.saveCredBtn.disabled).toBe(false);
@@ -2129,7 +2139,8 @@ describe("saving a credential profile", () => {
     );
     page.elements.saveCredBtn.dispatch("click");
     await flushPromises();
-    expect(page.decisions.notify).toHaveBeenCalledWith(
+    expectInlineError(
+      page.elements.credSaveError,
       "Could not save the credential profile. Please try again."
     );
     expect(page.elements.saveCredBtn.disabled).toBe(false);
@@ -2169,9 +2180,7 @@ describe("saving a credential profile", () => {
     page.controller.teardown();
     deferred.reject(new Error("late network failure"));
     await expect(flushPromises()).resolves.not.toThrow();
-    expect(page.decisions.notify).not.toHaveBeenCalledWith(
-      "Could not save the credential profile. Please try again."
-    );
+    expectNoInlineError(page.elements.credSaveError);
   });
 });
 
@@ -2212,11 +2221,7 @@ describe("teardown", () => {
     page.controller.teardown();
     const reinitialized = initializeCredentialsPane(
       page.browser.context,
-      {
-        repo: "octo/app",
-        mutationNonce: "test-nonce",
-        decisions: page.decisions
-      },
+      { repo: "octo/app", mutationNonce: "test-nonce" },
       page.dependencies
     );
     expect(isCredentialsPaneController(reinitialized)).toBe(true);

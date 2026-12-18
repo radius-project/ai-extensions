@@ -530,16 +530,14 @@ function createDownloadPort(
   };
 }
 
-// Native dialogs are resolved per call rather than when the context is built.
-// Only the credentials and deployments pages ever open one, so resolving
-// eagerly made every page — including the graph pages — fail to start over a
-// capability they never use.
+// Native dialogs are resolved per call rather than when the context is built,
+// so a page that never asks for one still starts on a host that lacks it.
 //
-// A host that sandboxes the canvas without `allow-modals` suppresses these.
+// A host can suppress native dialogs. The Copilot app's canvas webview shows no
+// JavaScript dialogs, and an iframe sandbox without `allow-modals` blocks them.
 // `confirm` then fails closed, because a destructive action must never proceed
-// on consent that was never obtained, and `notify` falls back to the logger so
-// a message the user was meant to see cannot vanish silently. Real modal
-// support is a Phase 6 concern; this only keeps the failure honest.
+// on consent that was never obtained. There is no `alert` port: pages show
+// messages inline, where a host cannot drop them.
 function createDialogPort(scope: unknown, logger: LoggerPort): DialogPort {
   return {
     confirm(message) {
@@ -549,14 +547,6 @@ function createDialogPort(scope: unknown, logger: LoggerPort): DialogPort {
         return false;
       }
       return confirm.call(scope, message) === true;
-    },
-    notify(message) {
-      const alert = readMember(scope, "alert");
-      if (!isCallable(alert)) {
-        logger.error("Radius could not display a notification.", message);
-        return;
-      }
-      alert.call(scope, message);
     }
   };
 }
