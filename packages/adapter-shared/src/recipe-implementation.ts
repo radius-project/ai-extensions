@@ -258,13 +258,17 @@ export function classifyAnonymousPullFailure(error: unknown): AnonymousPull {
 }
 
 /**
- * Check whether a client without credentials can pull an OCI artifact, as a
- * deploy pulls a Recipe. `reference` is `<registry>/<name>:<tag>` or
+ * Check whether a client without credentials can pull a Bicep Recipe, as a
+ * deploy pulls it. `reference` is `<registry>/<name>:<tag>` or
  * `<registry>/<name>@sha256:<digest>`.
  *
  * Only ghcr.io is checked. Cluster nodes can pull from other registries, such
  * as an attached ACR or ECR, with their own identity, so an anonymous failure
  * there proves nothing.
+ *
+ * The check asks only for an OCI image manifest, which `rad bicep publish`
+ * writes. GHCR answers 404 for a public container image whose manifest is an
+ * image index or a Docker manifest, so do not use this check for images.
  */
 export async function checkAnonymousPull(
   reference: string,
