@@ -10899,6 +10899,89 @@ test.describe("Radius Canvas in Chromium", () => {
     expect(query.get("runUrl")).toBe(forcedRun);
   });
 
+  test("follows a delete on the Deployed graph page past three minutes until its row is gone", async ({
+    page,
+    canvas
+  }) => {
+    const row = (app: string) => ({
+      app,
+      environment: "fixture-environment",
+      status: "deleting",
+      deploymentId: "12",
+      provider: "azure",
+      runAttempt: 1,
+      runUrl: `https://github.com/${REPOSITORY}/actions/runs/9`,
+      identity:
+        app ?
+          { state: "known", application: app }
+        : {
+            state: "unavailable",
+            reason:
+              "Application identity is unavailable; the run's identity artifact is missing or expired."
+          }
+    });
+    // A delete run reports its application only when `rad app delete` ends.
+    let deployments: unknown[] = [row("")];
+    const listings: string[] = [];
+    await page.clock.install();
+    await routeDeployedPage(page, () => null);
+    await page.route("**/api/list-deployments**", async (route) => {
+      listings.push(route.request().url());
+      await new Promise((resolve) => setTimeout(resolve, LISTING_LATENCY_MS));
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ deployments, deleteLogin: "fixture-user" })
+      });
+    });
+    const nextCheck = async (): Promise<void> => {
+      const before = listings.length;
+      await expect
+        .poll(
+          async () => {
+            if (listings.length === before) await page.clock.fastForward(1000);
+            return listings.length;
+          },
+          { intervals: [50], timeout: 20_000 }
+        )
+        .toBe(before + 1);
+      await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    };
+
+    await gotoCanvas(page, canvas, "deployed");
+    const action = page.locator("#deployed-delete-btn");
+    await expect(action).toHaveText("Delete Deployment");
+    await expect(action).toBeDisabled();
+    await expect.poll(() => listings.length).toBe(1);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    await nextCheck();
+
+    // One jump past three minutes fires the pending check, after which the
+    // page checks once a minute rather than every few seconds.
+    await page.clock.fastForward(200_000);
+    await expect.poll(() => listings.length).toBe(3);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    await page.clock.fastForward(50_000);
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    expect(listings).toHaveLength(3);
+    await nextCheck();
+
+    deployments = [row("radius-app")];
+    await nextCheck();
+    await expect(action).toHaveText("Deleting…");
+
+    deployments = [];
+    await nextCheck();
+    await expect(action).toHaveText("Deploy Application");
+    const stopped = listings.length;
+    for (let minute = 0; minute < 5; minute++) {
+      await page.clock.fastForward(60_000);
+      await page.waitForTimeout(50);
+    }
+    await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    expect(listings).toHaveLength(stopped);
+  });
+
   // The forced delete starts on the Deployed graph page and is followed on the
   // Deployments page. Without a run URL, only the deleted record's ID tells
   // this delete's failure apart from the one that made the user force it.
