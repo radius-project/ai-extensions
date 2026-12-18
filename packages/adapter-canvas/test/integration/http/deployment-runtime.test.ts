@@ -877,7 +877,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     provider: "azure"
   };
 
-  it("queues one prompt for a Stage 1 model, and deploys the completed model after the user pushes it", async () => {
+  it("hands a Stage 1 model to Copilot, and deploys the model its prompt commits and pushes", async () => {
     const h = preparation({ git: true });
     h.write(".radius/app.bicep", MODEL);
     h.write(".radius/app.origin.json", record({ stage: "model" }));
@@ -892,16 +892,18 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({
       error:
-        "This app is not ready to deploy to Azure yet, so nothing was deployed. Copilot is planning it for Azure and making it ready to deploy in the chat. When Copilot finishes, commit and push the changes in .radius/, and select Deploy again.",
-      severity: "info"
+        "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is planning it for Azure, making it ready to deploy, and publishing it in the chat. It asks you before it commits and pushes, and then it deploys.",
+      severity: "info",
+      copilot: { since: 0 }
     });
     expect(h.prompts).toHaveLength(1);
     const [{ prompt, displayPrompt }] = h.prompts;
     expect(displayPrompt).toBe(
-      "Preparing the Radius model on branch `feature` for environment `production`."
+      "Preparing the Radius model on branch `feature` and deploying it to environment `production`."
     );
+    expect(prompt).toContain("radius-app-plan, then radius-app-complete");
     expect(prompt).toContain(
-      "Ask them to commit and push `.radius/`, and then click Deploy again. Do not commit, push, or call radius_deploy."
+      'Call the radius_deploy tool with repo "acme/widgets", branch "feature", environment "production", and provider "azure".'
     );
     expect(h.monitored).not.toHaveBeenCalled();
     expect(entry.state.deployAttempt).toBeUndefined();
@@ -913,23 +915,45 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       ".radius/app.origin.json",
       record({ stage: "complete", provider: "azure" }, completed)
     );
+    h.git("add", "--", ".radius");
 
-    // GitHub, which the workflow deploys, still has the Stage 1 model.
+    // GitHub, which the workflow deploys, still has the Stage 1 model, so a
+    // second click hands only the publish to Copilot.
     const early = await post(entry, "/api/deploy", click);
     expect(early.status).toBe(409);
     expect(await early.json()).toEqual({
       error:
-        "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Commit and push the changes in .radius/, then select Deploy again. Nothing was deployed.",
-      severity: "info"
+        "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Nothing was deployed yet. Copilot is publishing it in the chat. It asks you before it commits and pushes, and then it deploys.",
+      severity: "info",
+      copilot: { since: 0 }
     });
-    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts).toHaveLength(2);
+    expect(h.prompts[1].prompt).not.toContain("radius-app-");
     expect(h.monitored).not.toHaveBeenCalled();
 
-    // The user commits and pushes .radius/ only.
-    h.git("add", "--", ".radius");
-    h.git("commit", "--quiet", "-m", "Complete the Radius application model");
-    h.git("push", "--quiet", "origin", "feature");
+    // Copilot runs the prompt's commands as written, after the user says yes.
+    const commands = /```console\n([^`]*)\n```/.exec(h.prompts[1].prompt);
+    if (!commands) throw new Error("The prompt has no commands.");
+    expect(h.git("status", "--porcelain", "-uall", "--", ".radius")).not.toBe(
+      ""
+    );
+    for (const line of commands[1].split("\n")) {
+      expect(line.startsWith("git ")).toBe(true);
+      h.git(
+        ...line
+          .slice(4)
+          .split(/ (?=(?:[^"]*"[^"]*")*[^"]*$)/)
+          .map((token) => token.replace(/^"|"$/g, ""))
+      );
+    }
+    expect(h.prompts[1].prompt).toContain(
+      "Then run `git push -u origin feature`."
+    );
+    h.git("push", "--quiet", "-u", "origin", "feature");
     expect(h.git("status", "--porcelain")).toBe("M README.md");
+    expect(h.git("log", "-1", "--format=%s")).toBe(
+      "Add Radius application model"
+    );
 
     const deployed = await post(entry, "/api/deploy", click);
     expect(deployed.status, await deployed.clone().text()).toBe(200);
@@ -943,7 +967,15 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       provider: "azure",
       appFile: ".radius/app.bicep"
     });
-    expect(h.prompts).toHaveLength(1);
+    expect(h.prompts).toHaveLength(2);
+    // The page waits for exactly this deploy.
+    const waited = await fetch(
+      `${entry.baseUrl}/api/deploy/copilot?repo=acme%2Fwidgets&environment=production`
+    );
+    expect(await waited.json()).toMatchObject({
+      generation: admitted.invocation.generation
+    });
+    expect(admitted.invocation.generation).toBeGreaterThan(0);
   });
 
   it("names radius-app-plan and radius-app-complete for AWS", async () => {
@@ -1013,7 +1045,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({
       error: expect.stringMatching(
-        /so nothing was deployed\. Radius could not ask Copilot to do this\. The Copilot session could not run this command\. In the chat, ask Copilot to "plan my app for Azure and make it ready to deploy", then commit and push the changes in \.radius\/, and select Deploy again\.$/
+        /so nothing was deployed yet\. Radius could not ask Copilot to do this\. The Copilot session could not run this command\. In the chat, ask Copilot to "plan my app for Azure, make it ready to deploy, and deploy it"\.$/
       )
     });
     expect(h.prompts).toHaveLength(1);

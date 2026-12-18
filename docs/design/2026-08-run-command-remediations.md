@@ -319,7 +319,7 @@ unaffected.
 - New `src/browser/command-action.ts`.
 - `src/browser/environment/credentials.ts` mounts a callout for the GHCR access
   warning and for Azure and AWS verify errors, replacing the bespoke copy row.
-  `src/browser/deploying/page.ts` mounts one for the unpushed branch.
+  `src/browser/deploying/page.ts` mounted one for the unpushed branch. Since #1524, that panel hands the push and the deploy to Copilot instead (**Push and deploy with Copilot**): Copilot asks in the chat before it commits or pushes, then deploys, so the user does not select Deploy again. `git-push-branch` still builds the commands that Copilot runs and that the deploy error names.
 - `src/pages/environment/credential-form.ts` provides empty host elements
   (`cred-verify-action`, and the former GHCR command row) that the browser
   fills; `src/pages/deploying-page.ts` serializes `mutationNonce` into the

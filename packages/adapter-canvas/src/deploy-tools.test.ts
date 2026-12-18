@@ -168,33 +168,146 @@ describe("deployPreparationPrompt", () => {
     appFile: ".radius/app.bicep"
   };
 
-  it("runs only the missing stages and leaves the commit, push, and deploy to the user", () => {
-    const { prompt, displayPrompt } = deployPreparationPrompt(
-      { target, stages: ["plan", "complete"] },
-      "/opt/node/bin/node"
-    );
-    expect(prompt).toBe(
+  function prompt(
+    preparation: Parameters<typeof deployPreparationPrompt>[0],
+    nodeCommand: string | null = "/opt/node/bin/node"
+  ) {
+    const result = deployPreparationPrompt(preparation, nodeCommand);
+    if (!result.ok) throw new Error(result.error);
+    return result;
+  }
+
+  it("runs the missing stages, asks once, commits only the model, pushes, and deploys", () => {
+    const { prompt: text, displayPrompt } = prompt({
+      target,
+      stages: ["plan", "complete"],
+      paths: [".radius"]
+    });
+    expect(text).toBe(
       [
-        "The user clicked Deploy in the Radius canvas for branch `feature` of acme/widgets and environment `dev`. The application model needs radius-app-plan, then radius-app-complete before it can deploy, and nothing was deployed. Do these steps once:",
+        "The user clicked Deploy in the Radius canvas for branch `feature` of acme/widgets and environment `dev`. The application model needs radius-app-plan, then radius-app-complete before it can deploy. Nothing was deployed yet. Do these steps once:",
         "",
         "1. In this session's workspace, run `git branch --show-current`. If it does not print `feature`, tell the user that the workspace is on another branch, and stop.",
-        '2. Run these skills on `.radius/app.bicep` in order, each with `--provider azure`: radius-app-plan, then radius-app-complete. Before each one, read `.radius/app.origin.json`, and skip the skill when the record already has its `stage`, or `"complete"`, with `"provider": "azure"`. Run each skill script with "/opt/node/bin/node" in place of `node`; quote it, and in PowerShell start the command with `&`. Never install Node.js. If a stage fails or stops, tell the user which stage stopped and why, and stop.',
-        "3. Tell the user that the prepared model is in `.radius/` in the workspace and that nothing was deployed. Ask them to commit and push `.radius/`, and then click Deploy again. Do not commit, push, or call radius_deploy."
+        '2. Run these skills on `.radius/app.bicep` in order, each with `--provider azure`: radius-app-plan, then radius-app-complete. Before each one, read `.radius/app.origin.json`, and skip the skill when the record already has its `stage`, or `"complete"`, with `"provider": "azure"`. Run each skill script with "/opt/node/bin/node" in place of `node`; quote it, and in PowerShell start the command with `&`. Never install Node.js. If a stage fails or stops, tell the user which stage stopped and why, and that nothing was deployed, and stop.',
+        "3. The deploy runs on GitHub Actions from branch `feature` as it is on GitHub. Ask the user once whether you may commit `.radius` and push `feature` to GitHub, and then deploy to environment `dev`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.",
+        "4. Run `git status --porcelain -uall -- .radius`. If it prints anything, run these commands in order:",
+        "",
+        "```console",
+        "git add -- .radius",
+        'git commit -m "Add Radius application model" -- .radius',
+        "```",
+        "",
+        "Stage and commit only these paths. Then run `git push -u origin feature`. Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
+        '5. Call the radius_deploy tool with repo "acme/widgets", branch "feature", environment "dev", and provider "azure". Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.'
       ].join("\n")
     );
     expect(displayPrompt).toBe(
-      "Preparing the Radius model on branch `feature` for environment `dev`."
+      "Preparing the Radius model on branch `feature` and deploying it to environment `dev`."
     );
+  });
+
+  it("skips the stages for a ready model that GitHub does not have yet", () => {
+    const { prompt: text, displayPrompt } = prompt(
+      { target, stages: [], paths: [".radius"] },
+      null
+    );
+    expect(text).toContain(
+      "The deploy runs from GitHub, and branch `feature` on GitHub does not have the application model in this workspace yet. Nothing was deployed yet."
+    );
+    expect(text).not.toContain("radius-app-");
+    expect(text).not.toContain("Node.js");
+    expect(text).toContain("2. The deploy runs on GitHub Actions");
+    expect(displayPrompt).toBe(
+      "Publishing branch `feature` and deploying it to environment `dev`."
+    );
+  });
+
+  it("only pushes when there is nothing to commit", () => {
+    const { prompt: text } = prompt({ target, stages: [], paths: [] });
+    expect(text).toContain(
+      "Ask the user once whether you may push `feature` to GitHub,"
+    );
+    expect(text).toContain(
+      "3. Run `git push -u origin feature`. Run them from this session's workspace."
+    );
+    expect(text).not.toContain("git add");
+    expect(text).not.toContain("git status");
+  });
+
+  it("commits each generated path it is given and drops unknown ones", () => {
+    const { prompt: text } = prompt({
+      target,
+      stages: [],
+      paths: ["app.origin.json", ".radius", "src/secret.ts"]
+    });
+    expect(text).toContain("commit `.radius`, `app.origin.json` and push");
+    expect(text).toContain(
+      "git status --porcelain -uall -- .radius app.origin.json"
+    );
+    expect(text).not.toContain("src/secret.ts");
   });
 
   it("tells the agent to stop rather than install Node.js when none was found", () => {
     expect(
-      deployPreparationPrompt(
-        { target: { ...target, provider: "aws" }, stages: ["complete"] },
+      prompt(
+        {
+          target: { ...target, provider: "aws" },
+          stages: ["complete"],
+          paths: [".radius"]
+        },
         null
       ).prompt
     ).toContain(
       "Radius could not find a Node.js runtime for the skill scripts. Stop and ask the user how to run Node.js; never install it."
     );
+  });
+
+  it.each([
+    ["a branch Radius would not push", { branch: "-delete" }],
+    ["a branch with a space", { branch: "feature branch" }]
+  ])("refuses %s", (_label, change) => {
+    const result = deployPreparationPrompt(
+      { target: { ...target, ...change }, stages: [], paths: [".radius"] },
+      null
+    );
+    expect(result).toEqual({
+      ok: false,
+      error:
+        "Radius could not read a branch name it can safely push, so it will not run git push for you."
+    });
+  });
+
+  it("refuses paths that are all unknown rather than pushing without them", () => {
+    expect(
+      deployPreparationPrompt(
+        { target, stages: [], paths: ["src/app.ts"] },
+        null
+      )
+    ).toEqual({
+      ok: false,
+      error:
+        "Radius did not recognize any generated model path it can safely commit."
+    });
+  });
+
+  it.each(["dev`; rm", 'dev"', "dev\\x", "dev\nprod", "", "e".repeat(256)])(
+    "refuses environment %j that could break out of the prompt",
+    (environment) => {
+      const result = deployPreparationPrompt(
+        { target: { ...target, environment }, stages: [], paths: [] },
+        null
+      );
+      expect(result.ok).toBe(false);
+    }
+  );
+
+  it("accepts the longest environment name and one with spaces", () => {
+    for (const environment of ["e".repeat(255), "staging west"])
+      expect(
+        deployPreparationPrompt(
+          { target: { ...target, environment }, stages: [], paths: [] },
+          null
+        ).ok
+      ).toBe(true);
   });
 });

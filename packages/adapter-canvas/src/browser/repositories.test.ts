@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import {
   APPLICATIONS_PATH,
   BRANCHES_PATH,
@@ -48,6 +48,7 @@ import {
   populateRepositories,
   setupRepoBranch
 } from "./repositories.js";
+import type { DeployReport } from "./repositories.js";
 import {
   createFakeBrowser,
   createDeferred,
@@ -1772,6 +1773,10 @@ describe("plan scheduler", () => {
 });
 
 describe("planned deployment dispatch", () => {
+  const report = vi.fn<DeployReport>();
+  beforeEach(() => {
+    report.mockReset();
+  });
   function deployPage() {
     const browser = createFakeBrowser();
     const button = createFakeInput("plan-btn");
@@ -1796,7 +1801,8 @@ describe("planned deployment dispatch", () => {
       button,
       "octo/app",
       { dev: "aws" },
-      "azure"
+      "azure",
+      report
     );
 
     expect(JSON.parse(String(browser.net.calls[0].init?.body))).toEqual({
@@ -1814,7 +1820,14 @@ describe("planned deployment dispatch", () => {
     const { browser, button } = deployPage();
     browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "aws");
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "aws",
+      report
+    );
 
     expect(JSON.parse(String(browser.net.calls[0].init?.body)).provider).toBe(
       "aws"
@@ -1825,7 +1838,7 @@ describe("planned deployment dispatch", () => {
     const { browser, button } = deployPage();
     browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "");
+    await deployPlannedApp(browser.context, button, "octo/app", {}, "", report);
 
     expect(JSON.parse(String(browser.net.calls[0].init?.body)).provider).toBe(
       "azure"
@@ -1839,7 +1852,14 @@ describe("planned deployment dispatch", () => {
     const { browser, button, created } = deployPage();
     created[id].value = "";
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "azure");
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
 
     expect(browser.net.calls).toHaveLength(0);
     expect(browser.nav.assigned).toHaveLength(0);
@@ -1847,7 +1867,7 @@ describe("planned deployment dispatch", () => {
 
   it("refuses to dispatch without a repository", async () => {
     const { browser, button } = deployPage();
-    await deployPlannedApp(browser.context, button, "", {}, "azure");
+    await deployPlannedApp(browser.context, button, "", {}, "azure", report);
     expect(browser.net.calls).toHaveLength(0);
   });
 
@@ -1855,8 +1875,22 @@ describe("planned deployment dispatch", () => {
     const { browser, button } = deployPage();
     button.disabled = true;
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "azure");
-    await deployPlannedApp(browser.context, null, "octo/app", {}, "azure");
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
+    await deployPlannedApp(
+      browser.context,
+      null,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
 
     expect(browser.net.calls).toHaveLength(0);
   });
@@ -1867,13 +1901,84 @@ describe("planned deployment dispatch", () => {
       jsonResponse({ error: "environment is busy" }, false, 409)
     );
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "azure");
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
 
     expect(button.disabled).toBe(false);
     expect(button.textContent).toBe("Deploy Application");
     expect(button.getAttribute("title")).toBe("environment is busy");
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      "environment is busy",
+      "error"
+    );
     expect(browser.nav.assigned).toHaveLength(0);
   });
+
+  it("shows an expected next step as information, where the user can see it", async () => {
+    const { browser, button } = deployPage();
+    browser.net.handle(DEPLOY_PATH, () =>
+      jsonResponse(
+        {
+          error: "Open a Copilot session on branch feature.",
+          severity: "info"
+        },
+        false,
+        409
+      )
+    );
+
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
+
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      "Open a Copilot session on branch feature.",
+      "info"
+    );
+    expect(button.disabled).toBe(false);
+  });
+
+  it.each([
+    [{ since: 4 }, "4"],
+    [{}, "0"]
+  ])(
+    "opens the Deploying page to wait for the deploy Copilot took over: %o",
+    async (copilot, since) => {
+      const { browser, button } = deployPage();
+      browser.net.handle(DEPLOY_PATH, () =>
+        jsonResponse(
+          { error: "Copilot is publishing it.", severity: "info", copilot },
+          false,
+          409
+        )
+      );
+
+      await deployPlannedApp(
+        browser.context,
+        button,
+        "octo/app",
+        {},
+        "azure",
+        report
+      );
+
+      expect(browser.nav.assigned).toEqual([
+        `/?page=deploying&application=store&environment=dev&copilot=${since}`
+      ]);
+      expect(report).not.toHaveBeenCalled();
+    }
+  );
 
   it("restores the button with a generic reason when the response is unreadable", async () => {
     const { browser, button } = deployPage();
@@ -1884,10 +1989,21 @@ describe("planned deployment dispatch", () => {
       json: () => Promise.reject(new Error("not json"))
     }));
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "azure");
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
 
     expect(button.getAttribute("title")).toBe(
       "Could not start the deployment."
+    );
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      "Could not start the deployment.",
+      "error"
     );
   });
 
@@ -1895,11 +2011,22 @@ describe("planned deployment dispatch", () => {
     const { browser, button } = deployPage();
     browser.net.handle(DEPLOY_PATH, () => Promise.reject(new Error("offline")));
 
-    await deployPlannedApp(browser.context, button, "octo/app", {}, "azure");
+    await deployPlannedApp(
+      browser.context,
+      button,
+      "octo/app",
+      {},
+      "azure",
+      report
+    );
 
     expect(button.disabled).toBe(false);
     expect(button.getAttribute("title")).toBe(
       "Could not start the deployment."
+    );
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      "Could not start the deployment.",
+      "error"
     );
   });
 
@@ -1916,6 +2043,7 @@ describe("planned deployment dispatch", () => {
         "octo/app",
         {},
         "azure",
+        report,
         () => current
       );
 
@@ -1930,6 +2058,7 @@ describe("planned deployment dispatch", () => {
       expect(browser.nav.assigned).toHaveLength(0);
       expect(button.disabled).toBe(true);
       expect(button.textContent).toBe("Starting deployment…");
+      expect(report).not.toHaveBeenCalled();
     }
   );
 });
@@ -2436,7 +2565,8 @@ describe("deployed pane state", () => {
       "octo/app",
       " feature ",
       {},
-      "azure"
+      "azure",
+      vi.fn()
     );
 
     expect(JSON.parse(String(browser.net.calls[0].init?.body)).branch).toBe(
@@ -2448,7 +2578,15 @@ describe("deployed pane state", () => {
   it("refuses a deployed deploy with no branch", async () => {
     const { browser, button } = deployedPage();
 
-    await deployDeployedApp(browser.context, button, "octo/app", "  ", {}, "");
+    await deployDeployedApp(
+      browser.context,
+      button,
+      "octo/app",
+      "  ",
+      {},
+      "",
+      vi.fn()
+    );
 
     expect(browser.net.calls).toHaveLength(0);
   });
@@ -2463,7 +2601,8 @@ describe("deployed pane state", () => {
       "octo/app",
       "main",
       {},
-      ""
+      "",
+      vi.fn()
     );
 
     expect(browser.net.calls).toHaveLength(0);
