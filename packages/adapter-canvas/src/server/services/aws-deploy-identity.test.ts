@@ -3431,6 +3431,25 @@ describe("rollbackAwsSetupChanges", () => {
     expect(writes(aws)).not.toContain("eks delete-access-entry");
   });
 
+  it("removes an access entry when the other environment on the cluster uses another role", async () => {
+    const aws = fakeAws(fullRollback);
+    const result = await rollback(aws, all, async () => ({
+      ok: true,
+      environments: [
+        {
+          name: "prod",
+          accountId: ACCOUNT,
+          region: "us-west-2",
+          cluster: "shop",
+          roleArn: `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`,
+          trustSubjects: [OTHER]
+        }
+      ]
+    }));
+    expect(outcomes(result).entry).toBe("deleted");
+    expect(writes(aws)).toContain("eks delete-access-entry");
+  });
+
   it("reports an access entry already gone", async () => {
     const aws = fakeAws({
       ...fullRollback,
