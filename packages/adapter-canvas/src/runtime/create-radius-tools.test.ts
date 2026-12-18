@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   UNIDENTIFIED_APPLICATION_MESSAGE,
@@ -1200,13 +1201,17 @@ describe("RU-09: radius_publish_custom_type_extension", () => {
     expect(
       deps.publishTargets.resolveExistingRadiusArtifact
     ).toHaveBeenCalledWith(
-      "/workspace",
+      resolve("/workspace"),
       undefined,
       ".radius/custom-types.yaml"
     );
     expect(
       deps.publishTargets.resolveRadiusArtifactTarget
-    ).toHaveBeenCalledWith("/workspace", undefined, ".radius/custom-types.tgz");
+    ).toHaveBeenCalledWith(
+      resolve("/workspace"),
+      undefined,
+      ".radius/custom-types.tgz"
+    );
     expect(deps.rad.runRadBicepPublishExtension).toHaveBeenCalledOnce();
     expect(result).toContain("Published custom-type extension to");
   });
@@ -1241,14 +1246,14 @@ describe("RU-09: radius_publish_custom_type_extension", () => {
     expect(
       deps.publishTargets.resolveExistingRadiusArtifact
     ).toHaveBeenCalledWith(
-      "/workspace",
+      resolve("/workspace"),
       undefined,
       ".radius/.staging-run-42/custom-types.yaml"
     );
     expect(
       deps.publishTargets.resolveRadiusArtifactTarget
     ).toHaveBeenCalledWith(
-      "/workspace",
+      resolve("/workspace"),
       undefined,
       ".radius/.staging-run-42/custom-types.tgz"
     );

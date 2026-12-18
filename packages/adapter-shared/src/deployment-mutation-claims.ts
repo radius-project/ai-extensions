@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, mkdirSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export interface DeploymentMutationTarget {
@@ -498,11 +498,19 @@ export function createDeploymentMutationClaims(
 
   function openReadOnly(key: string) {
     const file = filename(key);
-    try {
-      statSync(file);
-    } catch (error) {
-      if (object(error) && error.code === "ENOENT") return null;
-      throw error;
+    if (!lstatSync(file, { throwIfNoEntry: false })) {
+      // Windows can report ENOENT rather than ENOTDIR below a regular file.
+      // Only a missing journal under a usable directory means no claim.
+      let parent = resolve(directory);
+      while (!lstatSync(parent, { throwIfNoEntry: false })) {
+        const next = dirname(parent);
+        if (next === parent)
+          throw new Error(`Storage is unavailable: ${parent}`);
+        parent = next;
+      }
+      if (!statSync(parent).isDirectory())
+        throw new Error(`Not a storage directory: ${parent}`);
+      return null;
     }
     return new DatabaseSync(file, { readOnly: true, timeout: 100 });
   }
@@ -785,15 +793,8 @@ export function createDeploymentMutationClaims(
       try {
         if (!isId(input.accountId)) return { kind: "unavailable" };
         const key = targetKey(input);
-        const file = filename(key);
-        try {
-          statSync(file);
-        } catch (error) {
-          if (object(error) && error.code === "ENOENT")
-            return { kind: "not-found" };
-          throw error;
-        }
-        const db = new DatabaseSync(file, { readOnly: true, timeout: 100 });
+        const db = openReadOnly(key);
+        if (!db) return { kind: "not-found" };
         try {
           db.exec("BEGIN");
           const completionTable = db

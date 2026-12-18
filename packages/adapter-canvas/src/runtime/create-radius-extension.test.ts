@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serializeAppOrigin } from "@radius-project/core";
 import { createDeferred } from "../../test/support/browser/fakes.js";
@@ -544,7 +545,7 @@ describe("RU-19: host-channel callback wiring (context/permission/session)", () 
       repoPath: "/workspace",
       managedAuthoring: {
         requestToken: attemptToken,
-        stagingDir: "/workspace/.radius/.staging-managed-test"
+        stagingDir: resolve("/workspace", ".radius", ".staging-managed-test")
       }
     });
     // The agent half must carry the full instructions...
