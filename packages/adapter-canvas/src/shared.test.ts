@@ -260,9 +260,12 @@ describe("credential file writes", () => {
     expect(() =>
       store.saveCredentialProfile(REPO, { name: "KEPT", region: "new" })
     ).toThrow(WRITE_FAILURE);
-    expect(store.listCredentialProfiles(REPO)).toEqual([
-      { name: "kept", region: "old" }
-    ]);
+    expect(() =>
+      store.saveCredentialProfile("octo/new", { name: "first" })
+    ).toThrow(WRITE_FAILURE);
+    expect(store.sharedCredentials.profiles).toEqual({
+      [REPO]: [{ name: "kept", region: "old" }]
+    });
   });
 
   it("throws and keeps the profile when a delete cannot be written", async () => {
@@ -273,6 +276,34 @@ describe("credential file writes", () => {
       WRITE_FAILURE
     );
     expect(store.listCredentialProfiles(REPO)).toEqual([{ name: "kept" }]);
+
+    // The next successful write must not store the failed delete.
+    rmSync(file, { recursive: true });
+    store.saveCredentialProfile(REPO, { name: "added" });
+    expect(readFile()).toEqual({
+      profiles: {
+        [REPO]: [{ name: "kept" }, expect.objectContaining({ name: "added" })]
+      }
+    });
+  });
+
+  it("does not write when a delete has nothing to remove", async () => {
+    const store = await loadStore({ profiles: { [REPO]: [{ name: "kept" }] } });
+    blockWrites();
+
+    expect(store.deleteCredentialProfile(REPO, "missing")).toBe(false);
+    expect(store.listCredentialProfiles(REPO)).toEqual([{ name: "kept" }]);
+  });
+
+  it("writes the credentials in memory and throws when it cannot", async () => {
+    const store = await loadStore({});
+    store.sharedCredentials.azure = { tenantId: "t1" };
+
+    store.saveCredentials();
+    expect(readFile()).toEqual({ azure: { tenantId: "t1" } });
+
+    blockWrites();
+    expect(() => store.saveCredentials()).toThrow(WRITE_FAILURE);
   });
 });
 describe("graph build record", () => {

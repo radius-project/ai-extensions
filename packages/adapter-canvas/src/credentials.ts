@@ -93,11 +93,7 @@ try {
   if (isRecord(stored)) sharedCredentials = stored;
 } catch {}
 
-// Throws when the file cannot be written, so that no caller reports a change
-// that is not on disk.
-export function saveCredentials(
-  credentials: SharedCredentials = sharedCredentials
-): void {
+function writeCredentialsFile(credentials: SharedCredentials): void {
   try {
     writeFileSync(CREDS_FILE, JSON.stringify(credentials, null, 2));
   } catch (error) {
@@ -106,6 +102,12 @@ export function saveCredentials(
       { cause: error }
     );
   }
+}
+
+// Throws when the file cannot be written, so that no caller reports a change
+// that is not on disk.
+export function saveCredentials(): void {
+  writeCredentialsFile(sharedCredentials);
 }
 
 // ── Credential profiles ──────────────────────────────────────────────────────
@@ -134,7 +136,7 @@ export function listCredentialProfiles(repo: string): CredentialProfile[] {
 // does not have.
 function storeProfiles(repo: string, profiles: unknown[]): void {
   const root = profilesRoot();
-  saveCredentials({
+  writeCredentialsFile({
     ...sharedCredentials,
     profiles: { ...root, [repo]: profiles }
   });
@@ -190,6 +192,9 @@ export function deleteCredentialProfile(repo: string, name: unknown): boolean {
     if (matches) deleted = true;
     return !matches;
   });
+  // No match and no malformed entry to drop: nothing changes, so there is
+  // nothing to write.
+  if (next.length === list.length) return false;
   storeProfiles(repo, next);
   return deleted;
 }
