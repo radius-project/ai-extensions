@@ -508,11 +508,26 @@ export function initializeDeployingPage(
   // deploy, so a late answer can tell whether its dialog is still the one on
   // screen.
   let dialogTurn = 0;
+  // Which deploy owns the dialog, the Deploy button and the banner. Each
+  // Deploy click, Copilot hand-off and redirected deploy takes it. A deploy
+  // that lost it keeps following its own run and row but leaves those shared
+  // controls alone, so it cannot hide or replace a newer deploy's dialog.
+  let dialogOwner = 0;
+  // Shows a pending row and returns a release that removes only that row's
+  // own override, so an older deploy cannot clear a newer one's row.
+  const holdPending = (app: string, environment: string): (() => void) => {
+    const key = opKey(app, environment);
+    const held: DeploymentOverride = { app, environment, status: "pending" };
+    overrides.set(key, held);
+    return () => {
+      if (overrides.get(key) === held) overrides.delete(key);
+    };
+  };
   // The dialog's wait for a deploy that Copilot starts in the chat. Deploy is
   // blocked until that deploy starts; after that its pending row blocks it.
   let copilotWait: {
     poll: ScopeTimer;
-    key: string;
+    release: (() => void) | null;
     preparing: boolean;
     hide: ScopeTimer | null;
   } | null = null;
@@ -1653,7 +1668,7 @@ export function initializeDeployingPage(
     if (copilotWait) {
       entry.cancel(copilotWait.poll);
       if (copilotWait.hide) entry.cancel(copilotWait.hide);
-      overrides.delete(copilotWait.key);
+      copilotWait.release?.();
     }
     copilotWait = null;
     refreshDeployBtn();
@@ -1668,6 +1683,7 @@ export function initializeDeployingPage(
   }): void => {
     // One wait at a time: a newer hand-off replaces the one still followed.
     stopCopilotWait();
+    dialogOwner++;
     resetDeployModal();
     if (progressTitle) {
       progressTitle.innerHTML = `Copilot is getting <strong>${escapeBrowserHtml(wait.app)}</strong> ready to deploy to <strong>${escapeBrowserHtml(wait.environment)}</strong>`;
@@ -1681,7 +1697,6 @@ export function initializeDeployingPage(
         "Follow along in the chat. This dialog shows the deploy when Copilot starts it. Closing it does not stop Copilot.";
     }
     if (progressModal) progressModal.style.display = "flex";
-    const key = opKey(wait.app, wait.environment);
     const path = `${COPILOT_DEPLOY_PATH}?repo=${encodeURIComponent(options.repo)}&environment=${encodeURIComponent(wait.environment)}&branch=${encodeURIComponent(wait.branch)}`;
     let started = false;
     let startNotified = false;
@@ -1711,11 +1726,7 @@ export function initializeDeployingPage(
           if (!started) {
             started = true;
             current.preparing = false;
-            overrides.set(key, {
-              app: wait.app,
-              environment: wait.environment,
-              status: "pending"
-            });
+            current.release = holdPending(wait.app, wait.environment);
             void loadDeployments(true);
             if (progressTitle) {
               progressTitle.innerHTML = `Deploying <strong>${escapeBrowserHtml(wait.app)}</strong> to environment <strong>${escapeBrowserHtml(wait.environment)}</strong>`;
@@ -1781,7 +1792,7 @@ export function initializeDeployingPage(
         })
         .catch(() => {});
     });
-    copilotWait = { poll, key, preparing: true, hide: null };
+    copilotWait = { poll, release: null, preparing: true, hide: null };
     refreshDeployBtn();
   };
 
@@ -1903,8 +1914,8 @@ export function initializeDeployingPage(
     const environment = queryValue(context.nav.search, "environment");
     if (app === "" || environment === "" || !options.repo) return false;
 
-    const key = opKey(app, environment);
-    overrides.set(key, { app, environment, status: "pending" });
+    const owner = ++dialogOwner;
+    const releasePending = holdPending(app, environment);
     deployedEnvs.set(environment, "pending");
     refreshDeployBtn();
     void loadDeployments(true);
@@ -1918,7 +1929,7 @@ export function initializeDeployingPage(
       unconfirmedTicks++;
       if (unconfirmedTicks > RESUME_POLL_LIMIT) {
         entry.cancel(poll);
-        overrides.delete(key);
+        releasePending();
         void loadDeployments(true);
         return;
       }
@@ -1945,8 +1956,12 @@ export function initializeDeployingPage(
             return;
           }
           entry.cancel(poll);
-          overrides.delete(key);
-          if (status.status === "failed" && sameAttempt) {
+          releasePending();
+          if (
+            status.status === "failed" &&
+            sameAttempt &&
+            owner === dialogOwner
+          ) {
             showDeployFailed({
               app,
               environment,
@@ -2009,13 +2024,14 @@ export function initializeDeployingPage(
     if (!options.repo || !environment || !app) return;
     const provider = providerFor(providers, environment);
     const turn = ++dialogTurn;
+    const owner = ++dialogOwner;
+    const owns = (): boolean => owner === dialogOwner;
     // The dialog follows one deploy: a new one stops following Copilot's.
     stopCopilotWait();
     resetDeployModal();
     // Optimistically show this row as "Pending" for the duration of the run;
     // a real GitHub deployment record doesn't exist until the job starts.
-    const key = opKey(app, environment);
-    overrides.set(key, { app, environment, status: "pending" });
+    const releasePending = holdPending(app, environment);
     void loadDeployments(true);
     deployBtn.disabled = true;
     deployBtn.textContent = "Deploying…";
@@ -2032,6 +2048,7 @@ export function initializeDeployingPage(
     const scheduleAutoHide = (): void => {
       if (autoHide) return;
       autoHide = entry.after(DEPLOY_AUTO_HIDE_MS, () => {
+        if (!owns()) return;
         if (progressModal) progressModal.style.display = "none";
         deployBtn.disabled = false;
         refreshDeployBtn();
@@ -2068,14 +2085,16 @@ export function initializeDeployingPage(
       if (unconfirmedTicks > DEPLOY_WORKFLOW_POLL_LIMIT) {
         entry.cancel(wfPoll);
         cancelAutoHide();
-        overrides.delete(key);
-        if (progressModal) progressModal.style.display = "none";
-        deployBtn.disabled = false;
-        refreshDeployBtn();
-        showInline(
-          "error",
-          "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
-        );
+        releasePending();
+        if (owns()) {
+          if (progressModal) progressModal.style.display = "none";
+          deployBtn.disabled = false;
+          refreshDeployBtn();
+          showInline(
+            "error",
+            "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
+          );
+        }
         void loadDeployments(true);
         return;
       }
@@ -2094,10 +2113,12 @@ export function initializeDeployingPage(
           if (!sameAttempt) {
             entry.cancel(wfPoll);
             cancelAutoHide();
-            overrides.delete(key);
-            if (progressModal) progressModal.style.display = "none";
-            deployBtn.disabled = false;
-            refreshDeployBtn();
+            releasePending();
+            if (owns()) {
+              if (progressModal) progressModal.style.display = "none";
+              deployBtn.disabled = false;
+              refreshDeployBtn();
+            }
             void loadDeployments(true);
             return;
           }
@@ -2110,11 +2131,12 @@ export function initializeDeployingPage(
             !startNotified
           ) {
             startNotified = true;
-            showInline(
-              "success",
-              `Deployment of application <strong>${escapeBrowserHtml(app)}</strong> to environment <strong>${escapeBrowserHtml(environment)}</strong> has started.`,
-              true
-            );
+            if (owns())
+              showInline(
+                "success",
+                `Deployment of application <strong>${escapeBrowserHtml(app)}</strong> to environment <strong>${escapeBrowserHtml(environment)}</strong> has started.`,
+                true
+              );
             scheduleAutoHide();
           }
           if (status.status === "failed") {
@@ -2127,6 +2149,24 @@ export function initializeDeployingPage(
               failedPolls < DEPLOY_FAILED_HANDOFF_POLL_LIMIT
             ) {
               failedPolls++;
+              if (owns())
+                showDeployFailed({
+                  app,
+                  environment,
+                  generation: status.generation,
+                  errorText: status.error,
+                  runUrl: status.deployRunUrl,
+                  errorKind: status.errorKind,
+                  errorBranch: status.errorBranch,
+                  errorPaths: status.errorPaths,
+                  repairing: false,
+                  handoff: status.handoff
+                });
+              return;
+            }
+            entry.cancel(wfPoll);
+            releasePending();
+            if (owns())
               showDeployFailed({
                 app,
                 environment,
@@ -2136,31 +2176,15 @@ export function initializeDeployingPage(
                 errorKind: status.errorKind,
                 errorBranch: status.errorBranch,
                 errorPaths: status.errorPaths,
-                repairing: false,
+                repairing: status.repairing,
                 handoff: status.handoff
               });
-              return;
-            }
-            entry.cancel(wfPoll);
-            overrides.delete(key);
-            showDeployFailed({
-              app,
-              environment,
-              generation: status.generation,
-              errorText: status.error,
-              runUrl: status.deployRunUrl,
-              errorKind: status.errorKind,
-              errorBranch: status.errorBranch,
-              errorPaths: status.errorPaths,
-              repairing: status.repairing,
-              handoff: status.handoff
-            });
             void loadDeployments(true);
             return;
           }
           if (status.status === "success" || status.status === "complete") {
             entry.cancel(wfPoll);
-            overrides.delete(key);
+            releasePending();
             scheduleAutoHide();
             void loadDeployments(true);
             return;
@@ -2207,7 +2231,7 @@ export function initializeDeployingPage(
         }
         entry.cancel(wfPoll);
         cancelAutoHide();
-        overrides.delete(key);
+        releasePending();
         const copilot = readRecord(result.payload, "copilot");
         // A dialog the user closed while the request was out stays closed.
         if (copilot && turn === dialogTurn) {
@@ -2221,28 +2245,34 @@ export function initializeDeployingPage(
           void loadDeployments(true);
           return;
         }
-        if (progressModal) progressModal.style.display = "none";
-        deployBtn.disabled = false;
-        refreshDeployBtn();
-        showInline(
-          readString(result.payload, "severity") === "info" ? "info" : "error",
-          readString(result.payload, "error") ||
-            "Could not start the deployment."
-        );
+        if (owns()) {
+          if (progressModal) progressModal.style.display = "none";
+          deployBtn.disabled = false;
+          refreshDeployBtn();
+          showInline(
+            readString(result.payload, "severity") === "info" ? "info" : (
+              "error"
+            ),
+            readString(result.payload, "error") ||
+              "Could not start the deployment."
+          );
+        }
         void loadDeployments(true);
       })
       .catch(() => {
         if (!entry.active) return;
         entry.cancel(wfPoll);
         cancelAutoHide();
-        overrides.delete(key);
-        if (progressModal) progressModal.style.display = "none";
-        deployBtn.disabled = false;
-        refreshDeployBtn();
-        showInline(
-          "error",
-          "Could not start the deployment. Please try again."
-        );
+        releasePending();
+        if (owns()) {
+          if (progressModal) progressModal.style.display = "none";
+          deployBtn.disabled = false;
+          refreshDeployBtn();
+          showInline(
+            "error",
+            "Could not start the deployment. Please try again."
+          );
+        }
         void loadDeployments(true);
       });
   });

@@ -2866,6 +2866,258 @@ describe("deploy flow", () => {
     );
   });
 
+  describe("only the newest deploy owns the dialog", () => {
+    const TWO_ENVIRONMENTS = {
+      environments: [
+        { name: "dev", provider: "azure", status: "success" },
+        { name: "prod", provider: "azure", status: "success" }
+      ]
+    };
+    const HANDED =
+      "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is making it ready to deploy and publishing it in the chat.";
+    const PROD_STATUS = `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=prod&branch=feature`;
+
+    async function twoDeploys() {
+      const page = fixture({ envPayload: TWO_ENVIRONMENTS });
+      init(page);
+      await flushPromises();
+      page.browser.net.handle(PROD_STATUS, () =>
+        jsonResponse({ generation: 0 })
+      );
+      return page;
+    }
+
+    it("keeps a newer Copilot wait on screen when a closed deploy's run starts", async () => {
+      const page = await twoDeploys();
+      const answers = [
+        () => jsonResponse({ ok: true }),
+        () =>
+          jsonResponse(
+            { error: HANDED, severity: "info", copilot: { since: 0 } },
+            false,
+            409
+          )
+      ];
+      page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+      let devStatus: Record<string, unknown> = {
+        status: "in_progress",
+        attempt: { targetRepo: "octo/app", environment: "dev" },
+        handoff: { pending: false, state: "idle" }
+      };
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse(devStatus)
+      );
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      page.envSelect.value = "prod";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+
+      devStatus = { ...devStatus, deployRunUrl: "https://x/runs/1" };
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+      expect(inlineMessage(page.inlineStatus)).not.toContain("has started");
+    });
+
+    it("keeps a newer deploy's dialog and row when a closed deploy's answer lands late", async () => {
+      const page = await twoDeploys();
+      const first = createDeferred<HttpResponse>();
+      const answers = [
+        () => first.promise,
+        () => new Promise<HttpResponse>(() => {})
+      ];
+      page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain("Pending");
+
+      first.resolve(jsonResponse({ error: "environment is busy" }, false, 409));
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.deployBtn.disabled).toBe(true);
+      expect(inlineMessage(page.inlineStatus)).toBe("");
+      expect(page.tableBody.innerHTML).toContain("Pending");
+    });
+
+    it("does not open an older deploy's failure over a newer Copilot wait", async () => {
+      const page = await twoDeploys();
+      const answers = [
+        () => jsonResponse({ ok: true }),
+        () =>
+          jsonResponse(
+            { error: HANDED, severity: "info", copilot: { since: 0 } },
+            false,
+            409
+          )
+      ];
+      page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          error: "dev failed",
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      page.envSelect.value = "prod";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+      expect(page.progressSubtitle.innerHTML).not.toContain("dev failed");
+    });
+
+    it.each([
+      [
+        "stops being confirmed",
+        () => new Promise<HttpResponse>(() => {}),
+        {},
+        DEPLOY_WORKFLOW_POLL_LIMIT + 1
+      ],
+      [
+        "is replaced by another attempt",
+        () => jsonResponse({ ok: true }),
+        { attempt: { targetRepo: "other/repo", environment: "x" } },
+        1
+      ],
+      [
+        "fails while its repair hand-off is pending",
+        () => jsonResponse({ ok: true }),
+        {
+          status: "failed",
+          error: "dev failed",
+          handoff: { pending: true, state: "pending" }
+        },
+        1
+      ],
+      [
+        "cannot reach the server",
+        () => Promise.reject(new Error("offline")),
+        {},
+        0
+      ]
+    ] as const)(
+      "leaves a newer Copilot wait alone when the closed deploy %s",
+      async (_label, firstAnswer, status, ticks) => {
+        const page = await twoDeploys();
+        const first = createDeferred<void>();
+        const answers = [
+          () => first.promise.then(firstAnswer),
+          () =>
+            jsonResponse(
+              { error: HANDED, severity: "info", copilot: { since: 0 } },
+              false,
+              409
+            )
+        ];
+        page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+        page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+          jsonResponse({
+            status: "in_progress",
+            attempt: { targetRepo: "octo/app", environment: "dev" },
+            handoff: { pending: false, state: "idle" },
+            ...status
+          })
+        );
+
+        page.envSelect.value = "dev";
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        page.backBtn.dispatch("click");
+        page.envSelect.value = "prod";
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        first.resolve();
+        await flushPromises();
+        for (let count = 0; count < ticks; count++) {
+          page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+          await flushPromises();
+        }
+
+        expect(page.progressModal.style.display).toBe("flex");
+        expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+        expect(page.progressSubtitle.innerHTML).not.toContain("dev failed");
+        expect(inlineMessage(page.inlineStatus)).toBe("");
+        expect(page.deployBtn.disabled).toBe(true);
+      }
+    );
+
+    it("does not let a redirected deploy's failure take over a newer deploy's dialog", async () => {
+      const page = fixture({
+        search: "&application=app&environment=dev"
+      });
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          error: "redirected failed",
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      page.browser.net.handle(DEPLOY_PATH, () => new Promise(() => {}));
+      init(page);
+      await flushPromises();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(RESUME_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+      expect(page.progressSubtitle.innerHTML).not.toContain(
+        "redirected failed"
+      );
+    });
+
+    it("still reopens a closed deploy's failure when no newer deploy took the dialog", async () => {
+      const page = await twoDeploys();
+      page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          error: "dev failed",
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.progressSubtitle.innerHTML).toContain("dev failed");
+    });
+  });
+
   describe("a deploy Copilot takes over in the chat", () => {
     const COPILOT_STATUS = `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`;
     const HANDED =
