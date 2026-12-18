@@ -70,6 +70,16 @@ function loopbackConnect(args) {
 
 globalThis.fetch = async (input, init) => {
   if (
+    checkingRecipePublication &&
+    String(input) ===
+      `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent("repository:fixture/app/recipe:pull")}`
+  ) {
+    // The publisher checks anonymous access; GHCR answers 401 for a private package.
+    return new Response('{"errors":[{"code":"UNAUTHORIZED"}]}', {
+      status: 401
+    });
+  }
+  if (
     checkingReadiness &&
     String(input).startsWith("https://ghcr.io/token?") &&
     !init?.method &&
