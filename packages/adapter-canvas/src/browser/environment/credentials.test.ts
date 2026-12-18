@@ -1020,6 +1020,31 @@ describe("row actions", () => {
     expect(page.browser.net.calls).toHaveLength(3);
   });
 
+  it("clears a profile delete error when the next delete starts and when the form opens", async () => {
+    const { page, rows } = await readyTable();
+    page.browser.net.handle(CREDENTIAL_DELETE_PATH, () =>
+      jsonResponse({ error: "profile in use" })
+    );
+    rows.remove.dispatch("click");
+    await flushPromises();
+    expectInlineError(page.elements.credDeleteError, "profile in use");
+    expect(page.elements.credDeleteError.scrollCount).toBe(1);
+
+    const pending = createDeferred<HttpResponse>();
+    page.browser.net.handle(CREDENTIAL_DELETE_PATH, () => pending.promise);
+    rows.remove.dispatch("click");
+    expectNoInlineError(page.elements.credDeleteError);
+    pending.resolve(jsonResponse({ error: "still in use" }));
+    await flushPromises();
+    expectInlineError(page.elements.credDeleteError, "still in use");
+
+    page.browser.net.handle(`${GITHUB_IDENTITY_PATH}?fresh=1`, () =>
+      jsonResponse({ actingLogin: "octocat", actingHasPackages: true })
+    );
+    page.elements.newCredBtn.dispatch("click");
+    expectNoInlineError(page.elements.credDeleteError);
+  });
+
   it("ignores a late delete response after teardown", async () => {
     const { page, rows } = await readyTable();
     const pending = createDeferred<HttpResponse>();
@@ -2144,6 +2169,39 @@ describe("saving a credential profile", () => {
       "Could not save the credential profile. Please try again."
     );
     expect(page.elements.saveCredBtn.disabled).toBe(false);
+  });
+
+  it("clears a save error when Save is clicked again and when the form reopens", async () => {
+    const page = renderPage();
+    await verifiedAzureForm(page);
+    page.browser.net.handle(CREDENTIAL_SAVE_PATH, () =>
+      jsonResponse({ error: "name already exists" })
+    );
+    page.elements.saveCredBtn.dispatch("click");
+    await flushPromises();
+    expectInlineError(
+      page.elements.credSaveError,
+      "Could not save profile: name already exists"
+    );
+
+    const pending = createDeferred<HttpResponse>();
+    page.browser.net.handle(CREDENTIAL_SAVE_PATH, () => pending.promise);
+    page.elements.saveCredBtn.dispatch("click");
+    expectNoInlineError(page.elements.credSaveError);
+    pending.resolve(jsonResponse({ error: "name already exists" }));
+    await flushPromises();
+    expectInlineError(
+      page.elements.credSaveError,
+      "Could not save profile: name already exists"
+    );
+
+    page.browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
+      jsonResponse({ profiles: [] })
+    );
+    page.elements.cancelCredBtn.dispatch("click");
+    await flushPromises();
+    page.elements.newCredBtn.dispatch("click");
+    expectNoInlineError(page.elements.credSaveError);
   });
 
   it("ignores a stale save response after the form is reopened", async () => {
