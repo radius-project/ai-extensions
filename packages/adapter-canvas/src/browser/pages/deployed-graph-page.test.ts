@@ -568,6 +568,25 @@ describe("initializeDeployedGraphPage", () => {
     );
   });
 
+  it("shows why Deploy started nothing in the inline status", async () => {
+    const { browser, action, appSelect, envSelect, inlineStatus } = fixture();
+    browser.net.handle("/api/deploy", () =>
+      jsonResponse({ error: "environment is busy" }, false, 409)
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    action.dataset.mode = "deploy";
+    action.disabled = false;
+    appSelect.value = "app";
+    envSelect.value = "dev";
+    action.dispatch("click");
+    await flushPromises();
+
+    expect(inlineStatus.style.display).toBe("block");
+    expect(inlineStatus.className).toBe("status error");
+    expect(inlineStatus.textContent).toBe("environment is busy");
+  });
+
   it("does not navigate when a deploy completes after page teardown", async () => {
     const { browser, action, appSelect, envSelect } = fixture();
     const deployment = createDeferred<HttpResponse>();

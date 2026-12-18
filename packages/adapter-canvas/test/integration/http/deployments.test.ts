@@ -67,6 +67,9 @@ import type {
 import type { DeployMonitorRequest } from "../../../src/server/services/deploy-monitor.js";
 import type { CanvasState } from "../../../src/shared.js";
 import { createAwsTrustRepairService } from "../../../src/server/services/aws-trust-repair.js";
+import { createDeployCopilotService } from "../../../src/server/services/deploy-copilot.js";
+import type { DeploymentPreparation } from "../../../src/deploy-tools.js";
+import { hashAppBicep } from "../../../src/app-bicep-hash.js";
 import type { EnvironmentTarget } from "../../../src/server/services/environment-target.js";
 import type { AwsEnvironmentRepairResult } from "../../../src/server/services/aws-environment-access.js";
 import { observeWorkflowRun } from "@radius-project/core";
@@ -419,6 +422,16 @@ function start(
       deployRequest: {
         deploy: () => {
           throw new Error("unexpected deploy dispatch from the read harness");
+        }
+      },
+      deployCopilot: {
+        status: () => {
+          throw new Error(
+            "unexpected Copilot deploy read from the read harness"
+          );
+        },
+        publish: () => {
+          throw new Error("unexpected Copilot hand-off from the read harness");
         }
       },
       abandonment,
@@ -4182,6 +4195,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
 // monitor, the persisted GitHub deployment lookup, and the default-branch
 // subprocess. Nothing here reaches the network, a CLI, or a cloud.
 
+const DEPLOY_HARNESS_NONCE = "deploy-harness-nonce";
+
 interface DeployHarness {
   runtime: DeploymentRuntime;
   views: ReturnType<typeof createDeploymentViews>;
@@ -4189,6 +4204,7 @@ interface DeployHarness {
   branchLookups: string[][];
   handoffs: string[];
   observationDelays: number[];
+  preparations: DeploymentPreparation[];
   stateOf(instanceId: string): CanvasState;
   settleMonitor(error?: Error): Promise<void>;
   setPersistedDeployment(row: DeploymentRow | null): void;
@@ -4199,6 +4215,7 @@ function startDeploy(
   monitorOverride?: DeployMonitorService,
   callbacks: {
     readModelForSelection?: DeployRequestDependencies["readModelForSelection"];
+    readModelOnGitHub?: DeployRequestDependencies["readModelOnGitHub"];
     deletion?: Pick<
       Awaited<ReturnType<DeploymentsDependencies["bindDelete"]>>,
       "execute" | "discover"
@@ -4296,6 +4313,11 @@ function startDeploy(
     })
   });
   const views = createDeploymentViews(runtime);
+  const preparations: DeploymentPreparation[] = [];
+  const queuePreparation = async (preparation: DeploymentPreparation) => {
+    preparations.push(preparation);
+    return { status: 200 };
+  };
   const deployRequest = createDeployRequestService({
     runtime,
     plannedGraph: { recover: async () => null },
@@ -4314,10 +4336,15 @@ function startDeploy(
     },
     errorMessage: (error) =>
       error instanceof Error ? error.message : String(error),
-    readModelOnGitHub: async () => ({ status: "missing" }),
-    queuePreparation: async () => {
-      throw new Error("Unexpected preparation prompt");
-    }
+    readModelOnGitHub:
+      callbacks.readModelOnGitHub ?? (async () => ({ status: "missing" })),
+    queuePreparation
+  });
+  const deployCopilot = createDeployCopilotService({
+    runtime,
+    readInstanceEntry: (instanceId) => container?.instances.get(instanceId),
+    isValidRepoSlug,
+    queuePreparation
   });
 
   const routes = createTestRouteTable(
@@ -4389,6 +4416,7 @@ function startDeploy(
       localDeploymentBlocksMutation: () => false,
       readProcessEnv: () => ({}),
       deployRequest,
+      deployCopilot,
       abandonment: {
         abandon: () => {
           throw new Error("the deploy harness must not abandon deployments");
@@ -4410,6 +4438,12 @@ function startDeploy(
         instances,
         routes,
         markActivity,
+        validateBrowserMutation: (context) =>
+          validateBrowserMutationRequest({
+            request: context.request,
+            baseUrl: instances.get(instanceId)?.baseUrl ?? "",
+            nonce: DEPLOY_HARNESS_NONCE
+          }),
         handleUnmatchedRequest: (_request, response) => {
           response.writeHead(404);
           response.end("unmatched");
@@ -4440,6 +4474,7 @@ function startDeploy(
     branchLookups,
     handoffs,
     observationDelays,
+    preparations,
     stateOf: (instanceId) => {
       const entry = container?.instances.get(instanceId);
       if (!entry) throw new Error(`no instance ${instanceId}`);
@@ -4681,6 +4716,165 @@ describe("POST /api/deploy/repair-aws-trust real-loopback HIT", () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "repair-not-aws" });
     expect(harness.trustRepairs).toEqual([]);
+  });
+});
+
+describe("Deploy hands an unpublished model to Copilot real-loopback HIT", () => {
+  const MODEL =
+    "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
+  // A workspace model and its record, as a stage left them.
+  const stageModel =
+    (
+      stage: Record<string, string>
+    ): DeployRequestDependencies["readModelForSelection"] =>
+    async (_entry, _repo, _branch, path) => ({
+      status: "available",
+      fromWorkspace: true,
+      content:
+        path === ".radius/app.bicep" ? MODEL : (
+          JSON.stringify({
+            generatedAt: "2026-12-01T00:00:00Z",
+            sourceCommit: "a".repeat(40),
+            appBicepHash: hashAppBicep(MODEL),
+            ...stage
+          })
+        )
+    });
+  const statusOf = (baseUrl: string, query: string) =>
+    fetch(`${baseUrl}/api/deploy/copilot?${query}`);
+
+  it("hands a stage model to Copilot and reports no newer deploy yet", async () => {
+    const h = startDeploy(undefined, {
+      readModelForSelection: stageModel({ stage: "model" })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+
+    const response = await post(
+      entry.baseUrl,
+      "/api/deploy",
+      deployBody({ appFile: undefined })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is planning it for Azure, making it ready to deploy, and publishing it in the chat. It asks you before it commits and pushes, and then it deploys.",
+      severity: "info",
+      copilot: { since: 0 }
+    });
+    expect(h.preparations).toEqual([
+      {
+        target: expect.objectContaining({
+          repo: "acme/widgets",
+          branch: "feat",
+          environment: "production",
+          provider: "azure"
+        }),
+        stages: ["plan", "complete"],
+        paths: [".radius"]
+      }
+    ]);
+    const status = await statusOf(
+      entry.baseUrl,
+      "repo=acme%2Fwidgets&environment=production&branch=feat"
+    );
+    expect(status.status).toBe(200);
+    expect(status.headers.get("cache-control")).toBe("no-store");
+    expect(await status.json()).toEqual({ generation: 0 });
+    expect(h.monitorCalls).toEqual([]);
+  });
+
+  it("reports a deploy the runtime started for the target", async () => {
+    const h = startDeploy(undefined, {
+      readModelForSelection: stageModel({
+        stage: "complete",
+        provider: "azure"
+      }),
+      readModelOnGitHub: async () => ({
+        status: "available",
+        content: MODEL,
+        fromWorkspace: false
+      })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+    const started = await h.runtime.start({
+      repo: "acme/widgets",
+      environment: "production",
+      branch: "feat",
+      provider: "azure"
+    });
+    if (!started.ok) throw new Error(started.error);
+    await vi.waitFor(() => expect(h.monitorCalls).toHaveLength(1));
+
+    const status = await statusOf(
+      entry.baseUrl,
+      "repo=acme%2Fwidgets&environment=production"
+    );
+
+    expect(await status.json()).toMatchObject({
+      generation: started.invocation.generation,
+      status: expect.any(String)
+    });
+    expect(started.invocation.generation).toBeGreaterThan(0);
+    expect(h.preparations).toEqual([]);
+  });
+
+  it("refuses a status read without a valid target", async () => {
+    startDeploy();
+    const entry = await container!.getOrCreate("panel-a");
+    const status = await statusOf(entry.baseUrl, "repo=not-a-repo");
+    expect(status.status).toBe(400);
+  });
+
+  it("requires the page's nonce before it asks Copilot to push", async () => {
+    const h = startDeploy();
+    const entry = await container!.getOrCreate("panel-a");
+    Object.assign(h.stateOf("panel-a"), {
+      workspaceRepo: "acme/widgets",
+      workspaceBranch: "feat",
+      deployStatus: "failed",
+      deployErrorKind: "branch-not-pushed",
+      deployErrorPaths: ".radius",
+      deployGeneration: 2,
+      deployAttempt: {
+        id: "attempt",
+        targetRepo: "acme/widgets",
+        branch: "feat",
+        environment: "production",
+        provider: "azure"
+      }
+    });
+    const publish = (headers: Record<string, string>) =>
+      fetch(`${entry.baseUrl}/api/deploy/copilot`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ generation: 2 })
+      });
+
+    const untrusted = await publish({});
+    expect(untrusted.status).toBe(403);
+    expect(h.preparations).toEqual([]);
+
+    const trusted = await publish({
+      Origin: entry.baseUrl,
+      "Sec-Fetch-Site": "same-origin",
+      "X-Radius-Mutation-Nonce": DEPLOY_HARNESS_NONCE
+    });
+    expect(trusted.status).toBe(200);
+    expect(await trusted.json()).toEqual({ ok: true, since: 0 });
+    expect(h.preparations).toEqual([
+      {
+        target: {
+          repo: "acme/widgets",
+          branch: "feat",
+          environment: "production",
+          provider: "azure",
+          appFile: ""
+        },
+        stages: [],
+        paths: [".radius"]
+      }
+    ]);
   });
 });
 
