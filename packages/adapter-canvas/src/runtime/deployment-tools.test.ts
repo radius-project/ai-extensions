@@ -107,6 +107,21 @@ describe("direct deployment tools", () => {
     }
   );
 
+  it("deploys a named .radius/app.bicep as named when the check finds no model", async () => {
+    const { tools, runtime, readModel } = fixture();
+    readModel.mockResolvedValue({ status: "missing" });
+    expect(await tools.start(target)).toContain("started");
+    const current = runtime.owner.lookup();
+    if (current.kind !== "found") throw new Error("Missing deployment");
+    expect(current.invocation.target.appFile).toBe(".radius/app.bicep");
+    expect(readModel).toHaveBeenCalledWith(
+      expect.anything(),
+      target.repo,
+      target.branch,
+      ".radius/app.bicep"
+    );
+  });
+
   it("refuses unavailable auto selection before admitting an invocation", async () => {
     const { tools, runtime, readModel } = fixture();
     readModel.mockResolvedValue({
@@ -175,6 +190,20 @@ describe("direct deployment tools", () => {
         "Could not start the deploy: The application model needs radius-app-plan, then radius-app-complete for azure before it can deploy. Nothing was deployed. Run them in a Copilot session on branch `topic` of fixture/app with `--provider azure`, then commit and push .radius/, and deploy again."
       );
     });
+
+    it.each([".radius/app.bicep", "./.radius/app.bicep", ".radius\\app.bicep"])(
+      "refuses a model that needs later stages when the call names it as %j",
+      async (appFile) => {
+        const { tools, runtime, readModel } = fixture();
+        readModel.mockImplementation(files({ stage: "model" }));
+        const omitted = await tools.start({ environment: "dev" });
+        expect(omitted).toContain(
+          "needs radius-app-plan, then radius-app-complete for azure"
+        );
+        expect(await tools.start({ ...target, appFile })).toBe(omitted);
+        expect(runtime.owner.lookup().kind).toBe("missing");
+      }
+    );
 
     it("deploys a ready model that GitHub has", async () => {
       const { tools, readModel, readModelOnGitHub } = fixture();

@@ -222,7 +222,7 @@ export function createDeployRequestService(
                 log
               })
           },
-          ...(!repair && !input.appFile ?
+          ...(!repair ?
             {
               modelSelection: {
                 resolve: async (target) => {

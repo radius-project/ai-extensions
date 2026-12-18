@@ -8,6 +8,7 @@ import {
   type DeploymentResource,
   type DeploymentState
 } from "@radius-project/core";
+import { STAGE_MODEL_PATH } from "@radius-project/core/modeling";
 import {
   createDeploymentOwner,
   type DeploymentInvocation,
@@ -34,6 +35,9 @@ export interface DeploymentStartContext {
   resources?: DeploymentResource[];
   instanceId?: string;
   plannedGraph?: DeploymentGraphRecovery;
+  // Selects the model for a deploy that names none, and checks
+  // `.radius/app.bicep` before any deploy of it except a repair. `resolve`
+  // throws to refuse the deploy. Its path is used only when no model is named.
   modelSelection?: {
     resolve(target: Readonly<DeploymentTarget>): Promise<string | null>;
     isCurrent(): boolean;
@@ -296,11 +300,14 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
           error:
             "The deployment context changed while checking its branch. Nothing was deployed."
         };
+      // The modeling stages write only `.radius/app.bicep`, so a deploy of it
+      // gets the stage check also when the call names it or inherits it from
+      // an earlier call. A named model is checked, never replaced.
+      const namedModel = input.appFile ?? inheritedModel;
       if (
         context.modelSelection &&
-        input.appFile === undefined &&
-        inheritedModel === undefined &&
-        !input.attemptId
+        !input.attemptId &&
+        (namedModel === undefined || target.appFile === STAGE_MODEL_PATH)
       ) {
         const selection = context.modelSelection;
         const current = () => admissionCurrent() && selection.isCurrent();
@@ -328,23 +335,25 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
             status: 409,
             error: "The model selection changed. Nothing was deployed."
           };
-        if (!selected)
-          return {
-            ok: false,
-            status: 400,
-            error:
-              "No Radius application model was found on the selected branch."
-          };
-        try {
-          target.appFile = ports.normalizeAppFile(selected);
-        } catch (error) {
-          return {
-            ok: false,
-            status: 400,
-            error: ports.delivery.redactDiagnostic(
-              error instanceof Error ? error.message : String(error)
-            )
-          };
+        if (namedModel === undefined) {
+          if (!selected)
+            return {
+              ok: false,
+              status: 400,
+              error:
+                "No Radius application model was found on the selected branch."
+            };
+          try {
+            target.appFile = ports.normalizeAppFile(selected);
+          } catch (error) {
+            return {
+              ok: false,
+              status: 400,
+              error: ports.delivery.redactDiagnostic(
+                error instanceof Error ? error.message : String(error)
+              )
+            };
+          }
         }
       }
       const { appFile: _selectedAppFile, ...repeatTarget } = target;
