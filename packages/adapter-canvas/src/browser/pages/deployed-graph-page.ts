@@ -170,6 +170,9 @@ export function initializeDeployedGraphPage(
   let environmentsUnavailable = false;
   let deploymentStatesStale = false;
   const deploymentDiagnostics = new Map<string, string>();
+  // Environments whose history lookup failed in the last listing, as opposed
+  // to ones whose history is only incomplete.
+  const failedLookups = new Set<string>();
   let preparingCleanup = false;
   let cleanupGeneration = 0;
   let statePollStartedAt: number | null = null;
@@ -253,12 +256,15 @@ export function initializeDeployedGraphPage(
   const scheduleStatePolling = (load: () => Promise<void>): void => {
     // A run that has not reported its application yet is listed without one,
     // which shows the selection as unverified. The row's status is still the
-    // run's own, so the page follows it until the run reports or ends.
+    // run's own, so the page follows it until the run reports or ends. A
+    // failed lookup for the environment is retried like a failed listing: a
+    // deployment record that a run has just created fails it for a moment.
     const active =
       isTransientDeploymentStatus(selectedStatus()) ||
       isTransientDeploymentStatus(
         deployments.get(deploymentKey("", selectedEnvironment()))
       ) ||
+      failedLookups.has(selectedEnvironment()) ||
       deploymentStatesStale;
     if (!active) {
       stopStatePolling();
@@ -344,6 +350,10 @@ export function initializeDeployedGraphPage(
         deploymentDiagnostics.clear();
         for (const diagnostic of parseDeploymentDiagnostics(payload))
           deploymentDiagnostics.set(diagnostic.environment, diagnostic.message);
+        failedLookups.clear();
+        for (const diagnostic of readArray(payload, "environmentDiagnostics"))
+          if (readString(diagnostic, "kind") === "error")
+            failedLookups.add(readString(diagnostic, "environment"));
         for (const previous of recoveryTargets.values())
           if (!deploymentDiagnostics.has(previous.environment))
             forgetEnvironmentDeployments(previous.environment);

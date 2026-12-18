@@ -10920,8 +10920,20 @@ test.describe("Radius Canvas in Chromium", () => {
               "Application identity is unavailable; the run's identity artifact is missing or expired."
           }
     });
-    // A delete run reports its application only when `rad app delete` ends.
-    let deployments: unknown[] = [row("")];
+    // The run's deployment record has no status for a moment, so its lookup
+    // fails. Then the run reports its application only when `rad app delete`
+    // ends.
+    let listing: Record<string, unknown> = {
+      deployments: [],
+      environmentDiagnostics: [
+        {
+          environment: "fixture-environment",
+          kind: "error",
+          message:
+            "Could not identify GitHub deployment 12 for environment fixture-environment."
+        }
+      ]
+    };
     const listings: string[] = [];
     await page.clock.install();
     await routeDeployedPage(page, () => null);
@@ -10931,7 +10943,7 @@ test.describe("Radius Canvas in Chromium", () => {
       await route.fulfill({
         status: 200,
         contentType: "application/json",
-        body: JSON.stringify({ deployments, deleteLogin: "fixture-user" })
+        body: JSON.stringify({ ...listing, deleteLogin: "fixture-user" })
       });
     });
     const nextCheck = async (): Promise<void> => {
@@ -10950,11 +10962,16 @@ test.describe("Radius Canvas in Chromium", () => {
 
     await gotoCanvas(page, canvas, "deployed");
     const action = page.locator("#deployed-delete-btn");
-    await expect(action).toHaveText("Delete Deployment");
+    await expect(page.locator("#deployed-inline-status")).toContainText(
+      "Could not identify GitHub deployment 12"
+    );
     await expect(action).toBeDisabled();
     await expect.poll(() => listings.length).toBe(1);
     await page.waitForTimeout(LISTING_LATENCY_MS + 300);
+    listing = { deployments: [row("")] };
     await nextCheck();
+    await expect(action).toHaveText("Delete Deployment");
+    await expect(action).toBeDisabled();
 
     // One jump past three minutes fires the pending check, after which the
     // page checks once a minute rather than every few seconds.
@@ -10966,11 +10983,11 @@ test.describe("Radius Canvas in Chromium", () => {
     expect(listings).toHaveLength(3);
     await nextCheck();
 
-    deployments = [row("radius-app")];
+    listing = { deployments: [row("radius-app")] };
     await nextCheck();
     await expect(action).toHaveText("Deleting…");
 
-    deployments = [];
+    listing = { deployments: [] };
     await nextCheck();
     await expect(action).toHaveText("Deploy Application");
     const stopped = listings.length;

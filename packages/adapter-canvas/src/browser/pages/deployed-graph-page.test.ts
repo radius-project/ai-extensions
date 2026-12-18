@@ -1769,6 +1769,68 @@ describe("initializeDeployedGraphPage", () => {
     expect(browser.clock.timeouts).toBe(0);
   });
 
+  it("retries an environment whose deployment lookup failed until it recovers", async () => {
+    const { browser, action, inlineStatus } = fixture();
+    let payload: Record<string, unknown> = {
+      deployments: [],
+      environmentDiagnostics: [
+        {
+          environment: "dev",
+          kind: "error",
+          message: "Could not identify GitHub deployment 7 for environment dev."
+        }
+      ]
+    };
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse(payload)
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+    expect(inlineStatus.textContent).toContain("Could not identify");
+    expect(action.disabled).toBe(true);
+    expect(browser.clock.timeouts).toBe(1);
+
+    payload = {
+      deployments: [
+        {
+          app: "",
+          environment: "dev",
+          status: "deleting",
+          identity: { state: "unavailable", reason: "Artifact missing" }
+        }
+      ]
+    };
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+    expect(browser.clock.timeouts).toBe(1);
+
+    payload = { deployments: [] };
+    browser.clock.tick(DEPLOYED_STATE_POLL_MS);
+    await flushPromises();
+    expect(action.textContent).toBe("Deploy Application");
+    expect(browser.clock.timeouts).toBe(0);
+  });
+
+  it("does not poll an environment whose history is only incomplete", async () => {
+    const { browser } = fixture();
+    browser.net.handle("/api/list-deployments?repo=octo%2Fapp", () =>
+      jsonResponse({
+        deployments: [],
+        environmentDiagnostics: [
+          {
+            environment: "dev",
+            kind: "incomplete",
+            message: "Only the first 100 deployment records were checked."
+          }
+        ]
+      })
+    );
+    initializeDeployedGraphPage(browser.context, globals());
+    await flushPromises();
+
+    expect(browser.clock.timeouts).toBe(0);
+  });
+
   it("checks every 4 seconds for two minutes, then once a minute, and stops after 30 minutes", async () => {
     const { browser, action } = fixture({
       deployments: [{ app: "app", environment: "dev", status: "deleting" }]
