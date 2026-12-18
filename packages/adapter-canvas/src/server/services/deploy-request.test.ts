@@ -238,24 +238,6 @@ describe("deployment HTTP request adapter", () => {
       expectNoDeployment(h);
     });
 
-    it.each([".radius/app.bicep", "./.radius/app.bicep"])(
-      "refuses a named %j as it refuses the Deploy button's model",
-      async (appFile) => {
-        const h = harness();
-        h.dependencies.readModelForSelection.mockImplementation(
-          files({ stage: "model" })
-        );
-        const named = await h.service.deploy({
-          instanceId: "panel",
-          body: body({ provider: "azure", appFile })
-        });
-        expect(named.status).toBe(409);
-        expect(named).toEqual(await deploy(h));
-        expect(h.dependencies.queuePreparation).toHaveBeenCalledTimes(2);
-        expectNoDeployment(h);
-      }
-    );
-
     it("names the stages without a prompt for a model read from GitHub", async () => {
       const h = harness();
       h.dependencies.readModelForSelection.mockImplementation(
@@ -454,6 +436,24 @@ describe("deployment HTTP request adapter", () => {
       expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
       h.finished.resolve();
     });
+
+    it.each([".radius/app.bicep", "./.radius/app.bicep"])(
+      "refuses a named %j as it refuses the Deploy button's model",
+      async (appFile) => {
+        const h = harness();
+        h.dependencies.readModelForSelection.mockImplementation(
+          files({ stage: "model" })
+        );
+        const named = await h.service.deploy({
+          instanceId: "panel",
+          body: body({ provider: "azure", appFile })
+        });
+        expect(named.status).toBe(409);
+        expect(named).toEqual(await deploy(h));
+        expect(h.dependencies.queuePreparation).toHaveBeenCalledTimes(2);
+        expectNoDeployment(h);
+      }
+    );
   });
 
   it.each([

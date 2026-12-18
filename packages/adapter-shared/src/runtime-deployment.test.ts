@@ -378,14 +378,27 @@ describe("panel-independent deployment runtime", () => {
     expect(resolve).not.toHaveBeenCalled();
   });
 
-  it.each(["other.bicep", null])(
-    "checks an explicit .radius/app.bicep but never replaces it with %j",
-    async (selected) => {
+  it.each([
+    ["explicit", "other.bicep"],
+    ["explicit", null],
+    ["inherited", "other.bicep"],
+    ["inherited", null]
+  ] as const)(
+    "checks an %s .radius/app.bicep but never replaces it with %j",
+    async (source, selected) => {
       const h = fixture();
+      if (source === "inherited") {
+        const first = await h.runtime.start(target);
+        if (!first.ok) throw new Error(first.error);
+        await expect.poll(() => h.runtime.owner.hasActiveWork()).toBe(false);
+      }
       const resolve = vi.fn(async () => selected);
-      const result = await h.runtime.start(target, {
-        modelSelection: { resolve, isCurrent: () => true }
-      });
+      const result = await h.runtime.start(
+        source === "explicit" ? target : (
+          { repo: target.repo, environment: target.environment }
+        ),
+        { modelSelection: { resolve, isCurrent: () => true } }
+      );
       if (!result.ok) throw new Error(result.error);
       expect(resolve).toHaveBeenCalledExactlyOnceWith(target);
       expect(result.invocation.target.appFile).toBe(".radius/app.bicep");
