@@ -64,6 +64,9 @@ export interface AppModelHandoffRequest {
   isCurrent?: () => boolean;
   environmentKey?: string;
   userRequested?: boolean;
+  // The route rendered a model and asks only for a drift check. If the model
+  // is gone by the time it is read here, nobody asked to author one.
+  freshnessOnly?: boolean;
 }
 
 export interface CancelledAuthoringQuery {
@@ -406,7 +409,8 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     state,
     isCurrent,
     environmentKey,
-    userRequested
+    userRequested,
+    freshnessOnly
   }) => {
     if (!repo) return;
     const targets = branches.filter((branch): branch is string =>
@@ -587,6 +591,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     }
 
     if (needsAuthoring) {
+      if (freshnessOnly) return;
       deps.authorizeMissingModel(page, state, statuses);
       if (currentManaged()) return;
       // Claim extension-wide before consuming the per-panel reservation. A

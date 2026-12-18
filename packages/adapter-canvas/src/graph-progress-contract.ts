@@ -86,3 +86,10 @@ export function evaluateAppBicepWait(
 
 export const GRAPH_MODELING_FAILURE_MESSAGE =
   "Radius could not build the application graph from .radius/app.bicep. Ask Copilot to review the application model, then try again.";
+
+// What a graph or planned view says when its branch has no model and nobody
+// asked for one. Modeling writes files and spends an agent turn, so the view
+// offers it and waits for the user instead of starting it.
+export function appModelMissingMessage(repo: string, branch: string): string {
+  return `No application model exists for ${repo} on branch ${branch}. Select Generate model to create one with Copilot.`;
+}

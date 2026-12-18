@@ -1,7 +1,7 @@
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { beginManagedRun } from "../../../../../extensions/radius/skills/radius-app-bicep/scripts/app-model-staging.mjs";
 import { modelingRunLastActivityAtMs } from "../../../src/workspace.js";
 import { GRAPH_APP_BICEP_MAX_WAIT_MS } from "../../../src/graph-progress-contract.js";
@@ -89,6 +89,86 @@ describe("managed authoring retry with real staging activity", () => {
       expect(session.send).toHaveBeenCalledTimes(2);
     } finally {
       await harness?.extension.shutdown("test");
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("modeling in flight for a view with no model", () => {
+  it("reports a run the user asked for in chat or with Generate model", async () => {
+    const workspace = await realpath(
+      await mkdtemp(join(tmpdir(), "radius-modeling-in-flight-"))
+    );
+    const repo = "acme/widgets";
+    const branch = "main";
+    const options = {
+      workspaceContext: { workspacePath: workspace, repo, branch },
+      workspaceTreeByRepoBranch: { [`${repo}@${branch}`]: ["Dockerfile"] }
+    };
+    const harness = await createRuntimeSdkHarness(options, (deps) => {
+      deps.appModel.workspaceSourceRevision = async () => "saved-source";
+      deps.beginManagedModel = (worktree) => beginManagedRun(worktree);
+      deps.radiusAppBicepSkill = () =>
+        JSON.stringify({
+          nodeCommand: resolve("test", "node"),
+          skillBase: resolve("test", "skill"),
+          instruction: "Run the skill."
+        });
+    });
+    const chat = await createRuntimeSdkHarness(options);
+    try {
+      const { deps, capturedHostCallbacks, session } = harness;
+      const { state } = await deps.getOrCreateServer("model-panel", "graph");
+      Object.assign(state, {
+        canvasInstanceId: "model-panel",
+        workspacePath: workspace,
+        workspaceRepo: repo,
+        workspaceBranch: branch
+      });
+      const lifecycle = capturedHostCallbacks.authoringLifecycle;
+      const handoff = capturedHostCallbacks.appBicepHandoff;
+      const chatLifecycle = chat.capturedHostCallbacks.authoringLifecycle;
+      const chatGenerate = chat.extension.tools.find(
+        ({ name }) => name === "radius_generate_app"
+      );
+      if (!lifecycle || !handoff || !chatLifecycle || !chatGenerate)
+        throw new Error("Missing registered authoring");
+
+      expect(await lifecycle.modelingInFlight(state, repo, [branch])).toBe(
+        false
+      );
+      expect(await lifecycle.modelingInFlight({}, repo, [branch])).toBe(false);
+      let duringGrace: boolean | undefined;
+      vi.mocked(deps.clock.wait).mockImplementationOnce(async () => {
+        duringGrace = await lifecycle.modelingInFlight(state, repo, [branch]);
+      });
+      await handoff({
+        repo,
+        branches: [branch],
+        page: "graph",
+        state,
+        userRequested: true
+      });
+      // A Generate model request is claimed before its turn is sent.
+      expect(duringGrace).toBe(true);
+      expect(session.send).toHaveBeenCalledOnce();
+      expect(await lifecycle.modelingInFlight(state, repo, [branch])).toBe(
+        true
+      );
+      expect(await lifecycle.modelingInFlight(state, repo, ["other"])).toBe(
+        false
+      );
+
+      expect(await chatLifecycle.modelingInFlight(state, repo, [branch])).toBe(
+        false
+      );
+      await chatGenerate.handler({});
+      expect(await chatLifecycle.modelingInFlight(state, repo, [branch])).toBe(
+        true
+      );
+    } finally {
+      await chat.extension.shutdown("test");
+      await harness.extension.shutdown("test");
       await rm(workspace, { recursive: true, force: true });
     }
   });

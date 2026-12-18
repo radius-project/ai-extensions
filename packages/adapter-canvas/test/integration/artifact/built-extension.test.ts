@@ -1185,10 +1185,9 @@ process.stderr.write(${JSON.stringify(JSON.stringify({ runs: [{ results: [] }] }
       expect(guidance).not.toMatch(
         /(?<!or )\bend (?:the current|the) turn\b/iu
       );
-      expect(guidance).toMatch(
-        /do not start missing-model generation independently/iu
-      );
-      expect(guidance).toMatch(/canvas[^\n]*authoring handoff/iu);
+      expect(guidance).toMatch(/do not start missing-model generation/iu);
+      expect(guidance).toMatch(/canvas[^\n]*Generate model/iu);
+      expect(guidance).not.toMatch(/automatic[^\n]*authoring handoff/iu);
     }
     expect(graphGuidance).toContain(
       "run the `radius-app-model` skill as a repair of the existing model"

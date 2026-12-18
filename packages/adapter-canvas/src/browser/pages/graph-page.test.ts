@@ -20,6 +20,9 @@ import type { HttpResponse } from "../ports.js";
 import { GRAPH_APP_BICEP_TIMEOUT_MESSAGE } from "../../graph-progress-contract.js";
 import { WORKSPACE_MODEL_CHANGED_EVENT } from "../heartbeat.js";
 import {
+  GRAPH_GENERATE_HINT,
+  GRAPH_GENERATE_LABEL,
+  GRAPH_GENERATE_TITLE,
   GRAPH_PAGE_STATE_ID,
   GRAPH_PROGRESS_MS,
   GRAPH_RETRY_HINT,
@@ -319,6 +322,173 @@ describe("initializeGraphPage", () => {
     expect(button.disabled).toBe(true);
     expect(button.getAttribute("title")).toBeNull();
     teardown();
+  });
+
+  describe("a branch with no model", () => {
+    const missing =
+      "No application model exists for octo/app on branch feature. Select Generate model to create one with Copilot.";
+
+    it("offers Generate model and requests modeling only when it is clicked", async () => {
+      const { browser, button, hint, status, wrapper } = fixture();
+      withEnvironment(browser);
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse(
+          bodies.length === 1 ?
+            { modelMissing: missing, repo: "octo/app", branch: "feature" }
+          : { needsAppBicep: true }
+        );
+      });
+      const setError = vi.fn();
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({ radiusSetGraphError: setError })
+      );
+      await flushPromises();
+
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0]).not.toHaveProperty("retryModeling");
+      expect(status?.textContent).toBe(missing);
+      expect(status?.className).toBe("status info");
+      expect(setError).not.toHaveBeenCalled();
+      expect(wrapper.innerHTML).toBe('<div id="graph-container"></div>');
+      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
+      expect(button.getAttribute("title")).toBe(GRAPH_GENERATE_TITLE);
+      expect(hint.textContent).toBe(GRAPH_GENERATE_HINT);
+      expect(button.disabled).toBe(false);
+      browser.clock.tick(GRAPH_RETRY_MAX_MS * 3);
+      await flushPromises();
+      expect(bodies).toHaveLength(1);
+
+      button.dispatch("click");
+      await flushPromises();
+      expect(bodies[1]).toMatchObject({ retryModeling: true });
+      expect(button.textContent).not.toBe(GRAPH_GENERATE_LABEL);
+      expect(button.disabled).toBe(true);
+      browser.clock.tick(GRAPH_RETRY_SCHEDULE_MS[0]);
+      await flushPromises();
+      expect(bodies[2]).not.toHaveProperty("retryModeling");
+      teardown();
+    });
+
+    it("labels the control beside Create Environment Generate model", async () => {
+      const { browser, button, modelingRefresh } = fixture();
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse(
+          bodies.length === 1 ?
+            { modelMissing: missing }
+          : { modelingFailed: true, error: "Recipe unavailable." }
+        );
+      });
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({ radiusSetGraphError: vi.fn() })
+      );
+      await flushPromises();
+      expect(button.textContent).toBe("Create Environment");
+      expect(modelingRefresh.hidden).toBe(false);
+      expect(modelingRefresh.textContent).toBe(GRAPH_GENERATE_LABEL);
+
+      modelingRefresh.dispatch("click");
+      await flushPromises();
+      expect(bodies[1]).toMatchObject({ retryModeling: true });
+      expect(modelingRefresh.textContent).toBe(GRAPH_RETRY_LABEL);
+      teardown();
+    });
+
+    it("replaces a preloaded graph whose model disappeared with Generate model", async () => {
+      const destroy = vi.fn();
+      const { browser, button, status, wrapper } = fixture({
+        loaded: true,
+        withWrapper: true
+      });
+      withEnvironment(browser);
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ modelMissing: missing });
+      });
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({
+          radiusRenderGraph: vi.fn(() => ({ update: vi.fn(), destroy }))
+        })
+      );
+      await flushPromises();
+
+      expect(destroy).toHaveBeenCalledOnce();
+      expect(wrapper.innerHTML).toBe('<div id="graph-container"></div>');
+      expect(status?.textContent).toBe(missing);
+      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
+      button.dispatch("click");
+      await flushPromises();
+      expect(bodies.at(-1)).toMatchObject({ retryModeling: true });
+      teardown();
+    });
+
+    it("offers Generate model without a graph wrapper", async () => {
+      const { browser, button, status } = fixture({ withWrapper: false });
+      withEnvironment(browser);
+      browser.net.handle("/api/load-graph", () =>
+        jsonResponse({ modelMissing: missing })
+      );
+      const teardown = initializeGraphPage(browser.context, globals());
+      await flushPromises();
+      expect(status?.textContent).toBe(missing);
+      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
+      teardown();
+    });
+
+    it("stops offering Generate model once a refreshed graph finds modeling under way", async () => {
+      const { browser, button } = fixture({ loaded: true, withWrapper: true });
+      withEnvironment(browser);
+      let requests = 0;
+      browser.net.handle("/api/load-graph", () =>
+        jsonResponse(
+          ++requests === 1 ? { modelMissing: missing } : { needsAppBicep: true }
+        )
+      );
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({ radiusRenderGraph: vi.fn(() => ({ destroy: vi.fn() })) })
+      );
+      await flushPromises();
+      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
+
+      browser.document.dispatch(WORKSPACE_MODEL_CHANGED_EVENT);
+      await flushPromises();
+      expect(requests).toBe(2);
+      expect(button.textContent).not.toBe(GRAPH_GENERATE_LABEL);
+      teardown();
+    });
+
+    it("returns to Refresh after a later failure on the selected branch", async () => {
+      const { browser, button } = fixture();
+      withEnvironment(browser);
+      let attempts = 0;
+      browser.net.handle("/api/load-graph", () =>
+        jsonResponse(
+          ++attempts === 1 ?
+            { modelMissing: missing }
+          : { modelingFailed: true, error: "Recipe unavailable." }
+        )
+      );
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({ radiusSetGraphError: vi.fn() })
+      );
+      await flushPromises();
+      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
+
+      button.dispatch("click");
+      await flushPromises();
+      expect(button.textContent).toBe(GRAPH_RETRY_LABEL);
+      expect(button.getAttribute("title")).toBe(GRAPH_RETRY_TITLE);
+      teardown();
+    });
   });
 
   it("offers Refresh when a preloaded graph refresh reports a modeling failure", async () => {

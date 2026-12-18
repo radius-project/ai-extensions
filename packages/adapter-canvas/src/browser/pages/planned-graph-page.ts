@@ -129,6 +129,21 @@ export function initializePlannedGraphPage(
     });
   };
 
+  // Nothing failed: the branch has no model and nobody asked for one, so the
+  // primary button offers Generate model. A refresh keeps the plan already on
+  // screen, as it does while a model is being generated.
+  const showModelMissing = (message: string, retainGraph: boolean): void => {
+    plan.retryRecommended = true;
+    plan.retryGeneratesModel = true;
+    if (!retainGraph) {
+      controller?.destroy();
+      controller = null;
+      const wrapper = context.dom.byId("graph-container-wrapper");
+      if (wrapper) wrapper.innerHTML = '<div id="graph-container"></div>';
+    }
+    status(context, message, "info");
+  };
+
   const stopProgress = (): void => {
     if (progress !== null) entry.cancel(progress);
     progress = null;
@@ -268,6 +283,8 @@ export function initializePlannedGraphPage(
       .then((payload) => {
         if (!current()) return;
         if (readBoolean(payload, "stale")) return;
+        const offeredGenerate = plan.retryGeneratesModel;
+        plan.retryGeneratesModel = false;
         const resolvedBranch = readString(payload, "resolvedBranch");
         if (resolvedBranch && resolvedBranch !== selectedBranch) {
           context.nav.reload();
@@ -308,12 +325,20 @@ export function initializePlannedGraphPage(
           status(context, stopped, "info");
           return;
         }
+        const missing = readString(payload, "modelMissing");
+        if (missing) {
+          if (retainGraph) nextRequestRefresh = true;
+          showModelMissing(missing, retainGraph);
+          return;
+        }
         const unsupported = unsupportedGraphModelMessage(payload);
         if (unsupported) {
           showModelingFailure(unsupported);
           return;
         }
         if (readBoolean(payload, "needsAppBicep")) {
+          // The requested run is under way, so stop offering to start it.
+          if (offeredGenerate) plan.retryRecommended = false;
           nextRequestRefresh = refresh;
           status(
             context,
@@ -347,6 +372,7 @@ export function initializePlannedGraphPage(
         if (!current()) return;
         plan.requestFailed = true;
         plan.retryRecommended = true;
+        plan.retryGeneratesModel = false;
         context.logger.error("Radius planned graph request failed.", error);
         status(
           context,
@@ -406,6 +432,7 @@ export function initializePlannedGraphPage(
       nextRequestRefresh = false;
       restartWait = true;
       plan.retryRecommended = false;
+      plan.retryGeneratesModel = false;
       focusAfterRetry = false;
       queue();
     });
