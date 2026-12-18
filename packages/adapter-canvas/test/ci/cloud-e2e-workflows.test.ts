@@ -63,6 +63,7 @@ import {
   startRadiusBackgroundDelete
 } from "../support/azure-cleanup-cluster.js";
 import { FakeKubectl, startFakeKubectl } from "../support/fake-kubectl.js";
+import { bashStepPath } from "../support/bash.js";
 
 const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -1718,7 +1719,7 @@ describe("cloud-e2e-cleanup.yml", () => {
           cwd: REPOSITORY_ROOT,
           encoding: "utf8",
           env: {
-            PATH: process.env.PATH,
+            PATH: bashStepPath(process.env.PATH ?? "", directory),
             RUNNER_TEMP: directory,
             GITHUB_STEP_SUMMARY: path.join(directory, "summary.md"),
             GH_PACKAGES_TOKEN: "packages-token",
@@ -2019,7 +2020,7 @@ describe("cloud-e2e-cleanup.yml", () => {
         cwd: REPOSITORY_ROOT,
         encoding: "utf8",
         env: {
-          PATH: process.env.PATH,
+          PATH: bashStepPath(process.env.PATH ?? "", directory),
           RUNNER_TEMP: directory,
           GITHUB_STEP_SUMMARY: summary,
           GH_PACKAGES_TOKEN: "packages-token",
