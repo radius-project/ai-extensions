@@ -358,9 +358,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
       }
       const { appFile: _selectedAppFile, ...repeatTarget } = target;
       const repeatAppFile =
-        loop.repairLoop ?
-          prior?.state.deployParams?.appFile
-        : (input.appFile ?? inheritedModel);
+        loop.repairLoop ? prior?.state.deployParams?.appFile : namedModel;
       const state: DeploymentState = {
         envName: target.environment,
         workspaceBranch:
