@@ -6739,6 +6739,36 @@ describe("TLS CA rules of a completed model", () => {
     }
   );
 
+  it.each([
+    ["Radius.Data/mySqlDatabases", "'optional'", 0],
+    ["Radius.Data/postgreSqlDatabases", "'optional'", 0],
+    ["Radius.Data/postgreSqlDatabases", "[variables('dbTls')]", 0],
+    ["Radius.Data/postgreSqlDatabases", "'required'", 1],
+    ["Radius.Data/postgreSqlDatabases", "[parameters('dbTls')]", 1]
+  ])(
+    "for %s with tls %s, needs the mount only when TLS may be required",
+    async (type, tls, status) => {
+      const db = database(type, "orders");
+      const value = tls.startsWith("'") ? tls.slice(1, -1) : tls;
+      const model = JSON.parse(
+        template({
+          db: {
+            ...db,
+            properties: {
+              ...db.properties,
+              properties: { ...db.properties.properties, tls: value }
+            }
+          },
+          web: web(undefined, [])
+        })
+      ) as Record<string, unknown>;
+      model.variables = { dbTls: "optional" };
+      model.parameters = { dbTls: { type: "string" } };
+      const result = await checkRules(JSON.stringify(model), aws);
+      assert.equal(result.status, status, result.stderr);
+    }
+  );
+
   it("needs one Secret for each type when two databases share a name", async () => {
     const model = (volumes: object) =>
       template({

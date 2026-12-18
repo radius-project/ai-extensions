@@ -353,6 +353,12 @@ function mountProblems(template, path, names) {
     for (const target of new Set(dependencySymbols(resource))) {
       const database = RDS_CA_TYPES.get(radiusType(resources[target]));
       if (database === undefined) continue;
+      // With `tls: 'optional'`, the server accepts clients without TLS, which need no CA.
+      const tls = evaluate(
+        body(resources[target]).tls,
+        evaluationContext(template, names)
+      );
+      if (tls === "optional") continue;
       const { label, engine } = database;
       const expression = rdsCaSecretExpression(target, engine);
       const matching = volumes.filter(([, volume]) =>

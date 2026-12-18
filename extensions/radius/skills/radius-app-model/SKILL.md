@@ -51,7 +51,6 @@ Make one `Radius.Compute/containers` resource for each process that the app runs
 
 - Build from the repository when its Dockerfile builds the process from source: a `Radius.Compute/containerImages` resource with `build.source` set to `git::https://github.com/<owner>/<repo>.git?ref=<full commit SHA of HEAD>`. HEAD does not need to be on GitHub yet, because the user pushes the branch, which contains HEAD, before a deploy. Do not fetch or query GitHub to check it. When the build context is a folder, add `//<folder>` before `?ref=`. Set `build.dockerfile`, relative to the build context, when the file is not `Dockerfile`. The container's image is `<image>.properties.imageReference`.
 - The Recipe builds from a clean checkout of that commit. A Dockerfile that copies a file that is not in git, and that no earlier stage of the same Dockerfile makes, cannot build. `.git` is the exception: Stage 3 keeps it in the build context. Then, or when there is no Dockerfile, use the published image that the README or the deployment files name. A published image is one that a registry serves, with a tag or digest, such as `ghcr.io/org/app:1.4.2`. A compose `image:` value on a service that also has a `build:` section only tags the local build. When no published image exists, keep the build and name the build problem in your reply, for Stage 3.
-- A backing service that the app's client cannot reach through any Radius type runs as a container from the image that the deployment files name, with a `Radius.Compute/persistentVolumes` resource if it keeps data.
 
 ### Ports
 
@@ -60,6 +59,8 @@ Use the port that the process listens on, from its code, its configuration defau
 ### Backing services
 
 Model each service that the app's main feature uses, with its Radius type: PostgreSQL, MySQL, SQL Server, MongoDB, Redis, RabbitMQ, Kafka, object storage, an AI model, or a search service. This includes a service that the process can start without but exists to work with, such as the service that the app is a UI, client, or proxy for. Leave out a service that only an optional feature uses, or that the app replaces with a built-in default, such as an embedded SQLite database or local file storage. Name each one in your reply with the setting that turns it on. Set `database` or similar values only when the source names them.
+
+A managed service works only when its client reads the host and password from settings and uses TLS. A MySQL or PostgreSQL client that reads them but has no TLS setting keeps its type with `tls: 'optional'`; say in your reply that the connection is not encrypted. When the code fixes the host or password, or another type's client has no TLS setting, no managed service works without a source change. Do not change the source. Ask the user whether to run the service in the cluster, which needs no source change but leaves its updates and backups to them, or to change the source so that the cloud runs it. Without an answer, run it in the cluster: a container from the image that the deployment files name, with a `Radius.Compute/persistentVolumes` resource if it keeps data, and names that produce the host that the code fixes.
 
 A custom resource type is rare. Define one only for a service that a deployment must create for the app, when no Radius type fits it and the deployment files do not run it from a published image, such as a managed message broker that the app's SDK calls. See [references/custom-types.md](references/custom-types.md). The platform that the app runs on or manages, such as the Kubernetes API, is not a resource of the app.
 
@@ -76,12 +77,12 @@ Add a `Radius.Compute/routes` resource only when the app's deployment requires c
 ### Names
 
 - Resource names are kebab-case and come from the compose service or manifest name.
-- When code or a config file that is built into the image reaches another workload at a fixed host name, and no setting changes it, the names must produce that host. The containers Recipe names each Kubernetes Service `<resource name>-<container key>`, in lower case.
+- When code or a config file that is built into the image reaches another workload at a fixed host name, and no setting changes it, the names must produce that host. The containers Recipe names each Kubernetes Service `<resource name>-<container key>`, in lower case. When no names produce it, such as a host with no `-`, name the source change that the app needs in your reply.
 - Symbolic names: `<name>App`, `<name>Container`, `<name>Image`, `<name>Route`, and `<engine>Db`, `<engine>Cache`, or a similar name for a backing service. Container keys are camelCase.
 
 ### Source references
 
-Give every resource except the application a `codeReference` to the file and line that define the resource: a container's entry point, an image's Dockerfile, a backing service's client setup or its service in the deployment file, and a route's ingress or public-URL setting. A container never points at a Dockerfile, a compose file, `Chart.yaml`, or `values.yaml`, and the check refuses one. When the repository has no entry point for a container, such as a backing service that runs from a published image, point it at the client setup that reaches it. Use a repository-relative path with forward slashes, such as `src/server.ts#L42`, so the canvas opens the file in the editor.
+Give every resource except the application a `codeReference` to the file and line that define the resource: a container's entry point, an image's Dockerfile, a backing service's client setup or its service in the deployment file, and a route's ingress or public-URL setting. When the repository has no entry point for a container, such as a backing service that runs from a published image, point it at the client setup that reaches it.
 
 ## Reply
 
