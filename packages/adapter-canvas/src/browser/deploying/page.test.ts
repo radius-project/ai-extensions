@@ -4787,6 +4787,56 @@ describe("in-flight listing refresh", () => {
     }
   );
 
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "keeps refreshing %s past a starting record that has no run link yet",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      const startingDeploy = {
+        deployments: [
+          {
+            app: "",
+            environment: "dev",
+            status: "pending",
+            deploymentId: "5",
+            runUrl: "",
+            identity: {
+              state: "pending",
+              reason:
+                "A workflow run is starting and hasn't reported its application yet."
+            }
+          }
+        ]
+      };
+      let recorded = false;
+      let calls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        calls++;
+        return jsonResponse(recorded ? recordedDeploy : startingDeploy);
+      });
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain(
+        "A workflow run is starting and hasn&#39;t reported its application yet."
+      );
+      expect(page.tableBody.innerHTML).not.toContain(
+        "Application identity unavailable"
+      );
+
+      recorded = true;
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS, step);
+      expect(page.tableBody.innerHTML).toContain(
+        "https://github.com/octo/app/actions/runs/7"
+      );
+      const settled = calls;
+      await advance(page, 5 * 60 * 1000, step);
+      expect(calls).toBe(settled);
+    }
+  );
+
   it("keeps refreshing a deploy after cleanup details removed the environment's record", async () => {
     const page = fixture({
       deploymentsPayload: {

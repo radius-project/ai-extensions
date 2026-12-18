@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   ABANDONED_DEPLOYMENT_DESCRIPTION,
+  deploymentIdentityRefusal,
   type DeploymentApplicationIdentity
 } from "@radius-project/core";
 import { createDeploymentIdentityReader } from "./deployment-identity.js";
@@ -14,6 +15,7 @@ const REPO = "octo/app";
 const ENVIRONMENT = "dev";
 const DEPLOY_WORKFLOW = "run-rad-commands.yml";
 const DELETE_WORKFLOW = "delete-application.yml";
+const NOW = Date.parse("2026-12-18T12:00:00Z");
 const unexpectedRepository = createDeploymentRepository({
   execute: () => {
     throw new Error("Unexpected repository read");
@@ -166,6 +168,8 @@ interface RecordFixture {
   runId?: number;
   runRepository?: string;
   runTitle?: string;
+  /** The record's `created_at`, read only when no status links a run. */
+  createdAt?: string;
   runError?: Error;
   /** Jobs pages per attempt; by default every attempt reached control plane setup. */
   jobs?: readonly unknown[] | Error;
@@ -248,6 +252,13 @@ function resolver(
         [record.state, record.logUrl ?? "", record.description ?? ""].join("\t")
       );
     }
+    const recordMatch = /\/deployments\/(\d+)$/.exec(path);
+    if (recordMatch) {
+      const record = records[recordMatch[1]];
+      if (record?.createdAt === undefined)
+        throw new Error(`unexpected record read ${recordMatch[1]}`);
+      return Promise.resolve(record.createdAt);
+    }
     const jobsMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(
       path
     );
@@ -301,7 +312,8 @@ function resolver(
           },
         ghOrThrow,
         deployWorkflowFile: DEPLOY_WORKFLOW,
-        deleteWorkflowFile: DELETE_WORKFLOW
+        deleteWorkflowFile: DELETE_WORKFLOW,
+        now: () => NOW
       }).listEnvDeployment(REPO, ENVIRONMENT, ""),
     resolve: (appName = "radius-app") =>
       createDeploymentLookup({
@@ -315,7 +327,8 @@ function resolver(
         ghOrThrow,
         deployWorkflowFile: DEPLOY_WORKFLOW,
         deleteWorkflowFile: DELETE_WORKFLOW,
-        maxParallelRecords: options.maxParallelRecords ?? 10
+        maxParallelRecords: options.maxParallelRecords ?? 10,
+        now: () => NOW
       }).resolveEnvDeployment(REPO, ENVIRONMENT, appName)
   };
 }
@@ -1351,7 +1364,15 @@ describe("resolveEnvironmentDeployment", () => {
   });
 
   it.each([
-    ["no status or run URL", { state: "" }],
+    [
+      "no status or run URL for over five minutes",
+      { state: "", createdAt: "2026-12-18T11:54:59Z" }
+    ],
+    ["no status or a readable creation time", { state: "", createdAt: "" }],
+    [
+      "a creation time far ahead of the local clock",
+      { state: "", createdAt: "2027-01-18T12:00:00Z" }
+    ],
     [
       "a non-Actions target URL",
       { state: "pending", logUrl: "https://example.test/deployment" }
@@ -2070,5 +2091,84 @@ describe("a run that hasn't reported its application yet", () => {
       "deploy",
       true
     );
+  });
+});
+
+describe("a deployment record GitHub hasn't linked to its run yet", () => {
+  const starting = {
+    app: "",
+    status: "pending",
+    deploymentId: "30",
+    runUrl: "",
+    identity: {
+      state: "pending",
+      reason:
+        "A workflow run is starting and hasn't reported its application yet."
+    }
+  };
+  const older: RecordFixture = {
+    state: "success",
+    logUrl: `https://github.com/${REPO}/actions/runs/200`,
+    runPath: `.github/workflows/${DEPLOY_WORKFLOW}`,
+    runStatus: "completed",
+    runConclusion: "success"
+  };
+
+  it.each([
+    ["just now", "2026-12-18T12:00:00Z"],
+    ["almost five minutes ago", "2026-12-18T11:55:01Z"],
+    ["ahead of the local clock", "2026-12-18T12:00:30Z"]
+  ])(
+    "shows a record created %s as a starting run instead of the older deployment",
+    async (_when, createdAt) => {
+      const h = resolver(["30", "20"], {
+        "30": { state: "", createdAt },
+        "20": older
+      });
+      expect((await h.list()).deployment).toMatchObject(starting);
+      expect(await h.resolve()).toMatchObject(starting);
+      expect(h.ghOrThrow).toHaveBeenCalledWith([
+        "api",
+        `/repos/${REPO}/deployments/30`,
+        "--jq",
+        '.created_at // ""'
+      ]);
+    }
+  );
+
+  it("answers from a starting newest record without reading older history", async () => {
+    const h = resolver(["30", "20"], {
+      "30": { state: "", createdAt: "2026-12-18T12:00:00Z" },
+      "20": missingOlderRun
+    });
+    expect(await h.resolve()).toMatchObject(starting);
+    expect((await h.list()).deployment).toMatchObject(starting);
+  });
+
+  it("refuses a delete of a starting run", async () => {
+    const h = resolver(["30"], {
+      "30": { state: "", createdAt: "2026-12-18T12:00:00Z" }
+    });
+    const row = await h.resolve();
+    expect(deploymentIdentityRefusal(row, "radius-app")).toEqual({
+      status: 409,
+      error:
+        "A deploy or delete run is still in progress in this environment. Nothing was changed. Try again after the run finishes."
+    });
+  });
+
+  it("propagates a failed creation-time read", async () => {
+    const h = resolver(["30"], { "30": { state: "" } });
+    await expect(h.resolve()).rejects.toThrow("unexpected record read 30");
+  });
+
+  it("does not read the creation time of a record that links its run", async () => {
+    const h = resolver(["20"], { "20": older });
+    await h.resolve();
+    expect(
+      h.ghOrThrow.mock.calls.some(([args]) =>
+        /\/deployments\/\d+$/.test(args[1] ?? "")
+      )
+    ).toBe(false);
   });
 });

@@ -236,6 +236,30 @@ describe("deployment record selection", () => {
     ).toThrow(
       "Could not identify GitHub deployment 42 for environment production."
     );
+    expect(
+      selectDeploymentRecord(
+        {
+          ...record,
+          state: "",
+          runUrl: "",
+          workflow: "unknown",
+          starting: true
+        },
+        context
+      )
+    ).toEqual({
+      app: "",
+      identity: {
+        state: "pending",
+        reason:
+          "A workflow run is starting and hasn't reported its application yet."
+      },
+      environment: "production",
+      provider: context.provider,
+      status: "pending",
+      deploymentId: "42",
+      runUrl: ""
+    });
   });
 
   it("skips unrelated workflows but never skips unknown identity", () => {

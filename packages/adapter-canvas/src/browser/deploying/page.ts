@@ -930,10 +930,12 @@ export function initializeDeployingPage(
           result.payload,
           lastRecords
         );
+        // A run that is still starting has no run link yet, so it is not the
+        // record an in-flight deploy waits for.
         listedEnvironments = new Set(
-          parseDeploymentListing(result.payload).map(
-            (record) => record.environment
-          )
+          parseDeploymentListing(result.payload)
+            .filter((record) => record.runUrl)
+            .map((record) => record.environment)
         );
         renderDeployments();
         return result;

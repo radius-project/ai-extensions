@@ -73,6 +73,11 @@ export interface DeploymentRecord {
   runEvent?: string;
   runRepository?: string;
   runId?: number;
+  /**
+   * GitHub created this record moments ago and hasn't posted the status that
+   * links its run yet.
+   */
+  starting?: boolean;
 }
 
 export function classifyDeploymentWorkflow(
@@ -119,6 +124,20 @@ export function selectDeploymentRecord(
     record.description === ABANDONED_DEPLOYMENT_DESCRIPTION
   )
     return null;
+  if (record.workflow === "unknown" && record.starting)
+    return {
+      app: "",
+      identity: {
+        state: "pending",
+        reason:
+          "A workflow run is starting and hasn't reported its application yet."
+      },
+      environment: context.environment,
+      provider: context.provider,
+      status: "pending",
+      deploymentId: record.id,
+      runUrl: ""
+    };
   if (record.workflow === "unknown") {
     throw new Error(
       `Could not identify GitHub deployment ${record.id} for environment ${context.environment}.`

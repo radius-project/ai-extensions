@@ -30,7 +30,13 @@ export interface DeploymentResolverDependencies {
   deployWorkflowFile: string;
   deleteWorkflowFile: string;
   maxParallelRecords: number;
+  now?: () => number;
 }
+
+// How long a deployment record with no run link yet counts as a run that is
+// starting, either side of the local clock. GitHub posts the first status a
+// few seconds after it creates the record; the margin absorbs clock skew.
+const STARTING_RECORD_MS = 5 * 60 * 1000;
 
 function runIsActive(record: DeploymentRecord): boolean {
   return (
@@ -193,6 +199,20 @@ async function readEnvironmentDeployment(
         '[.[] | (.log_url // .target_url // "") | select(. != "")][0] // ""'
       ]);
     }
+    let starting = false;
+    if (!logUrl) {
+      const createdAt = Date.parse(
+        await dependencies.ghOrThrow([
+          "api",
+          `/repos/${repo}/deployments/${id}`,
+          "--jq",
+          '.created_at // ""'
+        ])
+      );
+      starting =
+        Math.abs((dependencies.now ?? Date.now)() - createdAt) <
+        STARTING_RECORD_MS;
+    }
     let runUrl = "";
     const matchedRunId = deploymentRunId(repo, logUrl);
     if (matchedRunId) {
@@ -260,7 +280,8 @@ async function readEnvironmentDeployment(
       runPath,
       runEvent,
       runRepository,
-      runId: confirmedRunId
+      runId: confirmedRunId,
+      ...(starting ? { starting } : {})
     };
   };
 
@@ -447,6 +468,12 @@ async function readEnvironmentDeployment(
   };
   const first = ids[0] ? await readRecord(ids[0]) : undefined;
   if (first) {
+    // The newest record decides while its run starts; older history can't
+    // change that answer.
+    if (first.starting) {
+      const starting = await decide(first);
+      if (starting && starting !== "skip") return finish(starting, first);
+    }
     if (isVerifiedActive(first)) {
       const active = await decide(first);
       if (active !== "skip") return finish(active, first);
