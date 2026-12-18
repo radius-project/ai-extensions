@@ -189,7 +189,7 @@ describe("deployPreparationPrompt", () => {
         "",
         "1. In this session's workspace, run `git branch --show-current`. If it does not print `feature`, tell the user that the workspace is on another branch, and stop.",
         '2. Run these skills on `.radius/app.bicep` in order, each with `--provider azure`: radius-app-plan, then radius-app-complete. Before each one, read `.radius/app.origin.json`, and skip the skill when the record already has its `stage`, or `"complete"`, with `"provider": "azure"`. Run each skill script with "/opt/node/bin/node" in place of `node`; quote it, and in PowerShell start the command with `&`. Never install Node.js. If a stage fails or stops, tell the user which stage stopped and why, and that nothing was deployed, and stop.',
-        "3. The deploy runs on GitHub Actions from branch `feature` as it is on GitHub. Run `git status --porcelain -uall -- .radius` to list the files you would commit. Run `git ls-remote --exit-code --heads origin feature`. If it exits 2, the branch is not on GitHub yet. If it exits 0, run `git fetch origin feature` and `git log --oneline HEAD..FETCH_HEAD` to list the commits GitHub has that this workspace lacks, such as the deploy workflows Radius adds. If one of these commands fails, tell the user what failed and that nothing was deployed, and stop. Ask the user once whether you may commit the listed files, naming each one, merge the listed commits, naming each one, and push `feature` to GitHub, and then deploy to environment `dev`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.",
+        "3. The deploy runs on GitHub Actions from branch `feature` as it is on GitHub. Run `git status --porcelain -uall -- .radius` to list the files you would commit. Run `git ls-remote --exit-code origin refs/heads/feature`. If it exits 2, the branch is not on GitHub yet. If it exits 0, run `git fetch origin refs/heads/feature` and `git log --oneline HEAD..FETCH_HEAD` to list the commits GitHub has that this workspace lacks, such as the deploy workflows Radius adds. If one of these commands fails, tell the user what failed and that nothing was deployed, and stop. Ask the user once whether you may commit the listed files, naming each one, merge the listed commits, naming each one, and push `feature` to GitHub, and then deploy to environment `dev`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.",
         "4. Run `git branch --show-current` again, and if it does not print `feature`, tell the user that the workspace changed branch and nothing was deployed, and stop. Run `git status --porcelain -uall -- .radius` again. If it lists a file the user did not approve, ask again before you continue. If it lists files, run these commands in order:",
         "",
         "```console",
@@ -197,7 +197,7 @@ describe("deployPreparationPrompt", () => {
         'git commit -m "Add Radius application model" -- .radius',
         "```",
         "",
-        "Stage and commit only these paths. If the branch is on GitHub, run `git fetch origin feature` and `git log --oneline HEAD..FETCH_HEAD` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run `git merge --no-edit FETCH_HEAD`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run `git merge --abort`, tell the user, and stop. Then run `git push -u origin feature`. Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
+        "Stage and commit only these paths. If the branch is on GitHub, run `git fetch origin refs/heads/feature` and `git log --oneline HEAD..FETCH_HEAD` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run `git merge --no-edit FETCH_HEAD`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run `git merge --abort`, tell the user, and stop. Then run `git push -u origin feature`. Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
         '5. Call the radius_deploy tool with repo "acme/widgets", branch "feature", environment "dev", and provider "azure". Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.'
       ].join("\n")
     );
@@ -228,7 +228,7 @@ describe("deployPreparationPrompt", () => {
       "Ask the user once whether you may merge the listed commits, naming each one, and push `feature` to GitHub, and then deploy"
     );
     expect(text).toContain(
-      "and stop. If the branch is on GitHub, run `git fetch origin feature`"
+      "and stop. If the branch is on GitHub, run `git fetch origin refs/heads/feature`"
     );
     expect(text).not.toContain("git add");
     expect(text).not.toContain("git status");

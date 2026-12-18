@@ -180,8 +180,10 @@ export function deployPreparationPrompt(
   // API, so a branch deployed before is often ahead of the workspace and a
   // plain push is rejected. Merging keeps the workspace's commits, and their
   // signatures, as they are; a rebase would rewrite them.
-  const remote = `git ls-remote --exit-code --heads origin ${branch}`;
-  const fetch = `git fetch origin ${branch}`;
+  const remote = `git ls-remote --exit-code origin refs/heads/${branch}`;
+  // Full ref names: a short name also matches other branches ending in it,
+  // and a tag of the same name wins over the branch.
+  const fetch = `git fetch origin refs/heads/${branch}`;
   const ahead = "git log --oneline HEAD..FETCH_HEAD";
   steps.push(
     `The deploy runs on GitHub Actions from branch \`${branch}\` as it is on GitHub. ` +

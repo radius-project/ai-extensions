@@ -788,7 +788,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
         "--git-dir",
         origin,
         "show",
-        `feature:${path}`
+        `refs/heads/feature:${path}`
       ]);
       return shown.status === 0 ? shown.stdout : undefined;
     };
@@ -946,6 +946,10 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     // Radius committed the deploy workflow to the branch on GitHub, so the
     // workspace is behind and a plain push would be rejected.
     h.commitOnGitHub(".github/workflows/radius.yml", "name: radius\n");
+    // A tag and another branch that end in the same name must not be read
+    // as this branch.
+    h.git("push", "--quiet", "origin", "HEAD~1:refs/tags/feature");
+    h.git("push", "--quiet", "origin", "HEAD~1:refs/heads/someone/feature");
     // Copilot runs the prompt's commands as written, after the user says yes.
     const publish = h.prompts[1].prompt;
     const run = (line: string) => {
@@ -966,8 +970,8 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     const modelCommit = h.git("rev-parse", "HEAD");
     expect(() => h.git("push", "origin", "feature")).toThrow(/rejected/);
     for (const line of [
-      "git ls-remote --exit-code --heads origin feature",
-      "git fetch origin feature",
+      "git ls-remote --exit-code origin refs/heads/feature",
+      "git fetch origin refs/heads/feature",
       "git log --oneline HEAD..FETCH_HEAD",
       "git merge --no-edit FETCH_HEAD",
       "git push -u origin feature"
