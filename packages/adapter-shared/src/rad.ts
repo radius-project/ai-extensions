@@ -1188,34 +1188,46 @@ export function saveGraphJson(
   }
 }
 
+// realPathWithin - the real path of `file`, which must stay inside `root` once
+// symlinks are followed. The `..` checks on references cannot see symlinks, and
+// `radArtifactsDir` may be a workspace `.radius/` holding repository content.
+function realPathWithin(root: string, file: string, label: string): string {
+  const realRoot = fs.realpathSync(root);
+  const realFile = fs.realpathSync(file);
+  if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep))
+    throw new Error(
+      `${label} resolves outside ${root}; Radius does not compile files from outside the workspace.`
+    );
+  return realFile;
+}
+
 // copyLocalExtensionArtifact - copy a local extension artifact (e.g. the
 // custom-types .tgz a bicepconfig alias references) from the workspace `.radius/`
 // into the compile dir, preserving its relative path so bicep resolves it next
 // to bicepconfig.json. Refuses absolute or `..`-escaping references and is
-// best-effort: a missing file or copy error is logged and skipped.
+// best-effort: a missing file or copy error is logged and skipped. An artifact
+// that is a symlink to a file outside `srcRoot` fails the compile instead.
 function copyLocalExtensionArtifact(
   srcRoot: string,
   destRoot: string,
   ref: string,
   log: Logger = noop
 ): void {
+  const rel = ref.replace(/^\.[\\/]/, "");
+  if (path.isAbsolute(rel) || rel.split(/[\\/]/).some((seg) => seg === "..")) {
+    log(`Warning: skipping non-local extension artifact reference: ${ref}`);
+    return;
+  }
+  const src = path.resolve(srcRoot, rel);
+  if (!fs.existsSync(src)) {
+    log(`Warning: extension artifact not found, skipping copy: ${src}`);
+    return;
+  }
+  const realSrc = realPathWithin(srcRoot, src, `Extension artifact ${ref}`);
   try {
-    const rel = ref.replace(/^\.[\\/]/, "");
-    if (
-      path.isAbsolute(rel) ||
-      rel.split(/[\\/]/).some((seg) => seg === "..")
-    ) {
-      log(`Warning: skipping non-local extension artifact reference: ${ref}`);
-      return;
-    }
-    const src = path.resolve(srcRoot, rel);
     const dest = path.resolve(destRoot, rel);
-    if (!fs.existsSync(src)) {
-      log(`Warning: extension artifact not found, skipping copy: ${src}`);
-      return;
-    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(src, dest);
+    fs.copyFileSync(realSrc, dest);
   } catch (err) {
     log(
       `Warning: could not copy extension artifact ${ref}: ${errorMessage(err)}`
@@ -1245,9 +1257,16 @@ function readRepositoryBicepConfig(
 ): RepositoryBicepConfig {
   if (!radArtifactsDir) return { kind: "absent" };
   const wsConfigPath = path.join(radArtifactsDir, "bicepconfig.json");
+  if (!fs.existsSync(wsConfigPath)) return { kind: "absent" };
+  // Outside the catch: a config that escapes fails the compile rather than
+  // falling back to the derived reference like an unreadable one.
+  const configFile = realPathWithin(
+    radArtifactsDir,
+    wsConfigPath,
+    "bicepconfig.json"
+  );
   try {
-    if (!fs.existsSync(wsConfigPath)) return { kind: "absent" };
-    const parsed = readBicepConfigJsonc(fs.readFileSync(wsConfigPath, "utf8"));
+    const parsed = readBicepConfigJsonc(fs.readFileSync(configFile, "utf8"));
     if (isPlainObject(parsed)) return { kind: "parsed", config: parsed };
     return { kind: "unreadable", detail: "its root is not a JSON object" };
   } catch (err) {
@@ -1296,6 +1315,8 @@ function requireRadiusExtensionRef(ref: string, reason: string): string {
  * `extensibility` and `ociEnabled` are force-enabled. A `radius` alias is
  * backfilled from `radiusExtensionRef` only when the repo config omits it, so
  * `extension radius` resolves; nothing else in the repo config is rewritten.
+ * A bicepconfig.json or local extension artifact whose real path is outside
+ * `radArtifactsDir` (a symlink out of the directory) is refused with an error.
  *
  * `radiusExtensionRef` is the reference derived from the rad binary that will
  * run the compile (see {@link resolveRadiusExtensionRef}). It is used only when

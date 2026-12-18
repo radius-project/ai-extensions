@@ -54,17 +54,31 @@ export function safeWorkspacePath(
   return resolved;
 }
 
+/**
+ * Reads a workspace file, or returns null when it is absent or unreadable so
+ * callers can fall back to the remote copy. Throws when a symlink in the path
+ * resolves outside the workspace: that is a refusal, not a missing file.
+ */
 export async function readWorkspaceFile(
   workspacePath: string | null | undefined,
   repoPath: string | null | undefined
 ): Promise<string | null> {
+  if (!workspacePath || !repoPath) return null;
+  let root: string;
+  let file: string;
   try {
-    return await fs.readFile(
-      safeWorkspacePath(workspacePath, repoPath),
-      "utf8"
-    );
+    file = await fs.realpath(safeWorkspacePath(workspacePath, repoPath));
+    root = await fs.realpath(workspacePath);
   } catch {
     // Retain the existing optional workspace read and remote-source fallback.
+    return null;
+  }
+  // safeWorkspacePath checks only the path text, which cannot see symlinks.
+  if (file !== root && !file.startsWith(root + path.sep))
+    throw new Error(`Path escapes workspace: ${repoPath}`);
+  try {
+    return await fs.readFile(file, "utf8");
+  } catch {
     return null;
   }
 }

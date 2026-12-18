@@ -2112,6 +2112,84 @@ describe("writeBicepCompileConfig", () => {
     );
   });
 
+  describe("with symlinked repository inputs", () => {
+    let outside: string;
+    beforeEach(() => {
+      outside = fs.mkdtempSync(path.join(os.tmpdir(), "rad-outside-"));
+    });
+    afterEach(() => {
+      fs.rmSync(outside, { recursive: true, force: true });
+    });
+
+    it("refuses a bicepconfig.json that links outside the artifacts directory", () => {
+      fs.writeFileSync(
+        path.join(outside, "bicepconfig.json"),
+        JSON.stringify({ extensions: { radius: "br:registry/outside:v1" } })
+      );
+      fs.symlinkSync(
+        path.join(outside, "bicepconfig.json"),
+        path.join(ws, "bicepconfig.json"),
+        "file"
+      );
+
+      expect(() =>
+        writeBicepCompileConfig(dir, ws, undefined, DERIVED)
+      ).toThrow("bicepconfig.json resolves outside");
+      expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
+    });
+
+    it("refuses an extension artifact that links outside the artifacts directory", () => {
+      fs.writeFileSync(path.join(outside, "custom-types.tgz"), "OUTSIDE");
+      fs.symlinkSync(
+        path.relative(ws, path.join(outside, "custom-types.tgz")),
+        path.join(ws, "custom-types.tgz"),
+        "file"
+      );
+      fs.writeFileSync(
+        path.join(ws, "bicepconfig.json"),
+        JSON.stringify({
+          extensions: { radius: DERIVED, customTypes: "./custom-types.tgz" }
+        })
+      );
+
+      expect(() =>
+        writeBicepCompileConfig(dir, ws, undefined, DERIVED)
+      ).toThrow("Extension artifact ./custom-types.tgz resolves outside");
+      expect(fs.existsSync(path.join(dir, "custom-types.tgz"))).toBe(false);
+    });
+
+    it("compiles with links that stay inside the artifacts directory", () => {
+      fs.mkdirSync(path.join(ws, "shared"));
+      fs.writeFileSync(
+        path.join(ws, "shared", "bicepconfig.json"),
+        JSON.stringify({
+          extensions: {
+            radius: "br:registry/inside:v1",
+            customTypes: "./custom-types.tgz"
+          }
+        })
+      );
+      fs.writeFileSync(path.join(ws, "shared", "types.tgz"), "INSIDE");
+      fs.symlinkSync(
+        path.join("shared", "bicepconfig.json"),
+        path.join(ws, "bicepconfig.json"),
+        "file"
+      );
+      fs.symlinkSync(
+        path.join("shared", "types.tgz"),
+        path.join(ws, "custom-types.tgz"),
+        "file"
+      );
+
+      writeBicepCompileConfig(dir, ws, undefined, DERIVED);
+
+      expect(readConfig().extensions.radius).toBe("br:registry/inside:v1");
+      const copied = path.join(dir, "custom-types.tgz");
+      expect(fs.readFileSync(copied, "utf8")).toBe("INSIDE");
+      expect(fs.lstatSync(copied).isSymbolicLink()).toBe(false);
+    });
+  });
+
   it("preserves a pinned extensions.radius reference from the repository config", () => {
     // The canvas must compile against the repository's exact pinned extension,
     // not a floating edge tag, otherwise validation runs against a different

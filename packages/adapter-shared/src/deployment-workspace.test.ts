@@ -97,6 +97,79 @@ describe("deployment workspace file and Git bindings", () => {
     }
   });
 
+  it("refuses files that resolve outside the workspace through symlinks", async () => {
+    const parent = await fs.mkdtemp(
+      path.join(os.tmpdir(), "radius-deploy-links-")
+    );
+    const root = path.join(parent, "workspace");
+    const outside = path.join(parent, "outside");
+    const directoryLink = process.platform === "win32" ? "junction" : "dir";
+    try {
+      await fs.mkdir(path.join(root, ".radius"), { recursive: true });
+      await fs.mkdir(outside);
+      await fs.writeFile(path.join(outside, "app.bicep"), "outside model");
+      await fs.symlink(
+        path.join(outside, "app.bicep"),
+        path.join(root, ".radius", "app.bicep"),
+        "file"
+      );
+      await fs.symlink(
+        path.join("..", "..", "outside", "app.bicep"),
+        path.join(root, ".radius", "relative.bicep"),
+        "file"
+      );
+      await fs.symlink(outside, path.join(root, "linked"), directoryLink);
+
+      for (const repoPath of [
+        ".radius/app.bicep",
+        ".radius/relative.bicep",
+        "linked/app.bicep"
+      ]) {
+        await expect(readWorkspaceFile(root, repoPath)).rejects.toThrow(
+          `Path escapes workspace: ${repoPath}`
+        );
+      }
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("reads symlinks that stay inside the workspace", async () => {
+    const parent = await fs.mkdtemp(
+      path.join(os.tmpdir(), "radius-deploy-links-")
+    );
+    const root = path.join(parent, "workspace");
+    const directoryLink = process.platform === "win32" ? "junction" : "dir";
+    try {
+      await fs.mkdir(path.join(root, ".radius"), { recursive: true });
+      await fs.writeFile(path.join(root, "model.bicep"), "inside model");
+      await fs.symlink(
+        path.join("..", "model.bicep"),
+        path.join(root, ".radius", "app.bicep"),
+        "file"
+      );
+      await fs.symlink(
+        path.join(root, "missing.bicep"),
+        path.join(root, ".radius", "dangling.bicep"),
+        "file"
+      );
+      await fs.symlink(root, path.join(parent, "alias"), directoryLink);
+
+      expect(await readWorkspaceFile(root, ".radius/app.bicep")).toBe(
+        "inside model"
+      );
+      expect(
+        await readWorkspaceFile(path.join(parent, "alias"), ".radius/app.bicep")
+      ).toBe("inside model");
+      expect(
+        await readWorkspaceFile(root, ".radius/dangling.bicep")
+      ).toBeNull();
+      expect(await readWorkspaceFile(root, ".radius")).toBeNull();
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
   it("preserves trimmed and verbatim Git output and reports unavailable workspaces", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "radius-deploy-git-"));
     try {

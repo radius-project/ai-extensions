@@ -1,4 +1,7 @@
 import { createEnvironmentOperationExecution } from "./runtime/environment-operation-execution.js";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import {
   remediationView,
@@ -44,7 +47,8 @@ import {
   DEPLOY_BRANCH_NOT_PUSHED_KIND,
   DEPLOY_OIDC_SUBJECT_CASE_MISMATCH_KIND,
   DEPLOY_CLOUD_AUTH_DRIFT_KIND,
-  DEPLOY_RUN_UNCONFIRMED_KIND
+  DEPLOY_RUN_UNCONFIRMED_KIND,
+  workspaceModelRevision
 } from "./server.js";
 import { createEnvironmentExecutionOwner } from "./runtime/environment-execution-owner.js";
 import { createEnvironmentAccountContext } from "./runtime/environment-account-context.js";
@@ -238,6 +242,54 @@ describe("resolveDeployStatus", () => {
         state: "in_progress"
       })
     ).toBe("pending");
+  });
+});
+
+describe("workspaceModelRevision", () => {
+  it("reports the workspace model, a refused model, and no model as distinct revisions", async () => {
+    const parent = await fs.mkdtemp(path.join(os.tmpdir(), "radius-revision-"));
+    const workspace = path.join(parent, "workspace");
+    const model = path.join(workspace, ".radius", "app.bicep");
+    const outside = path.join(parent, "outside.bicep");
+    const state: CanvasState = {
+      workspacePath: workspace,
+      workspaceRepo: "owner/repo",
+      workspaceBranch: "main",
+      graphFromWorkspace: true,
+      graphTargetRepo: "owner/repo",
+      graphBranch: "main"
+    };
+    try {
+      await fs.mkdir(path.dirname(model), { recursive: true });
+      await fs.writeFile(model, "extension radius");
+      await fs.writeFile(outside, "outside model");
+      expect(await workspaceModelRevision(state)).toBe(
+        graphDefinitionHash("extension radius", "")
+      );
+
+      await fs.rm(model);
+      await fs.symlink(outside, model, "file");
+      const refused = await workspaceModelRevision(state);
+      expect(refused).toMatch(/^[0-9a-f]{64}$/);
+      expect(refused).not.toBe(graphDefinitionHash("outside model", ""));
+      // Edits to the outside file are invisible: Radius never reads it.
+      await fs.writeFile(outside, "edited outside model");
+      expect(await workspaceModelRevision(state)).toBe(refused);
+
+      await fs.rm(model);
+      expect(await workspaceModelRevision(state)).toBeNull();
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["no instance state", undefined],
+    ["a remote graph", { graphTargetRepo: "owner/repo", graphBranch: "main" }],
+    ["no graph repository", { graphFromWorkspace: true, graphBranch: "main" }],
+    ["no graph branch", { graphFromWorkspace: true, graphTargetRepo: "o/r" }]
+  ])("reports no revision for %s", async (_label, state) => {
+    expect(await workspaceModelRevision(state)).toBeNull();
   });
 });
 
