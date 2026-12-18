@@ -543,6 +543,8 @@ export function createAwsEnvironmentAccess<Operation>(
           accountId: claimant.accountId,
           region: claimant.region,
           cluster: claimant.cluster,
+          // Always present: classifyProvider names AWS by this variable.
+          roleArn: variables.AWS_ROLE_ARN,
           // Only subjects proven to be this repository's. Another may be
           // presented by other repositories too, so the access entry has to
           // stay while the role trusts it.

@@ -1923,6 +1923,19 @@ describe("AWS environment access removal of the cluster's access entry", () => {
     expect(h.find("eks delete-access-entry")).toBeUndefined();
   });
 
+  it("removes the entry when another environment on the cluster uses another role", async () => {
+    const h = withEnvironments({
+      prod: {
+        ...awsEnvironment("shop", [PROD]),
+        AWS_ROLE_ARN: `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`
+      }
+    });
+    expect(await remove(h)).toMatchObject({
+      ok: true,
+      removed: expect.arrayContaining([`access entry for ${ROLE} on shop`])
+    });
+  });
+
   // `repository_owner:octo:environment:prod` is presented by every
   // repository of octo, not only this one.
   it.each([

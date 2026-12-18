@@ -1196,6 +1196,8 @@ export interface AwsEnvironmentUsage {
   readonly accountId: string;
   readonly region: string;
   readonly cluster: string;
+  // The deploy role its AWS_ROLE_ARN names; empty when it records none.
+  readonly roleArn: string;
   // The subjects its setup recorded; empty when it recorded none.
   readonly trustSubjects: readonly string[];
 }
@@ -1288,6 +1290,20 @@ function usesCluster(
     matches(environment.cluster, scope.cluster) &&
     matches(environment.accountId, scope.accountId) &&
     matches(environment.region, scope.region)
+  );
+}
+
+// IAM role names are unique in an account whatever their path or case. A role
+// the other environment did not record, or that Radius can't read, counts as
+// the same, as in `usesCluster`.
+function usesRole(environment: AwsEnvironmentUsage, roleArn: string): boolean {
+  const listed = parseAwsRoleArn(environment.roleArn);
+  const target = parseAwsRoleArn(roleArn);
+  if (!listed || !target) return true;
+  return (
+    listed.partition === target.partition &&
+    listed.accountId === target.accountId &&
+    sameText(listed.roleName, target.roleName)
   );
 }
 
@@ -1411,8 +1427,9 @@ interface AccessEntryRequest extends AccessEntryTarget {
 
 // Remove the deploy identity's access entry on the environment's cluster when
 // nothing else can use it. EKS grants the entry to whoever assumes the role,
-// so it stays while another environment of the repository is on the cluster,
-// or while the role's trust lets in anyone those environments did not record.
+// so it stays while another environment of the repository uses the role on
+// the cluster, or while the role's trust lets in anyone those environments did
+// not record.
 // A picked role is never cleaned up, because another repository may use it on
 // the same cluster and Radius cannot see that repository's environments. Only
 // an entry setup tagged is removed, so one an administrator made stays.
@@ -1467,8 +1484,10 @@ async function removeUnusedAccessEntry(
     };
   }
   const sharing = listing.environments
-    .filter((environment) =>
-      usesCluster(environment, { accountId, region, cluster })
+    .filter(
+      (environment) =>
+        usesCluster(environment, { accountId, region, cluster }) &&
+        usesRole(environment, request.roleArn)
     )
     .map((environment) => environment.name);
   if (sharing.length > 0) {

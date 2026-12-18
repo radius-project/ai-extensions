@@ -1501,6 +1501,7 @@ describe("removeAwsEnvironmentFromRole", () => {
     accountId: ACCOUNT,
     region: "us-east-1",
     cluster: "storefront",
+    roleArn: ROLE_ARN,
     trustSubjects: [PROD]
   };
 
@@ -1989,6 +1990,62 @@ describe("removeAwsEnvironmentFromRole", () => {
         `${ENTRY}, because environments prod, qa still use that cluster`
       );
     });
+
+    it.each([
+      [
+        "the role named in another case",
+        `arn:aws:iam::${ACCOUNT}:role/${ROLE.toUpperCase()}`
+      ],
+      ["the role under a path", `arn:aws:iam::${ACCOUNT}:role/team/${ROLE}`],
+      ["no role", ""],
+      ["a role ARN Radius can't read", ROLE]
+    ])(
+      "keeps the entry while another environment on the cluster records %s",
+      async (_label, roleArn) => {
+        const aws = fakeAws(lastEnvironment);
+        const result = await remove(aws, {
+          ok: true,
+          environments: [
+            { ...prod, region: "us-west-2", cluster: "shop", roleArn }
+          ]
+        });
+        expect(result.ok && result.kept).toContain(
+          `${ENTRY}, because environment prod still uses that cluster`
+        );
+        expect(aws.find("eks delete-access-entry")).toBeUndefined();
+      }
+    );
+
+    it.each([
+      ["another role", `arn:aws:iam::${ACCOUNT}:role/${ROLE}-docs`],
+      [
+        "a role of this name in another account",
+        `arn:aws:iam::210987654321:role/${ROLE}`
+      ],
+      [
+        "a role of this name in another partition",
+        `arn:aws-us-gov:iam::${ACCOUNT}:role/${ROLE}`
+      ]
+    ])(
+      "removes the entry when the other environment on the cluster uses %s",
+      async (_label, roleArn) => {
+        const aws = fakeAws({
+          ...lastEnvironment,
+          "iam get-role": ok(managedRole([DEV]))
+        });
+        const result = await remove(aws, {
+          ok: true,
+          environments: [
+            { ...prod, region: "us-west-2", cluster: "shop", roleArn }
+          ]
+        });
+        expect(result).toMatchObject({
+          ok: true,
+          removed: expect.arrayContaining([`access entry for ${ROLE} on shop`])
+        });
+        expect(aws.find("eks delete-access-entry")).toBeDefined();
+      }
+    );
 
     it.each([
       [
@@ -3362,6 +3419,7 @@ describe("rollbackAwsSetupChanges", () => {
           accountId: ACCOUNT,
           region: "us-west-2",
           cluster: "shop",
+          roleArn: ROLE_ARN,
           trustSubjects: [OTHER]
         }
       ]
