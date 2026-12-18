@@ -856,6 +856,18 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       prompts,
       write,
       git: (...args: string[]) => git(workspace, ...args),
+      // A commit that reaches the branch on GitHub without the workspace, as
+      // Radius commits the deploy workflows through the API.
+      commitOnGitHub(path: string, text: string) {
+        const clone = join(root, "github");
+        git(root, "clone", "--quiet", "--branch", "feature", origin, clone);
+        mkdirSync(join(clone, path, ".."), { recursive: true });
+        writeFileSync(join(clone, path), text);
+        git(clone, "add", "--", path);
+        git(clone, "commit", "--quiet", "-m", `Add ${path}`);
+        git(clone, "push", "--quiet", "origin", "feature");
+        rmSync(clone, { recursive: true, force: true });
+      },
       async panel() {
         const entry = await server.getOrCreateServer("panel", "planned");
         Object.assign(entry.state, {
@@ -931,29 +943,47 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     expect(h.prompts[1].prompt).not.toContain("radius-app-");
     expect(h.monitored).not.toHaveBeenCalled();
 
+    // Radius committed the deploy workflow to the branch on GitHub, so the
+    // workspace is behind and a plain push would be rejected.
+    h.commitOnGitHub(".github/workflows/radius.yml", "name: radius\n");
     // Copilot runs the prompt's commands as written, after the user says yes.
-    const commands = /```console\n([^`]*)\n```/.exec(h.prompts[1].prompt);
-    if (!commands) throw new Error("The prompt has no commands.");
-    expect(h.git("status", "--porcelain", "-uall", "--", ".radius")).not.toBe(
-      ""
-    );
-    for (const line of commands[1].split("\n")) {
+    const publish = h.prompts[1].prompt;
+    const run = (line: string) => {
       expect(line.startsWith("git ")).toBe(true);
-      h.git(
+      return h.git(
         ...line
           .slice(4)
           .split(/ (?=(?:[^"]*"[^"]*")*[^"]*$)/)
           .map((token) => token.replace(/^"|"$/g, ""))
       );
-    }
-    expect(h.prompts[1].prompt).toContain(
-      "Then run `git push -u origin feature`."
+    };
+    const commands = /```console\n([^`]*)\n```/.exec(publish);
+    if (!commands) throw new Error("The prompt has no commands.");
+    expect(h.git("status", "--porcelain", "-uall", "--", ".radius")).not.toBe(
+      ""
     );
-    h.git("push", "--quiet", "-u", "origin", "feature");
-    expect(h.git("status", "--porcelain")).toBe("M README.md");
-    expect(h.git("log", "-1", "--format=%s")).toBe(
+    for (const line of commands[1].split("\n")) run(line);
+    const modelCommit = h.git("rev-parse", "HEAD");
+    expect(() => h.git("push", "origin", "feature")).toThrow(/rejected/);
+    for (const line of [
+      "git ls-remote --exit-code --heads origin feature",
+      "git fetch origin feature",
+      "git log --oneline HEAD..FETCH_HEAD",
+      "git merge --no-edit FETCH_HEAD",
+      "git push -u origin feature"
+    ]) {
+      expect(publish).toContain(`\`${line}\``);
+      if (line === "git log --oneline HEAD..FETCH_HEAD")
+        expect(run(line)).toContain("Add .github/workflows/radius.yml");
+      else run(line);
+    }
+    // The merge keeps the workspace's own commit as it was.
+    expect(h.git("rev-parse", "HEAD^1")).toBe(modelCommit);
+    expect(h.git("log", "-1", "--format=%s", modelCommit)).toBe(
       "Add Radius application model"
     );
+    expect(publish).toContain("Merge, never rebase");
+    expect(h.git("status", "--porcelain")).toBe("M README.md");
 
     const deployed = await post(entry, "/api/deploy", click);
     expect(deployed.status, await deployed.clone().text()).toBe(200);

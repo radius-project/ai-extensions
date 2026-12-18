@@ -176,16 +176,26 @@ export function deployPreparationPrompt(
         " If a stage fails or stops, tell the user which stage stopped and why, and that nothing was deployed, and stop."
     );
   const status = `git status --porcelain -uall -- ${paths.split(",").join(" ")}`;
+  // Radius commits the deploy workflows to the branch on GitHub through the
+  // API, so a branch deployed before is often ahead of the workspace and a
+  // plain push is rejected. Merging keeps the workspace's commits, and their
+  // signatures, as they are; a rebase would rewrite them.
+  const remote = `git ls-remote --exit-code --heads origin ${branch}`;
+  const fetch = `git fetch origin ${branch}`;
+  const ahead = "git log --oneline HEAD..FETCH_HEAD";
   steps.push(
     `The deploy runs on GitHub Actions from branch \`${branch}\` as it is on GitHub. ` +
-      (paths ?
-        `Run \`${status}\` to list the files you would commit. Ask the user once whether you may commit them, naming each file, and push \`${branch}\` to GitHub`
-      : `Ask the user once whether you may push \`${branch}\` to GitHub`) +
+      (paths ? `Run \`${status}\` to list the files you would commit. ` : "") +
+      `Run \`${remote}\`. If it exits 2, the branch is not on GitHub yet. If it exits 0, run \`${fetch}\` and \`${ahead}\` to list the commits GitHub has that this workspace lacks, such as the deploy workflows Radius adds. If one of these commands fails, tell the user what failed and that nothing was deployed, and stop. ` +
+      `Ask the user once whether you may ` +
+      (paths ? "commit the listed files, naming each one, " : "") +
+      `merge the listed commits, naming each one, and push \`${branch}\` to GitHub` +
       `, and then deploy to environment \`${environment}\`. Do not commit or push without a yes. If they do not say yes, tell them that nothing was deployed and that selecting Deploy in the Radius canvas asks again, and stop.`,
     `Run \`git branch --show-current\` again, and if it does not print \`${branch}\`, tell the user that the workspace changed branch and nothing was deployed, and stop. ` +
       (paths ?
-        `Run \`${status}\` again. If it lists a file the user did not approve, ask again before you continue. If it lists files, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. Then run \`${push}\`.`
-      : `Then run \`${push}\`.`) +
+        `Run \`${status}\` again. If it lists a file the user did not approve, ask again before you continue. If it lists files, run these commands in order:\n\n\`\`\`console\n${commands.slice(0, -1).join("\n")}\n\`\`\`\n\nStage and commit only these paths. `
+      : "") +
+      `If the branch is on GitHub, run \`${fetch}\` and \`${ahead}\` again. If it lists a commit the user did not approve, ask again before you continue. If it lists commits, run \`git merge --no-edit FETCH_HEAD\`. Merge, never rebase: a rebase rewrites this workspace's commits and drops their signatures. If the merge stops on a conflict, run \`git merge --abort\`, tell the user, and stop. Then run \`${push}\`.` +
       " Run them from this session's workspace. If a command fails, tell the user what failed and that nothing was deployed, and stop.",
     `Call the radius_deploy tool with repo ${JSON.stringify(repo)}, branch ${JSON.stringify(branch)}, environment ${JSON.stringify(environment)}, and provider ${JSON.stringify(provider)}. Then poll the radius_deploy_status tool with the observationId it returns until it reports success or failed, and tell the user the result and the workflow run URL. If it fails, tell the user why, and ask before you change the model or deploy again.`
   );

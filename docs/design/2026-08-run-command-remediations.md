@@ -78,10 +78,7 @@ When it finishes, the callout points back at **Verify Credentials**.
 
 #### User story 2
 
-A user deploys from a branch that was never pushed. The deploying page shows
-`git push -u origin feature-branch`. Because a remote write is high impact, the
-first click asks again in place, naming what will change. The second click hands
-it off. **Cancel** leaves the branch untouched and says so.
+A user deploys from a branch that was never pushed. The deploying page showed `git push -u origin feature-branch`, asked again in place because a remote write is high impact, and handed the push off on the second click. Since #1524 the panel offers **Push and deploy with Copilot** instead: Copilot names the files and commits it would publish, asks once in the chat, and only after a yes commits, pushes, and deploys. The user does not select Deploy again.
 
 ## User experience
 
@@ -228,6 +225,8 @@ deployment at all. The push remediation exists because the canvas could not
 deploy, but retrying the deploy is the user's action in the canvas, so naming it
 in the agent's prompt only invites the agent to take it. The stand-in reads
 `Committing the generated Radius files and pushing <branch> to GitHub.`
+
+Since #1524 the deploying page no longer hands off the `git-push-branch` prompt. Its **Push and deploy with Copilot** action queues a different prompt, `deployPreparationPrompt` in `src/deploy-tools.ts`, whose job is to publish and then deploy: it reuses the `git-push-branch` commands, asks the user once in the chat, and calls `radius_deploy` only after the push. The `git-push-branch` prompt itself still never mentions deployment.
 
 `remediationView(id, params)` is the projection that travels to a UI. When the
 registry refuses, it still returns a complete view with `runnable: false` and

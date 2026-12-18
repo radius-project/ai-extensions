@@ -754,6 +754,12 @@ describe("deployRepairHandoffPrompt", () => {
     expect(out.match(/----- END DEPLOY ERROR -----/g)).toHaveLength(1);
   });
 
+  it("tells the agent to merge, not rebase, when the repair push is behind", () => {
+    expect(deployRepairHandoffPrompt("octo/app", "main", failure)).toContain(
+      "If the push is rejected as behind, fetch and merge (never rebase), then push again."
+    );
+  });
+
   it("caps a huge error so one failure cannot swamp the context", () => {
     const out = deployRepairHandoffPrompt("octo/app", "main", {
       error: "x".repeat(DEPLOY_ERROR_CHAR_CAP * 3)
