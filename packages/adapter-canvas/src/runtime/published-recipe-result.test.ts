@@ -20,7 +20,8 @@ describe("publishedRecipeResult", () => {
     expect(
       publishedRecipeResult(reference, {
         status: "denied",
-        reason: "GHCR refused an anonymous pull with HTTP 401."
+        reason: "GHCR refused an anonymous pull with HTTP 401.",
+        name: "contoso/shop/recipes/widgets"
       })
     ).toBe(
       `${published} The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull with HTTP 401. Before the app deploys, make the package ghcr.io/contoso/shop/recipes/widgets public: open https://github.com/users/contoso/packages/container/shop%2Frecipes%2Fwidgets/settings, and under Danger Zone choose Change visibility, then Public. Anyone can then pull the Recipe, and GitHub cannot make a public package private again. Tell the user this step.`
@@ -38,34 +39,18 @@ describe("publishedRecipeResult", () => {
     expect(result).not.toContain("Change visibility");
   });
 
-  it("names the package of a digest target without the digest", () => {
-    const digest = `sha256:${"1".repeat(64)}`;
-    const result = publishedRecipeResult(
-      `br:ghcr.io/contoso/shop/recipes/widgets@${digest}`,
-      {
-        status: "denied",
-        reason: "GHCR refused an anonymous pull with HTTP 401."
-      }
-    );
-    expect(result).toContain(
-      "make the package ghcr.io/contoso/shop/recipes/widgets public: open https://github.com/users/contoso/packages/container/shop%2Frecipes%2Fwidgets/settings,"
-    );
-  });
-
   it.each([
-    ["br:ghcr.io/contoso/shop:2.0.1", "shop"],
-    [
-      "br:ghcr.io/contoso/shop/recipes/widgets-aws:v1",
-      "shop%2Frecipes%2Fwidgets-aws"
-    ]
-  ])("encodes the package name of %s in the settings link", (target, name) => {
+    ["contoso/shop", "shop"],
+    ["contoso/shop/recipes/widgets-aws", "shop%2Frecipes%2Fwidgets-aws"]
+  ])("encodes the package name of %s in the settings link", (name, encoded) => {
     expect(
-      publishedRecipeResult(target, {
+      publishedRecipeResult(`br:ghcr.io/${name}:v1`, {
         status: "denied",
-        reason: "GHCR refused an anonymous pull with HTTP 403."
+        reason: "GHCR refused an anonymous pull with HTTP 403.",
+        name
       })
     ).toContain(
-      `https://github.com/users/contoso/packages/container/${name}/settings,`
+      `make the package ghcr.io/${name} public: open https://github.com/users/contoso/packages/container/${encoded}/settings,`
     );
   });
 });

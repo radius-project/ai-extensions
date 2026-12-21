@@ -30,11 +30,15 @@ interface Options {
   maxResponseBytes?: number;
 }
 
-export interface AnonymousPull {
-  readonly status: "pullable" | "denied" | "unknown";
-  // What the registry answered, or why nothing was checked, as a sentence.
-  readonly reason: string;
-}
+// `reason` says what the registry answered, or why nothing was checked, as a
+// sentence. `name` is the GHCR repository that refused, `<owner>/<path>`.
+export type AnonymousPull =
+  | { readonly status: "pullable" | "unknown"; readonly reason: string }
+  | {
+      readonly status: "denied";
+      readonly reason: string;
+      readonly name: string;
+    };
 
 export class RecipeRequestError extends Error {
   readonly status: number;
@@ -221,6 +225,48 @@ async function anonymousManifest(
   return { authorization, manifest };
 }
 
+// Checks that a manifest is a Bicep Recipe: an OCI image manifest, with the
+// requested and advertised digest, that has one bounded Bicep template layer.
+function recipeTemplateLayer(
+  response: { bytes: Uint8Array; declaredDigest: string | null },
+  requestedDigest: string | undefined,
+  maxResponseBytes: number
+): { manifestDigest: string; layer: { digest: string; size: number } } {
+  const manifestDigest = digest(response.bytes);
+  if (
+    (requestedDigest && requestedDigest !== manifestDigest) ||
+    (response.declaredDigest && response.declaredDigest !== manifestDigest)
+  ) {
+    throw new Error(
+      "Recipe manifest digest does not match the requested or advertised identity."
+    );
+  }
+  const manifest = parseObject(response.bytes);
+  if (manifest.schemaVersion !== 2 || !Array.isArray(manifest.layers)) {
+    throw new Error("Recipe artifact is not an OCI image manifest.");
+  }
+  const layers = manifest.layers.filter(
+    (layer: unknown) =>
+      isObject(layer) && layer.mediaType === TEMPLATE_MEDIA_TYPE
+  );
+  const layer: unknown = layers[0];
+  if (
+    layers.length !== 1 ||
+    !isObject(layer) ||
+    typeof layer.digest !== "string" ||
+    !DIGEST.test(layer.digest) ||
+    !Number.isSafeInteger(layer.size) ||
+    typeof layer.size !== "number" ||
+    layer.size <= 0 ||
+    layer.size > maxResponseBytes
+  ) {
+    throw new Error(
+      "Recipe manifest must identify one bounded Bicep template layer."
+    );
+  }
+  return { manifestDigest, layer: { digest: layer.digest, size: layer.size } };
+}
+
 const OCI_PATH_COMPONENT = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/u;
 const OCI_TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
 
@@ -230,15 +276,20 @@ const PULLABLE: AnonymousPull = {
 };
 
 /**
- * Classify an error that an anonymous GHCR pull threw. Only a refusal, HTTP
- * 401, 403, or 404, is `denied`. Every other failure is `unknown`.
+ * Classify an error that an anonymous pull of the GHCR repository `name` threw.
+ * Only a refusal, HTTP 401, 403, or 404, is `denied`. Every other failure is
+ * `unknown`.
  */
-export function classifyAnonymousPullFailure(error: unknown): AnonymousPull {
+export function classifyAnonymousPullFailure(
+  error: unknown,
+  name: string
+): AnonymousPull {
   if (error instanceof RecipeRequestError) {
     return [401, 403, 404].includes(error.status) ?
         {
           status: "denied",
-          reason: `GHCR refused an anonymous pull with HTTP ${error.status}.`
+          reason: `GHCR refused an anonymous pull with HTTP ${error.status}.`,
+          name
         }
       : {
           status: "unknown",
@@ -258,13 +309,12 @@ export function classifyAnonymousPullFailure(error: unknown): AnonymousPull {
 }
 
 /**
- * Check whether a client without credentials can pull a Bicep Recipe, as a
- * deploy pulls it. `reference` is `<registry>/<name>:<tag>` or
- * `<registry>/<name>@sha256:<digest>`.
+ * Check whether a client without credentials can pull a Bicep Recipe, as
+ * Radius pulls it when the Environment sets no registry credentials.
+ * `reference` is `<registry>/<name>:<tag>` or `<registry>/<name>@sha256:<digest>`.
  *
- * Only ghcr.io is checked. Cluster nodes can pull from other registries, such
- * as an attached ACR or ECR, with their own identity, so an anonymous failure
- * there proves nothing.
+ * Only the GHCR anonymous token flow is implemented, so other registries
+ * return `unknown` without a request.
  *
  * The check asks only for an OCI image manifest, which `rad bicep publish`
  * writes. GHCR answers 404 for a public container image whose manifest is an
@@ -283,7 +333,7 @@ export async function checkAnonymousPull(
   if (slash > 0 && registry !== "ghcr.io") {
     return {
       status: "unknown",
-      reason: `Anonymous pulls are checked only on ghcr.io, so ${registry} was not checked.`
+      reason: `Only the GHCR anonymous token flow is implemented, so ${registry} was not checked.`
     };
   }
   const path = reference.slice(slash + 1);
@@ -303,9 +353,19 @@ export async function checkAnonymousPull(
     };
   }
   try {
-    await anonymousManifest(registry, name, version, options);
+    const { manifest } = await anonymousManifest(
+      registry,
+      name,
+      version,
+      options
+    );
+    recipeTemplateLayer(
+      manifest,
+      at >= 0 ? version : undefined,
+      options.maxResponseBytes ?? MAX_BYTES
+    );
   } catch (error) {
-    return classifyAnonymousPullFailure(error);
+    return classifyAnonymousPullFailure(error, name);
   }
   return PULLABLE;
 }
@@ -366,39 +426,11 @@ export async function resolveRecipeImplementation(
     }
     const { authorization, manifest: manifestResponse } =
       await anonymousManifest(host, name, reference, options);
-    const manifestDigest = digest(manifestResponse.bytes);
-    if (
-      (match[3] && match[3] !== manifestDigest) ||
-      (manifestResponse.declaredDigest &&
-        manifestResponse.declaredDigest !== manifestDigest)
-    ) {
-      throw new Error(
-        "Recipe manifest digest does not match the requested or advertised identity."
-      );
-    }
-    const manifest = parseObject(manifestResponse.bytes);
-    if (manifest.schemaVersion !== 2 || !Array.isArray(manifest.layers)) {
-      throw new Error("Recipe artifact is not an OCI image manifest.");
-    }
-    const layers = manifest.layers.filter(
-      (layer: unknown) =>
-        isObject(layer) && layer.mediaType === TEMPLATE_MEDIA_TYPE
+    const { manifestDigest, layer } = recipeTemplateLayer(
+      manifestResponse,
+      match[3],
+      options.maxResponseBytes ?? MAX_BYTES
     );
-    const layer: unknown = layers[0];
-    if (
-      layers.length !== 1 ||
-      !isObject(layer) ||
-      typeof layer.digest !== "string" ||
-      !DIGEST.test(layer.digest) ||
-      !Number.isSafeInteger(layer.size) ||
-      typeof layer.size !== "number" ||
-      layer.size <= 0 ||
-      layer.size > (options.maxResponseBytes ?? MAX_BYTES)
-    ) {
-      throw new Error(
-        "Recipe manifest must identify one bounded Bicep template layer."
-      );
-    }
     const templateResponse = await request(
       `https://${host}/v2/${name}/blobs/${layer.digest}`,
       TEMPLATE_MEDIA_TYPE,

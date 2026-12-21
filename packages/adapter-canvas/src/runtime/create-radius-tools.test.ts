@@ -1329,7 +1329,8 @@ describe("RU-10: radius_publish_recipe", () => {
     const { tools, deps } = setup();
     deps.checkAnonymousPull = vi.fn(async () => ({
       status: "denied" as const,
-      reason: "GHCR refused an anonymous pull with HTTP 401."
+      reason: "GHCR refused an anonymous pull with HTTP 401.",
+      name: "acme/widgets/recipe"
     }));
     const result = await findTool(tools, "radius_publish_recipe").handler({
       file: ".radius/recipe.bicep",

@@ -643,18 +643,81 @@ describe("resolveRecipeImplementation", () => {
 });
 
 describe("checkAnonymousPull", () => {
-  const ghcrManifest = (status: number, tokenStatus = 200) =>
+  const recipeManifest = JSON.stringify(fixture().manifest);
+  const ghcrManifest = (
+    status: number,
+    tokenStatus = 200,
+    body = recipeManifest
+  ) =>
     vi.fn<typeof fetch>(async (url) =>
       String(url).includes("/token?") ?
         Response.json({ token: "anonymous-fixture" }, { status: tokenStatus })
-      : new Response("{}", { status })
+      : new Response(body, { status })
     );
+
+  it.each([
+    [
+      "<html>Sign in</html>",
+      "GHCR answered an anonymous pull with malformed JSON."
+    ],
+    [
+      recipeManifest.slice(0, -10),
+      "GHCR answered an anonymous pull with malformed JSON."
+    ],
+    [
+      "{}",
+      "The anonymous pull from GHCR failed: Recipe artifact is not an OCI image manifest."
+    ],
+    [
+      "[]",
+      "The anonymous pull from GHCR failed: Recipe artifact must contain a JSON object."
+    ],
+    [
+      JSON.stringify({ schemaVersion: 2, layers: [] }),
+      "The anonymous pull from GHCR failed: Recipe manifest must identify one bounded Bicep template layer."
+    ]
+  ])(
+    "does not call an HTTP 200 manifest body %j pullable",
+    async (body, reason) => {
+      expect(
+        await checkAnonymousPull("ghcr.io/contoso/shop/recipes/widgets:v1", {
+          fetchImpl: ghcrManifest(200, 200, body)
+        })
+      ).toEqual({ status: "unknown", reason });
+    }
+  );
+
+  it("returns the repository name without the digest of a refused digest reference", async () => {
+    expect(
+      await checkAnonymousPull(
+        `ghcr.io/contoso/shop/recipes/widgets@sha256:${"1".repeat(64)}`,
+        { fetchImpl: ghcrManifest(401) }
+      )
+    ).toEqual({
+      status: "denied",
+      reason: "GHCR refused an anonymous pull with HTTP 401.",
+      name: "contoso/shop/recipes/widgets"
+    });
+  });
+
+  it("does not call a manifest pullable when its digest is not the requested one", async () => {
+    expect(
+      await checkAnonymousPull(
+        `ghcr.io/contoso/shop/recipes/widgets@sha256:${"a".repeat(64)}`,
+        { fetchImpl: ghcrManifest(200) }
+      )
+    ).toEqual({
+      status: "unknown",
+      reason:
+        "The anonymous pull from GHCR failed: Recipe manifest digest does not match the requested or advertised identity."
+    });
+  });
 
   it.each([
     ["ghcr.io/contoso/shop/recipes/widgets:v1", "v1"],
     [
-      `ghcr.io/contoso/shop/recipes/widgets@sha256:${"a".repeat(64)}`,
-      `sha256:${"a".repeat(64)}`
+      `ghcr.io/contoso/shop/recipes/widgets@${sha(recipeManifest)}`,
+      sha(recipeManifest)
     ]
   ])(
     "pulls the manifest of %s with an anonymous token",
@@ -690,7 +753,8 @@ describe("checkAnonymousPull", () => {
       })
     ).toEqual({
       status: "denied",
-      reason: "GHCR refused an anonymous pull with HTTP 401."
+      reason: "GHCR refused an anonymous pull with HTTP 401.",
+      name: "contoso/shop/recipes/widgets"
     });
     expect(fetchImpl.mock.calls.map(([url]) => String(url))).toEqual([
       "https://ghcr.io/token?service=ghcr.io&scope=repository%3Acontoso%2Fshop%2Frecipes%2Fwidgets%3Apull",
@@ -698,21 +762,60 @@ describe("checkAnonymousPull", () => {
     ]);
   });
 
+  const name = "contoso/shop/recipes/widgets";
   it.each([
-    [401, 200, "denied", "GHCR refused an anonymous pull with HTTP 401."],
-    [403, 200, "denied", "GHCR refused an anonymous pull with HTTP 403."],
-    [200, 404, "denied", "GHCR refused an anonymous pull with HTTP 404."],
-    [429, 200, "unknown", "GHCR answered an anonymous pull with HTTP 429."],
-    [200, 503, "unknown", "GHCR answered an anonymous pull with HTTP 503."]
+    [
+      401,
+      200,
+      {
+        status: "denied",
+        reason: "GHCR refused an anonymous pull with HTTP 401.",
+        name
+      }
+    ],
+    [
+      403,
+      200,
+      {
+        status: "denied",
+        reason: "GHCR refused an anonymous pull with HTTP 403.",
+        name
+      }
+    ],
+    [
+      200,
+      404,
+      {
+        status: "denied",
+        reason: "GHCR refused an anonymous pull with HTTP 404.",
+        name
+      }
+    ],
+    [
+      429,
+      200,
+      {
+        status: "unknown",
+        reason: "GHCR answered an anonymous pull with HTTP 429."
+      }
+    ],
+    [
+      200,
+      503,
+      {
+        status: "unknown",
+        reason: "GHCR answered an anonymous pull with HTTP 503."
+      }
+    ]
   ])(
     "classifies a token answer of HTTP %s and a manifest answer of HTTP %s",
-    async (tokenStatus, manifestStatus, status, reason) => {
+    async (tokenStatus, manifestStatus, expected) => {
       const fetchImpl = ghcrManifest(manifestStatus, tokenStatus);
       expect(
         await checkAnonymousPull("ghcr.io/contoso/shop/recipes/widgets:v1", {
           fetchImpl
         })
-      ).toEqual({ status, reason });
+      ).toEqual(expected);
       expect(fetchImpl).toHaveBeenCalledTimes(tokenStatus === 200 ? 2 : 1);
     }
   );
@@ -734,7 +837,7 @@ describe("checkAnonymousPull", () => {
     async (reference, registry) => {
       expect(await checkAnonymousPull(reference)).toEqual({
         status: "unknown",
-        reason: `Anonymous pulls are checked only on ghcr.io, so ${registry} was not checked.`
+        reason: `Only the GHCR anonymous token flow is implemented, so ${registry} was not checked.`
       });
     }
   );
@@ -775,10 +878,14 @@ function parseError(text: string): unknown {
 describe("classifyAnonymousPullFailure", () => {
   it.each([401, 403, 404])("reports HTTP %s as a refusal", (status) => {
     expect(
-      classifyAnonymousPullFailure(new RecipeRequestError(status))
+      classifyAnonymousPullFailure(
+        new RecipeRequestError(status),
+        "contoso/shop"
+      )
     ).toEqual({
       status: "denied",
-      reason: `GHCR refused an anonymous pull with HTTP ${status}.`
+      reason: `GHCR refused an anonymous pull with HTTP ${status}.`,
+      name: "contoso/shop"
     });
   });
 
@@ -786,7 +893,10 @@ describe("classifyAnonymousPullFailure", () => {
     "does not report HTTP %s as a refusal",
     (status) => {
       expect(
-        classifyAnonymousPullFailure(new RecipeRequestError(status))
+        classifyAnonymousPullFailure(
+          new RecipeRequestError(status),
+          "contoso/shop"
+        )
       ).toEqual({
         status: "unknown",
         reason: `GHCR answered an anonymous pull with HTTP ${status}.`
@@ -797,7 +907,9 @@ describe("classifyAnonymousPullFailure", () => {
   it.each(['{"token":', "<html>rate limited</html>", ""])(
     "reports the malformed JSON body %j as unknown",
     (body) => {
-      expect(classifyAnonymousPullFailure(parseError(body))).toEqual({
+      expect(
+        classifyAnonymousPullFailure(parseError(body), "contoso/shop")
+      ).toEqual({
         status: "unknown",
         reason: "GHCR answered an anonymous pull with malformed JSON."
       });
@@ -805,7 +917,9 @@ describe("classifyAnonymousPullFailure", () => {
   );
 
   it("reports an aborted request as a timeout", () => {
-    expect(classifyAnonymousPullFailure(AbortSignal.abort().reason)).toEqual({
+    expect(
+      classifyAnonymousPullFailure(AbortSignal.abort().reason, "contoso/shop")
+    ).toEqual({
       status: "unknown",
       reason: "The anonymous pull from GHCR timed out."
     });
@@ -815,7 +929,9 @@ describe("classifyAnonymousPullFailure", () => {
     "Recipe registry did not return an anonymous pull token.",
     "Recipe artifact exceeded 5242880 bytes."
   ])("repeats this module's own message: %s", (message) => {
-    expect(classifyAnonymousPullFailure(new Error(message))).toEqual({
+    expect(
+      classifyAnonymousPullFailure(new Error(message), "contoso/shop")
+    ).toEqual({
       status: "unknown",
       reason: `The anonymous pull from GHCR failed: ${message}`
     });
@@ -828,7 +944,7 @@ describe("classifyAnonymousPullFailure", () => {
     new Error("https://cdn/?private-signature=secret"),
     "connection reset"
   ])("does not repeat other failures, such as %s", (error) => {
-    expect(classifyAnonymousPullFailure(error)).toEqual({
+    expect(classifyAnonymousPullFailure(error, "contoso/shop")).toEqual({
       status: "unknown",
       reason:
         "The anonymous pull from GHCR failed with a network error or an unreadable response."
