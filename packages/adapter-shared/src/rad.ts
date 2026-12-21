@@ -1188,43 +1188,55 @@ export function saveGraphJson(
   }
 }
 
-// realPathWithin - the real path of `file`, or null when no file is there. The
-// real path must stay inside `root` once symlinks are followed: the `..` checks
-// on references cannot see symlinks, and `radArtifactsDir` may be a workspace
-// `.radius/` holding repository content. A symlink that cannot be resolved is
-// refused rather than treated as missing.
-// The JavaScript resolver is used on purpose: the native one fails on some
-// Windows volumes, and this runs for every compile with a bicepconfig.json. It
-// keeps a link target's letter case, so a link that differs only in case is refused.
+// realPathWithin - the real path of `file`, or null when nothing exists on its
+// path below `root`, or `root` itself is absent. The real path must stay inside
+// `root` once symlinks are followed: the `..` checks on references cannot see
+// symlinks, and `radArtifactsDir` may be a workspace `.radius/` holding
+// repository content. The nearest existing entry on the path is checked, so a
+// symlinked directory without a target is refused rather than treated as a
+// missing file.
+// This uses the JavaScript resolver, unlike readWorkspaceFile. In production
+// `root` is a staging folder under the system temp folder, and the native
+// resolver throws EISDIR on Windows RAM disks made with ImDisk
+// (https://github.com/nodejs/node/issues/6861), which can hold that folder.
+// The JavaScript resolver keeps a link target's letter case, so a link inside
+// `root` whose target differs only in case is refused.
 function realPathWithin(
   root: string,
   file: string,
   label: string
 ): string | null {
-  try {
-    fs.lstatSync(file);
-  } catch (err) {
-    if (err instanceof Error && "code" in err && err.code === "ENOENT")
-      return null;
-    throw err;
+  const base = path.resolve(root);
+  const target = path.resolve(file);
+  let entry = target;
+  for (;;) {
+    try {
+      fs.lstatSync(entry);
+      break;
+    } catch (err) {
+      if (!(err instanceof Error && "code" in err && err.code === "ENOENT"))
+        throw err;
+      if (entry === base || path.dirname(entry) === entry) return null;
+      entry = path.dirname(entry);
+    }
   }
-  const realRoot = fs.realpathSync(root);
-  let realFile: string;
+  let realEntry: string;
   try {
-    realFile = fs.realpathSync(file);
+    realEntry = fs.realpathSync(entry);
   } catch (err) {
+    if (!(err instanceof Error && "code" in err && err.code === "ENOENT"))
+      throw err;
     throw new Error(
-      `${label} in ${root} is a symlink that cannot be resolved.`,
-      {
-        cause: err
-      }
+      `${label} in ${root} cannot be read: a symlink on its path has a target that does not exist.`,
+      { cause: err }
     );
   }
-  if (realFile !== realRoot && !realFile.startsWith(realRoot + path.sep))
+  const realRoot = fs.realpathSync(base);
+  if (realEntry !== realRoot && !realEntry.startsWith(realRoot + path.sep))
     throw new Error(
-      `${label} resolves outside ${root}. Radius compiles only files inside that directory.`
+      `${label} resolves through a symlink to a path outside ${root}. Radius compiles only files inside that directory.`
     );
-  return realFile;
+  return entry === target ? realEntry : null;
 }
 
 // copyLocalExtensionArtifact - copy a local extension artifact (e.g. the
@@ -1232,8 +1244,8 @@ function realPathWithin(
 // into the compile dir, preserving its relative path so bicep resolves it next
 // to bicepconfig.json. Refuses absolute or `..`-escaping references and is
 // best-effort: a missing file or copy error is logged and skipped. An artifact
-// that is a symlink outside `srcRoot`, or one that cannot be resolved, fails the
-// compile instead.
+// whose path leaves `srcRoot` through a symlink, or passes through a symlink
+// without a target, fails the compile instead.
 function copyLocalExtensionArtifact(
   srcRoot: string,
   destRoot: string,
@@ -1283,9 +1295,8 @@ function readRepositoryBicepConfig(
   log: Logger
 ): RepositoryBicepConfig {
   if (!radArtifactsDir) return { kind: "absent" };
-  // Outside the catch: a config that escapes or cannot be resolved fails the
-  // compile rather than falling back to the derived reference like an
-  // unreadable one.
+  // Outside the catch: a config refused because of a symlink fails the compile
+  // rather than falling back to the derived reference like an unreadable one.
   const configFile = realPathWithin(
     radArtifactsDir,
     path.join(radArtifactsDir, "bicepconfig.json"),
@@ -1342,9 +1353,9 @@ function requireRadiusExtensionRef(ref: string, reason: string): string {
  * `extensibility` and `ociEnabled` are force-enabled. A `radius` alias is
  * backfilled from `radiusExtensionRef` only when the repo config omits it, so
  * `extension radius` resolves; nothing else in the repo config is rewritten.
- * A bicepconfig.json or local extension artifact whose real path is outside
- * `radArtifactsDir` (a symlink out of the directory), or that is a symlink that
- * cannot be resolved, is refused with an error.
+ * A bicepconfig.json or local extension artifact whose path leaves
+ * `radArtifactsDir` through a symlink, or passes through a symlink without a
+ * target, is refused with an error.
  *
  * `radiusExtensionRef` is the reference derived from the rad binary that will
  * run the compile (see {@link resolveRadiusExtensionRef}). It is used only when

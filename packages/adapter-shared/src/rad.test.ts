@@ -2134,7 +2134,9 @@ describe("writeBicepCompileConfig", () => {
 
       expect(() =>
         writeBicepCompileConfig(dir, ws, undefined, DERIVED)
-      ).toThrow("bicepconfig.json resolves outside");
+      ).toThrow(
+        "bicepconfig.json resolves through a symlink to a path outside"
+      );
       expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
     });
 
@@ -2154,7 +2156,9 @@ describe("writeBicepCompileConfig", () => {
 
       expect(() =>
         writeBicepCompileConfig(dir, ws, undefined, DERIVED)
-      ).toThrow("Extension artifact ./custom-types.tgz resolves outside");
+      ).toThrow(
+        "Extension artifact ./custom-types.tgz resolves through a symlink to a path outside"
+      );
       expect(fs.existsSync(path.join(dir, "custom-types.tgz"))).toBe(false);
     });
 
@@ -2168,7 +2172,7 @@ describe("writeBicepCompileConfig", () => {
       expect(() =>
         writeBicepCompileConfig(dir, ws, undefined, DERIVED)
       ).toThrow(
-        /^bicepconfig\.json in .* is a symlink that cannot be resolved\.$/
+        /^bicepconfig\.json in .* cannot be read: a symlink on its path has a target that does not exist\.$/
       );
       expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
     });
@@ -2188,11 +2192,80 @@ describe("writeBicepCompileConfig", () => {
       const log = vi.fn();
 
       expect(() => writeBicepCompileConfig(dir, ws, log, DERIVED)).toThrow(
-        /^Extension artifact \.\/custom-types\.tgz in .* is a symlink that cannot be resolved\.$/
+        /^Extension artifact \.\/custom-types\.tgz in .* cannot be read: a symlink on its path has a target that does not exist\.$/
       );
       expect(log).not.toHaveBeenCalledWith(
         expect.stringContaining("extension artifact not found")
       );
+    });
+
+    it("refuses an extension artifact in a directory link without a target instead of skipping it", () => {
+      fs.symlinkSync(
+        path.join(outside, "missing-dir"),
+        path.join(ws, "linked"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+      fs.writeFileSync(
+        path.join(ws, "bicepconfig.json"),
+        JSON.stringify({
+          extensions: { radius: DERIVED, customTypes: "./linked/types.tgz" }
+        })
+      );
+      const log = vi.fn();
+
+      expect(() => writeBicepCompileConfig(dir, ws, log, DERIVED)).toThrow(
+        /^Extension artifact \.\/linked\/types\.tgz in .* cannot be read: a symlink on its path has a target that does not exist\.$/
+      );
+      expect(log).not.toHaveBeenCalledWith(
+        expect.stringContaining("extension artifact not found")
+      );
+    });
+
+    it("refuses an extension artifact in a directory link outside, even when the file is missing", () => {
+      fs.symlinkSync(
+        outside,
+        path.join(ws, "linked"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+      fs.writeFileSync(
+        path.join(ws, "bicepconfig.json"),
+        JSON.stringify({
+          extensions: { radius: DERIVED, customTypes: "./linked/types.tgz" }
+        })
+      );
+
+      expect(() =>
+        writeBicepCompileConfig(dir, ws, undefined, DERIVED)
+      ).toThrow(
+        "Extension artifact ./linked/types.tgz resolves through a symlink to a path outside"
+      );
+    });
+
+    it("refuses an artifacts directory link without a target instead of deriving a config", () => {
+      const linked = path.join(outside, "linked-radius");
+      fs.symlinkSync(
+        path.join(outside, "missing-radius"),
+        linked,
+        process.platform === "win32" ? "junction" : "dir"
+      );
+
+      expect(() =>
+        writeBicepCompileConfig(dir, linked, undefined, DERIVED)
+      ).toThrow(
+        /^bicepconfig\.json in .* cannot be read: a symlink on its path has a target that does not exist\.$/
+      );
+      expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
+    });
+
+    it("derives a config when the artifacts directory does not exist", () => {
+      writeBicepCompileConfig(
+        dir,
+        path.join(outside, "missing-radius"),
+        undefined,
+        DERIVED
+      );
+
+      expect(readConfig().extensions).toEqual({ radius: DERIVED });
     });
 
     // POSIX reports ENOTDIR when a regular file is used as a directory.
