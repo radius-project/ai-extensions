@@ -5584,6 +5584,23 @@ test.describe("Radius Canvas in Chromium", () => {
       "Radius could not push the deploy workflows to the default branch"
     );
     await expectNoWcagViolations(page);
+
+    // A refused delete of another environment does not resolve the pending
+    // merge, so the pull request link stays next to the refusal.
+    await setScenarioWithoutActiveDeployment(canvas, []);
+    const refusal = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/delete-environment" &&
+        response.request().method() === "POST"
+    );
+    await page.locator(".js-delete-env").first().click();
+    await page.getByRole("button", { name: "Delete environment" }).click();
+    expect((await refusal).status()).toBe(400);
+    await expect(page.locator("#env-error-banner")).toBeVisible();
+    await expect(banner).toBeVisible();
+    await expect(
+      banner.getByRole("link", { name: "Review the pull request →" })
+    ).toBeVisible();
   });
 
   test("shows GitHub App workflow permission recovery from the fake CLI in Chromium @safety", async ({
@@ -6646,6 +6663,54 @@ test.describe("Radius Canvas in Chromium", () => {
       }
     });
 
+    test("shows a refused save above Save when the credential form is in step 1 of New Environment @safety", async ({
+      page,
+      canvas
+    }) => {
+      await gotoCanvas(page, canvas, "environment");
+      await page.locator("#new-env-btn").click();
+      await page.locator("#env-profile-button").click();
+      await page.locator("#env-create-profile-link").click();
+      const host = page.locator("#env-cred-form-host");
+      await expect(host.locator("#cred-form-card")).toBeVisible();
+      await page.locator("#cred-provider-select").selectOption("aws");
+      await page.locator("#cred-name-input").fill("aws-wizard");
+      await page.locator("#aws-account-id").fill(AWS_ACCOUNT);
+      await page.locator("#aws-region").fill("us-east-2");
+      await page.locator("#btn-verify-aws").click();
+      const save = host.getByRole("button", { name: "Save & Continue" });
+      await expect(save).toBeEnabled();
+
+      const expired = defaultFakeCliScenario();
+      const sts = expired.commands.find(
+        (command) => command.tool === "aws" && command.argsPrefix?.[0] === "sts"
+      );
+      if (!sts) throw new Error("AWS STS command is not modeled");
+      sts.exitCode = 254;
+      sts.stdout = "";
+      sts.stderr =
+        "An error occurred (ExpiredToken) when calling the GetCallerIdentity operation: The security token included in the request is expired";
+      await canvas.setScenario(expired);
+      try {
+        await save.click();
+        const saveError = host.locator("#cred-save-error");
+        await expect(saveError).toBeVisible();
+        await expect(saveError).toHaveText(
+          "Could not save profile: The AWS credentials have expired. Refresh your configured credential provider, then verify again."
+        );
+        const errorBox = await saveError.boundingBox();
+        const saveBox = await save.boundingBox();
+        if (!errorBox || !saveBox)
+          throw new Error("The error or Save is not laid out");
+        expect(errorBox.y + errorBox.height).toBeLessThanOrEqual(saveBox.y);
+        await expect(save).toBeEnabled();
+        await expectNoWcagViolations(page);
+      } finally {
+        await canvas.setScenario(defaultFakeCliScenario());
+        await prepareCredentialStoreIsolation();
+      }
+    });
+
     test("shows a failed profile delete above the profile table and clears the creation banner @safety", async ({
       page,
       canvas
@@ -6679,7 +6744,7 @@ test.describe("Radius Canvas in Chromium", () => {
         await expect(deleteError).toBeVisible();
         await expect(deleteError).toHaveAttribute("role", "alert");
         await expect(deleteError).toHaveText(
-          "Could not delete the credential profile. Please try again."
+          'Could not delete the credential profile "aws-verification". Please try again.'
         );
         await expect(created).toBeHidden();
         await expect(deleteProfile).toBeEnabled();

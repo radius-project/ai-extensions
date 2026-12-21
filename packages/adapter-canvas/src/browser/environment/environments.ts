@@ -390,6 +390,10 @@ export function initializeEnvironmentPane(
   let active = true;
   let environmentRows: EnvironmentRecord[] = [];
   let editTarget = "";
+  // Rows share one error banner. A delete may not replace the error of a newer
+  // delete, so a late failure cannot hide why the newer one was refused.
+  let deleteRequests = 0;
+  let reportedDelete = 0;
 
   const cancelPoll = (): void => {
     if (pollTimer === null) return;
@@ -427,8 +431,15 @@ export function initializeEnvironmentPane(
     provider: string,
     button: DomElement
   ): void => {
-    // A new delete replaces whatever an earlier action reported.
-    hideTerminalBanners();
+    // The setup banners stay until a delete is accepted. A pull request that
+    // still has to merge is not resolved by a refused delete.
+    hideBanner("env-error-banner");
+    const request = ++deleteRequests;
+    const reportError = (message: string): void => {
+      if (request < reportedDelete) return;
+      reportedDelete = request;
+      showError(message);
+    };
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(ENVIRONMENT_DELETE_PATH, {
@@ -466,7 +477,7 @@ export function initializeEnvironmentPane(
               });
               return;
             }
-            showError(error || "Could not delete the environment.");
+            reportError(error || `Could not delete the environment "${name}".`);
             return;
           }
           // The request was accepted; deletion now runs as a tracked
@@ -478,7 +489,9 @@ export function initializeEnvironmentPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Env");
-          showError("Could not delete the environment. Please try again.");
+          reportError(
+            `Could not delete the environment "${name}". Please try again.`
+          );
         }
       );
   };

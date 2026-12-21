@@ -487,6 +487,10 @@ export function initializeCredentialsPane(
   let formContext: "standalone" | "wizard" = "standalone";
   let active = true;
   let saving = false;
+  // Rows share one error area. A delete may not replace the error of a newer
+  // delete, so a late failure cannot hide why the newer one was refused.
+  let deleteRequests = 0;
+  let reportedDelete = 0;
 
   const updateSaveState = (): void => {
     saveCredBtn.disabled =
@@ -764,6 +768,12 @@ export function initializeCredentialsPane(
   };
 
   const deleteCredentialProfile = (name: string, button: DomElement): void => {
+    const request = ++deleteRequests;
+    const reportError = (message: string): void => {
+      if (request < reportedDelete) return;
+      reportedDelete = request;
+      showInlineError(credDeleteError, message);
+    };
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(CREDENTIAL_DELETE_PATH, {
@@ -781,9 +791,8 @@ export function initializeCredentialsPane(
           const error = readString(result.body, "error");
           if (!result.ok || error !== "") {
             setButtonState(button, false, "Delete Profile");
-            showInlineError(
-              credDeleteError,
-              error || "Could not delete the credential profile."
+            reportError(
+              error || `Could not delete the credential profile "${name}".`
             );
             return;
           }
@@ -792,9 +801,8 @@ export function initializeCredentialsPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Profile");
-          showInlineError(
-            credDeleteError,
-            "Could not delete the credential profile. Please try again."
+          reportError(
+            `Could not delete the credential profile "${name}". Please try again.`
           );
         }
       );

@@ -1000,7 +1000,7 @@ describe("row actions", () => {
     expect(rows.remove.disabled).toBe(false);
     expectInlineError(
       page.elements.credDeleteError,
-      "Could not delete the credential profile."
+      'Could not delete the credential profile "acme-azure".'
     );
     expect(page.browser.net.calls).toHaveLength(3);
   });
@@ -1015,7 +1015,7 @@ describe("row actions", () => {
     expect(rows.remove.disabled).toBe(false);
     expectInlineError(
       page.elements.credDeleteError,
-      "Could not delete the credential profile. Please try again."
+      'Could not delete the credential profile "acme-azure". Please try again.'
     );
     expect(page.browser.net.calls).toHaveLength(3);
   });
@@ -1055,6 +1055,106 @@ describe("row actions", () => {
     await flushPromises();
     expect(page.elements.credSuccessBanner.style.display).toBe("none");
     expectInlineError(page.elements.credDeleteError, "profile in use");
+  });
+
+  it.each([
+    ["fails at the network", () => Promise.reject(new Error("offline"))],
+    [
+      "is refused",
+      () => jsonResponse({ error: "acme-a is busy." }, false, 500)
+    ],
+    ["is accepted", () => jsonResponse({ success: true })]
+  ])(
+    "keeps a newer delete's error when an older delete %s later",
+    async (outcome, olderReply: () => HttpResponse | Promise<HttpResponse>) => {
+      const page = renderPage();
+      const first = createFakeInput("row-delete-a");
+      first.setAttribute("data-name", "acme-a");
+      const second = createFakeInput("row-delete-b");
+      second.setAttribute("data-name", "acme-b");
+      page.browser.document.addSelectorAll(".js-cred-createenv", []);
+      page.browser.document.addSelectorAll(".js-cred-delete", [first, second]);
+      page.browser.net.handle(
+        `${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`,
+        () =>
+          jsonResponse({
+            profiles: [
+              { name: "acme-a", provider: "azure" },
+              { name: "acme-b", provider: "azure" }
+            ]
+          })
+      );
+      page.controller.loadCredentialTable();
+      await flushPromises();
+      const releaseOlder = createDeferred<undefined>();
+      const newer = createDeferred<HttpResponse>();
+      const replies = [releaseOlder.promise.then(olderReply), newer.promise];
+      page.browser.net.handle(
+        CREDENTIAL_DELETE_PATH,
+        () => replies.shift() ?? Promise.reject(new Error("unexpected delete"))
+      );
+
+      first.dispatch("click");
+      await flushPromises();
+      second.dispatch("click");
+      await flushPromises();
+      newer.resolve(jsonResponse({ error: "acme-b is in use." }, false, 409));
+      await flushPromises();
+      expect(second.disabled).toBe(false);
+      expectInlineError(page.elements.credDeleteError, "acme-b is in use.");
+      const listings = (): number =>
+        page.browser.net.calls.filter(
+          (call) => call.url === `${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`
+        ).length;
+      const listed = listings();
+
+      // The older request settles last. It restores its own row, and an
+      // accepted delete still refreshes the list, but the error area keeps
+      // the reason the newer delete was refused.
+      releaseOlder.resolve(undefined);
+      await flushPromises();
+      await flushPromises();
+      if (outcome === "is accepted") {
+        expect(listings()).toBe(listed + 1);
+      } else {
+        expect(first.disabled).toBe(false);
+        expect(first.textContent).toBe("Delete Profile");
+      }
+      expectInlineError(page.elements.credDeleteError, "acme-b is in use.");
+    }
+  );
+
+  it("reports an older delete that fails after a newer delete succeeded", async () => {
+    const page = renderPage();
+    const first = createFakeInput("row-delete-a");
+    first.setAttribute("data-name", "acme-a");
+    const second = createFakeInput("row-delete-b");
+    second.setAttribute("data-name", "acme-b");
+    page.browser.document.addSelectorAll(".js-cred-createenv", []);
+    page.browser.document.addSelectorAll(".js-cred-delete", [first, second]);
+    page.browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
+      jsonResponse({ profiles: [{ name: "acme-a", provider: "azure" }] })
+    );
+    page.controller.loadCredentialTable();
+    await flushPromises();
+    const older = createDeferred<HttpResponse>();
+    const replies = [older.promise, jsonResponse({ success: true })];
+    page.browser.net.handle(
+      CREDENTIAL_DELETE_PATH,
+      () => replies.shift() ?? Promise.reject(new Error("unexpected delete"))
+    );
+
+    first.dispatch("click");
+    await flushPromises();
+    second.dispatch("click");
+    await flushPromises();
+    older.reject(new Error("offline"));
+    await flushPromises();
+
+    expectInlineError(
+      page.elements.credDeleteError,
+      'Could not delete the credential profile "acme-a". Please try again.'
+    );
   });
 
   it("ignores a late delete response after teardown", async () => {
