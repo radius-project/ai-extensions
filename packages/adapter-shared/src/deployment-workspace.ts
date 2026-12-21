@@ -60,61 +60,97 @@ function errorCode(error: unknown): unknown {
     : undefined;
 }
 
+async function entryExists(target: string): Promise<boolean> {
+  try {
+    await fs.lstat(target);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function repoRelative(root: string, target: string): string {
+  return path.relative(root, target).split(path.sep).join("/");
+}
+
 /**
  * The path of `repoPath` under the real workspace root, which may not exist.
  * Checks real paths, because lexical confinement alone permits symlink escapes.
  * Throws when the path, or its nearest existing ancestor, resolves outside the
- * workspace, and when a symlink on the path cannot be resolved.
+ * workspace, and when a symlink on the path has no target. Each message names
+ * the symlink that causes the refusal.
  */
 export async function confineWorkspacePath(
   root: string,
-  repoPath: string,
-  label = "Path"
+  repoPath: string
 ): Promise<string> {
-  const actualRoot = await fs.realpath(root);
+  let actualRoot: string;
+  try {
+    actualRoot = await fs.realpath(root);
+  } catch (error) {
+    throw new Error(
+      `Radius cannot resolve the repository folder ${root}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error }
+    );
+  }
+  const inside = (actual: string) =>
+    actual === actualRoot || actual.startsWith(actualRoot + path.sep);
   const candidate = safeWorkspacePath(actualRoot, repoPath);
+  const named = (link: string) => repoRelative(actualRoot, link);
+  const reading = (link: string) =>
+    link === candidate ? "" : `, so Radius cannot read ${named(candidate)}`;
   let ancestor = candidate;
   for (;;) {
+    let actual: string;
     try {
-      const actual = await fs.realpath(ancestor);
-      if (actual !== actualRoot && !actual.startsWith(actualRoot + path.sep))
-        throw new Error(`${label} escapes workspace: ${repoPath}`);
-      return candidate;
+      actual = await fs.realpath(ancestor);
     } catch (error) {
       if (errorCode(error) !== "ENOENT") throw error;
-      try {
-        await fs.lstat(ancestor);
-      } catch (entryError) {
-        if (errorCode(entryError) !== "ENOENT") throw entryError;
+      if (!(await entryExists(ancestor))) {
         ancestor = path.dirname(ancestor);
         continue;
       }
-      // The entry exists but does not resolve: a dangling symlink.
-      throw new Error(`${label} is unreadable: ${repoPath}`, { cause: error });
+      // The entry exists but does not resolve: a symlink without a target.
+      throw new Error(
+        `${named(ancestor)} is a symlink whose target does not exist${reading(ancestor)}.`,
+        { cause: error }
+      );
     }
+    if (inside(actual)) return candidate;
+    // The shallowest component that resolves outside is the symlink: every
+    // component above it resolves inside the workspace.
+    let link = actualRoot;
+    for (const part of named(ancestor).split("/")) {
+      link = path.join(link, part);
+      if (!inside(await fs.realpath(link))) break;
+    }
+    throw new Error(
+      `${named(link)} is a symlink that points outside the repository${reading(link)}.`
+    );
   }
 }
 
 /**
  * Reads a workspace file, or returns null when it is absent or unreadable so
  * callers can fall back to the remote copy. Throws when a symlink on the path
- * resolves outside the workspace or cannot be resolved: that is a refusal, not
- * a missing file.
+ * resolves outside the workspace or has no target, and when the workspace
+ * folder exists but cannot be resolved: those are refusals, not missing files.
  */
 export async function readWorkspaceFile(
   workspacePath: string | null | undefined,
   repoPath: string | null | undefined
 ): Promise<string | null> {
   if (!workspacePath || !repoPath) return null;
-  let root: string;
   try {
-    root = await fs.realpath(workspacePath);
-    safeWorkspacePath(root, repoPath);
+    safeWorkspacePath(workspacePath, repoPath);
   } catch {
-    // Retain the existing optional workspace read and remote-source fallback.
+    // A `..` path names no workspace file: keep the remote fallback.
     return null;
   }
-  const file = await confineWorkspacePath(root, repoPath);
+  // A workspace folder that no longer exists holds no local copy.
+  if (!(await entryExists(workspacePath))) return null;
+  const file = await confineWorkspacePath(workspacePath, repoPath);
   try {
     return await fs.readFile(file, "utf8");
   } catch {

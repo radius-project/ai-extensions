@@ -533,10 +533,22 @@ export async function hasRadiusApplicationModel(
 ): Promise<boolean> {
   // `.radius` is Radius-owned, so any non-empty model is an activation signal
   // even before it compiles. The ambiguous root filename must prove it is Radius.
-  const radiusModel = await readWorkspaceFile(
-    workspacePath,
-    WORKSPACE_BICEP_PATHS[0]
-  );
+  // A `.radius/app.bicep` entry that Radius refuses to read, such as a symlink
+  // out of the repository, still shows the repository uses Radius; the graph
+  // and deploy report the refusal. Without an entry, the error stands.
+  let radiusModel: string | null;
+  try {
+    radiusModel = await readWorkspaceFile(
+      workspacePath,
+      WORKSPACE_BICEP_PATHS[0]
+    );
+  } catch (error) {
+    const entry = await fs
+      .lstat(safeWorkspacePath(workspacePath, WORKSPACE_BICEP_PATHS[0]))
+      .catch(() => null);
+    if (entry) return true;
+    throw error;
+  }
   if (radiusModel?.trim()) return true;
 
   // A root app.bicep that links outside the workspace is refused. It may belong

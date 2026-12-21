@@ -1234,10 +1234,11 @@ describe("hasRadiusApplicationModel", () => {
     }
   });
 
-  it("refuses a .radius model linked outside the workspace but ignores a linked root app.bicep", async () => {
+  it("counts a refused .radius model as modeled but ignores a refused root app.bicep", async () => {
     const outside = await workspace({ "app.bicep": "extension radius\n" });
     const rootLink = await workspace({});
     const radiusLink = await workspace({ ".radius/README.md": "" });
+    const radiusDangling = await workspace({ ".radius/README.md": "" });
     try {
       const target = path.join(outside.dir, "app.bicep");
       await fs.symlink(target, path.join(rootLink.dir, "app.bicep"), "file");
@@ -1246,15 +1247,38 @@ describe("hasRadiusApplicationModel", () => {
         path.join(radiusLink.dir, ".radius", "app.bicep"),
         "file"
       );
+      await fs.symlink(
+        path.join(outside.dir, "missing.bicep"),
+        path.join(radiusDangling.dir, ".radius", "app.bicep"),
+        "file"
+      );
 
       expect(await hasRadiusApplicationModel(rootLink.dir)).toBe(false);
-      await expect(hasRadiusApplicationModel(radiusLink.dir)).rejects.toThrow(
-        "Path escapes workspace: .radius/app.bicep"
-      );
+      expect(await hasRadiusApplicationModel(radiusLink.dir)).toBe(true);
+      expect(await hasRadiusApplicationModel(radiusDangling.dir)).toBe(true);
     } finally {
       await Promise.all(
-        [outside, rootLink, radiusLink].map((item) => item.cleanup())
+        [outside, rootLink, radiusLink, radiusDangling].map((item) =>
+          item.cleanup()
+        )
       );
+    }
+  });
+
+  it("keeps the refusal when a .radius directory link has no target", async () => {
+    const linked = await workspace({});
+    try {
+      await fs.symlink(
+        path.join(linked.dir, "missing-radius"),
+        path.join(linked.dir, ".radius"),
+        process.platform === "win32" ? "junction" : "dir"
+      );
+
+      await expect(hasRadiusApplicationModel(linked.dir)).rejects.toThrow(
+        ".radius is a symlink whose target does not exist, so Radius cannot read .radius/app.bicep."
+      );
+    } finally {
+      await linked.cleanup();
     }
   });
 });

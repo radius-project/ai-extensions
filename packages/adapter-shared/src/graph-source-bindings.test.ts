@@ -665,7 +665,7 @@ describe("graph source bindings", () => {
         await sources.read({ ...local(root), definitionPath })
       ).toMatchObject({
         status: "unavailable",
-        diagnostic: expect.stringContaining("escapes")
+        diagnostic: `link is a symlink that points outside the repository, so Radius cannot read ${definitionPath}.`
       });
     }
     expect(calls).toEqual([]);
@@ -702,15 +702,19 @@ describe("graph source bindings", () => {
     );
     const { sources, calls } = harness(root);
     const selected = await sources.read(local(root));
+    const refusal =
+      directory ?
+        ".radius is a symlink whose target does not exist, so Radius cannot read .radius/app.bicep."
+      : `${input} is a symlink whose target does not exist.`;
     if (input === ".radius/app.bicep" || directory) {
       expect(selected).toMatchObject({
         status: "unavailable",
-        diagnostic: expect.stringContaining("unreadable")
+        diagnostic: refusal
       });
     } else {
       if (selected.status !== "present")
         throw new Error("Expected preferred model");
-      await expect(sources.stage(selected)).rejects.toThrow("unreadable");
+      await expect(sources.stage(selected)).rejects.toThrow(refusal);
     }
     expect(calls).toEqual([]);
   });

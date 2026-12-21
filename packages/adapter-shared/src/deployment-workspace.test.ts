@@ -126,18 +126,35 @@ describe("deployment workspace file and Git bindings", () => {
         ".radius/loop.bicep"
       );
       await fs.symlink(outside, path.join(root, "linked"), directoryLink);
+      await fs.symlink(
+        path.join(parent, "missing-dir"),
+        path.join(root, "gone-dir"),
+        directoryLink
+      );
 
+      const outsideLink = "is a symlink that points outside the repository";
+      const noTarget = "is a symlink whose target does not exist";
       for (const [repoPath, message] of [
-        [".radius/app.bicep", "Path escapes workspace"],
-        [".radius/relative.bicep", "Path escapes workspace"],
-        [".radius/sibling.bicep", "Path escapes workspace"],
-        ["linked/app.bicep", "Path escapes workspace"],
-        ["linked/missing.bicep", "Path escapes workspace"],
-        [".radius/gone.bicep", "Path is unreadable"],
-        [".radius/dangling.bicep", "Path is unreadable"]
+        [".radius/app.bicep", `.radius/app.bicep ${outsideLink}.`],
+        [".radius/relative.bicep", `.radius/relative.bicep ${outsideLink}.`],
+        [".radius/sibling.bicep", `.radius/sibling.bicep ${outsideLink}.`],
+        [
+          "linked/app.bicep",
+          `linked ${outsideLink}, so Radius cannot read linked/app.bicep.`
+        ],
+        [
+          "linked/missing.bicep",
+          `linked ${outsideLink}, so Radius cannot read linked/missing.bicep.`
+        ],
+        [".radius/gone.bicep", `.radius/gone.bicep ${noTarget}.`],
+        [".radius/dangling.bicep", `.radius/dangling.bicep ${noTarget}.`],
+        [
+          "gone-dir/app.bicep",
+          `gone-dir ${noTarget}, so Radius cannot read gone-dir/app.bicep.`
+        ]
       ]) {
         await expect(readWorkspaceFile(root, repoPath)).rejects.toThrow(
-          `${message}: ${repoPath}`
+          new Error(message)
         );
       }
       await expect(
@@ -175,6 +192,23 @@ describe("deployment workspace file and Git bindings", () => {
       expect(
         await readWorkspaceFile(path.join(parent, "missing"), "app.bicep")
       ).toBeNull();
+    } finally {
+      await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a workspace folder that exists but cannot be resolved", async () => {
+    const parent = await fs.mkdtemp(
+      path.join(os.tmpdir(), "radius-deploy-root-")
+    );
+    const directoryLink = process.platform === "win32" ? "junction" : "dir";
+    try {
+      const dangling = path.join(parent, "dangling");
+      await fs.symlink(path.join(parent, "gone"), dangling, directoryLink);
+
+      await expect(readWorkspaceFile(dangling, "app.bicep")).rejects.toThrow(
+        `Radius cannot resolve the repository folder ${dangling}: ENOENT`
+      );
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
     }

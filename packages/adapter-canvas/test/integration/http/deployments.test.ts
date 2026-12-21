@@ -4919,53 +4919,69 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
   });
 
   it.each([
-    { target: "outside.bicep", refusal: "Path escapes workspace" },
-    { target: "missing.bicep", refusal: "Path is unreadable" }
-  ])(
-    "refuses a workspace model linked to $target outside the workspace without reading GitHub",
-    async ({ target, refusal }) => {
-      const parent = await mkdtemp(join(tmpdir(), "radius-deploy-link-"));
-      const workspace = join(parent, "workspace");
-      try {
-        await mkdir(join(workspace, ".radius"), { recursive: true });
-        await writeFile(join(parent, "outside.bicep"), "outside model");
+    { name: "a model linked to a file outside", link: "outside.bicep" },
+    { name: "a model linked to a missing file", link: "missing.bicep" },
+    { name: "a workspace folder link without a target", link: null }
+  ])("refuses $name without reading GitHub", async ({ link }) => {
+    const parent = await mkdtemp(join(tmpdir(), "radius-deploy-link-"));
+    try {
+      let workspace = join(parent, "workspace");
+      await mkdir(join(workspace, ".radius"), { recursive: true });
+      await writeFile(join(parent, "outside.bicep"), "outside model");
+      if (link)
         await symlink(
-          join(parent, target),
+          join(parent, link),
           join(workspace, ".radius", "app.bicep"),
           "file"
         );
-        const h = startDeploy(undefined, {
-          readModelForSelection: createDeployModelSource({
-            readWorkspace: fetchWorkspaceFile,
-            readRepository: async () => {
-              throw new Error("A refused workspace model must not read GitHub");
-            },
-            redactDiagnostic: String
-          })
-        });
-        const entry = await container!.getOrCreate("panel-a");
-        Object.assign(entry.state, {
-          workspacePath: workspace,
-          workspaceRepo: "acme/widgets",
-          workspaceBranch: "feat"
-        });
-        const response = await post(
-          entry.baseUrl,
-          "/api/deploy",
-          deployBody({ appFile: undefined })
+      else {
+        workspace = join(parent, "workspace-link");
+        await symlink(
+          join(parent, "gone"),
+          workspace,
+          process.platform === "win32" ? "junction" : "dir"
         );
-        expect(response.status).toBe(503);
-        expect(await response.json()).toEqual({
-          error: `Could not resolve the application model: ${refusal}: .radius/app.bicep`
-        });
-        expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
-        expect(h.runtime.owner.hasActiveWork()).toBe(false);
-        expect(h.monitorCalls).toEqual([]);
-      } finally {
-        await rm(parent, { recursive: true, force: true });
       }
+      const refusal =
+        link === "outside.bicep" ?
+          ".radius/app.bicep is a symlink that points outside the repository."
+        : link === "missing.bicep" ?
+          ".radius/app.bicep is a symlink whose target does not exist."
+        : `Radius cannot resolve the repository folder ${workspace}: ENOENT`;
+      const h = startDeploy(undefined, {
+        readModelForSelection: createDeployModelSource({
+          readWorkspace: fetchWorkspaceFile,
+          readRepository: async () => {
+            throw new Error("A refused workspace model must not read GitHub");
+          },
+          redactDiagnostic: String
+        })
+      });
+      const entry = await container!.getOrCreate("panel-a");
+      Object.assign(entry.state, {
+        workspacePath: workspace,
+        workspaceRepo: "acme/widgets",
+        workspaceBranch: "feat"
+      });
+      const response = await post(
+        entry.baseUrl,
+        "/api/deploy",
+        deployBody({ appFile: undefined })
+      );
+      expect(response.status).toBe(503);
+      const body = await jsonBody(response);
+      expect(Object.keys(body)).toEqual(["error"]);
+      // The root refusal ends with the operating system's detail, so compare
+      // the start of the message.
+      const expected = `Could not resolve the application model: ${refusal}`;
+      expect(String(body.error).slice(0, expected.length)).toBe(expected);
+      expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+      expect(h.runtime.owner.hasActiveWork()).toBe(false);
+      expect(h.monitorCalls).toEqual([]);
+    } finally {
+      await rm(parent, { recursive: true, force: true });
     }
-  );
+  });
 
   it.each([null, 42, "../app.bicep", ""])(
     "rejects malformed HTTP model path %j before shared admission",

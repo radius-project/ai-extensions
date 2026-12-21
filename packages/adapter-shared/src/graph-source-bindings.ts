@@ -81,7 +81,7 @@ export async function confinedGraphPath(
   root: string,
   repoPath: string
 ): Promise<string> {
-  return await confineWorkspacePath(root, safePath(repoPath), "Graph path");
+  return await confineWorkspacePath(root, safePath(repoPath));
 }
 
 export function createGraphSourceBindings(
