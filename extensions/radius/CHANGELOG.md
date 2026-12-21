@@ -1,5 +1,25 @@
 # radius
 
+## 0.8.1
+
+### Patch Changes
+
+- [#1574](https://github.com/radius-project/ai-extensions/pull/1574) [@kachawla](https://github.com/kachawla) - **Fixed:** Deploy no longer needs a manual push and a second click. When the model still needs planning or completion, or the branch on GitHub does not have it yet, Copilot gets it ready in the chat, asks once before it commits and pushes, and then deploys, while the Deploying page waits and shows the deploy. A deploy asked for in the chat continues the same way instead of asking you to push and ask again. **Deploy Application** on the graph pages now says why it started nothing instead of only changing its tooltip, and the **Branch not pushed yet** panel offers **Push and deploy with Copilot**.
+
+- [#1573](https://github.com/radius-project/ai-extensions/pull/1573) [@kachawla](https://github.com/kachawla) - **Fixed:** While a deploy or delete run is starting or still in progress, the Deployments table shows the application the run was started for and says the run hasn't reported its application yet, instead of "Application identity unavailable" with a message that the identity artifact is missing or expired or that the GitHub deployment couldn't be identified. That message now appears only after a run finishes without one. A delete that has to wait for the run now says nothing was deleted and to try again after the run finishes.
+
+- [#1586](https://github.com/radius-project/ai-extensions/pull/1586) [@kachawla](https://github.com/kachawla) - **Fixed:** An environment delete no longer leaves an application undeletable. **Delete Env** now refuses while a deploy or deployment delete is still running in the environment, even before the run writes its first GitHub deployment record, and Radius refuses new deploys there while the delete workflow runs. The environment delete workflow also stops writing a GitHub deployment record, so a refused environment delete no longer makes **Delete Deployment** fail with "The approved deployment is not the newest GitHub deployment record" until the app is deployed again.
+
+- [#1548](https://github.com/radius-project/ai-extensions/pull/1548) [@kachawla](https://github.com/kachawla) - **Fixed:** Deploying a model with a secret that needs a minimum length, an exact length, or a hex or base64 encoding no longer fails template validation. Deploy now generates each missing value to meet the parameter's `@minLength`, `@maxLength`, and the `format` and `bytes` in its `@metadata` (a base64 key must state `bytes`, the decoded size the app expects), and `radius-app-complete` states these rules when the app checks or decodes a key. When no generated value can meet a secure parameter's rules, deploy stops before it starts the workflow and says how to store a value yourself, and the model check reports the rule while the model is completed.
+
+  Deploy never replaces a stored value. If an earlier deploy already stored a value that is too short, delete that `RADIUS_PARAM_<NAME>` secret from the environment, then deploy again.
+
+- [#1549](https://github.com/radius-project/ai-extensions/pull/1549) [@kachawla](https://github.com/kachawla) - **Fixed:** A Radius panel restored after the extension restarts keeps its repository and branch, so Environments, Deployments, and the application graphs no longer show empty lists. If a panel has no repository, it now says so and explains how to reopen it, and a panel whose extension stopped running says how to restart it instead of ignoring clicks.
+
+- [#1540](https://github.com/radius-project/ai-extensions/pull/1540) [@AzureMike](https://github.com/AzureMike) - **Fixed:** The Copilot app shows the Radius logo as the plugin icon instead of a shrunken screenshot of the Application Graph page.
+
+- [#1588](https://github.com/radius-project/ai-extensions/pull/1588) [@kachawla](https://github.com/kachawla) - **Fixed:** Modeling no longer gives an app a managed database or cache that its code can't reach. When a MySQL or PostgreSQL client can't use TLS, `radius-app-model` sets the database's `tls` to `optional` and says the connection is unencrypted. On Azure, whose database Recipes make the server reachable from the internet, `radius-app-plan` stops and asks you to run the database in the cluster or change the source. When the code fixes a service's host or password, or a Redis, MongoDB, or SQL Server client can't use TLS, `radius-app-model` asks whether to run the service in the cluster or change the source, and runs it in the cluster when nobody answers. The modeling and deploy repair skills no longer change the app's source without asking.
+
 ## 0.8.0
 
 ### Minor Changes
