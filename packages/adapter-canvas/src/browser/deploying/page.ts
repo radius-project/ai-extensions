@@ -5,8 +5,6 @@
 // src/pages/deploying/client-deployments.ts into one importable, testable
 // module per the Radius Canvas re-architecture.
 
-import { remediationView } from "@radius-project/core/remediations";
-import { createCommandAction } from "../command-action.js";
 import { createDeleteDeploymentDialog } from "../delete-dialog.js";
 import { loadCleanupDetails } from "../deployment-cleanup.js";
 import { deletionInventoryResources } from "../deletion-inventory.js";
@@ -44,12 +42,12 @@ import {
   parseRequiredDeploymentListing,
   parseEnvironmentListing
 } from "../repositories.js";
-import type { CommandActionHandle } from "../command-action.js";
 import type { BrowserTeardown, ScopeTimer } from "../lifecycle.js";
 import type {
   AbortHandle,
   BrowserContext,
   DomElement,
+  DomInputElement,
   DomEventListener,
   DomEventTarget,
   OptionSpec
@@ -71,6 +69,19 @@ export const AWS_REPAIR_PATH = "/api/deploy/repair-aws-trust";
 export const AWS_REPAIR_BUTTON_ID = "deploy-repair-aws-trust";
 export const AWS_REPAIR_HELP_ID = "deploy-repair-aws-trust-help";
 export const AWS_REPAIR_STATUS_ID = "deploy-repair-aws-trust-status";
+export const COPILOT_DEPLOY_PATH = "/api/deploy/copilot";
+export const COPILOT_PUBLISH_BUTTON_ID = "deploy-copilot-publish";
+export const COPILOT_PUBLISH_STATUS_ID = "deploy-copilot-publish-status";
+// How often the page checks for the deploy Copilot starts. Copilot may spend
+// minutes on the modeling stages first, so the page waits until it starts or
+// the user closes the dialog.
+export const COPILOT_DEPLOY_POLL_MS = 5000;
+// After this long without a deploy from Copilot, the dialog says so and
+// Deploy works again, but the page keeps watching: the user may still be
+// answering Copilot's question, or a stage may still be running.
+export const COPILOT_START_SOFT_LIMIT_MS = 5 * 60 * 1000;
+export const COPILOT_NOT_STARTED_NOTE =
+  "Copilot hasn't started a deploy yet. Check the chat.";
 
 // Safety caps: a deploy-status poll that goes this many ticks without the
 // server confirming the same deploy is still running falls back to whatever
@@ -502,6 +513,33 @@ export function initializeDeployingPage(
   let hasApplications = false;
   let hasEnvironments = false;
   const overrides = new Map<string, DeploymentOverride>();
+  // Advanced whenever the user closes the deploy dialog or starts another
+  // deploy, so a late answer can tell whether its dialog is still the one on
+  // screen.
+  let dialogTurn = 0;
+  // Which deploy owns the dialog, the Deploy button and the banner. Each
+  // Deploy click, Copilot hand-off and redirected deploy takes it. A deploy
+  // that lost it keeps following its own run and row but leaves those shared
+  // controls alone, so it cannot hide or replace a newer deploy's dialog.
+  let dialogOwner = 0;
+  // Shows a pending row and returns a release that removes only that row's
+  // own override, so an older deploy cannot clear a newer one's row.
+  const holdPending = (app: string, environment: string): (() => void) => {
+    const key = opKey(app, environment);
+    const held: DeploymentOverride = { app, environment, status: "pending" };
+    overrides.set(key, held);
+    return () => {
+      if (overrides.get(key) === held) overrides.delete(key);
+    };
+  };
+  // The dialog's wait for a deploy that Copilot starts in the chat. Deploy is
+  // blocked until that deploy starts; after that its pending row blocks it.
+  let copilotWait: {
+    poll: ScopeTimer;
+    release: (() => void) | null;
+    preparing: boolean;
+    hide: ScopeTimer | null;
+  } | null = null;
   // Environments whose own deployment record is in lastRecords, kept in step
   // with every change to it. A row added only for an environment's diagnostic
   // is not that record: it carries no run link, so an in-flight deploy keeps
@@ -593,8 +631,14 @@ export function initializeDeployingPage(
     deployBtn.disabled =
       !(options.repo && appSelect.value && selectedEnvironment) ||
       Boolean(blockedStatus) ||
-      !environmentReady;
-    if (blockedStatus) {
+      !environmentReady ||
+      Boolean(copilotWait?.preparing);
+    if (copilotWait?.preparing) {
+      deployBtn.setAttribute(
+        "title",
+        "Copilot is deploying in the chat. Close the dialog to deploy again."
+      );
+    } else if (blockedStatus) {
       deployBtn.setAttribute(
         "title",
         blockedStatus === "deleting" ?
@@ -1388,38 +1432,6 @@ export function initializeDeployingPage(
     if (progressFailActions) progressFailActions.style.display = "none";
   };
 
-  let pushAction: CommandActionHandle | null = null;
-
-  // Offers to push the unpushed branch. The command is rebuilt from the
-  // registry rather than from the rendered text, and a push is high impact, so
-  // the callout takes its own confirmation before anything is handed off.
-  const mountPushAction = (branch: string, paths: string): void => {
-    pushAction?.dispose();
-    pushAction = null;
-    const host = context.dom.byId("deploy-push-action");
-    if (!host) return;
-    host.textContent = "";
-    if (branch === "" || options.branch === "") return;
-    // `paths` names the generated files the server found uncommitted. Passing
-    // it through turns the offer into commit-then-push, because pushing alone
-    // would publish the branch without the model the deploy reads.
-    const remediation = remediationView("git-push-branch", {
-      branch,
-      currentBranch: options.branch,
-      paths
-    });
-    if (!remediation.runnable) {
-      host.textContent = remediation.unsupportedReason;
-      return;
-    }
-    pushAction = createCommandAction(context, {
-      host,
-      remediation,
-      mutationNonce: options.mutationNonce,
-      idPrefix: "deploy-push"
-    });
-  };
-
   // Repair for an AWS deploy that could not sign in. Kept outside the markup
   // so a re-render of the same failure keeps the result on screen.
   let awsRepair: {
@@ -1496,10 +1508,15 @@ export function initializeDeployingPage(
       if (progressTitle) progressTitle.innerHTML = "Branch not pushed yet";
       if (progressSubtitle) {
         progressSubtitle.style.color = "var(--rad-text-secondary)";
+        // The panel can ask Copilot only for a branch the server matched to
+        // this session's workspace; another branch is pushed from its own.
         progressSubtitle.innerHTML =
           `<div style="color:var(--rad-text);">The branch <code style="background:var(--rad-code-bg); padding:1px 5px; border-radius:4px;">${escapeBrowserHtml(branchName)}</code> hasn't been pushed to GitHub yet, so there's nothing to deploy for <strong>${escapeBrowserHtml(details.app)}</strong>.</div>` +
-          `<div style="margin-top:10px; color:var(--rad-text-secondary);">Push it, then deploy again:</div>` +
-          `<div id="deploy-push-action" style="margin-top:8px;"></div>`;
+          (details.errorBranch ?
+            `<div style="margin-top:10px; color:var(--rad-text-secondary);">Copilot can ${details.errorPaths ? "commit the Radius files, " : ""}push the branch, and deploy. It asks you in the chat before it commits or pushes.</div>` +
+            `<div style="margin-top:12px;"><button type="button" id="${COPILOT_PUBLISH_BUTTON_ID}" class="rad-btn rad-btn--primary" style="margin:0;">Push and deploy with Copilot</button></div>` +
+            `<div id="${COPILOT_PUBLISH_STATUS_ID}" role="status" style="margin-top:10px; color:var(--rad-text);"></div>`
+          : `<div style="margin-top:10px; color:var(--rad-text-secondary);">Push it from its own workspace, then deploy again.</div>`);
       }
     } else if (details.errorKind === "oidc-subject-missing") {
       // Unlike an unpushed branch there is no command the user can run here:
@@ -1624,11 +1641,12 @@ export function initializeDeployingPage(
     // Rebind rather than accumulate: showDeployFailed can run repeatedly
     // while Copilot's repair handoff keeps retrying.
     release(copyBindings);
-    const pushable = details.errorKind === "branch-not-pushed";
-    mountPushAction(
-      pushable ? details.errorBranch : "",
-      pushable ? details.errorPaths : ""
-    );
+    const publishButton = context.dom.inputById(COPILOT_PUBLISH_BUTTON_ID);
+    if (publishButton) {
+      bind(copyBindings, publishButton, "click", () => {
+        publishWithCopilot(details, publishButton);
+      });
+    }
     const fixCredentialsButton = context.dom.byId("deploy-fix-credentials");
     if (fixCredentialsButton) {
       bind(copyBindings, fixCredentialsButton, "click", () => {
@@ -1649,6 +1667,208 @@ export function initializeDeployingPage(
     }
     deployBtn.disabled = false;
     refreshDeployBtn();
+  };
+
+  // Copilot took the deploy over in the chat: it runs the modeling stages the
+  // model still needs, asks before it commits and pushes, and deploys with the
+  // radius_deploy tool. That deploy belongs to the shared runtime rather than
+  // this canvas, so the dialog waits for a deploy of the target newer than
+  // `since`, then follows it. Closing the dialog only stops the waiting;
+  // Copilot keeps going in the chat.
+  const stopCopilotWait = (): void => {
+    if (copilotWait) {
+      entry.cancel(copilotWait.poll);
+      if (copilotWait.hide) entry.cancel(copilotWait.hide);
+      copilotWait.release?.();
+    }
+    copilotWait = null;
+    refreshDeployBtn();
+  };
+
+  const waitForCopilotDeploy = (wait: {
+    app: string;
+    environment: string;
+    branch: string;
+    since: number;
+    message: string;
+  }): void => {
+    // One wait at a time: a newer hand-off replaces the one still followed.
+    stopCopilotWait();
+    dialogOwner++;
+    resetDeployModal();
+    if (progressTitle) {
+      progressTitle.innerHTML = `Copilot is getting <strong>${escapeBrowserHtml(wait.app)}</strong> ready to deploy to <strong>${escapeBrowserHtml(wait.environment)}</strong>`;
+    }
+    if (progressSubtitle) progressSubtitle.textContent = wait.message;
+    if (progressLinks) progressLinks.style.display = "none";
+    if (progressFailActions) progressFailActions.style.display = "block";
+    if (failRepairNote) {
+      failRepairNote.style.display = "block";
+      failRepairNote.textContent =
+        "Follow along in the chat. This dialog shows the deploy when Copilot starts it. Closing it does not stop Copilot.";
+    }
+    if (progressModal) progressModal.style.display = "flex";
+    const path = `${COPILOT_DEPLOY_PATH}?repo=${encodeURIComponent(options.repo)}&environment=${encodeURIComponent(wait.environment)}&branch=${encodeURIComponent(wait.branch)}`;
+    let started = false;
+    let startNotified = false;
+    let ticks = 0;
+    const refreshList = createInFlightListRefresh();
+    let waitedTicks = 0;
+    const poll = entry.every(COPILOT_DEPLOY_POLL_MS, () => {
+      const current = copilotWait;
+      if (
+        current?.preparing &&
+        ++waitedTicks * COPILOT_DEPLOY_POLL_MS >= COPILOT_START_SOFT_LIMIT_MS
+      ) {
+        current.preparing = false;
+        if (failRepairNote)
+          failRepairNote.textContent = COPILOT_NOT_STARTED_NOTE;
+        refreshDeployBtn();
+      }
+      if (started && ++ticks > DEPLOY_WORKFLOW_POLL_LIMIT) {
+        stopCopilotWait();
+        if (progressModal) progressModal.style.display = "none";
+        showInline(
+          "error",
+          "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
+        );
+        void loadDeployments(true);
+        return;
+      }
+      void context.net
+        .fetch(path)
+        .then((response) => response.json())
+        .then((payload) => {
+          const current = copilotWait;
+          if (!entry.active || current?.poll !== poll) return;
+          const generation = readNumber(payload, "generation") ?? 0;
+          if (generation <= wait.since) return;
+          const status = readString(payload, "status");
+          const runUrl = readString(payload, "runUrl");
+          if (!started) {
+            started = true;
+            current.preparing = false;
+            current.release = holdPending(wait.app, wait.environment);
+            void loadDeployments(true);
+            if (progressTitle) {
+              progressTitle.innerHTML = `Deploying <strong>${escapeBrowserHtml(wait.app)}</strong> to environment <strong>${escapeBrowserHtml(wait.environment)}</strong>`;
+            }
+            if (progressSubtitle) {
+              progressSubtitle.textContent =
+                "Copilot started the deploy. Track progress in the deployments list below.";
+            }
+            if (progressLinks) progressLinks.style.display = "flex";
+            if (progressFailActions) progressFailActions.style.display = "none";
+            refreshDeployBtn();
+          }
+          if (status === "failed") {
+            stopCopilotWait();
+            showDeployFailed({
+              app: wait.app,
+              environment: wait.environment,
+              generation,
+              errorText: readString(payload, "error"),
+              runUrl,
+              errorKind: readString(payload, "errorKind"),
+              errorBranch: "",
+              errorPaths: "",
+              repairing: false,
+              handoff: { pending: false, state: "idle" }
+            });
+            if (failRepairNote) {
+              failRepairNote.style.display = "block";
+              failRepairNote.textContent =
+                "Copilot started this deploy, so it reports the failure in the chat.";
+            }
+            void loadDeployments(true);
+            return;
+          }
+          if (status === "complete" || status === "success") {
+            stopCopilotWait();
+            if (progressModal) progressModal.style.display = "none";
+            if (!startNotified) {
+              showInline(
+                "success",
+                `Deployment of application <strong>${escapeBrowserHtml(wait.app)}</strong> to environment <strong>${escapeBrowserHtml(wait.environment)}</strong> finished.`,
+                true
+              );
+            }
+            void loadDeployments(true);
+            return;
+          }
+          if (runUrl && !startNotified) {
+            startNotified = true;
+            showInline(
+              "success",
+              `Deployment of application <strong>${escapeBrowserHtml(wait.app)}</strong> to environment <strong>${escapeBrowserHtml(wait.environment)}</strong> has started.`,
+              true
+            );
+            // As for a deploy started here: the list follows it from now on,
+            // and a failure opens the dialog again.
+            current.hide = entry.after(DEPLOY_AUTO_HIDE_MS, () => {
+              current.hide = null;
+              if (progressModal) progressModal.style.display = "none";
+            });
+          }
+          refreshList(ticks * COPILOT_DEPLOY_POLL_MS);
+        })
+        .catch(() => {});
+    });
+    copilotWait = { poll, release: null, preparing: true, hide: null };
+    refreshDeployBtn();
+  };
+
+  // The "Branch not pushed yet" panel's action: the server hands the failed
+  // deploy's own target to Copilot, so the panel sends only which deploy it
+  // shows.
+  const publishWithCopilot = (
+    details: DeployFailureDetails,
+    button: DomInputElement
+  ): void => {
+    const status = context.dom.byId(COPILOT_PUBLISH_STATUS_ID);
+    button.disabled = true;
+    if (status) status.textContent = "Asking Copilot…";
+    const fail = (message: string): void => {
+      if (!entry.active || shownFailure !== details) return;
+      button.disabled = false;
+      if (status) status.textContent = message;
+    };
+    void context.net
+      .fetch(COPILOT_DEPLOY_PATH, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Radius-Mutation-Nonce": options.mutationNonce
+        },
+        body: JSON.stringify({ generation: details.generation })
+      })
+      .then((response) =>
+        response
+          .json()
+          .catch(() => ({}))
+          .then((payload) => {
+            if (!response.ok) {
+              fail(
+                readString(payload, "error") ||
+                  "Radius could not ask Copilot to push and deploy."
+              );
+              return;
+            }
+            if (!entry.active || shownFailure !== details) return;
+            waitForCopilotDeploy({
+              app: details.app,
+              environment: details.environment,
+              branch: details.errorBranch,
+              since: readNumber(payload, "since") ?? details.generation,
+              message: `Copilot is publishing branch ${details.errorBranch} in the chat. It asks you before it commits and pushes, and then it deploys.`
+            });
+          })
+      )
+      .catch(() => {
+        fail(
+          "Radius could not reach the canvas server, so Copilot was not asked. Try again."
+        );
+      });
   };
 
   // A forced delete started on the Deployed graph page redirects here, and the
@@ -1686,6 +1906,28 @@ export function initializeDeployingPage(
     return true;
   };
 
+  // A graph page's Deploy that Copilot took over redirects here with the
+  // generation to wait past, so the wait continues on this page.
+  const resumeCopilotDeploy = (): boolean => {
+    const since = queryValue(context.nav.search, "copilot");
+    const app = queryValue(context.nav.search, "application");
+    const environment = queryValue(context.nav.search, "environment");
+    if (since === "" || app === "" || environment === "" || !options.repo)
+      return false;
+    const generation = Number(since);
+    if (!Number.isSafeInteger(generation) || generation < 0) return false;
+    waitForCopilotDeploy({
+      app,
+      environment,
+      branch: queryValue(context.nav.search, "branch"),
+      since: generation,
+      message:
+        "Copilot is getting the app ready to deploy in the chat. It asks you before it commits and pushes, and then it deploys."
+    });
+    void loadDeployments();
+    return true;
+  };
+
   // Deploys started from the Planned or Deployed graph redirect here,
   // carrying the app/environment in the URL so this page can restore the
   // same optimistic row and polling used for a locally started deploy.
@@ -1694,8 +1936,8 @@ export function initializeDeployingPage(
     const environment = queryValue(context.nav.search, "environment");
     if (app === "" || environment === "" || !options.repo) return false;
 
-    const key = opKey(app, environment);
-    overrides.set(key, { app, environment, status: "pending" });
+    const owner = ++dialogOwner;
+    const releasePending = holdPending(app, environment);
     deployedEnvs.set(environment, "pending");
     refreshDeployBtn();
     void loadDeployments(true);
@@ -1709,7 +1951,7 @@ export function initializeDeployingPage(
       unconfirmedTicks++;
       if (unconfirmedTicks > RESUME_POLL_LIMIT) {
         entry.cancel(poll);
-        overrides.delete(key);
+        releasePending();
         void loadDeployments(true);
         return;
       }
@@ -1736,8 +1978,12 @@ export function initializeDeployingPage(
             return;
           }
           entry.cancel(poll);
-          overrides.delete(key);
-          if (status.status === "failed" && sameAttempt) {
+          releasePending();
+          if (
+            status.status === "failed" &&
+            sameAttempt &&
+            owner === dialogOwner
+          ) {
             showDeployFailed({
               app,
               environment,
@@ -1763,6 +2009,8 @@ export function initializeDeployingPage(
 
   if (backBtn) {
     entry.on(backBtn, "click", () => {
+      dialogTurn++;
+      stopCopilotWait();
       if (progressModal) progressModal.style.display = "none";
       resetDeployModal();
       void loadDeployments();
@@ -1772,6 +2020,8 @@ export function initializeDeployingPage(
   if (progressModal) {
     entry.on(progressModal, "click", (event) => {
       if (event.target === progressModal) {
+        dialogTurn++;
+        stopCopilotWait();
         progressModal.style.display = "none";
         resetDeployModal();
         deployBtn.disabled = false;
@@ -1795,11 +2045,15 @@ export function initializeDeployingPage(
     const app = appSelect.value;
     if (!options.repo || !environment || !app) return;
     const provider = providerFor(providers, environment);
+    const turn = ++dialogTurn;
+    const owner = ++dialogOwner;
+    const owns = (): boolean => owner === dialogOwner;
+    // The dialog follows one deploy: a new one stops following Copilot's.
+    stopCopilotWait();
     resetDeployModal();
     // Optimistically show this row as "Pending" for the duration of the run;
     // a real GitHub deployment record doesn't exist until the job starts.
-    const key = opKey(app, environment);
-    overrides.set(key, { app, environment, status: "pending" });
+    const releasePending = holdPending(app, environment);
     void loadDeployments(true);
     deployBtn.disabled = true;
     deployBtn.textContent = "Deploying…";
@@ -1816,6 +2070,7 @@ export function initializeDeployingPage(
     const scheduleAutoHide = (): void => {
       if (autoHide) return;
       autoHide = entry.after(DEPLOY_AUTO_HIDE_MS, () => {
+        if (!owns()) return;
         if (progressModal) progressModal.style.display = "none";
         deployBtn.disabled = false;
         refreshDeployBtn();
@@ -1852,14 +2107,16 @@ export function initializeDeployingPage(
       if (unconfirmedTicks > DEPLOY_WORKFLOW_POLL_LIMIT) {
         entry.cancel(wfPoll);
         cancelAutoHide();
-        overrides.delete(key);
-        if (progressModal) progressModal.style.display = "none";
-        deployBtn.disabled = false;
-        refreshDeployBtn();
-        showInline(
-          "error",
-          "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
-        );
+        releasePending();
+        if (owns()) {
+          if (progressModal) progressModal.style.display = "none";
+          deployBtn.disabled = false;
+          refreshDeployBtn();
+          showInline(
+            "error",
+            "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
+          );
+        }
         void loadDeployments(true);
         return;
       }
@@ -1878,10 +2135,12 @@ export function initializeDeployingPage(
           if (!sameAttempt) {
             entry.cancel(wfPoll);
             cancelAutoHide();
-            overrides.delete(key);
-            if (progressModal) progressModal.style.display = "none";
-            deployBtn.disabled = false;
-            refreshDeployBtn();
+            releasePending();
+            if (owns()) {
+              if (progressModal) progressModal.style.display = "none";
+              deployBtn.disabled = false;
+              refreshDeployBtn();
+            }
             void loadDeployments(true);
             return;
           }
@@ -1894,11 +2153,12 @@ export function initializeDeployingPage(
             !startNotified
           ) {
             startNotified = true;
-            showInline(
-              "success",
-              `Deployment of application <strong>${escapeBrowserHtml(app)}</strong> to environment <strong>${escapeBrowserHtml(environment)}</strong> has started.`,
-              true
-            );
+            if (owns())
+              showInline(
+                "success",
+                `Deployment of application <strong>${escapeBrowserHtml(app)}</strong> to environment <strong>${escapeBrowserHtml(environment)}</strong> has started.`,
+                true
+              );
             scheduleAutoHide();
           }
           if (status.status === "failed") {
@@ -1911,6 +2171,24 @@ export function initializeDeployingPage(
               failedPolls < DEPLOY_FAILED_HANDOFF_POLL_LIMIT
             ) {
               failedPolls++;
+              if (owns())
+                showDeployFailed({
+                  app,
+                  environment,
+                  generation: status.generation,
+                  errorText: status.error,
+                  runUrl: status.deployRunUrl,
+                  errorKind: status.errorKind,
+                  errorBranch: status.errorBranch,
+                  errorPaths: status.errorPaths,
+                  repairing: false,
+                  handoff: status.handoff
+                });
+              return;
+            }
+            entry.cancel(wfPoll);
+            releasePending();
+            if (owns())
               showDeployFailed({
                 app,
                 environment,
@@ -1920,31 +2198,15 @@ export function initializeDeployingPage(
                 errorKind: status.errorKind,
                 errorBranch: status.errorBranch,
                 errorPaths: status.errorPaths,
-                repairing: false,
+                repairing: status.repairing,
                 handoff: status.handoff
               });
-              return;
-            }
-            entry.cancel(wfPoll);
-            overrides.delete(key);
-            showDeployFailed({
-              app,
-              environment,
-              generation: status.generation,
-              errorText: status.error,
-              runUrl: status.deployRunUrl,
-              errorKind: status.errorKind,
-              errorBranch: status.errorBranch,
-              errorPaths: status.errorPaths,
-              repairing: status.repairing,
-              handoff: status.handoff
-            });
             void loadDeployments(true);
             return;
           }
           if (status.status === "success" || status.status === "complete") {
             entry.cancel(wfPoll);
-            overrides.delete(key);
+            releasePending();
             scheduleAutoHide();
             void loadDeployments(true);
             return;
@@ -1991,29 +2253,48 @@ export function initializeDeployingPage(
         }
         entry.cancel(wfPoll);
         cancelAutoHide();
-        overrides.delete(key);
-        if (progressModal) progressModal.style.display = "none";
-        deployBtn.disabled = false;
-        refreshDeployBtn();
-        showInline(
-          readString(result.payload, "severity") === "info" ? "info" : "error",
-          readString(result.payload, "error") ||
-            "Could not start the deployment."
-        );
+        releasePending();
+        const copilot = readRecord(result.payload, "copilot");
+        // A dialog the user closed while the request was out stays closed.
+        if (copilot && turn === dialogTurn) {
+          waitForCopilotDeploy({
+            app,
+            environment,
+            branch: deployBranch,
+            since: readNumber(copilot, "since") ?? 0,
+            message: readString(result.payload, "error")
+          });
+          void loadDeployments(true);
+          return;
+        }
+        if (owns()) {
+          if (progressModal) progressModal.style.display = "none";
+          deployBtn.disabled = false;
+          refreshDeployBtn();
+          showInline(
+            readString(result.payload, "severity") === "info" ? "info" : (
+              "error"
+            ),
+            readString(result.payload, "error") ||
+              "Could not start the deployment."
+          );
+        }
         void loadDeployments(true);
       })
       .catch(() => {
         if (!entry.active) return;
         entry.cancel(wfPoll);
         cancelAutoHide();
-        overrides.delete(key);
-        if (progressModal) progressModal.style.display = "none";
-        deployBtn.disabled = false;
-        refreshDeployBtn();
-        showInline(
-          "error",
-          "Could not start the deployment. Please try again."
-        );
+        releasePending();
+        if (owns()) {
+          if (progressModal) progressModal.style.display = "none";
+          deployBtn.disabled = false;
+          refreshDeployBtn();
+          showInline(
+            "error",
+            "Could not start the deployment. Please try again."
+          );
+        }
         void loadDeployments(true);
       });
   });
@@ -2022,15 +2303,17 @@ export function initializeDeployingPage(
     release(rowBindings);
     release(inlineBindings);
     release(copyBindings);
-    pushAction?.dispose();
-    pushAction = null;
     deploymentsAbort?.abort();
   });
 
   void loadApplications();
   void loadEnvironmentsDropdown();
   void loadBranches();
-  if (!resumeRedirectedDelete() && !resumeRedirectedDeployment()) {
+  if (
+    !resumeRedirectedDelete() &&
+    !resumeCopilotDeploy() &&
+    !resumeRedirectedDeployment()
+  ) {
     void loadDeployments();
   }
 

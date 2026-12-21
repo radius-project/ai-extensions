@@ -3186,15 +3186,22 @@ test.describe("Radius Canvas in Chromium", () => {
       await expect(page.locator("#deploy-progress-title")).toContainText(
         "Branch not pushed yet"
       );
-      const action = page.locator("#deploy-push-action");
+      const panel = page.locator("#deploy-progress-subtitle");
+      const handOff = panel.getByRole("button", {
+        name: "Push and deploy with Copilot"
+      });
       if (workspace === "matching") {
-        const run = action.getByRole("button", { name: COMMAND_RUN_LABEL });
-        await expect(run).toBeVisible();
-        await run.focus();
-        await expect(run).toBeFocused();
+        await expect(handOff).toBeVisible();
+        await expect(panel).toContainText(
+          "Copilot can commit the Radius files, push the branch, and deploy. It asks you in the chat before it commits or pushes."
+        );
+        await handOff.focus();
+        await expect(handOff).toBeFocused();
       } else {
-        await expect(action.getByRole("button")).toHaveCount(0);
-        await expect(action).not.toContainText("git push");
+        await expect(handOff).toHaveCount(0);
+        await expect(panel).toContainText(
+          "Push it from its own workspace, then deploy again."
+        );
       }
       const status = await page.request.get(
         `${canvas.baseUrl}/api/deploy-status`
@@ -3206,6 +3213,104 @@ test.describe("Radius Canvas in Chromium", () => {
       await expectNoWcagViolations(page);
     });
   }
+
+  test("Deploy waits in its dialog while Copilot prepares, publishes, and deploys", async ({
+    page,
+    canvas
+  }) => {
+    await routeDeployedPage(page, () => null);
+    let copilot: Record<string, unknown> = { generation: 2 };
+    await page.route("**/api/deploy", (route) =>
+      route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error:
+            "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is planning it for Azure, making it ready to deploy, and publishing it in the chat. It asks you before it commits and pushes, and then it deploys.",
+          severity: "info",
+          copilot: { since: 2 }
+        })
+      })
+    );
+    await page.route("**/api/deploy/copilot?**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(copilot)
+      })
+    );
+
+    await gotoCanvas(page, canvas, "deploying");
+    const deploy = page.getByRole("button", { name: "Deploy", exact: true });
+    await expect(deploy).toBeEnabled();
+    await deploy.click();
+
+    const title = page.locator("#deploy-progress-title");
+    await expect(title).toHaveText(
+      "Copilot is getting radius-app ready to deploy to fixture-environment"
+    );
+    await expect(page.locator("#deploy-progress-subtitle")).toContainText(
+      "It asks you before it commits and pushes, and then it deploys."
+    );
+    await expect(page.locator("#deploy-fail-repair-note")).toHaveText(
+      "Follow along in the chat. This dialog shows the deploy when Copilot starts it. Closing it does not stop Copilot."
+    );
+    await expect(deploy).toBeDisabled();
+    await expectNoWcagViolations(page);
+
+    copilot = {
+      generation: 3,
+      status: "in_progress",
+      runUrl: "https://github.com/acme/widgets/actions/runs/9"
+    };
+    await expect(title).toHaveText(
+      "Deploying radius-app to environment fixture-environment",
+      { timeout: 15_000 }
+    );
+    await expect(page.locator("#deploy-inline-status")).toContainText(
+      "has started."
+    );
+
+    copilot = { generation: 3, status: "complete" };
+    await expect(page.locator("#deploy-progress-modal")).toBeHidden({
+      timeout: 15_000
+    });
+  });
+
+  test("closing the Copilot dialog stops waiting and re-enables Deploy", async ({
+    page,
+    canvas
+  }) => {
+    await routeDeployedPage(page, () => null);
+    await page.route("**/api/deploy", (route) =>
+      route.fulfill({
+        status: 409,
+        contentType: "application/json",
+        body: JSON.stringify({
+          error: "Copilot is publishing it in the chat.",
+          severity: "info",
+          copilot: { since: 0 }
+        })
+      })
+    );
+    await page.route("**/api/deploy/copilot?**", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ generation: 0 })
+      })
+    );
+    await gotoCanvas(page, canvas, "deploying");
+    const deploy = page.getByRole("button", { name: "Deploy", exact: true });
+    await deploy.click();
+    const back = page.getByRole("button", { name: "Back to Deployments" });
+    await expect(back).toBeVisible();
+    await back.focus();
+    await page.keyboard.press("Enter");
+
+    await expect(page.locator("#deploy-progress-modal")).toBeHidden();
+    await expect(deploy).toBeEnabled();
+  });
 
   test("reset polling stays empty but closing and reopening the same panel resumes owned progress @safety", async ({
     page,

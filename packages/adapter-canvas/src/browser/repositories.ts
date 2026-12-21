@@ -1157,14 +1157,19 @@ function resolveProvider(
   return named || fallbackProvider || "azure";
 }
 
+// Shows why a graph page's Deploy started nothing, where the user can see it.
+export type DeployReport = (message: string, tone: "info" | "error") => void;
+
 function dispatchDeploy(
   context: BrowserContext,
   request: DeployDispatch,
+  report: DeployReport,
   isCurrent: () => boolean
 ): Promise<void> {
   const button = request.button;
   button.disabled = true;
   button.textContent = "Starting deployment…";
+  const deployingPage = `/?page=deploying&application=${encodeURIComponent(request.application)}&environment=${encodeURIComponent(request.environment)}`;
   return context.net
     .fetch(DEPLOY_PATH, {
       method: "POST",
@@ -1185,20 +1190,32 @@ function dispatchDeploy(
     .then((result) => {
       if (!isCurrent()) return;
       if (!result.ok) {
-        restoreDeployButton(
-          button,
-          readString(isRecord(result.payload) ? result.payload : {}, "error") ||
-            "Could not start the deployment."
+        const payload = isRecord(result.payload) ? result.payload : {};
+        // Copilot took the deploy over in the chat. The Deploying page waits
+        // for the deploy it starts.
+        const copilot = readRecord(payload, "copilot");
+        if (copilot) {
+          context.nav.assign(
+            `${deployingPage}&branch=${encodeURIComponent(request.branch)}&copilot=${encodeURIComponent(String(readNumber(copilot, "since") ?? 0))}`
+          );
+          return;
+        }
+        const reason =
+          readString(payload, "error") || "Could not start the deployment.";
+        restoreDeployButton(button, reason);
+        report(
+          reason,
+          readString(payload, "severity") === "info" ? "info" : "error"
         );
         return;
       }
-      context.nav.assign(
-        `/?page=deploying&application=${encodeURIComponent(request.application)}&environment=${encodeURIComponent(request.environment)}`
-      );
+      context.nav.assign(deployingPage);
     })
     .catch(() => {
       if (!isCurrent()) return;
-      restoreDeployButton(button, "Could not start the deployment.");
+      const reason = "Could not start the deployment.";
+      restoreDeployButton(button, reason);
+      report(reason, "error");
     });
 }
 
@@ -1216,6 +1233,7 @@ export function deployPlannedApp(
   repo: string,
   environmentProviders: EnvironmentProviders,
   fallbackProvider: string,
+  report: DeployReport,
   isCurrent: () => boolean = () => true
 ): Promise<void> {
   if (!button || button.disabled) return Promise.resolve();
@@ -1238,6 +1256,7 @@ export function deployPlannedApp(
         fallbackProvider
       )
     },
+    report,
     isCurrent
   );
 }
@@ -1403,6 +1422,7 @@ export function deployDeployedApp(
   branch: string,
   environmentProviders: EnvironmentProviders,
   fallbackProvider: string,
+  report: DeployReport,
   isCurrent: () => boolean = () => true
 ): Promise<void> {
   if (!button || button.disabled) return Promise.resolve();
@@ -1425,6 +1445,7 @@ export function deployDeployedApp(
         fallbackProvider
       )
     },
+    report,
     isCurrent
   );
 }
