@@ -37,6 +37,8 @@ import {
   STAGE_REVIEW_APP_REGISTRATION
 } from "../../../src/operations.js";
 import { createTestRouteTable } from "../../support/server/route-table.js";
+import { createTestMutationClaims } from "../../support/server/mutation-claims.js";
+import { holdMutationDuringEnvironmentDeletion } from "../../../src/server/services/environment-deletion-mutation.js";
 import type { CanvasServerContainer } from "../../../src/server/create-canvas-server.js";
 import type { EnvironmentsDependencies } from "../../../src/server/routes/environments.js";
 import type { DeleteOperationRecord } from "../../../src/server/routes/environments-types.js";
@@ -150,6 +152,7 @@ async function start(
     resolveEnvDeployment: async () => null,
     activeDeleteEnvironment: () => "",
     activeDeleteOperation: () => null,
+    reserveMutation: createTestMutationClaims().reserveDeploymentMutation,
     runCommand: async (command, args) => {
       commands.push([command, ...args]);
       return "";
@@ -1037,6 +1040,138 @@ describe("the async delete route through its background runner", () => {
       }
     }
   );
+
+  // #1545: a deploy writes its first GitHub deployment record seconds after it
+  // starts, so the claim it holds from admission is what keeps Delete Env out.
+  it("refuses Delete Env while a deploy holds the environment and admits it once the deploy ends", async () => {
+    const mutations = createTestMutationClaims();
+    const scheduleEnvironmentOperation = vi.fn(() => true);
+    const harness = await start(listingScript("7\tdev"), {
+      reserveMutation: mutations.reserveDeploymentMutation,
+      discoverEnvironmentTarget: async () => ({
+        provider: "azure",
+        clientId: "app-xyz",
+        tenantId: "tenant-1",
+        repoId: 7
+      }),
+      createOperation,
+      buildDeleteStages,
+      startOperation: (op) => ({ ok: true, operation: op }),
+      toClientView,
+      persistOperations: async () => {},
+      scheduleEnvironmentOperation
+    });
+    const deploy = await mutations.reserveDeploymentMutation({
+      repo: REPO,
+      environment: "dev"
+    });
+    expect(deploy).toBeTypeOf("function");
+
+    const refused = await harness.deleteEnvironment("dev");
+    expect(refused).toEqual({
+      status: 409,
+      body: {
+        error:
+          "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes.",
+        code: "deployment-mutation-in-progress",
+        environment: "dev"
+      }
+    });
+    expect(scheduleEnvironmentOperation).not.toHaveBeenCalled();
+    expect(harness.commands).toEqual([]);
+
+    deploy?.();
+    expect((await harness.deleteEnvironment("dev")).status).toBe(202);
+    expect(scheduleEnvironmentOperation).toHaveBeenCalledTimes(1);
+    // Admission does not keep the claim; the workflow stage takes it again.
+    const next = await mutations.reserveDeploymentMutation({
+      repo: REPO,
+      environment: "dev"
+    });
+    expect(next).toBeTypeOf("function");
+    next?.();
+  });
+
+  it("stops before dispatch when a deploy takes the environment after admission", async () => {
+    const mutations = createTestMutationClaims();
+    const unexpected = vi.fn(async () => {
+      throw new Error("nothing may run after the refused workflow stage");
+    });
+    const deleteRadiusEnvironment = vi.fn(unexpected);
+    const deletions = trackDeletions();
+    let operation: DeletionOperation | undefined;
+    let task: Promise<void> | undefined;
+    const deploy: { release?: (() => void) | null } = {};
+    const harness = await start(listingScript("7\tdev"), {
+      reserveMutation: mutations.reserveDeploymentMutation,
+      discoverEnvironmentTarget: async () => ({
+        provider: "azure",
+        clientId: "app-xyz",
+        tenantId: "tenant-1",
+        repoId: 7
+      }),
+      createOperation: deletions.createOperation,
+      buildDeleteStages,
+      startOperation: (op) => ({ ok: true, operation: op }),
+      toClientView,
+      persistOperations: async () => {},
+      scheduleEnvironmentOperation: (_instance, op) => {
+        operation = deletions.scheduled(op);
+        const scheduled = operation;
+        task = (async () => {
+          deploy.release = await mutations.reserveDeploymentMutation({
+            repo: REPO,
+            environment: "dev"
+          });
+          await runEnvironmentDeletion(
+            scheduled,
+            holdMutationDuringEnvironmentDeletion(
+              {
+                deleteRadiusEnvironment,
+                runAz: unexpected,
+                recordRadiusEnvironmentDeleted: unexpected,
+                readRadiusEnvironmentDeleted: unexpected,
+                readAwsEnvironmentPolicy: unexpected,
+                withCredentialProvenanceLock: unexpected,
+                deleteGitHubEnvironment: unexpected,
+                readGitHubEnvironmentExists: unexpected,
+                deleteStatePackage: unexpected,
+                reportStatePackageDeletionFailure: unexpected,
+                readCredentialProvenance: unexpected,
+                readAzureIdentity: unexpected,
+                removeCredentialProvenance: unexpected,
+                clearEnvironmentCredentialProvenance: unexpected,
+                removeAwsDeployIdentityLock: unexpected,
+                readRepositoryId: unexpected,
+                removeAwsEnvironmentAccess: unexpected,
+                persist: async () => {},
+                errorMessage: (error) =>
+                  error instanceof Error ? error.message : String(error)
+              },
+              mutations.reserveDeploymentMutation
+            )
+          );
+        })();
+        return true;
+      }
+    });
+
+    expect((await harness.deleteEnvironment("dev")).status).toBe(202);
+    await task;
+
+    expect(deploy.release).toBeTypeOf("function");
+    expect(operation).toMatchObject({
+      state: "failed_partial",
+      failure: {
+        code: "radius-env-delete-failed",
+        message:
+          "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes."
+      }
+    });
+    expect(deleteRadiusEnvironment).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
+    deploy.release?.();
+  });
 
   it("schedules AWS deletion using the saved trust subjects, never the request's", async () => {
     let captured: unknown;
