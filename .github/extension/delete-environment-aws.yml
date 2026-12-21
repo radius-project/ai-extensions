@@ -64,7 +64,11 @@ jobs:
     # could not confirm the deletion — long enough for a stale run to land
     # `rad env delete` underneath a user's retry.
     timeout-minutes: 30
-    environment: ${{ inputs.environment }}
+    # No GitHub deployment record: app delete requires the environment's newest
+    # record to be the app's own, and this run must not replace it.
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     # OCI-backed Radius control-plane state, provisioned per-environment by the
     # deploy tooling (canvas extension) as environment variables. Set at job
     # level (not workflow level) so environment-scoped vars.* resolve, and so the

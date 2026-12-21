@@ -396,6 +396,7 @@ const productionHandlers = {
         repoId: 1
       }),
     activeDeleteOperation: () => null,
+    reserveMutation: async () => null,
     createOperation: () => ({ operationId: "op", currentStage: null }),
     buildDeleteStages: () => [],
     startOperation: () => ({
