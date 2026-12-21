@@ -16,8 +16,13 @@ const known = {
 } satisfies DeploymentApplicationIdentity;
 
 function ports() {
+  const release = vi.fn();
   return {
+    release,
     activeDeleteOperation: vi.fn<() => typeof operation | null>(() => null),
+    reserveMutation: vi.fn<() => Promise<(() => void) | null>>(
+      async () => release
+    ),
     readActiveDeployment: vi.fn<
       () => Promise<{
         app: string;
@@ -38,8 +43,53 @@ describe("environment delete admission", () => {
       kind: "duplicate",
       operation
     });
+    expect(dependencies.reserveMutation).not.toHaveBeenCalled();
     expect(dependencies.readActiveDeployment).not.toHaveBeenCalled();
     expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+  });
+
+  it("refuses while a deploy or delete holds the environment's mutation claim", async () => {
+    const dependencies = ports();
+    dependencies.reserveMutation.mockResolvedValue(null);
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+      kind: "mutation-in-progress"
+    });
+    expect(dependencies.reserveMutation).toHaveBeenCalledWith(
+      "octo/app",
+      "dev"
+    );
+    expect(dependencies.readActiveDeployment).not.toHaveBeenCalled();
+    expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the mutation claim cannot be checked", async () => {
+    const dependencies = ports();
+    const error = new Error("Repository read failed");
+    dependencies.reserveMutation.mockRejectedValue(error);
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toEqual({
+      kind: "mutation-unreadable",
+      error
+    });
+    expect(dependencies.readActiveDeployment).not.toHaveBeenCalled();
+  });
+
+  it("holds the claim while it reads GitHub and releases it once admitted", async () => {
+    const dependencies = ports();
+    dependencies.readActiveDeployment.mockImplementation(async () => {
+      expect(dependencies.release).not.toHaveBeenCalled();
+      return null;
+    });
+    dependencies.discoverEnvironmentTarget.mockImplementation(async () => {
+      expect(dependencies.release).not.toHaveBeenCalled();
+      return target;
+    });
+
+    expect(await admitEnvironmentDelete(input, dependencies)).toMatchObject({
+      kind: "admitted"
+    });
+    expect(dependencies.release).toHaveBeenCalledTimes(1);
   });
 
   it("refuses to discover a target when the active deployment read fails", async () => {
@@ -51,6 +101,7 @@ describe("environment delete admission", () => {
       kind: "deployment-unreadable",
       error
     });
+    expect(dependencies.release).toHaveBeenCalledTimes(1);
     expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
   });
 
@@ -108,6 +159,7 @@ describe("environment delete admission", () => {
       state
     });
     expect(dependencies.discoverEnvironmentTarget).not.toHaveBeenCalled();
+    expect(dependencies.release).toHaveBeenCalledTimes(1);
   });
 
   it("refuses when the target cannot be read", async () => {
@@ -119,6 +171,7 @@ describe("environment delete admission", () => {
       kind: "target-unreadable",
       error
     });
+    expect(dependencies.release).toHaveBeenCalledTimes(1);
   });
 
   it.each([
