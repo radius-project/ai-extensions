@@ -48,7 +48,7 @@ export function watchForModelArrival(
       })
       .then((response) => response.json())
       .then((payload) => {
-        if (!live() || abort !== request) return;
+        if (!live()) return;
         abort = null;
         if (readString(payload, "modelMissing")) {
           schedule();
@@ -58,7 +58,7 @@ export function watchForModelArrival(
         input.onChange();
       })
       .catch((error: unknown) => {
-        if (!live() || abort !== request) return;
+        if (!live()) return;
         abort = null;
         context.logger.error(
           "Radius could not check for a new application model.",

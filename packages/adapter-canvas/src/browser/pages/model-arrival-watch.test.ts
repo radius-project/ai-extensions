@@ -119,16 +119,21 @@ describe("watchForModelArrival", () => {
     expect(h.bodies).toHaveLength(1);
   });
 
-  it("ignores an answer that arrives after the page is torn down", async () => {
-    const pending = createDeferred<HttpResponse>();
-    const h = start([() => pending.promise]);
-    await h.tick();
+  it.each(["an answer", "a failure"])(
+    "ignores %s that arrives after the page is torn down",
+    async (outcome) => {
+      const pending = createDeferred<HttpResponse>();
+      const h = start([() => pending.promise]);
+      await h.tick();
 
-    h.scope.teardown();
-    pending.reject(new Error("closed"));
-    await flushPromises();
+      h.scope.teardown();
+      if (outcome === "an answer")
+        pending.resolve(jsonResponse({ modelChanged: true }));
+      else pending.reject(new Error("closed"));
+      await flushPromises();
 
-    expect(h.onChange).not.toHaveBeenCalled();
-    expect(h.browser.logger.errors).toEqual([]);
-  });
+      expect(h.onChange).not.toHaveBeenCalled();
+      expect(h.browser.logger.errors).toEqual([]);
+    }
+  );
 });
