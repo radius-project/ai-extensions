@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Read-only EKS check shared by the AWS workflows. It answers in seconds
+# whether this runner can reach and use the target cluster the way a deploy
+# or delete will: the cluster is ACTIVE and uses access entries, its API server
+# accepts a connection and the deploy role's token, and the role has the
+# Kubernetes permissions the operation needs. Each failure is a coded error
+# that says what to fix. It changes nothing.
+#
+# verify-aws.yml runs it as "Verify EKS Access". Canvas classifies a failed
+# verify run by that step name and the words in the log, so keep the name and
+# the message wording in eks-preflight.sh together.
+name: Radius - EKS preflight
+description: Check that this runner can reach and use the target EKS cluster, without changing anything.
+
+inputs:
+  region:
+    description: The cluster's AWS Region (vars.AWS_REGION).
+    required: true
+  cluster-name:
+    description: The EKS cluster name (vars.AWS_EKS_CLUSTER_NAME).
+    required: true
+  operation:
+    description: >-
+      What the workflow does on the cluster: "deploy" checks that the role may
+      create what a deploy creates, and "delete" that it may delete it.
+    required: false
+    default: deploy
+
+runs:
+  using: composite
+  steps:
+    - name: Check EKS access
+      shell: bash
+      env:
+        AWS_REGION: ${{ inputs.region }}
+        AWS_EKS_CLUSTER_NAME: ${{ inputs.cluster-name }}
+        EKS_PREFLIGHT_OPERATION: ${{ inputs.operation }}
+      run: bash "$GITHUB_ACTION_PATH/eks-preflight.sh"
