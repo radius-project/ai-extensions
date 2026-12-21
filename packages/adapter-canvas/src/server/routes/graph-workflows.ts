@@ -878,6 +878,39 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
   // a rapid branch switch cannot let a slow earlier compile overwrite the newer
   // one, and a definition-hash cache so an explicit refresh of an unchanged
   // model skips the `rad` compile entirely.
+  // A read-only check a page makes while it says no model exists. It never
+  // builds, compiles, records progress, or hands off, so the page's normal load
+  // stays the only request that does. Anything other than a confirmed missing
+  // model on the checked-out branch, including a read error or a run already
+  // under way, tells the page to load normally.
+  async function probeModel(
+    entry: TEntry,
+    repo: string,
+    branch: string
+  ): Promise<GraphWorkflowOutcome> {
+    const changed = json(200, { modelChanged: true });
+    if (!repo || !branch || !isWorkspaceSelection(entry.state, repo, branch))
+      return changed;
+    try {
+      const selection = await pipeline.selectAppBicep(entry, repo, branch);
+      // A read that left the worktree means the checkout moved on; the
+      // normal load resolves the live branch.
+      if (
+        selection.content ||
+        !selection.fromWorkspace ||
+        (await dependencies.modelingInFlight(entry.state, repo, [branch]))
+      )
+        return changed;
+    } catch {
+      return changed;
+    }
+    return json(200, {
+      modelMissing: appModelMissingMessage(repo, branch),
+      repo,
+      branch
+    });
+  }
+
   async function loadGraph({
     instanceId,
     body
@@ -897,6 +930,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const requestedBranch = dependencies.optionalString(data.branch);
       const entry = dependencies.readInstanceEntry(instanceId);
       if (!entry) return MISSING_ENTRY_OUTCOME;
+      if (data.probeModel === true)
+        return await probeModel(entry, repo, requestedBranch);
       const state = entry.state;
       activeState = state;
       // Claim the request before resolving the live branch so arrival order,

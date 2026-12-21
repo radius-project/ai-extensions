@@ -4605,6 +4605,44 @@ test.describe("Radius Canvas in Chromium", () => {
     }
   });
 
+  test("renders a model saved from chat while Generate model is offered @safety", async ({
+    page,
+    canvas
+  }) => {
+    const model = path.join(canvas.workspacePath, ".radius", "app.bicep");
+    const saved = await fs.readFile(model, "utf8");
+    await fs.unlink(model);
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    // A rendered model still gets its drift check; only authoring counts.
+    let handoffs = 0;
+    canvas.setAppBicepHandoff(async ({ freshnessOnly }) => {
+      if (!freshnessOnly) handoffs++;
+    });
+    try {
+      await page.clock.install();
+      await gotoCanvas(page, canvas, "graph");
+      await expect(
+        page.getByRole("button", { name: "Generate model", exact: true })
+      ).toBeVisible();
+
+      await fs.writeFile(model, saved);
+      await page.clock.fastForward(10_000);
+
+      await expect(
+        page.locator("#graph-refresh-status, #graph-status")
+      ).toHaveText("Application graph ready.");
+      await expect(
+        page.getByRole("button", { name: "Generate model", exact: true })
+      ).toHaveCount(0);
+      expect(handoffs).toBe(0);
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
   test("announces a rejected modeling handoff without waiting for authoring timeout @safety", async ({
     page,
     canvas

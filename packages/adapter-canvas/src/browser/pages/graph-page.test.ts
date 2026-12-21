@@ -19,6 +19,7 @@ import { NOOP_TEARDOWN } from "../lifecycle.js";
 import type { HttpResponse } from "../ports.js";
 import { GRAPH_APP_BICEP_TIMEOUT_MESSAGE } from "../../graph-progress-contract.js";
 import { WORKSPACE_MODEL_CHANGED_EVENT } from "../heartbeat.js";
+import { MODEL_MISSING_RECHECK_MS } from "./model-arrival-watch.js";
 import {
   GRAPH_GENERATE_HINT,
   GRAPH_GENERATE_LABEL,
@@ -333,11 +334,12 @@ describe("initializeGraphPage", () => {
       withEnvironment(browser);
       const bodies: Record<string, unknown>[] = [];
       browser.net.handle("/api/load-graph", (init) => {
-        bodies.push(JSON.parse(String(init?.body)));
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
         return jsonResponse(
-          bodies.length === 1 ?
-            { modelMissing: missing, repo: "octo/app", branch: "feature" }
-          : { needsAppBicep: true }
+          body.retryModeling || bodies.length > 4 ?
+            { needsAppBicep: true }
+          : { modelMissing: missing, repo: "octo/app", branch: "feature" }
         );
       });
       const setError = vi.fn();
@@ -357,18 +359,31 @@ describe("initializeGraphPage", () => {
       expect(button.getAttribute("title")).toBe(GRAPH_GENERATE_TITLE);
       expect(hint.textContent).toBe(GRAPH_GENERATE_HINT);
       expect(button.disabled).toBe(false);
-      browser.clock.tick(GRAPH_RETRY_MAX_MS * 3);
-      await flushPromises();
-      expect(bodies).toHaveLength(1);
+      for (let check = 0; check < 3; check++) {
+        browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+        await flushPromises();
+      }
+      // The quiet checks are read-only and leave the offer in place.
+      expect(bodies.slice(1)).toEqual([
+        { repo: "octo/app", branch: "feature", probeModel: true },
+        { repo: "octo/app", branch: "feature", probeModel: true },
+        { repo: "octo/app", branch: "feature", probeModel: true }
+      ]);
+      expect(status?.textContent).toBe(missing);
+      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
 
       button.dispatch("click");
       await flushPromises();
-      expect(bodies[1]).toMatchObject({ retryModeling: true });
+      expect(bodies[4]).toMatchObject({ retryModeling: true });
       expect(button.textContent).not.toBe(GRAPH_GENERATE_LABEL);
       expect(button.disabled).toBe(true);
       browser.clock.tick(GRAPH_RETRY_SCHEDULE_MS[0]);
       await flushPromises();
-      expect(bodies[2]).not.toHaveProperty("retryModeling");
+      expect(bodies[5]).not.toHaveProperty("retryModeling");
+      // Once modeling is under way, nothing else rechecks quietly.
+      browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+      await flushPromises();
+      expect(bodies.slice(5).some((body) => body.probeModel)).toBe(false);
       teardown();
     });
 
@@ -429,6 +444,123 @@ describe("initializeGraphPage", () => {
       teardown();
     });
 
+    it("builds a reappearing model once when the workspace refresh also notices it", async () => {
+      const { browser } = fixture({ loaded: true, withWrapper: true });
+      withEnvironment(browser);
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        if (body.probeModel) return jsonResponse({ modelChanged: true });
+        return jsonResponse(
+          bodies.length === 1 ?
+            { modelMissing: missing }
+          : { modelingFailed: true, error: "BCP035: invalid model" }
+        );
+      });
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({
+          radiusRenderGraph: vi.fn(() => ({
+            update: vi.fn(),
+            destroy: vi.fn()
+          }))
+        })
+      );
+      await flushPromises();
+
+      browser.document.dispatch(WORKSPACE_MODEL_CHANGED_EVENT);
+      await flushPromises();
+      expect(bodies).toHaveLength(1);
+      browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+      await flushPromises();
+      browser.document.dispatch(WORKSPACE_MODEL_CHANGED_EVENT);
+      await flushPromises();
+
+      expect(bodies.filter((body) => !body.probeModel)).toHaveLength(2);
+      teardown();
+    });
+
+    it.each([
+      ["a model saved from chat", { resources: [{ id: "app/web" }] }],
+      ["a run started from chat", { needsAppBicep: true }]
+    ])("follows %s without Generate model", async (_case, arrived) => {
+      const { browser, status } = fixture();
+      withEnvironment(browser);
+      const bodies: Record<string, unknown>[] = [];
+      browser.net.handle("/api/load-graph", (init) => {
+        const body = JSON.parse(String(init?.body));
+        bodies.push(body);
+        if (body.probeModel) return jsonResponse({ modelChanged: true });
+        return jsonResponse(
+          bodies.length === 1 ? { modelMissing: missing } : arrived
+        );
+      });
+      const render = vi.fn(() => ({ update: vi.fn(), destroy: vi.fn() }));
+      const teardown = initializeGraphPage(
+        browser.context,
+        globals({ radiusRenderGraph: render })
+      );
+      await flushPromises();
+      expect(status?.textContent).toBe(missing);
+
+      browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+      await flushPromises();
+
+      // One read-only check, then one normal load that builds the graph.
+      expect(bodies).toHaveLength(3);
+      expect(bodies[1]).toMatchObject({ probeModel: true });
+      expect(bodies[2]).not.toHaveProperty("probeModel");
+      for (const body of bodies)
+        expect(body).not.toHaveProperty("retryModeling");
+      if ("resources" in arrived) {
+        expect(render).toHaveBeenCalledOnce();
+      } else {
+        expect(status?.textContent).toContain("Copilot is generating");
+      }
+      teardown();
+    });
+
+    it.each(["click Generate model", "change the branch"])(
+      "stops rechecking when the user does this: %s",
+      async (action) => {
+        const { browser, button, branch } = fixture();
+        withEnvironment(browser);
+        const recheck = createDeferred<HttpResponse>();
+        const bodies: Record<string, unknown>[] = [];
+        browser.net.handle("/api/load-graph", (init) => {
+          const body = JSON.parse(String(init?.body));
+          bodies.push(body);
+          if (bodies.length === 2) return recheck.promise;
+          return jsonResponse(
+            body.retryModeling ?
+              { needsAppBicep: true }
+            : { modelMissing: missing }
+          );
+        });
+        const teardown = initializeGraphPage(browser.context, globals());
+        await flushPromises();
+        browser.clock.tick(MODEL_MISSING_RECHECK_MS);
+        await flushPromises();
+        expect(bodies).toHaveLength(2);
+
+        if (action === "click Generate model") button.dispatch("click");
+        else {
+          branch.value = "another";
+          branch.dispatch("change");
+        }
+        await flushPromises();
+        const requests = bodies.length;
+        recheck.resolve(jsonResponse({ modelChanged: true }));
+        await flushPromises();
+
+        expect(bodies).toHaveLength(requests);
+        if (action === "click Generate model")
+          expect(bodies.at(-1)).toMatchObject({ retryModeling: true });
+        teardown();
+      }
+    );
+
     it("offers Generate model without a graph wrapper", async () => {
       const { browser, button, status } = fixture({ withWrapper: false });
       withEnvironment(browser);
@@ -439,29 +571,6 @@ describe("initializeGraphPage", () => {
       await flushPromises();
       expect(status?.textContent).toBe(missing);
       expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
-      teardown();
-    });
-
-    it("stops offering Generate model once a refreshed graph finds modeling under way", async () => {
-      const { browser, button } = fixture({ loaded: true, withWrapper: true });
-      withEnvironment(browser);
-      let requests = 0;
-      browser.net.handle("/api/load-graph", () =>
-        jsonResponse(
-          ++requests === 1 ? { modelMissing: missing } : { needsAppBicep: true }
-        )
-      );
-      const teardown = initializeGraphPage(
-        browser.context,
-        globals({ radiusRenderGraph: vi.fn(() => ({ destroy: vi.fn() })) })
-      );
-      await flushPromises();
-      expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
-
-      browser.document.dispatch(WORKSPACE_MODEL_CHANGED_EVENT);
-      await flushPromises();
-      expect(requests).toBe(2);
-      expect(button.textContent).not.toBe(GRAPH_GENERATE_LABEL);
       teardown();
     });
 

@@ -522,8 +522,8 @@ describe("compiled graph page network contracts", () => {
         "/api/discover-branches",
         "/api/list-applications",
         "/api/list-environments",
-        "/api/progress",
-        "/api/load-graph"
+        "/api/load-graph",
+        "/api/progress"
       ]
     ],
     [
@@ -534,6 +534,8 @@ describe("compiled graph page network contracts", () => {
         "/api/list-environments",
         "/api/list-deployments",
         "/api/deploy",
+        // The read-only model check while no model exists.
+        "/api/load-graph",
         "/api/progress",
         "/api/plan-graph"
       ]

@@ -22,6 +22,8 @@ import {
   showGraphModelingFailure,
   unsupportedGraphModelMessage
 } from "./graph-modeling-failure.js";
+import { watchForModelArrival } from "./model-arrival-watch.js";
+import type { ModelArrivalWatch } from "./model-arrival-watch.js";
 
 const ENTRY_KEY = "planned-graph-page";
 export const PLAN_DEBOUNCE_MS = 150;
@@ -110,10 +112,13 @@ export function initializePlannedGraphPage(
   // the retry must go through the same serialization as a user-driven request
   // rather than starting a second overlapping compile.
   let requeue: (() => void) | null = null;
+  let modelWatch: ModelArrivalWatch | null = null;
 
   const stopAppBicepRetry = (): void => {
     if (appBicepRetry !== null) entry.cancel(appBicepRetry);
     appBicepRetry = null;
+    modelWatch?.cancel();
+    modelWatch = null;
   };
   // The scheduler's idle callback re-applies the button state, which turns the
   // primary button into Refresh after this failure.
@@ -131,8 +136,23 @@ export function initializePlannedGraphPage(
 
   // Nothing failed: the branch has no model and nobody asked for one, so the
   // primary button offers Generate model. A refresh keeps the plan already on
-  // screen, as it does while a model is being generated.
-  const showModelMissing = (message: string, retainGraph: boolean): void => {
+  // screen, as it does while a model is being generated. A quiet check keeps
+  // running, so a model saved from chat still loads.
+  const showModelMissing = (
+    message: string,
+    retainGraph: boolean,
+    branch: string
+  ): void => {
+    modelWatch?.cancel();
+    modelWatch = watchForModelArrival(context, entry, {
+      repo: page.repo,
+      branch,
+      onChange: () => {
+        modelWatch = null;
+        restartWait = true;
+        requeue?.();
+      }
+    });
     plan.retryRecommended = true;
     plan.retryGeneratesModel = true;
     if (!retainGraph) {
@@ -328,7 +348,7 @@ export function initializePlannedGraphPage(
         const missing = readString(payload, "modelMissing");
         if (missing) {
           if (retainGraph) nextRequestRefresh = true;
-          showModelMissing(missing, retainGraph);
+          showModelMissing(missing, retainGraph, selectedBranch);
           return;
         }
         const unsupported = unsupportedGraphModelMessage(payload);
@@ -493,6 +513,7 @@ export function initializePlannedGraphPage(
   entry.onTeardown(() => {
     requestAbort?.abort();
     requestAbort = null;
+    stopAppBicepRetry();
     stopProgress();
     controller?.destroy();
     controller = null;

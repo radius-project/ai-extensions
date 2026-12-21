@@ -629,6 +629,35 @@ describe("graphs-planning writes real-loopback HIT", () => {
     });
   });
 
+  it("answers a read-only model check over HTTP without recording a build", async () => {
+    const harness = checkOut(
+      start({
+        selections: {
+          main: { ...selectionOf("main", null), fromWorkspace: true }
+        }
+      })
+    );
+    const entry = await container!.getOrCreate("panel-a");
+    const probe = () =>
+      post(
+        entry.baseUrl,
+        "/api/load-graph",
+        '{"repo":"octo/app","branch":"main","probeModel":true}'
+      );
+
+    const missing = await probe();
+    expect(missing.status).toBe(200);
+    expect(await missing.json()).toEqual({
+      modelMissing: appModelMissingMessage("octo/app", "main"),
+      repo: "octo/app",
+      branch: "main"
+    });
+    harness.script.selections.main = selectionOf("main", "resource app = {}");
+    expect(await (await probe()).json()).toEqual({ modelChanged: true });
+    expect(harness.state.graphBuildGeneration).toBeUndefined();
+    expect(harness.state.graphProgressRecords).toBeUndefined();
+  });
+
   it("returns a terminal authoring failure instead of another app-bicep handoff", async () => {
     const harness = start({
       selections: { main: selectionOf("main", null) }

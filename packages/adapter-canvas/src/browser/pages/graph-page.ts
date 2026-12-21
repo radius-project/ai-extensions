@@ -35,6 +35,8 @@ import {
   unsupportedGraphModelMessage
 } from "./graph-modeling-failure.js";
 import { WORKSPACE_MODEL_CHANGED_EVENT } from "../heartbeat.js";
+import { watchForModelArrival } from "./model-arrival-watch.js";
+import type { ModelArrivalWatch } from "./model-arrival-watch.js";
 import { GRAPH_SAVE_WARNING_ID } from "../../graph-save-warning.js";
 import { GRAPH_PAGE_STATE_ID } from "../../pages/browser-state-ids.js";
 
@@ -217,10 +219,25 @@ export function initializeGraphPage(
   let followWorkspaceBranch = page.followWorkspaceBranch;
   let graphFromWorkspace = page.localSource;
   let refreshLoadedGraph: (() => void) | null = null;
+  let modelWatch: ModelArrivalWatch | null = null;
 
   // Nothing failed: the branch has no model and nobody asked for one. Clear the
-  // surface and offer to generate it.
+  // surface and offer to generate it. Keep checking quietly, so a model saved
+  // from chat still loads.
   const showModelMissing = (message: string): void => {
+    // No graph is on screen until a load succeeds, so the quiet check alone
+    // follows the model's arrival and one save never starts two builds.
+    hasLoadedGraph = false;
+    modelWatch?.cancel();
+    modelWatch = watchForModelArrival(context, entry, {
+      repo: page.repo,
+      branch: currentBranch(),
+      onChange: () => {
+        modelWatch = null;
+        stopRequest();
+        load();
+      }
+    });
     modelState = "failed";
     retryControl = "generate";
     syncPrimaryButton();
@@ -286,6 +303,8 @@ export function initializeGraphPage(
   };
 
   const stopRequest = (): void => {
+    modelWatch?.cancel();
+    modelWatch = null;
     generation++;
     requestAbort?.abort();
     requestAbort = null;
@@ -651,10 +670,6 @@ export function initializeGraphPage(
               `Unable to refresh the application graph: ${unsupported}`
             );
           } else if (readBoolean(payload, "needsAppBicep")) {
-            if (retryControl === "generate") {
-              retryControl = null;
-              syncPrimaryButton();
-            }
             // A preloaded graph refresh can discover that the model disappeared
             // just like the initial load can. The server owns how long that wait
             // may last and drops `needsAppBicep` when it expires, which lands the
@@ -732,7 +747,14 @@ export function initializeGraphPage(
     () => entry.active && branchSelectionGeneration === branchListingGeneration
   )
     .then(() => {
-      if (!entry.active || hasLoadedGraph || !branchSelect?.value) return;
+      // A preloaded page already started its own refresh.
+      if (
+        !entry.active ||
+        page.loaded ||
+        hasLoadedGraph ||
+        !branchSelect?.value
+      )
+        return;
       syncPrimaryButton();
       load();
     })

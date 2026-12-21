@@ -748,6 +748,63 @@ describe("graph planning workflows", () => {
         expect(handoff.mock.calls[1]?.[9]).toBeUndefined();
       });
 
+      it.each([
+        [
+          "a missing model",
+          {},
+          {
+            modelMissing: appModelMissingMessage("octo/app", "main"),
+            repo: "octo/app",
+            branch: "main"
+          }
+        ],
+        [
+          "a saved model",
+          { content: "resource app = {}" },
+          { modelChanged: true }
+        ],
+        ["a run under way", { inFlight: true }, { modelChanged: true }],
+        ["an unreadable model", { throws: true }, { modelChanged: true }],
+        ["another branch", { branch: "other" }, { modelChanged: true }],
+        [
+          "a read that left the worktree",
+          { remote: true },
+          { modelChanged: true }
+        ]
+      ] as const)(
+        "answers a read-only model check for %s without building or authoring",
+        async (_case, scenario, expected) => {
+          const branch = "branch" in scenario ? scenario.branch : "main";
+          const harness = start({
+            selections: {
+              [branch]: selectionOf({
+                branch,
+                fromWorkspace: !("remote" in scenario),
+                content: "content" in scenario ? scenario.content : null
+              })
+            },
+            ...("throws" in scenario ?
+              { selectThrows: { main: new Error("unreadable") } }
+            : {}),
+            modelingInFlight: "inFlight" in scenario
+          });
+
+          const outcome = await harness.run(
+            "loadGraph",
+            JSON.stringify({ repo: "octo/app", branch, probeModel: true })
+          );
+
+          expect(outcome).toMatchObject({ status: 200, payload: expected });
+          expect(harness.handoffs).toEqual([]);
+          expect(harness.state.graphBuildGeneration).toBeUndefined();
+          expect(harness.state.graphProgressRecords).toBeUndefined();
+          expect(
+            harness.order.filter((step) => !step.startsWith("select:"))
+          ).toEqual([]);
+          expect(harness.branchCommits).toEqual([]);
+        }
+      );
+
       it("does not hand off on the first poll after a requested wait runs out", async () => {
         const harness = start({
           selections: { main: selectionOf({ content: null }) }
