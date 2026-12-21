@@ -129,6 +129,7 @@ describe("environmentPage", () => {
 
   it("serializes the host-specific GitHub CLI presentation", () => {
     const html = environmentPage({
+      contextRepo: "octo/app",
       ghCommandPresentation: {
         kind: "absolute",
         shell: "posix",
@@ -191,7 +192,7 @@ describe("environmentPage styling", () => {
   // Style rules and markup live in different modules, so a class can lose its
   // rule in a merge and still render, leaving the step numbers as bare text.
   it("defines a rule for every class the page renders", () => {
-    const html = environmentPage({ repo: "octo/app" });
+    const html = environmentPage({ contextRepo: "octo/app" });
     const styled = styledClasses(html);
     // These carry no styling of their own and only inherit from their parent.
     // The two button variants are a pre-existing gap on main: both fall back to
@@ -211,7 +212,7 @@ describe("environmentPage styling", () => {
   });
 
   it("styles the wizard stepper it renders above the form", () => {
-    const html = environmentPage({ repo: "octo/app" });
+    const html = environmentPage({ contextRepo: "octo/app" });
     const styled = styledClasses(html);
 
     expect(styled).toContain("rad-wizard__num");

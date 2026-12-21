@@ -18,4 +18,18 @@ describe("runtime session holder", () => {
     expect(holder.tryGet()).toBe(session);
     expect(holder.get()).toBe(session);
   });
+
+  it("resolves waiters with the session once it is attached", async () => {
+    const holder = createSessionHolder();
+    const session = {
+      send: () => undefined,
+      rpc: { canvas: { open: async () => ({}) } }
+    };
+    const waiting = holder.whenAttached();
+
+    holder.set(session);
+
+    await expect(waiting).resolves.toBe(session);
+    await expect(holder.whenAttached()).resolves.toBe(session);
+  });
 });

@@ -5,6 +5,7 @@ import {
   runStoppedBeforeChanges,
   selectDeploymentRecord,
   deploymentRunId,
+  parseWorkflowApplicationTitle,
   type DeploymentApplicationIdentity,
   type DeploymentRecord,
   type DeploymentRow
@@ -22,12 +23,27 @@ export interface DeploymentResolverDependencies {
     repo: string,
     environment: string,
     runId: number,
-    workflow: "deploy" | "delete"
+    workflow: "deploy" | "delete",
+    running: boolean
   ): Promise<DeploymentApplicationIdentity>;
   ghOrThrow(args: string[]): Promise<string>;
   deployWorkflowFile: string;
   deleteWorkflowFile: string;
   maxParallelRecords: number;
+  now?: () => number;
+}
+
+// How long a deployment record with no run link yet counts as a run that is
+// starting, either side of the local clock. GitHub posts the first status a
+// few seconds after it creates the record; the margin absorbs clock skew.
+const STARTING_RECORD_MS = 5 * 60 * 1000;
+
+function runIsActive(record: DeploymentRecord): boolean {
+  return (
+    ["queued", "in_progress", "waiting", "requested", "pending"].includes(
+      record.runStatus
+    ) && !record.runConclusion
+  );
 }
 
 export interface DeploymentSelection {
@@ -183,6 +199,20 @@ async function readEnvironmentDeployment(
         '[.[] | (.log_url // .target_url // "") | select(. != "")][0] // ""'
       ]);
     }
+    let starting = false;
+    if (!logUrl) {
+      const createdAt = Date.parse(
+        await dependencies.ghOrThrow([
+          "api",
+          `/repos/${repo}/deployments/${id}`,
+          "--jq",
+          '.created_at // ""'
+        ])
+      );
+      starting =
+        Math.abs((dependencies.now ?? Date.now)() - createdAt) <
+        STARTING_RECORD_MS;
+    }
     let runUrl = "";
     const matchedRunId = deploymentRunId(repo, logUrl);
     if (matchedRunId) {
@@ -250,7 +280,8 @@ async function readEnvironmentDeployment(
       runPath,
       runEvent,
       runRepository,
-      runId: confirmedRunId
+      runId: confirmedRunId,
+      ...(starting ? { starting } : {})
     };
   };
 
@@ -274,12 +305,24 @@ async function readEnvironmentDeployment(
       runId &&
       (record.workflow === "deploy" || record.workflow === "delete")
     ) {
-      context.identity = await dependencies.readApplicationIdentity(
+      let identity = await dependencies.readApplicationIdentity(
         repo,
         environment,
         runId,
-        record.workflow
+        record.workflow,
+        runIsActive(record)
       );
+      // The run's title names the application it was dispatched for. It is
+      // shown while the run hasn't reported one, but never authorizes a delete.
+      if (identity.state === "pending" && record.runTitle) {
+        const declared = parseWorkflowApplicationTitle(
+          record.runTitle,
+          environment,
+          record.workflow
+        )?.application;
+        if (declared) identity = { ...identity, application: declared };
+      }
+      context.identity = identity;
     }
     return selectDeploymentRecord(record, context);
   };
@@ -418,16 +461,19 @@ async function readEnvironmentDeployment(
       // resolveRecord only sets runId after matching the repository-bound URL.
       record.runId !== undefined &&
       record.runRepository?.toLowerCase() === repo.toLowerCase() &&
-      ["queued", "in_progress", "waiting", "requested", "pending"].includes(
-        record.runStatus
-      ) &&
-      !record.runConclusion &&
+      runIsActive(record) &&
       record.description !== ABANDONED_DEPLOYMENT_DESCRIPTION &&
       !record.description.startsWith("Radius cleanup v1 ")
     );
   };
   const first = ids[0] ? await readRecord(ids[0]) : undefined;
   if (first) {
+    // The newest record decides while its run starts; older history can't
+    // change that answer.
+    if (first.starting) {
+      const starting = await decide(first);
+      if (starting && starting !== "skip") return finish(starting, first);
+    }
     if (isVerifiedActive(first)) {
       const active = await decide(first);
       if (active !== "skip") return finish(active, first);

@@ -51,7 +51,7 @@ ${bodyContent}
 ${feedbackWidget()}
 <div id="radius-reconnect-overlay" style="display:none; position:fixed; inset:0; z-index:9999; background:color-mix(in srgb, var(--rad-bg) 92%, transparent); align-items:center; justify-content:center; flex-direction:column; gap:12px; font-family:var(--rad-font);">
   <div style="width:28px; height:28px; border:3px solid var(--rad-stroke); border-top-color:var(--rad-brand); border-radius:50%; animation:radius-spin 0.8s linear infinite;"></div>
-  <div style="font-size:13px; color:var(--rad-text-tertiary);">Reconnecting to Radius…</div>
+  <div id="radius-reconnect-message" role="status" style="max-width:420px; text-align:center; font-size:13px; color:var(--rad-text-tertiary);">Reconnecting to Radius…</div>
 </div>
 <style>@keyframes radius-spin { to { transform: rotate(360deg); } }</style>
 ${browserScriptTag("heartbeat")}

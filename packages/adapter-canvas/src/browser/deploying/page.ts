@@ -411,12 +411,13 @@ function renderDeploymentRow(
   const statusHtml = deploymentStatusMarkup(status);
   const deployedHref = `/?page=deployed&environment=${encodeURIComponent(row.environment)}&application=${encodeURIComponent(row.app)}`;
   const known = row.identity?.state === "known";
+  const pending = row.identity?.state === "pending" ? row.identity : null;
   const monitorCell =
     row.diagnostic ? `<span>${escapeBrowserHtml(row.diagnostic)}</span>`
     : known ?
       `<a class="rad-monitor-link" href="${escapeBrowserHtml(deployedHref)}" title="Monitor the deployed application graph">Monitor Graph</a>`
     : row.synthetic ? "<span>Waiting for workflow evidence.</span>"
-    : `<span>${escapeBrowserHtml(row.identity?.state === "unavailable" ? row.identity.reason : "Application identity is unavailable.")}</span>`;
+    : `<span>${escapeBrowserHtml(row.identity && row.identity.state !== "known" ? row.identity.reason : "Application identity is unavailable.")}</span>`;
   const preflight = row.preflightFailure;
   const preflightNote =
     preflight ?
@@ -442,6 +443,8 @@ function renderDeploymentRow(
       known ?
         `<a class="rad-deploy-applink" href="${escapeBrowserHtml(deployedHref)}" title="View deployed application graph">${ARROW_SVG}${appName}</a>`
       : row.synthetic ? appName
+      : pending ?
+        escapeBrowserHtml(pending.application ?? "Waiting for workflow")
       : "Application identity unavailable"
     }</td>` +
     `<td>${envName}</td>` +
@@ -927,10 +930,12 @@ export function initializeDeployingPage(
           result.payload,
           lastRecords
         );
+        // A run that is still starting has no run link yet, so it is not the
+        // record an in-flight deploy waits for.
         listedEnvironments = new Set(
-          parseDeploymentListing(result.payload).map(
-            (record) => record.environment
-          )
+          parseDeploymentListing(result.payload)
+            .filter((record) => record.runUrl)
+            .map((record) => record.environment)
         );
         renderDeployments();
         return result;

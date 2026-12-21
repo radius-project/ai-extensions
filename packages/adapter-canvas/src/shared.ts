@@ -195,6 +195,9 @@ export interface CanvasState {
   contextRepo?: string;
   contextBranch?: string;
   contextBranchSource?: "workspace" | "explicit";
+  // Set while a panel the host restored before the session attached is still
+  // waiting to resolve its repository and branch.
+  contextRestoring?: boolean;
   workspacePath?: string;
   workspaceRepo?: string;
   workspaceBranch?: string;

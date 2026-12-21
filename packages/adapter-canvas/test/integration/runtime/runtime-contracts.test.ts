@@ -1118,6 +1118,42 @@ describe("P0-A Radius SDK routing and lifecycle", () => {
     expect(harness.servers.has("radius-panel")).toBe(true);
   });
 
+  it("restores a panel the host reopens before the session attaches with its repository and branch", async () => {
+    const harness = await createRuntimeSdkHarness(
+      {
+        workspaceContext: {
+          workspacePath: "/worktrees/widgets",
+          repo: "acme/widgets",
+          branch: "feature/restored"
+        }
+      },
+      undefined,
+      { restoredCanvases: [{ instanceId: "radius-panel", input: {} }] }
+    );
+    try {
+      expect(harness.restoredOpens).toEqual([
+        {
+          status: "fulfilled",
+          value: { title: "Radius", url: expect.any(String) }
+        }
+      ]);
+      const entry = harness.servers.get("radius-panel");
+      await vi.waitFor(() => {
+        expect(entry?.state.contextRestoring).toBeUndefined();
+      });
+      expect(entry?.state).toMatchObject({
+        contextRepo: "acme/widgets",
+        contextBranch: "feature/restored",
+        contextBranchSource: "workspace",
+        workspacePath: "/worktrees/widgets"
+      });
+      expect(harness.servers.size).toBe(1);
+      expect(harness.deps.logError).not.toHaveBeenCalled();
+    } finally {
+      await harness.extension.shutdown("test");
+    }
+  });
+
   it("surfaces provider failures instead of returning a success-shaped fallback", async () => {
     const harness = await createRuntimeSdkHarness();
     harness.getOrCreateServer.mockRejectedValueOnce(

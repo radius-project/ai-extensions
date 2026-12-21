@@ -2918,7 +2918,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     "stale",
     "provider-changed",
     "attempt-changed",
-    "unavailable"
+    "unavailable",
+    "pending"
   ] as const)(
     "revalidates %s application identity between an HTTP listing and Delete",
     async (scenario) => {
@@ -2955,6 +2956,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           state: "unavailable",
           reason: "Identity artifact expired."
         };
+      if (scenario === "pending")
+        recorded.identity = {
+          state: "pending",
+          reason:
+            "The workflow run is in progress and hasn't reported its application yet.",
+          application: "custom-app"
+        };
       const response = await post(
         entry.baseUrl,
         "/api/delete-deployment",
@@ -2977,6 +2985,12 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       if (scenario === "attempt-changed") {
         expect(await response.json()).toMatchObject({
           error: expect.stringContaining("run attempt changed")
+        });
+      }
+      if (scenario === "pending") {
+        expect(await response.json()).toMatchObject({
+          error:
+            "A deploy or delete run is still in progress in this environment. Nothing was changed. Try again after the run finishes."
         });
       }
       if (scenario === "matching") {
