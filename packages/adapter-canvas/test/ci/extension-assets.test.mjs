@@ -214,7 +214,13 @@ describe(".github/extension release assets", () => {
       "run-rad-commands-azure.yml"
     ]);
     for (const { file, job, step } of callers) {
-      expect(job.environment, file).toBe("${{ inputs.environment }}");
+      // Environment-delete jobs bind the environment without a deployment
+      // record, which needs the mapping form.
+      const environment =
+        typeof job.environment === "string" ?
+          job.environment
+        : job.environment?.name;
+      expect(environment, file).toBe("${{ inputs.environment }}");
       // AWS workflows fall back to the AWS-only edge default the extension
       // fills in; Azure workflows use the shared release default.
       expect(step.with?.["release-override"], file).toBe(
