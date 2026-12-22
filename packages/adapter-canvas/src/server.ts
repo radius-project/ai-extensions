@@ -475,34 +475,6 @@ export function graphDefinitionHash(
     .digest("hex");
 }
 
-// The workspace model revision the heartbeat compares with the rendered graph.
-// Model content only: the revision must not move when a staged-artifact
-// fingerprint changes, or every stage would look like a model edit. A model that
-// Radius refuses to read gets a revision of its own, so the page rebuilds the
-// graph and shows the refusal.
-export async function workspaceModelRevision(
-  state: CanvasState | undefined
-): Promise<string | null> {
-  if (
-    !state?.graphFromWorkspace ||
-    !state.graphTargetRepo ||
-    !state.graphBranch
-  ) {
-    return null;
-  }
-  let model: Awaited<ReturnType<typeof resolveWorkspaceBicep>>;
-  try {
-    model = await resolveWorkspaceBicep(
-      state,
-      state.graphTargetRepo,
-      state.graphBranch
-    );
-  } catch (error) {
-    return graphDefinitionHash(errorMessage(error), "refused");
-  }
-  return model ? graphDefinitionHash(model.content, "") : null;
-}
-
 export function canReuseModeledGraph(
   state: CanvasState,
   repo: string,
@@ -1972,8 +1944,26 @@ export function createProductionCanvasServerRuntime(
     getOpenSourceHandler: () => openSourceHandler,
     readInstanceState: (instanceId) =>
       canvasServer.instances.get(instanceId)?.state,
-    getWorkspaceModelRevision: (instanceId) =>
-      workspaceModelRevision(canvasServer.instances.get(instanceId)?.state),
+    getWorkspaceModelRevision: async (instanceId) => {
+      const state = canvasServer.instances.get(instanceId)?.state;
+      if (
+        !state?.graphFromWorkspace ||
+        !state.graphTargetRepo ||
+        !state.graphBranch
+      ) {
+        return null;
+      }
+      // A refused model is a revision too, so the page rebuilds the graph and
+      // shows the refusal.
+      const model = await resolveWorkspaceBicep(
+        state,
+        state.graphTargetRepo,
+        state.graphBranch
+      ).catch((error: unknown) => ({ content: errorMessage(error) }));
+      // Model content only: the revision must not move when a staged-artifact
+      // fingerprint changes, or every stage would look like a model edit.
+      return model ? graphDefinitionHash(model.content, "") : null;
+    },
     toSafeRepoRelPath
   });
 

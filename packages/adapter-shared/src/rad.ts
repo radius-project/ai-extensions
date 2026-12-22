@@ -1188,85 +1188,35 @@ export function saveGraphJson(
   }
 }
 
-// realPathWithin - the real path of `file`, or null when nothing exists on its
-// path below `root`, or `root` itself is absent. The real path must stay inside
-// `root` once symlinks are followed: the `..` checks on references cannot see
-// symlinks, and `radArtifactsDir` may be a workspace `.radius/` holding
-// repository content. The nearest existing entry on the path is checked, so a
-// symlinked directory without a target is refused rather than treated as a
-// missing file.
-// This uses the JavaScript resolver, unlike readWorkspaceFile. In production
-// `root` is a staging folder under the system temp folder, and the native
-// resolver throws EISDIR on Windows RAM disks made with ImDisk
-// (https://github.com/nodejs/node/issues/6861), which can hold that folder.
-// The JavaScript resolver keeps a link target's letter case, so a link inside
-// `root` whose target differs only in case is refused.
-function realPathWithin(
-  root: string,
-  file: string,
-  label: string
-): string | null {
-  const base = path.resolve(root);
-  const target = path.resolve(file);
-  let entry = target;
-  for (;;) {
-    try {
-      fs.lstatSync(entry);
-      break;
-    } catch (err) {
-      if (!(err instanceof Error && "code" in err && err.code === "ENOENT"))
-        throw err;
-      if (entry === base || path.dirname(entry) === entry) return null;
-      entry = path.dirname(entry);
-    }
-  }
-  let realEntry: string;
-  try {
-    realEntry = fs.realpathSync(entry);
-  } catch (err) {
-    if (!(err instanceof Error && "code" in err && err.code === "ENOENT"))
-      throw err;
-    throw new Error(
-      `${label} in ${root} cannot be read: a symlink on its path has a target that does not exist.`,
-      { cause: err }
-    );
-  }
-  const realRoot = fs.realpathSync(base);
-  if (realEntry !== realRoot && !realEntry.startsWith(realRoot + path.sep))
-    throw new Error(
-      `${label} resolves through a symlink to a path outside ${root}. Radius compiles only files inside that directory.`
-    );
-  return entry === target ? realEntry : null;
-}
-
 // copyLocalExtensionArtifact - copy a local extension artifact (e.g. the
-// custom-types .tgz a bicepconfig alias references) from the workspace `.radius/`
+// custom-types .tgz a bicepconfig alias references) from the staged `.radius/`
 // into the compile dir, preserving its relative path so bicep resolves it next
 // to bicepconfig.json. Refuses absolute or `..`-escaping references and is
-// best-effort: a missing file or copy error is logged and skipped. An artifact
-// whose path leaves `srcRoot` through a symlink, or passes through a symlink
-// without a target, fails the compile instead.
+// best-effort: a missing file or copy error is logged and skipped. Symlinks are
+// refused earlier: stageGraphArtifacts checks them and writes regular files.
 function copyLocalExtensionArtifact(
   srcRoot: string,
   destRoot: string,
   ref: string,
   log: Logger = noop
 ): void {
-  const rel = ref.replace(/^\.[\\/]/, "");
-  if (path.isAbsolute(rel) || rel.split(/[\\/]/).some((seg) => seg === "..")) {
-    log(`Warning: skipping non-local extension artifact reference: ${ref}`);
-    return;
-  }
-  const src = path.resolve(srcRoot, rel);
-  const realSrc = realPathWithin(srcRoot, src, `Extension artifact ${ref}`);
-  if (realSrc === null) {
-    log(`Warning: extension artifact not found, skipping copy: ${src}`);
-    return;
-  }
   try {
+    const rel = ref.replace(/^\.[\\/]/, "");
+    if (
+      path.isAbsolute(rel) ||
+      rel.split(/[\\/]/).some((seg) => seg === "..")
+    ) {
+      log(`Warning: skipping non-local extension artifact reference: ${ref}`);
+      return;
+    }
+    const src = path.resolve(srcRoot, rel);
     const dest = path.resolve(destRoot, rel);
+    if (!fs.existsSync(src)) {
+      log(`Warning: extension artifact not found, skipping copy: ${src}`);
+      return;
+    }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.copyFileSync(realSrc, dest);
+    fs.copyFileSync(src, dest);
   } catch (err) {
     log(
       `Warning: could not copy extension artifact ${ref}: ${errorMessage(err)}`
@@ -1295,16 +1245,10 @@ function readRepositoryBicepConfig(
   log: Logger
 ): RepositoryBicepConfig {
   if (!radArtifactsDir) return { kind: "absent" };
-  // Outside the catch: a config refused because of a symlink fails the compile
-  // rather than falling back to the derived reference like an unreadable one.
-  const configFile = realPathWithin(
-    radArtifactsDir,
-    path.join(radArtifactsDir, "bicepconfig.json"),
-    "bicepconfig.json"
-  );
-  if (configFile === null) return { kind: "absent" };
+  const wsConfigPath = path.join(radArtifactsDir, "bicepconfig.json");
   try {
-    const parsed = readBicepConfigJsonc(fs.readFileSync(configFile, "utf8"));
+    if (!fs.existsSync(wsConfigPath)) return { kind: "absent" };
+    const parsed = readBicepConfigJsonc(fs.readFileSync(wsConfigPath, "utf8"));
     if (isPlainObject(parsed)) return { kind: "parsed", config: parsed };
     return { kind: "unreadable", detail: "its root is not a JSON object" };
   } catch (err) {
@@ -1342,7 +1286,7 @@ function requireRadiusExtensionRef(ref: string, reason: string): string {
  * writeBicepCompileConfig - populate a temp compile dir with the effective
  * bicepconfig.json (and any local extension artifacts) a modeled app needs.
  *
- * When `radArtifactsDir` (a workspace or staged `.radius/`) has its own
+ * When `radArtifactsDir` (a staged `.radius/`) has its own
  * bicepconfig.json, that file is used verbatim as the compile config so the
  * canvas compiles against the repository's exact configured contract: its
  * pinned `extensions.radius` reference, every additional extension alias (e.g.
@@ -1353,9 +1297,6 @@ function requireRadiusExtensionRef(ref: string, reason: string): string {
  * `extensibility` and `ociEnabled` are force-enabled. A `radius` alias is
  * backfilled from `radiusExtensionRef` only when the repo config omits it, so
  * `extension radius` resolves; nothing else in the repo config is rewritten.
- * A bicepconfig.json or local extension artifact whose path leaves
- * `radArtifactsDir` through a symlink, or passes through a symlink without a
- * target, is refused with an error.
  *
  * `radiusExtensionRef` is the reference derived from the rad binary that will
  * run the compile (see {@link resolveRadiusExtensionRef}). It is used only when

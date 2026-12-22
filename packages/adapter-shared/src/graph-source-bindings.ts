@@ -76,14 +76,6 @@ function safePath(input: string): string {
   return normalized;
 }
 
-/** Check real ancestors too: lexical confinement alone permits symlink escapes. */
-export async function confinedGraphPath(
-  root: string,
-  repoPath: string
-): Promise<string> {
-  return await confineWorkspacePath(root, safePath(repoPath));
-}
-
 export function createGraphSourceBindings(
   options: GraphSourceBindingOptions
 ): GraphSourceBindings {
@@ -149,7 +141,10 @@ export function createGraphSourceBindings(
         if (!source.workspacePath)
           throw new Error("Workspace source has no authorized directory.");
         await assertWorkspaceBranch(source, source.workspacePath);
-        const file = await confinedGraphPath(source.workspacePath, normalized);
+        const file = await confineWorkspacePath(
+          source.workspacePath,
+          normalized
+        );
         let result: GraphBytesRead;
         try {
           result = { status: "present", bytes: await fs.readFile(file) };
@@ -160,7 +155,7 @@ export function createGraphSourceBindings(
             "code" in error &&
             error.code === "ENOENT"
           ) {
-            await confinedGraphPath(source.workspacePath, normalized);
+            await confineWorkspacePath(source.workspacePath, normalized);
             result = { status: "absent" };
           } else throw error;
         }

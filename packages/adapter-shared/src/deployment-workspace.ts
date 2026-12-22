@@ -54,88 +54,54 @@ export function safeWorkspacePath(
   return resolved;
 }
 
-function errorCode(error: unknown): unknown {
-  return error && typeof error === "object" && "code" in error ?
-      error.code
-    : undefined;
-}
-
-async function entryExists(target: string): Promise<boolean> {
-  try {
-    await fs.lstat(target);
-    return true;
-  } catch (error) {
-    if (errorCode(error) === "ENOENT") return false;
-    throw error;
-  }
-}
-
-function repoRelative(root: string, target: string): string {
-  return path.relative(root, target).split(path.sep).join("/");
-}
+/** A symlink that Radius does not follow. The message names the symlink. */
+class RefusedSymlinkError extends Error {}
 
 /**
- * The path of `repoPath` under the real workspace root, which may not exist.
- * Checks real paths, because lexical confinement alone permits symlink escapes.
- * Throws when the path, or its nearest existing ancestor, resolves outside the
- * workspace, and when a symlink on the path has no target. Each message names
- * the symlink that causes the refusal.
+ * Returns the path of a workspace file after checking every symlink on it.
+ * Throws when one leaves the workspace or does not resolve, which
+ * `safeWorkspacePath` cannot see because it compares only the text of the path.
+ * A path where nothing exists is returned, so the read reports it as missing.
  */
 export async function confineWorkspacePath(
-  root: string,
+  workspacePath: string,
   repoPath: string
 ): Promise<string> {
-  let actualRoot: string;
-  try {
-    actualRoot = await fs.realpath(root);
-  } catch (error) {
-    throw new Error(
-      `Radius cannot resolve the repository folder ${root}: ${error instanceof Error ? error.message : String(error)}`,
-      { cause: error }
-    );
-  }
-  const inside = (actual: string) =>
-    actual === actualRoot || actual.startsWith(actualRoot + path.sep);
-  const candidate = safeWorkspacePath(actualRoot, repoPath);
-  const named = (link: string) => repoRelative(actualRoot, link);
-  const reading = (link: string) =>
-    link === candidate ? "" : `, so Radius cannot read ${named(candidate)}`;
-  let ancestor = candidate;
-  for (;;) {
-    let actual: string;
-    try {
-      actual = await fs.realpath(ancestor);
-    } catch (error) {
-      if (errorCode(error) !== "ENOENT") throw error;
-      if (!(await entryExists(ancestor))) {
-        ancestor = path.dirname(ancestor);
-        continue;
-      }
-      // The entry exists but does not resolve: a symlink without a target.
-      throw new Error(
-        `${named(ancestor)} is a symlink whose target does not exist${reading(ancestor)}.`,
+  const root = path.resolve(workspacePath);
+  const file = safeWorkspacePath(root, repoPath);
+  let entry = root;
+  for (const name of path.relative(root, file).split(path.sep)) {
+    entry = path.join(entry, name);
+    const stat = await fs.lstat(entry).catch(() => null);
+    // The read stops at this entry too, and reports the reason.
+    if (!stat) break;
+    if (!stat.isSymbolicLink()) continue;
+    const link = path.relative(root, entry).split(path.sep).join("/");
+    const [realRoot, target] = await Promise.all([
+      fs.realpath(root),
+      fs.realpath(entry)
+    ]).catch((error: unknown) => {
+      const missing =
+        error instanceof Error && "code" in error && error.code === "ENOENT";
+      throw new RefusedSymlinkError(
+        missing ?
+          `${link} is a symlink whose target does not exist.`
+        : `${link} is a symlink that cannot be resolved: ${String(error)}`,
         { cause: error }
       );
-    }
-    if (inside(actual)) return candidate;
-    // The shallowest component that resolves outside is the symlink: every
-    // component above it resolves inside the workspace.
-    let link = actualRoot;
-    for (const part of named(ancestor).split("/")) {
-      link = path.join(link, part);
-      if (!inside(await fs.realpath(link))) break;
-    }
-    throw new Error(
-      `${named(link)} is a symlink that points outside the repository${reading(link)}.`
-    );
+    });
+    if (target !== realRoot && !target.startsWith(realRoot + path.sep))
+      throw new RefusedSymlinkError(
+        `${link} is a symlink that points outside the repository.`
+      );
   }
+  return file;
 }
 
 /**
- * Reads a workspace file, or returns null when it is absent or unreadable so
- * callers can fall back to the remote copy. Throws when a symlink on the path
- * resolves outside the workspace or has no target, and when the workspace
- * folder exists but cannot be resolved: those are refusals, not missing files.
+ * Reads a workspace file, or returns null when the workspace has no readable
+ * copy, so that callers can use the remote one. A refused symlink throws
+ * instead, because using the remote copy would hide it.
  */
 export async function readWorkspaceFile(
   workspacePath: string | null | undefined,
@@ -143,20 +109,12 @@ export async function readWorkspaceFile(
 ): Promise<string | null> {
   if (!workspacePath || !repoPath) return null;
   try {
-    safeWorkspacePath(workspacePath, repoPath);
-  } catch {
-    // A `..` path names no workspace file: keep the remote fallback.
-    return null;
-  }
-  // A workspace folder that no longer exists holds no local copy. Normalize
-  // first: lstat follows a link spelled with a trailing `/` or `/.`, which
-  // would make a link without a target look like a missing folder.
-  const root = path.resolve(workspacePath);
-  if (!(await entryExists(root))) return null;
-  const file = await confineWorkspacePath(root, repoPath);
-  try {
-    return await fs.readFile(file, "utf8");
-  } catch {
+    return await fs.readFile(
+      await confineWorkspacePath(workspacePath, repoPath),
+      "utf8"
+    );
+  } catch (error) {
+    if (error instanceof RefusedSymlinkError) throw error;
     return null;
   }
 }

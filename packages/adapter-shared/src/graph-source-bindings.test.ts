@@ -665,7 +665,7 @@ describe("graph source bindings", () => {
         await sources.read({ ...local(root), definitionPath })
       ).toMatchObject({
         status: "unavailable",
-        diagnostic: `link is a symlink that points outside the repository, so Radius cannot read ${definitionPath}.`
+        diagnostic: "link is a symlink that points outside the repository."
       });
     }
     expect(calls).toEqual([]);
@@ -702,10 +702,7 @@ describe("graph source bindings", () => {
     );
     const { sources, calls } = harness(root);
     const selected = await sources.read(local(root));
-    const refusal =
-      directory ?
-        ".radius is a symlink whose target does not exist, so Radius cannot read .radius/app.bicep."
-      : `${input} is a symlink whose target does not exist.`;
+    const refusal = `${input} is a symlink whose target does not exist.`;
     if (input === ".radius/app.bicep" || directory) {
       expect(selected).toMatchObject({
         status: "unavailable",
@@ -718,6 +715,30 @@ describe("graph source bindings", () => {
     }
     expect(calls).toEqual([]);
   });
+
+  it.each(["bicepconfig.json", "types.tgz"])(
+    "refuses to stage a %s that is linked outside the workspace",
+    async (name) => {
+      const root = await fixture();
+      const outside = path.join(await fixture(), name);
+      const config = '{"extensions":{"custom":"types.tgz"}}';
+      await fs.mkdir(path.join(root, ".radius"));
+      await fs.writeFile(path.join(root, ".radius", "app.bicep"), "model");
+      await fs.writeFile(outside, config);
+      if (name !== "bicepconfig.json")
+        await fs.writeFile(
+          path.join(root, ".radius", "bicepconfig.json"),
+          config
+        );
+      await fs.symlink(outside, path.join(root, ".radius", name), "file");
+      const { sources } = harness(root);
+      const selected = await sources.read(local(root));
+      if (selected.status !== "present") throw new Error("Expected a model");
+      await expect(sources.stage(selected)).rejects.toThrow(
+        `.radius/${name} is a symlink that points outside the repository.`
+      );
+    }
+  );
 
   it("allows in-workspace links and genuine missing descendants", async () => {
     const root = await fixture();

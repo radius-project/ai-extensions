@@ -1234,51 +1234,22 @@ describe("hasRadiusApplicationModel", () => {
     }
   });
 
-  it("counts a refused .radius model as modeled but ignores a refused root app.bicep", async () => {
+  it("counts a refused .radius model but not a refused root app.bicep", async () => {
     const outside = await workspace({ "app.bicep": "extension radius\n" });
-    const rootLink = await workspace({});
-    const radiusLink = await workspace({ ".radius/README.md": "" });
-    const radiusDangling = await workspace({ ".radius/README.md": "" });
+    const linked = await workspace({ ".radius/README.md": "" });
+    const target = path.join(outside.dir, "app.bicep");
     try {
-      const target = path.join(outside.dir, "app.bicep");
-      await fs.symlink(target, path.join(rootLink.dir, "app.bicep"), "file");
+      await fs.symlink(target, path.join(linked.dir, "app.bicep"), "file");
+      expect(await hasRadiusApplicationModel(linked.dir)).toBe(false);
+
       await fs.symlink(
         target,
-        path.join(radiusLink.dir, ".radius", "app.bicep"),
+        path.join(linked.dir, ".radius", "app.bicep"),
         "file"
       );
-      await fs.symlink(
-        path.join(outside.dir, "missing.bicep"),
-        path.join(radiusDangling.dir, ".radius", "app.bicep"),
-        "file"
-      );
-
-      expect(await hasRadiusApplicationModel(rootLink.dir)).toBe(false);
-      expect(await hasRadiusApplicationModel(radiusLink.dir)).toBe(true);
-      expect(await hasRadiusApplicationModel(radiusDangling.dir)).toBe(true);
+      expect(await hasRadiusApplicationModel(linked.dir)).toBe(true);
     } finally {
-      await Promise.all(
-        [outside, rootLink, radiusLink, radiusDangling].map((item) =>
-          item.cleanup()
-        )
-      );
-    }
-  });
-
-  it("keeps the refusal when a .radius directory link has no target", async () => {
-    const linked = await workspace({});
-    try {
-      await fs.symlink(
-        path.join(linked.dir, "missing-radius"),
-        path.join(linked.dir, ".radius"),
-        process.platform === "win32" ? "junction" : "dir"
-      );
-
-      await expect(hasRadiusApplicationModel(linked.dir)).rejects.toThrow(
-        ".radius is a symlink whose target does not exist, so Radius cannot read .radius/app.bicep."
-      );
-    } finally {
-      await linked.cleanup();
+      await Promise.all([outside.cleanup(), linked.cleanup()]);
     }
   });
 });

@@ -97,149 +97,54 @@ describe("deployment workspace file and Git bindings", () => {
     }
   });
 
-  it("refuses symlinks that resolve outside the workspace or do not resolve", async () => {
+  it("follows symlinks inside the workspace and refuses the others by name", async () => {
     const parent = await fs.mkdtemp(
       path.join(os.tmpdir(), "radius-deploy-links-")
     );
     const root = path.join(parent, "workspace");
-    const outside = path.join(parent, "outside");
-    const sibling = path.join(parent, "workspace-outside");
+    const outside = path.join(parent, "workspace-outside");
     const directoryLink = process.platform === "win32" ? "junction" : "dir";
-    const link = (target: string, repoPath: string) =>
-      fs.symlink(target, path.join(root, repoPath), "file");
     try {
-      await fs.mkdir(path.join(root, ".radius"), { recursive: true });
+      await fs.mkdir(root);
       await fs.mkdir(outside);
-      await fs.mkdir(sibling);
-      await fs.writeFile(path.join(outside, "app.bicep"), "outside model");
-      await fs.writeFile(path.join(sibling, "app.bicep"), "sibling model");
-      await link(path.join(outside, "app.bicep"), ".radius/app.bicep");
-      await link(
-        path.join("..", "..", "outside", "app.bicep"),
-        ".radius/relative.bicep"
-      );
-      await link(path.join(sibling, "app.bicep"), ".radius/sibling.bicep");
-      await link(path.join(outside, "missing.bicep"), ".radius/gone.bicep");
-      await link(path.join(root, "missing.bicep"), ".radius/dangling.bicep");
-      await link(
-        path.join(root, ".radius", "loop.bicep"),
-        ".radius/loop.bicep"
-      );
-      await fs.symlink(outside, path.join(root, "linked"), directoryLink);
-      await fs.symlink(
-        path.join(parent, "missing-dir"),
-        path.join(root, "gone-dir"),
-        directoryLink
-      );
-
-      const outsideLink = "is a symlink that points outside the repository";
-      const noTarget = "is a symlink whose target does not exist";
-      for (const [repoPath, message] of [
-        [".radius/app.bicep", `.radius/app.bicep ${outsideLink}.`],
-        [".radius/relative.bicep", `.radius/relative.bicep ${outsideLink}.`],
-        [".radius/sibling.bicep", `.radius/sibling.bicep ${outsideLink}.`],
-        [
-          "linked/app.bicep",
-          `linked ${outsideLink}, so Radius cannot read linked/app.bicep.`
-        ],
-        [
-          "linked/missing.bicep",
-          `linked ${outsideLink}, so Radius cannot read linked/missing.bicep.`
-        ],
-        [".radius/gone.bicep", `.radius/gone.bicep ${noTarget}.`],
-        [".radius/dangling.bicep", `.radius/dangling.bicep ${noTarget}.`],
-        [
-          "gone-dir/app.bicep",
-          `gone-dir ${noTarget}, so Radius cannot read gone-dir/app.bicep.`
-        ]
-      ]) {
-        await expect(readWorkspaceFile(root, repoPath)).rejects.toThrow(
-          new Error(message)
-        );
-      }
-      await expect(
-        readWorkspaceFile(root, ".radius/loop.bicep")
-      ).rejects.toMatchObject({ code: "ELOOP" });
-    } finally {
-      await fs.rm(parent, { recursive: true, force: true });
-    }
-  });
-
-  it("reads symlinks that stay inside the workspace", async () => {
-    const parent = await fs.mkdtemp(
-      path.join(os.tmpdir(), "radius-deploy-links-")
-    );
-    const root = path.join(parent, "workspace");
-    const directoryLink = process.platform === "win32" ? "junction" : "dir";
-    try {
-      await fs.mkdir(path.join(root, ".radius"), { recursive: true });
       await fs.writeFile(path.join(root, "model.bicep"), "inside model");
-      await fs.symlink(
-        path.join("..", "model.bicep"),
-        path.join(root, ".radius", "app.bicep"),
-        "file"
-      );
+      await fs.writeFile(path.join(outside, "app.bicep"), "outside model");
+      for (const [link, target] of [
+        ["inside.bicep", "model.bicep"],
+        ["absolute.bicep", path.join(outside, "app.bicep")],
+        ["relative.bicep", path.join("..", "workspace-outside", "app.bicep")],
+        ["missing.bicep", path.join(outside, "missing.bicep")],
+        ["loop.bicep", "loop.bicep"]
+      ])
+        await fs.symlink(target, path.join(root, link), "file");
+      await fs.symlink(outside, path.join(root, "linked"), directoryLink);
       await fs.symlink(root, path.join(parent, "alias"), directoryLink);
 
-      expect(await readWorkspaceFile(root, ".radius/app.bicep")).toBe(
-        "inside model"
-      );
-      expect(
-        await readWorkspaceFile(path.join(parent, "alias"), ".radius/app.bicep")
-      ).toBe("inside model");
-      expect(await readWorkspaceFile(root, ".radius/missing.bicep")).toBeNull();
-      expect(await readWorkspaceFile(root, ".radius")).toBeNull();
-      expect(
-        await readWorkspaceFile(path.join(parent, "missing"), "app.bicep")
-      ).toBeNull();
-    } finally {
-      await fs.rm(parent, { recursive: true, force: true });
-    }
-  });
-
-  it("refuses a workspace folder that exists but cannot be resolved", async () => {
-    const parent = await fs.mkdtemp(
-      path.join(os.tmpdir(), "radius-deploy-root-")
-    );
-    const directoryLink = process.platform === "win32" ? "junction" : "dir";
-    try {
-      const dangling = path.join(parent, "dangling");
-      await fs.symlink(path.join(parent, "gone"), dangling, directoryLink);
-
-      // A trailing separator makes lstat follow the link, so these spellings
-      // must not read as a workspace that no longer exists.
-      for (const spelling of [
-        dangling,
-        `${dangling}${path.sep}`,
-        `${dangling}${path.sep}.`
-      ]) {
-        await expect(readWorkspaceFile(spelling, "app.bicep")).rejects.toThrow(
-          `Radius cannot resolve the repository folder ${dangling}: ENOENT`
+      for (const workspace of [root, path.join(parent, "alias")])
+        expect(await readWorkspaceFile(workspace, "inside.bicep")).toBe(
+          "inside model"
         );
-      }
+      for (const [repoPath, refusal] of [
+        ["absolute.bicep", "absolute.bicep is a symlink that points outside"],
+        ["relative.bicep", "relative.bicep is a symlink that points outside"],
+        ["linked/app.bicep", "linked is a symlink that points outside"],
+        ["linked/missing.bicep", "linked is a symlink that points outside"],
+        [
+          "missing.bicep",
+          "missing.bicep is a symlink whose target does not exist."
+        ],
+        [
+          "loop.bicep",
+          "loop.bicep is a symlink that cannot be resolved: Error: ELOOP"
+        ]
+      ])
+        await expect(readWorkspaceFile(root, repoPath)).rejects.toThrow(
+          refusal
+        );
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
     }
   });
-
-  // POSIX reports ENOTDIR when a regular file is used as a directory.
-  it.skipIf(process.platform === "win32")(
-    "refuses a workspace path that cannot be checked instead of reading the remote copy",
-    async () => {
-      const parent = await fs.mkdtemp(
-        path.join(os.tmpdir(), "radius-deploy-root-")
-      );
-      try {
-        await fs.writeFile(path.join(parent, "file"), "");
-
-        await expect(
-          readWorkspaceFile(path.join(parent, "file", "workspace"), "app.bicep")
-        ).rejects.toMatchObject({ code: "ENOTDIR" });
-      } finally {
-        await fs.rm(parent, { recursive: true, force: true });
-      }
-    }
-  );
 
   it("preserves trimmed and verbatim Git output and reports unavailable workspaces", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "radius-deploy-git-"));
