@@ -1,5 +1,5 @@
 /*!
-Generated from @xyflow/react@13.0.3 by scripts/graph-vendor-styles.mjs.
+Generated from @xyflow/react@13.1.0 by scripts/graph-vendor-styles.mjs.
 Do not edit: regenerate after reviewing a vendor update.
 
 MIT License
@@ -382,6 +382,9 @@ svg.react-flow__connectionline {
   background: var(--xy-attribution-background-color, var(--xy-attribution-background-color-default));
   padding: 2px 3px;
   margin: 0;
+  -webkit-user-select: none;
+     -moz-user-select: none;
+          user-select: none;
 }
 
   .react-flow__attribution a {
