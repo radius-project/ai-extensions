@@ -1055,6 +1055,7 @@ export function initializeDeployedGraphPage(
           page.branch,
           providers,
           page.provider,
+          (message, tone) => setInline(context, tone, message),
           () => entry.active
         );
       } else if (dialog && selectedApplication() && selectedEnvironment()) {

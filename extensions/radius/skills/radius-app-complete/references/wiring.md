@@ -57,7 +57,7 @@ MongoDB's Recipes read its password from the `<database resource name>-mongodb-c
 
 ## TLS to a managed database
 
-The managed cloud databases require TLS by default. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them.
+The managed cloud databases require TLS by default. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them. When Stage 1 set `tls` to `'optional'` for a client that can't use TLS, that client connects without TLS. Wire every other client of the database with TLS as below.
 
 On Azure, turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Azure's database certificates chain to CAs that default trust stores have.
 
@@ -97,7 +97,7 @@ Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/post
 | tedious and mssql for Node.js | `options: { encrypt: true, cryptoCredentialsDetails: { ca: <file contents> } }` |
 | ODBC Driver 18, .NET on Linux (SqlClient, the MongoDB driver), Go | `SSL_CERT_FILE=<file>`. It replaces the system CA bundle file, so use it only when the process makes no other TLS calls. |
 | JDBC | PostgreSQL: `sslmode=verify-full&sslrootcert=<file>`. MariaDB Connector/J: `sslMode=verify-full&serverSslCert=<file>`. MySQL Connector/J (with `sslMode=VERIFY_IDENTITY`), the SQL Server driver, and the Java MongoDB driver read only a trust store (`trustCertificateKeyStoreUrl`, `trustStore`, `javax.net.ssl.trustStore`): when the image has `keytool`, build one from the file in `command` before the app starts. |
-| A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. |
+| A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. It doesn't turn TLS on, so also set the client's TLS setting, such as `PGSSLMODE=verify-full`. |
 
 When the client can't take the file, name it as a gap. Never add a parameter or a secret for the CA: deploy fills a `@secure()` parameter that has no default with random characters. On Azure, add no such volume: no Azure Recipe creates the Secret.
 

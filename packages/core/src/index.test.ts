@@ -49,6 +49,7 @@ const EXPECTED_FUNCTIONS = [
   "planGeneratedValue",
   "commandsMatchWorkflowApplication",
   "deploymentIdentityRefusal",
+  "pendingRunRefusal",
   "deploymentRunId",
   "readDeleteApplicationName",
   "normalizeProvisioningState",

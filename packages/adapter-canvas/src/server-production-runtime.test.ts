@@ -72,10 +72,11 @@ function runtime(
         typeof createProductionCanvasServerRuntime
       >[0]["serverDependencies"]
     >
-  > = {}
+  > = {},
+  mutations = createTestMutationClaims()
 ) {
   return createTestCanvasServerRuntime({
-    ...createTestMutationClaims(),
+    ...mutations,
     deploymentRuntime: createTestDeploymentRuntime(),
     awsEnabled: false,
     executionOwner: createEnvironmentExecutionOwner(),
@@ -923,6 +924,37 @@ describe("production canvas server runtime", () => {
       done.resolve();
       await work;
       await server.stopServer("deploy-conflict", true);
+    }
+  });
+
+  it("refuses Delete Env while a deploy holds the environment's mutation claim", async () => {
+    const mutations = createTestMutationClaims();
+    const server = runtime({}, mutations);
+    const entry = await server.getOrCreateServer("env-delete", "environment");
+    const deploy = await mutations.reserveDeploymentMutation({
+      repo: "fixture/app",
+      environment: "dev"
+    });
+    try {
+      const response = await fetch(`${entry.baseUrl}/api/delete-environment`, {
+        method: "POST",
+        headers: mutationHeaders(
+          entry.baseUrl,
+          entry.state.browserMutationNonce
+        ),
+        body: JSON.stringify({ repo: "fixture/app", environment: "dev" })
+      });
+      expect(response.status).toBe(409);
+      expect(await json(response)).toEqual({
+        error:
+          "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes.",
+        code: "deployment-mutation-in-progress",
+        environment: "dev"
+      });
+      expect(operations.all()).toEqual([]);
+    } finally {
+      deploy?.();
+      await server.stopServer("env-delete", true);
     }
   });
 });
