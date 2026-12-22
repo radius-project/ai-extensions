@@ -7,19 +7,20 @@
 // could disagree about the same environment. Keying off the exact canonical
 // name each provider always writes keeps them in lockstep.
 //
-// `AWS_ROLE_ARN` is used as the AWS marker
-// because it is the OIDC role the workflow assumes and is written before the
-// cluster name, so it is the safest single variable to key off.
-export type ClassifiedProvider = "azure" | "aws" | "";
+// Each platform names its marker (ComputePlatform.credentialMarker), and the
+// platforms are checked in registry order.
+import { PLATFORMS, type CloudProvider } from "./platforms/index.js";
 
-const AZURE_MARKER = "AZURE_CLIENT_ID";
-const AWS_MARKER = "AWS_ROLE_ARN";
+export type ClassifiedProvider = CloudProvider | "";
 
 export function classifyProvider(
   vars: Record<string, string>
 ): ClassifiedProvider {
-  if (Object.prototype.hasOwnProperty.call(vars, AZURE_MARKER)) return "azure";
-  if (Object.prototype.hasOwnProperty.call(vars, AWS_MARKER)) return "aws";
+  for (const platform of PLATFORMS) {
+    if (Object.prototype.hasOwnProperty.call(vars, platform.credentialMarker)) {
+      return platform.id;
+    }
+  }
   return "";
 }
 

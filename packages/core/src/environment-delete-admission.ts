@@ -1,3 +1,4 @@
+import type { CloudProvider } from "./platforms/types.js";
 import {
   pendingRunRefusal,
   type DeploymentApplicationIdentity
@@ -35,12 +36,18 @@ export type EnvironmentDeleteAdmission<Operation> =
   | { kind: "provider-unsupported"; provider: string }
   | {
       kind: "admitted";
-      provider: "azure" | "aws";
+      provider: CloudProvider;
       target: EnvironmentDeleteTarget;
     };
 
 export async function admitEnvironmentDelete<Operation>(
-  input: { repo: string; environment: string; awsEnabled: boolean },
+  input: {
+    repo: string;
+    environment: string;
+    awsEnabled: boolean;
+    // Off unless the composition root turns GCP on.
+    gcpEnabled?: boolean;
+  },
   ports: {
     activeDeleteOperation(repo: string, environment: string): Operation | null;
     // The per-environment claim deploys and application deletes hold while
@@ -81,7 +88,12 @@ export async function admitEnvironmentDelete<Operation>(
 }
 
 async function admitUnclaimed<Operation>(
-  input: { repo: string; environment: string; awsEnabled: boolean },
+  input: {
+    repo: string;
+    environment: string;
+    awsEnabled: boolean;
+    gcpEnabled?: boolean;
+  },
   ports: {
     readActiveDeployment(
       repo: string,
@@ -130,7 +142,11 @@ async function admitUnclaimed<Operation>(
     return { kind: "target-unreadable", error };
   }
   const { provider } = target;
-  if (provider === "azure" || (provider === "aws" && awsEnabled)) {
+  if (
+    provider === "azure" ||
+    (provider === "aws" && awsEnabled) ||
+    (provider === "gcp" && input.gcpEnabled === true)
+  ) {
     return { kind: "admitted", provider, target };
   }
   return { kind: "provider-unsupported", provider };

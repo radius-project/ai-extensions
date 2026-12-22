@@ -54,6 +54,8 @@ import { assertDeployDependencies } from "./deployment-service-dependencies.js";
 export interface ProductionDeploymentPorts {
   reserveMutation: DeploymentRuntimePorts["reserveMutation"];
   awsEnabled: boolean;
+  // Off unless the composition root turns GCP on.
+  gcpEnabled?: boolean;
   execute: DeploymentObservationExecutor & DeploymentCommandExecutor;
   ghCommandPresentation?: GhCommandPresentation;
   readProcessEnv(): NodeJS.ProcessEnv;
@@ -88,12 +90,16 @@ export function createProductionDeploymentRuntime(
     "sleep"
   ]);
   const repository = createDeploymentRepository(ports);
-  const workflows = createDeploymentWorkflows(ports.awsEnabled, {
-    ...repository,
-    readRepositoryFile: repository.readFileResult,
-    now: ports.now,
-    reportDiagnostic: ports.reportDiagnostic
-  });
+  const workflows = createDeploymentWorkflows(
+    ports.awsEnabled,
+    {
+      ...repository,
+      readRepositoryFile: repository.readFileResult,
+      now: ports.now,
+      reportDiagnostic: ports.reportDiagnostic
+    },
+    ports.gcpEnabled === true
+  );
   const reads = createDeploymentObservationBindings(ports);
   const lookup = createDeploymentLookup({
     readApplicationIdentity: createDeploymentIdentityReader({
@@ -143,6 +149,7 @@ export function createProductionDeploymentRuntime(
   const runtime = createDeploymentRuntime({
     reserveMutation: ports.reserveMutation,
     awsEnabled: ports.awsEnabled,
+    gcpEnabled: ports.gcpEnabled === true,
     now: ports.now,
     id: ports.id,
     reportError,

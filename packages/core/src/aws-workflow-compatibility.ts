@@ -1,6 +1,7 @@
+import type { ClassifiedProvider } from "./provider-classification.js";
 import { verifyWorkflowFilesMatchSource } from "./workflow-readback.js";
 
-export type WorkflowEnvironmentProvider = "azure" | "aws" | "";
+export type WorkflowEnvironmentProvider = ClassifiedProvider;
 
 export async function requireCurrentAwsWorkflows(
   input: { provider: string; files: readonly string[]; workingBranch: string },

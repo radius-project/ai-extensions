@@ -1,18 +1,37 @@
 import {
   DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
-  DEPLOY_DISPATCHER_FILE
+  DEPLOY_DISPATCHER_FILE,
+  DEPLOY_GCP_FILE
 } from "./deploy.js";
-import { DELETE_AWS_FILE, DELETE_ENV_AWS_FILE } from "./delete.js";
+import {
+  DELETE_AWS_FILE,
+  DELETE_ENV_AWS_FILE,
+  DELETE_ENV_GCP_FILE,
+  DELETE_GCP_FILE
+} from "./delete.js";
 import { VERIFY_OPERATION_INPUT } from "../setup-verification-plan.js";
 
 export type GeneratedWorkflowArtifact = "verify" | "dispatcher" | "provider";
 
-const awsFiles = new Set([
-  DEPLOY_AWS_FILE,
-  DELETE_AWS_FILE,
-  DELETE_ENV_AWS_FILE
-]);
+// A dispatcher may call a switched cloud's workflows only when the caller
+// expects them.
+const switchedClouds: readonly {
+  job: string;
+  label: string;
+  files: ReadonlySet<string>;
+}[] = [
+  {
+    job: "aws",
+    label: "AWS",
+    files: new Set([DEPLOY_AWS_FILE, DELETE_AWS_FILE, DELETE_ENV_AWS_FILE])
+  },
+  {
+    job: "gcp",
+    label: "GCP",
+    files: new Set([DEPLOY_GCP_FILE, DELETE_GCP_FILE, DELETE_ENV_GCP_FILE])
+  }
+];
 const unsafeTriggers = new Set([
   "pull_request",
   "pull_request_target",
@@ -106,12 +125,18 @@ export function assertTrustedGeneratedWorkflow(
     );
     if (!Object.hasOwn(inputs, "environment") || !isMapping(inputs.environment))
       fail("workflow dispatch input `environment` is required.");
-    if (
-      !expectedProviderWorkflows.some((file) => awsFiles.has(file)) &&
-      (Object.keys(jobs).some((job) => job.toLowerCase() === "aws") ||
-        [...awsFiles].some((file) => containsWorkflowReference(jobs, file)))
-    ) {
-      fail("the dispatcher must not contain an AWS job or workflow reference.");
+    for (const cloud of switchedClouds) {
+      if (
+        !expectedProviderWorkflows.some((file) => cloud.files.has(file)) &&
+        (Object.keys(jobs).some((job) => job.toLowerCase() === cloud.job) ||
+          [...cloud.files].some((file) =>
+            containsWorkflowReference(jobs, file)
+          ))
+      ) {
+        fail(
+          `the dispatcher must not contain an ${cloud.label} job or workflow reference.`
+        );
+      }
     }
     for (const file of expectedProviderWorkflows) {
       if (!containsWorkflowReference(jobs, file))
@@ -186,15 +211,30 @@ export function assertTrustedGeneratedWorkflow(
     fail("the trusted non-mutating GHCR push-permission probe is required.");
 }
 
-export function deployWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE]
-    : [DEPLOY_DISPATCHER_FILE, DEPLOY_AZURE_FILE];
+export function deployWorkflowFiles(
+  includeAws: boolean,
+  includeGcp = false
+): string[] {
+  return [
+    DEPLOY_DISPATCHER_FILE,
+    DEPLOY_AZURE_FILE,
+    ...(includeAws ? [DEPLOY_AWS_FILE] : []),
+    ...(includeGcp ? [DEPLOY_GCP_FILE] : [])
+  ];
 }
 
 export function stripAwsDispatcherJob(yaml: string): string {
+  return stripDispatcherJob(yaml, "aws");
+}
+
+export function stripGcpDispatcherJob(yaml: string): string {
+  return stripDispatcherJob(yaml, "gcp");
+}
+
+function stripDispatcherJob(yaml: string, job: "aws" | "gcp"): string {
   const lines = yaml.split("\n");
-  const start = lines.findIndex((line) => /^  aws:\s*$/.test(line));
+  const header = new RegExp(`^  ${job}:\\s*$`);
+  const start = lines.findIndex((line) => header.test(line));
   if (start === -1) return yaml;
   let from = start;
   while (from > 0 && /^  #/.test(lines[from - 1])) from--;

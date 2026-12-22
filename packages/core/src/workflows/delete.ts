@@ -25,6 +25,9 @@ export const DELETE_ENV_DISPATCHER_FILE = "delete-environment.yml";
 export const DELETE_ENV_AZURE_FILE = "delete-environment-azure.yml";
 // The environment-delete AWS provider workflow, carrying the same guard.
 export const DELETE_ENV_AWS_FILE = "delete-environment-aws.yml";
+// The GCP provider workflows, committed only while the GCP switch is on.
+export const DELETE_GCP_FILE = "delete-gcp.yml";
+export const DELETE_ENV_GCP_FILE = "delete-environment-gcp.yml";
 
 // The exact name of the guard step inside `delete-environment-azure.yml` that
 // fails when applications are still deployed to the environment. The canvas
@@ -51,7 +54,8 @@ export type DeleteWorkflowFiles = Record<string, string>;
  *
  * `templates` maps the committed file name to the raw template body fetched
  * from `radius-project/ai-extensions`. The caller must supply every file;
- * there is no fallback, so a missing file is a hard error.
+ * there is no fallback, so a missing file is a hard error. The GCP provider
+ * workflows are generated only when their templates are supplied.
  */
 export function generateDeleteWorkflow(
   env: string,
@@ -95,6 +99,13 @@ export function generateDeleteWorkflow(
       AWS_RADIUS_RELEASE_OVERRIDE
     })
   };
+  for (const file of [DELETE_GCP_FILE, DELETE_ENV_GCP_FILE]) {
+    if (templates[file])
+      files[file] = fillTemplate(templates[file], {
+        ENV: env,
+        RADIUS_REF: sourceRevision
+      });
+  }
   for (const [file, body] of Object.entries(files)) {
     assertNoUnresolvedPlaceholders(body, `delete workflow "${file}"`);
   }

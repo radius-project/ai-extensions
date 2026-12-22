@@ -5,12 +5,15 @@ import {
   DELETE_AZURE_FILE,
   DELETE_ENV_AWS_FILE,
   DELETE_ENV_AZURE_FILE,
-  DELETE_ENV_DISPATCHER_FILE
+  DELETE_ENV_DISPATCHER_FILE,
+  DELETE_ENV_GCP_FILE,
+  DELETE_GCP_FILE
 } from "./delete.js";
 import {
   DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
-  DEPLOY_DISPATCHER_FILE
+  DEPLOY_DISPATCHER_FILE,
+  DEPLOY_GCP_FILE
 } from "./deploy.js";
 
 // Removed from target repos so it cannot double-trigger beside the dispatcher.
@@ -25,12 +28,15 @@ export const RADIUS_AUTHORED_WORKFLOW_PATHS: readonly string[] = [
     DEPLOY_DISPATCHER_FILE,
     DEPLOY_AZURE_FILE,
     DEPLOY_AWS_FILE,
+    DEPLOY_GCP_FILE,
     DELETE_APP_DISPATCHER_FILE,
     DELETE_AZURE_FILE,
     DELETE_AWS_FILE,
+    DELETE_GCP_FILE,
     DELETE_ENV_DISPATCHER_FILE,
     DELETE_ENV_AZURE_FILE,
     DELETE_ENV_AWS_FILE,
+    DELETE_ENV_GCP_FILE,
     LEGACY_DEPLOY_WORKFLOW_FILE
   ].map((file) => `.github/workflows/${file}`)
 ];

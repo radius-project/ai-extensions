@@ -1,7 +1,8 @@
 import {
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_AZURE_FILE,
-  DEPLOY_AWS_FILE
+  DEPLOY_AWS_FILE,
+  DEPLOY_GCP_FILE
 } from "@radius-project/core";
 
 const provider = `name: "{{ENV}}"
@@ -74,7 +75,13 @@ jobs:
     with:
       app_file: \${{ inputs.app_file }}
       application: \${{ inputs.application || 'unknown' }}
+  gcp:
+    uses: ./.github/workflows/${DEPLOY_GCP_FILE}
+    with:
+      app_file: \${{ inputs.app_file }}
+      application: \${{ inputs.application || 'unknown' }}
 `,
   [DEPLOY_AZURE_FILE]: provider,
-  [DEPLOY_AWS_FILE]: provider
+  [DEPLOY_AWS_FILE]: provider,
+  [DEPLOY_GCP_FILE]: provider
 };

@@ -7,7 +7,9 @@ import {
   DELETE_ENV_AWS_FILE,
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
+  DELETE_ENV_GCP_FILE,
   DELETE_ENV_GUARD_STEP_NAME,
+  DELETE_GCP_FILE,
   DELETE_RADIUS_REF,
   RADIUS_REF,
   generateDeleteWorkflow
@@ -206,6 +208,24 @@ describe("generateDeleteWorkflow", () => {
       expect(files[file]).toContain(`name: ${DELETE_ENV_GUARD_STEP_NAME}`);
     }
   );
+
+  it("fills the GCP provider workflows only when their templates are supplied", () => {
+    expect(generateDeleteWorkflow("prod", BASE_TEMPLATES)).not.toHaveProperty(
+      DELETE_GCP_FILE
+    );
+    const files = generateDeleteWorkflow("prod", {
+      ...BASE_TEMPLATES,
+      [DELETE_GCP_FILE]: BASE_TEMPLATES[DELETE_AWS_FILE],
+      [DELETE_ENV_GCP_FILE]: BASE_TEMPLATES[DELETE_ENV_AWS_FILE]
+    });
+    for (const file of [DELETE_GCP_FILE, DELETE_ENV_GCP_FILE]) {
+      expect(files[file]).toContain('ENVIRONMENT: "prod"');
+      expect(files[file]).toContain(`delete-resource@${DELETE_RADIUS_REF}`);
+    }
+    expect(files[DELETE_ENV_GCP_FILE]).toContain(
+      `name: ${DELETE_ENV_GUARD_STEP_NAME}`
+    );
+  });
 
   it("leaves GitHub Actions expressions in the dispatcher untouched", () => {
     const files = generateDeleteWorkflow("prod", BASE_TEMPLATES);

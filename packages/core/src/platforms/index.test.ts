@@ -20,9 +20,21 @@ describe("getPlatform", () => {
     expect(typeof platform!.portalUrl).toBe("function");
   });
 
-  it("returns undefined for an unknown platform id", () => {
-    expect(getPlatform("gcp")).toBeUndefined();
+  it("returns the gcp platform by id", () => {
+    const platform = getPlatform("gcp");
+    expect(platform).toBeDefined();
+    expect(platform!.id).toBe("gcp");
+    expect(platform!.displayName).toBe("Google Cloud");
+    expect(platform!.clusterServiceName).toBe("Kubernetes");
+    expect(platform!.credentialMarker).toBe("GCP_WORKLOAD_IDENTITY_PROVIDER");
   });
+
+  it.each(["oci", "toString", "__proto__", "constructor"])(
+    "returns undefined for the unknown platform id %j",
+    (id) => {
+      expect(getPlatform(id)).toBeUndefined();
+    }
+  );
 
   it("returns undefined for an empty string", () => {
     expect(getPlatform("")).toBeUndefined();
@@ -64,8 +76,23 @@ describe("generatePortalUrl", () => {
     expect(generatePortalUrl("aws_db_instance", "aws")).toBe("");
   });
 
+  it("returns a Google Cloud console URL in the project the resource ID names", () => {
+    expect(
+      generatePortalUrl(
+        "/planes/gcp/gcp/projects/contoso-dev/locations/us-central1/providers/GCP.PubSub/Topic/jobs",
+        "gcp"
+      )
+    ).toBe(
+      "https://console.cloud.google.com/cloudpubsub/topic/list?project=contoso-dev"
+    );
+  });
+
+  it("gives a gcp resource type without an ID no link", () => {
+    expect(generatePortalUrl("GCP.Storage/Bucket", "gcp")).toBe("");
+  });
+
   it("returns empty string for an unknown provider", () => {
-    const url = generatePortalUrl("DBforPostgreSQL", "gcp");
+    const url = generatePortalUrl("DBforPostgreSQL", "oci");
     expect(url).toBe("");
   });
 

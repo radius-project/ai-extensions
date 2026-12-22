@@ -75,6 +75,7 @@ const EXPECTED_FUNCTIONS = [
   "settleDeployStatuses",
   "shouldRetryWithKeyringCredential",
   "stripAwsDispatcherJob",
+  "stripGcpDispatcherJob",
   "stripWorkflowRunTrigger",
   "synchronizeWorkflowCandidates",
   "toGhCommandResult",
@@ -335,6 +336,10 @@ const EXPECTED_VALUES = [
   "DEPLOY_RAD_COMMANDS_STEP",
   "DEPLOY_AZURE_FILE",
   "DEPLOY_AWS_FILE",
+  "DEPLOY_GCP_FILE",
+  "VERIFY_GCP_FILE",
+  "PLATFORMS",
+  "GCP_WORKLOAD_IDENTITY_PROVIDER_VARIABLE",
   "DEFAULT_STATE_ARCHIVE",
   "OCI_STATE_BACKEND",
   "DELETE_RADIUS_REF",
@@ -345,6 +350,8 @@ const EXPECTED_VALUES = [
   "DELETE_ENV_GUARD_STEP_NAME",
   "DELETE_AZURE_FILE",
   "DELETE_AWS_FILE",
+  "DELETE_GCP_FILE",
+  "DELETE_ENV_GCP_FILE",
   "AWS_BICEP_TYPES",
   "AWS_RADIUS_TYPES",
   "LEGACY_DEPLOY_WORKFLOW_FILE",
@@ -455,6 +462,7 @@ describe("@radius-project/core package barrel", () => {
   it("keeps the platform registry reachable through the barrel", () => {
     expect(core.getPlatform("azure")?.id).toBe("azure");
     expect(core.getPlatform("aws")?.id).toBe("aws");
-    expect(core.getPlatform("gcp")).toBeUndefined();
+    expect(core.getPlatform("gcp")?.id).toBe("gcp");
+    expect(core.getPlatform("oci")).toBeUndefined();
   });
 });

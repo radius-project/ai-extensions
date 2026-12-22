@@ -899,7 +899,7 @@ describe("deploy dispatch environment and branch preflight", () => {
 
   describe("the environment's saved provider", () => {
     function guarded(
-      saved: "azure" | "aws" | "" | Error,
+      saved: "azure" | "aws" | "gcp" | "" | Error,
       overrides: Partial<DeployDispatchDependencies> = {}
     ) {
       const gh = recordingGh();
@@ -927,7 +927,9 @@ describe("deploy dispatch environment and branch preflight", () => {
 
     it.each([
       ["azure", "aws", "AWS", "Azure"],
-      ["aws", "azure", "Azure", "AWS"]
+      ["aws", "azure", "Azure", "AWS"],
+      ["gcp", "aws", "AWS", "Google Cloud"],
+      ["azure", "gcp", "Google Cloud", "Azure"]
     ] as const)(
       "refuses a %s deploy to an environment set up for %s before changing anything",
       async (requested, saved, savedName, requestedName) => {
@@ -953,8 +955,10 @@ describe("deploy dispatch environment and branch preflight", () => {
     it.each([
       ["azure", "azure"],
       ["aws", "aws"],
+      ["gcp", "gcp"],
       ["azure", ""],
-      ["aws", ""]
+      ["aws", ""],
+      ["gcp", ""]
     ] as const)(
       "dispatches a %s deploy to an environment saved as %j",
       async (requested, saved) => {
@@ -967,8 +971,10 @@ describe("deploy dispatch environment and branch preflight", () => {
         });
         expect(state.deployErrorKind).toBeUndefined();
         expect(writes).toHaveBeenCalledOnce();
-        expect(gh.calls[0].args.includes("expected_provider=aws")).toBe(
-          requested === "aws"
+        expect(
+          gh.calls[0].args.filter((arg) => arg.startsWith("expected_provider="))
+        ).toEqual(
+          requested === "azure" ? [] : [`expected_provider=${requested}`]
         );
       }
     );

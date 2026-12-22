@@ -45,6 +45,8 @@ export interface DeploymentRuntimePorts extends DeploymentOwnerPorts {
     target: Pick<DeploymentTarget, "repo" | "environment">
   ): Promise<(() => void) | null>;
   awsEnabled: boolean;
+  // Off unless the composition root turns GCP on.
+  gcpEnabled?: boolean;
   resolveDefaultBranch(repo: string): Promise<string>;
   normalizeAppFile(path: string): string;
   resolveDeployment(
@@ -180,6 +182,7 @@ export function createDeploymentRuntime(ports: DeploymentRuntimePorts) {
         previousAppFile: prior?.state.deployParams?.appFile,
         workspace: context.workspace,
         awsEnabled: ports.awsEnabled,
+        gcpEnabled: ports.gcpEnabled === true,
         normalizeAppFile: ports.normalizeAppFile
       };
       resolved = resolveDeploymentTarget(input, options);

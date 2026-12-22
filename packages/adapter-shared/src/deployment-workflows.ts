@@ -2,6 +2,7 @@ import {
   DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
+  DEPLOY_GCP_FILE,
   deployWorkflowFiles,
   requireCurrentAwsWorkflows,
   synchronizeWorkflowCandidates,
@@ -82,27 +83,40 @@ function readsParameterSecrets(steps: readonly unknown[], index: number) {
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+// The deploy workflows of clouds behind a switch, by the provider that runs them.
+const SWITCHED_DEPLOY_FILES: Readonly<Record<string, "aws" | "gcp">> = {
+  [DEPLOY_AWS_FILE]: "aws",
+  [DEPLOY_GCP_FILE]: "gcp"
+};
+
 export function createDeploymentWorkflows(
   includeAws: boolean,
-  ports: DeploymentWorkflowPorts
+  ports: DeploymentWorkflowPorts,
+  includeGcp = false
 ) {
   const generate = createDeploymentTemplates(ports);
-  const files = deployWorkflowFiles(includeAws);
+  const files = deployWorkflowFiles(includeAws, includeGcp);
   const routesTo = (jobs: Record<string, unknown>[], file: string) =>
     jobs.filter((job) => job.uses === `./.github/workflows/${file}`);
-  // A dispatcher committed before AWS has no AWS job. It still deploys Azure,
-  // so a branch that declined the update keeps working until an environment
-  // saved as AWS needs that job.
+  // A dispatcher committed before AWS or GCP has no job for it. It still
+  // deploys Azure, so a branch that declined the update keeps working until an
+  // environment saved for that cloud needs the job.
   // A known deploy provider stands in for the environment's saved one.
-  const awsFileUnneeded = async (
+  const switchedFileUnneeded = async (
+    file: string,
     dispatcherJobs: Record<string, unknown>[],
     repo: string,
     environment: string,
     provider = ""
-  ) =>
-    !routesTo(dispatcherJobs, DEPLOY_AWS_FILE).length &&
-    (provider || (await ports.environmentProvider(repo, environment))) !==
-      "aws";
+  ) => {
+    const cloud = SWITCHED_DEPLOY_FILES[file];
+    return (
+      cloud !== undefined &&
+      !routesTo(dispatcherJobs, file).length &&
+      (provider || (await ports.environmentProvider(repo, environment))) !==
+        cloud
+    );
+  };
   const jobsOf = (workflow: Record<string, unknown>) =>
     Object.values(workflowRecord(workflow.jobs)).map((value) =>
       workflowRecord(value)
@@ -165,12 +179,12 @@ export function createDeploymentWorkflows(
         "string"
     )
       throw new Error(correlationError);
-    // An AWS deploy sends expected_provider, and GitHub rejects an input the
-    // dispatcher doesn't declare. Azure deploys don't send it, so a dispatcher
-    // from before the input still deploys Azure.
+    // AWS and GCP deploys send expected_provider, and GitHub rejects an input
+    // the dispatcher doesn't declare. Azure deploys don't send it, so a
+    // dispatcher from before the input still deploys Azure.
     const providerInput = dispatchInputs.expected_provider;
     if (
-      provider === "aws" &&
+      (provider === "aws" || provider === "gcp") &&
       !(
         typeof providerInput === "object" &&
         providerInput !== null &&
@@ -179,16 +193,12 @@ export function createDeploymentWorkflows(
       )
     )
       throw new Error(
-        "The dispatcher must accept the string expected_provider input to deploy to AWS. Update the Radius workflows."
+        `The dispatcher must accept the string expected_provider input to deploy to ${provider === "gcp" ? "GCP" : "AWS"}. Update the Radius workflows.`
       );
     const jobs = jobsOf(dispatcher);
     for (const file of files.slice(1)) {
       const routes = routesTo(jobs, file);
-      if (
-        file === DEPLOY_AWS_FILE &&
-        (await awsFileUnneeded(jobs, repo, environment))
-      )
-        continue;
+      if (await switchedFileUnneeded(file, jobs, repo, environment)) continue;
       if (
         !routes.length ||
         routes.some(
@@ -274,17 +284,19 @@ export function createDeploymentWorkflows(
     if (values.every(Boolean)) return { parameterSecrets: true };
     if (!values.some(Boolean) || provider === "")
       return { parameterSecrets: false };
-    if (provider === "aws")
-      return { parameterSecrets: reads.get(DEPLOY_AWS_FILE) === true };
+    const providerFile: Readonly<Record<string, string>> = {
+      azure: DEPLOY_AZURE_FILE,
+      aws: DEPLOY_AWS_FILE,
+      gcp: DEPLOY_GCP_FILE
+    };
+    if (provider === "aws" || provider === "gcp")
+      return { parameterSecrets: reads.get(providerFile[provider]) === true };
     const environmentProvider = await ports
       .environmentProvider(repo, environment)
       .catch(() => null);
-    if (environmentProvider === "aws" || environmentProvider === "azure")
+    if (environmentProvider)
       return {
-        parameterSecrets:
-          reads.get(
-            environmentProvider === "aws" ? DEPLOY_AWS_FILE : DEPLOY_AZURE_FILE
-          ) === true
+        parameterSecrets: reads.get(providerFile[environmentProvider]) === true
       };
     // Guessing could store the values in a format that stays after the
     // read recovers.
@@ -322,19 +334,19 @@ export function createDeploymentWorkflows(
       })
     );
     let missing = files.filter((_, index) => !presence[index]);
-    // GitHub validates every workflow the dispatcher calls, so the AWS file is
-    // needed when the dispatcher is published here or already calls it. When
-    // unsure, publish it: a refused write only warns.
-    if (
-      missing.includes(DEPLOY_AWS_FILE) &&
-      !missing.includes(DEPLOY_DISPATCHER_FILE)
-    ) {
+    // GitHub validates every workflow the dispatcher calls, so an AWS or GCP
+    // file is needed when the dispatcher is published here or already calls
+    // it. When unsure, publish it: a refused write only warns.
+    for (const file of Object.keys(SWITCHED_DEPLOY_FILES)) {
+      if (!missing.includes(file) || missing.includes(DEPLOY_DISPATCHER_FILE))
+        continue;
       const unneeded = await ports
         .readFile(repo, `.github/workflows/${DEPLOY_DISPATCHER_FILE}`, branch)
         .then(
           (source) =>
             !!source?.trim() &&
-            awsFileUnneeded(
+            switchedFileUnneeded(
+              file,
               jobsOf(workflowRecord(parse(source))),
               repo,
               environment,
@@ -342,15 +354,15 @@ export function createDeploymentWorkflows(
             )
         )
         .catch(() => false);
-      if (unneeded)
-        missing = missing.filter((file) => file !== DEPLOY_AWS_FILE);
+      if (unneeded) missing = missing.filter((other) => other !== file);
     }
     if (missing.length === 0) return;
     log(
       `Publishing deploy workflow(s) to branch "${branch}": ${missing.join(", ")}`
     );
     const generated = await generate(environment, ".radius/app.bicep", {
-      includeAws
+      includeAws,
+      includeGcp
     });
     // Providers first: GitHub rejects a dispatcher that references a missing
     // provider, so a failed provider commit must stop before the dispatcher.
@@ -405,7 +417,8 @@ export function createDeploymentWorkflows(
         ...new Set([defaultBranch, workingBranch.trim()].filter(Boolean))
       ];
       const generated = await generate(environment, ".radius/app.bicep", {
-        includeAws
+        includeAws,
+        includeGcp
       });
       const selected = new Set(only.map((file) => file.split("/").pop()));
       const candidates = new Map<string, WorkflowCandidate[]>();
@@ -457,7 +470,10 @@ export function createDeploymentWorkflows(
             ports.environmentProvider(repo, environment),
           defaultBranch: () => ports.defaultBranch(repo),
           templates: () =>
-            generate(environment, ".radius/app.bicep", { includeAws }),
+            generate(environment, ".radius/app.bicep", {
+              includeAws,
+              includeGcp
+            }),
           readFile: (path, branch) => ports.readFile(repo, path, branch),
           errorMessage
         }

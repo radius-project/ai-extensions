@@ -6,21 +6,54 @@ import {
   DELETE_ENV_AWS_FILE,
   DELETE_ENV_AZURE_FILE,
   DELETE_ENV_DISPATCHER_FILE,
+  DELETE_ENV_GCP_FILE,
+  DELETE_GCP_FILE,
   generateDeleteWorkflow,
-  stripAwsDispatcherJob
+  stripAwsDispatcherJob,
+  stripGcpDispatcherJob
 } from "@radius-project/core";
 import { parse } from "yaml";
 
-export function deleteApplicationWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE, DELETE_AWS_FILE]
-    : [DELETE_APP_DISPATCHER_FILE, DELETE_AZURE_FILE];
+export function deleteApplicationWorkflowFiles(
+  includeAws: boolean,
+  includeGcp = false
+): string[] {
+  return [
+    DELETE_APP_DISPATCHER_FILE,
+    DELETE_AZURE_FILE,
+    ...(includeAws ? [DELETE_AWS_FILE] : []),
+    ...(includeGcp ? [DELETE_GCP_FILE] : [])
+  ];
 }
 
-export function deleteEnvironmentWorkflowFiles(includeAws: boolean): string[] {
-  return includeAws ?
-      [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE, DELETE_ENV_AWS_FILE]
-    : [DELETE_ENV_DISPATCHER_FILE, DELETE_ENV_AZURE_FILE];
+export function deleteEnvironmentWorkflowFiles(
+  includeAws: boolean,
+  includeGcp = false
+): string[] {
+  return [
+    DELETE_ENV_DISPATCHER_FILE,
+    DELETE_ENV_AZURE_FILE,
+    ...(includeAws ? [DELETE_ENV_AWS_FILE] : []),
+    ...(includeGcp ? [DELETE_ENV_GCP_FILE] : [])
+  ];
+}
+
+// Without the GCP switch, the dispatchers have no `gcp:` job, so nothing calls
+// a GCP provider workflow.
+function withoutGcpDeleteJobs(
+  workflows: Readonly<Record<string, string>>
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [file, content] of Object.entries(workflows)) {
+    result[file] =
+      (
+        file === DELETE_APP_DISPATCHER_FILE ||
+        file === DELETE_ENV_DISPATCHER_FILE
+      ) ?
+        stripGcpDispatcherJob(content)
+      : content;
+  }
+  return result;
 }
 
 // The delete workflows a release before AWS committed: no AWS provider
@@ -48,10 +81,17 @@ export async function renderDeleteWorkflowBundle(
   environment: string,
   includeAws: boolean,
   sourceRevision: string,
-  fetchTemplate: (file: string, revision: string) => Promise<string>
+  fetchTemplate: (file: string, revision: string) => Promise<string>,
+  includeGcp = false
 ): Promise<Record<string, string>> {
-  const applicationFiles = deleteApplicationWorkflowFiles(includeAws);
-  const environmentFiles = deleteEnvironmentWorkflowFiles(includeAws);
+  const applicationFiles = deleteApplicationWorkflowFiles(
+    includeAws,
+    includeGcp
+  );
+  const environmentFiles = deleteEnvironmentWorkflowFiles(
+    includeAws,
+    includeGcp
+  );
   const files = [...applicationFiles, ...environmentFiles];
   const templates = Object.fromEntries(
     await Promise.all(
@@ -70,7 +110,8 @@ export async function renderDeleteWorkflowBundle(
     templates,
     sourceRevision
   );
-  const generated = includeAws ? rendered : azureOnlyDeleteWorkflows(rendered);
+  const withAws = includeAws ? rendered : azureOnlyDeleteWorkflows(rendered);
+  const generated = includeGcp ? withAws : withoutGcpDeleteJobs(withAws);
   for (const [file, workflow] of Object.entries(generated)) {
     const providers =
       file === DELETE_APP_DISPATCHER_FILE ? applicationFiles.slice(1)

@@ -1,4 +1,5 @@
 import type {
+  ClassifiedProvider,
   DeploymentBicepParameter as BicepParam,
   DeploymentState,
   DeploymentErrorKind as DeployErrorKind
@@ -13,6 +14,7 @@ import { remediationView } from "@radius-project/core/remediations";
 import {
   BARE_GH_COMMAND_PRESENTATION,
   displayGhCommand,
+  getPlatform,
   type GhCommandPresentation
 } from "@radius-project/core";
 import { assertDeployDependencies } from "./deployment-service-dependencies.js";
@@ -143,7 +145,7 @@ export interface DeployDispatchDependencies {
   environmentProvider(
     repo: string,
     environment: string
-  ): Promise<"azure" | "aws" | "">;
+  ): Promise<ClassifiedProvider>;
   // Suspends for `ms` so a dispatch can wait out GitHub's workflow
   // registration delay (#767: a just-authored/updated workflow file 404s on
   // `gh workflow run` for a short window after it is committed, because
@@ -842,7 +844,7 @@ export function createDeployDispatchService(
       // request's, unless the request binds it. An Azure request for an AWS
       // environment would deploy a model prepared for Azure to AWS, so a
       // request must match the provider the environment was set up for.
-      let savedProvider: "azure" | "aws" | "";
+      let savedProvider: ClassifiedProvider;
       try {
         savedProvider = await dependencies.environmentProvider(
           repo,
@@ -859,7 +861,8 @@ export function createDeployDispatchService(
       }
       assertDispatchCurrent(request);
       if (savedProvider && savedProvider !== provider) {
-        const name = (value: string) => (value === "aws" ? "AWS" : "Azure");
+        const name = (value: string) =>
+          getPlatform(value)?.displayName ?? value;
         const message = `Environment "${envForDeploy}" is set up for ${name(savedProvider)}, but this deploy asked for ${name(provider)}, so nothing was deployed. Deploy again with provider "${savedProvider}".`;
         log("❌ " + message);
         entry.state.deployError = redactCredentials(message);
@@ -913,9 +916,11 @@ export function createDeployDispatchService(
         "app_file=" + request.appFile,
         "-f",
         "correlation_id=" + correlationId,
-        // Binds an AWS deploy to AWS. The dispatcher otherwise picks Azure
-        // first, including from a repository-level AZURE_CLIENT_ID.
-        ...(provider === "aws" ? ["-f", "expected_provider=aws"] : []),
+        // Binds an AWS or GCP deploy to its cloud. The dispatcher otherwise
+        // picks Azure first, including from a repository-level AZURE_CLIENT_ID.
+        ...(provider === "aws" || provider === "gcp" ?
+          ["-f", `expected_provider=${provider}`]
+        : []),
         "--repo",
         repo
       ];

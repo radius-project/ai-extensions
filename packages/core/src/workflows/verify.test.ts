@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { azure } from "../platforms/azure.js";
 import { aws } from "../platforms/aws.js";
+import { gcp } from "../platforms/gcp.js";
 import { RADIUS_REF } from "./deploy.js";
 import { generateVerifyWorkflow, verifyTemplateFile } from "./verify.js";
 
@@ -31,16 +32,18 @@ jobs:
 const AWS_TEMPLATE = AZURE_TEMPLATE.replace("Azure", "AWS");
 
 describe("verifyTemplateFile", () => {
-  it("maps azure and aws to their upstream file names", () => {
+  it("maps each platform to its upstream file name", () => {
     expect(verifyTemplateFile(azure)).toBe("verify-azure.yml");
     expect(verifyTemplateFile(aws)).toBe("verify-aws.yml");
+    expect(verifyTemplateFile(gcp)).toBe("verify-gcp.yml");
   });
 });
 
 describe("generateVerifyWorkflow", () => {
   for (const [name, platform, template] of [
     ["azure", azure, AZURE_TEMPLATE],
-    ["aws", aws, AWS_TEMPLATE]
+    ["aws", aws, AWS_TEMPLATE],
+    ["gcp", gcp, AZURE_TEMPLATE.replace("Azure", "GCP")]
   ] as const) {
     describe(name, () => {
       it("fills ENV and RADIUS_REF and pins the action to the Radius ref", () => {

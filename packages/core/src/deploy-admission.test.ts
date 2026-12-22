@@ -82,13 +82,32 @@ describe("deployment target admission", () => {
     });
   });
 
-  it.each(["aws", "unknown"])("refuses a disabled provider %s", (provider) => {
+  it.each(["aws", "gcp", "unknown"])(
+    "refuses a disabled provider %s",
+    (provider) => {
+      expect(
+        resolveDeploymentTarget({ ...previous, provider }, options())
+      ).toMatchObject({
+        status: 400,
+        error: expect.stringContaining("not enabled")
+      });
+    }
+  );
+
+  it("admits GCP only while GCP is on, independently of AWS", () => {
+    const input = { ...previous, provider: "gcp" };
     expect(
-      resolveDeploymentTarget({ ...previous, provider }, options())
-    ).toMatchObject({
-      status: 400,
-      error: expect.stringContaining("not enabled")
-    });
+      resolveDeploymentTarget(input, { ...options(), gcpEnabled: true })
+    ).toEqual({ target: input });
+    expect(
+      resolveDeploymentTarget(input, { ...options(), awsEnabled: true })
+    ).toMatchObject({ status: 400 });
+    expect(
+      resolveDeploymentTarget(
+        { ...previous, provider: "aws" },
+        { ...options(), gcpEnabled: true }
+      )
+    ).toMatchObject({ status: 400 });
   });
 
   it("preserves enabled AWS and explicit model selection", () => {

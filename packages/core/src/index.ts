@@ -55,6 +55,7 @@ export {
   assertTrustedGeneratedWorkflow,
   deployWorkflowFiles,
   stripAwsDispatcherJob,
+  stripGcpDispatcherJob,
   stripWorkflowRunTrigger,
   type GeneratedWorkflowArtifact
 } from "./workflows/generated-policy.js";
@@ -334,6 +335,8 @@ export type {
 } from "./remediations.js";
 export {
   getPlatform,
+  PLATFORMS,
+  GCP_WORKLOAD_IDENTITY_PROVIDER_VARIABLE,
   generatePortalUrl,
   buildOidcSubject,
   buildEnvironmentSuffix,
@@ -346,6 +349,7 @@ export * from "./platforms/aws-cli-error.js";
 export * from "./platforms/aws-identity.js";
 export * from "./platforms/aws-network.js";
 export type {
+  CloudProvider,
   ComputePlatform,
   PortalContext,
   OidcSubjectConfig,
@@ -361,6 +365,8 @@ export {
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_AWS_FILE,
+  DEPLOY_GCP_FILE,
+  VERIFY_GCP_FILE,
   DEFAULT_STATE_ARCHIVE,
   OCI_STATE_BACKEND,
   stateRegistryForEnvironment,
@@ -373,6 +379,8 @@ export {
   DELETE_ENV_GUARD_STEP_NAME,
   DELETE_AZURE_FILE,
   DELETE_AWS_FILE,
+  DELETE_GCP_FILE,
+  DELETE_ENV_GCP_FILE,
   AWS_BICEP_TYPES,
   AWS_RADIUS_TYPES,
   LEGACY_DEPLOY_WORKFLOW_FILE,

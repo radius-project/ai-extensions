@@ -1,7 +1,8 @@
 import { parseResourceId } from "./resource-id.js";
 
 /** The display name of a cloud console, derived from a console URL. */
-export type CloudConsoleName = "AWS console" | "Azure portal" | "";
+export type CloudConsoleName =
+  "AWS console" | "Azure portal" | "Google Cloud console" | "";
 
 const AWS_REGION = /^[a-z]{2}(-gov)?-[a-z]+-\d$/;
 
@@ -111,5 +112,6 @@ export function consoleNameForUrl(url: string): CloudConsoleName {
   ) {
     return "AWS console";
   }
+  if (host === "console.cloud.google.com") return "Google Cloud console";
   return host === "portal.azure.com" ? "Azure portal" : "";
 }

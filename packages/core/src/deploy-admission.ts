@@ -31,6 +31,8 @@ export function resolveDeploymentTarget(
     previousAppFile?: string;
     workspace?: DeploymentWorkspace;
     awsEnabled: boolean;
+    // Off unless the composition root turns GCP on.
+    gcpEnabled?: boolean;
     normalizeAppFile(path: string): string;
   }
 ): { target: DeploymentTarget } | { error: string; status: 400 | 409 } {
@@ -73,10 +75,11 @@ export function resolveDeploymentTarget(
       status: 400,
       error: "A valid repo (owner/repo) and environment are required."
     };
-  if (
-    target.provider !== "azure" &&
-    (target.provider !== "aws" || !options.awsEnabled)
-  )
+  const enabled =
+    target.provider === "azure" ||
+    (target.provider === "aws" && options.awsEnabled) ||
+    (target.provider === "gcp" && options.gcpEnabled === true);
+  if (!enabled)
     return {
       status: 400,
       error: "The requested deployment provider is not enabled."

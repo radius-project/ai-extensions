@@ -4,6 +4,7 @@ import {
   assertTrustedGeneratedWorkflow,
   deployWorkflowFiles,
   stripAwsDispatcherJob,
+  stripGcpDispatcherJob,
   stripWorkflowRunTrigger,
   type GeneratedWorkflowArtifact
 } from "./generated-policy.js";
@@ -347,6 +348,36 @@ describe("explicit deployment trigger policy", () => {
       "jobs:\nname: x"
     );
     expect(stripAwsDispatcherJob("  aws:\n    uses: aws")).toBe("");
+  });
+
+  it("removes only the GCP job, and leaves a dispatcher without one unchanged", () => {
+    expect(
+      stripGcpDispatcherJob(
+        "jobs:\n  aws:\n    uses: aws\n\n  gcp:\n    uses: gcp\n  next: {}"
+      )
+    ).toBe("jobs:\n  aws:\n    uses: aws\n  next: {}");
+    expect(stripGcpDispatcherJob("jobs:\n  aws:\n    uses: aws")).toBe(
+      "jobs:\n  aws:\n    uses: aws"
+    );
+  });
+
+  it("lists the GCP deploy workflow only while GCP is on", () => {
+    expect(deployWorkflowFiles(false, true)).toEqual([
+      "run-rad-commands.yml",
+      "run-rad-commands-azure.yml",
+      "run-rad-commands-gcp.yml"
+    ]);
+    expect(deployWorkflowFiles(true, true)).toEqual([
+      "run-rad-commands.yml",
+      "run-rad-commands-azure.yml",
+      "run-rad-commands-aws.yml",
+      "run-rad-commands-gcp.yml"
+    ]);
+    expect(deployWorkflowFiles(true)).toEqual([
+      "run-rad-commands.yml",
+      "run-rad-commands-azure.yml",
+      "run-rad-commands-aws.yml"
+    ]);
   });
 
   it("removes workflow_run comments and children while preserving section boundaries", () => {

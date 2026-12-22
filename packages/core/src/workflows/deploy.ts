@@ -1,7 +1,9 @@
 import { assertNoUnresolvedPlaceholders, fillTemplate } from "./template.js";
 import {
   AWS_EKS_RECIPE_PACK,
-  AWS_EKS_RECIPE_PACK_URL
+  AWS_EKS_RECIPE_PACK_URL,
+  GCP_KUBERNETES_RECIPE_PACK,
+  RECIPE_PACK_REPO
 } from "../modeling/recipe-pack.js";
 import { AWS_RADIUS_RELEASE_OVERRIDE } from "./aws-radius-release.js";
 
@@ -21,6 +23,9 @@ export const RADIUS_WORKFLOW_DIR = ".github/extension";
 export const DEPLOY_DISPATCHER_FILE = "run-rad-commands.yml";
 export const DEPLOY_AZURE_FILE = "run-rad-commands-azure.yml";
 export const DEPLOY_AWS_FILE = "run-rad-commands-aws.yml";
+// Committed only while the GCP switch is on. The dispatcher's `gcp` job is
+// stripped otherwise, so nothing references it.
+export const DEPLOY_GCP_FILE = "run-rad-commands-gcp.yml";
 
 export const DEPLOY_TEMPLATE_VAR_TARGET_CLUSTER_ARCH_MODE =
   "TARGET_CLUSTER_ARCH_MODE";
@@ -82,7 +87,10 @@ export function defaultDeployTemplateVars(): DeployWorkflowTemplateVars {
  *
  * `templates` maps the committed file name to the raw template body fetched
  * from `radius-project/ai-extensions`. The caller must supply all three files;
- * there is no bundled fallback, so a missing file is a hard error.
+ * there is no bundled fallback, so a missing file is a hard error. The GCP
+ * provider workflow is generated only when its template is supplied, and core
+ * then also fills `{{GCP_KUBERNETES_RECIPE_PACK_REPO}}` and
+ * `{{GCP_KUBERNETES_RECIPE_PACK_REF}}`.
  */
 export function generateDeployWorkflow(
   env: string,
@@ -107,7 +115,9 @@ export function generateDeployWorkflow(
     RADIUS_REF,
     AWS_EKS_RECIPE_PACK_URL,
     AWS_EKS_RECIPE_PACK_REF: AWS_EKS_RECIPE_PACK.ref,
-    AWS_RADIUS_RELEASE_OVERRIDE
+    AWS_RADIUS_RELEASE_OVERRIDE,
+    GCP_KUBERNETES_RECIPE_PACK_REPO: RECIPE_PACK_REPO,
+    GCP_KUBERNETES_RECIPE_PACK_REF: GCP_KUBERNETES_RECIPE_PACK.ref
   };
   const fill = (file: string): string => fillTemplate(pick(file), templateVars);
   const files: DeployWorkflowFiles = {
@@ -115,6 +125,8 @@ export function generateDeployWorkflow(
     [DEPLOY_AZURE_FILE]: fill(DEPLOY_AZURE_FILE),
     [DEPLOY_AWS_FILE]: fill(DEPLOY_AWS_FILE)
   };
+  if (templates[DEPLOY_GCP_FILE])
+    files[DEPLOY_GCP_FILE] = fill(DEPLOY_GCP_FILE);
   for (const [file, body] of Object.entries(files)) {
     assertNoUnresolvedPlaceholders(body, `deploy workflow "${file}"`);
   }

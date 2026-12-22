@@ -8,16 +8,16 @@ import { assertNoUnresolvedPlaceholders, fillTemplate } from "./template.js";
 // upstream version; the extension bundles no copies of its own.
 export const VERIFY_AZURE_FILE = "verify-azure.yml";
 export const VERIFY_AWS_FILE = "verify-aws.yml";
+export const VERIFY_GCP_FILE = "verify-gcp.yml";
 
-const VERIFY_FILE_BY_PLATFORM: Record<string, string> = {
+const VERIFY_FILE_BY_PLATFORM: Record<ComputePlatform["id"], string> = {
   azure: VERIFY_AZURE_FILE,
-  aws: VERIFY_AWS_FILE
+  aws: VERIFY_AWS_FILE,
+  gcp: VERIFY_GCP_FILE
 };
 
 /** Upstream `.github/extension` file name for a platform's verify template. */
-export function verifyTemplateFile(
-  platform: ComputePlatform
-): string | undefined {
+export function verifyTemplateFile(platform: ComputePlatform): string {
   return VERIFY_FILE_BY_PLATFORM[platform.id];
 }
 

@@ -175,18 +175,20 @@ describe("environment delete admission", () => {
   });
 
   it.each([
-    ["azure", false, true],
-    ["aws", false, false],
-    ["aws", true, true],
-    ["unknown", true, false]
+    ["azure", false, false, true],
+    ["aws", false, false, false],
+    ["aws", true, false, true],
+    ["gcp", true, false, false],
+    ["gcp", false, true, true],
+    ["unknown", true, true, false]
   ])(
-    "admits %s with AWS enabled=%s only when supported",
-    async (provider, awsEnabled, admitted) => {
+    "admits %s with AWS enabled=%s and GCP enabled=%s only when supported",
+    async (provider, awsEnabled, gcpEnabled, admitted) => {
       const dependencies = ports();
       const discovered = { ...target, provider };
       dependencies.discoverEnvironmentTarget.mockResolvedValue(discovered);
       const result = await admitEnvironmentDelete(
-        { ...input, awsEnabled },
+        { ...input, awsEnabled, gcpEnabled },
         dependencies
       );
 

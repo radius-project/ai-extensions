@@ -7,6 +7,7 @@ import {
   normalizeRecipeSource,
   recipePackPathForProvider,
   recipePackContentPath,
+  GCP_KUBERNETES_RECIPE_PACK,
   AWS_EKS_RECIPE_PACK,
   AWS_EKS_RECIPE_PACK_URL
 } from "./recipe-pack.js";
@@ -108,6 +109,30 @@ describe("deriveConcreteResource", () => {
       provider: "azure",
       apiVersion: ""
     });
+  });
+
+  it("names Cloud Storage for the gcp-kubernetes object storage recipe", () => {
+    expect(
+      deriveConcreteResource(
+        "ghcr.io/radius-project/gcp-kubernetes-recipes/objectstorage:33c720c0",
+        "gcp"
+      )
+    ).toEqual({
+      name: "bucket",
+      type: "GCP.Storage/Bucket",
+      displayType: "Cloud Storage bucket",
+      provider: "gcp",
+      apiVersion: ""
+    });
+  });
+
+  it("keeps a gcp-kubernetes container a Kubernetes Deployment", () => {
+    expect(
+      deriveConcreteResource(
+        "localhost:5000/gcp-kubernetes-recipes/containers:latest",
+        "gcp"
+      )
+    ).toMatchObject({ type: "apps/Deployment", provider: "kubernetes" });
   });
 
   it("maps a kube-recipe to its primary Kubernetes object", () => {
@@ -239,9 +264,19 @@ describe("recipePackPathForProvider", () => {
     );
   });
 
-  it("falls back to the kubernetes default pack for an unknown provider", () => {
-    expect(recipePackPathForProvider("gcp")).toBe(
-      "recipe-packs/kubernetes/default.bicep"
+  it.each(["oci", "", "toString"])(
+    "falls back to the kubernetes default pack for the unknown provider %j",
+    (provider) => {
+      expect(recipePackPathForProvider(provider)).toBe(
+        "recipe-packs/kubernetes/default.bicep"
+      );
+    }
+  );
+
+  it("reads the gcp-kubernetes pack at its pinned commit", () => {
+    expect(GCP_KUBERNETES_RECIPE_PACK.ref).toMatch(/^[0-9a-f]{40}$/);
+    expect(recipePackContentPath("gcp")).toBe(
+      `/repos/radius-project/resource-types-contrib/contents/recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep?ref=${GCP_KUBERNETES_RECIPE_PACK.ref}`
     );
   });
 

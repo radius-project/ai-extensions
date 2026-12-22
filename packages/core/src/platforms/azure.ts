@@ -60,6 +60,7 @@ export const azure: ComputePlatform = {
   id: "azure",
   displayName: "Azure",
   clusterServiceName: "AKS",
+  credentialMarker: "AZURE_CLIENT_ID",
 
   portalUrl(resourceType: string, ctx: PortalContext): string {
     const rt = (resourceType || "").trim();

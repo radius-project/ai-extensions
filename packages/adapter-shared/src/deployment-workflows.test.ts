@@ -4,7 +4,9 @@ import { parse, parseDocument } from "yaml";
 import {
   DEPLOY_AWS_FILE,
   DEPLOY_DISPATCHER_FILE,
+  DEPLOY_GCP_FILE,
   stripAwsDispatcherJob,
+  stripGcpDispatcherJob,
   type WorkflowEnvironmentProvider
 } from "@radius-project/core";
 import {
@@ -14,7 +16,7 @@ import {
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
 import { workflowsBeforeParameterSecrets } from "../test/fixtures/workflows-before-parameter-secrets.js";
 
-function fixture(includeAws = false) {
+function fixture(includeAws = false, includeGcp = false) {
   const files = new Map<string, string>();
   const ports = {
     readRepositoryFile: vi.fn<DeploymentWorkflowPorts["readRepositoryFile"]>(
@@ -52,7 +54,7 @@ function fixture(includeAws = false) {
   return {
     files,
     ports,
-    workflows: createDeploymentWorkflows(includeAws, ports)
+    workflows: createDeploymentWorkflows(includeAws, ports, includeGcp)
   };
 }
 
@@ -714,6 +716,94 @@ describe("deployment workflow production bindings", () => {
     h.ports.environmentProvider.mockClear();
     return h;
   }
+
+  it("publishes the GCP workflow and its dispatcher job only while GCP is on", async () => {
+    const on = fixture(false, true);
+    expect(on.workflows.files).toContain(DEPLOY_GCP_FILE);
+    await on.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "gcp",
+      on.workflows.files,
+      "topic"
+    );
+    expect(on.files.has(`topic:.github/workflows/${DEPLOY_GCP_FILE}`)).toBe(
+      true
+    );
+    expect(
+      parse(on.files.get(`topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`)!)
+        .jobs
+    ).toHaveProperty("gcp");
+    await expect(
+      on.workflows.verifyAppFileInput("owner/app", "topic", "dev", "gcp")
+    ).resolves.toEqual({ parameterSecrets: true });
+
+    const off = fixture();
+    expect(off.workflows.files).not.toContain(DEPLOY_GCP_FILE);
+    await off.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      off.workflows.files,
+      "topic"
+    );
+    expect(off.files.has(`topic:.github/workflows/${DEPLOY_GCP_FILE}`)).toBe(
+      false
+    );
+    expect(
+      parse(off.files.get(`topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`)!)
+        .jobs
+    ).not.toHaveProperty("gcp");
+  });
+
+  it("skips the GCP route of a dispatcher committed before GCP for an Azure environment", async () => {
+    const h = fixture(false, true);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "azure",
+      h.workflows.files,
+      "topic"
+    );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    h.files.set(
+      dispatcher,
+      stripGcpDispatcherJob(h.files.get(dispatcher) ?? "")
+    );
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).resolves.toEqual({ parameterSecrets: true });
+    h.ports.environmentProvider.mockResolvedValue("gcp");
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev")
+    ).rejects.toThrow(
+      `The dispatcher must forward app_file to ${DEPLOY_GCP_FILE}.`
+    );
+  });
+
+  it("refuses a GCP deploy whose dispatcher has no expected_provider input", async () => {
+    const h = fixture(false, true);
+    await h.workflows.ensureCurrent(
+      "owner/app",
+      "dev",
+      "gcp",
+      h.workflows.files,
+      "topic"
+    );
+    const dispatcher = `topic:.github/workflows/${DEPLOY_DISPATCHER_FILE}`;
+    h.files.set(
+      dispatcher,
+      (h.files.get(dispatcher) ?? "").replace(
+        "      expected_provider:\n        type: string\n        required: false\n        default: ''\n",
+        ""
+      )
+    );
+    await expect(
+      h.workflows.verifyAppFileInput("owner/app", "topic", "dev", "gcp")
+    ).rejects.toThrow(
+      "The dispatcher must accept the string expected_provider input to deploy to GCP."
+    );
+  });
 
   it("refuses an AWS deploy whose dispatcher has no expected_provider input", async () => {
     const h = await withoutProviderInput(true);

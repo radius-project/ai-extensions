@@ -122,6 +122,12 @@ describe("console name for a URL", () => {
     ["https://console.amazonaws-us-gov.com/s3/buckets", "AWS console"],
     ["https://portal.azure.com/#@/resource/x/overview", "Azure portal"],
     ["https://PORTAL.AZURE.COM/#x", "Azure portal"],
+    [
+      "https://console.cloud.google.com/storage/browser?project=p",
+      "Google Cloud console"
+    ],
+    ["https://console.cloud.google.com.example/x", ""],
+    ["https://evil.console.cloud.google.com/x", ""],
     ["https://evilconsole.aws.amazon.com.example/x", ""],
     ["https://console.aws.amazon.com.example/x", ""],
     ["http://us-west-2.console.aws.amazon.com/rds/home", ""],

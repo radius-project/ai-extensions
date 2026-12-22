@@ -31,10 +31,19 @@ export const AWS_EKS_RECIPE_PACK = {
   path: "recipe-packs/aws-eks/aws-eks.bicep"
 } as const;
 
+// The `gcp-kubernetes` pack is a prototype on a resource-types-contrib branch.
+// Its Cloud Storage and containers recipes aren't published to GHCR, so the GCP
+// deploy workflow publishes them from this commit itself.
+export const GCP_KUBERNETES_RECIPE_PACK = {
+  ref: "33c720c02bb671e18b82769276b0a3b227a7399a",
+  path: "recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep"
+} as const;
+
 export const AWS_EKS_RECIPE_PACK_URL = `https://raw.githubusercontent.com/${RECIPE_PACK_REPO}/${AWS_EKS_RECIPE_PACK.ref}/${AWS_EKS_RECIPE_PACK.path}`;
 
 // Provider → committed recipe-pack file and the ref it is read at. Azure reads
-// the `azure-aks` pack and AWS the pinned `aws-eks` pack; any plain Kubernetes
+// the `azure-aks` pack, AWS the pinned `aws-eks` pack, and GCP the pinned
+// `gcp-kubernetes` pack; any plain Kubernetes
 // environment uses the committed kubernetes default pack.
 const PROVIDER_PACK: Record<string, { path: string; ref: string }> = {
   azure: {
@@ -42,6 +51,7 @@ const PROVIDER_PACK: Record<string, { path: string; ref: string }> = {
     ref: RECIPE_PACK_REF
   },
   aws: AWS_EKS_RECIPE_PACK,
+  gcp: GCP_KUBERNETES_RECIPE_PACK,
   kubernetes: {
     path: "recipe-packs/kubernetes/default.bicep",
     ref: RECIPE_PACK_REF
@@ -52,7 +62,9 @@ function recipePackForProvider(provider: string): {
   path: string;
   ref: string;
 } {
-  return PROVIDER_PACK[provider] || PROVIDER_PACK.kubernetes;
+  return Object.prototype.hasOwnProperty.call(PROVIDER_PACK, provider) ?
+      PROVIDER_PACK[provider]
+    : PROVIDER_PACK.kubernetes;
 }
 
 export function recipePackPathForProvider(provider: string): string {
@@ -204,6 +216,18 @@ const SOURCE_CONCRETE_MAP: Record<
     displayType: "Amazon EKS",
     provider: "aws"
   },
+  // GCP recipes (ghcr.io/radius-project/gcp-kubernetes-recipes/<name>) → GCP
+  // types. Containers run on any Kubernetes cluster, so they stay Deployments.
+  "gcp-kubernetes-recipes/objectstorage": {
+    type: "GCP.Storage/Bucket",
+    displayType: "Cloud Storage bucket",
+    provider: "gcp"
+  },
+  "gcp-kubernetes-recipes/containers": {
+    type: "apps/Deployment",
+    displayType: "Deployment",
+    provider: "kubernetes"
+  },
   // Kubernetes recipes (ghcr.io/radius-project/kube-recipes/<name>) → primary K8s object.
   "kube-recipes/containers": {
     type: "apps/Deployment",
@@ -291,6 +315,8 @@ export function normalizeRecipeSource(source: string): string {
   if (awsIdx !== -1) return s.slice(awsIdx);
   const azureIdx = s.indexOf("azure-aks-recipes/");
   if (azureIdx !== -1) return s.slice(azureIdx);
+  const gcpIdx = s.indexOf("gcp-kubernetes-recipes/");
+  if (gcpIdx !== -1) return s.slice(gcpIdx);
   return s;
 }
 

@@ -15,6 +15,36 @@ describe("classifyProvider", () => {
     );
   });
 
+  it("classifies GCP by the canonical GCP_WORKLOAD_IDENTITY_PROVIDER variable", () => {
+    expect(
+      classifyProvider({
+        GCP_WORKLOAD_IDENTITY_PROVIDER:
+          "projects/1/locations/global/workloadIdentityPools/p/providers/g"
+      })
+    ).toBe("gcp");
+  });
+
+  it("prefers AWS over GCP when both markers are present", () => {
+    expect(
+      classifyProvider({
+        GCP_WORKLOAD_IDENTITY_PROVIDER: "p",
+        AWS_ROLE_ARN: "a"
+      })
+    ).toBe("aws");
+  });
+
+  it("does not treat a non-canonical GCP variable as GCP", () => {
+    expect(classifyProvider({ GCP_PROJECT_ID: "contoso-dev" })).toBe("");
+  });
+
+  it("does not read a marker inherited from the object prototype", () => {
+    const vars = Object.create({ AZURE_CLIENT_ID: "x" }) as Record<
+      string,
+      string
+    >;
+    expect(classifyProvider(vars)).toBe("");
+  });
+
   it("prefers Azure when both markers are present", () => {
     expect(
       classifyProvider({ AZURE_CLIENT_ID: "abc", AWS_ROLE_ARN: "arn" })

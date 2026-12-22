@@ -8,6 +8,7 @@ import {
   DEPLOY_AWS_FILE,
   DEPLOY_AZURE_FILE,
   DEPLOY_DISPATCHER_FILE,
+  DEPLOY_GCP_FILE,
   DEPLOY_TEMPLATE_VAR_TARGET_CLUSTER_ARCH_FALLBACK_PLATFORMS,
   DEPLOY_TEMPLATE_VAR_TARGET_CLUSTER_ARCH_MODE,
   RADIUS_BUILD_ARCH_MODE_VAR,
@@ -20,8 +21,14 @@ import {
 } from "./deploy.js";
 import {
   AWS_EKS_RECIPE_PACK,
-  AWS_EKS_RECIPE_PACK_URL
+  AWS_EKS_RECIPE_PACK_URL,
+  GCP_KUBERNETES_RECIPE_PACK
 } from "../modeling/recipe-pack.js";
+import {
+  assertTrustedGeneratedWorkflow,
+  stripAwsDispatcherJob,
+  stripGcpDispatcherJob
+} from "./generated-policy.js";
 
 const BASE_TEMPLATES = {
   [DEPLOY_DISPATCHER_FILE]: `name: deploy
@@ -369,6 +376,80 @@ describe("the committed AWS deploy template", () => {
       `RECIPE_PACK_REF: '${AWS_EKS_RECIPE_PACK.ref}'`
     );
     expect(() => parseYaml(files[DEPLOY_AWS_FILE])).not.toThrow();
+  });
+});
+
+describe("the committed GCP deploy template", () => {
+  const read = (file: string): string =>
+    readFileSync(
+      fileURLToPath(
+        new URL(`../../../../.github/extension/${file}`, import.meta.url)
+      ),
+      "utf8"
+    );
+  const committed = () => ({
+    [DEPLOY_DISPATCHER_FILE]: read(DEPLOY_DISPATCHER_FILE),
+    [DEPLOY_AZURE_FILE]: read(DEPLOY_AZURE_FILE),
+    [DEPLOY_AWS_FILE]: read(DEPLOY_AWS_FILE),
+    [DEPLOY_GCP_FILE]: read(DEPLOY_GCP_FILE)
+  });
+
+  it("resolves every placeholder and publishes the pinned gcp-kubernetes recipes", () => {
+    const files = generateDeployWorkflow(
+      "prod",
+      ".radius/app.bicep",
+      committed()
+    );
+
+    expect(files[DEPLOY_GCP_FILE]).toContain(
+      "contrib-repository: 'radius-project/resource-types-contrib'"
+    );
+    expect(files[DEPLOY_GCP_FILE]).toContain(
+      `contrib-ref: '${GCP_KUBERNETES_RECIPE_PACK.ref}'`
+    );
+    expect(() =>
+      assertTrustedGeneratedWorkflow(
+        parseYaml,
+        files[DEPLOY_GCP_FILE],
+        "provider",
+        "deploy workflow"
+      )
+    ).not.toThrow();
+  });
+
+  it("routes the dispatcher to the GCP workflow only while GCP is expected", () => {
+    const dispatcher = generateDeployWorkflow(
+      "prod",
+      ".radius/app.bicep",
+      committed()
+    )[DEPLOY_DISPATCHER_FILE];
+    const check = (workflow: string, providers: string[]) => () =>
+      assertTrustedGeneratedWorkflow(
+        parseYaml,
+        workflow,
+        "dispatcher",
+        "deploy dispatcher",
+        providers
+      );
+
+    expect(
+      check(dispatcher, [DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE, DEPLOY_GCP_FILE])
+    ).not.toThrow();
+    expect(check(dispatcher, [DEPLOY_AZURE_FILE, DEPLOY_AWS_FILE])).toThrow(
+      /must not contain an GCP job/
+    );
+    const azureOnly = stripGcpDispatcherJob(stripAwsDispatcherJob(dispatcher));
+    expect(check(azureOnly, [DEPLOY_AZURE_FILE])).not.toThrow();
+    expect(parseYaml(azureOnly).jobs).not.toHaveProperty("gcp");
+  });
+
+  it("generates no GCP workflow without its template", () => {
+    const files = generateDeployWorkflow(
+      "prod",
+      ".radius/app.bicep",
+      BASE_TEMPLATES
+    );
+    expect(files).not.toHaveProperty(DEPLOY_GCP_FILE);
   });
 });
 
