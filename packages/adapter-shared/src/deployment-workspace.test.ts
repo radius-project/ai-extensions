@@ -206,9 +206,17 @@ describe("deployment workspace file and Git bindings", () => {
       const dangling = path.join(parent, "dangling");
       await fs.symlink(path.join(parent, "gone"), dangling, directoryLink);
 
-      await expect(readWorkspaceFile(dangling, "app.bicep")).rejects.toThrow(
-        `Radius cannot resolve the repository folder ${dangling}: ENOENT`
-      );
+      // A trailing separator makes lstat follow the link, so these spellings
+      // must not read as a workspace that no longer exists.
+      for (const spelling of [
+        dangling,
+        `${dangling}${path.sep}`,
+        `${dangling}${path.sep}.`
+      ]) {
+        await expect(readWorkspaceFile(spelling, "app.bicep")).rejects.toThrow(
+          `Radius cannot resolve the repository folder ${dangling}: ENOENT`
+        );
+      }
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
     }

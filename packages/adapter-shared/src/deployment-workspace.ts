@@ -148,9 +148,12 @@ export async function readWorkspaceFile(
     // A `..` path names no workspace file: keep the remote fallback.
     return null;
   }
-  // A workspace folder that no longer exists holds no local copy.
-  if (!(await entryExists(workspacePath))) return null;
-  const file = await confineWorkspacePath(workspacePath, repoPath);
+  // A workspace folder that no longer exists holds no local copy. Normalize
+  // first: lstat follows a link spelled with a trailing `/` or `/.`, which
+  // would make a link without a target look like a missing folder.
+  const root = path.resolve(workspacePath);
+  if (!(await entryExists(root))) return null;
+  const file = await confineWorkspacePath(root, repoPath);
   try {
     return await fs.readFile(file, "utf8");
   } catch {
