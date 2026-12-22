@@ -87,7 +87,7 @@ export interface SetupRepositoryProbe {
 }
 
 export type SetupRepositoryAccess =
-  | { kind: "allowed" | "ambiguous" }
+  | { kind: "allowed" | "ambiguous" | "empty-repository" }
   | { kind: "app-denied"; login: string; permission?: string }
   | {
       kind: "account-denied";
@@ -129,13 +129,46 @@ export async function preflightSetupRepository(
     for (const probe of ports.probes) {
       const result = await ports.read(probe.path(repo));
       if (result.ok) continue;
+      if (isEmptyRepositoryAnswer(result)) return { kind: "empty-repository" };
       if (result.status === 403 || result.status === 404) {
         return { kind: "app-denied", login, permission: probe.permission };
       }
       return { kind: "ambiguous" };
     }
-    return { kind: "allowed" };
+    return allowedUnlessEmpty(repo, ports);
   }
-  if (!readFailed && permissions?.admin === true) return { kind: "allowed" };
+  if (!readFailed && permissions?.admin === true)
+    return allowedUnlessEmpty(repo, ports);
   return { kind: "account-denied", login, readFailed, permissions };
+}
+
+// Workflow files are committed on top of the default branch with GitHub's
+// signed-commit API, which cannot create a repository's first commit. Only
+// GitHub's own "empty repository" answer stops setup here; any other failure
+// to list commits is left for the later steps to report.
+function isEmptyRepositoryAnswer(result: GitHubEnvironmentReadResult): boolean {
+  const message =
+    (
+      result.json &&
+      typeof result.json === "object" &&
+      "message" in result.json &&
+      typeof result.json.message === "string"
+    ) ?
+      result.json.message
+    : "";
+  return (
+    !result.ok &&
+    result.status === 409 &&
+    /Git Repository is empty/i.test(`${message}\n${result.stderr ?? ""}`)
+  );
+}
+
+async function allowedUnlessEmpty(
+  repo: string,
+  ports: { read(path: string): Promise<GitHubEnvironmentReadResult> }
+): Promise<SetupRepositoryAccess> {
+  const commits = await ports.read(`repos/${repo}/commits?per_page=1`);
+  return isEmptyRepositoryAnswer(commits) ?
+      { kind: "empty-repository" }
+    : { kind: "allowed" };
 }

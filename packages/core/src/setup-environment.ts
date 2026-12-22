@@ -252,7 +252,7 @@ export async function configureSetupEnvironment(
         }
       }
     },
-    { targetRepo, envName }
+    { targetRepo, envName, defaultBranch }
   );
   const prBranch = (): string | null =>
     committer.pullRequestState()?.branch || null;
@@ -473,7 +473,7 @@ export async function configureSetupEnvironment(
           : await ports.deleteLegacyDeployWorkflow(
               repo,
               () => ports.stopBoundary("before-legacy-workflow-delete"),
-              branch
+              { branch: branch || defaultBranch, setupBranch: !!branch }
             );
         if (legacyDelete === "cancelled") return legacyDelete;
         if (

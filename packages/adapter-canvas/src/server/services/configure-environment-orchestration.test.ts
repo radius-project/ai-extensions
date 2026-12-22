@@ -187,6 +187,24 @@ const gitBlobShaOf = (content: string): string => {
     .update(bytes)
     .digest("hex");
 };
+const BRANCH_HEAD_SHA = "a".repeat(40);
+const WORKFLOW_COMMIT_SHA = "d".repeat(40);
+// What `gh api graphql` answers a createCommitOnBranch request GitHub refused.
+const graphqlRefusal = (
+  type: string,
+  message: string
+): Partial<CreateEnvironmentCommandResult> => ({
+  code: 1,
+  stdout: JSON.stringify({
+    data: { createCommitOnBranch: null },
+    errors: [{ type, path: ["createCommitOnBranch"], message }]
+  }),
+  stderr: `gh: ${message}`
+});
+const PROTECTED_BRANCH_REFUSAL = graphqlRefusal(
+  "BRANCH_PROTECTION_RULE_VIOLATION",
+  "protected branch 'main' check failed: Changes must be made through a pull request."
+);
 const DEPLOY_WORKFLOW_BODY = "on: workflow_dispatch\njobs:\n";
 const WORKFLOW_CONTENT_DIGEST = digestOf(DEPLOY_WORKFLOW_BODY);
 const VERIFY_CONTENT_DIGEST = digestOf(MARKED_VERIFY_WORKFLOW);
@@ -266,18 +284,21 @@ const DEFAULT_GH_RULES: GhRule[] = [
   },
   { match: /^variable set /, result: { code: 0 } },
   {
+    match: /^api \/repos\/octo\/app\/git\/ref\/heads\/\S+ --jq \.object\.sha$/,
+    result: { code: 0, stdout: `${BRANCH_HEAD_SHA}\n` }
+  },
+  {
     match: /^api \/repos\/octo\/app\/contents\/.* --jq \.sha$/,
     result: { code: 1, stderr: "HTTP 404" }
   },
   {
-    match: /^api --method PUT \/repos\/octo\/app\/contents\//,
-    // The real contents API answers a write with the commit it created and the
-    // blob it stored; the committer reads its provenance back out of this.
+    match: /^api graphql --input @/,
+    // GraphQL `createCommitOnBranch` answers a write with only the commit it
+    // created; the committer derives the blob from the content it sent.
     result: {
       code: 0,
       stdout: JSON.stringify({
-        content: { sha: "blob-sha" },
-        commit: { sha: "commit-sha" }
+        data: { createCommitOnBranch: { commit: { oid: WORKFLOW_COMMIT_SHA } } }
       })
     }
   },
@@ -394,12 +415,20 @@ function start(script: Script = {}): Harness {
     };
   }
 
-  // `gh api --method PUT .../contents/...` carries its target branch in the
-  // JSON body, not in argv, so the argv alone cannot tell a default-branch
-  // commit from a pull-request-branch one. The fake reads the body the
-  // committer just wrote and rewrites the temp-file argument to `@<branch>`
-  // (or `@default`), which is the only signal `gh` itself would act on.
+  // `gh api graphql --input ...` carries its target branch in the JSON body,
+  // not in argv, so the argv alone cannot tell a default-branch commit from a
+  // pull-request-branch one. The fake reads the body the committer just wrote
+  // and rewrites the temp-file argument to `@<branch>` (or `@default` for the
+  // repository's default branch), which is the only signal `gh` itself would
+  // act on.
+  const defaultBranchName =
+    "defaultBranch" in script ? script.defaultBranch : "main";
   let lastBodyBranch = "default";
+  let lastExpectedHead = "";
+  // Each branch's head advances with every commit, as GitHub's does, so a
+  // commit sent against an earlier head is refused instead of accepted.
+  const branchHeads = new Map<string, string>();
+  let commitCount = 0;
   let defaultRunListCalls = 0;
   const runListResults = [...(script.runListResults || [])];
   const dispatchResults = [...(script.dispatchResults || [])];
@@ -539,6 +568,51 @@ function start(script: Script = {}): Harness {
       return {
         code: 0,
         stdout: JSON.stringify({ id: providerId, name }),
+        stderr: ""
+      };
+    }
+    const headRead = key.match(
+      /^api \/repos\/octo\/app\/git\/ref\/heads\/(\S+) --jq \.object\.sha$/
+    );
+    if (headRead) {
+      const branch = decodeURIComponent(headRead[1]);
+      return {
+        code: 0,
+        stdout: `${branchHeads.get(branch) ?? BRANCH_HEAD_SHA}\n`,
+        stderr: ""
+      };
+    }
+    if (key.startsWith("api graphql --input @")) {
+      const branch =
+        lastBodyBranch === "default" ?
+          (defaultBranchName ?? "main")
+        : lastBodyBranch;
+      if (lastExpectedHead !== (branchHeads.get(branch) ?? BRANCH_HEAD_SHA))
+        return {
+          code: 1,
+          stdout: JSON.stringify({
+            data: { createCommitOnBranch: null },
+            errors: [
+              {
+                type: "STALE_DATA",
+                path: ["createCommitOnBranch"],
+                message: `Expected branch to point to "${lastExpectedHead}" but it did not.`
+              }
+            ]
+          }),
+          stderr: "gh: Expected branch to point to a different commit."
+        };
+      commitCount += 1;
+      const oid =
+        commitCount === 1 ? WORKFLOW_COMMIT_SHA : (
+          (commitCount + 12).toString(16).repeat(40).slice(0, 40)
+        );
+      branchHeads.set(branch, oid);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: { commit: { oid } } }
+        }),
         stderr: ""
       };
     }
@@ -798,22 +872,25 @@ function start(script: Script = {}): Harness {
     },
     tempFile: {
       write: (contents) => {
-        script.trace?.(["contents-body", JSON.parse(contents)]);
-        const parsed: unknown = JSON.parse(contents);
-        const branch =
-          (
-            typeof parsed === "object" &&
-            parsed !== null &&
-            "branch" in parsed &&
-            typeof parsed.branch === "string"
-          ) ?
-            parsed.branch
-          : "";
-        lastBodyBranch = branch || "default";
+        const parsed = JSON.parse(contents) as {
+          variables?: {
+            input?: {
+              branch?: { branchName?: unknown };
+              expectedHeadOid?: unknown;
+            };
+          };
+        };
+        const expected = parsed.variables?.input?.expectedHeadOid;
+        lastExpectedHead = typeof expected === "string" ? expected : "";
+        script.trace?.(["commit-body", parsed]);
+        const branch = parsed.variables?.input?.branch?.branchName;
+        if (typeof branch !== "string" || !branch)
+          throw new Error(`unmodelled request body: ${contents}`);
+        lastBodyBranch = branch === defaultBranchName ? "default" : branch;
         return TEMP_BODY_PATH;
       },
       remove: () => {
-        script.trace?.(["contents-cleanup"]);
+        script.trace?.(["commit-body-cleanup"]);
       }
     },
 
@@ -905,10 +982,12 @@ function start(script: Script = {}): Harness {
       _repo,
       _executor,
       beforeDelete,
-      branch
+      target
     ) => {
       journal.push("deleteLegacyDeployWorkflow");
-      journal.push(`legacyDeployDeleteBranch:${branch || "default"}`);
+      journal.push(
+        `legacyDeployDeleteBranch:${target.setupBranch ? target.branch : "default"}`
+      );
       if (script.legacyDeleteResult === "cancelled") {
         operation.stopRequested = true;
         if (beforeDelete && !(await beforeDelete())) return "cancelled";
@@ -1075,9 +1154,8 @@ describe("matched headless and panel-bound setup service parity", () => {
         {
           gh: [
             {
-              match:
-                /^api --method PUT \/repos\/octo\/app\/contents\/\S+ --input @default$/,
-              result: { code: 1, stderr: "protected branch" }
+              match: /^api graphql --input @default$/,
+              result: PROTECTED_BRANCH_REFUSAL
             }
           ],
           headSha: "sha-base",
@@ -1620,16 +1698,17 @@ describe("matched headless and panel-bound setup service parity", () => {
             {
               gh: [
                 {
-                  match:
-                    /^api --method PUT \/repos\/octo\/app\/contents\/\S+ --input @default$/,
-                  result: { code: 1, stderr: "protected branch" }
+                  match: /^api graphql --input @default$/,
+                  result: PROTECTED_BRANCH_REFUSAL
                 },
                 {
                   match: /^api \/repos\/octo\/app\/pulls\?/,
                   result: { code: 1, stderr: "HTTP 500" }
                 },
                 {
-                  match: /^api \/repos\/octo\/app\/git\/ref\/heads\//,
+                  // The setup branch read that reconciles the pull request,
+                  // not the head snapshot a workflow commit starts from.
+                  match: /^api \/repos\/octo\/app\/git\/ref\/heads\/\S+$/,
                   result: {
                     code: 1,
                     stderr: "HTTP 500: branch state unavailable"
@@ -1891,9 +1970,8 @@ describe("publication baseline parity", () => {
           {
             gh: [
               {
-                match:
-                  /^api --method PUT \/repos\/octo\/app\/contents\/\S+ --input @default$/,
-                result: { code: 1, stderr: "protected branch" }
+                match: /^api graphql --input @default$/,
+                result: PROTECTED_BRANCH_REFUSAL
               }
             ],
             headSha: "sha-base",
@@ -2421,12 +2499,12 @@ describe("environment configuration service: the seven-step workflow", () => {
         gh: [
           {
             match:
-              /^api \/repos\/octo\/app\/contents\/\.github\/workflows\/radius-verify-credentials\.yml --jq \.sha$/,
+              /^api \/repos\/octo\/app\/contents\/\.github\/workflows\/radius-verify-credentials\.yml\?ref=[0-9a-f]{40} --jq \.sha$/,
             result: { code: 0, stdout: gitBlobShaOf(MARKED_VERIFY_WORKFLOW) }
           },
           {
             match:
-              /^api \/repos\/octo\/app\/contents\/\.github\/workflows\/run-rad-commands\.yml --jq \.sha$/,
+              /^api \/repos\/octo\/app\/contents\/\.github\/workflows\/run-rad-commands\.yml\?ref=[0-9a-f]{40} --jq \.sha$/,
             result: { code: 0, stdout: gitBlobShaOf(DEPLOY_WORKFLOW_BODY) }
           }
         ]
@@ -2513,7 +2591,9 @@ describe("environment configuration service: the seven-step workflow", () => {
       ).toEqual(savedMutations);
       expect(
         harness.ghCalls.filter((call) =>
-          /^api --method (PUT|POST|DELETE) .*\/contents\//.test(call)
+          /^api (?:--method (?:PUT|POST|DELETE) .*\/contents\/|graphql )/.test(
+            call
+          )
         )
       ).toEqual([]);
       if (pending) {
@@ -3428,8 +3508,8 @@ describe("environment configuration service: the seven-step workflow", () => {
         path: ".github/workflows/radius-verify-credentials.yml",
         branch: "main",
         mode: "default_branch",
-        commitSha: "commit-sha",
-        blobSha: "blob-sha",
+        commitSha: WORKFLOW_COMMIT_SHA,
+        blobSha: gitBlobShaOf(MARKED_VERIFY_WORKFLOW),
         contentSha256: VERIFY_CONTENT_DIGEST,
         previousBlobSha: null,
         previousBlobKnown: true
@@ -3438,8 +3518,8 @@ describe("environment configuration service: the seven-step workflow", () => {
         path: ".github/workflows/run-rad-commands.yml",
         branch: "main",
         mode: "default_branch",
-        commitSha: "commit-sha",
-        blobSha: "blob-sha",
+        commitSha: "e".repeat(40),
+        blobSha: gitBlobShaOf(DEPLOY_WORKFLOW_BODY),
         contentSha256: WORKFLOW_CONTENT_DIGEST,
         previousBlobSha: null,
         previousBlobKnown: true
@@ -3448,8 +3528,8 @@ describe("environment configuration service: the seven-step workflow", () => {
         path: ".github/workflows/radius-delete.yml",
         branch: "main",
         mode: "default_branch",
-        commitSha: "commit-sha",
-        blobSha: "blob-sha",
+        commitSha: "f".repeat(40),
+        blobSha: gitBlobShaOf(DEPLOY_WORKFLOW_BODY),
         contentSha256: WORKFLOW_CONTENT_DIGEST,
         previousBlobSha: null,
         previousBlobKnown: true
@@ -3468,7 +3548,7 @@ describe("environment configuration service: the seven-step workflow", () => {
       files: workflowFiles,
       gh: Object.entries(workflowFiles).map(([path, content]) => ({
         match: new RegExp(
-          `^api /repos/octo/app/contents/${path.replaceAll(".", "\\.")}(?:\\?ref=main)? --jq \\.sha$`
+          `^api /repos/octo/app/contents/${path.replaceAll(".", "\\.")}\\?ref=${BRANCH_HEAD_SHA} --jq \\.sha$`
         ),
         result: { code: 0, stdout: gitBlobShaOf(content) }
       }))
@@ -3478,9 +3558,7 @@ describe("environment configuration service: the seven-step workflow", () => {
 
     expect(response.status).toBe(200);
     expect(
-      harness.ghCalls.filter((call) =>
-        call.startsWith("api --method PUT /repos/octo/app/contents/")
-      )
+      harness.ghCalls.filter((call) => call.startsWith("api graphql "))
     ).toEqual([]);
     expect(harness.committedFiles).toEqual([]);
     expect(harness.operation.setupArtifacts.commit.workflowFiles).toEqual([]);
@@ -3820,12 +3898,11 @@ describe("environment configuration service: the seven-step workflow", () => {
       },
       gh: [
         {
-          match: /^api --method PUT \/repos\/octo\/app\/contents\//,
-          result: {
-            code: 1,
-            stderr:
-              "HTTP 403: refusing to allow an OAuth App to create or update workflow `x.yml` without `workflow` scope"
-          }
+          match: /^api graphql --input @default$/,
+          result: graphqlRefusal(
+            "FORBIDDEN",
+            "refusing to allow an OAuth App to create or update workflow `x.yml` without `workflow` scope"
+          )
         }
       ]
     });
@@ -3844,12 +3921,12 @@ describe("environment configuration service: the seven-step workflow", () => {
 
   it("fails with workflow permission guidance when a GitHub App cannot write workflows", async () => {
     const diagnostic =
-      "HTTP 403: refusing to allow a GitHub App to create or update workflow `.github/workflows/radius-verify-credentials.yml` without `workflows` permission";
+      "refusing to allow a GitHub App to create or update workflow `.github/workflows/radius-verify-credentials.yml` without `workflows` permission";
     const harness = start({
       gh: [
         {
-          match: /^api --method PUT \/repos\/octo\/app\/contents\//,
-          result: { code: 1, stderr: diagnostic }
+          match: /^api graphql --input @default$/,
+          result: graphqlRefusal("FORBIDDEN", diagnostic)
         }
       ]
     });
@@ -3870,9 +3947,7 @@ describe("environment configuration service: the seven-step workflow", () => {
     expect(harness.committedFiles).toEqual([]);
     expect(harness.operation.verification).toBeUndefined();
     expect(
-      harness.ghCalls.filter((call) =>
-        call.startsWith("api --method PUT /repos/octo/app/contents/")
-      )
+      harness.ghCalls.filter((call) => call.startsWith("api graphql "))
     ).toHaveLength(1);
     expect(
       harness.ghCalls.filter((call) => call.startsWith("workflow run "))
@@ -3883,8 +3958,8 @@ describe("environment configuration service: the seven-step workflow", () => {
     const harness = start({
       gh: [
         {
-          match: /^api --method PUT \/repos\/octo\/app\/contents\//,
-          result: { code: 1, stderr: "HTTP 404: Not Found" }
+          match: /^api graphql --input @default$/,
+          result: graphqlRefusal("NOT_FOUND", "Branch not found")
         }
       ]
     });
@@ -3903,7 +3978,7 @@ describe("environment configuration service: the seven-step workflow", () => {
     const harness = start({
       gh: [
         {
-          match: /^api --method PUT \/repos\/octo\/app\/contents\//,
+          match: /^api graphql --input @default$/,
           result: { code: 1, stderr: "HTTP 500: server error" }
         }
       ]
@@ -3913,11 +3988,9 @@ describe("environment configuration service: the seven-step workflow", () => {
 
     // A 500 can be reported after GitHub already accepted the write, so the
     // write is reconciled against the repository rather than replayed, and the
-    // single PUT is never repeated behind the customer's back.
+    // single commit request is never repeated behind the customer's back.
     expect(
-      harness.ghCalls.filter((call) =>
-        call.startsWith("api --method PUT /repos/octo/app/contents/")
-      )
+      harness.ghCalls.filter((call) => call.startsWith("api graphql "))
     ).toHaveLength(1);
     expect(response.status).not.toBe(400);
     const recovery = (
@@ -4002,9 +4075,8 @@ describe("environment configuration service: the protected-branch path", () => {
   const protectedScript: Script = {
     gh: [
       {
-        match:
-          /^api --method PUT \/repos\/octo\/app\/contents\/\S+ --input @default$/,
-        result: { code: 1, stderr: "protected branch" }
+        match: /^api graphql --input @default$/,
+        result: PROTECTED_BRANCH_REFUSAL
       }
     ],
     headSha: "sha-base",
@@ -4963,9 +5035,8 @@ describe("environment configuration service: the cancellation gates", () => {
       createBranch: { ok: true, stderr: "" },
       gh: [
         {
-          match:
-            /^api --method PUT \/repos\/octo\/app\/contents\/\S+ --input @default$/,
-          result: { code: 1, stderr: "protected branch" }
+          match: /^api graphql --input @default$/,
+          result: PROTECTED_BRANCH_REFUSAL
         },
         {
           match: /^api \/repos\/octo\/app\/pulls\?/,
@@ -5172,9 +5243,8 @@ describe("environment configuration service: the cancellation gates", () => {
     const harness = start({
       gh: [
         {
-          match:
-            /^api --method PUT \/repos\/octo\/app\/contents\/\S+ --input @default$/,
-          result: { code: 1, stderr: "protected branch" }
+          match: /^api graphql --input @default$/,
+          result: PROTECTED_BRANCH_REFUSAL
         }
       ],
       headSha: "sha-base",

@@ -212,8 +212,8 @@ export function createSetupEnvironmentPorts(input: {
       d.generateDeleteWorkflow(environment),
     recordCommittedWorkflowFile: (entry) =>
       d.recordCommittedWorkflowFile(operation, entry),
-    deleteLegacyDeployWorkflow: (repo, beforeDelete, branch) =>
-      d.deleteLegacyDeployWorkflow(repo, executor, beforeDelete, branch),
+    deleteLegacyDeployWorkflow: (repo, beforeDelete, target) =>
+      d.deleteLegacyDeployWorkflow(repo, executor, beforeDelete, target),
     encode: encodeWorkflowContent,
     createPullRequest: (repo, head, base, environment) =>
       d.createPullRequestApi(

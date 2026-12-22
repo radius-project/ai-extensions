@@ -6,6 +6,10 @@ import {
   type WorkflowRollbackCommandResult
 } from "./workflow-rollback-ports.js";
 import type { SelectedGhExecutor } from "../../gh.js";
+import {
+  createSignedCommitGitHub,
+  gitBlobSha
+} from "../../../../core/test/support/signed-commit-github.js";
 
 // The wire half of a post-commit rollback: what Radius asks `gh` for, and how
 // it reads the answers. `gh` is a scripted fake keyed on the exact argv, so an
@@ -61,6 +65,33 @@ describe("decodeContentDigest", () => {
 });
 
 describe("selected-account rollback command", () => {
+  it("keeps a timeout so a lost revert is never read as refused", async () => {
+    const executor: SelectedGhExecutor = {
+      login: "octocat",
+      credentialSource: "keyring",
+      requiresKeyringSwitch: false,
+      scopes: ["repo", "workflow"],
+      run: async () => ({ code: 1, stdout: "", stderr: "", timedOut: true }),
+      runOrThrow: () => {
+        throw new Error("unused");
+      },
+      verifyIdentity: () => Promise.resolve(),
+      packageCredentials: () => ({
+        token: "fixture-token",
+        username: "octocat",
+        source: "keyring"
+      }),
+      redact: (value) => value,
+      errorMessage: (error) => String(error)
+    };
+
+    await expect(
+      createSelectedWorkflowRollbackCommand(executor)({
+        args: ["api", "graphql"]
+      })
+    ).resolves.toMatchObject({ ok: false, timedOut: true });
+  });
+
   it("runs through the pinned executor and preserves GitHub HTTP status", async () => {
     const calls: Array<{ args: string[]; stdin?: string }> = [];
     const executor: SelectedGhExecutor = {
@@ -392,64 +423,205 @@ describe("reading a saved blob", () => {
 });
 
 describe("writing the revert", () => {
-  const DELETE_FILE = `api --method DELETE /repos/${REPO}/contents/${WORKFLOW_PATH} --input -`;
-  const PUT_FILE = `api --method PUT /repos/${REPO}/contents/${WORKFLOW_PATH} --input -`;
   const DELETE_BRANCH = `api --method DELETE /repos/${REPO}/git/refs/heads/radius%2Fsetup`;
-
-  function deleteVerify(ports: ReturnType<typeof harness>["ports"]) {
-    return ports.deleteFile({
-      repo: REPO,
-      path: WORKFLOW_PATH,
-      branch: "main",
-      blobSha: "blob-1",
-      message: "Roll back"
-    });
-  }
 
   function deleteSetupBranch(ports: ReturnType<typeof harness>["ports"]) {
     return ports.deleteBranch({ repo: REPO, branch: "radius/setup" });
   }
 
-  it("deletes a file through the contents API with its blob id and branch", async () => {
-    const { ports, calls } = harness({ [DELETE_FILE]: {} });
+  function signedRepository(content: string | null = OLD) {
+    const github = createSignedCommitGitHub({
+      repo: REPO,
+      branches: { main: content ? { [WORKFLOW_PATH]: content } : {} }
+    });
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    const ports = createWorkflowRollbackPorts(async (input) => {
+      calls.push(input);
+      const result =
+        input.args[1] === "graphql" ?
+          await github.ports.write(input.stdin ?? "")
+        : await github.ports.read(input.args);
+      const ok = result.code === 0;
+      return {
+        ok,
+        status: ok ? 200 : null,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        ...(result.timedOut ? { timedOut: true } : {})
+      };
+    });
+    return { github, ports, calls };
+  }
+  const OLD = Buffer.from("name: radius\n").toString("base64");
+  const PREVIOUS = Buffer.from("name: theirs\n").toString("base64");
 
-    await expect(deleteVerify(ports)).resolves.toEqual({ ok: true });
-    expect(JSON.parse(calls[0]?.stdin ?? "{}")).toEqual({
-      message: "Roll back",
-      sha: "blob-1",
-      branch: "main"
+  it("deletes the exact verified file with a GitHub-signed commit", async () => {
+    const { github, ports, calls } = signedRepository();
+
+    await expect(
+      ports.deleteFile({
+        repo: REPO,
+        path: WORKFLOW_PATH,
+        branch: "main",
+        blobSha: gitBlobSha(OLD),
+        message: "Roll back"
+      })
+    ).resolves.toEqual({ ok: true });
+    expect(github.file("main", WORKFLOW_PATH)).toBeUndefined();
+    expect(calls.at(-1)?.args).toEqual(["api", "graphql", "--input", "-"]);
+    expect(github.writes[0]).toMatchObject({
+      variables: {
+        input: {
+          message: { headline: "Roll back" },
+          fileChanges: { deletions: [{ path: WORKFLOW_PATH }] }
+        }
+      }
     });
   });
 
-  it("restores a file by putting the previous content back", async () => {
-    const { ports, calls } = harness({ [PUT_FILE]: {} });
+  it("restores the previous content over the exact verified file", async () => {
+    const { github, ports } = signedRepository();
 
-    await ports.restoreFile({
+    await expect(
+      ports.restoreFile({
+        repo: REPO,
+        path: WORKFLOW_PATH,
+        branch: "main",
+        blobSha: gitBlobSha(OLD),
+        contentBase64: PREVIOUS,
+        message: "Restore"
+      })
+    ).resolves.toEqual({ ok: true });
+    expect(github.file("main", WORKFLOW_PATH)).toBe(PREVIOUS);
+  });
+
+  it.each([
+    ["was replaced", "name: other\n"],
+    ["is gone", null]
+  ])(
+    "leaves a file in place when it %s since verification",
+    async (_case, content) => {
+      const { github, ports } = signedRepository(
+        content === null ? null : Buffer.from(content).toString("base64")
+      );
+
+      const result = await ports.restoreFile({
+        repo: REPO,
+        path: WORKFLOW_PATH,
+        branch: "main",
+        blobSha: gitBlobSha(OLD),
+        contentBase64: PREVIOUS,
+        message: "Restore"
+      });
+
+      expect(result).toEqual({
+        ok: false,
+        detail: `"${WORKFLOW_PATH}" on "main" changed after Radius checked it, so Radius left it in place.`
+      });
+      expect(github.writes).toHaveLength(0);
+    }
+  );
+
+  it("does not resend on a branch that moved after the read", async () => {
+    const { github, ports } = signedRepository();
+    github.beforeWrite = () => {
+      github.push("main", { "other.txt": PREVIOUS });
+    };
+
+    const result = await ports.deleteFile({
       repo: REPO,
       path: WORKFLOW_PATH,
       branch: "main",
-      blobSha: "blob-1",
-      contentBase64: "cHJldmlvdXM=",
-      message: "Restore"
+      blobSha: gitBlobSha(OLD),
+      message: "Roll back"
     });
 
-    expect(JSON.parse(calls[0]?.stdin ?? "{}")).toEqual({
-      message: "Restore",
-      content: "cHJldmlvdXM=",
-      sha: "blob-1",
-      branch: "main"
-    });
+    expect(result).toMatchObject({ ok: false });
+    expect(github.writes).toHaveLength(1);
+    expect(github.file("main", WORKFLOW_PATH)).toBe(OLD);
   });
 
-  it("surfaces a refused write instead of reporting success", async () => {
-    const { ports } = harness({
-      [DELETE_FILE]: { ok: false, status: 409, stderr: "conflict" }
+  it("checks the stop guard right before sending, after its reads", async () => {
+    const { github, ports, calls } = signedRepository();
+    const stop = new Error("stopped");
+
+    await expect(
+      ports.deleteFile({
+        repo: REPO,
+        path: WORKFLOW_PATH,
+        branch: "main",
+        blobSha: gitBlobSha(OLD),
+        message: "Roll back",
+        beforeWrite: () => {
+          throw stop;
+        }
+      })
+    ).rejects.toBe(stop);
+    expect(calls).toHaveLength(2);
+    expect(github.writes).toHaveLength(0);
+  });
+
+  it("surfaces an unreadable file instead of writing", async () => {
+    const { github, ports } = signedRepository();
+    github.failRead(/contents/, {
+      code: 1,
+      stdout: "",
+      stderr: "gh: Forbidden (HTTP 403)"
     });
 
-    await expect(deleteVerify(ports)).resolves.toEqual({
+    await expect(
+      ports.deleteFile({
+        repo: REPO,
+        path: WORKFLOW_PATH,
+        branch: "main",
+        blobSha: gitBlobSha(OLD),
+        message: "Roll back"
+      })
+    ).resolves.toMatchObject({
       ok: false,
-      detail: "conflict"
+      detail: expect.stringContaining("HTTP 403")
     });
+    expect(github.writes).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      "a refused change",
+      {
+        code: 1,
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "BRANCH_PROTECTION_RULE_VIOLATION",
+              path: ["createCommitOnBranch"],
+              message: "protected branch 'main' check failed"
+            }
+          ]
+        }),
+        stderr: "gh: protected branch 'main' check failed"
+      },
+      "protected branch 'main' check failed"
+    ],
+    [
+      "a lost answer",
+      { code: 1, stdout: "", stderr: "", timedOut: true },
+      "GitHub did not confirm the change, so Radius will check it again before retrying"
+    ]
+  ])("reports %s instead of success", async (_case, answer, detail) => {
+    const { github, ports } = signedRepository();
+    github.beforeWrite = () => answer;
+
+    const result = await ports.deleteFile({
+      repo: REPO,
+      path: WORKFLOW_PATH,
+      branch: "main",
+      blobSha: gitBlobSha(OLD),
+      message: "Roll back"
+    });
+
+    expect(result).toMatchObject({ ok: false });
+    expect(result.ok === false && result.detail).toContain(detail);
   });
 
   it("closes a pull request by state alone", async () => {

@@ -69,14 +69,14 @@ exports[`publication baseline parity > preserves the direct command, journal, na
     "commit": {
       "baseBranch": null,
       "branch": "main",
-      "headSha": "commit-sha",
+      "headSha": "ffffffffffffffffffffffffffffffffffffffff",
       "mode": "default_branch",
       "pullRequestUrl": null,
       "workflowFiles": [
         {
-          "blobSha": "blob-sha",
+          "blobSha": "2d3def70501d2492c166a6a26104f67a1088b319",
           "branch": "main",
-          "commitSha": "commit-sha",
+          "commitSha": "dddddddddddddddddddddddddddddddddddddddd",
           "contentSha256": "83926b96c39bf3be51230deb6e905754ed1b83081b44d06af77a93dae23140c5",
           "mode": "default_branch",
           "path": ".github/workflows/radius-verify-credentials.yml",
@@ -85,9 +85,9 @@ exports[`publication baseline parity > preserves the direct command, journal, na
           "state": "committed",
         },
         {
-          "blobSha": "blob-sha",
+          "blobSha": "949679b031dc6260628472794731b8ce2100de52",
           "branch": "main",
-          "commitSha": "commit-sha",
+          "commitSha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "contentSha256": "51c3aca9294f95c2c9874f56ff36c523c07a628bd7f088f6f6e4c1c5c9587ab7",
           "mode": "default_branch",
           "path": ".github/workflows/run-rad-commands.yml",
@@ -96,9 +96,9 @@ exports[`publication baseline parity > preserves the direct command, journal, na
           "state": "committed",
         },
         {
-          "blobSha": "blob-sha",
+          "blobSha": "949679b031dc6260628472794731b8ce2100de52",
           "branch": "main",
-          "commitSha": "commit-sha",
+          "commitSha": "ffffffffffffffffffffffffffffffffffffffff",
           "contentSha256": "51c3aca9294f95c2c9874f56ff36c523c07a628bd7f088f6f6e4c1c5c9587ab7",
           "mode": "default_branch",
           "path": ".github/workflows/radius-delete.yml",
@@ -1089,20 +1089,15 @@ exports[`publication baseline parity > preserves the direct command, journal, na
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --jq .sha",
+      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "content": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
-        "message": "Add Radius verify-credentials workflow for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
-      },
     ],
     [
       "journal",
@@ -1134,8 +1129,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "main",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
+                  "path": ".github/workflows/radius-verify-credentials.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
+              "headline": "Add Radius verify-credentials workflow for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --input @default",
+      "api graphql --input @default",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -1165,9 +1190,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "step",
@@ -1200,20 +1222,15 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml --jq .sha",
+      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml?ref=dddddddddddddddddddddddddddddddddddddddd --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "content": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
-        "message": "Add Radius deploy workflow (run-rad-commands.yml) for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-commands.yml:51c3aca9294f95c2",
-      },
     ],
     [
       "journal",
@@ -1245,8 +1262,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "main",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "dddddddddddddddddddddddddddddddddddddddd",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
+                  "path": ".github/workflows/run-rad-commands.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-commands.yml:51c3aca9294f95c2",
+              "headline": "Add Radius deploy workflow (run-rad-commands.yml) for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/run-rad-commands.yml --input @default",
+      "api graphql --input @default",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -1276,9 +1323,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "journal",
@@ -1336,20 +1380,15 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-delete.yml --jq .sha",
+      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-delete.yml?ref=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "content": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
-        "message": "Add Radius delete workflow (radius-delete.yml) for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-delete.yml:51c3aca9294f95c2",
-      },
     ],
     [
       "journal",
@@ -1381,8 +1420,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-del
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "main",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
+                  "path": ".github/workflows/radius-delete.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-delete.yml:51c3aca9294f95c2",
+              "headline": "Add Radius delete workflow (radius-delete.yml) for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-delete.yml --input @default",
+      "api graphql --input @default",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -1412,9 +1481,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-del
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "journal",
@@ -1694,14 +1760,14 @@ exports[`publication baseline parity > preserves the merge-required command, jou
     "commit": {
       "baseBranch": null,
       "branch": "radius/setup-dev-workflows-op-http",
-      "headSha": "commit-sha",
+      "headSha": "ffffffffffffffffffffffffffffffffffffffff",
       "mode": "pull_request",
       "pullRequestUrl": null,
       "workflowFiles": [
         {
-          "blobSha": "blob-sha",
+          "blobSha": "2d3def70501d2492c166a6a26104f67a1088b319",
           "branch": "radius/setup-dev-workflows-op-http",
-          "commitSha": "commit-sha",
+          "commitSha": "dddddddddddddddddddddddddddddddddddddddd",
           "contentSha256": "83926b96c39bf3be51230deb6e905754ed1b83081b44d06af77a93dae23140c5",
           "mode": "pull_request",
           "path": ".github/workflows/radius-verify-credentials.yml",
@@ -1710,9 +1776,9 @@ exports[`publication baseline parity > preserves the merge-required command, jou
           "state": "committed",
         },
         {
-          "blobSha": "blob-sha",
+          "blobSha": "949679b031dc6260628472794731b8ce2100de52",
           "branch": "radius/setup-dev-workflows-op-http",
-          "commitSha": "commit-sha",
+          "commitSha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "contentSha256": "51c3aca9294f95c2c9874f56ff36c523c07a628bd7f088f6f6e4c1c5c9587ab7",
           "mode": "pull_request",
           "path": ".github/workflows/run-rad-commands.yml",
@@ -1721,9 +1787,9 @@ exports[`publication baseline parity > preserves the merge-required command, jou
           "state": "committed",
         },
         {
-          "blobSha": "blob-sha",
+          "blobSha": "949679b031dc6260628472794731b8ce2100de52",
           "branch": "radius/setup-dev-workflows-op-http",
-          "commitSha": "commit-sha",
+          "commitSha": "ffffffffffffffffffffffffffffffffffffffff",
           "contentSha256": "51c3aca9294f95c2c9874f56ff36c523c07a628bd7f088f6f6e4c1c5c9587ab7",
           "mode": "pull_request",
           "path": ".github/workflows/radius-delete.yml",
@@ -2714,20 +2780,15 @@ exports[`publication baseline parity > preserves the merge-required command, jou
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --jq .sha",
+      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "content": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
-        "message": "Add Radius verify-credentials workflow for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
-      },
     ],
     [
       "journal",
@@ -2759,8 +2820,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "main",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
+                  "path": ".github/workflows/radius-verify-credentials.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
+              "headline": "Add Radius verify-credentials workflow for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --input @default",
+      "api graphql --input @default",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -2770,11 +2861,11 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       "durable",
       [
         {
-          "evidence": "protected branch",
+          "evidence": "protected branch 'main' check failed: Changes must be made through a pull request.",
           "finalDiagnostic": "Provider command exit code: 1.
-protected branch",
+protected branch 'main' check failed: Changes must be made through a pull request.",
           "initialDiagnostic": "Provider command exit code: 1.
-protected branch",
+protected branch 'main' check failed: Changes must be made through a pull request.",
           "intent": {
             "branch": "<default>",
             "contentSha256": "83926b96c39bf3be51230deb6e905754ed1b83081b44d06af77a93dae23140c5",
@@ -2794,9 +2885,6 @@ protected branch",
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "branch-head",
@@ -2856,17 +2944,11 @@ protected branch",
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=radius%2Fsetup-dev-workflows-op-http --jq .sha",
+      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
-      "contents-body",
-      {
-        "branch": "radius/setup-dev-workflows-op-http",
-        "content": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
-        "message": "Add Radius verify-credentials workflow for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
-      },
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --jq .sha",
     ],
     [
       "journal",
@@ -2898,8 +2980,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "radius/setup-dev-workflows-op-http",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
+                  "path": ".github/workflows/radius-verify-credentials.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
+              "headline": "Add Radius verify-credentials workflow for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --input @radius/setup-dev-workflows-op-http",
+      "api graphql --input @radius/setup-dev-workflows-op-http",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -2929,9 +3041,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "step",
@@ -2964,21 +3073,15 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml?ref=radius%2Fsetup-dev-workflows-op-http --jq .sha",
+      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml?ref=dddddddddddddddddddddddddddddddddddddddd --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "branch": "radius/setup-dev-workflows-op-http",
-        "content": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
-        "message": "Add Radius deploy workflow (run-rad-commands.yml) for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-commands.yml:51c3aca9294f95c2",
-      },
     ],
     [
       "journal",
@@ -3010,8 +3113,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "radius/setup-dev-workflows-op-http",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "dddddddddddddddddddddddddddddddddddddddd",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
+                  "path": ".github/workflows/run-rad-commands.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-commands.yml:51c3aca9294f95c2",
+              "headline": "Add Radius deploy workflow (run-rad-commands.yml) for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/run-rad-commands.yml --input @radius/setup-dev-workflows-op-http",
+      "api graphql --input @radius/setup-dev-workflows-op-http",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -3041,9 +3174,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "journal",
@@ -3101,21 +3231,15 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-delete.yml?ref=radius%2Fsetup-dev-workflows-op-http --jq .sha",
+      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-delete.yml?ref=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "branch": "radius/setup-dev-workflows-op-http",
-        "content": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
-        "message": "Add Radius delete workflow (radius-delete.yml) for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-delete.yml:51c3aca9294f95c2",
-      },
     ],
     [
       "journal",
@@ -3147,8 +3271,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-del
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "radius/setup-dev-workflows-op-http",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
+                  "path": ".github/workflows/radius-delete.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-delete.yml:51c3aca9294f95c2",
+              "headline": "Add Radius delete workflow (radius-delete.yml) for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-delete.yml --input @radius/setup-dev-workflows-op-http",
+      "api graphql --input @radius/setup-dev-workflows-op-http",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -3178,9 +3332,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-del
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "journal",
@@ -3450,14 +3601,14 @@ exports[`publication baseline parity > preserves the protected command, journal,
     "commit": {
       "baseBranch": null,
       "branch": "radius/setup-dev-workflows-op-http",
-      "headSha": "commit-sha",
+      "headSha": "ffffffffffffffffffffffffffffffffffffffff",
       "mode": "pull_request",
       "pullRequestUrl": null,
       "workflowFiles": [
         {
-          "blobSha": "blob-sha",
+          "blobSha": "2d3def70501d2492c166a6a26104f67a1088b319",
           "branch": "radius/setup-dev-workflows-op-http",
-          "commitSha": "commit-sha",
+          "commitSha": "dddddddddddddddddddddddddddddddddddddddd",
           "contentSha256": "83926b96c39bf3be51230deb6e905754ed1b83081b44d06af77a93dae23140c5",
           "mode": "pull_request",
           "path": ".github/workflows/radius-verify-credentials.yml",
@@ -3466,9 +3617,9 @@ exports[`publication baseline parity > preserves the protected command, journal,
           "state": "committed",
         },
         {
-          "blobSha": "blob-sha",
+          "blobSha": "949679b031dc6260628472794731b8ce2100de52",
           "branch": "radius/setup-dev-workflows-op-http",
-          "commitSha": "commit-sha",
+          "commitSha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
           "contentSha256": "51c3aca9294f95c2c9874f56ff36c523c07a628bd7f088f6f6e4c1c5c9587ab7",
           "mode": "pull_request",
           "path": ".github/workflows/run-rad-commands.yml",
@@ -3477,9 +3628,9 @@ exports[`publication baseline parity > preserves the protected command, journal,
           "state": "committed",
         },
         {
-          "blobSha": "blob-sha",
+          "blobSha": "949679b031dc6260628472794731b8ce2100de52",
           "branch": "radius/setup-dev-workflows-op-http",
-          "commitSha": "commit-sha",
+          "commitSha": "ffffffffffffffffffffffffffffffffffffffff",
           "contentSha256": "51c3aca9294f95c2c9874f56ff36c523c07a628bd7f088f6f6e4c1c5c9587ab7",
           "mode": "pull_request",
           "path": ".github/workflows/radius-delete.yml",
@@ -4470,20 +4621,15 @@ exports[`publication baseline parity > preserves the protected command, journal,
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --jq .sha",
+      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "content": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
-        "message": "Add Radius verify-credentials workflow for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
-      },
     ],
     [
       "journal",
@@ -4515,8 +4661,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "main",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
+                  "path": ".github/workflows/radius-verify-credentials.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
+              "headline": "Add Radius verify-credentials workflow for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --input @default",
+      "api graphql --input @default",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -4526,11 +4702,11 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       "durable",
       [
         {
-          "evidence": "protected branch",
+          "evidence": "protected branch 'main' check failed: Changes must be made through a pull request.",
           "finalDiagnostic": "Provider command exit code: 1.
-protected branch",
+protected branch 'main' check failed: Changes must be made through a pull request.",
           "initialDiagnostic": "Provider command exit code: 1.
-protected branch",
+protected branch 'main' check failed: Changes must be made through a pull request.",
           "intent": {
             "branch": "<default>",
             "contentSha256": "83926b96c39bf3be51230deb6e905754ed1b83081b44d06af77a93dae23140c5",
@@ -4550,9 +4726,6 @@ protected branch",
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "branch-head",
@@ -4612,17 +4785,11 @@ protected branch",
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=radius%2Fsetup-dev-workflows-op-http --jq .sha",
+      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
-      "contents-body",
-      {
-        "branch": "radius/setup-dev-workflows-op-http",
-        "content": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
-        "message": "Add Radius verify-credentials workflow for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
-      },
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --jq .sha",
     ],
     [
       "journal",
@@ -4654,8 +4821,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
       null,
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "radius/setup-dev-workflows-op-http",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246CiAgd29ya2Zsb3dfZGlzcGF0Y2g6CiAgICBpbnB1dHM6CiAgICAgIGVudmlyb25tZW50OgogICAgICAgIHJlcXVpcmVkOiB0cnVlCiAgICAgIHJhZGl1c19vcGVyYXRpb246CiAgICAgICAgcmVxdWlyZWQ6IGZhbHNlCnJ1bi1uYW1lOiBSYWRpdXMgdmVyaWZ5ICR7eyBpbnB1dHMuZW52aXJvbm1lbnQgfX0gWyR7eyBpbnB1dHMucmFkaXVzX29wZXJhdGlvbiB9fV0Kam9iczo=",
+                  "path": ".github/workflows/radius-verify-credentials.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-verify-credentials.yml:83926b96c39bf3be",
+              "headline": "Add Radius verify-credentials workflow for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-verify-credentials.yml --input @radius/setup-dev-workflows-op-http",
+      "api graphql --input @radius/setup-dev-workflows-op-http",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -4685,9 +4882,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
         },
       ],
       null,
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "step",
@@ -4730,21 +4924,15 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-ver
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml?ref=radius%2Fsetup-dev-workflows-op-http --jq .sha",
+      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml?ref=dddddddddddddddddddddddddddddddddddddddd --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "branch": "radius/setup-dev-workflows-op-http",
-        "content": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
-        "message": "Add Radius deploy workflow (run-rad-commands.yml) for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-commands.yml:51c3aca9294f95c2",
-      },
     ],
     [
       "journal",
@@ -4786,8 +4974,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
       },
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "radius/setup-dev-workflows-op-http",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "dddddddddddddddddddddddddddddddddddddddd",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
+                  "path": ".github/workflows/run-rad-commands.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-commands.yml:51c3aca9294f95c2",
+              "headline": "Add Radius deploy workflow (run-rad-commands.yml) for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/run-rad-commands.yml --input @radius/setup-dev-workflows-op-http",
+      "api graphql --input @radius/setup-dev-workflows-op-http",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -4827,9 +5045,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
         "runUrl": null,
         "workflow": "radius-verify-credentials.yml",
       },
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "journal",
@@ -4907,21 +5122,15 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/run-rad-co
     ],
     [
       "gh",
-      "api /repos/octo/app/contents/.github/workflows/radius-delete.yml?ref=radius%2Fsetup-dev-workflows-op-http --jq .sha",
+      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
+    ],
+    [
+      "gh",
+      "api /repos/octo/app/contents/.github/workflows/radius-delete.yml?ref=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee --jq .sha",
     ],
     [
       "journal",
       "stopBoundary:before-workflow-provider-mutation",
-    ],
-    [
-      "contents-body",
-      {
-        "branch": "radius/setup-dev-workflows-op-http",
-        "content": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
-        "message": "Add Radius delete workflow (radius-delete.yml) for environment dev
-
-Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-delete.yml:51c3aca9294f95c2",
-      },
     ],
     [
       "journal",
@@ -4963,8 +5172,38 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-del
       },
     ],
     [
+      "commit-body",
+      {
+        "query": "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
+        "variables": {
+          "input": {
+            "branch": {
+              "branchName": "radius/setup-dev-workflows-op-http",
+              "repositoryNameWithOwner": "octo/app",
+            },
+            "expectedHeadOid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "fileChanges": {
+              "additions": [
+                {
+                  "contents": "b246IHdvcmtmbG93X2Rpc3BhdGNoCmpvYnM6Cg==",
+                  "path": ".github/workflows/radius-delete.yml",
+                },
+              ],
+            },
+            "message": {
+              "body": "Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-delete.yml:51c3aca9294f95c2",
+              "headline": "Add Radius delete workflow (radius-delete.yml) for environment dev",
+            },
+          },
+        },
+      },
+    ],
+    [
       "gh",
-      "api --method PUT /repos/octo/app/contents/.github/workflows/radius-delete.yml --input @radius/setup-dev-workflows-op-http",
+      "api graphql --input @radius/setup-dev-workflows-op-http",
+    ],
+    [
+      "commit-body-cleanup",
     ],
     [
       "journal",
@@ -5004,9 +5243,6 @@ Radius-Operation: radius-operation:op-http:workflow:.github/workflows/radius-del
         "runUrl": null,
         "workflow": "radius-verify-credentials.yml",
       },
-    ],
-    [
-      "contents-cleanup",
     ],
     [
       "journal",

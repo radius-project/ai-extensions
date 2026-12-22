@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { configureSetupEnvironment } from "./setup-environment.js";
 import { ProviderMutationRecoveryError } from "./setup-recovery-error.js";
-import { setupEnvironmentHarness } from "../test/support/setup-environment.js";
+import {
+  SETUP_HEAD_SHA,
+  setupEnvironmentHarness
+} from "../test/support/setup-environment.js";
 
 describe("configureSetupEnvironment", () => {
   it.each(["plan", "dispatch", "automatic"] as const)(
@@ -353,7 +356,10 @@ describe("configureSetupEnvironment", () => {
             if (args[1]?.includes("/git/ref/heads/"))
               return {
                 code: 0,
-                stdout: '{"object":{"sha":"base-sha"}}',
+                stdout:
+                  args.includes("--jq") ? SETUP_HEAD_SHA : (
+                    '{"object":{"sha":"base-sha"}}'
+                  ),
                 stderr: ""
               };
             if (args[1]?.includes("/pulls?"))

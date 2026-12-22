@@ -15,8 +15,10 @@ import {
   preflightGhcrPackageWriteAccess,
   quarantineUnsettledCleanupDeletions,
   resolveCleanupGitHubContext,
-  preflightRepoAdmin
+  preflightRepoAdmin,
+  deleteLegacyDeployWorkflow
 } from "./environment-setup-effects.js";
+import { createSignedCommitExecutor } from "../../test/support/signed-commit-executor.js";
 import {
   environmentsApiPath,
   environmentNameFromApiPath
@@ -4762,6 +4764,8 @@ describe("GitHub App repository preflight", () => {
         .mockImplementation(async (path) => {
           if (path === "user")
             return { ok: false, status: 401, json: null, text: "", stderr: "" };
+          if (path === "repos/octo/app/commits?per_page=1")
+            return { ok: true, status: 200, json: [], text: "", stderr: "" };
           expect(path).toBe("repos/octo/app");
           return {
             ok: true,
@@ -4800,7 +4804,7 @@ describe("GitHub App repository preflight", () => {
             code: "setup-execution-interrupted"
           });
         else await expect(pending).resolves.toBe("");
-        expect(read).toHaveBeenCalledTimes(stopDuringIdentity ? 1 : 2);
+        expect(read).toHaveBeenCalledTimes(stopDuringIdentity ? 1 : 3);
       } finally {
         vi.restoreAllMocks();
       }
@@ -4934,6 +4938,22 @@ describe("GitHub App repository preflight", () => {
     expect(message).toContain("cannot exercise its Variables permission");
   });
 
+  it("asks for an initial commit before setting up an empty repository", async () => {
+    const { executor } = appExecutor({
+      "repos/octo/app": REPO_OK,
+      ...PROBES_OK,
+      "repos/octo/app/commits?per_page=1": {
+        code: 1,
+        stdout: '{"message":"Git Repository is empty.","status":"409"}',
+        stderr: "gh: Git Repository is empty. (HTTP 409)"
+      }
+    });
+
+    await expect(preflightRepoAdmin("octo/app", executor)).resolves.toBe(
+      "octo/app has no commits yet. Radius adds its workflow files as commits on the default branch, so push an initial commit first, then set up the environment again."
+    );
+  });
+
   it("stays silent when a probe fails ambiguously", async () => {
     const { executor } = appExecutor({
       "repos/octo/app": REPO_OK,
@@ -4946,5 +4966,163 @@ describe("GitHub App repository preflight", () => {
     });
 
     await expect(preflightRepoAdmin("octo/app", executor)).resolves.toBe("");
+  });
+});
+
+describe("deleteLegacyDeployWorkflow", () => {
+  const REPO = "octo/app";
+  const LEGACY = ".github/workflows/radius-deploy.yml";
+  const MESSAGE =
+    "Remove legacy Radius deploy workflow (replaced by run-rad-commands.yml)";
+  const legacy = Buffer.from("name: legacy\n").toString("base64");
+  const other = Buffer.from("x\n").toString("base64");
+
+  function repository(files: Record<string, string> = { [LEGACY]: legacy }) {
+    return createSignedCommitExecutor({
+      repo: REPO,
+      branches: { main: { ...files }, "radius/setup": { ...files } }
+    });
+  }
+
+  it("removes the legacy workflow with a GitHub-signed commit", async () => {
+    const { github, executor, calls } = repository();
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "main",
+        setupBranch: false
+      })
+    ).toBe(true);
+    expect(github.file("main", LEGACY)).toBeUndefined();
+    expect(github.writes).toEqual([
+      expect.objectContaining({
+        variables: {
+          input: expect.objectContaining({
+            message: { headline: MESSAGE },
+            fileChanges: { deletions: [{ path: LEGACY }] }
+          })
+        }
+      })
+    ]);
+    expect(calls.map(({ timeout }) => timeout)).toEqual([30000, 30000, 30000]);
+  });
+
+  it("resends on a moved default branch", async () => {
+    const { github, executor } = repository();
+    let moved = false;
+    github.beforeWrite = () => {
+      if (!moved) github.push("main", { "other.txt": other });
+      moved = true;
+    };
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "main",
+        setupBranch: false
+      })
+    ).toBe(true);
+    expect(github.writes).toHaveLength(2);
+    expect(github.file("main", "other.txt")).toBe(other);
+  });
+
+  it("does not remove the workflow on top of someone else's setup-branch commit", async () => {
+    const { github, executor } = repository();
+    github.beforeWrite = () => {
+      github.push("radius/setup", { "other.txt": other });
+    };
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "radius/setup",
+        setupBranch: true
+      })
+    ).toBe(false);
+    expect(github.writes).toHaveLength(1);
+    expect(github.file("radius/setup", LEGACY)).toBe(legacy);
+  });
+
+  it.each([
+    ["absent", {}],
+    ["unreadable", undefined]
+  ])(
+    "does not delete or ask to stop when the workflow is %s",
+    async (_case, files) => {
+      const { github, executor } = repository(files ?? { [LEGACY]: legacy });
+      if (!files)
+        github.failRead(/contents/, {
+          code: 1,
+          stdout: "",
+          stderr: "gh: Server Error (HTTP 502)"
+        });
+      const beforeDelete = vi.fn(async () => true);
+
+      expect(
+        await deleteLegacyDeployWorkflow(REPO, executor, beforeDelete, {
+          branch: "main",
+          setupBranch: false
+        })
+      ).toBe(false);
+      expect(beforeDelete).not.toHaveBeenCalled();
+      expect(github.writes).toHaveLength(0);
+    }
+  );
+
+  it("stops before resending on a moved default branch", async () => {
+    const { github, executor } = repository();
+    github.beforeWrite = () => {
+      github.push("main", { "other.txt": other });
+    };
+    let checks = 0;
+
+    expect(
+      await deleteLegacyDeployWorkflow(
+        REPO,
+        executor,
+        async () => ++checks === 1,
+        { branch: "main", setupBranch: false }
+      )
+    ).toBe("cancelled");
+    expect(checks).toBe(2);
+    expect(github.writes).toHaveLength(1);
+    expect(github.file("main", LEGACY)).toBe(legacy);
+  });
+
+  it("stops before sending the removal", async () => {
+    const { github, executor } = repository();
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, async () => false, {
+        branch: "main",
+        setupBranch: false
+      })
+    ).toBe("cancelled");
+    expect(github.writes).toHaveLength(0);
+    expect(github.file("main", LEGACY)).toBe(legacy);
+  });
+
+  it("reports a refused removal as not removed", async () => {
+    const { github, executor } = repository();
+    github.beforeWrite = () => ({
+      code: 1,
+      stdout: JSON.stringify({
+        data: { createCommitOnBranch: null },
+        errors: [
+          {
+            type: "BRANCH_PROTECTION_RULE_VIOLATION",
+            path: ["createCommitOnBranch"],
+            message: "protected branch 'main' check failed"
+          }
+        ]
+      }),
+      stderr: "gh: protected branch 'main' check failed"
+    });
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "main",
+        setupBranch: false
+      })
+    ).toBe(false);
+    expect(github.file("main", LEGACY)).toBe(legacy);
   });
 });

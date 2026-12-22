@@ -14,6 +14,13 @@ import {
   parsePullRequestUrl
 } from "./pull-request-url.js";
 import { parseGhHttpStatus } from "./gh-command-result.js";
+import {
+  commitSignedFileChange,
+  readSignedCommitSnapshot,
+  type SignedCommitCommandResult,
+  type SignedCommitPorts
+} from "@radius-project/core";
+import { workflowBlobSha } from "@radius-project/adapter-shared";
 
 // The GitHub half of a post-commit rollback, expressed once over a single
 // command seam.
@@ -35,6 +42,7 @@ export interface WorkflowRollbackCommandResult {
   status: number | null;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
 }
 
 /** One `gh api` invocation, with an optional JSON body on stdin. */
@@ -59,7 +67,8 @@ export function createSelectedWorkflowRollbackCommand(
         ok,
         status: ok ? 200 : parseGhHttpStatus(stderr),
         stdout: result.stdout.trim(),
-        stderr
+        stderr,
+        ...(result.timedOut === true ? { timedOut: true } : {})
       };
     } catch (error) {
       const detail = executor.errorMessage(error);
@@ -273,45 +282,80 @@ export function createWorkflowRollbackPorts(
       : { ok: false, detail: failureDetail(result) };
   };
 
+  // Reverts are signed GraphQL commits like the writes they undo. They land
+  // only on the exact blob provenance verified, and never on a branch that
+  // moved since the read: rollback can be retried, an overwrite cannot.
+  const revert = async (
+    input: {
+      repo: string;
+      path: string;
+      branch: string;
+      blobSha: string;
+      message: string;
+      beforeWrite?(): void;
+    },
+    change: { kind: "delete" } | { kind: "add"; contentBase64: string }
+  ): Promise<MutationResult> => {
+    const signedResult = (
+      result: WorkflowRollbackCommandResult
+    ): SignedCommitCommandResult => ({
+      code: result.ok ? 0 : 1,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      ...(result.timedOut === true ? { timedOut: true } : {})
+    });
+    const ports: SignedCommitPorts = {
+      read: async (args) => signedResult(await run({ args })),
+      write: async (body) => {
+        input.beforeWrite?.();
+        return signedResult(
+          await run({ args: ["api", "graphql", "--input", "-"], stdin: body })
+        );
+      }
+    };
+    const file = { repo: input.repo, branch: input.branch, path: input.path };
+    const snapshot = await readSignedCommitSnapshot(ports, file);
+    if (snapshot.state === "unreadable")
+      return { ok: false, detail: snapshot.detail };
+    if (snapshot.state !== "present" || snapshot.blobSha !== input.blobSha) {
+      return {
+        ok: false,
+        detail: `"${input.path}" on "${input.branch}" changed after Radius checked it, so Radius left it in place.`
+      };
+    }
+    const outcome = await commitSignedFileChange(ports, {
+      ...file,
+      message: input.message,
+      change:
+        change.kind === "delete" ?
+          change
+        : {
+            kind: "add",
+            contentBase64: change.contentBase64,
+            blobSha: workflowBlobSha(change.contentBase64)
+          },
+      snapshot,
+      retryStale: false
+    });
+    if (outcome.state === "committed") return { ok: true };
+    return {
+      ok: false,
+      detail:
+        outcome.state === "unknown" ?
+          `GitHub did not confirm the change, so Radius will check it again before retrying: ${outcome.detail}`
+        : outcome.detail
+    };
+  };
+
   return {
     readRepository,
     readFile,
     readBranchHead,
     readPullRequest,
     readBlob,
-    deleteFile: (input) =>
-      mutate(
-        [
-          "api",
-          "--method",
-          "DELETE",
-          `/repos/${input.repo}/contents/${input.path}`,
-          "--input",
-          "-"
-        ],
-        {
-          message: input.message,
-          sha: input.blobSha,
-          branch: input.branch
-        }
-      ),
+    deleteFile: (input) => revert(input, { kind: "delete" }),
     restoreFile: (input) =>
-      mutate(
-        [
-          "api",
-          "--method",
-          "PUT",
-          `/repos/${input.repo}/contents/${input.path}`,
-          "--input",
-          "-"
-        ],
-        {
-          message: input.message,
-          content: input.contentBase64,
-          sha: input.blobSha,
-          branch: input.branch
-        }
-      ),
+      revert(input, { kind: "add", contentBase64: input.contentBase64 }),
     closePullRequest: (input) =>
       mutate(
         [

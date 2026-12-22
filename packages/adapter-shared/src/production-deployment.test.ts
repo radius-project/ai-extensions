@@ -152,7 +152,7 @@ function fixture(
       endpoint === "/repos/owner/app/git/ref/heads/topic" ||
       endpoint === "/repos/owner/app/git/ref/heads/main"
     ) {
-      stdout = options.dispatch ? "branch-head" : "";
+      stdout = options.dispatch ? "1".repeat(40) : "";
     } else if (
       endpoint === "/repos/owner/app" &&
       args.includes(".default_branch")
@@ -296,16 +296,31 @@ function fixture(
       });
     } else if (
       options.protectedAzureBranch &&
-      (args[2] === "PUT" ||
+      (endpoint === "graphql" ||
         endpoint.startsWith(
           `/repos/owner/app/contents/.github/workflows/${DEPLOY_AWS_FILE}?`
         ))
     ) {
-      const stderr =
-        args[2] === "PUT" ?
-          "gh: Could not create file: Changes must be made through a pull request. (HTTP 409)"
-        : "gh: Not Found (HTTP 404)";
-      callback(Object.assign(new Error(stderr), { code: 1 }), "", stderr);
+      const message =
+        "protected branch 'main' check failed: Changes must be made through a pull request.";
+      const refused = endpoint === "graphql";
+      const stderr = refused ? `gh: ${message}` : "gh: Not Found (HTTP 404)";
+      callback(
+        Object.assign(new Error(stderr), { code: 1 }),
+        refused ?
+          JSON.stringify({
+            data: { createCommitOnBranch: null },
+            errors: [
+              {
+                type: "BRANCH_PROTECTION_RULE_VIOLATION",
+                path: ["createCommitOnBranch"],
+                message
+              }
+            ]
+          })
+        : "",
+        stderr
+      );
       return {};
     } else if (
       options.dispatch &&
@@ -319,13 +334,13 @@ function fixture(
         : deploymentTemplates[file];
       if (!content) throw new Error(`Unexpected workflow ${endpoint}`);
       stdout =
-        args.includes(".sha") ? "workflow-sha" : (
-          JSON.stringify({
+        args.includes(".sha") ?
+          "2".repeat(40)
+        : JSON.stringify({
             content: Buffer.from(content).toString("base64"),
             encoding: "base64",
             size: Buffer.byteLength(content)
-          })
-        );
+          });
     } else if (
       options.dispatch &&
       endpoint.includes(`/actions/runs/${requestedRunId}/jobs?`)
@@ -1246,7 +1261,7 @@ describe("shared production deployment composition", () => {
     );
     expect(diagnostics).toHaveBeenCalledWith(
       expect.stringContaining(
-        `could not create .github/workflows/${DEPLOY_AWS_FILE} on "main": gh: Could not create file: Changes must be made through a pull request. (HTTP 409)`
+        `could not create .github/workflows/${DEPLOY_AWS_FILE} on "main": protected branch 'main' check failed: Changes must be made through a pull request.`
       )
     );
   });

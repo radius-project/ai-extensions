@@ -39,6 +39,56 @@ const encode = (path: string, content: string) => ({
   content: Buffer.from(content).toString("base64")
 });
 
+// A branch whose head advances with every commit, as GitHub's does, so a
+// second commit sent against the first one's parent would be refused.
+function branchHeads() {
+  const commits = [sha];
+  return {
+    head: () => commits[commits.length - 1],
+    commit() {
+      const oid = (commits.length + 10).toString(16).repeat(40).slice(0, 40);
+      commits.push(oid);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: { commit: { oid } } }
+        }),
+        stderr: ""
+      };
+    }
+  };
+}
+const protectedAnswer = {
+  code: 1,
+  stdout: JSON.stringify({
+    data: { createCommitOnBranch: null },
+    errors: [
+      {
+        type: "BRANCH_PROTECTION_RULE_VIOLATION",
+        path: ["createCommitOnBranch"],
+        message: "protected branch 'main' check failed"
+      }
+    ]
+  }),
+  stderr: "gh: protected branch 'main' check failed"
+};
+
+// The signed-commit snapshot reads the head and the file's blob through
+// `--jq`. These fixtures hold the pre-write state at `?ref=main`, so a blob
+// read at the head commit answers from there.
+async function answerSignedRead(
+  args: string[],
+  read: (route: string) => ReturnType<SelectedGhExecutor["run"]>,
+  head = sha
+) {
+  const route = args[1];
+  if (route === `/repos/${repo}/git/ref/heads/main`)
+    return { code: 0, stdout: `${head}\n`, stderr: "" };
+  const result = await read(route.replace(`?ref=${head}`, "?ref=main"));
+  if (result.code !== 0) return result;
+  return { code: 0, stdout: `${JSON.parse(result.stdout).sha}\n`, stderr: "" };
+}
+
 function selectedExecutor(run: SelectedGhExecutor["run"]): SelectedGhExecutor {
   return {
     login: "octocat",
@@ -395,15 +445,21 @@ describe("guarded application delete dispatch", () => {
     "rollout inactive dispatcher",
     "rollout cannot write the dispatcher",
     "rollout cannot verify the branch commit",
-    "rollout branch changed"
+    "rollout branch changed",
+    "rollout authorization changed before the write",
+    "rollout dispatcher changed after it was read"
   ] as const)("guards dispatch when the outcome is %s", async (outcome) => {
     const rollout = outcome.startsWith("rollout");
     const force = outcome !== "ordinary delete";
     const installs = outcome === "rollout installs missing workflows";
     const updates =
       outcome === "rollout updated dispatcher still registering" ||
-      outcome === "rollout cannot write the dispatcher";
+      outcome === "rollout cannot write the dispatcher" ||
+      outcome === "rollout authorization changed before the write" ||
+      outcome === "rollout dispatcher changed after it was read";
     const writes: string[] = [];
+    const heads = branchHeads();
+    let snapshotRead = false;
     const sleep = vi.fn(async (_delay: number) => {});
     const post = vi.fn(async () => {
       if (outcome === "rollout updated dispatcher still registering")
@@ -426,22 +482,44 @@ describe("guarded application delete dispatch", () => {
       const route = args.find((arg) => arg.startsWith("/repos/"));
       if (args[1] === "/user")
         return { code: 0, stdout: '{"id":17,"login":"octocat"}', stderr: "" };
-      if (args.includes("PUT")) {
+      if (args[1] === "graphql") {
         expect(installs || updates).toBe(true);
-        const name =
-          route === `/repos/${repo}/contents/${workflowPath}` ? dispatcher : (
-            "delete-azure.yml"
-          );
-        expect(route).toBe(`/repos/${repo}/contents/.github/workflows/${name}`);
-        expect(JSON.parse(options?.stdin ?? "")).toMatchObject({
-          branch: "main",
-          content: Buffer.from(workflows[name]).toString("base64"),
-          ...(updates ? { sha } : {})
+        const request = JSON.parse(options?.stdin ?? "").variables.input;
+        const [addition] = request.fileChanges.additions;
+        const name = addition.path.slice(".github/workflows/".length) as
+          typeof dispatcher | "delete-azure.yml";
+        expect(request).toEqual({
+          branch: { repositoryNameWithOwner: repo, branchName: "main" },
+          message: {
+            headline: `Update Radius application deletion workflow: ${name}`
+          },
+          expectedHeadOid: heads.head(),
+          fileChanges: {
+            additions: [
+              {
+                path: `.github/workflows/${name}`,
+                contents: Buffer.from(workflows[name]).toString("base64")
+              }
+            ]
+          }
         });
         writes.push(name);
         if (outcome === "rollout cannot write the dispatcher")
-          return { code: 1, stdout: "", stderr: "Protected branch" };
-        return { code: 0, stdout: "", stderr: "" };
+          return protectedAnswer;
+        return heads.commit();
+      }
+      if (args.includes("--jq")) {
+        snapshotRead = true;
+        if (
+          outcome === "rollout dispatcher changed after it was read" &&
+          args[1].startsWith(`/repos/${repo}/contents/${workflowPath}?`)
+        )
+          return { code: 0, stdout: `${"c".repeat(40)}\n`, stderr: "" };
+        return answerSignedRead(
+          args,
+          (current) => run(["api", current], undefined),
+          heads.head()
+        );
       }
       if (args.includes("POST")) {
         expect(route).toBe(`/repos/${repo}/actions/workflows/21/dispatches`);
@@ -477,7 +555,7 @@ describe("guarded application delete dispatch", () => {
             repository: { id: 5 },
             event: "workflow_dispatch",
             path: workflowPath,
-            head_sha: sha,
+            head_sha: heads.head(),
             status: "in_progress"
           }
         ],
@@ -493,7 +571,7 @@ describe("guarded application delete dispatch", () => {
           `/repos/${repo}/git/ref/heads/main`,
           {
             object: {
-              sha,
+              sha: heads.head(),
               type:
                 outcome === "rollout cannot verify the branch commit" ? "blob"
                 : "commit"
@@ -525,7 +603,7 @@ describe("guarded application delete dispatch", () => {
           encode(providerPath, workflows["delete-azure.yml"])
         ],
         [
-          `/repos/${repo}/contents/${workflowPath}?ref=${sha}`,
+          `/repos/${repo}/contents/${workflowPath}?ref=${heads.head()}`,
           encode(
             workflowPath,
             outcome === "rollout branch changed" ? "jobs: {}\n" : (
@@ -534,7 +612,7 @@ describe("guarded application delete dispatch", () => {
           )
         ],
         [
-          `/repos/${repo}/contents/${providerPath}?ref=${sha}`,
+          `/repos/${repo}/contents/${providerPath}?ref=${heads.head()}`,
           encode(providerPath, workflows["delete-azure.yml"])
         ],
         [
@@ -546,7 +624,7 @@ describe("guarded application delete dispatch", () => {
         return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       if (
         outcome === "immutable workflow file disappeared" &&
-        route === `/repos/${repo}/contents/${workflowPath}?ref=${sha}`
+        route === `/repos/${repo}/contents/${workflowPath}?ref=${heads.head()}`
       )
         return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
       if (!route || !read.has(route))
@@ -584,7 +662,13 @@ describe("guarded application delete dispatch", () => {
       id: () => "test",
       now: () => 1800000000000,
       sleep,
-      assertCurrent: () => {},
+      assertCurrent: () => {
+        if (
+          outcome === "rollout authorization changed before the write" &&
+          snapshotRead
+        )
+          throw new Error("The approved deployment changed.");
+      },
       verifyApproval: async () => {
         if (outcome === "approval revoked before dispatch")
           throw new Error("The confirmed force proof changed.");
@@ -635,6 +719,18 @@ describe("guarded application delete dispatch", () => {
       await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
         diagnostics[outcome]
       );
+      expect(post).not.toHaveBeenCalled();
+    } else if (outcome === "rollout dispatcher changed after it was read") {
+      await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
+        "Could not synchronize"
+      );
+      expect(writes).toEqual([]);
+      expect(post).not.toHaveBeenCalled();
+    } else if (outcome === "rollout authorization changed before the write") {
+      await expect(executeGuardedApplicationDelete(input)).rejects.toThrow(
+        "The approved deployment changed."
+      );
+      expect(writes).toEqual([]);
       expect(post).not.toHaveBeenCalled();
     } else if (updates) {
       await expect(
@@ -742,10 +838,15 @@ describe("guarded application delete with workflows committed before AWS", () =>
       const route = args.find((arg) => arg.startsWith("/repos/"));
       if (args[1] === "/user")
         return { code: 0, stdout: '{"id":17,"login":"octocat"}', stderr: "" };
-      if (args.includes("PUT")) {
-        writes.push(route ?? "");
-        return { code: 1, stdout: "", stderr: "Protected branch" };
+      if (args[1] === "graphql") {
+        const request = JSON.parse(options?.stdin ?? "").variables.input;
+        writes.push(request.fileChanges.additions[0].path);
+        return protectedAnswer;
       }
+      if (args.includes("--jq"))
+        return answerSignedRead(args, (current) =>
+          run(["api", current], undefined)
+        );
       if (args.includes("POST")) return post();
       if (route?.startsWith(`/repos/${repo}/contents/${awsPath}`))
         return { code: 1, stdout: "", stderr: "gh: Not Found (HTTP 404)" };
@@ -795,7 +896,7 @@ describe("guarded application delete with workflows committed before AWS", () =>
     await expect(executeGuardedApplicationDelete(h.input)).rejects.toThrow(
       "Could not synchronize"
     );
-    expect(h.writes).toEqual([`/repos/${repo}/contents/${awsPath}`]);
+    expect(h.writes).toEqual([awsPath]);
     expect(h.post).not.toHaveBeenCalled();
   });
 

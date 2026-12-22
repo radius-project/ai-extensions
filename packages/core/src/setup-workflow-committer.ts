@@ -10,6 +10,13 @@ import type {
 } from "./setup-workflow-recovery.js";
 import { ProviderMutationRecoveryError } from "./setup-recovery-error.js";
 import type { ProviderMutationReconciliation } from "./setup-azure-recovery.js";
+import {
+  commitSignedFileChange,
+  readSignedCommitSnapshot,
+  type SignedCommitOutcome,
+  type SignedCommitPorts,
+  type SignedCommitSnapshot
+} from "./github-signed-commit.js";
 export interface WorkflowTempFilePort {
   // Writes the request body for `gh api --input` and returns its path.
   write(contents: string): string;
@@ -59,6 +66,8 @@ export interface WorkflowFileCommitterPorts {
 export interface WorkflowFileCommitterTarget {
   targetRepo: string;
   envName: string;
+  /** The default branch setup resolved; direct writes commit to exactly it. */
+  defaultBranch: string;
 }
 
 export function setupWorkflowBranchName(
@@ -87,7 +96,7 @@ export interface WorkflowFileCommitter {
 export function isProtectedBranchFailure(stderr: string): boolean {
   const s = stderr || "";
   if (needsWorkflowScope(s)) return false;
-  return /HTTP 40[39]|protected branch|through a pull request|required status check|approving review|not have permission|Resource not accessible|refusing to allow|review is required|push declined|branch protection/i.test(
+  return /HTTP 40[39]|does not have the correct permissions|protected branch|through a pull request|required status check|approving review|not have permission|Resource not accessible|refusing to allow|review is required|push declined|branch protection/i.test(
     s
   );
 }
@@ -148,6 +157,29 @@ export function readWorkflowCommitProvenance(stdout: string | undefined): {
   }
 }
 
+function signedCommitCommandResult(
+  outcome: SignedCommitOutcome
+): SetupWorkflowCommandResult {
+  if (outcome.state === "committed") {
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        content: { sha: outcome.blobSha },
+        commit: { sha: outcome.commitSha }
+      }),
+      stderr: ""
+    };
+  }
+  return {
+    code: 1,
+    stdout: "",
+    stderr: outcome.detail,
+    ...(outcome.state === "unknown" && outcome.timedOut ?
+      { timedOut: true }
+    : {})
+  };
+}
+
 export function createWorkflowFileCommitter(
   ports: WorkflowFileCommitterPorts,
   target: WorkflowFileCommitterTarget
@@ -159,6 +191,28 @@ export function createWorkflowFileCommitter(
   let atomicFallbackWrite = false;
 
   const assertActive = () => ports.mutationRecovery?.assertActive();
+  // Reads inside one journaled write, including retries after a moved branch,
+  // are not fenced: stopping between them would turn a write that was never
+  // sent into an unknown outcome. Reads before the journal entry are fenced.
+  const signedReads: Pick<SignedCommitPorts, "read"> = {
+    read: (args) => ports.runGh(args)
+  };
+  // Declining a resend after shutdown keeps GitHub's refusal as the answer,
+  // so the journal settles it as not applied instead of an unknown outcome.
+  const isActive = () => {
+    try {
+      assertActive();
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const fencedReads: Pick<SignedCommitPorts, "read"> = {
+    read: (args) => {
+      assertActive();
+      return ports.runGh(args);
+    }
+  };
   const reconcileWhileActive =
     <T extends ProviderMutationReconciliation<unknown>>(
       reconcile: () => Promise<T>
@@ -454,11 +508,11 @@ export function createWorkflowFileCommitter(
     return prState;
   };
 
-  // Commit one workflow file via the contents API. `branch === ''` targets the
-  // default branch. Looks up the existing blob SHA on the same ref so a
-  // re-commit is an update rather than a rejected create, and keeps that SHA as
-  // the blob a revert would restore. Returns the raw runGhWorkflow result plus
-  // the provenance read back out of the response.
+  // Commit one workflow file with a GitHub-signed GraphQL commit. `branch === ''`
+  // targets the default branch. Reads the branch head and the file's blob at
+  // that commit, so the commit lands only on the state Radius saw, and keeps
+  // that blob as the one a revert would restore. Returns a command-shaped result
+  // plus the provenance of the write.
   const putWorkflowContent = async (
     path: string,
     contentB64: string,
@@ -472,23 +526,23 @@ export function createWorkflowFileCommitter(
       commitSha: string | null;
       blobSha: string | null;
       cancelled?: boolean;
+      // GitHub did not refuse a commit: Radius could not read the file, or the
+      // file changed after Radius read it.
+      unread?: boolean;
     }
   > => {
     const refQ = branch ? "?ref=" + encodeURIComponent(branch) : "";
-    assertActive();
-    const shaRes = await ports.runGh([
-      "api",
-      "/repos/" + target.targetRepo + "/contents/" + path + refQ,
-      "--jq",
-      ".sha"
-    ]);
-    const sha =
-      shaRes.code === 0 || shaRes.code === "0" ? shaRes.stdout.trim() : "";
-    const previousBlobKnown =
-      sha !== "" ||
-      /(?:HTTP\s+404|\bNot Found\b)/i.test(
-        `${shaRes.stderr || ""}\n${shaRes.stdout || ""}`
-      );
+    const signedTarget = {
+      repo: target.targetRepo,
+      branch: branch || target.defaultBranch,
+      path
+    };
+    const read = await readSignedCommitSnapshot(fencedReads, signedTarget);
+    const snapshot: SignedCommitSnapshot | null =
+      read.state === "unreadable" ? null : read;
+    const unreadableDetail = read.state === "unreadable" ? read.detail : "";
+    const sha = read.state === "present" ? read.blobSha : "";
+    const previousBlobKnown = snapshot !== null;
     const mutationKind = "github_workflow.put";
     const mutationTarget = `${target.targetRepo}:${branch || "<default>"}:${path}`;
     const mutationRecovery = ports.mutationRecovery;
@@ -501,6 +555,20 @@ export function createWorkflowFileCommitter(
       existingMutation?.status === "prepared" ||
       existingMutation?.status === "outcome_unknown" ||
       existingMutation?.status === "confirmed";
+    if (!snapshot && !recoveringExistingMutation) {
+      // A signed commit replaces the file without checking it, so a write
+      // Radius cannot compare against what is there is never sent.
+      return {
+        code: 1,
+        stdout: "",
+        stderr: unreadableDetail,
+        previousBlobSha: null,
+        previousBlobKnown: false,
+        commitSha: null,
+        blobSha: null,
+        unread: true
+      };
+    }
     if (
       !recoveringExistingMutation &&
       sha &&
@@ -572,231 +640,268 @@ export function createWorkflowFileCommitter(
       operationMarker ?
         `${message}\n\nRadius-Operation: ${operationMarker}`
       : message;
-    const bodyObj = {
-      message: commitMessage,
-      content: contentB64,
-      ...(branch ? { branch } : {}),
-      ...(sha ? { sha } : {})
+    let lastOutcome: SignedCommitOutcome | null = null;
+    const write = async (): Promise<SetupWorkflowCommandResult> => {
+      lastOutcome = null;
+      // Only a recovered record can reach here without a snapshot, and the
+      // journal reconciles those rather than resending them.
+      if (!snapshot) {
+        lastOutcome = {
+          state: "rejected",
+          reason: "unreadable",
+          errorType: null,
+          detail: unreadableDetail
+        };
+        return { code: 1, stdout: "", stderr: unreadableDetail };
+      }
+      lastOutcome = await commitSignedFileChange(
+        {
+          ...signedReads,
+          write: async (body) => {
+            const tmp = ports.tempFile.write(body);
+            try {
+              return await ports.runGhWorkflow([
+                "api",
+                "graphql",
+                "--input",
+                tmp
+              ]);
+            } finally {
+              ports.tempFile.remove(tmp);
+            }
+          }
+        },
+        {
+          ...signedTarget,
+          message: commitMessage,
+          change: {
+            kind: "add",
+            contentBase64: contentB64,
+            blobSha: ports.blobSha(contentB64)
+          },
+          snapshot,
+          // Rollback deletes the setup branch only while its head is Radius's
+          // own commit, so a write there never lands on top of someone else's.
+          retryStale: !branch,
+          beforeRetry: isActive
+        }
+      );
+      return signedCommitCommandResult(lastOutcome);
     };
     assertActive();
-    const tmp = ports.tempFile.write(JSON.stringify(bodyObj));
-    const args = [
-      "api",
-      "--method",
-      "PUT",
-      "/repos/" + target.targetRepo + "/contents/" + path,
-      "--input",
-      tmp
-    ];
     let r: SetupWorkflowCommandResult;
     let cancelled = false;
-    try {
-      if (mutationRecovery) {
-        const mutation =
-          await mutationRecovery.execute<SetupWorkflowCommandResult>({
-            kind: mutationKind,
-            target: mutationTarget,
-            intent: {
-              branch: branch || "<default>",
-              path,
-              previousBlobSha: intendedPreviousBlobSha,
-              previousBlobKnown: intendedPreviousBlobKnown,
-              contentSha256: ports.contentDigest(contentB64),
-              operationMarker
-            },
-            beforeMutation:
-              atomicFallbackWrite ? undefined : (
-                () =>
-                  mutationRecovery.beforeMutation?.(
-                    mutationKind,
-                    mutationTarget
-                  ) ?? Promise.resolve(true)
-              ),
-            mutate: () => ports.runGhWorkflow(args),
-            accept: (result) => result,
-            reconcile: reconcileWhileActive(async () => {
+    if (mutationRecovery) {
+      const mutation =
+        await mutationRecovery.execute<SetupWorkflowCommandResult>({
+          kind: mutationKind,
+          target: mutationTarget,
+          intent: {
+            branch: branch || "<default>",
+            path,
+            previousBlobSha: intendedPreviousBlobSha,
+            previousBlobKnown: intendedPreviousBlobKnown,
+            contentSha256: ports.contentDigest(contentB64),
+            operationMarker
+          },
+          beforeMutation:
+            atomicFallbackWrite ? undefined : (
+              () =>
+                mutationRecovery.beforeMutation?.(
+                  mutationKind,
+                  mutationTarget
+                ) ?? Promise.resolve(true)
+            ),
+          mutate: write,
+          accept: (result) => result,
+          conclusiveRejection: () => lastOutcome?.state === "rejected",
+          ambiguousRejection: () => lastOutcome?.state === "unknown",
+          reconcile: reconcileWhileActive(async () => {
+            assertActive();
+            const current = await ports.runGh([
+              "api",
+              "/repos/" + target.targetRepo + "/contents/" + path + refQ
+            ]);
+            if (current.code !== 0 && current.code !== "0") {
+              const detail = `${current.stderr}\n${current.stdout}`;
+              if (/(?:HTTP\s+404|\bNot Found\b)/i.test(detail)) {
+                return {
+                  state: "not_applied" as const,
+                  evidence: "GitHub confirmed the workflow path is absent."
+                };
+              }
+              throw new Error(
+                current.stderr ||
+                  current.stdout ||
+                  "GitHub workflow state could not be read."
+              );
+            }
+            let body: { sha?: unknown; content?: unknown };
+            try {
+              body = JSON.parse(current.stdout) as {
+                sha?: unknown;
+                content?: unknown;
+              };
+            } catch {
+              return {
+                state: "manual_required" as const,
+                guidance:
+                  `GitHub returned unreadable state for "${path}" on "${branch || "the default branch"}". ` +
+                  "Radius will not overwrite or remove that file."
+              };
+            }
+            const currentContent =
+              typeof body.content === "string" ?
+                body.content.replace(/\s+/g, "")
+              : "";
+            const currentDigest =
+              currentContent ? ports.contentDigest(currentContent) : "";
+            const expectedDigest = ports.contentDigest(contentB64);
+            const durableIntent = mutationRecovery.find(
+              mutationKind,
+              mutationTarget
+            )?.intent;
+            if (
+              typeof body.sha !== "string" ||
+              !body.sha ||
+              currentDigest !== expectedDigest
+            ) {
+              return {
+                state: "manual_required" as const,
+                guidance:
+                  `Workflow "${path}" on "${branch || "the default branch"}" does not match the exact content from this operation. ` +
+                  "Radius will not overwrite or remove it."
+              };
+            }
+            if (
+              typeof durableIntent?.operationMarker !== "string" ||
+              durableIntent.operationMarker !== operationMarker ||
+              durableIntent.contentSha256 !== expectedDigest ||
+              durableIntent.path !== path ||
+              durableIntent.branch !== (branch || "<default>") ||
+              typeof durableIntent.previousBlobKnown !== "boolean"
+            ) {
+              return {
+                state: "manual_required" as const,
+                guidance:
+                  `Radius does not have complete pre-write deletion provenance for "${path}" on "${branch || "the default branch"}". ` +
+                  "It will not accept, overwrite, or remove that workflow."
+              };
+            }
+            // GitHub omits empty commits from path-filtered history. A PUT of
+            // unchanged workflow content can still create such a commit, so
+            // recover it by its unique marker in the branch history instead.
+            const unreadableHistory = () => ({
+              state: "manual_required" as const,
+              guidance:
+                `GitHub returned unreadable commit history for "${path}" on "${branch || "the default branch"}". ` +
+                "Radius will not accept, overwrite, or remove that workflow."
+            });
+            const ambiguousHistory = () => ({
+              state: "manual_required" as const,
+              guidance:
+                `Radius could not prove one exact commit for "${path}" on "${branch || "the default branch"}" using this operation's immutable marker. ` +
+                "It will not accept, overwrite, or remove that workflow."
+            });
+            let matchingCommits: Array<{ sha: string }> = [];
+            for (let page = 1; page <= 100; page += 1) {
+              const commitsPath =
+                `/repos/${target.targetRepo}/commits?` +
+                `${branch ? `sha=${encodeURIComponent(branch)}&` : ""}` +
+                `per_page=100&page=${page}`;
               assertActive();
-              const current = await ports.runGh([
-                "api",
-                "/repos/" + target.targetRepo + "/contents/" + path + refQ
-              ]);
-              if (current.code !== 0 && current.code !== "0") {
-                const detail = `${current.stderr}\n${current.stdout}`;
-                if (/(?:HTTP\s+404|\bNot Found\b)/i.test(detail)) {
-                  return {
-                    state: "not_applied" as const,
-                    evidence: "GitHub confirmed the workflow path is absent."
-                  };
-                }
-                throw new Error(
-                  current.stderr ||
-                    current.stdout ||
-                    "GitHub workflow state could not be read."
-                );
+              const commits = await ports.runGh(["api", commitsPath]);
+              if (commits.code !== 0 && commits.code !== "0") {
+                return unreadableHistory();
               }
-              let body: { sha?: unknown; content?: unknown };
+              let parsed: unknown;
               try {
-                body = JSON.parse(current.stdout) as {
-                  sha?: unknown;
-                  content?: unknown;
-                };
+                parsed = JSON.parse(commits.stdout);
               } catch {
-                return {
-                  state: "manual_required" as const,
-                  guidance:
-                    `GitHub returned unreadable state for "${path}" on "${branch || "the default branch"}". ` +
-                    "Radius will not overwrite or remove that file."
-                };
+                return unreadableHistory();
               }
-              const currentContent =
-                typeof body.content === "string" ?
-                  body.content.replace(/\s+/g, "")
-                : "";
-              const currentDigest =
-                currentContent ? ports.contentDigest(currentContent) : "";
-              const expectedDigest = ports.contentDigest(contentB64);
-              const durableIntent = mutationRecovery.find(
-                mutationKind,
-                mutationTarget
-              )?.intent;
-              if (
-                typeof body.sha !== "string" ||
-                !body.sha ||
-                currentDigest !== expectedDigest
-              ) {
-                return {
-                  state: "manual_required" as const,
-                  guidance:
-                    `Workflow "${path}" on "${branch || "the default branch"}" does not match the exact content from this operation. ` +
-                    "Radius will not overwrite or remove it."
-                };
+              if (!Array.isArray(parsed)) {
+                return unreadableHistory();
               }
-              if (
-                typeof durableIntent?.operationMarker !== "string" ||
-                durableIntent.operationMarker !== operationMarker ||
-                durableIntent.contentSha256 !== expectedDigest ||
-                durableIntent.path !== path ||
-                durableIntent.branch !== (branch || "<default>") ||
-                typeof durableIntent.previousBlobKnown !== "boolean"
-              ) {
+              matchingCommits.push(
+                ...parsed.filter(
+                  (
+                    candidate
+                  ): candidate is {
+                    sha: string;
+                    commit: { message: string };
+                  } =>
+                    candidate !== null &&
+                    typeof candidate === "object" &&
+                    "sha" in candidate &&
+                    typeof candidate.sha === "string" &&
+                    candidate.sha.length === 40 &&
+                    "commit" in candidate &&
+                    candidate.commit !== null &&
+                    typeof candidate.commit === "object" &&
+                    "message" in candidate.commit &&
+                    typeof candidate.commit.message === "string" &&
+                    candidate.commit.message.includes(
+                      `Radius-Operation: ${operationMarker}`
+                    )
+                )
+              );
+              if (matchingCommits.length > 1) return ambiguousHistory();
+              if (matchingCommits.length === 1) break;
+              if (parsed.length < 100) break;
+              if (page === 100) {
                 return {
                   state: "manual_required" as const,
                   guidance:
-                    `Radius does not have complete pre-write deletion provenance for "${path}" on "${branch || "the default branch"}". ` +
+                    `Radius could not finish searching commit history for "${path}" on "${branch || "the default branch"}". ` +
                     "It will not accept, overwrite, or remove that workflow."
                 };
               }
-              // GitHub omits empty commits from path-filtered history. A PUT of
-              // unchanged workflow content can still create such a commit, so
-              // recover it by its unique marker in the branch history instead.
-              const unreadableHistory = () => ({
-                state: "manual_required" as const,
-                guidance:
-                  `GitHub returned unreadable commit history for "${path}" on "${branch || "the default branch"}". ` +
-                  "Radius will not accept, overwrite, or remove that workflow."
-              });
-              const ambiguousHistory = () => ({
-                state: "manual_required" as const,
-                guidance:
-                  `Radius could not prove one exact commit for "${path}" on "${branch || "the default branch"}" using this operation's immutable marker. ` +
-                  "It will not accept, overwrite, or remove that workflow."
-              });
-              let matchingCommits: Array<{ sha: string }> = [];
-              for (let page = 1; page <= 100; page += 1) {
-                const commitsPath =
-                  `/repos/${target.targetRepo}/commits?` +
-                  `${branch ? `sha=${encodeURIComponent(branch)}&` : ""}` +
-                  `per_page=100&page=${page}`;
-                assertActive();
-                const commits = await ports.runGh(["api", commitsPath]);
-                if (commits.code !== 0 && commits.code !== "0") {
-                  return unreadableHistory();
-                }
-                let parsed: unknown;
-                try {
-                  parsed = JSON.parse(commits.stdout);
-                } catch {
-                  return unreadableHistory();
-                }
-                if (!Array.isArray(parsed)) {
-                  return unreadableHistory();
-                }
-                matchingCommits.push(
-                  ...parsed.filter(
-                    (
-                      candidate
-                    ): candidate is {
-                      sha: string;
-                      commit: { message: string };
-                    } =>
-                      candidate !== null &&
-                      typeof candidate === "object" &&
-                      "sha" in candidate &&
-                      typeof candidate.sha === "string" &&
-                      candidate.sha.length === 40 &&
-                      "commit" in candidate &&
-                      candidate.commit !== null &&
-                      typeof candidate.commit === "object" &&
-                      "message" in candidate.commit &&
-                      typeof candidate.commit.message === "string" &&
-                      candidate.commit.message.includes(
-                        `Radius-Operation: ${operationMarker}`
-                      )
-                  )
-                );
-                if (matchingCommits.length > 1) return ambiguousHistory();
-                if (matchingCommits.length === 1) break;
-                if (parsed.length < 100) break;
-                if (page === 100) {
-                  return {
-                    state: "manual_required" as const,
-                    guidance:
-                      `Radius could not finish searching commit history for "${path}" on "${branch || "the default branch"}". ` +
-                      "It will not accept, overwrite, or remove that workflow."
-                  };
-                }
-              }
-              if (matchingCommits.length !== 1) return ambiguousHistory();
-              return {
-                state: "applied" as const,
-                value: {
-                  code: 0,
-                  stdout: JSON.stringify({
-                    content: { sha: body.sha },
-                    commit: { sha: matchingCommits[0].sha }
-                  }),
-                  stderr: ""
-                },
-                evidence:
-                  "The workflow path, branch, blob identity, and content digest matched."
-              };
-            })
-          });
-        if (mutation.state === "cancelled") {
-          cancelled = true;
-          r = {
-            code: 1,
-            stdout: "",
-            stderr: "Operation stopped before writing the workflow."
-          };
-        } else {
-          r =
-            mutation.state === "applied" ?
-              mutation.value
-            : mutation.result || {
-                code: 1,
-                stdout: "",
-                stderr: "GitHub confirmed the workflow write was not applied."
-              };
-        }
+            }
+            if (matchingCommits.length !== 1) return ambiguousHistory();
+            return {
+              state: "applied" as const,
+              value: {
+                code: 0,
+                stdout: JSON.stringify({
+                  content: { sha: body.sha },
+                  commit: { sha: matchingCommits[0].sha }
+                }),
+                stderr: ""
+              },
+              evidence:
+                "The workflow path, branch, blob identity, and content digest matched."
+            };
+          })
+        });
+      if (mutation.state === "cancelled") {
+        cancelled = true;
+        r = {
+          code: 1,
+          stdout: "",
+          stderr: "Operation stopped before writing the workflow."
+        };
       } else {
-        r = await ports.runGhWorkflow(args);
+        r =
+          mutation.state === "applied" ?
+            mutation.value
+          : mutation.result || {
+              code: 1,
+              stdout: "",
+              stderr: "GitHub confirmed the workflow write was not applied."
+            };
       }
-    } finally {
-      ports.tempFile.remove(tmp);
+    } else {
+      r = await write();
     }
+    // Only a refusal GitHub gave to the commit itself can mean the branch is
+    // protected. A failed re-read or a file that changed was never sent there.
+    const settled = lastOutcome as SignedCommitOutcome | null;
+    const unread =
+      settled?.state === "rejected" && settled.reason !== "refused";
     return {
       ...r,
+      ...(unread ? { unread: true } : {}),
       previousBlobSha: intendedPreviousBlobSha,
       previousBlobKnown: intendedPreviousBlobKnown,
       ...(cancelled ? { cancelled: true } : {}),
@@ -873,7 +978,7 @@ export function createWorkflowFileCommitter(
       };
     }
     if (direct.code === 0) return succeeded(direct, contentB64, false);
-    if (isProtectedBranchFailure(direct.stderr)) {
+    if (!direct.unread && isProtectedBranchFailure(direct.stderr)) {
       let fallback: PullRequestBranchState;
       try {
         // Branch creation and its first workflow commit are one atomic fallback.

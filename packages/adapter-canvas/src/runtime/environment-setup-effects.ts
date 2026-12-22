@@ -1,8 +1,12 @@
 import {
+  commitSignedFileChange,
   ensureAzureServicePrincipal,
   assertSetupExecutionActive,
   isSetupExecutionInterrupted,
-  LEGACY_DEPLOY_WORKFLOW_FILE
+  LEGACY_DEPLOY_WORKFLOW_FILE,
+  readSignedCommitSnapshot,
+  type LegacyWorkflowDeleteTarget,
+  type SignedCommitPorts
 } from "@radius-project/core";
 import { createAzureRecoveryPort } from "../server/services/azure-setup-recovery.js";
 import type { RemediationView } from "@radius-project/core";
@@ -228,79 +232,46 @@ export function sleepMs(milliseconds: number): Promise<void> {
 
 export async function deleteLegacyDeployWorkflow(
   targetRepo: string,
-  executor?: SelectedGhExecutor,
-  beforeDelete?: () => Promise<boolean>,
-  branch?: string
+  executor: SelectedGhExecutor,
+  beforeDelete: (() => Promise<boolean>) | undefined,
+  target: LegacyWorkflowDeleteTarget
 ): Promise<boolean | "cancelled"> {
-  const path = ".github/workflows/" + LEGACY_DEPLOY_WORKFLOW_FILE;
-  const contentPath =
-    "/repos/" +
-    targetRepo +
-    "/contents/" +
-    path +
-    (branch ? "?ref=" + encodeURIComponent(branch) : "");
-  if (executor) {
-    const lookup = await executor.run(["api", contentPath, "--jq", ".sha"], {
-      timeout: 30000
-    });
-    const sha = lookup.code === 0 ? lookup.stdout.trim() : "";
-    if (!sha) return false;
-    if (beforeDelete && !(await beforeDelete())) return "cancelled";
-    // Answering `true` for a DELETE that failed would report a removal that did
-    // not happen, and the legacy workflow would keep double-triggering
-    // alongside the new dispatcher with nothing saying so.
-    const removed = await executor.run(
-      [
-        "api",
-        "--method",
-        "DELETE",
-        "/repos/" + targetRepo + "/contents/" + path,
-        "-f",
-        "message=Remove legacy Radius deploy workflow (replaced by run-rad-commands.yml)",
-        "-f",
-        "sha=" + sha,
-        ...(branch ? ["-f", "branch=" + branch] : [])
-      ],
-      { timeout: 30000 }
-    );
-    return removed.code === 0 || removed.code === "0";
-  }
-  return new Promise((resolve, reject) => {
-    cliExec(
-      "gh",
-      ["api", contentPath, "--jq", ".sha"],
-      { timeout: 30000 },
-      (err, stdout) => {
-        const sha = err ? "" : (stdout || "").trim();
-        if (!sha) {
-          resolve(false);
-          return;
-        }
-        void (async () => {
-          if (beforeDelete && !(await beforeDelete())) {
-            resolve("cancelled");
-            return;
-          }
-          cliExec(
-            "gh",
-            [
-              "api",
-              "--method",
-              "DELETE",
-              "/repos/" + targetRepo + "/contents/" + path,
-              "-f",
-              "message=Remove legacy Radius deploy workflow (replaced by run-rad-commands.yml)",
-              "-f",
-              "sha=" + sha,
-              ...(branch ? ["-f", "branch=" + branch] : [])
-            ],
-            { timeout: 30000 },
-            (deleteErr) => resolve(!deleteErr)
-          );
-        })().catch(reject);
-      }
-    );
+  const ports: SignedCommitPorts = {
+    read: (args) => executor.run(args, { timeout: 30000 }),
+    write: (body) =>
+      executor.run(["api", "graphql", "--input", "-"], {
+        timeout: 30000,
+        stdin: body
+      })
+  };
+  const file = {
+    repo: targetRepo,
+    branch: target.branch,
+    path: ".github/workflows/" + LEGACY_DEPLOY_WORKFLOW_FILE
+  };
+  const snapshot = await readSignedCommitSnapshot(ports, file);
+  if (snapshot.state !== "present") return false;
+  if (beforeDelete && !(await beforeDelete())) return "cancelled";
+  let stopped = false;
+  // Answering `true` for a delete that failed would report a removal that did
+  // not happen, and the legacy workflow would keep double-triggering alongside
+  // the new dispatcher with nothing saying so.
+  const outcome = await commitSignedFileChange(ports, {
+    ...file,
+    message:
+      "Remove legacy Radius deploy workflow (replaced by run-rad-commands.yml)",
+    change: { kind: "delete" },
+    snapshot,
+    // Rollback deletes the setup branch only while its head is Radius's own
+    // commit, so a removal there never lands on top of someone else's.
+    retryStale: !target.setupBranch,
+    beforeRetry: async () => {
+      stopped = !!beforeDelete && !(await beforeDelete());
+      return !stopped;
+    }
   });
+  if (stopped) return "cancelled";
+  return outcome.state === "committed";
 }
 
 export interface CleanupGitHubContext {
@@ -1797,6 +1768,9 @@ export async function preflightRepoAdmin(
     record
   });
   if (result.kind === "allowed" || result.kind === "ambiguous") return "";
+  if (result.kind === "empty-repository") {
+    return `${repo} has no commits yet. Radius adds its workflow files as commits on the default branch, so push an initial commit first, then set up the environment again.`;
+  }
   if (result.kind === "app-denied") {
     return describeMissingGitHubAppAccess(
       result.login,
