@@ -291,6 +291,7 @@ EOF
 
 rm -f "${RESULT_FILE}"
 if ENVIRONMENT="aks-dev" APP_FILE="app.bicep" RUNNER_TEMP="${TEST_ROOT}" \
+    RADIUS_ROUTES_VERIFY_GATEWAY="radius-system/radius" \
     GITHUB_ACTION_PATH="${fake_action}" bash -eo pipefail -c "
     source '${PROGRESS_LIB}'
     source '${PROLOGUE}'

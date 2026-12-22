@@ -79,6 +79,14 @@ result_file="$(sed -n 's/^RESULT=//p' "${FAKE_ENV}")"
 [[ ! -e "${result_file}" ]] || fail "the verify result file was left behind"
 [[ "${ROUTES_REJECTED_JSON}" == '[]' ]] || fail "accepted routes recorded rejections"
 
+# Without a Gateway from ensure, nothing runs.
+reset
+RADIUS_ROUTES_VERIFY_GATEWAY=""
+routes_verify_note_app_deploy
+verify
+[[ "${VERIFY_CODE}" == 0 && ! -f "${FAKE_ENV}" ]] ||
+    fail "verification ran without a Gateway from ensure"
+
 # A rejection fails the step and hands the rejected routes to the result.
 reset
 routes_verify_note_app_deploy deploy .radius/app.bicep -e prod

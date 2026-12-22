@@ -84,6 +84,8 @@ run_routes_verification() {
     local code=0
 
     [[ "${ROUTES_VERIFY_APP_DEPLOYED}" == "true" ]] || return 0
+    # ensure prepared no Gateway: the app has no routes, or a custom Recipe.
+    [[ -n "${RADIUS_ROUTES_VERIFY_GATEWAY:-}" ]] || return 0
     if [[ "${ROUTES_VERIFY_GROUP_SWITCHED}" == "true" ]]; then
         ROUTES_VERIFY_SKIP_REASON="the commands switch the resource group"
     fi
