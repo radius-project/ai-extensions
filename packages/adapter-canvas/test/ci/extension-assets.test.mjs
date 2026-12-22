@@ -210,8 +210,11 @@ describe(".github/extension release assets", () => {
       "delete-azure.yml",
       "delete-environment-aws.yml",
       "delete-environment-azure.yml",
+      "delete-environment-gcp.yml",
+      "delete-gcp.yml",
       "run-rad-commands-aws.yml",
-      "run-rad-commands-azure.yml"
+      "run-rad-commands-azure.yml",
+      "run-rad-commands-gcp.yml"
     ]);
     for (const { file, job, step } of callers) {
       // Environment-delete jobs bind the environment without a deployment
@@ -222,11 +225,16 @@ describe(".github/extension release assets", () => {
         : job.environment?.name;
       expect(environment, file).toBe("${{ inputs.environment }}");
       // AWS workflows fall back to the AWS-only edge default the extension
-      // fills in; Azure workflows use the shared release default.
+      // fills in; Azure workflows use the shared release default. GCP
+      // workflows install the prototype build the repository pins instead.
       expect(step.with?.["release-override"], file).toBe(
         file.includes("aws") ?
           "${{ vars.RADIUS_RELEASE_OVERRIDE || '{{AWS_RADIUS_RELEASE_OVERRIDE}}' }}"
+        : file.includes("gcp") ? undefined
         : "${{ vars.RADIUS_RELEASE_OVERRIDE }}"
+      );
+      expect(step.with?.prototype, file).toBe(
+        file.includes("gcp") ? "${{ vars.RADIUS_GCP_PROTOTYPE }}" : undefined
       );
       // Only AWS workflows may install edge; Azure leaves the input unset.
       expect(step.with?.["allow-edge"], file).toBe(
@@ -323,7 +331,7 @@ describe(".github/extension release assets", () => {
       });
     });
 
-    expect(callers).toHaveLength(6);
+    expect(callers).toHaveLength(9);
     for (const caller of callers) {
       const aws = caller.file.includes("aws");
       // Only the AWS deploy sends write-only values. A delete must not need

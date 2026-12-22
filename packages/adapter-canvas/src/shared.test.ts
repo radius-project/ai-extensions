@@ -155,10 +155,24 @@ describe("credential profiles", () => {
     expect(list[0].subscriptionId).toBe("s2");
   });
 
-  it("defaults an unknown provider to azure and keeps aws when given", () => {
+  it("defaults an unknown provider to azure and keeps aws and gcp when given", () => {
     expect(
-      saveCredentialProfile(REPO, { name: "a", provider: "gcp" })?.provider
+      saveCredentialProfile(REPO, { name: "a", provider: "oci" })?.provider
     ).toBe("azure");
+    expect(
+      saveCredentialProfile(REPO, {
+        name: "c",
+        provider: "gcp",
+        projectId: "contoso-dev",
+        projectNumber: "123456789012",
+        region: "us-central1"
+      })
+    ).toMatchObject({
+      provider: "gcp",
+      projectId: "contoso-dev",
+      projectNumber: "123456789012",
+      region: "us-central1"
+    });
     expect(
       saveCredentialProfile(REPO, {
         name: "b",

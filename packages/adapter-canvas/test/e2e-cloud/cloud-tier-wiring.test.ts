@@ -287,7 +287,7 @@ describe("the cloud Playwright config for AWS", () => {
   );
 
   it("fails to load for an unknown cloud instead of running the wrong journey", async () => {
-    await expect(loadConfig("gcp")).rejects.toThrow(CLOUD_E2E_CLOUD_ENV);
+    await expect(loadConfig("oci")).rejects.toThrow(CLOUD_E2E_CLOUD_ENV);
   });
 });
 
@@ -297,7 +297,8 @@ describe("the cloud tier's file sets", () => {
     const specs = files.filter((file) => file.endsWith(".spec.ts"));
     expect(specs.sort()).toEqual([
       "aws-environment.cloud.spec.ts",
-      "create-environment.cloud.spec.ts"
+      "create-environment.cloud.spec.ts",
+      "gcp-environment.cloud.spec.ts"
     ]);
     expect(specs.every((file) => file.endsWith(".cloud.spec.ts"))).toBe(true);
   });

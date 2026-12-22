@@ -148,6 +148,7 @@ export function pageStateCases(
         ...repository,
         activeSubtab: "environments",
         awsEnabled: false,
+        gcpEnabled: false,
         mutationNonce
       },
       marker: "env-subtabs"

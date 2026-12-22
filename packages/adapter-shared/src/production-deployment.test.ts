@@ -15,8 +15,10 @@ import {
   DEPLOY_RAD_COMMANDS_STEP,
   DEPLOY_DISPATCHER_FILE,
   DEPLOY_AWS_FILE,
+  DEPLOY_GCP_FILE,
   generateDeployWorkflow,
   stripAwsDispatcherJob,
+  stripGcpDispatcherJob,
   stripWorkflowRunTrigger
 } from "@radius-project/core";
 import { deploymentTemplates } from "../test/fixtures/deployment-workflows.js";
@@ -78,8 +80,11 @@ function fixture(
     options.committedTemplates ?? deploymentTemplates
   );
   delete generated[DEPLOY_AWS_FILE];
-  generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
-    stripWorkflowRunTrigger(generated[DEPLOY_DISPATCHER_FILE])
+  delete generated[DEPLOY_GCP_FILE];
+  generated[DEPLOY_DISPATCHER_FILE] = stripGcpDispatcherJob(
+    stripAwsDispatcherJob(
+      stripWorkflowRunTrigger(generated[DEPLOY_DISPATCHER_FILE])
+    )
   );
   const http = (value: unknown) => "HTTP/2 200\n\n" + JSON.stringify(value);
   const execute: ProductionDeploymentPorts["execute"] = (

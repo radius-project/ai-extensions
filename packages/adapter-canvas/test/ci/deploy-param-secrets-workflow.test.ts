@@ -32,7 +32,8 @@ const EXTENSION = path.resolve(
 const ACTION_DIRECTORY = path.join(EXTENSION, "actions", "run-rad-commands");
 const PROVIDER_WORKFLOWS = [
   "run-rad-commands-aws.yml",
-  "run-rad-commands-azure.yml"
+  "run-rad-commands-azure.yml",
+  "run-rad-commands-gcp.yml"
 ];
 const COLLECT_STEP = "Collect application parameter secrets";
 const WHOLE_SECRETS_CONTEXT =
