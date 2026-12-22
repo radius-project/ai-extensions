@@ -1958,11 +1958,13 @@ export function createProductionCanvasServerRuntime(
       ) {
         return null;
       }
+      // A refused model is a revision too, so the page rebuilds the graph and
+      // shows the refusal.
       const model = await resolveWorkspaceBicep(
         state,
         state.graphTargetRepo,
         state.graphBranch
-      );
+      ).catch((error: unknown) => ({ content: errorMessage(error) }));
       // Model content only: the revision must not move when a staged-artifact
       // fingerprint changes, or every stage would look like a model edit.
       return model ? graphDefinitionHash(model.content, "") : null;
