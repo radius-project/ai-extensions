@@ -1,6 +1,9 @@
 # yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
 ---
 name: Cloud E2E
+# Names the AWS case a run tests, so a release check can find the runs that
+# proved it (docs/eng/RELEASE_RUNBOOK.md).
+run-name: ${{ github.event.schedule == '32 3 * * 1' && 'Cloud E2E (weekly force-delete case)' || github.event.schedule == '42 3 * * 1' && 'Cloud E2E (weekly S3 case)' || inputs.aws-force-delete-case && 'Cloud E2E (force-delete case)' || inputs.aws-s3-case && 'Cloud E2E (S3 case)' || 'Cloud E2E' }}
 
 # The twelfth test layer, and the only one that touches a real cloud. It runs
 # `pnpm test:cloud` against real Microsoft Graph, real Azure Resource Manager,
@@ -35,6 +38,19 @@ on:
     # 04:23 UTC, once daily. Offset from the other scheduled workflows so they
     # do not contend. Runs share one precreated AKS cluster and remain serialized.
     - cron: "23 4 * * *"
+    # Weekly, the two AWS cases the nightly can't fit, each in its own run,
+    # because together they'd pass the 360-minute job limit. The concurrency
+    # group below queues the second behind the first. The force-delete run
+    # takes about 2h05m and the S3 run about 2h20m, so both finish about 8:00
+    # AM Pacific on Monday, in daylight or standard time, long after the
+    # nightly and before the next cleanup. A failed case can leave state that fails the next run's
+    # preflight; see "Weekly extended runs" in docs/eng/CLOUD_E2E_RUNBOOK.md.
+    #   - The force-delete case (#1301), first.
+    - cron: "32 3 * * 1"
+      timezone: America/Los_Angeles
+    #   - The S3 case (radius-project/radius#14106).
+    - cron: "42 3 * * 1"
+      timezone: America/Los_Angeles
   workflow_dispatch:
     inputs:
       radius-version:
@@ -45,9 +61,11 @@ on:
       # Where the journey drives the Radius canvas. "harness" is the production
       # path: this checkout's canvas in headless Chromium on Linux.
       # "copilot-app" is opt-in: the GitHub Copilot desktop app on Windows,
-      # where the Radius agent first models the clean fixture. A scheduled run
-      # has no inputs, so it reads the optional repository variable
-      # AIEXT_CLOUD_E2E_CANVAS_HOST and otherwise uses "harness".
+      # where the Radius agent first models the clean fixture. The nightly has
+      # no inputs, so it reads the optional repository variable
+      # AIEXT_CLOUD_E2E_CANVAS_HOST and otherwise uses "harness". The weekly
+      # runs always use "harness", because the AWS journey they exist for runs
+      # only there.
       canvas-host:
         description: Canvas host for the journey
         type: choice
@@ -70,10 +88,18 @@ on:
         default: default
       # The S3 case deletes the app while its bucket has an object, which
       # Radius retries for about 41 minutes before it fails
-      # (radius-project/radius#14106). So it runs only in a dispatched run,
-      # never on the schedule. It needs the recipe stage on.
+      # (radius-project/radius#14106). So the nightly never runs it; its own
+      # weekly run does, or a dispatched one. It needs the recipe stage on.
       aws-s3-case:
         description: Run the AWS S3 non-empty bucket case (needs the recipe stage on)
+        type: boolean
+        default: false
+      # The force-delete case deletes the failed deploy's app without a
+      # redeploy: Radius refuses the ordinary delete, and the canvas forces it
+      # (#1301). Its own weekly run runs it, or a dispatched one. It needs the
+      # recipe stage on, and can't run with the S3 case.
+      aws-force-delete-case:
+        description: Run the AWS force-delete case (needs the recipe stage on; not with the S3 case)
         type: boolean
         default: false
 
@@ -115,7 +141,7 @@ jobs:
     # whole point of the tier. Browsers are installed explicitly below instead.
     # The opt-in Copilot app host needs Windows: the app is Tauri + WebView2,
     # and only WebView2 exposes a CDP port.
-    runs-on: ${{ (inputs.canvas-host || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') == 'copilot-app' && 'windows-2025' || 'ubuntu-24.04' }}
+    runs-on: ${{ (inputs.canvas-host || github.event_name == 'schedule' && github.event.schedule != '23 4 * * *' && 'harness' || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') == 'copilot-app' && 'windows-2025' || 'ubuntu-24.04' }}
     # Strictly greater than the sum of both clouds' Playwright suite timeouts
     # in packages/adapter-canvas/playwright.cloud.config.ts. The ordering is
     # the requirement: Playwright must be the thing that gives up first,
@@ -139,7 +165,7 @@ jobs:
       # an ordinary `pnpm test` is never broken by absent credentials.
       RADIUS_CLOUD_E2E: "1"
       # Read by playwright.cloud.config.ts and the spec. See the input above.
-      RADIUS_CLOUD_E2E_CANVAS_HOST: ${{ (inputs.canvas-host || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') }}
+      RADIUS_CLOUD_E2E_CANVAS_HOST: ${{ (inputs.canvas-host || github.event_name == 'schedule' && github.event.schedule != '23 4 * * *' && 'harness' || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness') }}
       # Remote workflow actions must come from the same source as either host,
       # including support for the selected Radius release.
       RADIUS_SOURCE_REF: ${{ github.sha }}
@@ -502,9 +528,11 @@ jobs:
         working-directory: packages/adapter-canvas
         env:
           RADIUS_CLOUD_E2E_CLOUD: aws
-          # Empty on a scheduled run, so the journey uses its source defaults.
+          # Empty on a scheduled run, so the journey uses its source defaults,
+          # except that each weekly run turns on its own case.
           RADIUS_CLOUD_E2E_AWS_RECIPE_STAGE: ${{ inputs.aws-recipe-stage != 'default' && inputs.aws-recipe-stage || '' }}
-          RADIUS_CLOUD_E2E_AWS_S3_CASE: ${{ inputs.aws-s3-case && 'on' || '' }}
+          RADIUS_CLOUD_E2E_AWS_S3_CASE: ${{ (inputs.aws-s3-case || github.event.schedule == '42 3 * * 1') && 'on' || '' }}
+          RADIUS_CLOUD_E2E_AWS_FORCE_DELETE_CASE: ${{ (inputs.aws-force-delete-case || github.event.schedule == '32 3 * * 1') && 'on' || '' }}
           AIEXT_CLOUD_E2E_AWS_ROLE_ARN: ${{ vars.AIEXT_CLOUD_E2E_AWS_ROLE_ARN }}
           AIEXT_CLOUD_E2E_AWS_REGION: ${{ vars.AIEXT_CLOUD_E2E_AWS_REGION }}
           AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME: ${{ vars.AIEXT_CLOUD_E2E_AWS_EKS_CLUSTER_NAME }}
@@ -703,10 +731,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULT: cloud-e2e=${{ needs.cloud-e2e.result }} (Azure ${{ needs.cloud-e2e.outputs.azure || 'skipped' }}, AWS ${{ needs.cloud-e2e.outputs.aws || 'skipped' }})
-          SCHEDULE_FAILED: ${{ needs.cloud-e2e.result != 'success' }}
+          # A weekly run exists to test its AWS case, so it fails when the AWS
+          # journey didn't run and pass, even if the job did.
+          SCHEDULE_FAILED: ${{ needs.cloud-e2e.result != 'success' || github.event.schedule != '23 4 * * *' && needs.cloud-e2e.outputs.aws != 'success' }}
+          # One issue per schedule, so a run that passes clears only its own.
+          ISSUE_TITLE: ${{ github.event.schedule == '32 3 * * 1' && 'Cloud E2E weekly force-delete case failure' || github.event.schedule == '42 3 * * 1' && 'Cloud E2E weekly S3 case failure' || 'Cloud E2E scheduled failure' }}
         shell: bash
         run: |
-          title="Cloud E2E scheduled failure"
+          title="$ISSUE_TITLE"
           issue_number="$(gh issue list \
             --repo "$GITHUB_REPOSITORY" \
             --state open \

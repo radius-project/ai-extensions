@@ -7,10 +7,11 @@ import {
 import { GH_GIT_CREDENTIAL_ARGS } from "./github-fixture.js";
 
 // The failed-deploy stages' rules. The stages deploy a model whose one secret
-// Kubernetes rejects to the second environment, then its fix, then delete the
-// app with an ordinary delete. Each model is committed onto the fixture's
-// default branch for the deploy, and the profile's baseline model put back
-// after it.
+// Kubernetes rejects to the second environment. Then either its fix deploys
+// and an ordinary delete removes the app, or, in the force-delete case, an
+// ordinary delete is refused and a forced one removes the app. Each model is
+// committed onto the fixture's default branch for the deploy, and the
+// profile's baseline model put back after it.
 
 /** The failed deploy's one resource, a `Radius.Security/secrets`. */
 export const FAILED_DEPLOY_RESOURCE = "rejected";
@@ -62,6 +63,105 @@ export function judgeFailedDeployRun(input: {
       []
     : [
         `${run}'s log doesn't say "${KUBERNETES_KEY_REJECTION}", so the deploy failed for another reason.`
+      ])
+  ];
+}
+
+// A Bicep recipe deployment's full ID, as Radius names it in a failed deploy
+// and in the delete that can't inventory it.
+const RECIPE_DEPLOYMENT_ID =
+  /\/planes\/radius\/local\/resourceGroups\/[\w.-]+\/providers\/Microsoft\.Resources\/deployments\/recipe\d+/g;
+
+/**
+ * The one recipe deployment the failed deploy left pending, read from its
+ * run's log. It throws when the log names none, or more than one, because the
+ * force-delete case then can't tell which deployment the delete must name.
+ */
+export function readFailedRecipeDeploymentId(
+  runId: string,
+  log: string
+): string {
+  const ids = [...new Set(log.match(RECIPE_DEPLOYMENT_ID) ?? [])];
+  if (ids.length !== 1)
+    throw new Error(
+      `Deploy workflow run ${runId}'s log names ${ids.length === 0 ? "no recipe deployment" : `${ids.length} recipe deployments (${ids.join(", ")})`}; the failed deploy should leave exactly one.`
+    );
+  return ids[0] as string;
+}
+
+/** The code Radius refuses a delete with when it can't inventory a deployment. */
+export const CLEANUP_INVENTORY_UNAVAILABLE =
+  "RecipeCleanupInventoryUnavailable";
+/** What the delete action prints before a forced `rad` delete. */
+export const FORCING_THE_DELETE = "Forcing the delete:";
+/** What `rad --force` prints for the recipe deployments it skipped. */
+export const FORCED_DELETE_SKIPPED = "could not confirm which resources";
+
+/**
+ * How the ordinary delete after the failed deploy differs from one Radius
+ * refused because it can't inventory that deploy's recipe deployment
+ * (radius-project/radius#13841): it must have concluded `failure`, without
+ * force, on that code and that deployment.
+ */
+export function judgeInventoryRefusedDeleteRun(input: {
+  readonly runId: string;
+  readonly conclusion: string;
+  readonly log: string;
+  readonly deploymentId: string;
+}): string[] {
+  const run = `Delete workflow run ${input.runId}`;
+  if (input.conclusion !== "failure")
+    return [
+      `${run} concluded ${input.conclusion || "with no conclusion"}, not failure.${input.conclusion === "success" ? " Radius deleted the app without inventorying the failed deploy's recipe deployment; check whether radius-project/radius#13841's refusal changed." : ""}`
+    ];
+  return [
+    ...(input.log.includes(FORCING_THE_DELETE) ?
+      [`${run} forced the delete; the first delete must be an ordinary one.`]
+    : []),
+    ...(input.log.includes(CLEANUP_INVENTORY_UNAVAILABLE) ?
+      []
+    : [
+        `${run}'s log doesn't say "${CLEANUP_INVENTORY_UNAVAILABLE}", so the delete failed for another reason.`
+      ]),
+    ...(input.log.includes(input.deploymentId) ?
+      []
+    : [
+        `${run}'s log doesn't name the failed deploy's recipe deployment ${input.deploymentId}.`
+      ])
+  ];
+}
+
+/**
+ * How the forced delete differs from one that went through and reported the
+ * failed deploy's recipe deployment as skipped: it must have concluded
+ * `success`, with force, and `rad` must have named that deployment.
+ */
+export function judgeForcedDeleteRun(input: {
+  readonly runId: string;
+  readonly conclusion: string;
+  readonly log: string;
+  readonly deploymentId: string;
+}): string[] {
+  const run = `Delete workflow run ${input.runId}`;
+  if (input.conclusion !== "success")
+    return [
+      `${run} concluded ${input.conclusion || "with no conclusion"}, not success.`
+    ];
+  return [
+    ...(input.log.includes(FORCING_THE_DELETE) ?
+      []
+    : [
+        `${run}'s log doesn't say "${FORCING_THE_DELETE}", so it wasn't forced.`
+      ]),
+    ...(input.log.includes(FORCED_DELETE_SKIPPED) ?
+      []
+    : [
+        `${run}'s log doesn't say "${FORCED_DELETE_SKIPPED}", so rad reported no skipped recipe deployment.`
+      ]),
+    ...(input.log.includes(input.deploymentId) ?
+      []
+    : [
+        `${run}'s log doesn't name the failed deploy's recipe deployment ${input.deploymentId}.`
       ])
   ];
 }

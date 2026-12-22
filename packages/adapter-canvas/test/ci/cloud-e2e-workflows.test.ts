@@ -41,9 +41,11 @@ import { resolveAwsCleanupConfig } from "../e2e-cloud/support/aws-cloud-cleanup.
 import { AWS_CLEANUP_APP_TOKEN_PERMISSIONS } from "../e2e-cloud/support/aws-cloud-cleanup-ports.js";
 import { AWS_JOURNEY_VARIABLES } from "../e2e-cloud/support/aws-environment-journey.js";
 import {
+  AWS_FORCE_DELETE_CASE_ENV,
   AWS_JOURNEY_PROFILES,
   AWS_RECIPE_STAGE_ENV,
-  AWS_S3_CASE_ENV
+  AWS_S3_CASE_ENV,
+  resolveAwsJourneyProfile
 } from "../e2e-cloud/support/aws-journey-profile.js";
 import {
   AWS_ENVIRONMENT_NAME_PREFIX,
@@ -64,6 +66,10 @@ import {
 } from "../support/azure-cleanup-cluster.js";
 import { requireStepBash } from "../support/bash.js";
 import { FakeKubectl, startFakeKubectl } from "../support/fake-kubectl.js";
+import {
+  evaluateWorkflowValue,
+  type ExpressionContext
+} from "../support/github-expression.js";
 
 const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -99,6 +105,7 @@ interface WorkflowJob {
 }
 
 interface Workflow {
+  readonly "run-name"?: string;
   readonly on?: Record<string, unknown>;
   readonly permissions?: Record<string, string>;
   readonly env?: Record<string, string>;
@@ -123,6 +130,41 @@ async function parseWorkflow(file: string): Promise<Workflow> {
 
 function steps(job: WorkflowJob | undefined): readonly WorkflowStep[] {
   return job?.steps ?? [];
+}
+
+// cloud-e2e.yml's schedules: the nightly, then each weekly AWS case.
+const NIGHTLY = "23 4 * * *";
+const WEEKLY_FORCE_DELETE = "32 3 * * 1";
+const WEEKLY_S3 = "42 3 * * 1";
+
+/** The expression contexts of a run one schedule started. */
+function scheduledRun(
+  cron: string,
+  vars: Record<string, string> = {}
+): ExpressionContext {
+  return {
+    github: { event_name: "schedule", event: { schedule: cron } },
+    inputs: {},
+    vars
+  };
+}
+
+/** The expression contexts of a run dispatched with these inputs. */
+function dispatchedRun(
+  inputs: Record<string, string | boolean>,
+  vars: Record<string, string> = {}
+): ExpressionContext {
+  return {
+    github: { event_name: "workflow_dispatch", event: {} },
+    inputs: {
+      "canvas-host": "harness",
+      "aws-recipe-stage": "default",
+      "aws-s3-case": false,
+      "aws-force-delete-case": false,
+      ...inputs
+    },
+    vars
+  };
 }
 
 // The conditions an expression requires on its own, split at its top-level
@@ -388,8 +430,7 @@ describe("cloud-e2e.yml", () => {
 
   it("uses the harness host unless a run opts in to the Copilot app", async () => {
     const workflow = await parseWorkflow(RUN_WORKFLOW);
-    const host =
-      "(inputs.canvas-host || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness')";
+    const host = `(inputs.canvas-host || github.event_name == 'schedule' && github.event.schedule != '${NIGHTLY}' && 'harness' || vars.AIEXT_CLOUD_E2E_CANVAS_HOST || 'harness')`;
     const dispatch = workflow.on?.workflow_dispatch as {
       inputs?: Record<
         string,
@@ -413,7 +454,45 @@ describe("cloud-e2e.yml", () => {
     );
   });
 
-  it("lets only a dispatched run pick the AWS journey's profile, and only for the AWS step", async () => {
+  it.each([
+    ["the nightly, by default", scheduledRun(NIGHTLY), "harness"],
+    [
+      "the nightly, when the variable picks the app",
+      scheduledRun(NIGHTLY, { AIEXT_CLOUD_E2E_CANVAS_HOST: "copilot-app" }),
+      "copilot-app"
+    ],
+    // The weekly runs exist for AWS cases, which only the harness runs.
+    [
+      "the weekly force-delete run, whatever the variable",
+      scheduledRun(WEEKLY_FORCE_DELETE, {
+        AIEXT_CLOUD_E2E_CANVAS_HOST: "copilot-app"
+      }),
+      "harness"
+    ],
+    [
+      "the weekly S3 run, whatever the variable",
+      scheduledRun(WEEKLY_S3, { AIEXT_CLOUD_E2E_CANVAS_HOST: "copilot-app" }),
+      "harness"
+    ],
+    [
+      "a dispatched run, by its input over the variable",
+      dispatchedRun(
+        { "canvas-host": "copilot-app" },
+        { AIEXT_CLOUD_E2E_CANVAS_HOST: "harness" }
+      ),
+      "copilot-app"
+    ]
+  ] as const)("runs %s on the %s host", async (_label, run, host) => {
+    const job = (await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"];
+    expect(
+      evaluateWorkflowValue(job?.env?.RADIUS_CLOUD_E2E_CANVAS_HOST ?? "", run)
+    ).toBe(host);
+    expect(evaluateWorkflowValue(job?.["runs-on"] ?? "", run)).toBe(
+      host === "copilot-app" ? "windows-2025" : "ubuntu-24.04"
+    );
+  });
+
+  it("lets a dispatched run pick the AWS journey's profile, and only for the AWS step", async () => {
     const workflow = await parseWorkflow(RUN_WORKFLOW);
     const dispatch = workflow.on?.workflow_dispatch as {
       inputs?: Record<
@@ -430,27 +509,122 @@ describe("cloud-e2e.yml", () => {
       type: "boolean",
       default: false
     });
+    expect(dispatch.inputs?.["aws-force-delete-case"]).toMatchObject({
+      type: "boolean",
+      default: false
+    });
 
     const all = steps(workflow.jobs?.["cloud-e2e"]);
     const aws = all.find((step) => step.name === "Run AWS Cloud E2E");
-    // A scheduled run has no inputs, so both are empty and the source
-    // defaults apply.
-    expect(aws?.env?.[AWS_RECIPE_STAGE_ENV]).toBe(
-      "${{ inputs.aws-recipe-stage != 'default' && inputs.aws-recipe-stage || '' }}"
-    );
-    expect(aws?.env?.[AWS_S3_CASE_ENV]).toBe(
-      "${{ inputs.aws-s3-case && 'on' || '' }}"
-    );
-    for (const step of all.filter((item) => item !== aws)) {
-      expect(step.env ?? {}, step.name).not.toHaveProperty(
-        AWS_RECIPE_STAGE_ENV
-      );
-      expect(step.env ?? {}, step.name).not.toHaveProperty(AWS_S3_CASE_ENV);
-    }
-    expect(workflow.jobs?.["cloud-e2e"]?.env).not.toHaveProperty(
-      AWS_RECIPE_STAGE_ENV
-    );
+    const switches = [
+      AWS_RECIPE_STAGE_ENV,
+      AWS_S3_CASE_ENV,
+      AWS_FORCE_DELETE_CASE_ENV
+    ];
+    for (const name of switches) expect(aws?.env).toHaveProperty(name);
+    for (const step of all.filter((item) => item !== aws))
+      for (const name of switches)
+        expect(step.env ?? {}, step.name).not.toHaveProperty(name);
+    for (const name of switches)
+      expect(workflow.jobs?.["cloud-e2e"]?.env).not.toHaveProperty(name);
   });
+
+  it("runs the nightly at 04:23 UTC and each weekly AWS case early Monday, Pacific time, 10 minutes apart", async () => {
+    const workflow = await parseWorkflow(RUN_WORKFLOW);
+    expect(workflow.on?.schedule).toEqual([
+      { cron: NIGHTLY },
+      { cron: WEEKLY_FORCE_DELETE, timezone: "America/Los_Angeles" },
+      { cron: WEEKLY_S3, timezone: "America/Los_Angeles" }
+    ]);
+  });
+
+  it.each([
+    // A scheduled run has no inputs, so the nightly takes the source defaults.
+    ["the nightly", scheduledRun(NIGHTLY), "recipes"],
+    [
+      "the weekly force-delete run",
+      scheduledRun(WEEKLY_FORCE_DELETE),
+      "force-delete-case"
+    ],
+    ["the weekly S3 run", scheduledRun(WEEKLY_S3), "s3-case"],
+    ["a default dispatch", dispatchedRun({}), "recipes"],
+    [
+      "a dispatch without the recipe stage",
+      dispatchedRun({ "aws-recipe-stage": "off" }),
+      "baseline"
+    ],
+    [
+      "a dispatch of the S3 case",
+      dispatchedRun({ "aws-s3-case": true }),
+      "s3-case"
+    ],
+    [
+      "a dispatch of the force-delete case",
+      dispatchedRun({ "aws-force-delete-case": true }),
+      "force-delete-case"
+    ]
+  ] as const)("gives %s the %s profile", async (_label, run, profile) => {
+    const aws = steps(
+      (await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"]
+    ).find((step) => step.name === "Run AWS Cloud E2E");
+    const env = Object.fromEntries(
+      [AWS_RECIPE_STAGE_ENV, AWS_S3_CASE_ENV, AWS_FORCE_DELETE_CASE_ENV].map(
+        (name) => [
+          name,
+          String(evaluateWorkflowValue(aws?.env?.[name] ?? "", run) ?? "")
+        ]
+      )
+    );
+    expect(resolveAwsJourneyProfile(env)).toBe(profile);
+  });
+
+  it("refuses a dispatch of both AWS cases, which don't fit in one job", async () => {
+    const aws = steps(
+      (await parseWorkflow(RUN_WORKFLOW)).jobs?.["cloud-e2e"]
+    ).find((step) => step.name === "Run AWS Cloud E2E");
+    const run = dispatchedRun({
+      "aws-s3-case": true,
+      "aws-force-delete-case": true
+    });
+    const env = Object.fromEntries(
+      [AWS_S3_CASE_ENV, AWS_FORCE_DELETE_CASE_ENV].map((name) => [
+        name,
+        String(evaluateWorkflowValue(aws?.env?.[name] ?? "", run) ?? "")
+      ])
+    );
+    expect(() => resolveAwsJourneyProfile(env)).toThrow("don't fit in one job");
+  });
+
+  it.each([
+    ["the nightly", scheduledRun(NIGHTLY), "Cloud E2E"],
+    [
+      "the weekly force-delete run",
+      scheduledRun(WEEKLY_FORCE_DELETE),
+      "Cloud E2E (weekly force-delete case)"
+    ],
+    [
+      "the weekly S3 run",
+      scheduledRun(WEEKLY_S3),
+      "Cloud E2E (weekly S3 case)"
+    ],
+    ["a default dispatch", dispatchedRun({}), "Cloud E2E"],
+    [
+      "a dispatch of the force-delete case",
+      dispatchedRun({ "aws-force-delete-case": true }),
+      "Cloud E2E (force-delete case)"
+    ],
+    [
+      "a dispatch of the S3 case",
+      dispatchedRun({ "aws-s3-case": true }),
+      "Cloud E2E (S3 case)"
+    ]
+  ] as const)(
+    "names %s %j, so a release check can find the case it ran",
+    async (_label, run, name) => {
+      const workflow = await parseWorkflow(RUN_WORKFLOW);
+      expect(evaluateWorkflowValue(workflow["run-name"] ?? "", run)).toBe(name);
+    }
+  );
 
   it("installs only what the selected canvas host drives", async () => {
     const workflow = await parseWorkflow(RUN_WORKFLOW);
@@ -1459,6 +1633,46 @@ describe("cloud-e2e.yml AWS steps", () => {
     expect(result).toContain("Azure ${{ needs.cloud-e2e.outputs.azure");
     expect(result).toContain("AWS ${{ needs.cloud-e2e.outputs.aws");
   });
+
+  it("opens the issue named by its schedule, so a run that passes clears only its own", async () => {
+    const notify = steps(
+      (await parseWorkflow(RUN_WORKFLOW)).jobs?.["notify-scheduled-result"]
+    )[0];
+    const title = (cron: string) =>
+      evaluateWorkflowValue(notify?.env?.ISSUE_TITLE ?? "", scheduledRun(cron));
+    expect([NIGHTLY, WEEKLY_FORCE_DELETE, WEEKLY_S3].map(title)).toEqual([
+      "Cloud E2E scheduled failure",
+      "Cloud E2E weekly force-delete case failure",
+      "Cloud E2E weekly S3 case failure"
+    ]);
+    expect(notify?.run).toContain('title="$ISSUE_TITLE"');
+    expect(notify?.run).not.toContain('title="Cloud E2E scheduled failure"');
+  });
+
+  it.each([
+    [NIGHTLY, "success", "success", false],
+    [NIGHTLY, "success", "skipped", false],
+    [NIGHTLY, "failure", "failure", true],
+    [WEEKLY_FORCE_DELETE, "success", "success", false],
+    // A weekly run that didn't run its AWS case, or didn't pass it, failed.
+    [WEEKLY_FORCE_DELETE, "success", "skipped", true],
+    [WEEKLY_S3, "success", "skipped", true],
+    [WEEKLY_S3, "failure", "failure", true]
+  ] as const)(
+    "reports the %s run with job %s and AWS %s as failed: %s",
+    async (cron, result, aws, failed) => {
+      const notify = steps(
+        (await parseWorkflow(RUN_WORKFLOW)).jobs?.["notify-scheduled-result"]
+      )[0];
+      const run = {
+        ...scheduledRun(cron),
+        needs: { "cloud-e2e": { result, outputs: { aws } } }
+      };
+      expect(
+        evaluateWorkflowValue(notify?.env?.SCHEDULE_FAILED ?? "", run)
+      ).toBe(failed);
+    }
+  );
 });
 
 describe("cloud-e2e-cleanup.yml", () => {

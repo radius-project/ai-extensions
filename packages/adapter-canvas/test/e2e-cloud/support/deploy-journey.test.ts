@@ -24,6 +24,9 @@ import {
   describeDeployFailure,
   describeProblems,
   findDeleteEnvironmentRefusalProblems,
+  findForcedDeleteProblems,
+  FORCED_DELETE_SKIPPED_NOTICE,
+  type ForcedDeleteEvidence,
   findDeployedApplicationProblems,
   findSurvivingArtifactProblems,
   isDeploymentDeletionSettled,
@@ -1135,8 +1138,79 @@ describe("refuseForcedDelete", () => {
     ]
   ])("refuses a forced delete (%#)", (evidence, message) => {
     expect(() => refuseForcedDelete(evidence, "demo", "dev")).toThrow(
-      `${message} The journey never forces a delete; the Cloud E2E cleanup workflow removes what is left.`
+      `${message} Only the force-delete case forces a delete; the Cloud E2E cleanup workflow removes what is left.`
     );
+  });
+});
+
+describe("findForcedDeleteProblems", () => {
+  const DEPLOYMENT =
+    "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1797916298178860950";
+  const RUN = "https://github.com/owner/fixture/actions/runs/77";
+  const forced: ForcedDeleteEvidence = {
+    dialogDeployments: [DEPLOYMENT],
+    requestBody: { force: true, application: "demo" },
+    runUrl: RUN,
+    forcedResultRunUrls: [RUN],
+    status: `Deployment of application demo in environment dev has been successfully deleted. ${FORCED_DELETE_SKIPPED_NOTICE}, so resources they created may remain: ${DEPLOYMENT}. Check your cloud provider for them and remove them by hand.`
+  };
+  const subject = 'the forced delete of deployment "demo" in environment "dev"';
+  const problems = (evidence: ForcedDeleteEvidence) =>
+    findForcedDeleteProblems(evidence, DEPLOYMENT, "demo", "dev");
+
+  it("accepts a forced delete that offered, sent, and reported the deployment", () => {
+    expect(problems(forced)).toEqual([]);
+  });
+
+  it("refuses a dialog that listed another deployment, or none", () => {
+    const other = DEPLOYMENT.replace("recipe1797", "recipe2797");
+    expect(problems({ ...forced, dialogDeployments: [other] })).toEqual([
+      `The force dialog for ${subject} didn't list recipe deployment ${DEPLOYMENT}; it listed ${other}.`
+    ]);
+    expect(problems({ ...forced, dialogDeployments: [] })).toEqual([
+      `The force dialog for ${subject} didn't list recipe deployment ${DEPLOYMENT}; it listed none.`
+    ]);
+  });
+
+  it.each([{ force: false }, {}, "not an object", undefined])(
+    "refuses a request that wasn't forced (%j)",
+    (requestBody) => {
+      expect(problems({ ...forced, requestBody })).toEqual([
+        `The canvas didn't send ${subject} with force.`
+      ]);
+    }
+  );
+
+  it("refuses a dispatch with no run URL, since the skipped list then can't be read", () => {
+    expect(
+      problems({ ...forced, runUrl: "", forcedResultRunUrls: [] })
+    ).toEqual([
+      `The dispatch of ${subject} answered with no workflow run URL, so the canvas can't read which recipe deployments Radius skipped.`
+    ]);
+  });
+
+  it("refuses a page that read another run's result, or none", () => {
+    const other = RUN.replace("/77", "/78");
+    for (const forcedResultRunUrls of [[other], []])
+      expect(problems({ ...forced, forcedResultRunUrls })).toEqual([
+        `The canvas never read the result of ${subject} from run ${RUN}.`
+      ]);
+  });
+
+  it("refuses a status that never reported the deletion or the skipped deployment", () => {
+    const status = "Force deleting deployment of application demo…";
+    expect(problems({ ...forced, status })).toEqual([
+      `The Deployments page didn't report ${subject} as done: "${status}".`,
+      `The Deployments page didn't list recipe deployment ${DEPLOYMENT} as skipped by ${subject}: "${status}".`
+    ]);
+  });
+
+  it("refuses a status that points to the run instead of listing the deployment", () => {
+    const status =
+      "Deployment of application demo in environment dev has been successfully deleted. Check the delete workflow run for recipe deployments Radius skipped.";
+    expect(problems({ ...forced, status })).toEqual([
+      `The Deployments page didn't list recipe deployment ${DEPLOYMENT} as skipped by ${subject}: "${status}".`
+    ]);
   });
 });
 

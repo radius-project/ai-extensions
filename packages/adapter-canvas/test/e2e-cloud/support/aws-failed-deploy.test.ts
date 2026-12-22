@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLEANUP_INVENTORY_UNAVAILABLE,
   commitDirectoryFrom,
   deployedResourceStatus,
   FAILED_DEPLOY_KEY,
+  FORCED_DELETE_SKIPPED,
+  FORCING_THE_DELETE,
   judgeFailedDeployRun,
+  judgeForcedDeleteRun,
+  judgeInventoryRefusedDeleteRun,
   KUBERNETES_KEY_REJECTION,
+  readFailedRecipeDeploymentId,
   syncCloneToCommit
 } from "./aws-failed-deploy.js";
 import { createFakeCloudCommands } from "./fake-cloud-commands.js";
@@ -83,6 +89,138 @@ describe("judgeFailedDeployRun", () => {
       })
     ).toEqual([
       `Deploy workflow run 7's log doesn't name the key "${FAILED_DEPLOY_KEY}".`
+    ]);
+  });
+});
+
+// As the failed deploy logged it (fixture run 50977955648), and as Radius
+// names it in the delete it refuses and the forced delete's warning
+// (radius-project/radius#13841).
+const DEPLOYMENT =
+  "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1797916298178860950";
+
+describe("readFailedRecipeDeploymentId", () => {
+  it("reads the one recipe deployment the failed deploy names, however often", () => {
+    const log = [
+      `"code": "RecipeDeploymentFailed",`,
+      `"target": "${DEPLOYMENT}",`,
+      `Error: deployment ${DEPLOYMENT} failed`
+    ].join("\n");
+    expect(readFailedRecipeDeploymentId("7", log)).toBe(DEPLOYMENT);
+  });
+
+  it("reads a deployment in another resource group", () => {
+    const id = DEPLOYMENT.replace("/default/", "/radtest-aws.1/");
+    expect(readFailedRecipeDeploymentId("7", `"target": "${id}"`)).toBe(id);
+  });
+
+  it("refuses a log that names no recipe deployment", () => {
+    expect(() =>
+      readFailedRecipeDeploymentId(
+        "7",
+        "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/app-deploy"
+      )
+    ).toThrow(
+      "Deploy workflow run 7's log names no recipe deployment; the failed deploy should leave exactly one."
+    );
+  });
+
+  it("refuses a log that names two, rather than guess which one", () => {
+    const other = DEPLOYMENT.replace("recipe1797", "recipe2797");
+    expect(() =>
+      readFailedRecipeDeploymentId("7", `${DEPLOYMENT}\n${other}`)
+    ).toThrow(
+      `Deploy workflow run 7's log names 2 recipe deployments (${DEPLOYMENT}, ${other}); the failed deploy should leave exactly one.`
+    );
+  });
+});
+
+describe("judgeInventoryRefusedDeleteRun", () => {
+  const LOG = `Code: ${CLEANUP_INVENTORY_UNAVAILABLE}\ncannot confirm which resources failed deployment "${DEPLOYMENT}" of recipe "default" created`;
+  const judge = (conclusion: string, log: string) =>
+    judgeInventoryRefusedDeleteRun({
+      runId: "8",
+      conclusion,
+      log,
+      deploymentId: DEPLOYMENT
+    });
+
+  it("accepts an ordinary delete Radius refused on that deployment", () => {
+    expect(judge("failure", LOG)).toEqual([]);
+  });
+
+  it("says a delete that went through may mean Radius stopped refusing it", () => {
+    expect(judge("success", LOG)).toEqual([
+      "Delete workflow run 8 concluded success, not failure. Radius deleted the app without inventorying the failed deploy's recipe deployment; check whether radius-project/radius#13841's refusal changed."
+    ]);
+  });
+
+  it.each([
+    ["cancelled", "concluded cancelled"],
+    ["", "concluded with no conclusion"]
+  ])("refuses a run that concluded %j", (conclusion, message) => {
+    expect(judge(conclusion, LOG)).toEqual([
+      `Delete workflow run 8 ${message}, not failure.`
+    ]);
+  });
+
+  it("refuses a delete that failed for another reason", () => {
+    expect(judge("failure", "Error: RecipeDeletionFailed")).toEqual([
+      `Delete workflow run 8's log doesn't say "${CLEANUP_INVENTORY_UNAVAILABLE}", so the delete failed for another reason.`,
+      `Delete workflow run 8's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
+    ]);
+  });
+
+  it("refuses a refusal of another deployment", () => {
+    expect(judge("failure", LOG.replace("recipe1797", "recipe2797"))).toEqual([
+      `Delete workflow run 8's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
+    ]);
+  });
+
+  it("refuses a first delete that was forced", () => {
+    expect(judge("failure", `${FORCING_THE_DELETE} ...\n${LOG}`)).toEqual([
+      "Delete workflow run 8 forced the delete; the first delete must be an ordinary one."
+    ]);
+  });
+});
+
+describe("judgeForcedDeleteRun", () => {
+  const LOG = [
+    `${FORCING_THE_DELETE} resources stuck in a non-terminal state will be removed from Radius`,
+    `  Warning: /planes/radius/local/resourceGroups/default/providers/Radius.Security/secrets/rejected was deleted, but Radius ${FORCED_DELETE_SKIPPED} its failed recipe deployments created, so the forced delete skipped them: ${DEPLOYMENT}. Check for leftover resources and remove them by hand.`
+  ].join("\n");
+  const judge = (conclusion: string, log: string) =>
+    judgeForcedDeleteRun({
+      runId: "9",
+      conclusion,
+      log,
+      deploymentId: DEPLOYMENT
+    });
+
+  it("accepts a forced delete that reported the deployment skipped", () => {
+    expect(judge("success", LOG)).toEqual([]);
+  });
+
+  it.each([
+    ["failure", "concluded failure"],
+    ["", "concluded with no conclusion"]
+  ])("refuses a run that concluded %j", (conclusion, message) => {
+    expect(judge(conclusion, LOG)).toEqual([
+      `Delete workflow run 9 ${message}, not success.`
+    ]);
+  });
+
+  it("refuses a delete that wasn't forced and reported nothing skipped", () => {
+    expect(judge("success", "Deleting application cloud-e2e")).toEqual([
+      `Delete workflow run 9's log doesn't say "${FORCING_THE_DELETE}", so it wasn't forced.`,
+      `Delete workflow run 9's log doesn't say "${FORCED_DELETE_SKIPPED}", so rad reported no skipped recipe deployment.`,
+      `Delete workflow run 9's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
+    ]);
+  });
+
+  it("refuses a forced delete that skipped another deployment", () => {
+    expect(judge("success", LOG.replace("recipe1797", "recipe2797"))).toEqual([
+      `Delete workflow run 9's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
     ]);
   });
 });
