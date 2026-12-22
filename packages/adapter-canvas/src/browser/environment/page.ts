@@ -283,7 +283,9 @@ export function initializeEnvironmentPage(
     // behind so they can remove it in Azure if they want to.
     if (
       !succeeded ||
-      (op.provider !== "azure" && op.provider !== "aws") ||
+      (op.provider !== "azure" &&
+        op.provider !== "aws" &&
+        op.provider !== "gcp") ||
       !confirmDialog
     ) {
       return;
@@ -293,6 +295,24 @@ export function initializeEnvironmentPage(
       withWarnings ?
         `The environment "${op.environment}" was deleted, but some cleanup steps reported warnings — check the progress panel for details.`
       : `The environment "${op.environment}" was deleted.`;
+    if (op.provider === "gcp") {
+      confirmDialog.show({
+        title:
+          withWarnings ?
+            "Environment deleted with warnings"
+          : "Environment deleted",
+        message: `${outcome}\n\nRadius kept the project's workload identity pool and this environment's IAM grants, because other environments may use the pool. If nothing needs them, remove them with gcloud or in the `,
+        messageLink: {
+          label: "Google Cloud console",
+          href: "https://console.cloud.google.com/iam-admin/workload-identity-pools",
+          suffix: "."
+        },
+        confirmLabel: "Done",
+        confirmVariant: "primary",
+        hideCancel: true
+      });
+      return;
+    }
     if (op.provider === "aws") {
       confirmDialog.show({
         title:

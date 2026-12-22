@@ -2669,3 +2669,73 @@ describe("initializeEnvironmentPage", () => {
     }
   );
 });
+
+describe("deleting a GCP environment", () => {
+  it.each([
+    ["succeeded", "Environment deleted"],
+    ["succeeded_with_warnings", "Environment deleted with warnings"]
+  ])(
+    "says the identity pool and grants were kept after a delete ends %s",
+    async (outcome, title) => {
+      const page = fixture({ gcpEnabled: true });
+      const remove = createFakeInput("delete-row");
+      remove.setAttribute("data-env", "dev");
+      page.browser.document.addSelectorAll(".js-delete-env", [remove]);
+      page.browser.net.handle(
+        `${ENVIRONMENT_LIST_PATH}?repo=${encodeURIComponent(page.repo)}`,
+        () =>
+          jsonResponse({
+            environments: [{ name: "dev", status: "success", provider: "gcp" }]
+          })
+      );
+      let deleteRequested = false;
+      let operationPolls = 0;
+      page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () => {
+        deleteRequested = true;
+        return jsonResponse({ success: true }, true, 202);
+      });
+      page.browser.net.handle(
+        `${OPERATIONS_PATH}?repo=${encodeURIComponent(page.repo)}`,
+        () => {
+          if (!deleteRequested) return jsonResponse({ operation: null });
+          operationPolls += 1;
+          const terminal = operationPolls >= 2;
+          return jsonResponse({
+            operation: {
+              operationId: "del-1",
+              environment: "dev",
+              provider: "gcp",
+              state: terminal ? outcome : "running",
+              terminalState: terminal ? outcome : null,
+              summary: "Deleting dev…"
+            }
+          });
+        }
+      );
+
+      const teardown = initializeEnvironmentPage(page.browser.context);
+      await flushPromises();
+      remove.dispatch("click");
+      page.elements["env-confirm-ok"].dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(1600);
+      await flushPromises();
+      await flushPromises();
+
+      expect(page.elements["env-confirm-modal"].style.display).toBe("flex");
+      expect(page.elements["env-confirm-title"].textContent).toBe(title);
+      const acknowledgement = fakeText(page.elements["env-confirm-message"]);
+      expect(acknowledgement).toContain('The environment "dev" was deleted');
+      expect(acknowledgement).toContain(
+        "kept the project's workload identity pool and this environment's IAM grants"
+      );
+      expect(acknowledgement).not.toContain("Microsoft Entra");
+      const consoleLink = page.elements["env-confirm-message"].children[1];
+      expect(consoleLink?.getAttribute("href")).toBe(
+        "https://console.cloud.google.com/iam-admin/workload-identity-pools"
+      );
+      expect(page.elements["env-confirm-ok"].textContent).toBe("Done");
+      teardown();
+    }
+  );
+});

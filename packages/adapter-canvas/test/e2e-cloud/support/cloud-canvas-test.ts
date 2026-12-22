@@ -13,6 +13,7 @@
 // `page`, so the app host never launches a Chromium that it does not use.
 
 import { test as base } from "@playwright/test";
+import type { GcpSwitch } from "../../../src/gcp-switch.js";
 import { CanvasHarness } from "../../e2e/support/canvas-harness.js";
 import { observeCloudDiscovery } from "./cloud-discovery-diagnostics.js";
 import {
@@ -49,6 +50,8 @@ export interface OpenCloudCanvasOptions {
   // The AWS switch, on by default as users run. False turns it off, as
   // RADIUS_CANVAS_AWS=0 does.
   readonly aws?: boolean;
+  // The GCP switch, off unless a GCP journey turns it on.
+  readonly gcp?: GcpSwitch;
 }
 
 /** One test's view of the Radius canvas. */
@@ -104,7 +107,8 @@ const harnessTest = base.extend<CloudCanvasFixtures>({
             mode: "cloud",
             workspacePath: options.workspacePath,
             initialPage: options.initialPage,
-            awsEnabled: options.aws !== false
+            awsEnabled: options.aws !== false,
+            ...(options.gcp ? { gcp: options.gcp } : {})
           });
           let diagnostics:
             Awaited<ReturnType<typeof observeCloudDiscovery>> | undefined;
@@ -208,6 +212,10 @@ const appTest = copilotAppTest.extend<
           if (options.aws === false)
             throw new Error(
               "The Copilot app host can't turn the AWS switch off. Use the harness host."
+            );
+          if (options.gcp)
+            throw new Error(
+              "The Copilot app host reads the GCP switch from its own environment. Use the harness host."
             );
           const attached = radiusCanvasSlot.current;
           if (!attached)

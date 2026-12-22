@@ -12,6 +12,7 @@ import type { CanvasState, SharedCredentials } from "../../../src/shared.js";
 import type { CanvasServerEntry } from "../../../src/server/types.js";
 import type { EnvironmentOperationRunner } from "../../../src/server.js";
 import type { EnvironmentAccountContext } from "../../../src/runtime/environment-account-context.js";
+import { GCP_OFF, type GcpSwitch } from "../../../src/gcp-switch.js";
 import { createDeploymentTools } from "../../../src/runtime/deployment-tools.js";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
 import { fetchWorkspaceFile } from "../../../src/workspace.js";
@@ -497,6 +498,8 @@ interface CanvasHarnessOptions {
    * rollback path stays covered, and AWS suites turn it on.
    */
   awsEnabled?: boolean;
+  /** The GCP switch, off by default as it is for users. */
+  gcp?: GcpSwitch;
   /**
    * Cloud mode only: an absolute path to a real clone to run against, disjoint
    * from the checkout running the suite. The caller owns its lifecycle; the
@@ -1945,6 +1948,7 @@ export class CanvasHarness {
       });
       deploymentRuntime = production.createProductionDeploymentRuntime({
         awsEnabled: options.awsEnabled ?? false,
+        gcpEnabled: options.gcp?.enabled === true,
         reserveMutation: reserveDeploymentMutation
       });
       deploymentRuntime.subscribeDispatch(production.invalidateDeployListCache);
@@ -1956,6 +1960,7 @@ export class CanvasHarness {
         executionOwner,
         accountContext,
         awsEnabled: options.awsEnabled ?? false,
+        gcp: options.gcp ?? GCP_OFF,
         invalidateEnvironmentListing: production.invalidateEnvironmentListCache,
         get environmentOperationRunner() {
           return environmentOperationRunner;
@@ -1970,6 +1975,7 @@ export class CanvasHarness {
           reserveDeploymentMutation,
           accountContext,
           awsEnabled: options.awsEnabled ?? false,
+          gcp: options.gcp ?? GCP_OFF,
           deploymentRuntime,
           serverDependencies: {
             preferredPort: async () => 0,

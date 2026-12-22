@@ -5,6 +5,8 @@
 //
 // - "azure" (the default) runs create-environment.cloud.spec.ts.
 // - "aws" runs aws-environment.cloud.spec.ts.
+// - "gcp" runs gcp-environment.cloud.spec.ts, the GCP prototype's journey
+//   against a self-hosted runner. No workflow selects it; run it by hand.
 import {
   AWS_HOOK_TIMEOUT_MS,
   awsStageTimeouts,
@@ -21,7 +23,12 @@ import type { CloudCanvasHost } from "./cloud-canvas-host.js";
 
 export const CLOUD_E2E_CLOUD_ENV = "RADIUS_CLOUD_E2E_CLOUD";
 
-export const CLOUD_E2E_CLOUDS = ["azure", "aws"] as const;
+export const CLOUD_E2E_CLOUDS = ["azure", "aws", "gcp"] as const;
+
+// The GCP journey's limits: one stage creates an environment or deploys on
+// the self-hosted runner, which starts a control plane each run.
+export const GCP_STAGE_TIMEOUT_MS = 30 * 60 * 1000;
+export const GCP_SUITE_TIMEOUT_MS = 120 * 60 * 1000;
 
 export type CloudE2ECloud = (typeof CLOUD_E2E_CLOUDS)[number];
 
@@ -63,6 +70,16 @@ export function selectCloudSuite(
   host: CloudCanvasHost,
   awsProfile: AwsJourneyProfile
 ): CloudSuite {
+  if (cloud === "gcp") {
+    return {
+      cloud,
+      testMatch: "**/gcp-environment.cloud.spec.ts",
+      timeout: GCP_STAGE_TIMEOUT_MS,
+      globalTimeout: GCP_SUITE_TIMEOUT_MS,
+      outputDir: "test-results/cloud-gcp",
+      reportFolder: "playwright-report-cloud-gcp"
+    };
+  }
   if (cloud === "aws") {
     return {
       cloud,
