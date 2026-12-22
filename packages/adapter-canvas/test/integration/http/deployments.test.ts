@@ -4949,7 +4949,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     expect(response.status).toBe(503);
     expect(await response.json()).toEqual({
       error:
-        "Could not resolve the application model: .radius/app.bicep is a symlink that points outside the repository."
+        "Could not resolve the application model: .radius/app.bicep is a symlink that points outside the repository, so Radius did not read it. Point it to a path inside the repository."
     });
     expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
     expect(h.monitorCalls).toEqual([]);

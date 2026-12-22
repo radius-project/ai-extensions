@@ -665,7 +665,9 @@ describe("graph source bindings", () => {
         await sources.read({ ...local(root), definitionPath })
       ).toMatchObject({
         status: "unavailable",
-        diagnostic: "link is a symlink that points outside the repository."
+        diagnostic: expect.stringContaining(
+          "link is a symlink that points outside"
+        )
       });
     }
     expect(calls).toEqual([]);
@@ -735,7 +737,7 @@ describe("graph source bindings", () => {
       const selected = await sources.read(local(root));
       if (selected.status !== "present") throw new Error("Expected a model");
       await expect(sources.stage(selected)).rejects.toThrow(
-        `.radius/${name} is a symlink that points outside the repository.`
+        `.radius/${name} is a symlink that points outside`
       );
     }
   );

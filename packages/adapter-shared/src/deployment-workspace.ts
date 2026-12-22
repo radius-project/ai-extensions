@@ -95,7 +95,7 @@ export async function confineWorkspacePath(
     });
     if (target !== realRoot && !target.startsWith(realRoot + path.sep))
       throw new RefusedSymlinkError(
-        `${link} is a symlink that points outside the repository.`
+        `${link} is a symlink that points outside the repository, so Radius did not read it. Point it to a path inside the repository.`
       );
   }
   return file;
