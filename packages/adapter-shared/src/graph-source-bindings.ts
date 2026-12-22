@@ -1,5 +1,4 @@
 import { promises as fs } from "node:fs";
-import path from "node:path";
 import {
   type GraphSourceIdentity,
   type GraphSourceRead,
@@ -9,7 +8,7 @@ import {
 import type { DeploymentCommandExecutor } from "./deployment-command-bindings.js";
 import { createDeploymentRepository } from "./deployment-repository.js";
 import {
-  safeWorkspacePath,
+  confineWorkspacePath,
   toSafeRepoRelPath
 } from "./deployment-workspace.js";
 import { stageGraphArtifacts } from "./graph-artifacts.js";
@@ -77,49 +76,6 @@ function safePath(input: string): string {
   return normalized;
 }
 
-/** Check real ancestors too: lexical confinement alone permits symlink escapes. */
-export async function confinedGraphPath(
-  root: string,
-  repoPath: string
-): Promise<string> {
-  const normalized = safePath(repoPath);
-  const actualRoot = await fs.realpath(root);
-  const candidate = safeWorkspacePath(actualRoot, normalized);
-  let ancestor = candidate;
-  for (;;) {
-    try {
-      const actual = await fs.realpath(ancestor);
-      if (actual !== actualRoot && !actual.startsWith(actualRoot + path.sep))
-        throw new Error(`Graph path escapes workspace: ${repoPath}`);
-      return candidate;
-    } catch (error) {
-      if (
-        !error ||
-        typeof error !== "object" ||
-        !("code" in error) ||
-        error.code !== "ENOENT"
-      )
-        throw error;
-      try {
-        await fs.lstat(ancestor);
-      } catch (entryError) {
-        if (
-          !entryError ||
-          typeof entryError !== "object" ||
-          !("code" in entryError) ||
-          entryError.code !== "ENOENT"
-        )
-          throw entryError;
-        ancestor = path.dirname(ancestor);
-        continue;
-      }
-      throw new Error(`Graph path is unreadable: ${repoPath}`, {
-        cause: error
-      });
-    }
-  }
-}
-
 export function createGraphSourceBindings(
   options: GraphSourceBindingOptions
 ): GraphSourceBindings {
@@ -185,7 +141,10 @@ export function createGraphSourceBindings(
         if (!source.workspacePath)
           throw new Error("Workspace source has no authorized directory.");
         await assertWorkspaceBranch(source, source.workspacePath);
-        const file = await confinedGraphPath(source.workspacePath, normalized);
+        const file = await confineWorkspacePath(
+          source.workspacePath,
+          normalized
+        );
         let result: GraphBytesRead;
         try {
           result = { status: "present", bytes: await fs.readFile(file) };
@@ -196,7 +155,7 @@ export function createGraphSourceBindings(
             "code" in error &&
             error.code === "ENOENT"
           ) {
-            await confinedGraphPath(source.workspacePath, normalized);
+            await confineWorkspacePath(source.workspacePath, normalized);
             result = { status: "absent" };
           } else throw error;
         }

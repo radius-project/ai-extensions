@@ -3808,6 +3808,58 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(page.locator("#env-progress-panel")).toBeHidden();
   });
 
+  test("lists failed profile deletes above the profile table, one per line @safety", async ({
+    page,
+    canvas
+  }) => {
+    await page.route("**/api/credential-profiles**", (route) =>
+      route.fulfill({
+        json: {
+          profiles: [
+            { name: "fixture-older", provider: "azure" },
+            { name: "fixture-newer", provider: "azure" }
+          ]
+        }
+      })
+    );
+    let failOlder = (): void => {};
+    const olderHeld = new Promise<void>((resolve) => {
+      failOlder = resolve;
+    });
+    await page.route("**/api/delete-credential-profile", async (route) => {
+      if (route.request().postData()?.includes("fixture-older")) {
+        await olderHeld;
+      }
+      await route.abort("failed");
+    });
+    await gotoCanvas(page, canvas, "credentials");
+    const failures = page
+      .locator("#pane-credentials")
+      .getByRole("alert")
+      .locator("div");
+    const deleteProfile = async (name: string): Promise<void> => {
+      await page.locator(`.js-cred-delete[data-name="${name}"]`).click();
+      await page
+        .getByRole("dialog", { name: "Delete credential profile?" })
+        .getByRole("button", { name: "Delete profile", exact: true })
+        .click();
+    };
+    await deleteProfile("fixture-older");
+    await deleteProfile("fixture-newer");
+    await expect(failures).toHaveCount(1);
+    failOlder();
+
+    await expect(failures).toHaveText([
+      'Could not delete the credential profile "fixture-newer". Please try again.',
+      'Could not delete the credential profile "fixture-older". Please try again.'
+    ]);
+    const newerBox = await failures.nth(0).boundingBox();
+    const olderBox = await failures.nth(1).boundingBox();
+    if (!newerBox || !olderBox) throw new Error("A failure has no box");
+    expect(olderBox.y).toBeGreaterThanOrEqual(newerBox.y + newerBox.height);
+    await expectNoWcagViolations(page);
+  });
+
   test("does not expose a pre-existing credential cache in browser state, requests, logs, or artifacts @safety", async ({
     page,
     canvas
@@ -5670,6 +5722,19 @@ test.describe("Radius Canvas in Chromium", () => {
       "Radius could not push the deploy workflows to the default branch"
     );
     await expectNoWcagViolations(page);
+
+    // A refused delete of another environment does not finish this setup, so
+    // the pull request link stays next to the refusal.
+    await setScenarioWithoutActiveDeployment(canvas, []);
+    await page.locator(".js-delete-env").first().click();
+    await page.getByRole("button", { name: "Delete environment" }).click();
+    await expect(page.locator("#env-error-banner")).toContainText(
+      '"fixture-environment" was not deleted.'
+    );
+    await expect(
+      banner.getByRole("link", { name: "Review the pull request →" })
+    ).toBeVisible();
+    await expectNoWcagViolations(page);
   });
 
   test("shows GitHub App workflow permission recovery from the fake CLI in Chromium @safety", async ({
@@ -6668,6 +6733,65 @@ test.describe("Radius Canvas in Chromium", () => {
         await page.unrouteAll({ behavior: "wait" });
         await prepareCredentialStoreIsolation();
       }
+    });
+
+    test("shows a missing name and a refused save above Save in step 1 of New Environment @safety", async ({
+      page,
+      canvas
+    }) => {
+      await gotoCanvas(page, canvas, "environment");
+      await page.locator("#new-env-btn").click();
+      await page.locator("#env-profile-button").click();
+      await page.locator("#env-create-profile-link").click();
+      const wizard = page.locator("#env-cred-form-host");
+      await wizard.locator("#cred-provider-select").selectOption("aws");
+      await wizard.locator("#cred-name-input").fill("aws-wizard");
+      await wizard.locator("#aws-account-id").fill(AWS_ACCOUNT);
+      await wizard.locator("#aws-region").fill("us-east-2");
+      await wizard.locator("#btn-verify-aws").click();
+      const save = wizard.getByRole("button", { name: "Save & Continue" });
+      await expect(save).toBeEnabled();
+      const alert = wizard.getByRole("alert");
+
+      // A short panel cannot fit both the name field and Save. The message has
+      // to stay on screen while the field takes focus.
+      const viewport = page.viewportSize();
+      if (!viewport) throw new Error("The page has no viewport");
+      await page.setViewportSize({ width: viewport.width, height: 400 });
+      const profileName = wizard.locator("#cred-name-input");
+      await profileName.fill("");
+      await save.click();
+      await expect(alert).toHaveText("Please enter a profile name.");
+      await expect(alert).toBeInViewport({ ratio: 0.9 });
+      await expect(profileName).toBeFocused();
+      await page.keyboard.type("aws-wizard");
+      await expect(alert).toBeHidden();
+      await page.setViewportSize(viewport);
+
+      // The save route checks the AWS session again, so a session that expires
+      // after verification makes the server refuse the save.
+      const expired = defaultFakeCliScenario();
+      const sts = expired.commands.find(
+        (command) => command.tool === "aws" && command.argsPrefix?.[0] === "sts"
+      );
+      if (!sts) throw new Error("AWS STS command is not modeled");
+      Object.assign(sts, {
+        exitCode: 254,
+        stdout: "",
+        stderr:
+          "An error occurred (ExpiredToken) when calling the GetCallerIdentity operation: The security token included in the request is expired"
+      });
+      await canvas.setScenario(expired);
+      await save.click();
+
+      await expect(alert).toContainText(
+        "Could not save profile: The AWS credentials have expired."
+      );
+      const alertBox = await alert.boundingBox();
+      const saveBox = await save.boundingBox();
+      if (!alertBox || !saveBox) throw new Error("Alert or Save has no box");
+      expect(alertBox.y + alertBox.height).toBeLessThanOrEqual(saveBox.y);
+      await expectNoWcagViolations(page);
     });
 
     // Answers each discovery with the next reply. The last reply repeats.

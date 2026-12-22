@@ -444,6 +444,18 @@ describe("canvas pages over real loopback HTTP", () => {
     );
   });
 
+  it("serves hidden alert regions for credential save and delete errors", async () => {
+    resetState({ contextRepo: "octo/app" });
+
+    const response = await get("/?page=credentials");
+
+    for (const id of ["cred-save-error", "cred-delete-error"]) {
+      expect(response.body).toContain(
+        `<div id="${id}" class="status error" role="alert" hidden`
+      );
+    }
+  });
+
   it("redirects an implicit environment landing to the live deployment", async () => {
     resetState({ contextRepo: "octo/app", deployStatus: "in_progress" });
     await get("/?page=environment");

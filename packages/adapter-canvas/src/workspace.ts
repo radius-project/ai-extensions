@@ -532,17 +532,23 @@ export async function hasRadiusApplicationModel(
   workspacePath: string | null | undefined
 ): Promise<boolean> {
   // `.radius` is Radius-owned, so any non-empty model is an activation signal
-  // even before it compiles. The ambiguous root filename must prove it is Radius.
-  const radiusModel = await readWorkspaceFile(
-    workspacePath,
-    WORKSPACE_BICEP_PATHS[0]
-  );
-  if (radiusModel?.trim()) return true;
+  // even before it compiles. A refused symlink is one too: the graph and deploy
+  // report the refusal. The ambiguous root filename must prove it is Radius,
+  // which a refused symlink cannot do.
+  try {
+    const radiusModel = await readWorkspaceFile(
+      workspacePath,
+      WORKSPACE_BICEP_PATHS[0]
+    );
+    if (radiusModel?.trim()) return true;
+  } catch {
+    return true;
+  }
 
   const legacyModel = await readWorkspaceFile(
     workspacePath,
     WORKSPACE_BICEP_PATHS[1]
-  );
+  ).catch(() => null);
   return legacyModel ? isLegacyRadiusAppModel(legacyModel) : false;
 }
 
