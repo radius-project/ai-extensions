@@ -224,6 +224,8 @@ export const SERVER_ROUTE_DECLARATIONS: readonly RouteDeclaration[] = [
     "json",
     "deployments"
   ),
+  declare("GET", "/api/deploy/copilot", "exact", "none", "deployments"),
+  declare("POST", "/api/deploy/copilot", "exact", "json", "deployments"),
   declare("GET", "/api/verify-status", "exact", "none", "environments"),
   declare("GET", "/api/user-repos", "exact", "none", "repositories"),
   legacyPost("/api/repo-branches", "exact", "json", "repositories"),

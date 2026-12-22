@@ -150,6 +150,24 @@ describe("deployment record selection", () => {
           "custom"
         )
       ).toEqual({ status: 503, error: "denied" });
+      expect(
+        deploymentIdentityRefusal(
+          {
+            ...row,
+            status: "pending",
+            identity: {
+              state: "pending",
+              reason: "still running",
+              application: "custom"
+            }
+          },
+          "custom"
+        )
+      ).toEqual({
+        status: 409,
+        error:
+          "A deploy or delete run is still in progress in this environment. Nothing was changed. Try again after the run finishes."
+      });
     });
     it.each([
       undefined,
@@ -218,6 +236,30 @@ describe("deployment record selection", () => {
     ).toThrow(
       "Could not identify GitHub deployment 42 for environment production."
     );
+    expect(
+      selectDeploymentRecord(
+        {
+          ...record,
+          state: "",
+          runUrl: "",
+          workflow: "unknown",
+          starting: true
+        },
+        context
+      )
+    ).toEqual({
+      app: "",
+      identity: {
+        state: "pending",
+        reason:
+          "A workflow run is starting and hasn't reported its application yet."
+      },
+      environment: "production",
+      provider: context.provider,
+      status: "pending",
+      deploymentId: "42",
+      runUrl: ""
+    });
   });
 
   it("skips unrelated workflows but never skips unknown identity", () => {

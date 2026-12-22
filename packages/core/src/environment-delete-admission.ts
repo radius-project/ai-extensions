@@ -1,4 +1,7 @@
-import type { DeploymentApplicationIdentity } from "./deployment-lookup-policy.js";
+import {
+  pendingRunRefusal,
+  type DeploymentApplicationIdentity
+} from "./deployment-lookup-policy.js";
 
 export interface EnvironmentDeleteTarget {
   provider: string;
@@ -19,6 +22,8 @@ interface ActiveDeployment {
 
 export type EnvironmentDeleteAdmission<Operation> =
   | { kind: "duplicate"; operation: Operation }
+  | { kind: "mutation-in-progress" }
+  | { kind: "mutation-unreadable"; error: unknown }
   | { kind: "deployment-unreadable"; error: unknown }
   | { kind: "identity-unavailable"; readFailed: boolean; reason?: string }
   | {
@@ -38,6 +43,46 @@ export async function admitEnvironmentDelete<Operation>(
   input: { repo: string; environment: string; awsEnabled: boolean },
   ports: {
     activeDeleteOperation(repo: string, environment: string): Operation | null;
+    // The per-environment claim deploys and application deletes hold while
+    // they run. Null when another mutation holds it. Admission only checks
+    // the claim; the delete workflow takes it again while it runs.
+    reserveMutation(
+      repo: string,
+      environment: string
+    ): Promise<(() => void) | null>;
+    readActiveDeployment(
+      repo: string,
+      environment: string
+    ): Promise<ActiveDeployment | null>;
+    discoverEnvironmentTarget(
+      repo: string,
+      environment: string
+    ): Promise<EnvironmentDeleteTarget>;
+  }
+): Promise<EnvironmentDeleteAdmission<Operation>> {
+  const { repo, environment } = input;
+  const operation = ports.activeDeleteOperation(repo, environment);
+  if (operation !== null) return { kind: "duplicate", operation };
+
+  // A deploy writes its first deployment record seconds after it is
+  // dispatched, so the record check below cannot see one that just started.
+  let release: (() => void) | null;
+  try {
+    release = await ports.reserveMutation(repo, environment);
+  } catch (error) {
+    return { kind: "mutation-unreadable", error };
+  }
+  if (!release) return { kind: "mutation-in-progress" };
+  try {
+    return await admitUnclaimed(input, ports);
+  } finally {
+    release();
+  }
+}
+
+async function admitUnclaimed<Operation>(
+  input: { repo: string; environment: string; awsEnabled: boolean },
+  ports: {
     readActiveDeployment(
       repo: string,
       environment: string
@@ -49,9 +94,6 @@ export async function admitEnvironmentDelete<Operation>(
   }
 ): Promise<EnvironmentDeleteAdmission<Operation>> {
   const { repo, environment, awsEnabled } = input;
-  const operation = ports.activeDeleteOperation(repo, environment);
-  if (operation !== null) return { kind: "duplicate", operation };
-
   let deployment: ActiveDeployment | null;
   try {
     deployment = await ports.readActiveDeployment(repo, environment);
@@ -63,8 +105,12 @@ export async function admitEnvironmentDelete<Operation>(
     if (identity?.state !== "known") {
       return {
         kind: "identity-unavailable",
-        readFailed: identity?.readFailed === true,
-        reason: identity?.reason
+        readFailed:
+          identity?.state === "unavailable" && identity.readFailed === true,
+        reason:
+          identity?.state === "pending" ?
+            pendingRunRefusal("The environment was not deleted.")
+          : identity?.reason
       };
     }
     return {
