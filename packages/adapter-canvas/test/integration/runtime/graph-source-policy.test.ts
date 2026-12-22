@@ -311,7 +311,9 @@ describe("registered runtime graph source policy", () => {
       if (!handoff) throw new Error("Missing registered modeling handoff");
       await expect(
         handoff({ repo: REPO, branches: ["main"], page: "graph", state })
-      ).rejects.toThrow("unreadable");
+      ).rejects.toThrow(
+        `${APP_ORIGIN_REPO_PATH} is a symlink whose target does not exist.`
+      );
       expect(f.harness.session.send).not.toHaveBeenCalled();
       expect(state).not.toHaveProperty("appModelAttemptTokens");
       expect(state).not.toHaveProperty("appBicepHandoffKeys");
@@ -332,7 +334,7 @@ describe("registered runtime graph source policy", () => {
       await writeFile(path.join(f.workspace, "app.bicep"), model("dirty"));
       await f.open();
       expect(f.harness.servers.get("radius-panel")?.state.diffError).toContain(
-        "unreadable"
+        `${MODEL_PATH} is a symlink whose target does not exist.`
       );
       expect(f.compiler).not.toHaveBeenCalled();
       expect(f.effects).not.toContain(`read:/repos/${REPO}/commits/main`);

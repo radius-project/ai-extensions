@@ -2,6 +2,7 @@ import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { requireSuccessfulJsonResponse } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { isRecord, readArray, readRecord, readString } from "../json.js";
+import { buildElement } from "../dom.js";
 import { tableErrorRowMarkup } from "./table-error.js";
 import type { EnvironmentConfirmDialog } from "./confirm-dialog.js";
 import type { EnvironmentInfrastructure } from "./discovery.js";
@@ -60,14 +61,8 @@ export interface EnvironmentPaneDependencies {
   startDeleteProgress(environment: string, provider: string): void;
 }
 
-export interface EnvironmentDecisionPort {
-  confirm?(message: string): boolean;
-  notify(message: string): void;
-}
-
 export interface EnvironmentPaneOptions {
   repo: string;
-  decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
 
@@ -408,10 +403,9 @@ export function initializeEnvironmentPane(
     if (banner) banner.style.display = "none";
   };
 
-  const hideTerminalBanners = (): void => {
+  const hideSetupBanners = (): void => {
     for (const id of [
       "env-success-banner",
-      "env-error-banner",
       "env-warning-banner",
       "env-action-banner"
     ]) {
@@ -419,13 +413,26 @@ export function initializeEnvironmentPane(
     }
   };
 
-  const showError = (message: string): void => {
+  const hideTerminalBanners = (): void => {
+    hideBanner("env-error-banner");
+    hideSetupBanners();
+  };
+
+  // Adds a line to the banner if it is still on screen, so overlapping deletes
+  // cannot hide each other's errors.
+  const addError = (message: string): void => {
     const banner = context.dom.byId("env-error-banner");
     const text = context.dom.byId("env-error-banner-text");
     if (!banner || !text) return;
-    text.textContent = message;
+    if (banner.style.display === "none") text.textContent = "";
+    text.appendChild(buildElement(context.dom, { tag: "div", text: message }));
     banner.style.display = "flex";
     banner.scrollIntoView({ block: "nearest" });
+  };
+
+  const showError = (message: string): void => {
+    hideBanner("env-error-banner");
+    addError(message);
   };
 
   const deleteEnvironment = (
@@ -433,6 +440,8 @@ export function initializeEnvironmentPane(
     provider: string,
     button: DomElement
   ): void => {
+    hideBanner("env-error-banner");
+    const failure = `Could not delete the environment "${name}". Please try again.`;
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(ENVIRONMENT_DELETE_PATH, {
@@ -470,23 +479,22 @@ export function initializeEnvironmentPane(
               });
               return;
             }
-            options.decisions.notify(
-              error || "Could not delete the environment."
-            );
+            addError(error || failure);
             return;
           }
           // The request was accepted; deletion now runs as a tracked
           // operation. Follow it in the shared progress panel instead of
           // refreshing the table immediately, so cleanup and any failure are
-          // surfaced the same way as environment creation.
+          // surfaced the same way as environment creation. A refused delete
+          // leaves the setup banners up, because a setup pull request that
+          // still has to merge needs its link.
+          hideSetupBanners();
           dependencies.startDeleteProgress(name, provider);
         },
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Env");
-          options.decisions.notify(
-            "Could not delete the environment. Please try again."
-          );
+          addError(failure);
         }
       );
   };
