@@ -153,6 +153,7 @@ function deps(
     discoverEnvironmentTarget: unset("discoverEnvironmentTarget") as never,
     createOperation: unset("createOperation") as never,
     activeDeleteOperation: () => null,
+    reserveMutation: async () => () => {},
     buildDeleteStages: unset("buildDeleteStages") as never,
     startOperation: unset("startOperation") as never,
     toClientView: unset("toClientView") as never,
@@ -419,6 +420,48 @@ describe("environments — delete-environment refusal ladder", () => {
     expect(recording.status).toBe(400);
     expect(JSON.parse(recording.body)).toEqual({
       error: "repo and environment are required."
+    });
+  });
+
+  it("409s while a deploy or delete holds the environment, before reading GitHub", async () => {
+    const reserveMutation = vi.fn(async () => null);
+    const { recording, ctx } = context(
+      "POST",
+      "/api/delete-environment",
+      JSON.stringify({ repo: "o/r", environment: "dev" })
+    );
+    await handleDeleteEnvironment(ctx, deps({ reserveMutation }));
+    expect(reserveMutation).toHaveBeenCalledWith({
+      repo: "o/r",
+      environment: "dev"
+    });
+    expect(recording.status).toBe(409);
+    expect(JSON.parse(recording.body)).toEqual({
+      error:
+        "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes.",
+      code: "deployment-mutation-in-progress",
+      environment: "dev"
+    });
+  });
+
+  it("503s fail-closed when the environment's mutation claim cannot be checked", async () => {
+    const { recording, ctx } = context(
+      "POST",
+      "/api/delete-environment",
+      JSON.stringify({ repo: "o/r", environment: "dev" })
+    );
+    await handleDeleteEnvironment(
+      ctx,
+      deps({
+        reserveMutation: async () => {
+          throw new Error("repository read failed with ghp_secret");
+        }
+      })
+    );
+    expect(recording.status).toBe(503);
+    expect(JSON.parse(recording.body)).toEqual({
+      error:
+        'Could not check whether a deploy or delete is in progress in "dev" (repository read failed with [REDACTED]). The environment was not deleted. Try again.'
     });
   });
 

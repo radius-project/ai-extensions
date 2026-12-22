@@ -3,6 +3,7 @@ import type { CanvasRequestContext } from "../request-context.js";
 import type { RouteHandlerRegistry } from "../route-table.js";
 import type { DeploymentAbandonmentService } from "../services/deployment-abandonment.js";
 import type { DeployRequestService } from "../services/deploy-request.js";
+import type { DeployCopilotService } from "../services/deploy-copilot.js";
 import type { DeploymentRow } from "../services/deployment-resolver.js";
 import { prepareDeploymentCleanup } from "../services/deployment-cleanup-details.js";
 import { reconcileApplicationDelete } from "../services/application-delete-reconciliation.js";
@@ -181,6 +182,9 @@ export interface DeploymentsDependencies {
   // reading the body and writing the response lives behind this port, because
   // the deploy is a multi-stage runtime operation rather than an HTTP concern.
   deployRequest: DeployRequestService;
+  // The deploy that Deploy handed to Copilot in the chat: its status, and the
+  // "Branch not pushed yet" panel's hand-off.
+  deployCopilot: DeployCopilotService;
   // GitHub-side cleanup is a separate use case from cloud deletion. The route
   // only parses HTTP input and serializes this service's result.
   abandonment: DeploymentAbandonmentService;
@@ -1099,6 +1103,50 @@ export async function handleDeploy(
   context.json(result.status, result.body);
 }
 
+// Reports the newest deploy the runtime knows for a repository and
+// environment, which is how the Deploying page sees a deploy Copilot started.
+export function handleDeployCopilotStatus(
+  context: CanvasRequestContext,
+  dependencies: DeploymentsDependencies
+): void {
+  const result = dependencies.deployCopilot.status({
+    repo: context.url.searchParams.get("repo") || "",
+    environment: context.url.searchParams.get("environment") || "",
+    branch: context.url.searchParams.get("branch") || ""
+  });
+  context.json(result.status, result.body, { "Cache-Control": "no-store" });
+}
+
+// Hands the deploy that the "Branch not pushed yet" panel shows to Copilot.
+export async function handleDeployCopilotPublish(
+  context: CanvasRequestContext,
+  dependencies: DeploymentsDependencies
+): Promise<void> {
+  const body = await context.readTextBody();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    parsed = null;
+  }
+  const generation =
+    typeof parsed === "object" && parsed !== null && "generation" in parsed ?
+      parsed.generation
+    : undefined;
+  if (typeof generation !== "number" || !Number.isSafeInteger(generation)) {
+    context.json(400, {
+      error:
+        "Push and deploy needs the deploy the panel shows, as an integer generation. Reload the page and try again."
+    });
+    return;
+  }
+  const result = await dependencies.deployCopilot.publish({
+    instanceId: context.instanceId,
+    generation
+  });
+  context.json(result.status, result.body);
+}
+
 // Adds back the trust subjects the failed AWS deploy's role is missing. The
 // failed deploy names the environment; the body only names which deploy the
 // panel showed, so a stale panel cannot repair a newer failure.
@@ -1183,6 +1231,10 @@ export function createDeploymentsRoutes(
       handleDeployStatus(context, dependencies),
     "POST /api/deploy/repair-aws-trust": (context) =>
       handleRepairAwsTrust(context, dependencies),
+    "GET /api/deploy/copilot": (context) =>
+      handleDeployCopilotStatus(context, dependencies),
+    "POST /api/deploy/copilot": (context) =>
+      handleDeployCopilotPublish(context, dependencies),
     "GET /api/deploy-notification": (context) =>
       handleDeployNotification(context, dependencies),
     "GET /api/list-applications": (context) =>
