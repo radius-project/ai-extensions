@@ -110,6 +110,6 @@ The Recipe must be in that registry before the app deploys. A push changes a reg
 - If the `radius_publish_recipe` tool is available, use it with the Recipe's file in `.radius/` and the target `br:<source>`.
 - Otherwise, give the user this command. It needs `docker login ghcr.io` with a token that can write packages: `rad bicep publish --file .radius/<file> --target br:<source>`.
 
-Tell the user to make the package public unless the Environment has registry credentials for it, because Radius pulls Recipes with only those. Anyone can then pull the Recipe, and GitHub cannot undo it.
+Tell the user to make the package public, because the deploy pulls Recipes without credentials. Anyone can then pull the Recipe, and GitHub cannot undo it.
 
 For an AWS service that apps reach with IAM credentials, such as Amazon S3, SQS, SNS, DynamoDB, or Kinesis, follow [aws-iam-access.md](aws-iam-access.md). It also lists the AWS resources that the Environment cannot deploy, which you report instead of writing a Recipe.
