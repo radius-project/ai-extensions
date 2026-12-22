@@ -93,4 +93,23 @@ describe("credentialFormMarkup", () => {
   it("is markup only, with no interpolation", () => {
     expect(credentialFormMarkup(false)).not.toContain("${");
   });
+
+  it("offers Google Cloud and its labelled project panel only with the GCP switch on", () => {
+    const off = credentialFormMarkup(true);
+    expect(off).not.toContain('value="gcp"');
+    expect(off).not.toContain('id="cred-panel-gcp"');
+
+    const on = credentialFormMarkup(false, true);
+    expect(on).toContain('<option value="gcp">Google Cloud</option>');
+    for (const id of [
+      "cred-panel-gcp",
+      "gcp-project-id",
+      "gcp-project-number",
+      "gcp-region",
+      "btn-verify-gcp"
+    ]) {
+      expect(on).toContain(`id="${id}"`);
+    }
+    expect(unlabelledTextInputIds(on)).toEqual([]);
+  });
 });

@@ -53,6 +53,22 @@ export function isGcpRegion(value: unknown): value is string {
   return typeof value === "string" && REGION.test(value);
 }
 
+// The first problem with a GCP credential profile's fields, or "" when they're
+// valid. Checked in the form before verification and again by the server.
+export function gcpProfileFieldError(input: {
+  projectId: unknown;
+  projectNumber: unknown;
+  region: unknown;
+}): string {
+  if (!isGcpProjectId(input.projectId))
+    return "Enter a GCP project ID: 6 to 30 lowercase letters, digits, and hyphens, starting with a letter.";
+  if (!isGcpProjectNumber(input.projectNumber))
+    return "Enter the project's number, the digits gcloud projects describe shows as projectNumber.";
+  if (!isGcpRegion(input.region))
+    return "Enter a GCP region such as us-central1.";
+  return "";
+}
+
 /** The full name of the provider GitHub deploys exchange their tokens with. */
 export function gcpDeployProviderName(projectNumber: string): string {
   if (!isGcpProjectNumber(projectNumber))

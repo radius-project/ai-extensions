@@ -42,3 +42,23 @@ it("uses the existing namespace precedence even when the current variable is emp
     namespace: "legacy"
   });
 });
+
+it("reads a GCP environment's cluster, namespace, project, and region", () => {
+  expect(
+    inspectedEnvironmentConfig(
+      {
+        RADIUS_GCP_CLUSTER: "kind",
+        KUBERNETES_NAMESPACE: "gcp-demo",
+        GCP_PROJECT_ID: "contoso-dev",
+        GCP_REGION: "us-central1",
+        AWS_EKS_CLUSTER_NAME: "ignored"
+      },
+      "gcp"
+    )
+  ).toEqual({
+    cluster: "kind",
+    namespace: "gcp-demo",
+    projectId: "contoso-dev",
+    region: "us-central1"
+  });
+});

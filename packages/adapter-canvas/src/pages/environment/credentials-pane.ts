@@ -12,7 +12,8 @@ import { credentialFormMarkup } from "./credential-form.js";
 
 export function credentialsPaneMarkup(
   activeSubtab: string,
-  awsEnabled: boolean
+  awsEnabled: boolean,
+  gcpEnabled = false
 ): string {
   return `<!-- ══════════════ CREDENTIALS SUBTAB ══════════════ -->
 <section id="pane-credentials" style="${
@@ -41,7 +42,7 @@ export function credentialsPaneMarkup(
      #env-cred-form-host and returns it here, so the form exists exactly once
      and its element IDs stay unique in the document. -->
 <div id="cred-form" style="display:none;">
-${credentialFormMarkup(awsEnabled)}
+${credentialFormMarkup(awsEnabled, gcpEnabled)}
 </div>
 </section>`;
 }

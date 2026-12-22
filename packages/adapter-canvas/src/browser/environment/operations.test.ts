@@ -911,6 +911,14 @@ describe("describeVerifyFailure", () => {
     expect(desc.guidance).toBe("Add the enterprise claim.");
   });
 
+  it("names Google Cloud for a GCP verification failure", () => {
+    const desc = describeVerifyFailure(
+      failure({ category: "oidc-trust" }),
+      "gcp"
+    );
+    expect(desc.headline).toContain("sign in to Google Cloud");
+  });
+
   it("lists missing permissions and offers bypass for a permissions failure", () => {
     const desc = describeVerifyFailure(
       failure({

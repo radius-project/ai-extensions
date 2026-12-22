@@ -6,6 +6,7 @@ import {
   gcpDeploySubject,
   gcpGitHubAttributeCondition,
   gcpGitHubAttributeMapping,
+  gcpProfileFieldError,
   gcpProviderProjectNumber,
   isGcpProjectId,
   isGcpProjectNumber,
@@ -130,5 +131,26 @@ describe("GCP bucket prefix", () => {
     const prefix = gcpBucketPrefix("a".repeat(30), `${"b".repeat(17)}-cdef`);
     expect(prefix.length).toBeLessThanOrEqual(49);
     expect(prefix).toMatch(/^[a-z0-9][a-z0-9-]*[a-z0-9]$/);
+  });
+});
+
+describe("gcpProfileFieldError", () => {
+  const valid = {
+    projectId: "contoso-dev",
+    projectNumber: "123456789012",
+    region: "us-central1"
+  };
+
+  it("accepts a valid profile", () => {
+    expect(gcpProfileFieldError(valid)).toBe("");
+  });
+
+  it.each([
+    [{ ...valid, projectId: "Contoso" }, /project ID/],
+    [{ ...valid, projectNumber: "12ab" }, /project's number/],
+    [{ ...valid, region: "" }, /region such as us-central1/],
+    [{ projectId: 1, projectNumber: null, region: undefined }, /project ID/]
+  ])("names the first invalid field", (input, message) => {
+    expect(gcpProfileFieldError(input)).toMatch(message);
   });
 });

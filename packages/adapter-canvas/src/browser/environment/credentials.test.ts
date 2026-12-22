@@ -9,6 +9,7 @@ import {
   payloadRemediation,
   VERIFY_AWS_PATH,
   VERIFY_AZURE_PATH,
+  VERIFY_GCP_PATH,
   awsProfileFieldError,
   credentialRowsMarkup,
   initializeCredentialsPane,
@@ -84,10 +85,25 @@ function buildElements() {
   return elements;
 }
 
-function renderPage(repo = "octo/app", awsEnabled = false) {
+function buildGcpElements() {
+  const elements = {
+    credPanelGcp: createFakeElement("cred-panel-gcp"),
+    gcpProjectId: createFakeInput("gcp-project-id"),
+    gcpProjectNumber: createFakeInput("gcp-project-number"),
+    gcpRegion: createFakeInput("gcp-region"),
+    btnVerifyGcp: createFakeInput("btn-verify-gcp")
+  };
+  elements.credPanelGcp.style.display = "none";
+  return elements;
+}
+
+function renderPage(repo = "octo/app", awsEnabled = false, gcpEnabled = false) {
   const browser = createFakeBrowser();
   const elements = buildElements();
   for (const element of Object.values(elements)) browser.document.add(element);
+  const gcp = buildGcpElements();
+  if (gcpEnabled)
+    for (const element of Object.values(gcp)) browser.document.add(element);
 
   const dependencies = {
     selectEnvironmentsSubtab: vi.fn(),
@@ -105,7 +121,14 @@ function renderPage(repo = "octo/app", awsEnabled = false) {
   };
   const initialized = initializeCredentialsPane(
     browser.context,
-    { repo, mutationNonce: "test-nonce", awsEnabled, decisions, confirmDialog },
+    {
+      repo,
+      mutationNonce: "test-nonce",
+      awsEnabled,
+      gcpEnabled,
+      decisions,
+      confirmDialog
+    },
     dependencies
   );
   if (!isCredentialsPaneController(initialized)) {
@@ -114,6 +137,7 @@ function renderPage(repo = "octo/app", awsEnabled = false) {
   return {
     browser,
     elements,
+    gcp,
     dependencies,
     decisions,
     confirmDialog,
@@ -1877,6 +1901,197 @@ describe("AWS verification", () => {
     await expect(flushPromises()).resolves.not.toThrow();
     expect(page.elements.credVerifyStatus.innerHTML).toBe(statusBefore);
   });
+});
+
+describe("GCP profiles", () => {
+  const PROJECT = {
+    projectId: "contoso-dev",
+    projectNumber: "123456789012",
+    region: "us-central1"
+  };
+
+  async function openGcpForm(page: ReturnType<typeof renderPage>) {
+    page.browser.net.handle(`${GITHUB_IDENTITY_PATH}?fresh=1`, () =>
+      jsonResponse({ actingLogin: "octocat", actingHasPackages: true })
+    );
+    page.elements.newCredBtn.dispatch("click");
+    await flushPromises();
+    page.elements.credProviderSelect.value = "gcp";
+    page.elements.credProviderSelect.dispatch("change");
+    page.elements.credNameInput.value = "acme-gcp";
+    page.gcp.gcpProjectId.value = PROJECT.projectId;
+    page.gcp.gcpProjectNumber.value = PROJECT.projectNumber;
+    page.gcp.gcpRegion.value = PROJECT.region;
+  }
+
+  it("shows only the GCP panel when Google Cloud is chosen", async () => {
+    const page = renderPage("octo/app", false, true);
+    await openGcpForm(page);
+    expect(page.gcp.credPanelGcp.style.display).toBe("");
+    expect(page.elements.credPanelAzure.style.display).toBe("none");
+    expect(page.elements.credPanelAws.style.display).toBe("none");
+  });
+
+  it("falls back to the Azure panel for GCP without the GCP switch", async () => {
+    const page = renderPage();
+    await openGcpForm(page);
+    expect(page.elements.credPanelAzure.style.display).toBe("");
+    expect(page.elements.credPanelAws.style.display).toBe("none");
+  });
+
+  it("verifies the project with gcloud and saves its project ID, number, and region", async () => {
+    const page = renderPage("octo/app", false, true);
+    await openGcpForm(page);
+    page.browser.net.handle(VERIFY_GCP_PATH, (init) => {
+      expect(JSON.parse(String(init?.body))).toEqual(PROJECT);
+      expect(page.elements.envVerifyTitle.textContent).toBe(
+        "Verifying authentication to Google Cloud…"
+      );
+      expect(page.gcp.btnVerifyGcp.disabled).toBe(true);
+      return jsonResponse({
+        success: true,
+        user: "me@contoso.dev",
+        ...PROJECT
+      });
+    });
+    page.gcp.btnVerifyGcp.dispatch("click");
+    await flushPromises();
+    expect(page.elements.credVerifyStatus.innerHTML).toContain(
+      "me@contoso.dev"
+    );
+    expect(page.gcp.btnVerifyGcp.disabled).toBe(false);
+    expect(page.elements.envVerifyModal.style.display).toBe("none");
+
+    let saved: unknown;
+    page.browser.net.handle(CREDENTIAL_SAVE_PATH, (init) => {
+      saved = JSON.parse(String(init?.body));
+      expect(page.gcp.gcpProjectId.disabled).toBe(true);
+      expect(page.gcp.btnVerifyGcp.disabled).toBe(true);
+      return jsonResponse({});
+    });
+    page.browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
+      jsonResponse({ profiles: [] })
+    );
+    page.elements.saveCredBtn.dispatch("click");
+    await flushPromises();
+    expect(saved).toEqual({
+      repo: "octo/app",
+      name: "acme-gcp",
+      provider: "gcp",
+      user: "me@contoso.dev",
+      ...PROJECT
+    });
+    expect(page.gcp.gcpProjectId.disabled).toBe(false);
+  });
+
+  it.each([
+    ["no profile name", { name: "" }, "Please enter a Profile Name"],
+    ["an invalid project ID", { projectId: "Contoso" }, "project ID"],
+    ["a blank region", { region: "" }, "region such as us-central1"]
+  ])(
+    "rejects %s without calling the server",
+    async (_label, change, message) => {
+      const page = renderPage("octo/app", false, true);
+      await openGcpForm(page);
+      if ("name" in change) page.elements.credNameInput.value = change.name;
+      if ("projectId" in change) page.gcp.gcpProjectId.value = change.projectId;
+      if ("region" in change) page.gcp.gcpRegion.value = change.region;
+      page.gcp.btnVerifyGcp.dispatch("click");
+      await flushPromises();
+      expect(page.elements.credVerifyStatus.innerHTML).toContain(message);
+      expect(
+        page.browser.net.calls.some((call) => call.url === VERIFY_GCP_PATH)
+      ).toBe(false);
+      expect(page.elements.saveCredBtn.disabled).toBe(true);
+    }
+  );
+
+  it.each([
+    [
+      "a gcloud error",
+      () =>
+        jsonResponse({ code: "gcloud-no-account", error: "Sign in first." }),
+      "Sign in first."
+    ],
+    [
+      "a different project number",
+      () =>
+        jsonResponse({ success: true, ...PROJECT, projectNumber: "999999" }),
+      "gcloud did not confirm this project"
+    ],
+    [
+      "a failed request",
+      () => textResponse("boom", false),
+      "Could not verify credentials"
+    ]
+  ])("reports %s and keeps Save disabled", async (_label, respond, message) => {
+    const page = renderPage("octo/app", false, true);
+    await openGcpForm(page);
+    page.browser.net.handle(VERIFY_GCP_PATH, respond);
+    page.gcp.btnVerifyGcp.dispatch("click");
+    await flushPromises();
+    expect(page.elements.credVerifyStatus.innerHTML).toContain(message);
+    expect(page.elements.saveCredBtn.disabled).toBe(true);
+    expect(page.gcp.btnVerifyGcp.disabled).toBe(false);
+  });
+
+  it("ignores a verification that finishes after the fields change", async () => {
+    const page = renderPage("octo/app", false, true);
+    await openGcpForm(page);
+    const pending = createDeferred<HttpResponse>();
+    page.browser.net.handle(VERIFY_GCP_PATH, () => pending.promise);
+    page.gcp.btnVerifyGcp.dispatch("click");
+    page.gcp.gcpRegion.value = "europe-west1";
+    page.gcp.gcpRegion.dispatch("input");
+    pending.resolve(jsonResponse({ success: true, user: "me", ...PROJECT }));
+    await flushPromises();
+    expect(page.elements.credVerifyStatus.innerHTML).not.toContain(
+      "Credentials verified"
+    );
+    expect(page.elements.saveCredBtn.disabled).toBe(true);
+  });
+
+  it("ignores a failed verification that finishes after the fields change", async () => {
+    const page = renderPage("octo/app", false, true);
+    await openGcpForm(page);
+    const pending = createDeferred<HttpResponse>();
+    page.browser.net.handle(VERIFY_GCP_PATH, () => pending.promise);
+    page.gcp.btnVerifyGcp.dispatch("click");
+    page.gcp.gcpProjectId.value = "contoso-prod";
+    page.gcp.gcpProjectId.dispatch("input");
+    pending.reject(new Error("network down"));
+    await flushPromises();
+    expect(page.elements.credVerifyStatus.innerHTML).not.toContain(
+      "Could not verify credentials"
+    );
+  });
+
+  it.each([
+    [false, 'disabled title="This credential provider is not supported"'],
+    [true, 'js-cred-createenv" data-name="acme-gcp"']
+  ])(
+    "renders the GCP profile's Create Env action for the GCP switch (%s)",
+    (gcpEnabled, action) => {
+      const markup = credentialRowsMarkup(
+        [
+          {
+            name: "acme-gcp",
+            provider: "gcp",
+            status: "verified",
+            tenantId: "",
+            subscriptionId: "",
+            accountId: "",
+            region: "us-central1",
+            roleArn: ""
+          }
+        ],
+        false,
+        gcpEnabled
+      );
+      expect(markup).toContain(action);
+      expect(markup).toContain("Google Cloud");
+    }
+  );
 });
 
 describe("saving a credential profile", () => {

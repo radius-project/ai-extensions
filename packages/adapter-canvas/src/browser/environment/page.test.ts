@@ -182,6 +182,7 @@ function fixture(
     branch?: string;
     activeSubtab?: string;
     awsEnabled?: boolean;
+    gcpEnabled?: boolean;
     search?: string;
     omit?: readonly string[];
   } = {}
@@ -200,9 +201,18 @@ function fixture(
     branch,
     activeSubtab: state.activeSubtab ?? "environments",
     awsEnabled: state.awsEnabled ?? false,
+    gcpEnabled: state.gcpEnabled ?? false,
     mutationNonce: "browser-nonce"
   });
   add(stateElement);
+  if (state.gcpEnabled) {
+    add(createFakeElement("panel-gcp"));
+    add(createFakeSelect("gcp-cluster-select"));
+    add(createFakeInput("gcp-namespace-input"));
+    const namespaceError = createFakeElement("gcp-namespace-error");
+    namespaceError.hidden = true;
+    add(namespaceError);
+  }
   const omitted = new Set(state.omit ?? []);
   for (const id of REQUIRED_ELEMENTS) {
     if (!omitted.has(id)) add(createFakeElement(id));
@@ -377,6 +387,147 @@ async function openWithProfile(
   await flushPromises();
   return teardown;
 }
+
+const GCP_PROFILE = {
+  name: "gcp-dev",
+  provider: "gcp",
+  projectId: "contoso-dev",
+  projectNumber: "123456789012",
+  region: "us-central1"
+};
+
+describe("creating a GCP environment", () => {
+  async function openGcp(
+    profileFields: Record<string, string> = {},
+    environments: readonly unknown[] = [],
+    omit: readonly string[] = []
+  ) {
+    const page = fixture({ gcpEnabled: true });
+    for (const id of omit) page.browser.document.remove(id);
+    page.browser.nav.search = "?page=environment&new=1&profile=gcp-dev";
+    page.browser.net.handle(
+      `${CREDENTIAL_PROFILES_PATH}?repo=${encodeURIComponent(page.repo)}`,
+      () => jsonResponse({ profiles: [{ ...GCP_PROFILE, ...profileFields }] })
+    );
+    page.browser.net.handle(
+      `${ENVIRONMENT_LIST_PATH}?repo=${encodeURIComponent(page.repo)}`,
+      () => jsonResponse({ environments })
+    );
+    initializeEnvironmentPage(page.browser.context);
+    await flushPromises();
+    await flushPromises();
+    pageInput(page, "env-name-input").value = "gcp-dev";
+    const namespaceInput = page.browser.context.dom.inputById(
+      "gcp-namespace-input"
+    );
+    if (namespaceInput) namespaceInput.value = "gcp-demo";
+    return page;
+  }
+
+  function createCalls(page: PageFixture) {
+    return page.browser.net.calls.filter(
+      (call) => call.url === CREATE_ENVIRONMENT_OPERATION_PATH
+    );
+  }
+
+  it("sends the project, region, cluster, and namespace without discovering", async () => {
+    const page = await openGcp();
+    pageInput(page, "gcp-cluster-select").value = "runner";
+    let createInit: HttpRequestInit | undefined;
+    page.browser.net.handle(CREATE_ENVIRONMENT_OPERATION_PATH, (init) => {
+      createInit = init;
+      return jsonResponse({ operationId: "op-gcp" }, true, 202);
+    });
+
+    page.elements["deploy-btn"].dispatch("click");
+    await flushPromises();
+
+    const body = JSON.parse(String(createInit?.body));
+    expect(body).toMatchObject({
+      repo: page.repo,
+      environment: "gcp-dev",
+      provider: "gcp",
+      cluster: "runner",
+      gcpCluster: "runner",
+      namespace: "gcp-demo",
+      profileName: "gcp-dev",
+      projectId: "contoso-dev",
+      projectNumber: "123456789012",
+      region: "us-central1",
+      selectionHandle: "selection-handle"
+    });
+    expect(body).not.toHaveProperty("subscriptionId");
+    expect(body).not.toHaveProperty("roleName");
+    expect(
+      page.browser.net.calls.some((call) => call.url === DISCOVER_ENDPOINT)
+    ).toBe(false);
+  });
+
+  it("defaults to the kind cluster and the default namespace", async () => {
+    const page = await openGcp();
+    pageInput(page, "gcp-namespace-input").value = "  ";
+    page.browser.net.handle(CREATE_ENVIRONMENT_OPERATION_PATH, () =>
+      jsonResponse({ operationId: "op-gcp" }, true, 202)
+    );
+    page.elements["deploy-btn"].dispatch("click");
+    await flushPromises();
+    expect(JSON.parse(String(createCalls(page)[0]?.init?.body))).toMatchObject({
+      gcpCluster: "kind",
+      namespace: "default"
+    });
+  });
+
+  it.each(["projectId", "projectNumber", "region"])(
+    "refuses a profile without its %s",
+    async (field) => {
+      const page = await openGcp({ [field]: "" });
+      page.elements["deploy-btn"].dispatch("click");
+      expect(page.elements["deploy-status"].textContent).toContain(
+        "needs a project ID, project number, and region"
+      );
+      expect(createCalls(page)).toHaveLength(0);
+    }
+  );
+
+  it.each(["gcp-cluster-select", "gcp-namespace-input", "gcp-namespace-error"])(
+    "fails closed when the page has no %s",
+    async (id) => {
+      const page = await openGcp({}, [], [id]);
+      page.elements["deploy-btn"].dispatch("click");
+      expect(page.elements["deploy-status"].textContent).toContain(
+        "can't create GCP environments"
+      );
+      expect(createCalls(page)).toHaveLength(0);
+    }
+  );
+
+  it("shows an invalid namespace at the field", async () => {
+    const page = await openGcp();
+    pageInput(page, "gcp-namespace-input").value = "Not_Valid";
+    page.elements["deploy-btn"].dispatch("click");
+    expect(page.elements["gcp-namespace-error"].hidden).toBe(false);
+    expect(
+      page.elements["gcp-namespace-input"].getAttribute("aria-invalid")
+    ).toBe("true");
+    expect(createCalls(page)).toHaveLength(0);
+  });
+
+  it("refuses a namespace another GCP environment holds on the same cluster", async () => {
+    const page = await openGcp({}, [
+      {
+        name: "other",
+        status: "verified",
+        provider: "gcp",
+        config: { cluster: "kind", namespace: "gcp-demo" }
+      }
+    ]);
+    page.elements["deploy-btn"].dispatch("click");
+    expect(page.elements["deploy-status"].textContent).toContain(
+      'already belongs to environment "other"'
+    );
+    expect(createCalls(page)).toHaveLength(0);
+  });
+});
 
 describe("initializeEnvironmentPage", () => {
   it("does nothing outside the environment page", () => {

@@ -105,6 +105,7 @@ describe("environmentPage", () => {
       branch: "feature/x",
       activeSubtab: "credentials",
       awsEnabled: false,
+      gcpEnabled: false,
       mutationNonce: ""
     });
     expect(html).toContain(browserEntryMarker("environment-page"));
@@ -124,6 +125,22 @@ describe("environmentPage", () => {
         readBrowserPageState(html, ENVIRONMENT_PAGE_STATE_ID)
       ).toMatchObject({ awsEnabled });
       expect(html).toContain(option);
+    }
+  );
+
+  it.each([false, true])(
+    "carries the GCP switch (%s) into page state, the credential form, and the infrastructure panel",
+    (gcpEnabled) => {
+      const html = environmentPage({ contextRepo: "octo/app", gcpEnabled });
+
+      expect(
+        readBrowserPageState(html, ENVIRONMENT_PAGE_STATE_ID)
+      ).toMatchObject({ gcpEnabled });
+      expect(html.includes('<option value="gcp">Google Cloud</option>')).toBe(
+        gcpEnabled
+      );
+      expect(html.includes('id="cred-panel-gcp"')).toBe(gcpEnabled);
+      expect(html.includes('id="panel-gcp"')).toBe(gcpEnabled);
     }
   );
 
@@ -163,6 +180,7 @@ describe("environmentPage", () => {
       branch: "feature/x",
       activeSubtab: "credentials",
       awsEnabled: false,
+      gcpEnabled: false,
       mutationNonce: HOSTILE_STATE
     });
     expectSafeInlineScripts(html);
@@ -180,6 +198,7 @@ describe("environmentPage", () => {
       branch: HOSTILE_STATE,
       activeSubtab: "environments",
       awsEnabled: false,
+      gcpEnabled: false,
       mutationNonce: ""
     });
     expect(html).not.toContain("<script>alert(1)</script>");

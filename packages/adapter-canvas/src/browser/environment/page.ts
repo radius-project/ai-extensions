@@ -52,6 +52,7 @@ interface EnvironmentPageState {
   readonly branch: string;
   readonly activeSubtab: "credentials" | "environments";
   readonly awsEnabled: boolean;
+  readonly gcpEnabled: boolean;
   readonly mutationNonce: string;
   readonly ghCommandPresentation: GhCommandPresentation;
 }
@@ -67,6 +68,7 @@ function parsePageState(context: BrowserContext): EnvironmentPageState {
     branch: readString(state, "branch"),
     mutationNonce: readString(state, "mutationNonce"),
     awsEnabled: state.awsEnabled === true,
+    gcpEnabled: state.gcpEnabled === true,
     ghCommandPresentation: parseGhCommandPresentation(
       state.ghCommandPresentation
     ),
@@ -142,6 +144,8 @@ export function initializeEnvironmentPage(
   const formStatus = context.dom.byId("deploy-status");
   const azureNamespaceError = context.dom.byId("azure-namespace-error");
   const awsNamespaceError = context.dom.byId("aws-namespace-error");
+  // Rendered only while the GCP switch is on.
+  const gcpNamespaceError = context.dom.byId("gcp-namespace-error");
   if (
     !context.dom.byId(ENVIRONMENT_PAGE_STATE_ID) ||
     !context.dom.byId("pane-environments") ||
@@ -206,9 +210,11 @@ export function initializeEnvironmentPage(
 
   const profiles = initializeCredentialProfilesPanel(context, {
     repo: state.repo,
-    selectableProviders:
-      options.selectableProviders ??
-      (state.awsEnabled ? ["azure", "aws"] : ["azure"]),
+    selectableProviders: options.selectableProviders ?? [
+      "azure",
+      ...(state.awsEnabled ? (["aws"] as const) : []),
+      ...(state.gcpEnabled ? (["gcp"] as const) : [])
+    ],
     mutationNonce: state.mutationNonce,
     ghCommandPresentation: state.ghCommandPresentation,
     environmentName: () => environmentInput.value,
@@ -334,6 +340,7 @@ export function initializeEnvironmentPage(
       mutationNonce: state.mutationNonce,
       ghCommandPresentation: state.ghCommandPresentation,
       awsEnabled: state.awsEnabled,
+      gcpEnabled: state.gcpEnabled,
       decisions: context.dialogs,
       ...(confirmDialog ? { confirmDialog } : {})
     },
@@ -527,6 +534,15 @@ export function initializeEnvironmentPage(
       );
       return;
     }
+    if (selectedProfile.provider === "gcp") {
+      createGcpEnvironment(
+        selectedProfile,
+        githubReadiness.selectionHandle,
+        environment,
+        targetRepo
+      );
+      return;
+    }
     const provider = selectedProfile.provider === "aws" ? "aws" : "azure";
     const tenantId = (selectedProfile.tenantId ?? "").trim();
     const subscriptionId = (selectedProfile.subscriptionId ?? "").trim();
@@ -619,21 +635,15 @@ export function initializeEnvironmentPage(
       return;
     }
 
-    const branch = branchInput.value || state.branch;
-    const body: Record<string, unknown> = {
-      repo: targetRepo,
+    const body = createBody(
+      targetRepo,
       environment,
       provider,
       cluster,
       namespace,
-      profileName: selectedProfile.name,
-      origin: "environment",
-      resumeTarget: { page: "planned", repo: targetRepo, branch: state.branch },
-      resumeBranch: state.branch,
-      resumeReason: "View planned graph",
-      branch
-    };
-    body.selectionHandle = githubReadiness.selectionHandle;
+      selectedProfile,
+      githubReadiness.selectionHandle
+    );
     if (provider === "azure") {
       body.clientId = clientIdInput.value.trim();
       body.tenantId = tenantId;
@@ -650,7 +660,109 @@ export function initializeEnvironmentPage(
       body.vpcId = (infrastructure.vpcId ?? "").trim();
       body.subnetIds = (infrastructure.subnetIds ?? "").trim();
     }
+    submitCreate(body, environment, provider);
+  };
 
+  const createBody = (
+    targetRepo: string,
+    environment: string,
+    provider: CredentialProvider,
+    cluster: string,
+    namespace: string,
+    profile: CredentialProfile,
+    selectionHandle: string
+  ): Record<string, unknown> => ({
+    repo: targetRepo,
+    environment,
+    provider,
+    cluster,
+    namespace,
+    profileName: profile.name,
+    origin: "environment",
+    resumeTarget: { page: "planned", repo: targetRepo, branch: state.branch },
+    resumeBranch: state.branch,
+    resumeReason: "View planned graph",
+    branch: branchInput.value || state.branch,
+    selectionHandle
+  });
+
+  // GCP has no discovered infrastructure: the profile names the project and
+  // region, and the form names the cluster the runner reaches and a namespace.
+  const createGcpEnvironment = (
+    profile: CredentialProfile,
+    selectionHandle: string,
+    environment: string,
+    targetRepo: string
+  ): void => {
+    const projectId = (profile.projectId ?? "").trim();
+    const projectNumber = (profile.projectNumber ?? "").trim();
+    const region = (profile.region ?? "").trim();
+    if (projectId === "" || projectNumber === "" || region === "") {
+      showFormError(
+        "The selected profile needs a project ID, project number, and region. Delete the profile and create it again with those values before creating the environment."
+      );
+      return;
+    }
+    const clusterSelect = context.dom.selectById("gcp-cluster-select");
+    const namespaceInput = context.dom.inputById("gcp-namespace-input");
+    if (!clusterSelect || !namespaceInput || !gcpNamespaceError) {
+      showFormError(
+        "This page can't create GCP environments. Reopen the environment page and try again."
+      );
+      return;
+    }
+    const gcpCluster = clusterSelect.value === "runner" ? "runner" : "kind";
+    const namespace = namespaceInput.value.trim() || "default";
+    gcpNamespaceError.hidden = true;
+    namespaceInput.removeAttribute("aria-invalid");
+    if (!isKubernetesNamespace(namespace)) {
+      gcpNamespaceError.textContent = KUBERNETES_NAMESPACE_ERROR;
+      gcpNamespaceError.hidden = false;
+      namespaceInput.setAttribute("aria-invalid", "true");
+      namespaceInput.focus();
+      return;
+    }
+    const namespaceConflict = findNamespaceConflict(
+      environments.listedEnvironments(),
+      {
+        provider: "gcp",
+        cluster: gcpCluster,
+        namespace,
+        excludeEnvironment: environments.editingEnvironment()
+      }
+    );
+    if (namespaceConflict) {
+      showFormError(
+        `Namespace "${namespace}" already belongs to environment "${namespaceConflict.name}". Radius allows one environment per namespace, so choose a different namespace or deploy to "${namespaceConflict.name}".`
+      );
+      return;
+    }
+    submitCreate(
+      {
+        ...createBody(
+          targetRepo,
+          environment,
+          "gcp",
+          gcpCluster,
+          namespace,
+          profile,
+          selectionHandle
+        ),
+        projectId,
+        projectNumber,
+        region,
+        gcpCluster
+      },
+      environment,
+      "gcp"
+    );
+  };
+
+  const submitCreate = (
+    body: Record<string, unknown>,
+    environment: string,
+    provider: CredentialProvider
+  ): void => {
     creating = true;
     createButton.disabled = true;
     createButton.textContent =

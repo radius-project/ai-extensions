@@ -107,7 +107,9 @@ export type ClaimantReading =
 
 const CLUSTER_VARIABLE_BY_PROVIDER: Record<string, string> = {
   azure: "AZURE_AKS_CLUSTER_NAME",
-  aws: "AWS_EKS_CLUSTER_NAME"
+  aws: "AWS_EKS_CLUSTER_NAME",
+  // "kind" or "runner": where the deploy runner sends GCP workloads.
+  gcp: "RADIUS_GCP_CLUSTER"
 };
 
 // The resource group the AKS cluster lives in, written at creation alongside

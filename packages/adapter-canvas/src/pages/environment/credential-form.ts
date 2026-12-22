@@ -8,8 +8,12 @@
 // fragment unique in the document, so the credential client script can keep
 // addressing them by ID from either context.
 
-// AWS stays "coming soon" until the developer-only AWS switch is on.
-export function credentialFormMarkup(awsEnabled: boolean): string {
+// AWS stays "coming soon" until the developer-only AWS switch is on. GCP is a
+// prototype, offered only while the GCP switch is on.
+export function credentialFormMarkup(
+  awsEnabled: boolean,
+  gcpEnabled = false
+): string {
   return `<div class="rad-card" id="cred-form-card">
     <div class="rad-card__title" id="cred-form-title" style="margin:0 0 8px;">Create Credential Profile</div>
     <div class="rad-section">
@@ -27,7 +31,7 @@ export function credentialFormMarkup(awsEnabled: boolean): string {
                 awsEnabled ?
                   '<option value="aws">AWS</option>'
                 : '<option value="aws" disabled>AWS (coming soon)</option>'
-              }
+              }${gcpEnabled ? '<option value="gcp">Google Cloud</option>' : ""}
             </select>
           </div>
         </div>
@@ -68,7 +72,23 @@ export function credentialFormMarkup(awsEnabled: boolean): string {
       <button id="btn-verify-aws" class="rad-btn rad-btn--primary" style="margin-top:16px;">Verify Credentials</button>
     </div>
 
-    <div id="cred-verify-status" class="rad-verified-line" style="margin-top:14px; display:none;"></div>
+    ${
+      gcpEnabled ?
+        `<!-- GCP project -->
+    <div id="cred-panel-gcp" class="rad-section" style="display:none;">
+      <div class="rad-section__title">Project</div>
+      <div class="rad-section__desc">Enter your Google Cloud project and region, then verify your gcloud login. The profile carries no deploy identity; that is set up when you create an environment.</div>
+      <div style="display:grid; grid-template-columns:1fr 1fr 1fr; gap:12px; margin-top:14px;">
+        <div class="rad-field"><label for="gcp-project-id">Project ID</label><input id="gcp-project-id" type="text" placeholder="contoso-dev" /></div>
+        <div class="rad-field"><label for="gcp-project-number">Project Number</label><input id="gcp-project-number" type="text" inputmode="numeric" placeholder="123456789012" /></div>
+        <div class="rad-field"><label for="gcp-region">Region</label><input id="gcp-region" type="text" placeholder="us-central1" /></div>
+      </div>
+      <button id="btn-verify-gcp" class="rad-btn rad-btn--primary" style="margin-top:16px;">Verify Credentials</button>
+    </div>
+
+    `
+      : ""
+    }<div id="cred-verify-status" class="rad-verified-line" style="margin-top:14px; display:none;"></div>
     <div id="cred-verify-action" style="margin-top:10px;"></div>
 
     <div class="rad-section">

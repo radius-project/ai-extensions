@@ -613,4 +613,17 @@ describe("namespace constraint guidance", () => {
       );
     }
   );
+
+  it("renders the labelled GCP cluster and namespace panel only with the GCP switch on", () => {
+    expect(environmentsPaneMarkup(baseOptions)).not.toContain('id="panel-gcp"');
+
+    const html = environmentsPaneMarkup({ ...baseOptions, gcpEnabled: true });
+    expect(html).toContain('<div id="panel-gcp" style="display:none;">');
+    expect(html).toContain('<option value="kind" selected>');
+    expect(html).toContain('<option value="runner">');
+    expect(html).toContain('id="gcp-namespace-input"');
+    expect(html).toContain('id="gcp-namespace-error"');
+    expect(unlabelledSelectIds(html)).toEqual([]);
+    expect(unlabelledTextInputIds(html)).toEqual([]);
+  });
 });

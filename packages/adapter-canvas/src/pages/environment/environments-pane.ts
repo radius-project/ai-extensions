@@ -11,7 +11,34 @@ export interface EnvironmentsPaneOptions {
   envName: string;
   ctxRepo: string;
   deployDefaultBranch: string;
+  // The GCP switch. Off, the GCP infrastructure panel isn't rendered.
+  gcpEnabled?: boolean;
 }
+
+// GCP workloads run on a Kubernetes cluster the deploy runner reaches, not on
+// a discovered cloud cluster, so the panel asks where instead of discovering.
+const GCP_INFRA_PANEL = `
+      <!-- GCP infra -->
+      <div id="panel-gcp" style="display:none;">
+        <div class="rad-field__help">Choose where the application's containers run, and the Kubernetes namespace for this environment. Its GCP resources go to the profile's project and region.</div>
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:8px;">
+          <div class="rad-field">
+            <label for="gcp-cluster-select">Cluster</label>
+            <select id="gcp-cluster-select" aria-describedby="gcp-cluster-help">
+              <option value="kind" selected>Local kind cluster (self-hosted runner)</option>
+              <option value="runner">The deploy runner's own cluster</option>
+            </select>
+            <div class="rad-field__help" id="gcp-cluster-help">A kind cluster needs the Radius runner kit on the machine that runs it. On the deploy runner's own cluster, containers are removed when each run ends.</div>
+          </div>
+          <div class="rad-field">
+            <label for="gcp-namespace-input">Namespace</label>
+            <input id="gcp-namespace-input" type="text" maxlength="63" pattern="${KUBERNETES_NAMESPACE_PATTERN}" value="default" aria-describedby="gcp-namespace-help gcp-namespace-error" />
+            <div class="rad-field__help" id="gcp-namespace-help">A namespace backs one environment. It is created on the first deploy.</div>
+            <div id="gcp-namespace-error" class="status error" role="alert" hidden></div>
+          </div>
+        </div>
+      </div>
+`;
 
 export function environmentsPaneMarkup(
   options: EnvironmentsPaneOptions
@@ -475,7 +502,7 @@ export function environmentsPaneMarkup(
         </div>
         <div id="aws-infra-warning" class="status info" role="status" hidden style="margin-top:8px;"></div>
       </div>
-    </div>
+${options.gcpEnabled ? GCP_INFRA_PANEL : ""}    </div>
 
     <div id="deploy-status" style="margin-top:12px; display:none;"></div>
 

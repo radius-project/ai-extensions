@@ -24,7 +24,11 @@ import type {
   EnvironmentFormPreset
 } from "./environments.js";
 import type { RemediationView } from "@radius-project/core/remediations";
-import { isAwsAccountId, isAwsRegion } from "@radius-project/core/platforms";
+import {
+  gcpProfileFieldError,
+  isAwsAccountId,
+  isAwsRegion
+} from "@radius-project/core/platforms";
 import type { EnvironmentConfirmDialog } from "./confirm-dialog.js";
 import {
   BARE_GH_COMMAND_PRESENTATION,
@@ -41,6 +45,7 @@ export const CREDENTIAL_SAVE_PATH = "/api/save-credential-profile";
 export const GITHUB_IDENTITY_PATH = "/api/github-identity";
 export const VERIFY_AZURE_PATH = "/api/verify-azure-login";
 export const VERIFY_AWS_PATH = "/api/verify-aws-login";
+export const VERIFY_GCP_PATH = "/api/verify-gcp-login";
 const CREDENTIAL_PROFILES_FAILURE = "Could not load credential profiles.";
 const CREDENTIAL_USAGE_FAILURE =
   "Could not check which environments use this profile.";
@@ -105,6 +110,13 @@ export type VerifiedCredentials =
       readonly user: string;
       readonly accountId: string;
       readonly region: string;
+    }
+  | {
+      readonly provider: "gcp";
+      readonly user: string;
+      readonly projectId: string;
+      readonly projectNumber: string;
+      readonly region: string;
     };
 
 export interface GitHubPackagesAccount {
@@ -148,6 +160,8 @@ export interface CredentialsPaneOptions {
   ghCommandPresentation?: GhCommandPresentation;
   // The developer-only AWS switch; off, AWS profiles cannot create environments.
   awsEnabled?: boolean;
+  // The GCP switch; off, GCP profiles cannot create environments.
+  gcpEnabled?: boolean;
   decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
@@ -181,9 +195,22 @@ export function parseCredentialProfiles(payload: unknown): CredentialProfile[] {
     .filter((entry) => entry.name !== "");
 }
 
+function canCreateEnvironment(
+  provider: string,
+  awsEnabled: boolean,
+  gcpEnabled: boolean
+): boolean {
+  return (
+    provider === "azure" ||
+    (provider === "aws" && awsEnabled) ||
+    (provider === "gcp" && gcpEnabled)
+  );
+}
+
 export function credentialRowsMarkup(
   profiles: readonly CredentialProfile[],
-  awsEnabled: boolean
+  awsEnabled: boolean,
+  gcpEnabled = false
 ): string {
   if (profiles.length === 0) {
     return '<tr><td class="rad-table__env">No credential profiles created yet.</td><td></td><td></td><td class="rad-table__actions"></td></tr>';
@@ -199,10 +226,7 @@ export function credentialRowsMarkup(
         )}</td>` +
         `<td>${environmentStatusMarkup(profile.status)}</td>` +
         '<td class="rad-table__actions">' +
-        ((
-          profile.provider !== "azure" &&
-          (profile.provider !== "aws" || !awsEnabled)
-        ) ?
+        (!canCreateEnvironment(profile.provider, awsEnabled, gcpEnabled) ?
           `<button class="rad-btn rad-btn--neutral" style="margin:0;" disabled title="${profile.provider === "aws" ? "AWS environments are not yet supported" : "This credential provider is not supported"}">Create Env</button>`
         : `<button class="rad-btn rad-btn--neutral js-cred-createenv" data-name="${name}" style="margin:0;">Create Env</button>`) +
         `<button class="rad-btn rad-btn--danger-outline js-cred-delete" data-name="${name}" style="margin:0;">Delete Profile</button>` +
@@ -410,6 +434,15 @@ export function initializeCredentialsPane(
   const credProviderSelect = context.dom.selectById("cred-provider-select");
   const credPanelAzure = context.dom.byId("cred-panel-azure");
   const credPanelAws = context.dom.byId("cred-panel-aws");
+  // The GCP panel is rendered only while the GCP switch is on.
+  const credPanelGcp = context.dom.byId("cred-panel-gcp");
+  const gcpProjectId = context.dom.inputById("gcp-project-id");
+  const gcpProjectNumber = context.dom.inputById("gcp-project-number");
+  const gcpRegion = context.dom.inputById("gcp-region");
+  const btnVerifyGcp = context.dom.inputById("btn-verify-gcp");
+  const gcpInputs = [gcpProjectId, gcpProjectNumber, gcpRegion].filter(
+    (control) => control !== null
+  );
   const credTableBody = context.dom.byId("cred-table-body");
   const newCredBtn = context.dom.byId("new-cred-btn");
   const cancelCredBtn = context.dom.byId("cancel-cred-btn");
@@ -503,7 +536,9 @@ export function initializeCredentialsPane(
       awsAccountId,
       awsRegion,
       btnVerifyAzure,
-      btnVerifyAws
+      btnVerifyAws,
+      ...gcpInputs,
+      ...(btnVerifyGcp ? [btnVerifyGcp] : [])
     ]) {
       control.disabled = pending;
     }
@@ -512,9 +547,14 @@ export function initializeCredentialsPane(
   };
 
   const applyProvider = (provider: string): void => {
-    const isAws = provider === "aws";
-    credPanelAzure.style.display = isAws ? "none" : "";
-    credPanelAws.style.display = isAws ? "" : "none";
+    const shown =
+      provider === "aws" || (provider === "gcp" && credPanelGcp) ?
+        provider
+      : "azure";
+    credPanelAzure.style.display = shown === "azure" ? "" : "none";
+    credPanelAws.style.display = shown === "aws" ? "" : "none";
+    if (credPanelGcp)
+      credPanelGcp.style.display = shown === "gcp" ? "" : "none";
   };
 
   const commandActions = new Map<DomElement, CommandActionHandle>();
@@ -547,6 +587,10 @@ export function initializeCredentialsPane(
     btnVerifyAws.textContent = "Verify Credentials";
     btnVerifyAzure.disabled = false;
     btnVerifyAzure.textContent = "Verify Credentials";
+    if (btnVerifyGcp) {
+      btnVerifyGcp.disabled = false;
+      btnVerifyGcp.textContent = "Verify Credentials";
+    }
     envVerifyModal.style.display = "none";
     mountCommandAction(credVerifyAction, null, "cred-verify");
     credVerifyStatus.style.display = "none";
@@ -658,7 +702,8 @@ export function initializeCredentialsPane(
           const profiles = parseCredentialProfiles(payload);
           credTableBody.innerHTML = credentialRowsMarkup(
             profiles,
-            options.awsEnabled === true
+            options.awsEnabled === true,
+            options.gcpEnabled === true
           );
           wireRows();
         },
@@ -730,6 +775,7 @@ export function initializeCredentialsPane(
     azSubId.value = "";
     awsAccountId.value = "";
     awsRegion.value = "";
+    for (const control of gcpInputs) control.value = "";
     resetVerification();
     credPackagesVerified = false;
     updateSaveState();
@@ -861,7 +907,7 @@ export function initializeCredentialsPane(
     resetVerification();
   });
 
-  for (const input of [awsAccountId, awsRegion]) {
+  for (const input of [awsAccountId, awsRegion, ...gcpInputs]) {
     scope.on(input, "input", () => resetVerification());
   }
 
@@ -1011,6 +1057,78 @@ export function initializeCredentialsPane(
       );
   });
 
+  if (btnVerifyGcp && gcpProjectId && gcpProjectNumber && gcpRegion) {
+    scope.on(btnVerifyGcp, "click", () => {
+      const profileName = credNameInput.value.trim();
+      const input = {
+        projectId: gcpProjectId.value.trim(),
+        projectNumber: gcpProjectNumber.value.trim(),
+        region: gcpRegion.value.trim()
+      };
+      resetVerification();
+      if (!profileName) {
+        verifyError("Please enter a Profile Name before verifying.");
+        return;
+      }
+      const fieldError = gcpProfileFieldError(input);
+      if (fieldError !== "") {
+        verifyError(fieldError);
+        return;
+      }
+      const token = formToken;
+      const finish = (): boolean => {
+        if (!active || token !== formToken) return false;
+        envVerifyModal.style.display = "none";
+        btnVerifyGcp.disabled = false;
+        btnVerifyGcp.textContent = "Verify Credentials";
+        return true;
+      };
+      btnVerifyGcp.disabled = true;
+      btnVerifyGcp.textContent = "⏳ Verifying…";
+      envVerifyTitle.textContent = "Verifying authentication to Google Cloud…";
+      envVerifyModal.style.display = "flex";
+      void context.net
+        .fetch(VERIFY_GCP_PATH, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(input)
+        })
+        .then((response) => {
+          if (!response.ok) throw new Error("gcloud verification failed.");
+          return response.json();
+        })
+        .then(
+          (payload) => {
+            if (!finish()) return;
+            const error = readString(payload, "error");
+            if (error !== "") {
+              verifyError(error);
+              return;
+            }
+            if (
+              !readBoolean(payload, "success") ||
+              readString(payload, "projectId") !== input.projectId ||
+              readString(payload, "projectNumber") !== input.projectNumber
+            ) {
+              verifyError(
+                "gcloud did not confirm this project. Verify your credentials again."
+              );
+              return;
+            }
+            markVerified({
+              provider: "gcp",
+              user: readString(payload, "user"),
+              ...input
+            });
+          },
+          () => {
+            if (!finish()) return;
+            verifyError("Could not verify credentials. Please try again.");
+          }
+        );
+    });
+  }
+
   scope.on(saveCredBtn, "click", () => {
     const name = credNameInput.value.trim();
     if (!name) {
@@ -1032,6 +1150,10 @@ export function initializeCredentialsPane(
       profile.tenantId = credVerified.tenantId;
       profile.subscriptionId = credVerified.subscriptionId;
       profile.subscriptionName = credVerified.subscriptionName;
+    } else if (credVerified.provider === "gcp") {
+      profile.projectId = credVerified.projectId;
+      profile.projectNumber = credVerified.projectNumber;
+      profile.region = credVerified.region;
     } else {
       profile.accountId = credVerified.accountId;
       profile.region = credVerified.region;

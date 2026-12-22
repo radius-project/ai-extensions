@@ -13,6 +13,15 @@ import {
   isGcpProjectNumber,
   isGcpRegion
 } from "@radius-project/core";
+import {
+  gcloudError,
+  gcloudSucceeded,
+  verifyGcloudSession,
+  type GcloudResult,
+  type GcloudRunner
+} from "./gcp-cli-session.js";
+
+export type { GcloudResult, GcloudRunner } from "./gcp-cli-session.js";
 
 // GCP environment setup: trust the environment's GitHub deploys in the GCP
 // project, with the developer's gcloud. Each step reads before it writes and
@@ -21,15 +30,6 @@ import {
 // In fake mode, deploys call the prototype's GCP fake, so nothing in GCP needs
 // changing: setup checks the inputs and answers the provider name the GitHub
 // environment records.
-
-export interface GcloudResult {
-  code: number | string;
-  stdout: string;
-  stderr: string;
-  timedOut?: boolean;
-}
-
-export type GcloudRunner = (args: string[]) => Promise<GcloudResult>;
 
 export interface GcpRepositoryIds {
   repoId: number;
@@ -59,9 +59,6 @@ export interface GcpEnvironmentAccessDependencies {
   report(message: string): void;
 }
 
-const succeeded = (result: GcloudResult) =>
-  result.code === 0 || result.code === "0";
-
 const notFound = (result: GcloudResult) =>
   /NOT_FOUND|not found|does not exist/i.test(result.stderr);
 
@@ -71,12 +68,6 @@ function failure(
   status = 400
 ): Extract<GcpSetupResult, { ok: false }> {
   return { ok: false, status, code, error };
-}
-
-function gcloudError(result: GcloudResult): string {
-  if (result.timedOut) return "gcloud timed out.";
-  const text = (result.stderr || result.stdout).trim();
-  return text.slice(0, 600) || `gcloud exited with ${result.code}.`;
 }
 
 function json(result: GcloudResult): Record<string, unknown> | null {
@@ -103,7 +94,7 @@ export function createGcpEnvironmentAccess(
     args: string[]
   ): Promise<GcloudResult & { failed: boolean }> {
     const result = await runGcloud([...args, "--quiet"]);
-    return { ...result, failed: !succeeded(result) };
+    return { ...result, failed: !gcloudSucceeded(result) };
   }
 
   // gcloud's own account, and the project's number, which must match the
@@ -112,35 +103,17 @@ export function createGcpEnvironmentAccess(
     projectId: string,
     projectNumber: string
   ): Promise<Extract<GcpSetupResult, { ok: false }> | null> {
-    const account = await run(["config", "get-value", "account"]);
-    if (account.failed)
-      return failure(
-        "gcloud-unavailable",
-        `Could not run gcloud: ${gcloudError(account)} Install the Google Cloud CLI, then retry.`
-      );
-    if (!account.stdout.trim())
-      return failure(
-        "gcloud-login-required",
-        'gcloud has no signed-in account. Run "gcloud auth login", then retry.'
-      );
-    const project = await run([
-      "projects",
-      "describe",
-      projectId,
-      "--format=json"
-    ]);
-    if (project.failed)
-      return failure(
-        "gcp-project-unreadable",
-        `gcloud could not read project ${projectId}: ${gcloudError(project)}`
-      );
-    const number = String(json(project)?.projectNumber ?? "");
-    if (number !== projectNumber)
-      return failure(
-        "gcp-project-mismatch",
-        `Project ${projectId} has project number ${number || "unknown"}, not ${projectNumber}. Nothing was changed. Correct the credential profile, then retry.`
-      );
-    return null;
+    const session = await verifyGcloudSession(
+      { projectId, projectNumber },
+      runGcloud
+    );
+    if (session.ok) return null;
+    return failure(
+      session.code,
+      session.code === "gcp-project-mismatch" ?
+        `${session.message} Nothing was changed.`
+      : session.message
+    );
   }
 
   async function ensurePool(

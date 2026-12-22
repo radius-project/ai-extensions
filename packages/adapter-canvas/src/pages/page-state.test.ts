@@ -51,6 +51,7 @@ const states = {
     branch: "feature/x",
     activeSubtab: "environments",
     awsEnabled: false,
+    gcpEnabled: false,
     mutationNonce: "fixture-nonce"
   }
 } satisfies PageStateById;

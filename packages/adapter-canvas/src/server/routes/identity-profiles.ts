@@ -10,6 +10,12 @@ import {
   verifyAwsCliSession,
   type AwsCliRunner
 } from "../services/aws-cli-session.js";
+import { gcpProfileFieldError } from "@radius-project/core";
+import {
+  verifyGcloudSession,
+  type GcloudRunner
+} from "../services/gcp-cli-session.js";
+import { GCP_OFF, type GcpSwitch } from "../../gcp-switch.js";
 
 // Every seam is a single narrow function lifted from `server.ts`, injected
 // rather than moved: `preflightRepoAdmin` and `errorMessage` stay defined there
@@ -18,6 +24,10 @@ import {
 // because five routes are in scope, not because the surface per route grew.
 export interface IdentityProfilesDependencies {
   runAws: AwsCliRunner;
+  runGcloud: GcloudRunner;
+  // Off unless the composition root turns GCP on. In fake mode a GCP profile
+  // is checked for shape only, because deploys call the GCP fake.
+  gcp?: GcpSwitch;
   listCredentialProfiles(repo: string): CredentialProfile[];
   saveCredentialProfile(
     repo: string,
@@ -174,6 +184,92 @@ export async function handleGitHubAccount(
   }
 }
 
+type GcpVerification =
+  | {
+      ok: true;
+      user: string;
+      projectId: string;
+      projectNumber: string;
+      region: string;
+    }
+  | { ok: false; status: number; code: string; error: string };
+
+// A GCP profile's project, number, and region, checked against the
+// developer's gcloud, or for shape only in fake mode.
+async function verifyGcpProfile(
+  data: Record<string, unknown>,
+  dependencies: IdentityProfilesDependencies
+): Promise<GcpVerification> {
+  const gcp = dependencies.gcp ?? GCP_OFF;
+  if (!gcp.enabled)
+    return {
+      ok: false,
+      status: 400,
+      code: "provider-unsupported",
+      error: "GCP credential profiles aren't turned on."
+    };
+  const input = {
+    projectId: typeof data.projectId === "string" ? data.projectId.trim() : "",
+    projectNumber:
+      typeof data.projectNumber === "string" ? data.projectNumber.trim() : "",
+    region: typeof data.region === "string" ? data.region.trim() : ""
+  };
+  const fieldError = gcpProfileFieldError(input);
+  if (fieldError)
+    return {
+      ok: false,
+      status: 400,
+      code: "gcp-input-invalid",
+      error: fieldError
+    };
+  if (gcp.fake) return { ok: true, user: "GCP fake", ...input };
+  const session = await verifyGcloudSession(input, dependencies.runGcloud);
+  return session.ok ?
+      { ok: true, user: session.user, ...input }
+    : { ok: false, status: 400, code: session.code, error: session.message };
+}
+
+// Verify a GCP profile before it is saved. Like the AWS check, a failed
+// verification answers 200 with the error, and the browser reads its code.
+export async function handleVerifyGcpLogin(
+  context: CanvasRequestContext,
+  dependencies: IdentityProfilesDependencies
+): Promise<void> {
+  const { response } = context;
+  const body = await context.readTextBody();
+  response.setHeader("Content-Type", "application/json");
+  let data: unknown;
+  try {
+    data = JSON.parse(body || "{}");
+  } catch {
+    data = null;
+  }
+  if (typeof data !== "object" || data === null || Array.isArray(data)) {
+    response.writeHead(400);
+    response.end(
+      JSON.stringify({
+        code: "gcp-input-invalid",
+        error: "GCP verification requires a JSON object."
+      })
+    );
+    return;
+  }
+  const verified = await verifyGcpProfile(
+    Object.fromEntries(Object.entries(data)),
+    dependencies
+  );
+  if (!verified.ok) {
+    response.writeHead(verified.code === "provider-unsupported" ? 400 : 200);
+    response.end(
+      JSON.stringify({ code: verified.code, error: verified.error })
+    );
+    return;
+  }
+  const { ok, ...fields } = verified;
+  response.writeHead(200);
+  response.end(JSON.stringify({ success: ok, ...fields }));
+}
+
 // Recheck AWS identity at the write boundary, not just in the browser.
 //
 // Unlike the two GET routes, `Content-Type` is set separately inside each
@@ -199,7 +295,24 @@ export async function handleSaveCredentialProfile(
       return;
     }
     let profile = data;
-    if (data.provider === "aws") {
+    if (data.provider === "gcp") {
+      const verified = await verifyGcpProfile({ ...data }, dependencies);
+      if (!verified.ok) {
+        response.setHeader("Content-Type", "application/json");
+        response.writeHead(verified.status);
+        response.end(
+          JSON.stringify({ code: verified.code, error: verified.error })
+        );
+        return;
+      }
+      profile = {
+        ...data,
+        projectId: verified.projectId,
+        projectNumber: verified.projectNumber,
+        region: verified.region,
+        user: verified.user
+      };
+    } else if (data.provider === "aws") {
       if (
         typeof data.accountId !== "string" ||
         typeof data.region !== "string"
@@ -288,6 +401,8 @@ export function createIdentityProfilesRoutes(
     "POST /api/save-credential-profile": (context) =>
       handleSaveCredentialProfile(context, dependencies),
     "POST /api/delete-credential-profile": (context) =>
-      handleDeleteCredentialProfile(context, dependencies)
+      handleDeleteCredentialProfile(context, dependencies),
+    "POST /api/verify-gcp-login": (context) =>
+      handleVerifyGcpLogin(context, dependencies)
   };
 }

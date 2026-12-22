@@ -53,6 +53,12 @@ const AWS_CONFIG_VARIABLES = {
   accountId: ["AWS_ACCOUNT_ID"],
   region: ["AWS_REGION"]
 } as const;
+const GCP_CONFIG_VARIABLES = {
+  cluster: ["RADIUS_GCP_CLUSTER"],
+  namespace: NAMESPACE_VARIABLES,
+  projectId: ["GCP_PROJECT_ID"],
+  region: ["GCP_REGION"]
+} as const;
 
 export function applyVerificationBypass(
   status: string,
@@ -70,7 +76,9 @@ export function inspectedEnvironmentConfig(
 ): Record<string, string> {
   const config: Record<string, string> = {};
   for (const [key, variables] of Object.entries(
-    provider === "aws" ? AWS_CONFIG_VARIABLES : AZURE_CONFIG_VARIABLES
+    provider === "aws" ? AWS_CONFIG_VARIABLES
+    : provider === "gcp" ? GCP_CONFIG_VARIABLES
+    : AZURE_CONFIG_VARIABLES
   )) {
     for (const variable of variables) {
       if (!Object.hasOwn(vars, variable)) continue;

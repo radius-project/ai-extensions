@@ -332,6 +332,8 @@ describe("parseCredentialProfiles", () => {
         accountId: undefined,
         region: undefined,
         roleArn: undefined,
+        projectId: undefined,
+        projectNumber: undefined,
         user: "alice"
       }
     ]);
@@ -540,7 +542,8 @@ describe("providerLabel", () => {
   it.each([
     ["aws", "AWS"],
     ["azure", "Azure"],
-    ["gcp", "gcp"],
+    ["gcp", "Google Cloud"],
+    ["oci", "oci"],
     ["", "—"],
     [undefined, "—"]
   ])("labels %s as %s", (input, expected) => {
@@ -838,7 +841,29 @@ describe("githubIdentityNote", () => {
   });
 });
 
+const GCP_PROFILE: CredentialProfile = {
+  name: "gcp-dev",
+  provider: "gcp",
+  projectId: "contoso-dev",
+  projectNumber: "123456789012",
+  region: "us-central1"
+};
+
 describe("profileDetailSpecs", () => {
+  it("describes a GCP profile with its project and region", () => {
+    const specs = profileDetailSpecs(GCP_PROFILE, "gcp");
+    expect(textOf(specs)).toContain("workload identity federation");
+    expect(textOf(specs)).toContain("contoso-dev · us-central1");
+  });
+
+  it("omits the GCP project line when both fields are blank", () => {
+    const specs = profileDetailSpecs(
+      { ...GCP_PROFILE, projectId: undefined, region: undefined },
+      "gcp"
+    );
+    expect(textOf(specs)).not.toContain("Project:");
+  });
+
   it("describes an AWS profile with account and region", () => {
     const specs = profileDetailSpecs(AWS_PROFILE, "aws");
     expect(textOf(specs)).toContain("GitHub Actions assumes the IAM role");
@@ -1414,6 +1439,62 @@ describe("profile selection", () => {
     expect(page.providerInput.value).toBe("azure");
     expect(page.panelAzureEl.style.display).toBe("");
     expect(page.panelAwsEl.style.display).toBe("none");
+  });
+
+  it("shows the GCP panel for a GCP profile and discovers nothing", async () => {
+    const page = renderProfilesPage();
+    const panelGcpEl = createFakeElement("panel-gcp");
+    panelGcpEl.style.display = "none";
+    page.browser.document.add(panelGcpEl);
+    const { deps, profileChanges, discoverCalls } = makeDeps({
+      selectableProviders: ["azure", "gcp"]
+    });
+    page.browser.net.handle(
+      `${CREDENTIAL_PROFILES_ENDPOINT}?repo=${encodeURIComponent("octo/cat")}`,
+      () => profilesResponse([AZURE_PROFILE, AWS_PROFILE, GCP_PROFILE])
+    );
+    const handle = initializeCredentialProfilesPanel(
+      page.browser.context,
+      deps
+    );
+    await handle?.loadProfiles("gcp-dev");
+
+    expect(
+      page.optionsEl.children.map((child) => child.getAttribute("data-name"))
+    ).toEqual(["azure-prod", "gcp-dev"]);
+    expect(page.valueEl.textContent).toBe("gcp-dev (Google Cloud)");
+    expect(page.providerInput.value).toBe("gcp");
+    expect(panelGcpEl.style.display).toBe("");
+    expect(page.panelAzureEl.style.display).toBe("none");
+    expect(page.panelAwsEl.style.display).toBe("none");
+    expect(page.identityDescEl.textContent).toContain("workload identity pool");
+    expect(page.deployBtn.disabled).toBe(false);
+    expect(profileChanges.at(-1)).toEqual(GCP_PROFILE);
+    expect(discoverCalls).toEqual([]);
+
+    page.optionsEl.children
+      .find((child) => child.getAttribute("data-name") === "azure-prod")
+      ?.dispatch("click");
+    expect(panelGcpEl.style.display).toBe("none");
+    expect(page.panelAzureEl.style.display).toBe("");
+  });
+
+  it("leaves GCP profiles out without the GCP switch", async () => {
+    const page = renderProfilesPage();
+    const { deps } = makeDeps();
+    page.browser.net.handle(
+      `${CREDENTIAL_PROFILES_ENDPOINT}?repo=${encodeURIComponent("octo/cat")}`,
+      () => profilesResponse([AZURE_PROFILE, GCP_PROFILE])
+    );
+    const handle = initializeCredentialProfilesPanel(
+      page.browser.context,
+      deps
+    );
+    await handle?.loadProfiles("gcp-dev");
+    expect(
+      page.optionsEl.children.map((child) => child.getAttribute("data-name"))
+    ).toEqual(["azure-prod"]);
+    expect(page.hiddenInput.value).toBe("");
   });
 
   it("returns focus to the profile combo after an option is chosen", async () => {

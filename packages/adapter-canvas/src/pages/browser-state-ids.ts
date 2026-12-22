@@ -53,6 +53,7 @@ export interface PageStateById {
   [ENVIRONMENT_PAGE_STATE_ID]: RepositoryPageState & {
     activeSubtab: "credentials" | "environments";
     awsEnabled: boolean;
+    gcpEnabled: boolean;
     ghCommandPresentation?: CanvasState["ghCommandPresentation"];
     mutationNonce: string;
   };

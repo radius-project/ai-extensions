@@ -7,6 +7,7 @@ import { createTestRouteTable } from "../../support/server/route-table.js";
 import type { CanvasServerContainer } from "../../../src/server/create-canvas-server.js";
 import type { GitHubIdentity } from "../../../src/gh.js";
 import type { CredentialProfile } from "../../../src/shared.js";
+import { GCP_OFF, type GcpSwitch } from "../../../src/gcp-switch.js";
 
 let container: CanvasServerContainer | undefined;
 
@@ -17,6 +18,7 @@ afterEach(async () => {
 
 interface Harness {
   awsAccountId: string;
+  gcpProjectNumber: string;
   profiles: Map<string, CredentialProfile[]>;
   calls: string[];
   login: string;
@@ -41,9 +43,10 @@ function identityFor(login: string): GitHubIdentity {
   };
 }
 
-function start(): Harness {
+function start(gcp: GcpSwitch = GCP_OFF): Harness {
   const harness: Harness = {
     awsAccountId: "123456789012",
+    gcpProjectNumber: "123456789012",
     profiles: new Map(),
     calls: [],
     login: "initial-login",
@@ -71,6 +74,24 @@ function start(): Harness {
           stderr: ""
         };
       },
+      runGcloud: async (args) => {
+        harness.calls.push(`gcloud(${args.join(" ")})`);
+        if (args[0] === "config")
+          return { code: 0, stdout: "dev@contoso.com\n", stderr: "" };
+        expect(args).toEqual([
+          "projects",
+          "describe",
+          "contoso-dev",
+          "--format=json",
+          "--quiet"
+        ]);
+        return {
+          code: 0,
+          stdout: JSON.stringify({ projectNumber: harness.gcpProjectNumber }),
+          stderr: ""
+        };
+      },
+      gcp,
       listCredentialProfiles: (repo) => {
         harness.calls.push(`list(${repo})`);
         return harness.profiles.get(repo) ?? [];
@@ -79,7 +100,16 @@ function start(): Harness {
         harness.calls.push(`save(${repo})`);
         const saved: CredentialProfile = {
           name: String(profile.name || "").trim(),
-          status: "verified"
+          status: "verified",
+          ...(profile.provider === "gcp" ?
+            {
+              provider: "gcp",
+              projectId: profile.projectId,
+              projectNumber: profile.projectNumber,
+              region: profile.region,
+              user: profile.user
+            }
+          : {})
         };
         harness.profiles.set(repo, [
           ...(harness.profiles.get(repo) ?? []),
@@ -225,6 +255,139 @@ describe("identity-profiles real-loopback HIT (RF-02)", () => {
       expect(harness.profiles.size).toBe(0);
     }
   );
+
+  describe("GCP profiles", () => {
+    const gcpProfile = {
+      repo: "octo/app",
+      name: "gcp",
+      provider: "gcp",
+      projectId: "contoso-dev",
+      projectNumber: "123456789012",
+      region: "us-central1"
+    };
+
+    it("rechecks the project number with gcloud before saving", async () => {
+      const harness = start({ enabled: true, fake: false });
+      const entry = await container!.getOrCreate("panel-a");
+      harness.gcpProjectNumber = "999999999999";
+      const verify = await post(
+        entry.baseUrl,
+        "/api/verify-gcp-login",
+        JSON.stringify(gcpProfile)
+      );
+      expect(verify.status).toBe(200);
+      expect(await verify.json()).toMatchObject({
+        code: "gcp-project-mismatch"
+      });
+      const refused = await post(
+        entry.baseUrl,
+        "/api/save-credential-profile",
+        JSON.stringify(gcpProfile)
+      );
+      expect(refused.status).toBe(400);
+      expect(harness.profiles.size).toBe(0);
+
+      harness.gcpProjectNumber = "123456789012";
+      expect(
+        await (
+          await post(
+            entry.baseUrl,
+            "/api/verify-gcp-login",
+            JSON.stringify(gcpProfile)
+          )
+        ).json()
+      ).toEqual({
+        success: true,
+        user: "dev@contoso.com",
+        projectId: "contoso-dev",
+        projectNumber: "123456789012",
+        region: "us-central1"
+      });
+      const saved = await post(
+        entry.baseUrl,
+        "/api/save-credential-profile",
+        JSON.stringify({ ...gcpProfile, user: "claimed" })
+      );
+      expect(saved.status).toBe(200);
+      expect(harness.profiles.get("octo/app")).toEqual([
+        {
+          name: "gcp",
+          status: "verified",
+          provider: "gcp",
+          projectId: "contoso-dev",
+          projectNumber: "123456789012",
+          region: "us-central1",
+          user: "dev@contoso.com"
+        }
+      ]);
+    });
+
+    it("checks only the shape in fake mode, without gcloud", async () => {
+      const harness = start({ enabled: true, fake: true });
+      const entry = await container!.getOrCreate("panel-a");
+      const saved = await post(
+        entry.baseUrl,
+        "/api/save-credential-profile",
+        JSON.stringify(gcpProfile)
+      );
+      expect(saved.status).toBe(200);
+      expect(harness.calls.some((call) => call.startsWith("gcloud"))).toBe(
+        false
+      );
+      expect(harness.profiles.get("octo/app")?.[0]).toMatchObject({
+        user: "GCP fake"
+      });
+    });
+
+    it.each([
+      [{ projectId: "Contoso" }, "gcp-input-invalid"],
+      [{ projectNumber: "abc" }, "gcp-input-invalid"],
+      [{ region: "us" }, "gcp-input-invalid"]
+    ])("refuses %j before gcloud or storage", async (invalid, code) => {
+      const harness = start({ enabled: true, fake: false });
+      const entry = await container!.getOrCreate("panel-a");
+      const verify = await post(
+        entry.baseUrl,
+        "/api/verify-gcp-login",
+        JSON.stringify({ ...gcpProfile, ...invalid })
+      );
+      expect(await verify.json()).toMatchObject({ code });
+      const saved = await post(
+        entry.baseUrl,
+        "/api/save-credential-profile",
+        JSON.stringify({ ...gcpProfile, ...invalid })
+      );
+      expect(saved.status).toBe(400);
+      expect(harness.calls).toEqual([]);
+    });
+
+    it("refuses GCP while the switch is off, and a body that isn't an object", async () => {
+      const harness = start();
+      const entry = await container!.getOrCreate("panel-a");
+      const verify = await post(
+        entry.baseUrl,
+        "/api/verify-gcp-login",
+        JSON.stringify(gcpProfile)
+      );
+      expect(verify.status).toBe(400);
+      expect(await verify.json()).toMatchObject({
+        code: "provider-unsupported"
+      });
+      const saved = await post(
+        entry.baseUrl,
+        "/api/save-credential-profile",
+        JSON.stringify(gcpProfile)
+      );
+      expect(saved.status).toBe(400);
+      const malformed = await post(
+        entry.baseUrl,
+        "/api/verify-gcp-login",
+        "[1]"
+      );
+      expect(malformed.status).toBe(400);
+      expect(harness.calls).toEqual([]);
+    });
+  });
 
   it("round-trips a credential profile over a real socket", async () => {
     start();

@@ -208,6 +208,9 @@ const productionHandlers = {
     runAws: async () => {
       throw new Error("AWS not scripted");
     },
+    runGcloud: async () => {
+      throw new Error("gcloud not scripted");
+    },
     listCredentialProfiles: () => [],
     saveCredentialProfile: () => null,
     deleteCredentialProfile: () => false,

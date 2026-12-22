@@ -104,6 +104,9 @@ function dependencies(
     runAws: async () => {
       throw new Error("runAws not stubbed");
     },
+    runGcloud: async () => {
+      throw new Error("runGcloud not stubbed");
+    },
     listCredentialProfiles: () => {
       throw new Error("listCredentialProfiles not stubbed");
     },
@@ -217,14 +220,15 @@ const SET_THEN_WRITE = (status: number) => [
 ];
 
 describe("identity-profiles routes (SU-06, SU-07)", () => {
-  it("declares exactly the five routes it owns", () => {
+  it("declares exactly the six routes it owns", () => {
     const routes = createIdentityProfilesRoutes(dependencies());
     expect(Object.keys(routes)).toEqual([
       "GET /api/credential-profiles",
       "GET /api/github-identity",
       "POST /api/github-account",
       "POST /api/save-credential-profile",
-      "POST /api/delete-credential-profile"
+      "POST /api/delete-credential-profile",
+      "POST /api/verify-gcp-login"
     ]);
   });
 

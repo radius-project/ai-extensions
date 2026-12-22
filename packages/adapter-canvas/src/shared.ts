@@ -210,6 +210,8 @@ export interface CanvasState {
   // The developer-only AWS switch, stamped on each page render so the
   // environment page can offer AWS only while it is on.
   awsEnabled?: boolean;
+  // The GCP switch; off, the canvas offers no GCP provider.
+  gcpEnabled?: boolean;
   deployResult?: CanvasDeployResult;
   deployingRepo?: string;
   deployingBranch?: string;

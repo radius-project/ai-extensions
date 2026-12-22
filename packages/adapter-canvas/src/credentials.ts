@@ -23,6 +23,8 @@ export interface CredentialProfile {
   accountId?: unknown;
   region?: unknown;
   roleArn?: unknown;
+  projectId?: unknown;
+  projectNumber?: unknown;
   updatedAt?: unknown;
 }
 
@@ -37,6 +39,8 @@ export interface CredentialProfileInput {
   accountId?: string;
   region?: string;
   roleArn?: string;
+  projectId?: string;
+  projectNumber?: string;
 }
 
 export interface CloudCredential {
@@ -133,7 +137,10 @@ export function saveCredentialProfile(
   root[repo] = list;
   const entry: CredentialProfile = {
     name,
-    provider: profile.provider === "aws" ? "aws" : "azure",
+    provider:
+      profile.provider === "aws" || profile.provider === "gcp" ?
+        profile.provider
+      : "azure",
     status: "verified",
     user: profile.user || "",
     tenantId: profile.tenantId || "",
@@ -143,6 +150,8 @@ export function saveCredentialProfile(
     accountId: profile.accountId || "",
     region: profile.region || "",
     roleArn: profile.roleArn || "",
+    projectId: profile.projectId || "",
+    projectNumber: profile.projectNumber || "",
     updatedAt: new Date().toISOString()
   };
   const idx = list.findIndex(

@@ -82,6 +82,7 @@ const EXPECTED_FUNCTIONS = [
   "gcpDeploySubject",
   "gcpGitHubAttributeCondition",
   "gcpGitHubAttributeMapping",
+  "gcpProfileFieldError",
   "gcpProviderProjectNumber",
   "isGcpProjectId",
   "isGcpProjectNumber",

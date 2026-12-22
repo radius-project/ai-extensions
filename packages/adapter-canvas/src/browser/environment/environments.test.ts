@@ -178,6 +178,7 @@ describe("environment records and markup", () => {
   it.each([
     ["aws", "AWS"],
     ["azure", "Azure"],
+    ["gcp", "Google Cloud"],
     ["custom", "custom"],
     ["", "—"]
   ])("labels provider %s", (provider, expected) => {
@@ -1114,6 +1115,17 @@ describe("deleteEnvironmentMessage", () => {
     ).toBe(
       "This deletes the GitHub environment \"dev\" and removes the Radius environment from eks-1. It removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on eks-1 when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them. Applications already deployed to it must be deleted first."
     );
+  });
+
+  it("says the GCP pool and grants stay for a GCP environment", () => {
+    const message = deleteEnvironmentMessage("dev", { provider: "gcp" });
+    expect(message).toContain(
+      "removes the Radius environment from its cluster."
+    );
+    expect(message).toContain(
+      "workload identity pool and this environment's IAM grants are kept"
+    );
+    expect(message).not.toContain("federated credential");
   });
 
   it("falls back to a generic cluster name when an AWS environment has none recorded", () => {

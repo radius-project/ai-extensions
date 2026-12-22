@@ -212,6 +212,7 @@ describe("compiled page entry API contracts", () => {
         "/api/github-identity",
         "/api/verify-azure-login",
         "/api/verify-aws-login",
+        "/api/verify-gcp-login",
         "/api/discover",
         "/api/list-azure-app-registrations",
         "/api/azure-app-serves-repos",

@@ -1620,6 +1620,7 @@ export function createInstanceRequestCoordinator(
   environmentDeletionPorts: EnvironmentDeletionCoordinatorPorts,
   dependencies: {
     awsEnabled: boolean;
+    gcpEnabled?: boolean;
     executionOwner: EnvironmentExecutionOwner;
     createExecution: ProductionEnvironmentBinding["createExecution"];
     operationControl: OperationControlService;
@@ -1627,6 +1628,7 @@ export function createInstanceRequestCoordinator(
   }
 ) {
   const { awsEnabled } = dependencies;
+  const gcpEnabled = dependencies.gcpEnabled === true;
   if (typeof awsEnabled !== "boolean")
     throw new Error("Missing request coordinator dependency: awsEnabled");
   if (typeof dependencies.operationControl !== "function") {
@@ -1741,6 +1743,7 @@ export function createInstanceRequestCoordinator(
         page === "credentials" ? "credentials" : "environments";
     }
     state.awsEnabled = awsEnabled;
+    state.gcpEnabled = gcpEnabled;
     if (renderer) {
       res.writeHead(200);
       res.end(renderer(state));
@@ -1918,6 +1921,8 @@ export function createProductionCanvasServerRuntime(
   const githubSelectionHandles = createGitHubSelectionHandleStore();
   const identityProfilesRoutes = createIdentityProfilesRoutes({
     runAws: (args) => runCliCommand("aws", args, 15000),
+    runGcloud: (args) => runCliCommand("gcloud", args, 30000),
+    gcp,
     listCredentialProfiles,
     saveCredentialProfile,
     deleteCredentialProfile,
@@ -2510,6 +2515,7 @@ export function createProductionCanvasServerRuntime(
             ),
             {
               awsEnabled,
+              gcpEnabled: gcp.enabled,
               executionOwner,
               createExecution: environment.createExecution,
               operationControl: (input, publish) =>

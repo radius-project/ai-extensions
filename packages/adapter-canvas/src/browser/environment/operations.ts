@@ -915,6 +915,7 @@ export interface VerifyFailureDescription {
 
 function providerLabel(provider: string): string {
   if (provider === "aws") return "AWS";
+  if (provider === "gcp") return "Google Cloud";
   if (provider === "azure") return "Azure";
   return "the cloud provider";
 }

@@ -77,6 +77,7 @@ ${browserScriptTag("deploy-result-page")}`
   const activeSubtab =
     state?.activeSubtab === "credentials" ? "credentials" : "environments";
   const awsEnabled = state.awsEnabled === true;
+  const gcpEnabled = state.gcpEnabled === true;
 
   return pageShell(
     "Environments",
@@ -97,9 +98,10 @@ ${environmentsPaneMarkup({
   activeSubtab,
   envName,
   ctxRepo,
-  deployDefaultBranch
+  deployDefaultBranch,
+  gcpEnabled
 })}
-${credentialsPaneMarkup(activeSubtab, awsEnabled)}
+${credentialsPaneMarkup(activeSubtab, awsEnabled, gcpEnabled)}
 
 ${confirmDialogMarkup()}
 
@@ -335,6 +337,7 @@ ${renderPageState(ENVIRONMENT_PAGE_STATE_ID, {
   branch: ctxBranch,
   activeSubtab,
   awsEnabled,
+  gcpEnabled,
   ghCommandPresentation: state.ghCommandPresentation,
   mutationNonce:
     typeof state.browserMutationNonce === "string" ?
