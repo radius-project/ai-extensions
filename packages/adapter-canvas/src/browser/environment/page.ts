@@ -31,6 +31,7 @@ import {
 } from "./operations.js";
 import {
   initializeCredentialProfilesPanel,
+  providerLabel,
   type CredentialProfile,
   type CredentialProvider,
   type GithubReadiness
@@ -230,7 +231,7 @@ export function initializeEnvironmentPage(
       if (summary) {
         summary.textContent =
           profile ?
-            `${profile.name} (${profile.provider === "aws" ? "AWS" : "Azure"})`
+            `${profile.name} (${providerLabel(profile.provider)})`
           : "No credential profile selected";
       }
       const detail = context.dom.byId("env-profile-detail");

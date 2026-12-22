@@ -461,6 +461,9 @@ describe("creating a GCP environment", () => {
     expect(
       page.browser.net.calls.some((call) => call.url === DISCOVER_ENDPOINT)
     ).toBe(false);
+    expect(page.elements["env-profile-summary"].textContent).toBe(
+      "gcp-dev (Google Cloud)"
+    );
   });
 
   it("defaults to the kind cluster and the default namespace", async () => {
