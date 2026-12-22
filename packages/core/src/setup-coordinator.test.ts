@@ -17,6 +17,8 @@ import {
 } from "../test/support/azure-setup.js";
 
 const ROLE_ARN = "arn:aws:iam::111111111111:role/radius-deploy";
+const GCP_PROVIDER =
+  "projects/123456789012/locations/global/workloadIdentityPools/radius-github/providers/github";
 const BOUNDARY_ARN =
   "arn:aws:iam::111111111111:policy/radius/apps/42/dev/radius-app-boundary-42-dev";
 const SUBJECTS = [
@@ -105,6 +107,10 @@ function harness(overrides: Partial<SetupCoordinatorPorts> = {}) {
     },
     releaseAws: async () => {
       transcript.push(["release-aws"]);
+    },
+    authorizeGcp: async (request) => {
+      transcript.push(["gcp", request]);
+      return { kind: "completed", workloadIdentityProvider: GCP_PROVIDER };
     },
     configureEnvironment: async (request) => {
       transcript.push(["configure", request]);
@@ -660,6 +666,96 @@ describe("runSetupCoordinator", () => {
       expect(
         Array.isArray(configure) && configure[1].appBoundaryArn
       ).toBeUndefined();
+    });
+  });
+
+  describe("GCP", () => {
+    function gcpHarness(overrides: Partial<SetupCoordinatorPorts> = {}) {
+      const test = harness(overrides);
+      test.target.provider = "gcp";
+      test.operation.request = {
+        environment: { projectId: "contoso-dev", namespace: "demo" }
+      };
+      return test;
+    }
+
+    it("trusts the deploys in GCP before configuring the environment with the provider", async () => {
+      const test = gcpHarness();
+      expect(await runSetupCoordinator(test.target, test.ports)).toEqual({
+        shouldMonitor: true
+      });
+      const stages = test.transcript.filter(
+        (entry) =>
+          Array.isArray(entry) &&
+          ["gcp", "aws", "release-aws", "configure"].includes(String(entry[0]))
+      );
+      expect(stages).toEqual([
+        [
+          "gcp",
+          {
+            projectId: "contoso-dev",
+            namespace: "demo",
+            repo: "owner/repo",
+            environment: "dev"
+          }
+        ],
+        [
+          "configure",
+          {
+            projectId: "contoso-dev",
+            namespace: "demo",
+            ...test.target,
+            operationEnvironment: "dev",
+            appBoundaryArn: undefined,
+            workloadIdentityProvider: GCP_PROVIDER,
+            clientId: ""
+          }
+        ]
+      ]);
+    });
+
+    it("finalizes a GCP authorization failure without configuring the environment", async () => {
+      const test = gcpHarness({
+        authorizeGcp: async () => ({ kind: "failed", error: "denied" })
+      });
+      expect(await runSetupCoordinator(test.target, test.ports)).toEqual({
+        shouldMonitor: false
+      });
+      expect(test.transcript).toContainEqual([
+        "failure",
+        { kind: "gcp-authorization", error: "denied" }
+      ]);
+      expect(
+        test.transcript.some(
+          (entry) => Array.isArray(entry) && entry[0] === "configure"
+        )
+      ).toBe(false);
+    });
+
+    it("stops without finalizing when the stop boundary declines after a GCP failure", async () => {
+      const test = gcpHarness({
+        authorizeGcp: async () => ({ kind: "failed", error: "denied" }),
+        stopBoundary: async (boundary) =>
+          boundary !== "before-setup-failure-cleanup"
+      });
+      expect(await runSetupCoordinator(test.target, test.ports)).toEqual({
+        shouldMonitor: false
+      });
+      expect(
+        test.transcript.some(
+          (entry) => Array.isArray(entry) && entry[0] === "failure"
+        )
+      ).toBe(false);
+    });
+
+    it("never asks GCP for an Azure setup", async () => {
+      const test = harness();
+      await runSetupCoordinator(test.target, test.ports);
+      expect(
+        test.transcript.some(
+          (entry) => Array.isArray(entry) && entry[0] === "gcp"
+        )
+      ).toBe(false);
     });
   });
 });

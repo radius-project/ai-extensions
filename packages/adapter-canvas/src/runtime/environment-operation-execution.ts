@@ -1,3 +1,8 @@
+import { GCP_OFF, type GcpSwitch } from "../gcp-switch.js";
+import {
+  createGcpEnvironmentAccess,
+  type GcloudRunner
+} from "../server/services/gcp-environment-access.js";
 import {
   assertSetupExecutionActive,
   isSetupExecutionInterrupted
@@ -119,6 +124,10 @@ const GH_COMMAND_PRESENTATION = resolveGhCommandPresentation();
 export interface EnvironmentOperationExecutionDependencies {
   // The AWS developer switch. Cleanup runs no AWS command while it is off.
   awsEnabled: boolean;
+  // The GCP switch, off unless the composition root turns GCP on, and the
+  // gcloud GCP setup runs with the developer's account.
+  gcp?: GcpSwitch;
+  runGcloud?: GcloudRunner;
   invalidateEnvironmentListing: (repo: string) => void;
   awsEnvironmentAccess: Pick<
     AwsEnvironmentAccess<EnvironmentOperationRecord>,
@@ -580,6 +589,53 @@ export function createEnvironmentOperationExecution(
             // run on this deploy identity until someone removes it.
             releaseAwsDeployIdentity: (operation) =>
               awsEnvironmentAccess.release(operation),
+            setupGcpDeployIdentity: async (
+              operation,
+              input,
+              selectedExecutor
+            ) => {
+              const gcp = dependencies.gcp ?? GCP_OFF;
+              if (!gcp.enabled || !dependencies.runGcloud)
+                return {
+                  ok: false,
+                  status: 400,
+                  code: "provider-unsupported",
+                  error: "Creating GCP environments isn't turned on."
+                };
+              enterStage(operation, STAGE_AUTHORIZE_IDENTITY);
+              assertSetupExecutionActive(attachment.isShuttingDown);
+              return createGcpEnvironmentAccess({
+                fake: gcp.fake,
+                runGcloud: dependencies.runGcloud,
+                report: (message) => addLegacyStep(operation, message)
+              }).setup(
+                {
+                  repo: operation.repo,
+                  environment: String(input.environment || ""),
+                  projectId: input.projectId,
+                  projectNumber: input.projectNumber,
+                  region: input.region
+                },
+                async (repo) => {
+                  const result = await selectedExecutor.run([
+                    "api",
+                    `repos/${repo}`,
+                    "--jq",
+                    "[.id, .owner.id] | @tsv"
+                  ]);
+                  if (result.code !== 0 && result.code !== "0")
+                    throw new Error(
+                      (result.stderr || result.stdout || "").trim() ||
+                        "GitHub API request failed."
+                    );
+                  const [repoId, ownerId] = result.stdout
+                    .trim()
+                    .split("\t")
+                    .map(Number);
+                  return { repoId, ownerId };
+                }
+              );
+            },
             now: () => Date.now()
           });
         },

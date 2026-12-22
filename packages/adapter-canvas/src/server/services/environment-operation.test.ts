@@ -137,6 +137,9 @@ function dependencies(
       releaseAwsDeployIdentity: async () => {
         events.push("release-aws");
       },
+      setupGcpDeployIdentity: async () => {
+        throw new Error("unexpected GCP deploy identity setup");
+      },
       isStopped: () => false,
       guardStopBoundary: async (_target, boundary) => {
         events.push(`stop:${boundary}`);

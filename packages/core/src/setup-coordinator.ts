@@ -39,9 +39,17 @@ export type SetupCoordinatorAwsResult =
   // nothing after the pause.
   | { kind: "stopped" };
 
+export type SetupCoordinatorGcpResult =
+  | { kind: "completed"; workloadIdentityProvider: string }
+  | { kind: "failed"; error: unknown };
+
 export type SetupCoordinatorFailure =
   | { kind: "repository-access" | "package-access" }
-  | { kind: "environment-resolution" | "aws-authorization"; error: unknown };
+  | {
+      kind:
+        "environment-resolution" | "aws-authorization" | "gcp-authorization";
+      error: unknown;
+    };
 
 export type SetupCoordinatorEvent =
   | { kind: "environment-owned" | "environment-resolved"; name: string }
@@ -94,6 +102,11 @@ export interface SetupCoordinatorPorts {
   // Release the deploy identity lock `authorizeAws` took. Called once after
   // Configure environment, or as soon as setup stops early. Never throws.
   releaseAws(): Promise<void>;
+  // Trust the environment's GitHub deploys in the GCP project. Each step skips
+  // what exists, so a resumed setup runs it again.
+  authorizeGcp(
+    request: Record<string, unknown> & { repo: string; environment: string }
+  ): Promise<SetupCoordinatorGcpResult>;
   configureEnvironment(
     request: Record<string, unknown> &
       SetupCoordinatorTarget & {
@@ -313,6 +326,25 @@ export async function runSetupCoordinator(
       awsTrustSubjects = aws.trustSubjects;
       awsAppBoundaryArn = aws.appBoundaryArn;
     }
+    let gcpProvider = "";
+    if (target.provider === "gcp") {
+      const gcp = await ports.authorizeGcp({
+        ...environmentRequest,
+        repo: target.repo,
+        environment: ensured.name
+      });
+      if (gcp.kind === "failed") {
+        if (!(await ports.stopBoundary("before-setup-failure-cleanup"))) {
+          return { shouldMonitor: false };
+        }
+        await ports.finalizeFailure({
+          kind: "gcp-authorization",
+          error: gcp.error
+        });
+        return { shouldMonitor: false };
+      }
+      gcpProvider = gcp.workloadIdentityProvider;
+    }
     const clientId =
       setupResult && "clientId" in setupResult ?
         setupResult.clientId
@@ -331,6 +363,7 @@ export async function runSetupCoordinator(
           { trustSubjects: awsTrustSubjects }
         : {}),
         appBoundaryArn: awsAppBoundaryArn,
+        ...(gcpProvider ? { workloadIdentityProvider: gcpProvider } : {}),
         clientId:
           (typeof clientId === "string" && clientId) ||
           (typeof liveContext?.clientId === "string" && liveContext.clientId) ||

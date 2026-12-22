@@ -1,3 +1,4 @@
+import { GCP_OFF, type GcpSwitch } from "../gcp-switch.js";
 import { workflowTempFile } from "@radius-project/adapter-shared";
 import { randomBytes } from "node:crypto";
 import { unlinkSync, writeFileSync } from "node:fs";
@@ -154,6 +155,7 @@ import {
   preflightGhcrPackageWriteAccess,
   runCliCommand,
   runAwsCli,
+  runGcloudCli,
   runGitHubJsonRequest,
   guardStopBoundary,
   sleepMs,
@@ -167,6 +169,8 @@ export interface ProductionEnvironmentBindingOptions {
   executionOwner: EnvironmentExecutionOwner;
   accountContext: EnvironmentAccountContext;
   awsEnabled: boolean;
+  // Off unless the composition root turns GCP on.
+  gcp?: GcpSwitch;
   cliExec?: typeof cliExec;
   environmentOperationRunner?: EnvironmentOperationRunner;
   invalidateEnvironmentListing(repo: string): void;
@@ -179,6 +183,7 @@ export function createProductionEnvironmentBinding(
     executionOwner,
     accountContext,
     awsEnabled,
+    gcp = GCP_OFF,
     invalidateEnvironmentListing,
     cliExec: cliExecPort = cliExec
   } = options;
@@ -202,7 +207,7 @@ export function createProductionEnvironmentBinding(
       > | null)
     | undefined;
   const githubAccountCoordinator = accountContext.coordinator;
-  const templates = workflowTemplates(awsEnabled);
+  const templates = workflowTemplates(awsEnabled, gcp.enabled);
   const awsEnvironmentAccess =
     createAwsEnvironmentAccess<EnvironmentOperationRecord>({
       runAws: runAwsCli,
@@ -509,6 +514,7 @@ export function createProductionEnvironmentBinding(
   const setupStartDependencies: Parameters<typeof createSetupStartService>[0] =
     {
       awsEnabled,
+      gcp,
       isValidRepoSlug,
       isResourceGroupName,
       isAksClusterName,
@@ -636,6 +642,8 @@ export function createProductionEnvironmentBinding(
     return createEnvironmentOperationExecution({
       ...input,
       awsEnabled,
+      gcp,
+      runGcloud: runGcloudCli,
       awsEnvironmentAccess,
       executionOwner,
       accountContext,

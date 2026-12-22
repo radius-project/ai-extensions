@@ -1,3 +1,4 @@
+import type { GcpSetupResult } from "./gcp-environment-access.js";
 import {
   assertSetupExecutionActive,
   isAwsRoleName,
@@ -136,6 +137,14 @@ export interface EnvironmentOperationWorkflowDependencies {
   releaseAwsDeployIdentity(
     operation: EnvironmentOperationRecord
   ): Promise<void>;
+  // GCP only: trust the environment's GitHub deploys in the GCP project under
+  // `Authorize deploy identity`, and answer what the GitHub environment
+  // records.
+  setupGcpDeployIdentity(
+    operation: EnvironmentOperationRecord,
+    request: Record<string, unknown>,
+    executor: SelectedGhExecutor
+  ): Promise<GcpSetupResult>;
   instanceId?: string;
   now(): number;
 }
@@ -449,6 +458,26 @@ export function createSetupCoordinatorPorts(
           };
     },
     releaseAws: () => dependencies.releaseAwsDeployIdentity(operation),
+    authorizeGcp: async (request) => {
+      const result = await dependencies.setupGcpDeployIdentity(
+        operation,
+        request,
+        executor
+      );
+      return result.ok ?
+          {
+            kind: "completed",
+            workloadIdentityProvider: result.workloadIdentityProvider
+          }
+        : {
+            kind: "failed",
+            error: {
+              status: result.status,
+              message: result.error,
+              code: result.code
+            }
+          };
+    },
     configureEnvironment: async (request) =>
       setupStageResult(
         await dependencies.setupServices.configureEnvironment(

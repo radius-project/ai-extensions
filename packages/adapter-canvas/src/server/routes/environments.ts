@@ -138,7 +138,12 @@ export async function handleDeleteEnvironment(
       return;
     }
     const admission = await admitEnvironmentDelete(
-      { repo, environment: envName, awsEnabled: dependencies.awsEnabled },
+      {
+        repo,
+        environment: envName,
+        awsEnabled: dependencies.awsEnabled,
+        gcpEnabled: dependencies.gcpEnabled === true
+      },
       {
         activeDeleteOperation: (repo, environment) =>
           dependencies.activeDeleteOperation(repo, environment),

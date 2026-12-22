@@ -1,3 +1,4 @@
+import type { GcpSwitch } from "../../gcp-switch.js";
 import type { SetupResumeRequest } from "@radius-project/core";
 import type { EnvironmentExecutionOwner } from "../../runtime/environment-execution-owner.js";
 import type { SelectionHandleClaim } from "./github-account-readiness.js";
@@ -35,6 +36,8 @@ export type OperationStartConflict = Extract<
 export interface CreateOperationDependencies {
   // The developer-only AWS switch. Off, AWS environments are refused.
   awsEnabled: boolean;
+  // Off unless the composition root turns GCP on.
+  gcp?: GcpSwitch;
   // Pure guards and factories. Injected rather than imported so the module
   // spawns nothing and the boundary of what this route can reach stays visible.
   isValidRepoSlug(value: unknown): boolean;

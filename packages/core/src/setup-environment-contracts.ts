@@ -1,3 +1,4 @@
+import type { CloudProvider } from "./platforms/types.js";
 import type { EnsuredGitHubEnvironment } from "./setup-github-environment.js";
 import type { SetupWorkflowCommandResult } from "./setup-workflow-contracts.js";
 import type { WorkflowFileCommitterPorts } from "./setup-workflow-committer.js";
@@ -39,7 +40,7 @@ export interface SetupPullRequestResult {
 
 export type SetupVerificationSkipReason =
   | { kind: "merge"; reason: string }
-  | { kind: "credentials"; provider: "azure" | "aws" };
+  | { kind: "credentials"; provider: CloudProvider };
 
 export type SetupEnvironmentFailure =
   | { kind: "repository-access" }
@@ -108,7 +109,7 @@ export type SetupEnvironmentEvent =
       detail: string;
     }
   | { kind: "verification-merge-skip"; reason: string }
-  | { kind: "verification-credentials-skip"; provider: "azure" | "aws" }
+  | { kind: "verification-credentials-skip"; provider: CloudProvider }
   | { kind: "verification-discovering"; ref: string }
   | {
       kind:
@@ -354,7 +355,7 @@ export interface SetupEnvironmentPorts extends SetupProviderCredentialPorts {
     baseBranch: string | null;
   }): void;
   finishCredentialsIncomplete(input: {
-    provider: "azure" | "aws";
+    provider: CloudProvider;
     pullRequestUrl: string | null;
   }): void;
   persistBestEffort(): Promise<unknown>;

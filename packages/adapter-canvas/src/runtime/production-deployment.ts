@@ -13,12 +13,14 @@ import { createDeploymentDelivery } from "../server/services/deployment-delivery
 
 export function createProductionDeploymentRuntime(options: {
   awsEnabled: boolean;
+  gcpEnabled?: boolean;
   reserveMutation: ProductionDeploymentPorts["reserveMutation"];
   delivery?: ProductionDeploymentPorts["delivery"];
 }) {
   const delivery = createDeploymentDelivery(options.delivery);
   const runtime = createSharedDeploymentRuntime({
     awsEnabled: options.awsEnabled,
+    gcpEnabled: options.gcpEnabled === true,
     reserveMutation: options.reserveMutation,
     execute: cliExec,
     ghCommandPresentation: resolveGhCommandPresentation(),

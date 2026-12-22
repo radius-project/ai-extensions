@@ -1139,6 +1139,9 @@ describe("matched headless and panel-bound setup service parity", () => {
           "arn:aws:iam::123456789012:policy/radius/apps/1/dev/radius-app-boundary-1-dev"
       }),
       releaseAwsDeployIdentity: async () => {},
+      setupGcpDeployIdentity: async () => {
+        throw new Error("unexpected GCP deploy identity setup");
+      },
       getOperation: (id) =>
         id === operation.operationId ? operation : undefined,
       now: d.now,

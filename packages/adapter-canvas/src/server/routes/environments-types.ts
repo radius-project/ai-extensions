@@ -76,6 +76,8 @@ export interface EnvironmentsCliExec {
 export interface EnvironmentsDependencies extends VerificationStatusDependencies {
   // The developer-only AWS switch. Off, AWS environments are not deleted.
   awsEnabled: boolean;
+  // The GCP switch. Off, GCP environments are not deleted.
+  gcpEnabled?: boolean;
   // --- shared ---
   errorMessage(error: unknown): string;
   // `list-environments` reports genuine listing failures to the browser, which

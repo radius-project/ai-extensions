@@ -8359,6 +8359,9 @@ test.describe("Radius Canvas in Chromium", () => {
           setupAwsDeployIdentity: (target, request, selected) =>
             access.setup(target, request, selected),
           releaseAwsDeployIdentity: (target) => access.release(target),
+          setupGcpDeployIdentity: async () => {
+            throw new Error("unexpected GCP deploy identity setup");
+          },
           now: () => Date.now()
         });
       });

@@ -166,6 +166,11 @@ export function runAwsCli(args: string[]): Promise<CommandResult> {
   return runCliCommand("aws", args);
 }
 
+// Enabling APIs and creating a pool take longer than other CLI calls.
+export function runGcloudCli(args: string[]): Promise<CommandResult> {
+  return runCliCommand("gcloud", args, 180000);
+}
+
 export async function runGitHubJsonRequest(
   apiPath: string,
   executor?: SelectedGhExecutor,

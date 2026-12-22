@@ -348,6 +348,7 @@ export {
 export * from "./platforms/aws-cli-error.js";
 export * from "./platforms/aws-identity.js";
 export * from "./platforms/aws-network.js";
+export * from "./platforms/gcp-identity.js";
 export type {
   CloudProvider,
   ComputePlatform,

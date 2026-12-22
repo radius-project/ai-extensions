@@ -38,6 +38,7 @@ import {
 import { createRadiusCliVersionReader } from "./radius-cli-version.js";
 import { graphSourceOptions } from "./graph-source-options.js";
 import { readAwsSwitch } from "./aws-switch.js";
+import { readGcpSwitch } from "./gcp-switch.js";
 import {
   github,
   cliExec,
@@ -138,6 +139,7 @@ const executionOwner = createEnvironmentExecutionOwner();
 const accountContext = createProductionGitHubAccountContext();
 const ghCommandPresentation = resolveGhCommandPresentation();
 const awsEnabled = readAwsSwitch(process.env);
+const gcp = readGcpSwitch(process.env);
 const applicationDeleteRecovery = createProductionApplicationDeleteRecovery();
 const reserveDeploymentMutation = bindDeploymentMutationReservation({
   recovery: applicationDeleteRecovery,
@@ -147,6 +149,7 @@ const reserveDeploymentMutation = bindDeploymentMutationReservation({
 });
 const deploymentRuntime = createProductionDeploymentRuntime({
   awsEnabled,
+  gcpEnabled: gcp.enabled,
   reserveMutation: reserveDeploymentMutation
 });
 const graphSources = createGraphSourceBindings(graphSourceOptions(cliExec));
@@ -187,6 +190,7 @@ const environment = createProductionEnvironmentBinding({
   executionOwner,
   accountContext,
   awsEnabled,
+  gcp,
   invalidateEnvironmentListing: invalidateEnvironmentListCache
 });
 const {
@@ -203,7 +207,8 @@ const {
   deploymentRuntime,
   applicationDeleteRecovery,
   reserveDeploymentMutation,
-  awsEnabled
+  awsEnabled,
+  gcp
 });
 const dependencies: RadiusExtensionDependencies = {
   logError: (message) => console.error(message),

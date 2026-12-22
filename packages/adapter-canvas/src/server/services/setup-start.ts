@@ -1,4 +1,8 @@
 import {
+  gcpBucketPrefix,
+  isGcpProjectId,
+  isGcpProjectNumber,
+  isGcpRegion,
   KUBERNETES_NAMESPACE_ERROR,
   isAwsAccountId,
   isAwsRegion,
@@ -46,7 +50,11 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
     ): OperationControlResult => ({ status, body });
     const repo = String(data.repo || "");
     const environment = String(data.environment || data.name || "dev").trim();
-    const provider = data.provider === "aws" ? "aws" : "azure";
+    const provider =
+      data.provider === "aws" || data.provider === "gcp" ?
+        data.provider
+      : "azure";
+    const gcp = dependencies.gcp ?? { enabled: false, fake: false };
     if (!dependencies.isValidRepoSlug(repo)) {
       return result(400, {
         error: `Invalid repository "${repo}". Expected "owner/repo".`,
@@ -62,6 +70,12 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
     if (provider === "aws" && !dependencies.awsEnabled) {
       return result(400, {
         error: `Creating AWS environments isn't supported yet. "${environment}" was not created.`,
+        code: "provider-unsupported"
+      });
+    }
+    if (provider === "gcp" && !gcp.enabled) {
+      return result(400, {
+        error: `Creating GCP environments isn't supported yet. "${environment}" was not created.`,
         code: "provider-unsupported"
       });
     }
@@ -110,6 +124,19 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         return result(400, {
           error: `Invalid cluster resource group name "${clusterResourceGroup}".`,
           code: "invalid-cluster-resource-group"
+        });
+      }
+    } else if (provider === "gcp") {
+      if (
+        !isGcpProjectId(data.projectId) ||
+        !isGcpProjectNumber(data.projectNumber) ||
+        !isGcpRegion(data.region) ||
+        (data.gcpCluster !== "kind" && data.gcpCluster !== "runner")
+      ) {
+        return result(400, {
+          error:
+            'GCP setup requires a valid projectId, projectNumber, region, and gcpCluster of "kind" or "runner".',
+          code: "invalid-gcp-operation-input"
         });
       }
     } else if (
@@ -167,7 +194,8 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         repo,
         environment,
         stages: dependencies.buildStages({
-          includeIdentity: needsAzureCredentials || provider === "aws"
+          includeIdentity:
+            needsAzureCredentials || provider === "aws" || provider === "gcp"
         }),
         journey: {
           origin: data.origin || null,
@@ -203,6 +231,15 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         region: data.region || "",
         vpcId: data.vpcId || "",
         subnetIds: data.subnetIds || "",
+        ...(provider === "gcp" ?
+          {
+            projectId: data.projectId,
+            projectNumber: data.projectNumber,
+            gcpCluster: data.gcpCluster,
+            gcpFake: gcp.fake,
+            bucketPrefix: gcpBucketPrefix(String(data.projectId), environment)
+          }
+        : {}),
         origin: data.origin || null,
         resumeTarget: data.resumeTarget || null,
         resumeBranch: data.resumeBranch || null,

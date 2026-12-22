@@ -1,3 +1,4 @@
+import { GCP_OFF, type GcpSwitch } from "./gcp-switch.js";
 import { optionalString } from "./runtime/util.js";
 import type { ProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 import {
@@ -681,6 +682,7 @@ const workflowSyncState = new Map<string, number>();
 // both the default branch and the branch a worktree-consistent deploy runs.
 function kickoffWorkflowSync(
   includeAws: boolean,
+  includeGcp: boolean,
   repo: string,
   managedEnvironments: ManagedEnvironment[],
   workingBranch: string
@@ -695,6 +697,7 @@ function kickoffWorkflowSync(
   syncRepoWorkflows(repo, managedEnvironments, {
     workingBranch: workingBranch || "",
     includeAws,
+    includeGcp,
     log: (m) => console.error(`[radius workflow-sync] ${repo}: ${m}`)
   })
     .then((r) => {
@@ -729,6 +732,7 @@ function kickoffWorkflowSync(
 // worktree-consistent run uses current files on both.
 async function ensureWorkflowsCurrent(
   includeAws: boolean,
+  includeGcp: boolean,
   repo: string,
   environment: string,
   provider: string,
@@ -759,6 +763,7 @@ async function ensureWorkflowsCurrent(
         // creating it here makes the dispatch self-healing.
         create: true,
         includeAws,
+        includeGcp,
         log: (m) => console.error(`[radius workflow-presync] ${repo}: ${m}`)
       }
     );
@@ -791,11 +796,11 @@ async function ensureWorkflowsCurrent(
           createEnvironmentProviderReader(runCommand)(repo, environment),
         defaultBranch: () => getDefaultBranch(repo),
         templates: async () => ({
-          ...(await workflowTemplates(true).deploy(
+          ...(await workflowTemplates(true, includeGcp).deploy(
             environment,
             ".radius/app.bicep"
           )),
-          ...(await workflowTemplates(true).delete(environment))
+          ...(await workflowTemplates(true, includeGcp).delete(environment))
         }),
         readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
         errorMessage
@@ -1498,16 +1503,18 @@ export type EnvironmentDeletionCoordinatorPorts = Omit<
 
 function productionEnvironmentDeletionPorts(
   includeAws: boolean,
-  awsEnvironmentAccess: AwsEnvironmentAccess<EnvironmentOperationRecord>
+  awsEnvironmentAccess: AwsEnvironmentAccess<EnvironmentOperationRecord>,
+  includeGcp: boolean
 ): EnvironmentDeletionCoordinatorPorts {
   return {
     deleteRadiusEnvironment: createRadiusEnvironmentWorkflowDeletion({
-      workflowFiles: deleteEnvironmentWorkflowFiles(includeAws),
+      workflowFiles: deleteEnvironmentWorkflowFiles(includeAws, includeGcp),
       ensureWorkflowsCurrent: ensureWorkflowsCurrent.bind(
         undefined,
-        includeAws
+        includeAws,
+        includeGcp
       ),
-      generateDeleteWorkflow: workflowTemplates(includeAws).delete,
+      generateDeleteWorkflow: workflowTemplates(includeAws, includeGcp).delete,
       getDefaultBranch,
       fetchFileFromRepo,
       runGh: runGhForDeploy,
@@ -1820,6 +1827,8 @@ export interface ProductionCanvasServerRuntimeOptions {
   // stays hidden: no AWS provider, no AWS environment create or delete, and no
   // AWS workflows committed to the repository.
   awsEnabled: boolean;
+  // The GCP switch, off unless the composition root turns GCP on.
+  gcp?: GcpSwitch;
   serverDependencies?: Pick<
     CanvasServerDependencyOverrides,
     | "createHttpServer"
@@ -1875,6 +1884,7 @@ export function createProductionCanvasServerRuntime(
     environmentDeletionPorts,
     serverDependencies,
     awsEnabled,
+    gcp = GCP_OFF,
     cliExec: cliExecPort = cliExec,
     buildGraphViaRad: buildGraphPort = buildGraphViaRad
   } = options;
@@ -2359,6 +2369,7 @@ export function createProductionCanvasServerRuntime(
   // reads no module-level mutable state.
   const environmentsDependencies: EnvironmentsDependencies = {
     awsEnabled,
+    gcpEnabled: gcp.enabled,
     ...verificationStatusDependencies,
     repoMatchesWorkspace,
     readInstanceEntry: (instanceId) => canvasServer.instances.get(instanceId),
@@ -2407,7 +2418,11 @@ export function createProductionCanvasServerRuntime(
     },
     envListCacheGeneration: (repo) => envListCache.generation(repo),
     envListTtlMs: ENV_LIST_TTL_MS,
-    kickoffWorkflowSync: kickoffWorkflowSync.bind(undefined, awsEnabled),
+    kickoffWorkflowSync: kickoffWorkflowSync.bind(
+      undefined,
+      awsEnabled,
+      gcp.enabled
+    ),
     now: () => Date.now(),
     findWorkflowRun: (
       repo,
@@ -2488,7 +2503,8 @@ export function createProductionCanvasServerRuntime(
               environmentDeletionPorts ??
                 productionEnvironmentDeletionPorts(
                   awsEnabled,
-                  awsEnvironmentAccess
+                  awsEnvironmentAccess,
+                  gcp.enabled
                 ),
               options.reserveDeploymentMutation
             ),

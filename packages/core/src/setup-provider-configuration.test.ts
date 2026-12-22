@@ -55,6 +55,28 @@ const awsWrites = [
   ],
   ["RADIUS_ENVIRONMENT_DELETED", "false"]
 ];
+const gcpInput = {
+  projectId: "contoso-dev",
+  projectNumber: "123456789012",
+  region: "us-central1",
+  workloadIdentityProvider:
+    "projects/123456789012/locations/global/workloadIdentityPools/radius-github/providers/github",
+  bucketPrefix: "contoso-dev-dev",
+  gcpCluster: "kind",
+  gcpFake: true,
+  namespace: "radius"
+};
+const gcpWrites = [
+  ["GCP_WORKLOAD_IDENTITY_PROVIDER", gcpInput.workloadIdentityProvider],
+  ["GCP_PROJECT_ID", "contoso-dev"],
+  ["GCP_PROJECT_NUMBER", "123456789012"],
+  ["GCP_REGION", "us-central1"],
+  ["GCP_BUCKET_PREFIX", "contoso-dev-dev"],
+  ["RADIUS_GCP_CLUSTER", "kind"],
+  ["RADIUS_GCP_FAKE", "true"],
+  ["KUBERNETES_NAMESPACE", "radius"],
+  ["RADIUS_ENVIRONMENT_DELETED", "false"]
+];
 const start = ["event", { kind: "configuration-started" }];
 
 function recorder(overrides: Partial<SetupProviderConfigurationPorts> = {}) {
@@ -116,6 +138,16 @@ describe("setup provider configuration", () => {
       ],
       writes: awsWrites,
       events: []
+    },
+    {
+      provider: "gcp",
+      input: gcpInput,
+      reads: [
+        ["read", "azure"],
+        ["read", "aws"]
+      ],
+      writes: gcpWrites,
+      events: []
     }
   ])(
     "preserves the complete $provider transcript despite false write returns",
@@ -135,6 +167,28 @@ describe("setup provider configuration", () => {
       ]);
     }
   );
+
+  it("defaults a GCP environment to kind and real GCP, and reports a missing provider", async () => {
+    const { calls, ports } = recorder();
+    expect(
+      await applySetupProviderConfiguration(
+        "gcp",
+        {
+          ...gcpInput,
+          workloadIdentityProvider: "",
+          gcpCluster: undefined,
+          gcpFake: undefined
+        },
+        ports
+      )
+    ).toEqual({ provider: "gcp", credentialsComplete: false });
+    expect(calls).toContainEqual(["write", "RADIUS_GCP_CLUSTER", "kind"]);
+    expect(calls).toContainEqual(["write", "RADIUS_GCP_FAKE", "false"]);
+    expect(calls.at(-1)).toEqual([
+      "event",
+      { kind: "credentials-missing", provider: "gcp" }
+    ]);
+  });
 
   it("uses first-read Azure values for writes and an independent read for readiness", async () => {
     let reads = 0;
@@ -208,7 +262,7 @@ describe("setup provider configuration", () => {
     ]);
   });
 
-  it.each(["aws", "gcp", ""])(
+  it.each(["aws", "oci", ""])(
     "keeps non-Azure %s fallback and never obtains a stored role",
     async (provider) => {
       const { calls, ports } = recorder({
@@ -341,13 +395,16 @@ describe("status-only provider readiness", () => {
     ["azure", { clientId: "c", tenantId: "t", subscriptionId: "s" }, true],
     ["aws", {}, false],
     ["aws", { roleArn: " " }, true],
+    ["gcp", {}, false],
+    ["gcp", { roleArn: "role" }, false],
+    ["gcp", { workloadIdentityProvider: "p" }, true],
     ["unknown", { roleArn: "role" }, true]
   ] satisfies Array<[string, SetupProviderConfigurationInput, boolean]>)(
     "%s preserves readiness and does not write or report",
     (provider, input, complete) => {
       const { calls, ports } = recorder();
       expect(setupProviderCredentialStatus(provider, input, ports)).toEqual({
-        provider: provider === "azure" ? "azure" : "aws",
+        provider: provider === "azure" || provider === "gcp" ? provider : "aws",
         credentialsComplete: complete
       });
       expect(calls.filter(([kind]) => kind === "read")).toEqual(

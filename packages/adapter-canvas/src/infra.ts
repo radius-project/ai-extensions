@@ -63,38 +63,48 @@ export function ensureDeployWorkflowsOnBranch(
   branch: string,
   environment: string,
   log: (message: string) => void,
-  onWorkflowWritten: (file: string) => void
+  onWorkflowWritten: (file: string) => void,
+  includeGcp = false
 ): Promise<void> {
   const repository = createDeploymentRepository({
     execute: cliExec,
     redactDiagnostic: redactGhCredentials
   });
-  return createDeploymentWorkflows(includeAws, {
-    ...repository,
-    commitFile: commitFileToRepo,
-    readRepositoryFile: fetchFileFromRepoResult,
-    now: () => Date.now(),
-    reportDiagnostic: (message) => console.error(message)
-  }).ensureOnBranch(repo, branch, environment, log, onWorkflowWritten);
+  return createDeploymentWorkflows(
+    includeAws,
+    {
+      ...repository,
+      commitFile: commitFileToRepo,
+      readRepositoryFile: fetchFileFromRepoResult,
+      now: () => Date.now(),
+      reportDiagnostic: (message) => console.error(message)
+    },
+    includeGcp
+  ).ensureOnBranch(repo, branch, environment, log, onWorkflowWritten);
 }
 
 export function verifyDeploymentWorkflowInputs(
   includeAws: boolean,
   repo: string,
   branch: string,
-  environment: string
+  environment: string,
+  includeGcp = false
 ): Promise<DeployWorkflowContract> {
   const repository = createDeploymentRepository({
     execute: cliExec,
     redactDiagnostic: redactGhCredentials
   });
-  return createDeploymentWorkflows(includeAws, {
-    ...repository,
-    readFile: fetchFileFromRepo,
-    readRepositoryFile: fetchFileFromRepoResult,
-    now: () => Date.now(),
-    reportDiagnostic: (message) => console.error(message)
-  }).verifyAppFileInput(repo, branch, environment);
+  return createDeploymentWorkflows(
+    includeAws,
+    {
+      ...repository,
+      readFile: fetchFileFromRepo,
+      readRepositoryFile: fetchFileFromRepoResult,
+      now: () => Date.now(),
+      reportDiagnostic: (message) => console.error(message)
+    },
+    includeGcp
+  ).verifyAppFileInput(repo, branch, environment);
 }
 
 export interface ProviderWorkflowOptions {
@@ -102,6 +112,8 @@ export interface ProviderWorkflowOptions {
   // Commit the AWS provider workflows and keep the dispatchers' `aws:` jobs.
   // Off unless the developer-only AWS switch is on.
   includeAws?: boolean;
+  // The same for GCP, off unless the GCP switch is on.
+  includeGcp?: boolean;
 }
 
 interface ManagedEnvironment {
@@ -218,7 +230,7 @@ export async function generateVerifyWorkflow(
   const platform = getPlatform(provider);
   if (!platform)
     throw new Error(
-      `Unknown provider "${provider}". Supported providers: azure, aws.`
+      `Unknown provider "${provider}". Supported providers: azure, aws, gcp.`
     );
   // Always use the upstream template from radius-project/ai-extensions; no fallback.
   const fileName = verifyTemplateFile(platform);
@@ -389,7 +401,8 @@ export async function generateDeleteWorkflow(
     env,
     options.includeAws ?? false,
     sourceRevision,
-    options.fetchTemplate ?? fetchRadiusTemplate
+    options.fetchTemplate ?? fetchRadiusTemplate,
+    options.includeGcp ?? false
   );
 }
 
@@ -398,13 +411,17 @@ export interface WorkflowTemplates {
   delete(environment: string): Promise<Record<string, string>>;
 }
 
-// The deploy and delete templates one runtime commits, with its AWS switch
-// bound in.
-export function workflowTemplates(includeAws: boolean): WorkflowTemplates {
+// The deploy and delete templates one runtime commits, with its AWS and GCP
+// switches bound in.
+export function workflowTemplates(
+  includeAws: boolean,
+  includeGcp = false
+): WorkflowTemplates {
   return {
     deploy: (environment, appFile) =>
-      generateDeployWorkflow(environment, appFile, { includeAws }),
-    delete: (environment) => generateDeleteWorkflow(environment, { includeAws })
+      generateDeployWorkflow(environment, appFile, { includeAws, includeGcp }),
+    delete: (environment) =>
+      generateDeleteWorkflow(environment, { includeAws, includeGcp })
   };
 }
 
@@ -512,7 +529,11 @@ export async function syncRepoWorkflows(
     // in-sync check against either provider's template and preferring the
     // committed file's own provider when a rewrite is needed.
     const providers =
-      env.provider === "azure" || env.provider === "aws" ?
+      (
+        env.provider === "azure" ||
+        env.provider === "aws" ||
+        (env.provider === "gcp" && opts.includeGcp)
+      ) ?
         [env.provider]
       : ["azure", "aws"];
     for (const provider of providers) {
@@ -536,7 +557,7 @@ export async function syncRepoWorkflows(
       const deploy = await generateDeployWorkflow(
         env.name,
         ".radius/app.bicep",
-        { includeAws: opts.includeAws }
+        { includeAws: opts.includeAws, includeGcp: opts.includeGcp }
       );
       for (const [file, content] of Object.entries(deploy))
         add(wf(file), content, null);
@@ -545,7 +566,8 @@ export async function syncRepoWorkflows(
     }
     try {
       const del = await generateDeleteWorkflow(env.name, {
-        includeAws: opts.includeAws
+        includeAws: opts.includeAws,
+        includeGcp: opts.includeGcp
       });
       for (const [file, content] of Object.entries(del))
         add(wf(file), content, null);
@@ -560,15 +582,19 @@ export async function syncRepoWorkflows(
   // `workflow_call`-only provider never runs on push, so that is safe), and a
   // dispatcher is only written once every provider it references is there.
   const includeAws = opts.includeAws ?? false;
+  const includeGcp = opts.includeGcp ?? false;
   const dispatcherProviders = new Map<string, string[]>([
-    [DEPLOY_DISPATCHER_FILE, deployWorkflowFiles(includeAws).slice(1)],
+    [
+      DEPLOY_DISPATCHER_FILE,
+      deployWorkflowFiles(includeAws, includeGcp).slice(1)
+    ],
     [
       DELETE_APP_DISPATCHER_FILE,
-      deleteApplicationWorkflowFiles(includeAws).slice(1)
+      deleteApplicationWorkflowFiles(includeAws, includeGcp).slice(1)
     ],
     [
       DELETE_ENV_DISPATCHER_FILE,
-      deleteEnvironmentWorkflowFiles(includeAws).slice(1)
+      deleteEnvironmentWorkflowFiles(includeAws, includeGcp).slice(1)
     ]
   ]);
   return synchronizeWorkflowCandidates(
