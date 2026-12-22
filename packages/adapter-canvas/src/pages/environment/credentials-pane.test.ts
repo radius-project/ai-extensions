@@ -24,6 +24,12 @@ describe("credentialsPaneMarkup", () => {
     expect(html).toContain('id="cred-success-banner"');
   });
 
+  it("holds a hidden alert for delete errors above the profile table", () => {
+    expect(credentialsPaneMarkup("credentials", false)).toMatch(
+      /<div id="cred-delete-error"[^>]*role="alert" hidden[^>]*><\/div>[^]*<tbody id="cred-table-body"/
+    );
+  });
+
   it("hosts the shared credential form for editing an existing profile", () => {
     const html = credentialsPaneMarkup("credentials", false);
     expect(html).toContain('<div id="cred-form" style="display:none;">');
