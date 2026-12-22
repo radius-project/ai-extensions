@@ -21,6 +21,9 @@ readonly DEFAULT_ROUTES_SOURCE_PREFIX="ghcr.io/radius-project/kube-recipes/route
 readonly WAIT_TIMEOUT="${RADIUS_ROUTES_WAIT_TIMEOUT:-5m}"
 readonly RETRY_DELAY="${RADIUS_ROUTES_RETRY_DELAY:-5}"
 readonly RETRY_ATTEMPTS="${RADIUS_ROUTES_RETRY_ATTEMPTS:-12}"
+# How long the deploy waits for the Gateway to judge its routes, across every
+# route and read, so a slow or unreachable cluster cannot hold the deploy.
+readonly VERIFY_SECONDS="${RADIUS_ROUTES_VERIFY_SECONDS:-60}"
 readonly KUBE_NAME_PAIR_PATTERN='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
 readonly GATEWAY_API_GROUP="gateway.networking.k8s.io"
 readonly EXIT_ROUTES_REJECTED=3
@@ -1436,11 +1439,11 @@ gateway_controller() {
     local controller
     class_name="$(
         kube get gateway "${GATEWAY_NAME}" -n "${GATEWAY_NAMESPACE}" \
-            --request-timeout=30s -o jsonpath='{.spec.gatewayClassName}'
+            --request-timeout=10s -o jsonpath='{.spec.gatewayClassName}'
     )" || return 1
     [[ -n "${class_name}" ]] || return 1
     controller="$(
-        kube get gatewayclass "${class_name}" --request-timeout=30s \
+        kube get gatewayclass "${class_name}" --request-timeout=10s \
             -o jsonpath='{.spec.controllerName}'
     )" || return 1
     [[ -n "${controller}" ]] || return 1
@@ -1627,6 +1630,7 @@ verify_routes() {
     local listing
     local verdicts="{}"
     local attempt
+    local deadline
     local target
     local key
     local route_json
@@ -1670,6 +1674,7 @@ verify_routes() {
     controller="$(gateway_controller)" ||
         fail "could not read the controller of Gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME}"
 
+    deadline=$((SECONDS + VERIFY_SECONDS))
     for ((attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++)); do
         if listing="$(
             app_route_targets "${app}" "${declared}" 2>"${TEMP_DIR}/list.err"
@@ -1697,12 +1702,13 @@ verify_routes() {
                 <<<"${verdicts}" >/dev/null; then
                 continue
             fi
+            ((SECONDS < deadline)) || break
             if route_json="$(
                 kube get \
                     "$(jq -r '.kind | ascii_downcase' <<<"${target}")s.${GATEWAY_API_GROUP}" \
                     "$(jq -r '.name' <<<"${target}")" \
                     -n "$(jq -r '.namespace' <<<"${target}")" \
-                    --request-timeout=30s -o json
+                    --request-timeout=10s -o json
             )" && verdict="$(route_verdict "${controller}" <<<"${route_json}")"; then
                 verdicts="$(
                     jq -c --arg key "${key}" --argjson target "${target}" \
@@ -1720,13 +1726,15 @@ verify_routes() {
             fi
         done < <(jq -c '.[]' <<<"${targets}")
         unresolved="$(
-            jq -n --argjson verdicts "${verdicts}" \
+            jq -n --argjson targets "${targets}" --argjson verdicts "${verdicts}" \
                 --argjson missing "${missing}" --argjson listed "${listed}" '
-              ([$verdicts[] | select(.state == "pending")] | length) +
+              ([$targets[] |
+                select(($verdicts[.key].state // "pending") == "pending")] |
+                length) +
               ($missing | length) + (if $listed then 0 else 1 end)
             '
         )"
-        ((unresolved == 0)) && break
+        ((unresolved == 0 || SECONDS >= deadline)) && break
         if ((attempt < RETRY_ATTEMPTS)); then
             sleep "${RETRY_DELAY}"
         fi
@@ -1740,7 +1748,7 @@ verify_routes() {
             if [[ -z "${all_routes}" ]]; then
                 all_routes="$(
                     kube get "httproutes.${GATEWAY_API_GROUP}" -A \
-                        --request-timeout=30s -o json
+                        --request-timeout=10s -o json
                 )" || all_routes='{"items":[]}'
             fi
             candidates="$(
@@ -1771,8 +1779,9 @@ verify_routes() {
     printf '%s\n' "${rejected}" >"${ROUTES_VERIFY_RESULT}"
 
     pending="$(
-        jq -r --argjson verdicts "${verdicts}" '
-          [($verdicts[] | select(.state == "pending") | .target |
+        jq -r --argjson targets "${targets}" --argjson verdicts "${verdicts}" '
+          [($targets[] |
+             select(($verdicts[.key].state // "pending") == "pending") |
              .kind + " " + .namespace + "/" + .name),
            (.[] | "routes resource \u0027" + . + "\u0027")] | join(", ")
         ' <<<"${missing}"

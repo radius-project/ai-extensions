@@ -90,6 +90,7 @@ case "${resource}" in
             exit 0
         fi
         name="$3"
+        sleep "${ROUTE_READ_SLEEP}"
         namespace="$(sed -E 's/.* -n ([^ ]+) .*/\1/' <<<"${args}")"
         key="${STATE}/${namespace}__${resource%%.*}__${name}"
         count_file="${key}.reads"
@@ -208,6 +209,9 @@ reset_case() {
     ALL_ROUTES_JSON="$(jq -nc '{items: []}')"
     ALL_ROUTES_FAIL="false"
     VERIFY_GATEWAY_VALUE="radius-system/radius"
+    VERIFY_SECONDS_VALUE=60
+    ROUTE_READ_SLEEP=0
+    export ROUTE_READ_SLEEP
     export RAD_RESOURCES_JSON EXPECTED_APP RAD_LIST_FAIL
     export GATEWAY_NAME_EXPECTED GATEWAY_NAMESPACE_EXPECTED GATEWAY_CLASS
     export GATEWAY_CONTROLLER ALL_ROUTES_JSON ALL_ROUTES_FAIL
@@ -222,6 +226,7 @@ run_verify() {
         export VERIFY_GATEWAY="${VERIFY_GATEWAY_VALUE}"
         export ROUTES_VERIFY_RESULT="${RESULT}"
         export RADIUS_ROUTES_RETRY_ATTEMPTS=3 RADIUS_ROUTES_RETRY_DELAY=0
+        export RADIUS_ROUTES_VERIFY_SECONDS="${VERIFY_SECONDS_VALUE}"
         export GITHUB_ENV="${TEST_ROOT}/github-env"
         unset TARGET_KUBECONFIG
         bash "${SCRIPT}"
@@ -382,6 +387,25 @@ assert_output "::warning::Gateway radius-system/radius reported no verdict in ti
 assert_result '. == []'
 reads="$(cat "${STATE}/default-shop__httproutes__routes-front.reads")"
 [[ "${reads}" == "3" ]] || fail "no verdict: expected 3 reads, got ${reads}"
+
+# One deadline bounds the whole wait, so a slow cluster can't hold the deploy:
+# the second route is never read, and both are reported without a verdict.
+reset_case
+compile_template shop front admin
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route admin default-shop routes-admin)]"
+ROUTE_READ_SLEEP=2
+VERIFY_SECONDS_VALUE=1
+export RAD_RESOURCES_JSON ROUTE_READ_SLEEP
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 '[]')"
+set_route_reads default-shop routes-admin \
+    "$(route_object default-shop routes-admin 1 '[]')"
+run_verify
+assert_exit 0 "deadline"
+assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-admin, HTTPRoute default-shop/routes-front"
+[[ "$(cat "${STATE}/default-shop__httproutes__routes-admin.reads" 2>/dev/null || echo 0)$(cat "${STATE}/default-shop__httproutes__routes-front.reads" 2>/dev/null || echo 0)" == "10" ]] ||
+    fail "deadline: expected one route read before the deadline
+$(cat "${CALLS}")"
 
 # A route resource that isn't listed yet keeps verify waiting, then warns.
 reset_case
