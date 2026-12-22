@@ -1376,50 +1376,74 @@ describe("environment deletion", () => {
     }
   });
 
+  // Starts deleting dev, then prod. The server refuses prod first, and dev's
+  // reply arrives when the test calls settleOlder.
+  async function refuseNewerDelete(
+    olderReply: () => HttpResponse | Promise<HttpResponse>
+  ) {
+    const { page, rows } = await readyDelete();
+    const newerRow = createFakeInput("delete-row-prod");
+    newerRow.setAttribute("data-env", "prod");
+    page.browser.document.addSelectorAll(".js-delete-env", [
+      rows.remove,
+      newerRow
+    ]);
+    page.controller.loadEnvironmentTable();
+    await flushPromises();
+    const older = createDeferred<void>();
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+      older.promise.then(olderReply)
+    );
+    rows.remove.dispatch("click");
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+      jsonResponse({ error: "prod is locked." }, false, 409)
+    );
+    newerRow.dispatch("click");
+    await flushPromises();
+    expect(newerRow.disabled).toBe(false);
+    expect(rows.remove.disabled).toBe(true);
+    expect(page.elements.errorText.textContent).toBe("prod is locked.");
+    const settleOlder = async (): Promise<void> => {
+      older.resolve();
+      await flushPromises();
+    };
+    return { page, olderRow: rows.remove, settleOlder };
+  }
+
   it.each([
     [
       "fails at the network",
       () => Promise.reject(new Error("offline")),
-      'prod is locked. Could not delete the environment "dev". Please try again.'
+      'Could not delete the environment "dev". Please try again.'
     ],
     [
       "is refused",
       () => jsonResponse({ error: "dev is busy." }, false, 500),
-      "prod is locked. dev is busy."
+      "dev is busy."
     ]
   ])(
     "keeps a newer delete's error when an older delete %s later",
-    async (_outcome, settleOlder, message) => {
-      const { page, rows } = await readyDelete();
-      const newerRow = createFakeInput("delete-row-prod");
-      newerRow.setAttribute("data-env", "prod");
-      page.browser.document.addSelectorAll(".js-delete-env", [
-        rows.remove,
-        newerRow
-      ]);
-      page.controller.loadEnvironmentTable();
-      await flushPromises();
-      const older = createDeferred<void>();
-      page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
-        older.promise.then(settleOlder)
-      );
-      rows.remove.dispatch("click");
-      page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
-        jsonResponse({ error: "prod is locked." }, false, 409)
-      );
-      newerRow.dispatch("click");
-      await flushPromises();
-      expect(newerRow.disabled).toBe(false);
-      expect(rows.remove.disabled).toBe(true);
-      expect(page.elements.errorText.textContent).toBe("prod is locked.");
-
-      older.resolve();
-      await flushPromises();
-      expect(rows.remove.disabled).toBe(false);
+    async (_outcome, olderReply, message) => {
+      const { page, olderRow, settleOlder } =
+        await refuseNewerDelete(olderReply);
+      await settleOlder();
+      expect(olderRow.disabled).toBe(false);
       expect(page.elements.error.style.display).toBe("flex");
-      expect(page.elements.errorText.textContent).toBe(message);
+      expect(
+        page.elements.errorText.children.map((line) => line.textContent)
+      ).toEqual(["prod is locked.", message]);
     }
   );
+
+  it("does not bring back a dismissed error when an older delete fails later", async () => {
+    const { page, settleOlder } = await refuseNewerDelete(() =>
+      jsonResponse({ error: "dev is busy." }, false, 500)
+    );
+    page.elements.errorClose.dispatch("click");
+    await settleOlder();
+    expect(page.elements.error.style.display).toBe("flex");
+    expect(page.elements.errorText.textContent).toBe("dev is busy.");
+  });
 
   it("restores the row and reports a request failure", async () => {
     const { page, rows } = await readyDelete();

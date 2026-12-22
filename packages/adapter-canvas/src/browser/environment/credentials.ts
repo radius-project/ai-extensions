@@ -11,6 +11,7 @@ import { requireSuccessfulJsonResponse, ServerResponseError } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { isRecord, readArray, readBoolean, readString } from "../json.js";
 import { environmentStatusMarkup, providerLabel } from "./environments.js";
+import { buildElement } from "../dom.js";
 import { tableErrorRowMarkup } from "./table-error.js";
 import type { BrowserTeardown } from "../lifecycle.js";
 import type {
@@ -487,9 +488,6 @@ export function initializeCredentialsPane(
   let formContext: "standalone" | "wizard" = "standalone";
   let active = true;
   let saving = false;
-  // Rows share one error area. It lists every failure since the last delete
-  // started, so overlapping deletes cannot hide each other's errors.
-  let deleteErrors: string[] = [];
 
   const updateSaveState = (): void => {
     saveCredBtn.disabled =
@@ -543,9 +541,12 @@ export function initializeCredentialsPane(
     );
   };
 
-  // In the page, because the Copilot app shows no `alert` from a canvas.
+  // Adds a line to the error area, so overlapping deletes cannot hide each
+  // other's errors. clearInlineError empties the area.
   const showInlineError = (element: DomElement, message: string): void => {
-    element.textContent = message;
+    element.appendChild(
+      buildElement(context.dom, { tag: "div", text: message })
+    );
     element.hidden = false;
     element.scrollIntoView({ block: "nearest" });
   };
@@ -766,15 +767,8 @@ export function initializeCredentialsPane(
   };
 
   const deleteCredentialProfile = (name: string, button: DomElement): void => {
-    deleteErrors = [];
     clearInlineError(credDeleteError);
-    const reportFailure = (reason: string): void => {
-      deleteErrors.push(
-        reason ||
-          `Could not delete the credential profile "${name}". Please try again.`
-      );
-      showInlineError(credDeleteError, deleteErrors.join(" "));
-    };
+    const failure = `Could not delete the credential profile "${name}". Please try again.`;
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(CREDENTIAL_DELETE_PATH, {
@@ -792,7 +786,7 @@ export function initializeCredentialsPane(
           const error = readString(result.body, "error");
           if (!result.ok || error !== "") {
             setButtonState(button, false, "Delete Profile");
-            reportFailure(error);
+            showInlineError(credDeleteError, error || failure);
             return;
           }
           loadCredentialTable();
@@ -800,7 +794,7 @@ export function initializeCredentialsPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Profile");
-          reportFailure("");
+          showInlineError(credDeleteError, failure);
         }
       );
   };
@@ -886,6 +880,7 @@ export function initializeCredentialsPane(
   for (const input of [awsAccountId, awsRegion]) {
     scope.on(input, "input", () => resetVerification());
   }
+  scope.on(credNameInput, "input", () => clearInlineError(credSaveError));
 
   scope.on(newCredBtn, "click", () => showCredentialsForm("standalone"));
   scope.on(cancelCredBtn, "click", () => {
@@ -1037,6 +1032,9 @@ export function initializeCredentialsPane(
     clearInlineError(credSaveError);
     const name = credNameInput.value.trim();
     if (!name) {
+      // Focus scrolls to the field at the top of the form. Showing the message
+      // second keeps it on screen when a short panel cannot fit both.
+      credNameInput.focus();
       showInlineError(credSaveError, "Please enter a profile name.");
       return;
     }

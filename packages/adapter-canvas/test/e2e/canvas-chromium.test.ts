@@ -3667,31 +3667,55 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(page.locator("#env-progress-panel")).toBeHidden();
   });
 
-  test("shows a failed profile delete above the profile table @safety", async ({
+  test("lists failed profile deletes above the profile table, one per line @safety", async ({
     page,
     canvas
   }) => {
     await page.route("**/api/credential-profiles**", (route) =>
       route.fulfill({
-        json: { profiles: [{ name: "fixture-azure", provider: "azure" }] }
+        json: {
+          profiles: [
+            { name: "fixture-older", provider: "azure" },
+            { name: "fixture-newer", provider: "azure" }
+          ]
+        }
       })
     );
-    await page.route("**/api/delete-credential-profile", (route) =>
-      route.abort("failed")
-    );
+    let failOlder = (): void => {};
+    const olderHeld = new Promise<void>((resolve) => {
+      failOlder = resolve;
+    });
+    await page.route("**/api/delete-credential-profile", async (route) => {
+      if (route.request().postData()?.includes("fixture-older")) {
+        await olderHeld;
+      }
+      await route.abort("failed");
+    });
     await gotoCanvas(page, canvas, "credentials");
-    const deleteProfile = page.getByRole("button", { name: "Delete Profile" });
-    await deleteProfile.click();
-    await page
-      .getByRole("dialog", { name: "Delete credential profile?" })
-      .getByRole("button", { name: "Delete profile", exact: true })
-      .click();
+    const failures = page
+      .locator("#pane-credentials")
+      .getByRole("alert")
+      .locator("div");
+    const deleteProfile = async (name: string): Promise<void> => {
+      await page.locator(`.js-cred-delete[data-name="${name}"]`).click();
+      await page
+        .getByRole("dialog", { name: "Delete credential profile?" })
+        .getByRole("button", { name: "Delete profile", exact: true })
+        .click();
+    };
+    await deleteProfile("fixture-older");
+    await deleteProfile("fixture-newer");
+    await expect(failures).toHaveCount(1);
+    failOlder();
 
-    const alert = page.locator("#pane-credentials").getByRole("alert");
-    await expect(alert).toHaveText(
-      'Could not delete the credential profile "fixture-azure". Please try again.'
-    );
-    await expect(deleteProfile).toBeEnabled();
+    await expect(failures).toHaveText([
+      'Could not delete the credential profile "fixture-newer". Please try again.',
+      'Could not delete the credential profile "fixture-older". Please try again.'
+    ]);
+    const newerBox = await failures.nth(0).boundingBox();
+    const olderBox = await failures.nth(1).boundingBox();
+    if (!newerBox || !olderBox) throw new Error("A failure has no box");
+    expect(olderBox.y).toBeGreaterThanOrEqual(newerBox.y + newerBox.height);
     await expectNoWcagViolations(page);
   });
 
@@ -6570,7 +6594,7 @@ test.describe("Radius Canvas in Chromium", () => {
       }
     });
 
-    test("shows a refused save above Save in step 1 of New Environment @safety", async ({
+    test("shows a missing name and a refused save above Save in step 1 of New Environment @safety", async ({
       page,
       canvas
     }) => {
@@ -6586,6 +6610,22 @@ test.describe("Radius Canvas in Chromium", () => {
       await wizard.locator("#btn-verify-aws").click();
       const save = wizard.getByRole("button", { name: "Save & Continue" });
       await expect(save).toBeEnabled();
+      const alert = wizard.getByRole("alert");
+
+      // A short panel cannot fit both the name field and Save. The message has
+      // to stay on screen while the field takes focus.
+      const viewport = page.viewportSize();
+      if (!viewport) throw new Error("The page has no viewport");
+      await page.setViewportSize({ width: viewport.width, height: 400 });
+      const profileName = wizard.locator("#cred-name-input");
+      await profileName.fill("");
+      await save.click();
+      await expect(alert).toHaveText("Please enter a profile name.");
+      await expect(alert).toBeInViewport({ ratio: 0.9 });
+      await expect(profileName).toBeFocused();
+      await page.keyboard.type("aws-wizard");
+      await expect(alert).toBeHidden();
+      await page.setViewportSize(viewport);
 
       // The save route checks the AWS session again, so a session that expires
       // after verification makes the server refuse the save.
@@ -6603,7 +6643,6 @@ test.describe("Radius Canvas in Chromium", () => {
       await canvas.setScenario(expired);
       await save.click();
 
-      const alert = wizard.getByRole("alert");
       await expect(alert).toContainText(
         "Could not save profile: The AWS credentials have expired."
       );

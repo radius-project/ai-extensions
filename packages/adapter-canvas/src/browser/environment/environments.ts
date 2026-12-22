@@ -2,6 +2,7 @@ import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { requireSuccessfulJsonResponse } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { isRecord, readArray, readRecord, readString } from "../json.js";
+import { buildElement } from "../dom.js";
 import { tableErrorRowMarkup } from "./table-error.js";
 import type { EnvironmentConfirmDialog } from "./confirm-dialog.js";
 import type { EnvironmentInfrastructure } from "./discovery.js";
@@ -390,9 +391,6 @@ export function initializeEnvironmentPane(
   let active = true;
   let environmentRows: EnvironmentRecord[] = [];
   let editTarget = "";
-  // Rows share one error banner. It lists every failure since the last delete
-  // started, so overlapping deletes cannot hide each other's errors.
-  let deleteErrors: string[] = [];
 
   const cancelPoll = (): void => {
     if (pollTimer === null) return;
@@ -420,13 +418,21 @@ export function initializeEnvironmentPane(
     hideSetupBanners();
   };
 
-  const showError = (message: string): void => {
+  // Adds a line to the banner if it is still on screen, so overlapping deletes
+  // cannot hide each other's errors.
+  const addError = (message: string): void => {
     const banner = context.dom.byId("env-error-banner");
     const text = context.dom.byId("env-error-banner-text");
     if (!banner || !text) return;
-    text.textContent = message;
+    if (banner.style.display === "none") text.textContent = "";
+    text.appendChild(buildElement(context.dom, { tag: "div", text: message }));
     banner.style.display = "flex";
     banner.scrollIntoView({ block: "nearest" });
+  };
+
+  const showError = (message: string): void => {
+    hideBanner("env-error-banner");
+    addError(message);
   };
 
   const deleteEnvironment = (
@@ -434,15 +440,8 @@ export function initializeEnvironmentPane(
     provider: string,
     button: DomElement
   ): void => {
-    deleteErrors = [];
     hideBanner("env-error-banner");
-    const reportFailure = (reason: string): void => {
-      deleteErrors.push(
-        reason ||
-          `Could not delete the environment "${name}". Please try again.`
-      );
-      showError(deleteErrors.join(" "));
-    };
+    const failure = `Could not delete the environment "${name}". Please try again.`;
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(ENVIRONMENT_DELETE_PATH, {
@@ -480,7 +479,7 @@ export function initializeEnvironmentPane(
               });
               return;
             }
-            reportFailure(error);
+            addError(error || failure);
             return;
           }
           // The request was accepted; deletion now runs as a tracked
@@ -495,7 +494,7 @@ export function initializeEnvironmentPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Env");
-          reportFailure("");
+          addError(failure);
         }
       );
   };

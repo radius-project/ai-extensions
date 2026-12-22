@@ -78,7 +78,6 @@ export class FakeElement extends FakeEventTarget implements DomElement {
   readonly style: ElementStyle = { display: "" };
   className = "";
   innerHTML = "";
-  textContent: string | null = "";
   hidden = false;
   readonly dataset: Record<string, string | undefined> = {};
   parentNode: DomParentNode | null = null;
@@ -95,6 +94,7 @@ export class FakeElement extends FakeEventTarget implements DomElement {
   clientHeight = 0;
   removed = false;
   readonly classList: DomClassList;
+  private ownText: string | null = "";
 
   constructor(
     public id: string,
@@ -122,6 +122,18 @@ export class FakeElement extends FakeEventTarget implements DomElement {
       },
       contains: (token) => this.classTokens().has(token)
     };
+  }
+
+  // As in the DOM, reading includes the children's text, and writing removes
+  // the children.
+  get textContent(): string | null {
+    if (this.children.length === 0) return this.ownText;
+    return (this.ownText ?? "") + this.children.map(fakeText).join("");
+  }
+
+  set textContent(value: string | null) {
+    this.replaceChildren();
+    this.ownText = value;
   }
 
   setAttribute(name: string, value: string): void {
@@ -186,6 +198,7 @@ export class FakeElement extends FakeEventTarget implements DomElement {
   }
 
   replaceChildren(...children: DomElement[]): void {
+    this.ownText = "";
     for (const child of [...this.children]) this.removeChild(child);
     for (const child of children) this.appendChild(child);
   }
@@ -376,7 +389,7 @@ export function fakeTree(element: FakeElement): FakeElement[] {
 }
 
 export function fakeText(element: FakeElement): string {
-  return (element.textContent ?? "") + element.children.map(fakeText).join("");
+  return element.textContent ?? "";
 }
 
 export function fakeById(root: FakeElement, id: string): FakeElement {
