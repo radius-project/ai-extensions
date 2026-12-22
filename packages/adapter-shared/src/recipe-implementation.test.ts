@@ -714,6 +714,25 @@ describe("checkAnonymousPull", () => {
     ).toEqual({ status: "unknown", error });
   });
 
+  it("says that a request timed out", async () => {
+    vi.useFakeTimers();
+    // Rejects with the signal's reason, as the real fetch does.
+    const fetchImpl = vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason)
+          );
+        })
+    );
+    const result = checkAnonymousPull(`br:ghcr.io/${name}:v1`, { fetchImpl });
+    await vi.advanceTimersToNextTimerAsync();
+    expect(await result).toEqual({
+      status: "unknown",
+      error: new Error("Recipe artifact request timed out.")
+    });
+  });
+
   it("does not request a reference that is not on ghcr.io", async () => {
     const fetchImpl = ghcr(200, 200);
     expect(

@@ -108,7 +108,10 @@ async function request(
   }: Options
 ): Promise<{ bytes: Uint8Array; declaredDigest: string | null }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(new Error("Recipe artifact request timed out.")),
+    fetchTimeoutMs
+  );
   try {
     const headers: Record<string, string> = { accept };
     if (authorization) headers.authorization = authorization;
