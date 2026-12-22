@@ -225,7 +225,7 @@ describe("initializePlannedGraphPage", () => {
         const body = JSON.parse(String(init?.body));
         bodies.push(body);
         return jsonResponse(
-          body.retryModeling || bodies.length > 4 ?
+          body.generateModel || bodies.length > 4 ?
             { needsAppBicep: true }
           : { modelMissing: missing, repo: "octo/app", branch: "feature" }
         );
@@ -258,15 +258,31 @@ describe("initializePlannedGraphPage", () => {
       // The quiet checks are read-only and leave the offer in place.
       expect(bodies).toHaveLength(1);
       expect(probes).toEqual([
-        { repo: "octo/app", branch: "feature", probeModel: true },
-        { repo: "octo/app", branch: "feature", probeModel: true },
-        { repo: "octo/app", branch: "feature", probeModel: true }
+        {
+          repo: "octo/app",
+          branch: "feature",
+          followWorkspaceBranch: false,
+          probeModel: true
+        },
+        {
+          repo: "octo/app",
+          branch: "feature",
+          followWorkspaceBranch: false,
+          probeModel: true
+        },
+        {
+          repo: "octo/app",
+          branch: "feature",
+          followWorkspaceBranch: false,
+          probeModel: true
+        }
       ]);
       expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
 
       button.dispatch("click");
       await settle(browser);
-      expect(bodies[1]).toMatchObject({ retryModeling: true });
+      expect(bodies[1]).toMatchObject({ generateModel: true });
+      expect(bodies[1]).not.toHaveProperty("retryModeling");
       expect(button.dataset.mode).not.toBe("retry");
       browser.clock.tick(PLAN_RETRY_MS);
       await settle(browser);
@@ -306,7 +322,12 @@ describe("initializePlannedGraphPage", () => {
 
         // One read-only check, then one plan request that loads the new plan.
         expect(probes).toEqual([
-          { repo: "octo/app", branch: "feature", probeModel: true }
+          {
+            repo: "octo/app",
+            branch: "feature",
+            followWorkspaceBranch: false,
+            probeModel: true
+          }
         ]);
         expect(bodies).toHaveLength(2);
         expect(bodies[1]).toMatchObject({ refresh, restartWait: true });
@@ -375,7 +396,7 @@ describe("initializePlannedGraphPage", () => {
       expect(button.textContent).toBe(PLAN_GENERATE_LABEL);
       button.dispatch("click");
       await settle(browser);
-      expect(bodies[1]).toMatchObject({ refresh: true, retryModeling: true });
+      expect(bodies[1]).toMatchObject({ refresh: true, generateModel: true });
       expect(destroy).not.toHaveBeenCalled();
       teardown();
     });

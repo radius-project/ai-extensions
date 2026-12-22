@@ -307,7 +307,8 @@ export interface AppModelDependencies {
   // an interrupted run can leave its staging directory behind.
   modelingRunLastActivityAtMs(
     workspacePath: string | null | undefined,
-    liveManagedStage?: string
+    liveManagedStage?: string,
+    strict?: boolean
   ): Promise<number | null>;
   // Repo-relative file read from the local worktree, when the selection is it.
   fetchWorkspaceFile(

@@ -156,6 +156,10 @@ function harness(
       (_state, _repo, _branch, _token, _revision, handoff) => handoff
     ),
     cancelManaged: vi.fn(),
+    retireAbandonedManaged: vi.fn(),
+    modelingIdle: vi.fn(async () => {
+      throw new Error("Unexpected idle probe.");
+    }),
     retireIfSourceChanged: vi.fn(async () => {}),
     currentManaged: vi.fn(() => undefined),
     resolveContext,
@@ -704,6 +708,71 @@ describe("createAppModelHandoff", () => {
     active = undefined;
     await handOff(request);
     expect(sent).toHaveLength(2);
+  });
+
+  describe("when the user asks again while a run is registered", () => {
+    function registeredRun(liveActivity: () => boolean) {
+      let active: ReturnType<AppModelHandoffDependencies["currentManaged"]>;
+      const beginManaged = vi.fn<AppModelHandoffDependencies["beginManaged"]>(
+        (_state, _repo, _branch, token, _revision, handoff) => {
+          active = { token, mode: "missing", branch: "main" };
+          return handoff;
+        }
+      );
+      const retireAbandonedManaged = vi.fn((token: string) => {
+        if (active?.token === token) active = undefined;
+      });
+      const h = harness({
+        beginManaged,
+        retireAbandonedManaged,
+        statuses: { main: modelStatus("a/b", "main", { status: "missing" }) },
+        currentManaged: () => active,
+        modelingInFlight: vi.fn(async () => liveActivity()),
+        modelingIdle: vi.fn(async () => !liveActivity())
+      });
+      const request = {
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel", workspacePath: "/workspace" }
+      };
+      return { ...h, beginManaged, retireAbandonedManaged, request };
+    }
+
+    it("retires a run that finished without a model and sends the new request", async () => {
+      const h = registeredRun(() => false);
+      await h.handOff({ ...h.request, userRequested: true });
+      expect(h.sent).toHaveLength(1);
+      h.advance(
+        GRAPH_APP_BICEP_MAX_WAIT_MS + MISSING_MODEL_HANDOFF_CLAIM_TTL_MS
+      );
+
+      await h.handOff({ ...h.request, userRequested: true });
+
+      expect(h.retireAbandonedManaged).toHaveBeenCalledOnce();
+      expect(h.beginManaged).toHaveBeenCalledTimes(2);
+      expect(h.sent).toHaveLength(2);
+    });
+
+    it.each([
+      ["while it is still working", true, true],
+      ["unless the user asked", false, false]
+    ])("keeps the registered run %s", async (_case, live, userRequested) => {
+      let started = false;
+      const h = registeredRun(() => started && live);
+      await h.handOff({ ...h.request, userRequested: true });
+      // The run now shows file activity in its staging directory.
+      started = true;
+      h.advance(
+        GRAPH_APP_BICEP_MAX_WAIT_MS + MISSING_MODEL_HANDOFF_CLAIM_TTL_MS
+      );
+
+      await h.handOff({ ...h.request, userRequested });
+
+      expect(h.retireAbandonedManaged).not.toHaveBeenCalled();
+      expect(h.beginManaged).toHaveBeenCalledOnce();
+      expect(h.sent).toHaveLength(1);
+    });
   });
 
   it("does not stage into a different checkout after the saved revision read", async () => {

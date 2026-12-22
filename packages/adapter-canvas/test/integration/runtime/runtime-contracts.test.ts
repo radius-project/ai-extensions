@@ -3395,10 +3395,13 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
             handoffEntry,
             repo,
             branches,
-            handoffPage,
-            progressView,
-            isCurrent,
-            environmentKey
+            {
+              page: handoffPage,
+              progressView,
+              isCurrent,
+              environmentKey,
+              authorMissingModel
+            }
           ) => {
             handoffs.push(
               Promise.resolve(
@@ -3409,7 +3412,8 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
                   progressView,
                   state: handoffEntry?.state,
                   isCurrent,
-                  environmentKey
+                  environmentKey,
+                  freshnessOnly: authorMissingModel !== true
                 })
               )
             );
@@ -3455,7 +3459,7 @@ describe("TL-11 permanent modeling failure through the assembled runtime", () =>
 
         await workflows[workflow]({
           instanceId: "radius-panel",
-          body: JSON.stringify({ ...request, retryModeling: true })
+          body: JSON.stringify({ ...request, generateModel: true })
         });
         await handoffs[0];
 

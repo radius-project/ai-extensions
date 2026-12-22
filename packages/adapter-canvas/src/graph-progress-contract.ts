@@ -93,3 +93,12 @@ export const GRAPH_MODELING_FAILURE_MESSAGE =
 export function appModelMissingMessage(repo: string, branch: string): string {
   return `No application model exists for ${repo} on branch ${branch}. Select Generate model to create one with Copilot.`;
 }
+
+// The Deployed view has no Generate model control, so it points at the view
+// that does.
+export function deployedAppModelMissingMessage(
+  repo: string,
+  branch: string
+): string {
+  return `No application model exists for ${repo} on branch ${branch}. Generate one from the Modeled view to see the deployed graph.`;
+}

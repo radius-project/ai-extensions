@@ -616,7 +616,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     const response = await post(
       entry.baseUrl,
       "/api/load-graph",
-      '{"repo":"octo/app","retryModeling":true}'
+      '{"repo":"octo/app","generateModel":true}'
     );
 
     expect(response.status).toBe(200);
@@ -1115,7 +1115,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     const response = await post(
       entry.baseUrl,
       "/api/load-graph",
-      '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true,"retryModeling":true}'
+      '{"repo":"octo/app","branch":"old-name","followWorkspaceBranch":true,"generateModel":true}'
     );
 
     expect(response.status).toBe(200);
@@ -1133,7 +1133,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     const retry = await post(
       entry.baseUrl,
       "/api/load-graph",
-      '{"repo":"octo/app","branch":"new-name","followWorkspaceBranch":true,"restartWait":true,"retryModeling":true}'
+      '{"repo":"octo/app","branch":"new-name","followWorkspaceBranch":true,"restartWait":true,"generateModel":true}'
     );
 
     expect(retry.status).toBe(200);

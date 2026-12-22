@@ -232,6 +232,7 @@ export function initializeGraphPage(
     modelWatch = watchForModelArrival(context, entry, {
       repo: page.repo,
       branch: currentBranch(),
+      followWorkspaceBranch,
       onChange: () => {
         modelWatch = null;
         stopRequest();
@@ -421,6 +422,8 @@ export function initializeGraphPage(
     options: {
       readonly continuing?: boolean;
       readonly userRetry?: boolean;
+      // The retry is Generate model rather than Refresh.
+      readonly generate?: boolean;
     } = {}
   ): void => {
     if (requestActive || !entry.active) return;
@@ -469,7 +472,9 @@ export function initializeGraphPage(
           branch,
           followWorkspaceBranch,
           restartWait: options.continuing !== true,
-          ...(options.userRetry ? { retryModeling: true } : {})
+          ...(options.generate ? { generateModel: true }
+          : options.userRetry ? { retryModeling: true }
+          : {})
         }),
         signal: requestAbort?.signal
       })
@@ -586,15 +591,17 @@ export function initializeGraphPage(
         return;
       }
       if (button.disabled) return;
+      const generate = retryControl === "generate";
       stopRequest();
-      load({ userRetry: true });
+      load({ userRetry: true, generate });
     });
   }
   if (modelingRefresh) {
     entry.on(modelingRefresh, "click", () => {
       if (modelingRefresh.disabled || modelingRefresh.hidden) return;
+      const generate = retryControl === "generate";
       stopRequest();
-      load({ userRetry: true });
+      load({ userRetry: true, generate });
     });
   }
 

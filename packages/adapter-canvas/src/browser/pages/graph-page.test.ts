@@ -337,7 +337,7 @@ describe("initializeGraphPage", () => {
         const body = JSON.parse(String(init?.body));
         bodies.push(body);
         return jsonResponse(
-          body.retryModeling || bodies.length > 4 ?
+          body.generateModel || bodies.length > 4 ?
             { needsAppBicep: true }
           : { modelMissing: missing, repo: "octo/app", branch: "feature" }
         );
@@ -365,16 +365,32 @@ describe("initializeGraphPage", () => {
       }
       // The quiet checks are read-only and leave the offer in place.
       expect(bodies.slice(1)).toEqual([
-        { repo: "octo/app", branch: "feature", probeModel: true },
-        { repo: "octo/app", branch: "feature", probeModel: true },
-        { repo: "octo/app", branch: "feature", probeModel: true }
+        {
+          repo: "octo/app",
+          branch: "feature",
+          followWorkspaceBranch: false,
+          probeModel: true
+        },
+        {
+          repo: "octo/app",
+          branch: "feature",
+          followWorkspaceBranch: false,
+          probeModel: true
+        },
+        {
+          repo: "octo/app",
+          branch: "feature",
+          followWorkspaceBranch: false,
+          probeModel: true
+        }
       ]);
       expect(status?.textContent).toBe(missing);
       expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
 
       button.dispatch("click");
       await flushPromises();
-      expect(bodies[4]).toMatchObject({ retryModeling: true });
+      expect(bodies[4]).toMatchObject({ generateModel: true });
+      expect(bodies[4]).not.toHaveProperty("retryModeling");
       expect(button.textContent).not.toBe(GRAPH_GENERATE_LABEL);
       expect(button.disabled).toBe(true);
       browser.clock.tick(GRAPH_RETRY_SCHEDULE_MS[0]);
@@ -409,7 +425,7 @@ describe("initializeGraphPage", () => {
 
       modelingRefresh.dispatch("click");
       await flushPromises();
-      expect(bodies[1]).toMatchObject({ retryModeling: true });
+      expect(bodies[1]).toMatchObject({ generateModel: true });
       expect(modelingRefresh.textContent).toBe(GRAPH_RETRY_LABEL);
       teardown();
     });
@@ -440,7 +456,7 @@ describe("initializeGraphPage", () => {
       expect(button.textContent).toBe(GRAPH_GENERATE_LABEL);
       button.dispatch("click");
       await flushPromises();
-      expect(bodies.at(-1)).toMatchObject({ retryModeling: true });
+      expect(bodies.at(-1)).toMatchObject({ generateModel: true });
       teardown();
     });
 
@@ -533,7 +549,7 @@ describe("initializeGraphPage", () => {
           bodies.push(body);
           if (bodies.length === 2) return recheck.promise;
           return jsonResponse(
-            body.retryModeling ?
+            body.generateModel ?
               { needsAppBicep: true }
             : { modelMissing: missing }
           );
@@ -556,7 +572,7 @@ describe("initializeGraphPage", () => {
 
         expect(bodies).toHaveLength(requests);
         if (action === "click Generate model")
-          expect(bodies.at(-1)).toMatchObject({ retryModeling: true });
+          expect(bodies.at(-1)).toMatchObject({ generateModel: true });
         teardown();
       }
     );

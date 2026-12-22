@@ -20,6 +20,7 @@ export function watchForModelArrival(
   input: {
     readonly repo: string;
     readonly branch: string;
+    readonly followWorkspaceBranch: boolean;
     readonly onChange: () => void;
   }
 ): ModelArrivalWatch {
@@ -42,6 +43,7 @@ export function watchForModelArrival(
         body: JSON.stringify({
           repo: input.repo,
           branch: input.branch,
+          followWorkspaceBranch: input.followWorkspaceBranch,
           probeModel: true
         }),
         signal: request?.signal

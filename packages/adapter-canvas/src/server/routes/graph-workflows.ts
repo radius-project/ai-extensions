@@ -136,6 +136,23 @@ export interface GraphPlanningWorkflows {
   diffBranches(request: GraphWorkflowRequest): Promise<GraphWorkflowOutcome>;
 }
 
+export interface AppBicepHandoffOptions {
+  page: string;
+  progressView: GraphProgressView;
+  // Re-checked inside the handoff, immediately before it mints attempt tokens
+  // and speaks, because it probes and waits long after this route responded.
+  // It follows the selection, not the request, so the page's own automatic
+  // polls for the same repo and branches do not end the handoff.
+  isCurrent?: () => boolean;
+  environmentKey?: string;
+  onFailure?: (message: string) => void;
+  userRequested?: boolean;
+  // Only a request the user made to generate a missing model sets this.
+  // Without it the handoff checks an existing model for drift and never
+  // authors one, even if the model disappears before the runtime reads it.
+  authorMissingModel?: boolean;
+}
+
 export interface GraphWorkflowDependencies<
   TEntry extends GraphInstanceEntry = GraphInstanceEntry
 > {
@@ -160,19 +177,7 @@ export interface GraphWorkflowDependencies<
     entry: TEntry | undefined,
     repo: string,
     branches: string | string[],
-    page: string,
-    progressView: GraphProgressView,
-    // Re-checked inside the handoff, immediately before it mints attempt tokens
-    // and speaks, because it probes and waits long after this route responded.
-    // It follows the selection, not the request, so the page's own automatic
-    // polls for the same repo and branches do not end the handoff.
-    isCurrent?: () => boolean,
-    environmentKey?: string,
-    onFailure?: (message: string) => void,
-    userRequested?: boolean,
-    // The route rendered a model and asks only for a drift check, so a model
-    // that disappears before the runtime reads it is not authored.
-    freshnessOnly?: boolean
+    options: AppBicepHandoffOptions
   ): void;
   triggerGraphRepairHandoff(
     entry: TEntry,
@@ -309,6 +314,23 @@ function graphProgressRecord(
   view: GraphProgressView
 ): GraphProgressRecord | undefined {
   return state.graphProgressRecords?.[view];
+}
+
+// Whether this view's last build for the same selection was a modeling
+// attempt the user asked for, or one that failed or timed out. Read before the
+// request replaces the record, so a Refresh can retry it.
+function priorModelingAttempt(
+  state: CanvasState,
+  view: GraphProgressView,
+  key: string
+): boolean {
+  const record = graphProgressRecord(state, view);
+  return (
+    record?.graphProgressKey === key &&
+    (record.graphProgressModelingRequested === true ||
+      typeof record.graphProgressHandoffFailure === "string" ||
+      typeof record.graphProgressWaitExpiredMessage === "string")
+  );
 }
 
 function beginGraphProgress(
@@ -734,10 +756,22 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     // Forwarded to the handoff, which probes and waits long after this request
     // is replaced by the page's next automatic poll for the same selection.
     selectionIsCurrent: () => boolean,
-    retry: { userRequested?: boolean; environmentKey?: string },
+    retry: {
+      // An explicit Refresh or Generate model. It lifts a recorded failure or
+      // a stopped run, but only consents to modeling as described below.
+      userRequested?: boolean;
+      // The user selected Generate model.
+      generateModel?: boolean;
+      // This view's previous build for the selection was a modeling attempt.
+      retriesModeling?: boolean;
+      environmentKey?: string;
+    },
     handle: GraphProgressHandle
   ): Promise<GraphWorkflowOutcome> {
     if (!isCurrent()) return json(409, STALE_PAYLOAD);
+    // Read before the explicit retry lifts it.
+    const failureRetried =
+      appModelAuthoringFailure(entry.state, repo, branch) !== null;
     if (handle.record.graphProgressHandoffFailure)
       return json(200, {
         error: handle.record.graphProgressHandoffFailure,
@@ -772,16 +806,14 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     }
-    const authoringStopped =
-      !retry.userRequested &&
-      (await dependencies.isAuthoringCancelled({
-        state: entry.state,
-        repo,
-        branch,
-        isCurrent
-      }));
+    const authoringCancelled = await dependencies.isAuthoringCancelled({
+      state: entry.state,
+      repo,
+      branch,
+      isCurrent
+    });
     if (!isCurrent()) return json(409, STALE_PAYLOAD);
-    if (authoringStopped) {
+    if (authoringCancelled && !retry.userRequested) {
       reportModelEvent("failed", AUTHORING_STOPPED);
       return json(200, {
         error: AUTHORING_STOPPED,
@@ -826,10 +858,16 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           lastActivityAtMs: record.graphProgressLastActivityAtMs ?? null
         }).status !== "waiting");
     // Modeling writes files and spends an agent turn, so it starts only when
-    // the user asks for it. A run already under way, such as one the user
-    // asked for in chat, is waited for instead.
+    // the user asks for it: Generate model, or a Refresh of a modeling attempt
+    // that failed, stopped, or timed out. A Refresh after any other failure,
+    // such as a network error, does not. A run already under way, such as one
+    // the user asked for in chat, is waited for instead.
     const modelingRequested =
-      retry.userRequested === true ||
+      retry.generateModel === true ||
+      (retry.userRequested === true &&
+        (failureRetried ||
+          authoringCancelled ||
+          retry.retriesModeling === true)) ||
       (record.graphProgressModelingRequested === true && !waitEnded);
     if (!modelingRequested && !waitEnded) {
       if (!(await dependencies.modelingInFlight(entry.state, repo, [branch]))) {
@@ -855,17 +893,15 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     // dedupe key no longer derives from the page, but the page still names the
     // view in the prompt, and the graph view is the one the user is told to
     // reopen from either route.
-    dependencies.triggerAppBicepHandoff(
-      entry,
-      repo,
-      branch,
-      "graph",
+    dependencies.triggerAppBicepHandoff(entry, repo, branch, {
+      page: "graph",
       progressView,
-      selectionIsCurrent,
-      retry.environmentKey,
-      recordHandoffFailure(handle, selectionIsCurrent),
-      retry.userRequested || undefined
-    );
+      isCurrent: selectionIsCurrent,
+      environmentKey: retry.environmentKey,
+      onFailure: recordHandoffFailure(handle, selectionIsCurrent),
+      userRequested: retry.userRequested || undefined,
+      authorMissingModel: true
+    });
     return json(200, {
       error: GENERATING_APP_BICEP_MESSAGE,
       needsAppBicep: true,
@@ -874,10 +910,6 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     });
   }
 
-  // The modeled application graph for one branch. Carries a generation guard so
-  // a rapid branch switch cannot let a slow earlier compile overwrite the newer
-  // one, and a definition-hash cache so an explicit refresh of an unchanged
-  // model skips the `rad` compile entirely.
   // A read-only check a page makes while it says no model exists. It never
   // builds, compiles, records progress, or hands off, so the page's normal load
   // stays the only request that does. Anything other than a confirmed missing
@@ -886,18 +918,20 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
   async function probeModel(
     entry: TEntry,
     repo: string,
-    branch: string
+    branch: string,
+    followsWorkspaceBranch: boolean
   ): Promise<GraphWorkflowOutcome> {
     const changed = json(200, { modelChanged: true });
     if (!repo || !branch || !isWorkspaceSelection(entry.state, repo, branch))
       return changed;
     try {
       const selection = await pipeline.selectAppBicep(entry, repo, branch);
-      // A read that left the worktree means the checkout moved on; the
-      // normal load resolves the live branch.
+      // A read that left the worktree means the checkout moved on. Only a page
+      // that follows the workspace branch loads a different branch then; a
+      // pinned branch would get the same missing model back.
       if (
         selection.content ||
-        !selection.fromWorkspace ||
+        (!selection.fromWorkspace && followsWorkspaceBranch) ||
         (await dependencies.modelingInFlight(entry.state, repo, [branch]))
       )
         return changed;
@@ -911,6 +945,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     });
   }
 
+  // The modeled application graph for one branch. Carries a generation guard so
+  // a rapid branch switch cannot let a slow earlier compile overwrite the newer
+  // one, and a definition-hash cache so an explicit refresh of an unchanged
+  // model skips the `rad` compile entirely.
   async function loadGraph({
     instanceId,
     body
@@ -931,7 +969,12 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const entry = dependencies.readInstanceEntry(instanceId);
       if (!entry) return MISSING_ENTRY_OUTCOME;
       if (data.probeModel === true)
-        return await probeModel(entry, repo, requestedBranch);
+        return await probeModel(
+          entry,
+          repo,
+          requestedBranch,
+          data.followWorkspaceBranch === true
+        );
       const state = entry.state;
       activeState = state;
       // Claim the request before resolving the live branch so arrival order,
@@ -973,6 +1016,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       clearGraphSaveWarningForSelection(state, repo, branch);
       activeSourceToken = sourceRefContext.token;
       const progressKey = JSON.stringify({ repo, branch });
+      const explicitRetry =
+        data.retryModeling === true || data.generateModel === true;
+      const retriesModeling = priorModelingAttempt(state, "graph", progressKey);
       const progressHandle = beginGraphProgress(
         state,
         "graph",
@@ -980,7 +1026,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         { repo, branches: [branch] },
         dependencies.now(),
         data.restartWait === true,
-        data.retryModeling === true
+        explicitRetry
       );
       activeProgressHandle = progressHandle;
       const isCurrentSourceRef = (): boolean =>
@@ -1037,7 +1083,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const content = selection.content;
       const authoringStopped =
         Boolean(content) &&
-        data.retryModeling !== true &&
+        !explicitRetry &&
         (await dependencies.isAuthoringCancelled({
           state,
           repo,
@@ -1051,6 +1097,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       if (content) {
         if (!ownsGraphRequest()) return json(409, STALE_PAYLOAD);
         delete progressHandle.record.graphProgressHandoffFailure;
+        // The request it consented to has a model now; a later Refresh needs
+        // its own consent.
+        delete progressHandle.record.graphProgressModelingRequested;
         clearAppModelAuthoringFailure(state, repo, branch);
         if (modelCreationIsRunning(progressHandle.record)) {
           addEvent(
@@ -1066,18 +1115,12 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         // runtime classifies it and decides whether that is worth a refresh, the
         // user's agreement, or only a note; the graph itself still renders.
         if (!authoringStopped)
-          dependencies.triggerAppBicepHandoff(
-            entry,
-            repo,
-            branch,
-            "graph",
-            "graph",
-            isCurrentSelection,
-            undefined,
-            undefined,
-            data.retryModeling === true || undefined,
-            true
-          );
+          dependencies.triggerAppBicepHandoff(entry, repo, branch, {
+            page: "graph",
+            progressView: "graph",
+            isCurrent: isCurrentSelection,
+            userRequested: explicitRetry || undefined
+          });
       } else {
         addEvent(
           "checking_model",
@@ -1098,7 +1141,11 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           isCurrentSelection,
           // The user asked for the branch they were shown. A renamed
           // worktree branch is offered again under its new name.
-          { userRequested: data.retryModeling === true && !resolvedBranch },
+          {
+            userRequested: explicitRetry && !resolvedBranch,
+            generateModel: data.generateModel === true && !resolvedBranch,
+            retriesModeling
+          },
           progressHandle
         );
         return withResolvedBranch(outcome, resolvedBranch);
@@ -1381,6 +1428,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         provider,
         environment: state.plannedEnvironment
       });
+      const explicitRetry =
+        data.retryModeling === true || data.generateModel === true;
+      const retriesModeling = priorModelingAttempt(
+        state,
+        "planned",
+        progressKey
+      );
       const progressHandle = beginGraphProgress(
         state,
         "planned",
@@ -1388,7 +1442,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         { repo, branches: [branch] },
         dependencies.now(),
         data.restartWait === true,
-        data.retryModeling === true
+        explicitRetry
       );
       activeProgressHandle = progressHandle;
       const isCurrentPlan = (): boolean =>
@@ -1464,7 +1518,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           ownsPlan,
           isCurrentSelection,
           {
-            userRequested: data.retryModeling === true && !resolvedBranch,
+            userRequested: explicitRetry && !resolvedBranch,
+            generateModel: data.generateModel === true && !resolvedBranch,
+            retriesModeling,
             environmentKey
           },
           progressHandle
@@ -1482,7 +1538,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         return withResolvedBranch(outcome, resolvedBranch);
       }
       const authoringStopped =
-        data.retryModeling !== true &&
+        !explicitRetry &&
         (await dependencies.isAuthoringCancelled({
           state,
           repo,
@@ -1493,6 +1549,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         }));
       if (!ownsPlan()) return json(409, STALE_PAYLOAD);
       delete progressHandle.record.graphProgressHandoffFailure;
+      // The request it consented to has a model now; a later Refresh needs
+      // its own consent.
+      delete progressHandle.record.graphProgressModelingRequested;
       clearAppModelAuthoringFailure(state, repo, branch);
       if (modelCreationIsRunning(progressHandle.record)) {
         addEvent(
@@ -1508,18 +1567,13 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       // the same model, so a drift it can see must not go unreported merely
       // because the user reached it from a different tab.
       if (!authoringStopped)
-        dependencies.triggerAppBicepHandoff(
-          entry,
-          repo,
-          branch,
-          "graph",
-          "planned",
-          isCurrentSelection,
+        dependencies.triggerAppBicepHandoff(entry, repo, branch, {
+          page: "graph",
+          progressView: "planned",
+          isCurrent: isCurrentSelection,
           environmentKey,
-          undefined,
-          data.retryModeling === true || undefined,
-          true
-        );
+          userRequested: explicitRetry || undefined
+        });
 
       const staged = await pipeline.stageArtifacts({
         entry,
@@ -1961,15 +2015,22 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
             error: progressHandle.record.graphProgressHandoffFailure,
             repo
           });
+        // The diff never authors a model. It sets the flag only because the
+        // runtime is what classifies a missing-model request: for a diff it
+        // always refuses it as a read-only selection, and onFailure turns that
+        // refusal into the diff's error. Without the flag the runtime returns
+        // silently and the diff would wait until its timeout instead.
         dependencies.triggerAppBicepHandoff(
           entry,
           repo,
           [data.base, data.head],
-          "graph-diff",
-          "diff",
-          isCurrentSelection,
-          undefined,
-          recordHandoffFailure(progressHandle, isCurrentSelection)
+          {
+            page: "graph-diff",
+            progressView: "diff",
+            isCurrent: isCurrentSelection,
+            onFailure: recordHandoffFailure(progressHandle, isCurrentSelection),
+            authorMissingModel: true
+          }
         );
         // No `branch` key here, unlike the other two routes: the diff spans two.
         return json(200, {
@@ -2002,18 +2063,11 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       // Reported for both branches even when only one carries a model: the
       // runtime classifies each side and stays silent about the missing one,
       // which the diff renders as an added or removed application.
-      dependencies.triggerAppBicepHandoff(
-        entry,
-        repo,
-        [data.base, data.head],
-        "graph-diff",
-        "diff",
-        isCurrentSelection,
-        undefined,
-        undefined,
-        undefined,
-        true
-      );
+      dependencies.triggerAppBicepHandoff(entry, repo, [data.base, data.head], {
+        page: "graph-diff",
+        progressView: "diff",
+        isCurrent: isCurrentSelection
+      });
 
       const baseSource = graphSourceForSelection(
         baseSelection,

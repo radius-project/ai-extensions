@@ -156,13 +156,14 @@ export function createRadiusExtension(
   // unrelated work silence a handoff that should have been sent.
   const modelingActivity = createModelingActivity({
     now: () => deps.clock.now(),
-    observeStagedRun: (repo, branches, workspace) =>
+    observeStagedRun: (repo, branches, workspace, strict) =>
       observeWorkspaceModelingRun(
         repo,
         branches,
         workspace,
         deps.appModel.modelingRunLastActivityAtMs,
-        (path) => authoring.owner.currentRun(repo, branches, path)?.stagingDir
+        (path) => authoring.owner.currentRun(repo, branches, path)?.stagingDir,
+        strict
       )
   });
 
@@ -246,6 +247,13 @@ export function createRadiusExtension(
         path: context.workspacePath,
         waitStartedAtMs
       }),
+    modelingIdle: (repo, branches, context) =>
+      modelingActivity.idle(repo, branches, {
+        repo: context.workspaceRepo || "",
+        branch: context.workspaceBranch || "",
+        path: context.workspacePath
+      }),
+    retireAbandonedManaged: authoring.owner.retireAbandoned,
     announceModelingRun: (repo, branches) => {
       const releases = branches.map((branch) =>
         modelingActivity.announce({ repo, branch })

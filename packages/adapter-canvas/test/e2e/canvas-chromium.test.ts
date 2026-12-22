@@ -4577,8 +4577,8 @@ test.describe("Radius Canvas in Chromium", () => {
       "FROM scratch\n"
     );
     const requests: { userRequested?: boolean }[] = [];
-    canvas.setAppBicepHandoff(async ({ userRequested }) => {
-      requests.push({ userRequested });
+    canvas.setAppBicepHandoff(async ({ userRequested, freshnessOnly }) => {
+      if (!freshnessOnly) requests.push({ userRequested });
     });
     try {
       await gotoCanvas(page, canvas, "graph");
@@ -4595,9 +4595,78 @@ test.describe("Radius Canvas in Chromium", () => {
       expect(requests).toEqual([]);
       await expectNoWcagViolations(page);
 
-      await generate.click();
+      // Keyboard only: reach Generate model with Tab and activate it.
+      for (let tab = 0; tab < 24; tab++) {
+        await page.keyboard.press("Tab");
+        if (
+          await generate.evaluate(
+            (element) => element === document.activeElement
+          )
+        )
+          break;
+      }
+      await expect(generate).toBeFocused();
+      await page.keyboard.press("Enter");
       await expect.poll(() => requests).toEqual([{ userRequested: true }]);
       await expect(page.locator("#graph-status")).toContainText(
+        "Copilot is generating"
+      );
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
+  test("offers Generate model on the Planned view and starts modeling from the keyboard @safety", async ({
+    page,
+    canvas
+  }) => {
+    await fs.unlink(path.join(canvas.workspacePath, ".radius", "app.bicep"));
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    await page.route("**/api/list-environments?**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          environments: [
+            { name: "first", provider: "azure", status: "success" }
+          ]
+        })
+      });
+    });
+    canvas.entry.state.plannedEnvironment = "first";
+    const requests: { userRequested?: boolean }[] = [];
+    canvas.setAppBicepHandoff(async ({ userRequested, freshnessOnly }) => {
+      if (!freshnessOnly) requests.push({ userRequested });
+    });
+    try {
+      await gotoCanvas(page, canvas, "planned");
+      await expect(page.locator("#plan-status")).toHaveText(
+        `No application model exists for ${REPOSITORY} on branch ${WORKTREE_BRANCH}. Select Generate model to create one with Copilot.`
+      );
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(generate).toBeEnabled();
+      expect(requests).toEqual([]);
+      await expectNoWcagViolations(page);
+
+      for (let tab = 0; tab < 24; tab++) {
+        await page.keyboard.press("Tab");
+        if (
+          await generate.evaluate(
+            (element) => element === document.activeElement
+          )
+        )
+          break;
+      }
+      await expect(generate).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => requests).toEqual([{ userRequested: true }]);
+      await expect(page.locator("#plan-status")).toContainText(
         "Copilot is generating"
       );
     } finally {

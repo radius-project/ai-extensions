@@ -106,6 +106,8 @@ export function initializePlannedGraphPage(
   let nextRequestRefresh = page.resources.length > 0;
   let restartWait = true;
   let userRetry = false;
+  // The queued retry is Generate model rather than Refresh.
+  let userGenerate = false;
   // Return focus to the primary button once an explicit Refresh settles.
   let focusAfterRetry = false;
   // Re-issues the current selection. Assigned once the scheduler exists, since
@@ -147,6 +149,7 @@ export function initializePlannedGraphPage(
     modelWatch = watchForModelArrival(context, entry, {
       repo: page.repo,
       branch,
+      followWorkspaceBranch,
       onChange: () => {
         modelWatch = null;
         restartWait = true;
@@ -194,7 +197,9 @@ export function initializePlannedGraphPage(
     const restartExpiredWait = restartWait;
     restartWait = false;
     const retryModeling = userRetry;
+    const generateModel = userGenerate;
     userRetry = false;
+    userGenerate = false;
     const current = (): boolean => entry.active && isCurrent();
 
     if (plan.envsStale && !refresh) {
@@ -295,7 +300,9 @@ export function initializePlannedGraphPage(
           ...(selectedEnvironment ? { environment: selectedEnvironment } : {}),
           refresh,
           restartWait: restartExpiredWait,
-          ...(retryModeling ? { retryModeling: true } : {})
+          ...(generateModel ? { generateModel: true }
+          : retryModeling ? { retryModeling: true }
+          : {})
         }),
         signal: abort?.signal
       })
@@ -429,8 +436,13 @@ export function initializePlannedGraphPage(
 
   // Hold the deploy action closed while a plan is pending: the preview it would
   // deploy does not exist yet, and the request may still fail.
-  const queue = (immediate = false, explicitRetry = false): void => {
+  const queue = (
+    immediate = false,
+    explicitRetry = false,
+    generate = false
+  ): void => {
     userRetry = explicitRetry;
+    userGenerate = generate;
     stopAppBicepRetry();
     requestAbort?.abort();
     requestAbort = null;
@@ -463,7 +475,7 @@ export function initializePlannedGraphPage(
         if (button.disabled) return;
         restartWait = true;
         focusAfterRetry = true;
-        queue(true, true);
+        queue(true, true, plan.retryGeneratesModel);
         return;
       }
       if (button.dataset.mode === "create-env") {

@@ -1151,6 +1151,45 @@ describe("modelingRunLastActivityAtMs", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  // Retiring a registered run needs proof it is idle, so a strict read
+  // reports what it could not read.
+  it.runIf(process.platform !== "win32")(
+    "reports an unreadable workspace only to a strict read",
+    async () => {
+      const dir = await workspaceDir();
+      const radius = path.join(dir, ".radius");
+      try {
+        await fs.mkdir(path.join(radius, ".staging-run-7"), {
+          recursive: true
+        });
+        await fs.chmod(radius, 0o000);
+
+        expect(await modelingRunLastActivityAtMs(dir)).toBeNull();
+        await expect(
+          modelingRunLastActivityAtMs(dir, undefined, true)
+        ).rejects.toMatchObject({ code: "EACCES" });
+      } finally {
+        await fs.chmod(radius, 0o755);
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it("treats a missing .radius directory as no activity even for a strict read", async () => {
+    const dir = await workspaceDir();
+    try {
+      expect(
+        await modelingRunLastActivityAtMs(dir, undefined, true)
+      ).toBeNull();
+      await fs.writeFile(path.join(dir, ".radius"), "not a directory");
+      expect(
+        await modelingRunLastActivityAtMs(dir, undefined, true)
+      ).toBeNull();
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("hasRadiusApplicationModel", () => {

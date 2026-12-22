@@ -173,3 +173,74 @@ describe("modeling in flight for a view with no model", () => {
     }
   });
 });
+
+describe("Generate model while a canvas run is registered", () => {
+  it.each([
+    ["keeps a run that is still writing its stage", 10 * 60_000, 1],
+    [
+      "replaces a run whose stage went quiet",
+      GRAPH_APP_BICEP_MAX_WAIT_MS * 2,
+      2
+    ]
+  ])("%s", async (_case, elapsedMs, runs) => {
+    const workspace = await realpath(
+      await mkdtemp(join(tmpdir(), "radius-generate-again-"))
+    );
+    const repo = "acme/widgets";
+    const branch = "main";
+    const stages: string[] = [];
+    let now = Date.now();
+    const harness = await createRuntimeSdkHarness(
+      {
+        workspaceContext: { workspacePath: workspace, repo, branch },
+        workspaceTreeByRepoBranch: { [`${repo}@${branch}`]: ["Dockerfile"] }
+      },
+      (deps) => {
+        deps.clock.now = () => now;
+        deps.appModel.workspaceSourceRevision = async () => "saved-source";
+        deps.appModel.modelingRunLastActivityAtMs = modelingRunLastActivityAtMs;
+        deps.beginManagedModel = (worktree) => {
+          const stage = beginManagedRun(worktree);
+          stages.push(stage.stagingDir);
+          return stage;
+        };
+        deps.radiusAppBicepSkill = () =>
+          JSON.stringify({
+            nodeCommand: resolve("test", "node"),
+            skillBase: resolve("test", "skill"),
+            instruction: "Run the skill."
+          });
+      }
+    );
+    try {
+      const { deps, capturedHostCallbacks, session } = harness;
+      const { state } = await deps.getOrCreateServer("model-panel", "graph");
+      Object.assign(state, {
+        canvasInstanceId: "model-panel",
+        workspacePath: workspace,
+        workspaceRepo: repo,
+        workspaceBranch: branch
+      });
+      const handoff = capturedHostCallbacks.appBicepHandoff;
+      if (!handoff) throw new Error("Missing registered authoring");
+      const request = {
+        repo,
+        branches: [branch],
+        page: "graph",
+        state,
+        userRequested: true
+      };
+
+      await handoff(request);
+      await writeFile(join(stages[0], "app.bicep"), "// staged model\n");
+      now = Date.now() + elapsedMs;
+      await handoff(request);
+
+      expect(stages).toHaveLength(runs);
+      expect(session.send).toHaveBeenCalledTimes(runs);
+    } finally {
+      await harness.extension.shutdown("test");
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+});
