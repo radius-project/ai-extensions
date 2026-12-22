@@ -67,6 +67,7 @@ export interface EnvironmentDecisionPort {
 
 export interface EnvironmentPaneOptions {
   repo: string;
+  mutationNonce: string;
   decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
@@ -231,16 +232,23 @@ function normalizeNamespace(value: string | undefined): string {
 // duplicate this guard exists to catch. The cluster's own resource group is
 // part of the key, because it is what scopes an AKS cluster's name.
 // The delete confirmation names what leaves the cloud account and what stays.
+// Every deletion also deletes the environment's GHCR state package. An Azure
+// deletion deletes a federated credential only when its provenance proves it
+// belongs to this environment alone and is unchanged
+// (planCredentialReclamation in credential-provenance.ts). The AWS copy follows
+// removeAwsEnvironmentFromRole in aws-deploy-identity.ts.
 export function deleteEnvironmentMessage(
   name: string,
   environment:
     { provider?: string; config?: EnvironmentInfrastructure } | undefined
 ): string {
+  const applications =
+    "Applications already deployed to it must be deleted first.";
   if (environment?.provider === "aws") {
     const cluster = environment.config?.cluster || "its EKS cluster";
-    return `This deletes the GitHub environment "${name}" and removes the Radius environment from ${cluster}. It removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on ${cluster} when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them. Applications already deployed to it must be deleted first.`;
+    return `This permanently deletes the GitHub environment "${name}", the Radius environment on ${cluster}, and the environment's GHCR state package, which stores its Radius state.\n\nFrom the deploy IAM role, it removes this environment's trust subjects and permission policy, and the environment's app permissions boundary if Radius created it. It removes the repository's app-roles policy only when no other environment of the repository uses the role, and the role's access entry on ${cluster} only when nothing else uses it. It keeps the role, the account's GitHub identity provider, and any trust subject that other environments or repositories may also present. The progress panel lists what it removed and what it kept.\n\n${applications}`;
   }
-  return `This deletes the GitHub environment "${name}", removes the Radius environment from the cluster, and permanently deletes the environment's federated credential from its Azure app registration (which may be shared). Applications already deployed to it must be deleted first.`;
+  return `This permanently deletes the GitHub environment "${name}", the Radius environment on its cluster, and the environment's GHCR state package, which stores its Radius state.\n\nIt also deletes the environment's federated credentials from its Azure app registration, but only those that Radius can prove it created for this environment alone and that are unchanged since. Radius keeps any other credential and shows a warning in the progress panel. Radius never deletes the app registration, because other environments or services may use it.\n\n${applications}`;
 }
 
 export function findNamespaceConflict(
@@ -437,7 +445,10 @@ export function initializeEnvironmentPane(
     void context.net
       .fetch(ENVIRONMENT_DELETE_PATH, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Radius-Mutation-Nonce": options.mutationNonce
+        },
         body: JSON.stringify({
           repo: options.repo,
           environment: name

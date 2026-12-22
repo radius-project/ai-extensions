@@ -171,7 +171,7 @@ export const SERVER_ROUTE_DECLARATIONS: readonly RouteDeclaration[] = [
     "json",
     "identity-credentials"
   ),
-  legacyPost("/api/delete-environment", "exact", "json", "environments"),
+  declare("POST", "/api/delete-environment", "exact", "json", "environments"),
   declare("POST", "/api/bypass-verification", "exact", "json", "environments"),
   declare("POST", "/api/operations", "exact", "json", "operations-status"),
   declare(

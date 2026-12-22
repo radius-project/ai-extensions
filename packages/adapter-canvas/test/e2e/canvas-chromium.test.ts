@@ -3635,13 +3635,26 @@ test.describe("Radius Canvas in Chromium", () => {
     // modal driven with the deletion copy.
     const confirmTitle = page.locator("#env-confirm-title");
     await expect(confirmTitle).toHaveText("Delete environment?");
+    const confirmMessage = page.locator("#env-confirm-message");
+    await expect(confirmMessage).toContainText(
+      "and the environment's GHCR state package"
+    );
+    await expect(confirmMessage).toContainText(
+      "but only those that Radius can prove it created for this environment alone"
+    );
     const deleteAccepted = page.waitForResponse(
       (response) =>
         new URL(response.url()).pathname === "/api/delete-environment" &&
         response.request().method() === "POST"
     );
     await page.getByRole("button", { name: "Delete environment" }).click();
-    const { operationId } = (await (await deleteAccepted).json()) as {
+    const accepted = await deleteAccepted;
+    // The route refuses a delete without this panel's nonce, so the 202 is
+    // only reachable because the page sent it.
+    expect(accepted.request().headers()["x-radius-mutation-nonce"]).toBe(
+      canvas.entry.state.browserMutationNonce
+    );
+    const { operationId } = (await accepted.json()) as {
       operationId: string;
     };
     expect(operationId).toMatch(/^op_/);
@@ -7454,7 +7467,7 @@ test.describe("Radius Canvas in Chromium", () => {
       const confirmTitle = page.locator("#env-confirm-title");
       await expect(confirmTitle).toHaveText("Delete environment?");
       await expect(page.locator("#env-confirm-message")).toContainText(
-        "and the role's access entry on fixture-eks when nothing else can use it"
+        "and the role's access entry on fixture-eks only when nothing else uses it"
       );
       const deleteAccepted = page.waitForResponse(
         (response) =>

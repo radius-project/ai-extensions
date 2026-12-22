@@ -7,6 +7,7 @@ import {
 } from "@radius-project/adapter-shared";
 import { createCanvasServer } from "../../../src/server/create-canvas-server.js";
 import { createRequestHandler } from "../../../src/server/create-request-handler.js";
+import { validateBrowserMutationRequest } from "../../../src/server/browser-mutation.js";
 import { createEnvironmentsRoutes } from "../../../src/server/routes/environments.js";
 import { createEnvironmentListingCache } from "../../../src/server/services/environment-listing-cache.js";
 import {
@@ -57,6 +58,18 @@ import type { EnvironmentListingCache } from "../../../src/server/services/envir
 
 const REPO = "octo/app";
 const TTL_MS = 15000;
+const BROWSER_NONCE = "environment-page-nonce";
+
+// The headers the environment page sends with a mutation: the same-origin proof
+// and the page's nonce, which the delete route requires.
+function browserHeaders(baseUrl: string): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    Origin: new URL(baseUrl).origin,
+    "Sec-Fetch-Site": "same-origin",
+    "X-Radius-Mutation-Nonce": BROWSER_NONCE
+  };
+}
 
 interface CliScript {
   [apiPath: string]: { error?: Error; stdout?: string; stderr?: string };
@@ -205,6 +218,12 @@ async function start(
         instances,
         routes,
         markActivity,
+        validateBrowserMutation: (context) =>
+          validateBrowserMutationRequest({
+            request: context.request,
+            baseUrl: instances.get(instanceId)?.baseUrl ?? "",
+            nonce: BROWSER_NONCE
+          }),
         handleUnmatchedRequest: (_request, response) => {
           response.writeHead(404);
           response.end("unmatched");
@@ -263,7 +282,7 @@ async function start(
     async deleteEnvironment(environment) {
       const response = await fetch(`${entry.baseUrl}/api/delete-environment`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: browserHeaders(entry.baseUrl),
         body: JSON.stringify({ repo: REPO, environment })
       });
       return { status: response.status, body: await response.json() };
@@ -1192,7 +1211,7 @@ describe("the async delete route through its background runner", () => {
     });
     const response = await fetch(`${harness.baseUrl}/api/delete-environment`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: browserHeaders(harness.baseUrl),
       body: JSON.stringify({
         repo: REPO,
         environment: "dev",
@@ -1365,7 +1384,7 @@ describe("the async delete route through its background runner", () => {
 
     const response = await fetch(`${harness.baseUrl}/api/delete-environment`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: browserHeaders(harness.baseUrl),
       body: JSON.stringify({ repo: REPO, environment: "dev" })
     });
     const accepted = (await response.json()) as { operationId: string };
@@ -1425,7 +1444,7 @@ describe("the async delete route through its background runner", () => {
       `${harness.baseUrl}/api/delete-environment`,
       {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: browserHeaders(harness.baseUrl),
         body: JSON.stringify({ repo: REPO, environment: "dev" })
       }
     );
@@ -1588,7 +1607,7 @@ describe("the async delete route through its background runner", () => {
 
     const response = await fetch(`${harness.baseUrl}/api/delete-environment`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: browserHeaders(harness.baseUrl),
       body: JSON.stringify({ repo: REPO, environment: "dev" })
     });
     expect(response.status).toBe(202);
@@ -1827,7 +1846,7 @@ describe("the async delete route through its background runner", () => {
 
     const response = await fetch(`${harness.baseUrl}/api/delete-environment`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: browserHeaders(harness.baseUrl),
       body: JSON.stringify({ repo: REPO, environment: "dev" })
     });
     expect(response.status).toBe(202);
