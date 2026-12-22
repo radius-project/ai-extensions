@@ -14,6 +14,17 @@ readonly ROUTES_VERIFY_EXIT_INCOMPLETE=4
 
 ROUTES_VERIFY_APP_DEPLOYED=false
 ROUTES_VERIFY_SKIP_REASON=""
+ROUTES_VERIFY_GROUP_SWITCHED=false
+
+# Records a caller-supplied command before it runs. A `group switch` leaves
+# the app's resource group unknown, whenever the app deploys.
+routes_verify_note_command() {
+    local -a words
+    read -ra words <<<"$1"
+    if [[ "${words[0]:-}" == "group" && "${words[1]:-}" == "switch" ]]; then
+        ROUTES_VERIFY_GROUP_SWITCHED=true
+    fi
+}
 
 # Records a successful deploy of the app file from its rad argv (the verb and
 # the file are optional). The latest such deploy decides: one that names
@@ -73,6 +84,9 @@ run_routes_verification() {
     local code=0
 
     [[ "${ROUTES_VERIFY_APP_DEPLOYED}" == "true" ]] || return 0
+    if [[ "${ROUTES_VERIFY_GROUP_SWITCHED}" == "true" ]]; then
+        ROUTES_VERIFY_SKIP_REASON="the commands switch the resource group"
+    fi
     if [[ -n "${ROUTES_VERIFY_SKIP_REASON}" ]]; then
         echo "::warning::Route verification skipped: ${ROUTES_VERIFY_SKIP_REASON}."
         return 0

@@ -1739,7 +1739,7 @@ verify_routes() {
             ((left > 0)) || break
             reads=$((reads + 1))
             route_file="${TEMP_DIR}/route-${reads}.json"
-            if kube get \
+            if bounded "${left}" kubectl "${KUBE_ARGS[@]}" get \
                 "$(jq -r '.kind | ascii_downcase' <<<"${target}")s.${GATEWAY_API_GROUP}" \
                 "$(jq -r '.name' <<<"${target}")" \
                 -n "$(jq -r '.namespace' <<<"${target}")" \
@@ -1763,11 +1763,8 @@ verify_routes() {
         ((unresolved == 0)) && break
         left=$((deadline - SECONDS))
         if ((attempt < RETRY_ATTEMPTS && left > 0)); then
-            if [[ "${RETRY_DELAY}" =~ ^[0-9]+$ ]] && ((RETRY_DELAY > left)); then
-                sleep "${left}"
-            else
-                sleep "${RETRY_DELAY}"
-            fi
+            sleep "$(awk -v delay="${RETRY_DELAY}" -v left="${left}" \
+                'BEGIN { print (delay + 0 < left) ? delay : left }')"
         fi
     done
 
@@ -1783,7 +1780,8 @@ verify_routes() {
             if [[ -z "${all_routes}" ]]; then
                 all_routes="${TEMP_DIR}/all-routes.json"
                 left=$((deadline - SECONDS))
-                kube get "httproutes.${GATEWAY_API_GROUP}" -A \
+                bounded "${left}" kubectl "${KUBE_ARGS[@]}" get \
+                    "httproutes.${GATEWAY_API_GROUP}" -A \
                     --request-timeout="$((left < 10 ? left : 10))s" \
                     -o json >"${all_routes}" ||
                     printf '{"items":[]}\n' >"${all_routes}"

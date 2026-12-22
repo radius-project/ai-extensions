@@ -407,7 +407,7 @@ set_route_reads default-shop routes-admin \
 run_verify
 assert_exit 0 "deadline"
 assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-admin, HTTPRoute default-shop/routes-front"
-[[ "$(cat "${STATE}/default-shop__httproutes__routes-admin.reads" 2>/dev/null || echo 0)$(cat "${STATE}/default-shop__httproutes__routes-front.reads" 2>/dev/null || echo 0)" == "10" ]] ||
+[[ "$(grep -c 'get httproutes.* routes-admin ' "${CALLS}")$(grep -c 'get httproutes.* routes-front ' "${CALLS}")" == "10" ]] ||
     fail "deadline: expected one route read before the deadline
 $(cat "${CALLS}")"
 grep -qF -- "routes-admin -n default-shop --request-timeout=1s" "${CALLS}" ||

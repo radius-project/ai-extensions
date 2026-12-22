@@ -37,6 +37,7 @@ source "${SCRIPT_DIR}/routes-verification.sh"
 reset() {
     ROUTES_VERIFY_APP_DEPLOYED=false
     ROUTES_VERIFY_SKIP_REASON=""
+    ROUTES_VERIFY_GROUP_SWITCHED=false
     ROUTES_REJECTED_JSON='[]'
     ENVIRONMENT="prod"
     APP_FILE=".radius/app.bicep"
@@ -148,5 +149,23 @@ routes_verify_note_app_deploy deploy app.bicep -g other
 routes_verify_note_app_deploy deploy app.bicep -e prod
 verify
 [[ -f "${FAKE_ENV}" ]] || fail "a later eligible deploy should be verified"
+
+# A group switch anywhere in the commands leaves the target unknown.
+for order in before after; do
+    reset
+    [[ "${order}" == before ]] && routes_verify_note_command "group switch other"
+    routes_verify_note_command "deploy app.bicep -e prod"
+    routes_verify_note_app_deploy deploy app.bicep -e prod
+    [[ "${order}" == after ]] && routes_verify_note_command "group switch other"
+    verify
+    [[ ! -f "${FAKE_ENV}" ]] || fail "group switch ${order}: verification should be skipped"
+    grep -qF 'skipped: the commands switch the resource group' "${OUTPUT}" ||
+        fail "group switch ${order}: expected a skip warning"
+done
+reset
+routes_verify_note_command "group show default"
+routes_verify_note_app_deploy
+verify
+[[ -f "${FAKE_ENV}" ]] || fail "other group commands must not skip verification"
 
 echo "route verification tests passed"

@@ -465,6 +465,7 @@ runs:
 
           idx=0
           for cmd in "${CLEAN[@]}"; do
+            routes_verify_note_command "$cmd"
             verb="${cmd%% *}"
             if [ "$verb" = "deploy" ]; then
               # For deploy commands, build an argv array so secret values with
