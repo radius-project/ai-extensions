@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { commandActionBeforeParameterSecrets } from "../../../adapter-shared/test/fixtures/workflows-before-parameter-secrets.js";
+import { requireStepBash } from "../support/bash.js";
 
 const EXTENSION = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -80,6 +81,7 @@ function runBash(
   env: Record<string, string>,
   cwd: string
 ): { status: number | null; stdout: string; stderr: string } {
+  requireStepBash();
   const file = path.join(cwd, "step.sh");
   writeFileSync(file, script);
   const result = spawnSync(

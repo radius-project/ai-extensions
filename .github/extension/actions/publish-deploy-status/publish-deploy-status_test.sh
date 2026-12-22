@@ -208,7 +208,7 @@ redirect_result_file() {
 write_rad_stub() {
     mkdir -p "${STUB_BIN}"
     cat >"${STUB_BIN}/rad" <<'EOF'
-#!/bin/bash
+#!/usr/bin/env bash
 set -uo pipefail
 
 case "${1:-} ${2:-}" in

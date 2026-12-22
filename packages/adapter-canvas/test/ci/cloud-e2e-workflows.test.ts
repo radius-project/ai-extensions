@@ -62,6 +62,7 @@ import {
   shellPrelude,
   startRadiusBackgroundDelete
 } from "../support/azure-cleanup-cluster.js";
+import { requireStepBash } from "../support/bash.js";
 import { FakeKubectl, startFakeKubectl } from "../support/fake-kubectl.js";
 
 const REPOSITORY_ROOT = path.resolve(
@@ -1700,6 +1701,7 @@ describe("cloud-e2e-cleanup.yml", () => {
   ])(
     "runs the final reset gate: $case",
     async ({ environments, packages, status }) => {
+      requireStepBash();
       const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
       const gate = resetSteps(workflow).find(
         (step) => step.id === "pre-reset-verification"
@@ -1981,6 +1983,7 @@ describe("cloud-e2e-cleanup.yml", () => {
   // Every environment the suite creates starts with `radtest-`, so a state
   // package for any other environment name is not the suite's to delete.
   it("runs the orphaned state sweep on Azure packages only", async () => {
+    requireStepBash();
     const workflow = await parseWorkflow(CLEANUP_WORKFLOW);
     const sweep = steps(workflow.jobs?.["purge-azure"]).find(
       (step) => step.id === "ghcr-state-cleanup"
