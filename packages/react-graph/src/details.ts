@@ -10,7 +10,11 @@
 // Rows carry raw text, never markup. Escaping belongs to the renderer, so a
 // resource name from a provider cannot become markup no matter how it is used.
 
-import { awsConsoleUrl, consoleNameForUrl } from "@radius-project/core/domain";
+import {
+  awsConsoleUrl,
+  consoleNameForUrl,
+  gcpConsoleUrl
+} from "@radius-project/core/domain";
 import { safeExternalUrl } from "./external-url.js";
 import { buildSourceUrl, githubSourceReferenceUrl } from "./model.js";
 import { isLocalSourceNode } from "./build.js";
@@ -102,22 +106,31 @@ export function azurePortalUrl(armId: string): string {
 }
 
 /**
+ * The console list page for a recognized AWS or GCP resource type, which the
+ * resource's UCP ID names the region or project of. Anything else has no link.
+ */
+export function planeConsoleUrl(id: string): string {
+  return awsConsoleUrl(id) || gcpConsoleUrl(id);
+}
+
+/**
  * The console link for a deployed cloud resource: the Azure portal for an ARM
- * ID, or the service's AWS console list page for a recognized AWS type. Any
- * other ID, including an unrecognized AWS type, has no link.
+ * ID, or the service's AWS or Google Cloud console list page for a recognized
+ * type. Any other ID, including an unrecognized AWS or GCP type, has no link.
  */
 export function cloudConsoleUrl(id: string): string {
   return id.startsWith("/subscriptions/") ?
       azurePortalUrl(id)
-    : awsConsoleUrl(id);
+    : planeConsoleUrl(id);
 }
 
 // The producer's portal link keeps its generic "View in portal" label, as it
-// always has for Azure. Only an AWS console link is named, since AWS links are
-// new and "portal" is the Azure term.
+// always has for Azure. Only AWS and Google Cloud console links are named,
+// since they are new and "portal" is the Azure term.
 function producerLinkLabel(url: string): string {
-  return consoleNameForUrl(url) === "AWS console" ?
-      "View in AWS console"
+  const name = consoleNameForUrl(url);
+  return name === "AWS console" || name === "Google Cloud console" ?
+      `View in ${name}`
     : "View in portal";
 }
 
@@ -162,7 +175,7 @@ function cloudRows(data: GraphNodeData): DetailRow[] {
     const label =
       name || (type ? type.split("/").pop() || "" : "") || "resource";
     // An Azure resource keeps its "in Azure portal" label whichever link the
-    // producer supplied; an AWS one is named from where its link goes.
+    // producer supplied; an AWS or GCP one is named from where its link goes.
     const consoleName =
       id.startsWith("/subscriptions/") ? "Azure portal" : (
         consoleNameForUrl(href) || "portal"
@@ -260,9 +273,11 @@ export function buildDetailRows(
   const cloudIdUrl = cloudId ? cloudConsoleUrl(cloudId) : "";
   if (cloudIdUrl) {
     // cloudConsoleUrl links an ARM ID to the Azure portal and anything else it
-    // recognizes to the AWS console.
+    // recognizes to the AWS or Google Cloud console.
     const consoleName =
-      cloudId.startsWith("/subscriptions/") ? "Azure portal" : "AWS console";
+      cloudId.startsWith("/subscriptions/") ? "Azure portal" : (
+        consoleNameForUrl(cloudIdUrl)
+      );
     rows.push(externalRow("link", `View in ${consoleName}`, cloudIdUrl, false));
   }
   rows.push(...cloudRows(data));

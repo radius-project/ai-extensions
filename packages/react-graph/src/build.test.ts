@@ -983,6 +983,27 @@ describe("planned and deploying graphs", () => {
     );
   });
 
+  it("links an object storage card to its Cloud Storage bucket", () => {
+    const scope =
+      "/planes/gcp/gcp/projects/contoso-dev/locations/us-central1/providers";
+    const built = buildGraph(settings({ deployMode: true }), [
+      {
+        id: "uploads",
+        name: "uploads",
+        outputResources: [
+          {
+            id: `${scope}/GCP.Storage/Bucket/uploads`,
+            name: "uploads",
+            type: "GCP.Storage/Bucket"
+          }
+        ]
+      }
+    ]);
+    expect(built.dataById.uploads.portalUrl).toBe(
+      "https://console.cloud.google.com/storage/browser?project=contoso-dev"
+    );
+  });
+
   it("falls back to a linkable AWS output when the primary has no console page", () => {
     const scope =
       "/planes/aws/aws/accounts/123456789012/regions/us-west-2/providers";

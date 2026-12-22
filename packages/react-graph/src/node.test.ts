@@ -66,6 +66,10 @@ describe("portal link label", () => {
       "Open db in AWS console"
     ],
     [
+      "https://console.cloud.google.com/storage/browser?project=contoso-dev",
+      "Open db in Google Cloud console"
+    ],
+    [
       "https://portal.azure.com/#@/resource/x/overview",
       "Open db in Azure Portal"
     ],

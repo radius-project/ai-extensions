@@ -533,6 +533,47 @@ describe("detail rows", () => {
     ]);
   });
 
+  it("names Google Cloud console links and skips unrecognized GCP resources", () => {
+    const scope =
+      "/planes/gcp/gcp/projects/contoso-dev/locations/us-central1/providers";
+    const bucketUrl =
+      "https://console.cloud.google.com/storage/browser?project=contoso-dev";
+    const rows = buildDetailRows(
+      settings(),
+      node({
+        portalUrl: bucketUrl,
+        cloudId: `${scope}/GCP.PubSub/Topic/jobs`,
+        cloudResources: JSON.stringify([
+          { name: "uploads", id: `${scope}/GCP.Storage/Bucket/uploads` },
+          { name: "db", id: `${scope}/GCP.SQL/Instance/db` }
+        ])
+      })
+    );
+    expect(rows.slice(2)).toEqual([
+      {
+        kind: "external",
+        icon: "link",
+        label: "View in Google Cloud console",
+        href: bucketUrl,
+        showUrl: false
+      },
+      {
+        kind: "external",
+        icon: "link",
+        label: "View in Google Cloud console",
+        href: "https://console.cloud.google.com/cloudpubsub/topic/list?project=contoso-dev",
+        showUrl: false
+      },
+      {
+        kind: "external",
+        icon: "link",
+        label: "uploads in Google Cloud console",
+        href: bucketUrl,
+        showUrl: false
+      }
+    ]);
+  });
+
   it("keeps the generic label on an Azure portal URL and gives an unrecognized cloud id no row", () => {
     const portalUrl = "https://portal.azure.com/#@tenant/resource/exact";
     expect(

@@ -45,11 +45,13 @@ export function fitTypeLabel(element: MeasuredElement): number {
 
 /**
  * The accessible name of a deployed card's console link, named from where the
- * link goes. Anything other than the AWS console keeps the Azure Portal copy.
+ * link goes. Anything other than the AWS or Google Cloud console keeps the
+ * Azure Portal copy.
  */
 export function portalLinkLabel(name: string, url: string): string {
-  return consoleNameForUrl(url) === "AWS console" ?
-      `Open ${name} in AWS console`
+  const console = consoleNameForUrl(url);
+  return console === "AWS console" || console === "Google Cloud console" ?
+      `Open ${name} in ${console}`
     : `Open ${name} in Azure Portal`;
 }
 
