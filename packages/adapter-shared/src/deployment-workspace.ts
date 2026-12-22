@@ -62,6 +62,9 @@ class RefusedSymlinkError extends Error {}
  * Throws when one leaves the workspace or does not resolve, which
  * `safeWorkspacePath` cannot see because it compares only the text of the path.
  * A path where nothing exists is returned, so the read reports it as missing.
+ * Only symlinks are resolved, because native `realpath` fails for every path on
+ * some Windows volumes, such as ImDisk RAM disks
+ * (https://github.com/nodejs/node/issues/6861).
  */
 export async function confineWorkspacePath(
   workspacePath: string,

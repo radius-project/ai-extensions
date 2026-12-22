@@ -88,6 +88,7 @@ describe("deployment workspace file and Git bindings", () => {
       );
       expect(await readWorkspaceFile(root, ".radius\\app.bicep")).toBe("model");
       expect(await readWorkspaceFile(root, "missing")).toBeNull();
+      expect(await readWorkspaceFile(root, ".radius")).toBeNull();
       expect(await readWorkspaceFile(root, "../outside/model")).toBeNull();
       expect(await readWorkspaceFile(null, "model")).toBeNull();
       await fs.writeFile(path.join(root, "empty"), "");
@@ -143,6 +144,24 @@ describe("deployment workspace file and Git bindings", () => {
         );
     } finally {
       await fs.rm(parent, { recursive: true, force: true });
+    }
+  });
+
+  it("reads a regular file on a volume where realpath fails", async () => {
+    const root = await fs.mkdtemp(
+      path.join(os.tmpdir(), "radius-deploy-volume-")
+    );
+    const realpath = vi
+      .spyOn(fs, "realpath")
+      .mockRejectedValue(
+        Object.assign(new Error("EISDIR: realpath"), { code: "EISDIR" })
+      );
+    try {
+      await fs.writeFile(path.join(root, "app.bicep"), "model");
+      expect(await readWorkspaceFile(root, "app.bicep")).toBe("model");
+    } finally {
+      realpath.mockRestore();
+      await fs.rm(root, { recursive: true, force: true });
     }
   });
 
