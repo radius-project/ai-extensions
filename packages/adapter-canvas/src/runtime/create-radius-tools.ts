@@ -53,10 +53,10 @@ function deployPullResult(pull: AnonymousPull): string {
     case "denied": {
       const [owner, ...path] = pull.name.split("/");
       const settings = `https://github.com/users/${owner}/packages/container/${encodeURIComponent(path.join("/"))}/settings`;
-      return `The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, make the package ghcr.io/${pull.name} public: open ${settings}, and under Danger Zone choose Change visibility, then Public. Anyone can then pull the Recipe, and GitHub cannot make a public package private again. Tell the user this step.`;
+      return `The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, the package ghcr.io/${pull.name} must be public. That is the user's decision, so do not change it yourself. Tell the user that anyone can then pull the Recipe, that GitHub cannot make a public package private again, and how to do it: open ${settings}, and under Danger Zone choose Change visibility, then Public.`;
     }
     case "unknown":
-      return `The deploy pulls Recipes without credentials, so the package must be public. Could not check whether it is: ${errorMessage(pull.error)}`;
+      return `The deploy pulls Recipes without credentials, so the package must be public. Tell the user to check the package's visibility on GitHub before the app deploys, because this tool could not check it: ${errorMessage(pull.error)}`;
   }
 }
 

@@ -1329,11 +1329,11 @@ describe("RU-10: radius_publish_recipe", () => {
   it.each<[AnonymousPull, string]>([
     [
       { status: "denied", name: "acme/widgets/recipe" },
-      "The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, make the package ghcr.io/acme/widgets/recipe public: open https://github.com/users/acme/packages/container/widgets%2Frecipe/settings, and under Danger Zone choose Change visibility, then Public. Anyone can then pull the Recipe, and GitHub cannot make a public package private again. Tell the user this step."
+      "The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, the package ghcr.io/acme/widgets/recipe must be public. That is the user's decision, so do not change it yourself. Tell the user that anyone can then pull the Recipe, that GitHub cannot make a public package private again, and how to do it: open https://github.com/users/acme/packages/container/widgets%2Frecipe/settings, and under Danger Zone choose Change visibility, then Public."
     ],
     [
       { status: "unknown", error: new TypeError("fetch failed") },
-      "The deploy pulls Recipes without credentials, so the package must be public. Could not check whether it is: fetch failed"
+      "The deploy pulls Recipes without credentials, so the package must be public. Tell the user to check the package's visibility on GitHub before the app deploys, because this tool could not check it: fetch failed"
     ]
   ])(
     "adds to a published Recipe what the deploy can pull: %o",
