@@ -4,7 +4,6 @@ import type {
   BrowserContext,
   ClipboardPort,
   ClockPort,
-  DialogPort,
   DownloadPort,
   DomClassList,
   DomDocument,
@@ -676,16 +675,6 @@ export class FakeDownloads implements DownloadPort {
   }
 }
 
-export class FakeDialogs implements DialogPort {
-  readonly confirmations: string[] = [];
-  nextConfirmation = false;
-
-  confirm(message: string): boolean {
-    this.confirmations.push(message);
-    return this.nextConfirmation;
-  }
-}
-
 export class FakeLogger implements LoggerPort {
   readonly errors: Array<{ message: string; detail: unknown }> = [];
 
@@ -705,7 +694,6 @@ export function createFakeBrowser() {
   const external = new FakeExternal();
   const clipboard = new FakeClipboard();
   const download = new FakeDownloads();
-  const dialogs = new FakeDialogs();
   const logger = new FakeLogger();
   class FakeBrowserEvent {
     constructor(readonly type: string) {}
@@ -722,7 +710,6 @@ export function createFakeBrowser() {
     external,
     clipboard,
     download,
-    dialogs,
     logger,
     bindings: createBindingRegistry()
   };
@@ -738,7 +725,6 @@ export function createFakeBrowser() {
     external,
     clipboard,
     download,
-    dialogs,
     logger,
     bindings: context.bindings
   };
@@ -789,7 +775,6 @@ export function createFakeBrowserScope() {
     navigator: {
       clipboard: { writeText: (text: string) => browser.clipboard.write(text) }
     },
-    confirm: (message: string) => browser.dialogs.confirm(message),
     console: {
       error: (message: string, detail: unknown) =>
         browser.logger.error(message, detail)

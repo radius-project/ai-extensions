@@ -85,7 +85,7 @@ describe("credentialFormMarkup", () => {
 
   it("holds a hidden alert for save errors directly above the save action", () => {
     expect(credentialFormMarkup(false)).toMatch(
-      /<div id="cred-save-error" class="status error" role="alert" hidden[^>]*><\/div>\s*<div[^>]*>\s*<button id="save-cred-btn"/
+      /<div id="cred-save-error"[^>]*role="alert" hidden[^>]*><\/div>\s*<div[^>]*>\s*<button id="save-cred-btn"/
     );
   });
 

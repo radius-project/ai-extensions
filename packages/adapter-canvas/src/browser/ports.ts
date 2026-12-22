@@ -210,10 +210,6 @@ export interface DownloadPort {
   save(text: string, mimeType: string, filename: string): boolean;
 }
 
-export interface DialogPort {
-  confirm(message: string): boolean;
-}
-
 export interface LoggerPort {
   error(message: string, detail: unknown): void;
 }
@@ -235,7 +231,6 @@ export interface BrowserContext {
   readonly external: ExternalOpenPort;
   readonly clipboard: ClipboardPort;
   readonly download: DownloadPort;
-  readonly dialogs: DialogPort;
   readonly logger: LoggerPort;
   readonly bindings: BindingRegistry;
 }

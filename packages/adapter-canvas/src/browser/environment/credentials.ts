@@ -487,10 +487,9 @@ export function initializeCredentialsPane(
   let formContext: "standalone" | "wizard" = "standalone";
   let active = true;
   let saving = false;
-  // Rows share one error area. A delete may not replace the error of a newer
-  // delete, so a late failure cannot hide why the newer one was refused.
-  let deleteRequests = 0;
-  let reportedDelete = 0;
+  // Rows share one error area. It lists every failure since the last delete
+  // started, so overlapping deletes cannot hide each other's errors.
+  let deleteErrors: string[] = [];
 
   const updateSaveState = (): void => {
     saveCredBtn.disabled =
@@ -544,8 +543,7 @@ export function initializeCredentialsPane(
     );
   };
 
-  // Shown in the page rather than with `alert`, which the Copilot app's canvas
-  // host drops without showing the user anything.
+  // In the page, because the Copilot app shows no `alert` from a canvas.
   const showInlineError = (element: DomElement, message: string): void => {
     element.textContent = message;
     element.hidden = false;
@@ -768,11 +766,14 @@ export function initializeCredentialsPane(
   };
 
   const deleteCredentialProfile = (name: string, button: DomElement): void => {
-    const request = ++deleteRequests;
-    const reportError = (message: string): void => {
-      if (request < reportedDelete) return;
-      reportedDelete = request;
-      showInlineError(credDeleteError, message);
+    deleteErrors = [];
+    clearInlineError(credDeleteError);
+    const reportFailure = (reason: string): void => {
+      deleteErrors.push(
+        reason ||
+          `Could not delete the credential profile "${name}". Please try again.`
+      );
+      showInlineError(credDeleteError, deleteErrors.join(" "));
     };
     setButtonState(button, true, "Deleting…");
     void context.net
@@ -791,9 +792,7 @@ export function initializeCredentialsPane(
           const error = readString(result.body, "error");
           if (!result.ok || error !== "") {
             setButtonState(button, false, "Delete Profile");
-            reportError(
-              error || `Could not delete the credential profile "${name}".`
-            );
+            reportFailure(error);
             return;
           }
           loadCredentialTable();
@@ -801,16 +800,12 @@ export function initializeCredentialsPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Profile");
-          reportError(
-            `Could not delete the credential profile "${name}". Please try again.`
-          );
+          reportFailure("");
         }
       );
   };
 
   const confirmCredentialDelete = (name: string, button: DomElement): void => {
-    credSuccessBanner.style.display = "none";
-    clearInlineError(credDeleteError);
     setButtonState(button, true, "Checking usage…");
     // Rows are only wired after a repository-scoped fetch succeeds, so a row
     // action always has a repository to look usage up against.
@@ -891,7 +886,6 @@ export function initializeCredentialsPane(
   for (const input of [awsAccountId, awsRegion]) {
     scope.on(input, "input", () => resetVerification());
   }
-  scope.on(credNameInput, "input", () => clearInlineError(credSaveError));
 
   scope.on(newCredBtn, "click", () => showCredentialsForm("standalone"));
   scope.on(cancelCredBtn, "click", () => {

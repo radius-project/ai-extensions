@@ -6,7 +6,6 @@ import type {
   BrowserContext,
   ClipboardPort,
   ClockPort,
-  DialogPort,
   DownloadPort,
   DomDocument,
   DomElement,
@@ -530,27 +529,6 @@ function createDownloadPort(
   };
 }
 
-// Native dialogs are resolved per call rather than when the context is built,
-// so a page that never asks for one still starts on a host that lacks it.
-//
-// A host can suppress native dialogs. The Copilot app's canvas webview shows no
-// JavaScript dialogs, and an iframe sandbox without `allow-modals` blocks them.
-// `confirm` then fails closed, because a destructive action must never proceed
-// on consent that was never obtained. There is no `alert` port: pages show
-// messages inline, where a host cannot drop them.
-function createDialogPort(scope: unknown, logger: LoggerPort): DialogPort {
-  return {
-    confirm(message) {
-      const confirm = readMember(scope, "confirm");
-      if (!isCallable(confirm)) {
-        logger.error("Radius could not confirm an action.", message);
-        return false;
-      }
-      return confirm.call(scope, message) === true;
-    }
-  };
-}
-
 function createLoggerPort(scope: unknown): LoggerPort {
   const runtimeConsole = readMember(scope, "console");
   const report = readMember(runtimeConsole, "error");
@@ -589,7 +567,6 @@ export function resolveBrowserContext(
     external: createExternalOpenPort(scope),
     clipboard: createClipboardPort(scope),
     download: createDownloadPort(scope, document, clock),
-    dialogs: createDialogPort(scope, logger),
     logger,
     bindings
   };

@@ -24,15 +24,10 @@ describe("credentialsPaneMarkup", () => {
     expect(html).toContain('id="cred-success-banner"');
   });
 
-  it("holds a hidden alert for profile errors on the listing, above the table", () => {
-    const html = credentialsPaneMarkup("credentials", false);
-    const landing = html.indexOf('<div id="cred-landing">');
-    const alert = html.indexOf(
-      '<div id="cred-delete-error" class="status error" role="alert" hidden'
+  it("holds a hidden alert for delete errors above the profile table", () => {
+    expect(credentialsPaneMarkup("credentials", false)).toMatch(
+      /<div id="cred-delete-error"[^>]*role="alert" hidden[^>]*><\/div>[^]*<tbody id="cred-table-body"/
     );
-    expect(landing).toBeGreaterThan(-1);
-    expect(alert).toBeGreaterThan(landing);
-    expect(alert).toBeLessThan(html.indexOf('id="cred-table-body"'));
   });
 
   it("hosts the shared credential form for editing an existing profile", () => {

@@ -50,7 +50,6 @@ function createScope(
     navigator: {
       clipboard: { writeText: () => Promise.resolve() }
     },
-    confirm: () => false,
     console: { error: () => undefined },
     open: () => null,
     ...overrides
@@ -206,41 +205,6 @@ describe("resolveBrowserContext", () => {
       window: undefined
     });
     expect(resolveBrowserContext(scope).page).toBe(scope);
-  });
-
-  it("fails closed on confirmation through the browser dialog", () => {
-    const confirmations: string[] = [];
-    const context = resolveBrowserContext(
-      createScope({
-        confirm: (message: string) => {
-          confirmations.push(message);
-          return "yes";
-        }
-      })
-    );
-
-    expect(context.dialogs.confirm("Delete?")).toBe(false);
-    expect(confirmations).toEqual(["Delete?"]);
-
-    const approved = resolveBrowserContext(
-      createScope({ confirm: () => true })
-    );
-    expect(approved.dialogs.confirm("Delete?")).toBe(true);
-  });
-
-  it("starts pages that never open a dialog on a host without modals", () => {
-    const logged: unknown[][] = [];
-    const context = resolveBrowserContext(
-      createScope({
-        confirm: undefined,
-        console: { error: (...args: unknown[]) => logged.push(args) }
-      })
-    );
-
-    expect(context.dialogs.confirm("Delete?")).toBe(false);
-    expect(logged).toEqual([
-      ["Radius could not confirm an action.", "Delete?"]
-    ]);
   });
 
   it("validates fetch responses and creates an optional abort handle", async () => {

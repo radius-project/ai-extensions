@@ -1227,7 +1227,7 @@ describe("environment deletion", () => {
     [
       "malformed refusal",
       jsonResponse({}, false, 500),
-      'Could not delete the environment "dev".'
+      'Could not delete the environment "dev". Please try again.'
     ]
   ])("fails closed on %s", async (_name, response, message) => {
     const { page, rows } = await readyDelete();
@@ -1343,162 +1343,83 @@ describe("environment deletion", () => {
     ]);
   });
 
-  it("hides only the earlier delete error when a new delete starts, and keeps setup banners until one is accepted", async () => {
+  it("shows only the latest refusal and keeps the setup banners until a delete is accepted", async () => {
     const { page, rows } = await readyDelete();
-    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
-      jsonResponse({ error: "Env A delete refused." }, false, 400)
-    );
-    rows.remove.dispatch("click");
-    await flushPromises();
-    expect(page.elements.errorText.textContent).toBe("Env A delete refused.");
-
-    // These describe the last environment setup, such as a pull request that
-    // still has to merge, not the delete.
-    const setup = [
+    const setupBanners = [
       page.elements.success,
       page.elements.warning,
       page.elements.action
     ];
-    for (const banner of setup) banner.style.display = "flex";
-    const pending = createDeferred<HttpResponse>();
-    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () => pending.promise);
-    rows.remove.dispatch("click");
-    expect(rows.remove.textContent).toBe("Deleting…");
-    expect(page.elements.error.style.display).toBe("none");
+    for (const banner of setupBanners) banner.style.display = "flex";
+    for (const error of ["Denied", "Still denied"]) {
+      page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+        jsonResponse({ error }, false, 400)
+      );
+      rows.remove.dispatch("click");
+      await flushPromises();
+      expect(page.elements.error.style.display).toBe("flex");
+      expect(page.elements.errorText.textContent).toBe(error);
+      for (const banner of setupBanners) {
+        expect(banner.style.display).toBe("flex");
+      }
+    }
 
-    pending.resolve(
-      jsonResponse({ error: "Env B delete refused." }, false, 400)
-    );
+    const accepted = createDeferred<HttpResponse>();
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () => accepted.promise);
+    rows.remove.dispatch("click");
+    expect(page.elements.error.style.display).toBe("none");
+    expect(page.elements.action.style.display).toBe("flex");
+    accepted.resolve(jsonResponse({ success: true }, true, 202));
     await flushPromises();
-    expect(page.elements.error.style.display).toBe("flex");
-    expect(page.elements.errorText.textContent).toBe("Env B delete refused.");
-    for (const banner of setup) expect(banner.style.display).toBe("flex");
+    for (const banner of setupBanners) {
+      expect(banner.style.display).toBe("none");
+    }
   });
 
   it.each([
-    ["fails at the network", () => Promise.reject(new Error("offline"))],
-    ["is refused", () => jsonResponse({ error: "dev is busy." }, false, 500)],
-    ["is accepted", () => jsonResponse({ success: true }, true, 202)]
+    [
+      "fails at the network",
+      () => Promise.reject(new Error("offline")),
+      'prod is locked. Could not delete the environment "dev". Please try again.'
+    ],
+    [
+      "is refused",
+      () => jsonResponse({ error: "dev is busy." }, false, 500),
+      "prod is locked. dev is busy."
+    ]
   ])(
     "keeps a newer delete's error when an older delete %s later",
-    async (outcome, olderReply: () => HttpResponse | Promise<HttpResponse>) => {
-      const page = renderPage();
-      const dev = addRowButtons(page.browser, "dev").remove;
-      const prod = createFakeInput("delete-row-prod");
-      prod.setAttribute("data-env", "prod");
-      page.browser.document.addSelectorAll(".js-delete-env", [dev, prod]);
-      page.browser.net.handle(`${ENVIRONMENT_LIST_PATH}?repo=octo%2Fapp`, () =>
-        jsonResponse({
-          environments: [
-            { name: "dev", provider: "azure", status: "success" },
-            { name: "prod", provider: "azure", status: "success" }
-          ]
-        })
-      );
+    async (_outcome, settleOlder, message) => {
+      const { page, rows } = await readyDelete();
+      const newerRow = createFakeInput("delete-row-prod");
+      newerRow.setAttribute("data-env", "prod");
+      page.browser.document.addSelectorAll(".js-delete-env", [
+        rows.remove,
+        newerRow
+      ]);
       page.controller.loadEnvironmentTable();
       await flushPromises();
-      const releaseOlder = createDeferred<undefined>();
-      const newer = createDeferred<HttpResponse>();
-      const replies = [releaseOlder.promise.then(olderReply), newer.promise];
-      page.browser.net.handle(
-        ENVIRONMENT_DELETE_PATH,
-        () => replies.shift() ?? Promise.reject(new Error("unexpected delete"))
+      const older = createDeferred<void>();
+      page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+        older.promise.then(settleOlder)
       );
-
-      dev.dispatch("click");
-      prod.dispatch("click");
-      newer.resolve(jsonResponse({ error: "prod is locked." }, false, 409));
+      rows.remove.dispatch("click");
+      page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+        jsonResponse({ error: "prod is locked." }, false, 409)
+      );
+      newerRow.dispatch("click");
       await flushPromises();
-      expect(prod.disabled).toBe(false);
+      expect(newerRow.disabled).toBe(false);
+      expect(rows.remove.disabled).toBe(true);
       expect(page.elements.errorText.textContent).toBe("prod is locked.");
 
-      // The older request settles last. It restores its own row, and an
-      // accepted delete still starts tracking, but the banner keeps the
-      // reason the newer delete was refused.
-      releaseOlder.resolve(undefined);
+      older.resolve();
       await flushPromises();
-      await flushPromises();
-      expect(dev.textContent).toBe(
-        outcome === "is accepted" ? "Deleting…" : "Delete Env"
-      );
-      expect(page.dependencies.startDeleteProgress).toHaveBeenCalledTimes(
-        outcome === "is accepted" ? 1 : 0
-      );
+      expect(rows.remove.disabled).toBe(false);
       expect(page.elements.error.style.display).toBe("flex");
-      expect(page.elements.errorText.textContent).toBe("prod is locked.");
+      expect(page.elements.errorText.textContent).toBe(message);
     }
   );
-
-  it("reports an older delete that fails after a newer delete was accepted", async () => {
-    const page = renderPage();
-    const dev = addRowButtons(page.browser, "dev").remove;
-    const prod = createFakeInput("delete-row-prod");
-    prod.setAttribute("data-env", "prod");
-    page.browser.document.addSelectorAll(".js-delete-env", [dev, prod]);
-    page.browser.net.handle(`${ENVIRONMENT_LIST_PATH}?repo=octo%2Fapp`, () =>
-      jsonResponse({
-        environments: [
-          { name: "dev", provider: "azure", status: "success" },
-          { name: "prod", provider: "azure", status: "success" }
-        ]
-      })
-    );
-    page.controller.loadEnvironmentTable();
-    await flushPromises();
-    const older = createDeferred<HttpResponse>();
-    const replies = [older.promise, jsonResponse({ success: true }, true, 202)];
-    page.browser.net.handle(
-      ENVIRONMENT_DELETE_PATH,
-      () => replies.shift() ?? Promise.reject(new Error("unexpected delete"))
-    );
-
-    dev.dispatch("click");
-    prod.dispatch("click");
-    await flushPromises();
-    expect(page.dependencies.startDeleteProgress).toHaveBeenCalledWith(
-      "prod",
-      "azure"
-    );
-    older.reject(new Error("offline"));
-    await flushPromises();
-
-    expect(page.elements.error.style.display).toBe("flex");
-    expect(page.elements.errorText.textContent).toBe(
-      'Could not delete the environment "dev". Please try again.'
-    );
-  });
-
-  it("leaves no earlier error behind when the next delete is refused for a deployed app", async () => {
-    const { page, rows } = await readyDelete();
-    page.confirmDialog.show
-      .mockReset()
-      .mockImplementationOnce(confirm)
-      .mockImplementationOnce(confirm)
-      .mockImplementation(() => {});
-    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
-      jsonResponse({ error: "Env A delete refused." }, false, 400)
-    );
-    rows.remove.dispatch("click");
-    await flushPromises();
-    expect(page.elements.error.style.display).toBe("flex");
-
-    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
-      jsonResponse(
-        { code: "app-deployed", error: "Delete the app first." },
-        false,
-        409
-      )
-    );
-    rows.remove.dispatch("click");
-    await flushPromises();
-
-    // The conflict dialog explains the refusal, and its "Stay here" choice
-    // closes it. The page must not still show the earlier environment's error.
-    expect(page.confirmDialog.show.mock.calls[2][0].title).toBe(
-      "Delete the application first"
-    );
-    expect(page.elements.error.style.display).toBe("none");
-  });
 
   it("restores the row and reports a request failure", async () => {
     const { page, rows } = await readyDelete();

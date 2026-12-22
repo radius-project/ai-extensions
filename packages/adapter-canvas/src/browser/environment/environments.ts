@@ -390,10 +390,9 @@ export function initializeEnvironmentPane(
   let active = true;
   let environmentRows: EnvironmentRecord[] = [];
   let editTarget = "";
-  // Rows share one error banner. A delete may not replace the error of a newer
-  // delete, so a late failure cannot hide why the newer one was refused.
-  let deleteRequests = 0;
-  let reportedDelete = 0;
+  // Rows share one error banner. It lists every failure since the last delete
+  // started, so overlapping deletes cannot hide each other's errors.
+  let deleteErrors: string[] = [];
 
   const cancelPoll = (): void => {
     if (pollTimer === null) return;
@@ -406,15 +405,19 @@ export function initializeEnvironmentPane(
     if (banner) banner.style.display = "none";
   };
 
-  const hideTerminalBanners = (): void => {
+  const hideSetupBanners = (): void => {
     for (const id of [
       "env-success-banner",
-      "env-error-banner",
       "env-warning-banner",
       "env-action-banner"
     ]) {
       hideBanner(id);
     }
+  };
+
+  const hideTerminalBanners = (): void => {
+    hideBanner("env-error-banner");
+    hideSetupBanners();
   };
 
   const showError = (message: string): void => {
@@ -431,14 +434,14 @@ export function initializeEnvironmentPane(
     provider: string,
     button: DomElement
   ): void => {
-    // The setup banners stay until a delete is accepted. A pull request that
-    // still has to merge is not resolved by a refused delete.
+    deleteErrors = [];
     hideBanner("env-error-banner");
-    const request = ++deleteRequests;
-    const reportError = (message: string): void => {
-      if (request < reportedDelete) return;
-      reportedDelete = request;
-      showError(message);
+    const reportFailure = (reason: string): void => {
+      deleteErrors.push(
+        reason ||
+          `Could not delete the environment "${name}". Please try again.`
+      );
+      showError(deleteErrors.join(" "));
     };
     setButtonState(button, true, "Deleting…");
     void context.net
@@ -477,21 +480,22 @@ export function initializeEnvironmentPane(
               });
               return;
             }
-            reportError(error || `Could not delete the environment "${name}".`);
+            reportFailure(error);
             return;
           }
           // The request was accepted; deletion now runs as a tracked
           // operation. Follow it in the shared progress panel instead of
           // refreshing the table immediately, so cleanup and any failure are
-          // surfaced the same way as environment creation.
+          // surfaced the same way as environment creation. A refused delete
+          // leaves the setup banners up, because a setup pull request that
+          // still has to merge needs its link.
+          hideSetupBanners();
           dependencies.startDeleteProgress(name, provider);
         },
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Env");
-          reportError(
-            `Could not delete the environment "${name}". Please try again.`
-          );
+          reportFailure("");
         }
       );
   };

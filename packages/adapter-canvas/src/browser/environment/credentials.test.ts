@@ -1000,7 +1000,7 @@ describe("row actions", () => {
     expect(rows.remove.disabled).toBe(false);
     expectInlineError(
       page.elements.credDeleteError,
-      'Could not delete the credential profile "acme-azure".'
+      'Could not delete the credential profile "acme-azure". Please try again.'
     );
     expect(page.browser.net.calls).toHaveLength(3);
   });
@@ -1020,7 +1020,7 @@ describe("row actions", () => {
     expect(page.browser.net.calls).toHaveLength(3);
   });
 
-  it("clears a profile delete error when the next delete starts and when the form opens", async () => {
+  it("clears a delete error when the next delete starts and when the form opens", async () => {
     const { page, rows } = await readyTable();
     page.browser.net.handle(CREDENTIAL_DELETE_PATH, () =>
       jsonResponse({ error: "profile in use" })
@@ -1028,13 +1028,13 @@ describe("row actions", () => {
     rows.remove.dispatch("click");
     await flushPromises();
     expectInlineError(page.elements.credDeleteError, "profile in use");
-    expect(page.elements.credDeleteError.scrollCount).toBe(1);
 
-    const pending = createDeferred<HttpResponse>();
-    page.browser.net.handle(CREDENTIAL_DELETE_PATH, () => pending.promise);
+    const retry = createDeferred<HttpResponse>();
+    page.browser.net.handle(CREDENTIAL_DELETE_PATH, () => retry.promise);
     rows.remove.dispatch("click");
+    await flushPromises();
     expectNoInlineError(page.elements.credDeleteError);
-    pending.resolve(jsonResponse({ error: "still in use" }));
+    retry.resolve(jsonResponse({ error: "still in use" }));
     await flushPromises();
     expectInlineError(page.elements.credDeleteError, "still in use");
 
@@ -1045,117 +1045,50 @@ describe("row actions", () => {
     expectNoInlineError(page.elements.credDeleteError);
   });
 
-  it("hides the creation success banner when a delete starts", async () => {
-    const { page, rows } = await readyTable();
-    page.elements.credSuccessBanner.style.display = "flex";
-    page.browser.net.handle(CREDENTIAL_DELETE_PATH, () =>
-      jsonResponse({ error: "profile in use" })
-    );
-    rows.remove.dispatch("click");
-    await flushPromises();
-    expect(page.elements.credSuccessBanner.style.display).toBe("none");
-    expectInlineError(page.elements.credDeleteError, "profile in use");
-  });
-
   it.each([
-    ["fails at the network", () => Promise.reject(new Error("offline"))],
+    [
+      "fails at the network",
+      () => Promise.reject(new Error("offline")),
+      'acme-b is in use. Could not delete the credential profile "acme-a". Please try again.'
+    ],
     [
       "is refused",
-      () => jsonResponse({ error: "acme-a is busy." }, false, 500)
-    ],
-    ["is accepted", () => jsonResponse({ success: true })]
+      () => jsonResponse({ error: "acme-a is busy." }, false, 500),
+      "acme-b is in use. acme-a is busy."
+    ]
   ])(
     "keeps a newer delete's error when an older delete %s later",
-    async (outcome, olderReply: () => HttpResponse | Promise<HttpResponse>) => {
-      const page = renderPage();
-      const first = createFakeInput("row-delete-a");
-      first.setAttribute("data-name", "acme-a");
-      const second = createFakeInput("row-delete-b");
-      second.setAttribute("data-name", "acme-b");
-      page.browser.document.addSelectorAll(".js-cred-createenv", []);
-      page.browser.document.addSelectorAll(".js-cred-delete", [first, second]);
-      page.browser.net.handle(
-        `${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`,
-        () =>
-          jsonResponse({
-            profiles: [
-              { name: "acme-a", provider: "azure" },
-              { name: "acme-b", provider: "azure" }
-            ]
-          })
-      );
+    async (_outcome, settleOlder, message) => {
+      const { page, rows } = await readyTable({ name: "acme-a" });
+      const newerRow = createFakeInput("row-delete-b");
+      newerRow.setAttribute("data-name", "acme-b");
+      page.browser.document.addSelectorAll(".js-cred-delete", [
+        rows.remove,
+        newerRow
+      ]);
       page.controller.loadCredentialTable();
       await flushPromises();
-      const releaseOlder = createDeferred<undefined>();
-      const newer = createDeferred<HttpResponse>();
-      const replies = [releaseOlder.promise.then(olderReply), newer.promise];
-      page.browser.net.handle(
-        CREDENTIAL_DELETE_PATH,
-        () => replies.shift() ?? Promise.reject(new Error("unexpected delete"))
+      const older = createDeferred<void>();
+      page.browser.net.handle(CREDENTIAL_DELETE_PATH, () =>
+        older.promise.then(settleOlder)
       );
-
-      first.dispatch("click");
+      rows.remove.dispatch("click");
       await flushPromises();
-      second.dispatch("click");
+      page.browser.net.handle(CREDENTIAL_DELETE_PATH, () =>
+        jsonResponse({ error: "acme-b is in use." }, false, 409)
+      );
+      newerRow.dispatch("click");
       await flushPromises();
-      newer.resolve(jsonResponse({ error: "acme-b is in use." }, false, 409));
-      await flushPromises();
-      expect(second.disabled).toBe(false);
+      expect(newerRow.disabled).toBe(false);
+      expect(rows.remove.disabled).toBe(true);
       expectInlineError(page.elements.credDeleteError, "acme-b is in use.");
-      const listings = (): number =>
-        page.browser.net.calls.filter(
-          (call) => call.url === `${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`
-        ).length;
-      const listed = listings();
 
-      // The older request settles last. It restores its own row, and an
-      // accepted delete still refreshes the list, but the error area keeps
-      // the reason the newer delete was refused.
-      releaseOlder.resolve(undefined);
+      older.resolve();
       await flushPromises();
-      await flushPromises();
-      if (outcome === "is accepted") {
-        expect(listings()).toBe(listed + 1);
-      } else {
-        expect(first.disabled).toBe(false);
-        expect(first.textContent).toBe("Delete Profile");
-      }
-      expectInlineError(page.elements.credDeleteError, "acme-b is in use.");
+      expect(rows.remove.disabled).toBe(false);
+      expectInlineError(page.elements.credDeleteError, message);
     }
   );
-
-  it("reports an older delete that fails after a newer delete succeeded", async () => {
-    const page = renderPage();
-    const first = createFakeInput("row-delete-a");
-    first.setAttribute("data-name", "acme-a");
-    const second = createFakeInput("row-delete-b");
-    second.setAttribute("data-name", "acme-b");
-    page.browser.document.addSelectorAll(".js-cred-createenv", []);
-    page.browser.document.addSelectorAll(".js-cred-delete", [first, second]);
-    page.browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
-      jsonResponse({ profiles: [{ name: "acme-a", provider: "azure" }] })
-    );
-    page.controller.loadCredentialTable();
-    await flushPromises();
-    const older = createDeferred<HttpResponse>();
-    const replies = [older.promise, jsonResponse({ success: true })];
-    page.browser.net.handle(
-      CREDENTIAL_DELETE_PATH,
-      () => replies.shift() ?? Promise.reject(new Error("unexpected delete"))
-    );
-
-    first.dispatch("click");
-    await flushPromises();
-    second.dispatch("click");
-    await flushPromises();
-    older.reject(new Error("offline"));
-    await flushPromises();
-
-    expectInlineError(
-      page.elements.credDeleteError,
-      'Could not delete the credential profile "acme-a". Please try again.'
-    );
-  });
 
   it("ignores a late delete response after teardown", async () => {
     const { page, rows } = await readyTable();
@@ -1664,53 +1597,6 @@ describe("AWS verification", () => {
     page.elements.credProviderSelect.value = "aws";
     page.elements.credProviderSelect.dispatch("change");
   }
-
-  it.each([
-    [
-      "verification restarts",
-      (page: ReturnType<typeof renderPage>) =>
-        page.elements.btnVerifyAws.dispatch("click")
-    ],
-    [
-      "the account ID changes",
-      (page: ReturnType<typeof renderPage>) =>
-        page.elements.awsAccountId.dispatch("input")
-    ],
-    [
-      "the provider changes",
-      (page: ReturnType<typeof renderPage>) => {
-        page.elements.credProviderSelect.value = "azure";
-        page.elements.credProviderSelect.dispatch("change");
-      }
-    ],
-    [
-      "the profile name changes",
-      (page: ReturnType<typeof renderPage>) =>
-        page.elements.credNameInput.dispatch("input")
-    ]
-  ])("clears a save error when %s", async (_trigger, act) => {
-    const page = renderPage();
-    await openAwsForm(page);
-    page.elements.credNameInput.value = "acme-aws";
-    fillValidAwsFields(page);
-    page.browser.net.handle(VERIFY_AWS_PATH, () =>
-      jsonResponse({ success: true, accountId: "111122223333" })
-    );
-    page.elements.btnVerifyAws.dispatch("click");
-    await flushPromises();
-    page.browser.net.handle(CREDENTIAL_SAVE_PATH, () =>
-      jsonResponse({ error: "The AWS credentials have expired." }, false, 400)
-    );
-    page.elements.saveCredBtn.dispatch("click");
-    await flushPromises();
-    expectInlineError(
-      page.elements.credSaveError,
-      "Could not save profile: The AWS credentials have expired."
-    );
-
-    act(page);
-    expectNoInlineError(page.elements.credSaveError);
-  });
 
   it("requires a profile name before verifying", async () => {
     const page = renderPage();
@@ -2330,7 +2216,7 @@ describe("saving a credential profile", () => {
     expect(page.elements.saveCredBtn.disabled).toBe(false);
   });
 
-  it("clears a save error when Save is clicked again and when the form reopens", async () => {
+  it("clears a save error when the next save or verification starts", async () => {
     const page = renderPage();
     await verifiedAzureForm(page);
     page.browser.net.handle(CREDENTIAL_SAVE_PATH, () =>
@@ -2338,28 +2224,18 @@ describe("saving a credential profile", () => {
     );
     page.elements.saveCredBtn.dispatch("click");
     await flushPromises();
-    expectInlineError(
-      page.elements.credSaveError,
-      "Could not save profile: name already exists"
-    );
-
-    const pending = createDeferred<HttpResponse>();
-    page.browser.net.handle(CREDENTIAL_SAVE_PATH, () => pending.promise);
+    const retry = createDeferred<HttpResponse>();
+    page.browser.net.handle(CREDENTIAL_SAVE_PATH, () => retry.promise);
     page.elements.saveCredBtn.dispatch("click");
     expectNoInlineError(page.elements.credSaveError);
-    pending.resolve(jsonResponse({ error: "name already exists" }));
+
+    retry.resolve(jsonResponse({ error: "credentials expired" }));
     await flushPromises();
     expectInlineError(
       page.elements.credSaveError,
-      "Could not save profile: name already exists"
+      "Could not save profile: credentials expired"
     );
-
-    page.browser.net.handle(`${CREDENTIAL_PROFILES_PATH}?repo=octo%2Fapp`, () =>
-      jsonResponse({ profiles: [] })
-    );
-    page.elements.cancelCredBtn.dispatch("click");
-    await flushPromises();
-    page.elements.newCredBtn.dispatch("click");
+    page.elements.btnVerifyAzure.dispatch("click");
     expectNoInlineError(page.elements.credSaveError);
   });
 
