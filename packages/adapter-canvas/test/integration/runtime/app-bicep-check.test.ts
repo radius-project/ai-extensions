@@ -1831,33 +1831,48 @@ describe("route conflicts", () => {
     assert.match(found[1], /root \('root'\) and rootAgain .* path '\/'/u);
   });
 
-  it("uses only the first match of a rule, as the default Recipe does", async () => {
-    // The Recipe ignores later matches and the method, so these deploy as
-    // two identical routes at /.
-    assert.equal(
-      (
-        await problems({
-          get: route("get", [
-            { matches: [{ httpPath: "/", httpMethod: "GET" }] }
-          ]),
-          post: route("post", [
-            {
-              matches: [
-                { httpPath: "/", httpMethod: "POST" },
-                { httpPath: "/other" }
-              ]
-            }
-          ])
-        })
-      ).length,
-      1
-    );
+  it("compares only the first match of a rule, and only a plain path", async () => {
+    // A method, header, or query match can keep rules apart under a supplied
+    // Recipe, so the deploy decides those.
     assert.deepEqual(
       await problems({
+        get: route("get", [
+          { matches: [{ httpPath: "/", httpMethod: "GET" }] }
+        ]),
+        post: route("post", [
+          { matches: [{ httpPath: "/", httpMethod: "POST" }] }
+        ]),
+        header: route("header", [
+          {
+            matches: [
+              { httpPath: "/", httpHeaders: [{ name: "x-v", value: "2" }] }
+            ]
+          }
+        ]),
+        query: route("query", [
+          {
+            matches: [
+              { httpPath: "/", httpQueryParams: [{ name: "v", value: "2" }] }
+            ]
+          }
+        ]),
         a: route("a", [{ matches: [{ httpPath: "/a" }, { httpPath: "/" }] }]),
         b: route("b", [{ matches: [{ httpPath: "/b" }, { httpPath: "/" }] }])
       }),
       []
+    );
+    assert.equal(
+      (
+        await problems({
+          plain: route("plain", [
+            { matches: [{ httpPath: "/", httpHeaders: [] }] }
+          ]),
+          other: route("other", [
+            { matches: [{ httpPath: "/" }, { httpPath: "/x" }] }
+          ])
+        })
+      ).length,
+      1
     );
   });
 

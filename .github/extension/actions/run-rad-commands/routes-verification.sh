@@ -16,9 +16,9 @@ ROUTES_VERIFY_APP_DEPLOYED=false
 ROUTES_VERIFY_SKIP_REASON=""
 
 # Records a successful deploy of the app file from its rad argv (the verb and
-# the file are optional). A deploy that names another workspace, resource
-# group, application, or environment went somewhere this check can't see, so
-# the check is skipped with a warning instead.
+# the file are optional). The latest such deploy decides: one that names
+# another workspace, resource group, application, or environment went
+# somewhere this check can't see, so the check is skipped with a warning.
 routes_verify_note_app_deploy() {
     local -a argv=("$@")
     local i=0
@@ -27,11 +27,17 @@ routes_verify_note_app_deploy() {
     local value
 
     ROUTES_VERIFY_APP_DEPLOYED=true
+    ROUTES_VERIFY_SKIP_REASON=""
     while ((i < ${#argv[@]})); do
         token="${argv[i]}"
         flag="${token%%=*}"
         value=""
-        if [[ "${token}" == *=* ]]; then
+        if [[ "${token}" =~ ^-[A-Za-z]. ]]; then
+            # A short flag with its value attached, as in -edev or -e=dev.
+            flag="${token:0:2}"
+            value="${token:2}"
+            value="${value#=}"
+        elif [[ "${token}" == *=* ]]; then
             value="${token#*=}"
         elif ((i + 1 < ${#argv[@]})); then
             value="${argv[i + 1]}"

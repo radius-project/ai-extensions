@@ -11,9 +11,12 @@
 // trailing `/` in a PathPrefix, and a route with no host names matches every
 // host name.
 //
-// Only values the model fixes are compared. A resource that is `existing`,
-// conditional, or in a loop, and a path, host name, or kind that is an
-// expression, can't be compared here, so it is skipped.
+// The check compares only rules whose first match is a plain path. A method,
+// header, or query match can keep two rules apart under a Recipe that the
+// Environment supplies, so those rules are left to the deploy, which checks
+// what the Gateway accepted. Only values the model fixes are compared: a
+// resource that is `existing`, conditional, or in a loop, and a path, host
+// name, or kind that is an expression, is skipped.
 
 const ROUTES_TYPE = "radius.compute/routes";
 const DEPLOYMENTS_TYPE = "microsoft.resources/deployments";
@@ -56,6 +59,15 @@ function normalizedPath(path) {
   return path.replace(/\/+$/u, "") || "/";
 }
 
+function isPlainPath(match) {
+  const listed = (value) => Array.isArray(value) && value.length > 0;
+  return (
+    match.httpMethod === undefined &&
+    !listed(match.httpHeaders) &&
+    !listed(match.httpQueryParams)
+  );
+}
+
 function routeRules(symbol, resource) {
   const body = resource.properties?.properties;
   if (!isPlainObject(body) || !Array.isArray(body.rules)) return [];
@@ -68,7 +80,7 @@ function routeRules(symbol, resource) {
   const rules = [];
   body.rules.forEach((rule, index) => {
     const first = Array.isArray(rule?.matches) ? rule.matches[0] : undefined;
-    if (!isPlainObject(first)) return;
+    if (!isPlainObject(first) || !isPlainPath(first)) return;
     const path = first.httpPath ?? "/";
     if (!isLiteralString(path)) return;
     rules.push({ route, index, path: normalizedPath(path), hosts });

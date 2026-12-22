@@ -1343,8 +1343,9 @@ cleanup_gateway() {
 # Shared jq definitions for reading Gateway API route status. A route's parent
 # entry counts only when it names our Gateway (with the spec's defaults for
 # namespace, group, and kind) and comes from the GatewayClass's controller.
-# Each condition counts only for the route's current generation, so a verdict
-# left over from an earlier deploy is never read as this deploy's verdict.
+# Each condition counts only when its observedGeneration reaches the route's
+# current generation, so a verdict left over from an earlier deploy, or one with
+# no generation at all, is never read as this deploy's verdict.
 # shellcheck disable=SC2016  # jq variables, not shell expansions
 readonly ROUTE_STATUS_JQ='
   def parent_verdict($gw_ns; $gw_name; $controller; $group):
@@ -1361,7 +1362,8 @@ readonly ROUTE_STATUS_JQ='
         (.parentRef.kind // "Gateway") == "Gateway"
       ) |
       [(.conditions // [])[] |
-        select((.observedGeneration // $gen) >= $gen)] as $current |
+        select((.observedGeneration | type) == "number" and
+               .observedGeneration >= $gen)] as $current |
       ([$current[] |
         select(.type == "PartiallyInvalid" and .status == "True")][0]
       ) as $partial |
@@ -1385,9 +1387,9 @@ readonly ROUTE_STATUS_JQ='
     end;
 '
 
-# Prints the application name and the declared route names from the compiled
-# template. Either is null when it is not a literal, for example a name built
-# from a parameter.
+# Prints the application name from the compiled template, null when it is not
+# a literal, and the declared route names that are literals. Names built from a
+# parameter are only counted, because they can't be matched to a resource.
 app_route_identity() {
     local compiled="$1"
     jq -ce '
@@ -1424,12 +1426,8 @@ app_route_identity() {
            else
              null
            end),
-        routes:
-          (if all($routes[]; literal) then
-             ($routes | map(ascii_downcase) | unique)
-           else
-             null
-           end)
+        routes: ([$routes[] | select(literal) | ascii_downcase] | unique),
+        unnamed: ([$routes[] | select(literal | not)] | length)
       }
     ' "${compiled}"
 }
@@ -1450,15 +1448,27 @@ gateway_controller() {
     printf '%s\n' "${controller}"
 }
 
-# Prints the Kubernetes routes behind the application's Radius routes
-# resources, from each resource's recorded output resources. Limited to the
-# declared route names when they are all literal.
+# Runs a command for at most the given seconds when `timeout` is available.
+bounded() {
+    local seconds="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${seconds}" "$@"
+    else
+        "$@"
+    fi
+}
+
+# Prints the Kubernetes routes behind the application's declared Radius routes
+# resources, from each resource's recorded output resources.
 app_route_targets() {
     local app="$1"
     local declared="$2"
+    local seconds="$3"
     local resources_json
-    resources_json="$(rad resource list --application "${app}" -o json)" ||
-        return 1
+    resources_json="$(
+        bounded "${seconds}" rad resource list --application "${app}" -o json
+    )" || return 1
     resources_json="$(
         jq -sce '
           if length != 1 then error("expected one JSON document")
@@ -1482,9 +1492,7 @@ app_route_targets() {
           ($t | startswith("radius.compute/routes@"))
         ) |
         select(
-          $declared == null or
-          (((.name // "") | ascii_downcase) as $n |
-            any($declared[]; . == $n))
+          ((.name // "") | ascii_downcase) as $n | any($declared[]; . == $n)
         ) |
         . as $resource |
         (.properties.status.outputResources // [])[]? |
@@ -1519,10 +1527,10 @@ route_verdict() {
 # the same hostnames and matches. It never decides the verdict, so a failed
 # lookup only leaves the hint out.
 conflict_candidates() {
-    local route_json="$1"
+    local route_file="$1"
     local all_routes="$2"
     local controller="$3"
-    jq -r --argjson route "${route_json}" \
+    jq -r --slurpfile routes "${route_file}" \
         --arg gw_ns "${GATEWAY_NAMESPACE}" --arg gw_name "${GATEWAY_NAME}" \
         --arg controller "${controller}" --arg group "${GATEWAY_API_GROUP}" \
         "${ROUTE_STATUS_JQ}"'
@@ -1544,6 +1552,7 @@ conflict_candidates() {
       def order_key:
         [(.metadata.creationTimestamp // ""),
          ((.metadata.namespace // "") + "/" + (.metadata.name // ""))];
+      $routes[0] as $route |
       ($route | match_keys) as $route_matches |
       ($route.spec.hostnames // []) as $route_hosts |
       ($route | order_key) as $route_order |
@@ -1578,7 +1587,7 @@ conflict_candidates() {
             "\u0027"
           else "" end) + ")"
        else "" end)] | join(", ")
-    ' <<<"${all_routes}"
+    ' "${all_routes}"
 }
 
 rejection_message() {
@@ -1617,23 +1626,45 @@ rejection_message() {
     ' <<<"${target}"
 }
 
+# Records a verdict for one route in the verdicts file. A read's route object
+# is kept in its own file, so the verdicts stay small whatever the routes hold.
+record_verdict() {
+    local verdicts="$1"
+    local key="$2"
+    local target="$3"
+    local verdict="$4"
+    local route_file="$5"
+    jq -c --arg key "${key}" --argjson target "${target}" \
+        --argjson verdict "${verdict}" --arg route_file "${route_file}" '
+          .[$key] = ($verdict + {target: $target, routeFile: $route_file})
+        ' "${verdicts}" >"${verdicts}.next"
+    mv "${verdicts}.next" "${verdicts}"
+}
+
+route_state() {
+    jq -r --arg key "$2" '.[$key].state // "pending"' "$1"
+}
+
 verify_routes() {
     local compiled="${TEMP_DIR}/app.json"
+    local verdicts="${TEMP_DIR}/verdicts.json"
     local route_kinds
     local identity
     local app
     local declared
+    local unnamed
     local controller
     local targets="[]"
     local listed="false"
     local list_error=""
     local listing
-    local verdicts="{}"
     local attempt
     local deadline
+    local left
     local target
     local key
-    local route_json
+    local route_file
+    local reads=0
     local verdict
     local unresolved
     local missing="[]"
@@ -1671,13 +1702,22 @@ verify_routes() {
     [[ -n "${app}" ]] ||
         fail "${APP_FILE} does not declare one application with a literal name"
     declared="$(jq -c '.routes' <<<"${identity}")"
+    unnamed="$(jq -r '.unnamed' <<<"${identity}")"
+    if ((unnamed > 0)); then
+        echo "::warning::Could not verify ${unnamed} routes resources whose names come from parameters."
+    fi
+    [[ "${declared}" != "[]" ]] || return 0
     controller="$(gateway_controller)" ||
         fail "could not read the controller of Gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME}"
 
+    printf '{}\n' >"${verdicts}"
     deadline=$((SECONDS + VERIFY_SECONDS))
     for ((attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++)); do
+        left=$((deadline - SECONDS))
+        ((left > 0)) || break
         if listing="$(
-            app_route_targets "${app}" "${declared}" 2>"${TEMP_DIR}/list.err"
+            app_route_targets "${app}" "${declared}" "${left}" \
+                2>"${TEMP_DIR}/list.err"
         )"; then
             targets="${listing}"
             list_error=""
@@ -1685,80 +1725,68 @@ verify_routes() {
         else
             list_error="$(tr '\r\n' '  ' <"${TEMP_DIR}/list.err" | cut -c1-300)"
         fi
-        if [[ "${declared}" != "null" ]]; then
-            missing="$(
-                jq -c --argjson targets "${targets}" '
-                  [.[] | . as $n |
-                   select(any($targets[];
-                     (.resourceName | ascii_downcase) == $n) | not)]
-                ' <<<"${declared}"
-            )"
-        fi
+        missing="$(
+            jq -c --argjson targets "${targets}" '
+              [.[] | . as $n |
+               select(any($targets[];
+                 (.resourceName | ascii_downcase) == $n) | not)]
+            ' <<<"${declared}"
+        )"
         while IFS= read -r target; do
             [[ -n "${target}" ]] || continue
             key="$(jq -r '.key' <<<"${target}")"
-            if jq -e --arg key "${key}" \
-                '.[$key].state == "accepted" or .[$key].state == "rejected"' \
-                <<<"${verdicts}" >/dev/null; then
+            [[ "$(route_state "${verdicts}" "${key}")" == "pending" ]] ||
                 continue
-            fi
             ((SECONDS < deadline)) || break
-            if route_json="$(
-                kube get \
-                    "$(jq -r '.kind | ascii_downcase' <<<"${target}")s.${GATEWAY_API_GROUP}" \
-                    "$(jq -r '.name' <<<"${target}")" \
-                    -n "$(jq -r '.namespace' <<<"${target}")" \
-                    --request-timeout=10s -o json
-            )" && verdict="$(route_verdict "${controller}" <<<"${route_json}")"; then
-                verdicts="$(
-                    jq -c --arg key "${key}" --argjson target "${target}" \
-                        --argjson verdict "${verdict}" \
-                        --argjson route "${route_json}" '
-                      .[$key] = ($verdict + {target: $target, route: $route})
-                    ' <<<"${verdicts}"
-                )"
-            else
-                verdicts="$(
-                    jq -c --arg key "${key}" --argjson target "${target}" '
-                      .[$key] = {state: "pending", target: $target}
-                    ' <<<"${verdicts}"
-                )"
+            reads=$((reads + 1))
+            route_file="${TEMP_DIR}/route-${reads}.json"
+            if kube get \
+                "$(jq -r '.kind | ascii_downcase' <<<"${target}")s.${GATEWAY_API_GROUP}" \
+                "$(jq -r '.name' <<<"${target}")" \
+                -n "$(jq -r '.namespace' <<<"${target}")" \
+                --request-timeout=10s -o json >"${route_file}" &&
+                verdict="$(route_verdict "${controller}" <"${route_file}")"; then
+                record_verdict "${verdicts}" "${key}" "${target}" \
+                    "${verdict}" "${route_file}"
             fi
         done < <(jq -c '.[]' <<<"${targets}")
         unresolved="$(
-            jq -n --argjson targets "${targets}" --argjson verdicts "${verdicts}" \
-                --argjson missing "${missing}" --argjson listed "${listed}" '
+            jq --argjson targets "${targets}" --argjson missing "${missing}" \
+                --argjson listed "${listed}" '
+              . as $verdicts |
               ([$targets[] |
                 select(($verdicts[.key].state // "pending") == "pending")] |
                 length) +
               ($missing | length) + (if $listed then 0 else 1 end)
-            '
+            ' "${verdicts}"
         )"
-        ((unresolved == 0 || SECONDS >= deadline)) && break
-        if ((attempt < RETRY_ATTEMPTS)); then
-            sleep "${RETRY_DELAY}"
+        ((unresolved == 0)) && break
+        left=$((deadline - SECONDS))
+        if ((attempt < RETRY_ATTEMPTS && left > 0)); then
+            sleep "$((RETRY_DELAY < left ? RETRY_DELAY : left))"
         fi
     done
 
     while IFS= read -r verdict; do
         [[ -n "${verdict}" ]] || continue
         target="$(jq -c '.target' <<<"${verdict}")"
+        route_file="$(jq -r '.routeFile' <<<"${verdict}")"
         candidates=""
         if [[ "$(jq -r '.kind' <<<"${target}")" == "HTTPRoute" ]]; then
             if [[ -z "${all_routes}" ]]; then
-                all_routes="$(
-                    kube get "httproutes.${GATEWAY_API_GROUP}" -A \
-                        --request-timeout=10s -o json
-                )" || all_routes='{"items":[]}'
+                all_routes="${TEMP_DIR}/all-routes.json"
+                kube get "httproutes.${GATEWAY_API_GROUP}" -A \
+                    --request-timeout=10s -o json >"${all_routes}" ||
+                    printf '{"items":[]}\n' >"${all_routes}"
             fi
             candidates="$(
-                conflict_candidates "$(jq -c '.route' <<<"${verdict}")" \
-                    "${all_routes}" "${controller}"
+                conflict_candidates "${route_file}" "${all_routes}" \
+                    "${controller}"
             )" || candidates=""
         fi
         message="$(
             rejection_message "${app}" "${target}" \
-                "$(jq -c 'del(.target, .route)' <<<"${verdict}")" \
+                "$(jq -c 'del(.target, .routeFile)' <<<"${verdict}")" \
                 "${candidates}"
         )"
         echo "::error::$(escape_annotation "${message}")"
@@ -1775,16 +1803,18 @@ verify_routes() {
               }]
             ' <<<"${rejected}"
         )"
-    done < <(jq -c '.[] | select(.state == "rejected")' <<<"${verdicts}")
+    done < <(jq -c '.[] | select(.state == "rejected")' "${verdicts}")
     printf '%s\n' "${rejected}" >"${ROUTES_VERIFY_RESULT}"
 
     pending="$(
-        jq -r --argjson targets "${targets}" --argjson verdicts "${verdicts}" '
+        jq -r --argjson targets "${targets}" --argjson missing "${missing}" '
+          . as $verdicts |
           [($targets[] |
              select(($verdicts[.key].state // "pending") == "pending") |
              .kind + " " + .namespace + "/" + .name),
-           (.[] | "routes resource \u0027" + . + "\u0027")] | join(", ")
-        ' <<<"${missing}"
+           ($missing[] | "routes resource \u0027" + . + "\u0027")] |
+          join(", ")
+        ' "${verdicts}"
     )"
     if [[ "${listed}" != "true" ]]; then
         echo "::warning::Could not verify routes: failed to list the routes of application ${app}: $(escape_annotation "${list_error}")"

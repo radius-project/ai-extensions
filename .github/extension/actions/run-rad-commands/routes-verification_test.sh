@@ -118,6 +118,8 @@ for args in \
     "deploy app.bicep -w other" \
     "deploy app.bicep --application other" \
     "deploy app.bicep -e dev" \
+    "deploy app.bicep -edev" \
+    "deploy app.bicep -gother" \
     "deploy app.bicep --environment=dev"; do
     reset
     # shellcheck disable=SC2086
@@ -130,6 +132,7 @@ for args in \
 done
 
 for args in "deploy app.bicep -e prod" "deploy app.bicep --environment=prod" \
+    "deploy app.bicep -eprod" "deploy app.bicep -e=prod" \
     "deploy app.bicep -p image=x"; do
     reset
     # shellcheck disable=SC2086
@@ -137,5 +140,12 @@ for args in "deploy app.bicep -e prod" "deploy app.bicep --environment=prod" \
     verify
     [[ -f "${FAKE_ENV}" ]] || fail "${args}: verification should run"
 done
+
+# The latest app deploy decides, so an earlier skipped one doesn't stick.
+reset
+routes_verify_note_app_deploy deploy app.bicep -g other
+routes_verify_note_app_deploy deploy app.bicep -e prod
+verify
+[[ -f "${FAKE_ENV}" ]] || fail "a later eligible deploy should be verified"
 
 echo "route verification tests passed"

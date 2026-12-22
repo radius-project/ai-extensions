@@ -46,6 +46,7 @@ if [[ "$*" != "resource list --application ${EXPECTED_APP} -o json" ]]; then
     echo "unexpected rad command: $*" >&2
     exit 91
 fi
+sleep "${RAD_LIST_SLEEP}"
 if [[ "${RAD_LIST_FAIL}" == "true" ]]; then
     echo 'synthetic resource list failure' >&2
     exit 1
@@ -211,7 +212,8 @@ reset_case() {
     VERIFY_GATEWAY_VALUE="radius-system/radius"
     VERIFY_SECONDS_VALUE=60
     ROUTE_READ_SLEEP=0
-    export ROUTE_READ_SLEEP
+    RAD_LIST_SLEEP=0
+    export ROUTE_READ_SLEEP RAD_LIST_SLEEP
     export RAD_RESOURCES_JSON EXPECTED_APP RAD_LIST_FAIL
     export GATEWAY_NAME_EXPECTED GATEWAY_NAMESPACE_EXPECTED GATEWAY_CLASS
     export GATEWAY_CONTROLLER ALL_ROUTES_JSON ALL_ROUTES_FAIL
@@ -407,6 +409,18 @@ assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-ad
     fail "deadline: expected one route read before the deadline
 $(cat "${CALLS}")"
 
+# A slow listing uses up the window: it isn't retried and no route is read.
+reset_case
+RAD_LIST_SLEEP=2
+VERIFY_SECONDS_VALUE=1
+export RAD_LIST_SLEEP
+run_verify
+assert_exit 0 "slow listing"
+[[ "$(grep -c '^rad resource list' "${CALLS}")" == "1" ]] ||
+    fail "slow listing: expected one listing
+$(cat "${CALLS}")"
+assert_no_call "get httproutes"
+
 # A route resource that isn't listed yet keeps verify waiting, then warns.
 reset_case
 compile_template shop front admin
@@ -428,7 +442,8 @@ run_verify
 assert_exit 0 "undeclared routes resource"
 assert_no_call "routes-stale"
 
-# A route name built from a parameter checks every routes resource.
+# A route name built from a parameter can't be matched to a resource, so it is
+# skipped with a warning, and any other routes resource stays out of the check.
 reset_case
 compile_template shop "[parameters('route')]"
 RAD_RESOURCES_JSON="[$(rad_route stale default-shop routes-stale)]"
@@ -436,7 +451,27 @@ export RAD_RESOURCES_JSON
 set_route_reads default-shop routes-stale \
     "$(route_object default-shop routes-stale 1 "[$(parent "${CONTOUR}" radius-system "[$(condition Accepted False 1 RuleMatchConflict)]")]")"
 run_verify
-assert_exit 3 "expression route name"
+assert_exit 0 "expression route name"
+assert_output "::warning::Could not verify 1 routes resources whose names come from parameters."
+assert_no_call "routes-stale"
+
+# The literal names are still checked, including one not listed yet.
+reset_case
+compile_template shop front "[parameters('route')]" admin
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[${rejected_parent}]")"
+run_verify
+assert_exit 3 "literal names beside an expression name"
+assert_output "Could not verify 1 routes resources whose names come from parameters."
+assert_output "reported no verdict in time for: routes resource 'admin'"
+
+# A condition without observedGeneration can't be tied to this deploy.
+reset_case
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 2 "[$(parent "${CONTOUR}" radius-system '[{"type":"Accepted","status":"False","reason":"RuleMatchConflict"}]')]")"
+run_verify
+assert_exit 0 "condition without a generation"
+assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-front"
 
 # Failures to reach a verdict warn and keep the deploy result.
 reset_case
