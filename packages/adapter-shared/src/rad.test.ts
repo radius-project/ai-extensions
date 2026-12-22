@@ -2257,6 +2257,22 @@ describe("writeBicepCompileConfig", () => {
       expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
     });
 
+    it.skipIf(process.platform === "win32")(
+      "keeps the resolver error for a symlink loop",
+      () => {
+        fs.symlinkSync(
+          path.join(ws, "bicepconfig.json"),
+          path.join(ws, "bicepconfig.json"),
+          "file"
+        );
+
+        expect(() =>
+          writeBicepCompileConfig(dir, ws, undefined, DERIVED)
+        ).toThrow(/^ELOOP/);
+        expect(fs.existsSync(path.join(dir, "bicepconfig.json"))).toBe(false);
+      }
+    );
+
     it("derives a config when the artifacts directory does not exist", () => {
       writeBicepCompileConfig(
         dir,

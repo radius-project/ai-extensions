@@ -214,6 +214,25 @@ describe("deployment workspace file and Git bindings", () => {
     }
   });
 
+  // POSIX reports ENOTDIR when a regular file is used as a directory.
+  it.skipIf(process.platform === "win32")(
+    "refuses a workspace path that cannot be checked instead of reading the remote copy",
+    async () => {
+      const parent = await fs.mkdtemp(
+        path.join(os.tmpdir(), "radius-deploy-root-")
+      );
+      try {
+        await fs.writeFile(path.join(parent, "file"), "");
+
+        await expect(
+          readWorkspaceFile(path.join(parent, "file", "workspace"), "app.bicep")
+        ).rejects.toMatchObject({ code: "ENOTDIR" });
+      } finally {
+        await fs.rm(parent, { recursive: true, force: true });
+      }
+    }
+  );
+
   it("preserves trimmed and verbatim Git output and reports unavailable workspaces", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "radius-deploy-git-"));
     try {
