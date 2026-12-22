@@ -23,7 +23,7 @@ inputs:
 
 outputs:
   pack-file:
-    description: The pack, with every recipe source in the cluster registry.
+    description: The pack, next to the app file, with every recipe source in the cluster registry.
     value: ${{ steps.publish.outputs.pack-file }}
   object-storage-type-file:
     description: The Radius.Storage/objectStorage type definition that allows gcs.

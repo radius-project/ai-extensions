@@ -27,10 +27,12 @@ bicep="${HOME}/.rad/bin/bicep"
 extension="${RUNNER_TEMP}/gcp.tgz"
 "${bicep}" publish-extension "${PROTOTYPE_SOURCE}/hack/bicep-types-gcp/generated/index.json" \
     --target "${extension}" --force
-# The app's bicepconfig.json maps gcp to ./gcp.tgz next to it.
-cp "${extension}" "$(dirname "${APP_FILE}")/gcp.tgz"
+# The app's bicepconfig.json maps gcp to ./gcp.tgz next to it, and the pack
+# goes next to the app too, so Bicep resolves the same extensions for both.
+app_dir="$(cd "$(dirname "${APP_FILE}")" && pwd)"
+cp "${extension}" "${app_dir}/gcp.tgz"
 
-pack_file="${RUNNER_TEMP}/gcp-kubernetes.local.bicep"
+pack_file="${app_dir}/radius-recipe-pack.bicep"
 (
     cd "${CONTRIB_SOURCE}"
     GCP_BICEP_EXTENSION="${extension}" bash .github/scripts/update-bicepconfig.sh

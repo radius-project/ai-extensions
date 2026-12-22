@@ -57,9 +57,9 @@ test_publishes_the_recipes_and_the_extension() {
         fail "the extension was not packaged from the prototype types"
     [[ -f "${TEMP_DIR}/app/.radius/gcp.tgz" ]] || fail "gcp.tgz was not put next to the app"
     grep -qx "update-bicepconfig ${TEMP_DIR}/tmp/gcp.tgz ${TEMP_DIR}/contrib" "${TEMP_DIR}/calls" || fail "contrib bicepconfig not updated"
-    grep -qx "prepare k3d-radius-registry:5000 k3d-radius-registry:5000 recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep ${TEMP_DIR}/tmp/gcp-kubernetes.local.bicep" "${TEMP_DIR}/calls" ||
+    grep -qx "prepare k3d-radius-registry:5000 k3d-radius-registry:5000 recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep ${TEMP_DIR}/app/.radius/radius-recipe-pack.bicep" "${TEMP_DIR}/calls" ||
         fail "recipes not published to the cluster registry"
-    grep -qx "pack-file=${TEMP_DIR}/tmp/gcp-kubernetes.local.bicep" "${TEMP_DIR}/output" || fail "pack-file output missing"
+    grep -qx "pack-file=${TEMP_DIR}/app/.radius/radius-recipe-pack.bicep" "${TEMP_DIR}/output" || fail "pack-file output missing"
     grep -qx "object-storage-type-file=${TEMP_DIR}/contrib/Storage/objectStorage/objectStorage.yaml" "${TEMP_DIR}/output" ||
         fail "object storage type output missing"
 }

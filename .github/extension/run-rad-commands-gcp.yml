@@ -195,36 +195,19 @@ jobs:
           REGISTRY_SECRET_NAME="radius-ghcr-registry-creds"
           PACK_NAME="gcp-kubernetes"
 
-          # Place generated deployment inputs next to the app file so `rad deploy`
-          # resolves the repo's own bicepconfig.json.
-          APP_DIR=$(dirname "$APP_FILE")
-          ENV_BICEP="$APP_DIR/radius-environment.bicep"
-          mkdir -p "$APP_DIR"
-
-          cat > "$ENV_BICEP" <<EOF
-          extension radius
-
-          resource env 'Radius.Core/environments@2025-08-01-preview' = {
-            name: '$ENVIRONMENT'
-            properties: {
-              providers: {
-                gcp: {
-                  projectId: '$GCP_PROJECT_ID'
-                  projectNumber: '$GCP_PROJECT_NUMBER'
-                  region: '$GCP_REGION'
-                }
-                kubernetes: {
-                  namespace: '$NAMESPACE'
-                }
-              }
-            }
-          }
-          EOF
-
-          echo "Generated Radius environment file:"
-          cat "$ENV_BICEP"
-          rad deploy "$ENV_BICEP"
-          echo "✅ Environment '$ENVIRONMENT' created."
+          # The published Radius Bicep types don't have the GCP provider yet,
+          # so the prototype CLI sets it. A restored environment is updated.
+          if rad env show "$ENVIRONMENT" >/dev/null 2>&1; then
+            rad env update "$ENVIRONMENT" \
+              --gcp-project "$GCP_PROJECT_ID" --gcp-region "$GCP_REGION" \
+              --gcp-project-number "$GCP_PROJECT_NUMBER"
+          else
+            rad env create "$ENVIRONMENT" \
+              --kubernetes-namespace "$NAMESPACE" \
+              --gcp-project "$GCP_PROJECT_ID" --gcp-region "$GCP_REGION"
+            rad env update "$ENVIRONMENT" --gcp-project-number "$GCP_PROJECT_NUMBER"
+          fi
+          echo "✅ Environment '$ENVIRONMENT' is set up for GCP."
 
           # The gcp-kubernetes object storage recipe needs a type whose protocol
           # allows gcs, which no Radius release has yet.

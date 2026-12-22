@@ -95,6 +95,12 @@ runs:
         # be mounted at the same path it has on the host.
         if [ -n "${RADIUS_RUNNER_DOCKER_NETWORK:-}" ]; then
           CLUSTER_FLAGS+=(--network "$RADIUS_RUNNER_DOCKER_NETWORK")
+          # A self-hosted runner outlives its jobs, so a job that was killed
+          # before teardown can leave the control plane behind.
+          if k3d cluster get radius-cp >/dev/null 2>&1; then
+            echo "Deleting the control plane a previous job left behind."
+            k3d cluster delete radius-cp
+          fi
         fi
         k3d cluster create radius-cp \
           --volume /var/run/docker.sock:/var/run/docker.sock \
