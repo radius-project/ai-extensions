@@ -488,6 +488,7 @@ export function initializePlannedGraphPage(
         page.repo,
         providers,
         page.provider,
+        (message, tone) => status(context, message, tone),
         () => entry.active
       );
     });

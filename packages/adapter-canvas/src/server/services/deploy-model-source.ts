@@ -10,6 +10,13 @@ import type { CanvasState } from "../../shared.js";
 import { hashAppBicep } from "../../app-bicep-hash.js";
 import { assertDeployDependencies } from "./deploy-service-dependencies.js";
 
+// The stages publish into this directory and nowhere else, so it is what Copilot
+// commits before it pushes a stage model.
+export const STAGE_MODEL_DIRECTORY = STAGE_MODEL_PATH.slice(
+  0,
+  STAGE_MODEL_PATH.lastIndexOf("/")
+);
+
 export type DeployModelSource =
   | { status: "available"; content: string; fromWorkspace: boolean }
   | { status: "missing" }

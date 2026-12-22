@@ -237,7 +237,11 @@ import type { EnvironmentsDependencies } from "./server/routes/environments-type
 import { createDeployRequestService } from "./server/services/deploy-request.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import { radiusModelingNodeCommand } from "./skill.js";
-import { deployPreparationPrompt } from "./deploy-tools.js";
+import {
+  deployPreparationPrompt,
+  type DeploymentPreparation
+} from "./deploy-tools.js";
+import { createDeployCopilotService } from "./server/services/deploy-copilot.js";
 import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
 import {
@@ -2181,6 +2185,9 @@ export function createProductionCanvasServerRuntime(
     get deployRequest() {
       return deployRequestService;
     },
+    get deployCopilot() {
+      return deployCopilotService;
+    },
     get abandonment() {
       return deploymentAbandonmentService;
     }
@@ -2584,6 +2591,20 @@ export function createProductionCanvasServerRuntime(
     readRepository: readDeployModelFromRepository,
     redactDiagnostic: redactGhCredentials
   });
+  const queueDeployPreparation = async (
+    preparation: DeploymentPreparation
+  ): Promise<{ status: number; error?: string }> => {
+    const message = deployPreparationPrompt(
+      preparation,
+      radiusModelingNodeCommand()
+    );
+    return message.ok ?
+        invokeSessionPrompt(sessionPromptHandler, {
+          prompt: message.prompt,
+          displayPrompt: message.displayPrompt
+        })
+      : { status: 400, error: message.error };
+  };
   const deployRequestService = createDeployRequestService({
     runtime: deploymentRuntime,
     plannedGraph: createPlannedGraphRecoveryService({
@@ -2611,11 +2632,17 @@ export function createProductionCanvasServerRuntime(
     reportError: (error) =>
       console.error(redactGhCredentials(errorMessage(error))),
     errorMessage,
-    queuePreparation: (preparation) =>
-      invokeSessionPrompt(
-        sessionPromptHandler,
-        deployPreparationPrompt(preparation, radiusModelingNodeCommand())
-      )
+    queuePreparation: queueDeployPreparation
+  });
+  const deployCopilotService = createDeployCopilotService({
+    runtime: deploymentRuntime,
+    readInstanceEntry: (instanceId) => {
+      const entry = canvasServer.instances.get(instanceId);
+      if (entry) deploymentViews.refresh(instanceId, entry.state);
+      return entry;
+    },
+    isValidRepoSlug,
+    queuePreparation: queueDeployPreparation
   });
 
   const abandonment = createDeploymentAbandonmentService({

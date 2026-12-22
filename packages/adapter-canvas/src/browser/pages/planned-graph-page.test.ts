@@ -961,6 +961,29 @@ describe("initializePlannedGraphPage", () => {
     );
   });
 
+  it("shows why Deploy started nothing in the page status, not only in a tooltip", async () => {
+    const { browser, button, status } = fixture();
+    browser.net.handle("/api/plan-graph", () =>
+      jsonResponse({ refreshed: true })
+    );
+    const reason =
+      "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Open a Copilot session on branch feature of octo/app.";
+    browser.net.handle("/api/deploy", () =>
+      jsonResponse({ error: reason, severity: "info" }, false, 409)
+    );
+    initializePlannedGraphPage(browser.context, globals());
+    await flushPromises();
+    browser.clock.tick(0);
+    await flushPromises();
+    button.disabled = false;
+    button.dispatch("click");
+    await flushPromises();
+
+    expect(status.style.display).toBe("");
+    expect(status.className).toBe("status info");
+    expect(status.textContent).toBe(reason);
+  });
+
   it("disables deployment when the selected application and environment already have a pending deployment", async () => {
     const { browser, button } = fixture({
       deploymentsPayload: {
