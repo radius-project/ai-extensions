@@ -18,7 +18,8 @@ ROUTES_VERIFY_SKIP_REASON=""
 # Records a successful deploy of the app file from its rad argv (the verb and
 # the file are optional). The latest such deploy decides: one that names
 # another workspace, resource group, application, or environment went
-# somewhere this check can't see, so the check is skipped with a warning.
+# somewhere this check can't see, so the check is skipped with a warning. The
+# restore-state action creates and selects workspace and group `default`.
 routes_verify_note_app_deploy() {
     local -a argv=("$@")
     local i=0
@@ -43,7 +44,13 @@ routes_verify_note_app_deploy() {
             value="${argv[i + 1]}"
         fi
         case "${flag}" in
-            -w | --workspace | -g | --group | -a | --application)
+            -w | --workspace | -g | --group)
+                if [[ "${value}" != "default" ]]; then
+                    ROUTES_VERIFY_SKIP_REASON="the deploy command sets ${flag}"
+                    return 0
+                fi
+                ;;
+            -a | --application)
                 ROUTES_VERIFY_SKIP_REASON="the deploy command sets ${flag}"
                 return 0
                 ;;

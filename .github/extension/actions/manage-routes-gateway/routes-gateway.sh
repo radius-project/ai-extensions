@@ -1648,16 +1648,15 @@ route_state() {
 verify_routes() {
     local compiled="${TEMP_DIR}/app.json"
     local verdicts="${TEMP_DIR}/verdicts.json"
+    local targets="${TEMP_DIR}/targets.json"
     local route_kinds
     local identity
     local app
     local declared
     local unnamed
     local controller
-    local targets="[]"
     local listed="false"
     local list_error=""
-    local listing
     local attempt
     local deadline
     local left
@@ -1711,24 +1710,23 @@ verify_routes() {
         fail "could not read the controller of Gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME}"
 
     printf '{}\n' >"${verdicts}"
+    printf '[]\n' >"${targets}"
     deadline=$((SECONDS + VERIFY_SECONDS))
     for ((attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++)); do
         left=$((deadline - SECONDS))
         ((left > 0)) || break
-        if listing="$(
-            app_route_targets "${app}" "${declared}" "${left}" \
-                2>"${TEMP_DIR}/list.err"
-        )"; then
-            targets="${listing}"
+        if app_route_targets "${app}" "${declared}" "${left}" \
+            >"${TEMP_DIR}/listing.json" 2>"${TEMP_DIR}/list.err"; then
+            mv "${TEMP_DIR}/listing.json" "${targets}"
             list_error=""
             listed="true"
         else
             list_error="$(tr '\r\n' '  ' <"${TEMP_DIR}/list.err" | cut -c1-300)"
         fi
         missing="$(
-            jq -c --argjson targets "${targets}" '
+            jq -c --slurpfile targets "${targets}" '
               [.[] | . as $n |
-               select(any($targets[];
+               select(any($targets[0][];
                  (.resourceName | ascii_downcase) == $n) | not)]
             ' <<<"${declared}"
         )"
@@ -1737,24 +1735,26 @@ verify_routes() {
             key="$(jq -r '.key' <<<"${target}")"
             [[ "$(route_state "${verdicts}" "${key}")" == "pending" ]] ||
                 continue
-            ((SECONDS < deadline)) || break
+            left=$((deadline - SECONDS))
+            ((left > 0)) || break
             reads=$((reads + 1))
             route_file="${TEMP_DIR}/route-${reads}.json"
             if kube get \
                 "$(jq -r '.kind | ascii_downcase' <<<"${target}")s.${GATEWAY_API_GROUP}" \
                 "$(jq -r '.name' <<<"${target}")" \
                 -n "$(jq -r '.namespace' <<<"${target}")" \
-                --request-timeout=10s -o json >"${route_file}" &&
+                --request-timeout="$((left < 10 ? left : 10))s" \
+                -o json >"${route_file}" &&
                 verdict="$(route_verdict "${controller}" <"${route_file}")"; then
                 record_verdict "${verdicts}" "${key}" "${target}" \
                     "${verdict}" "${route_file}"
             fi
-        done < <(jq -c '.[]' <<<"${targets}")
+        done < <(jq -c '.[]' "${targets}")
         unresolved="$(
-            jq --argjson targets "${targets}" --argjson missing "${missing}" \
+            jq --slurpfile targets "${targets}" --argjson missing "${missing}" \
                 --argjson listed "${listed}" '
               . as $verdicts |
-              ([$targets[] |
+              ([$targets[0][] |
                 select(($verdicts[.key].state // "pending") == "pending")] |
                 length) +
               ($missing | length) + (if $listed then 0 else 1 end)
@@ -1763,7 +1763,11 @@ verify_routes() {
         ((unresolved == 0)) && break
         left=$((deadline - SECONDS))
         if ((attempt < RETRY_ATTEMPTS && left > 0)); then
-            sleep "$((RETRY_DELAY < left ? RETRY_DELAY : left))"
+            if [[ "${RETRY_DELAY}" =~ ^[0-9]+$ ]] && ((RETRY_DELAY > left)); then
+                sleep "${left}"
+            else
+                sleep "${RETRY_DELAY}"
+            fi
         fi
     done
 
@@ -1772,11 +1776,16 @@ verify_routes() {
         target="$(jq -c '.target' <<<"${verdict}")"
         route_file="$(jq -r '.routeFile' <<<"${verdict}")"
         candidates=""
-        if [[ "$(jq -r '.kind' <<<"${target}")" == "HTTPRoute" ]]; then
+        # Naming the other route is a hint, so it waits for no one once the
+        # window is over.
+        if [[ "$(jq -r '.kind' <<<"${target}")" == "HTTPRoute" ]] &&
+            ((SECONDS < deadline)); then
             if [[ -z "${all_routes}" ]]; then
                 all_routes="${TEMP_DIR}/all-routes.json"
+                left=$((deadline - SECONDS))
                 kube get "httproutes.${GATEWAY_API_GROUP}" -A \
-                    --request-timeout=10s -o json >"${all_routes}" ||
+                    --request-timeout="$((left < 10 ? left : 10))s" \
+                    -o json >"${all_routes}" ||
                     printf '{"items":[]}\n' >"${all_routes}"
             fi
             candidates="$(
@@ -1807,9 +1816,9 @@ verify_routes() {
     printf '%s\n' "${rejected}" >"${ROUTES_VERIFY_RESULT}"
 
     pending="$(
-        jq -r --argjson targets "${targets}" --argjson missing "${missing}" '
+        jq -r --slurpfile targets "${targets}" --argjson missing "${missing}" '
           . as $verdicts |
-          [($targets[] |
+          [($targets[0][] |
              select(($verdicts[.key].state // "pending") == "pending") |
              .kind + " " + .namespace + "/" + .name),
            ($missing[] | "routes resource \u0027" + . + "\u0027")] |

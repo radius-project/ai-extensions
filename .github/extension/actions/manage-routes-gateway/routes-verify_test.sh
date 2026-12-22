@@ -211,6 +211,7 @@ reset_case() {
     ALL_ROUTES_FAIL="false"
     VERIFY_GATEWAY_VALUE="radius-system/radius"
     VERIFY_SECONDS_VALUE=60
+    RETRY_DELAY_VALUE=0
     ROUTE_READ_SLEEP=0
     RAD_LIST_SLEEP=0
     export ROUTE_READ_SLEEP RAD_LIST_SLEEP
@@ -227,7 +228,8 @@ run_verify() {
         export BICEP_BIN="${BIN}/bicep"
         export VERIFY_GATEWAY="${VERIFY_GATEWAY_VALUE}"
         export ROUTES_VERIFY_RESULT="${RESULT}"
-        export RADIUS_ROUTES_RETRY_ATTEMPTS=3 RADIUS_ROUTES_RETRY_DELAY=0
+        export RADIUS_ROUTES_RETRY_ATTEMPTS=3
+        export RADIUS_ROUTES_RETRY_DELAY="${RETRY_DELAY_VALUE}"
         export RADIUS_ROUTES_VERIFY_SECONDS="${VERIFY_SECONDS_VALUE}"
         export GITHUB_ENV="${TEST_ROOT}/github-env"
         unset TARGET_KUBECONFIG
@@ -408,6 +410,19 @@ assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-ad
 [[ "$(cat "${STATE}/default-shop__httproutes__routes-admin.reads" 2>/dev/null || echo 0)$(cat "${STATE}/default-shop__httproutes__routes-front.reads" 2>/dev/null || echo 0)" == "10" ]] ||
     fail "deadline: expected one route read before the deadline
 $(cat "${CALLS}")"
+grep -qF -- "routes-admin -n default-shop --request-timeout=1s" "${CALLS}" ||
+    fail "deadline: a read must not outlast the time left
+$(cat "${CALLS}")"
+
+# A fractional retry delay still works.
+reset_case
+RETRY_DELAY_VALUE=0.1
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 '[]')" \
+    "$(route_object default-shop routes-front 1 "[$(accepted_parent 1)]")"
+run_verify
+assert_exit 0 "fractional retry delay"
+assert_output "accepted every route of application shop"
 
 # A slow listing uses up the window: it isn't retried and no route is read.
 reset_case

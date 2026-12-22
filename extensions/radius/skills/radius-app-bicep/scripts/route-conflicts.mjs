@@ -59,12 +59,15 @@ function normalizedPath(path) {
   return path.replace(/\/+$/u, "") || "/";
 }
 
+// Headers or query parameters that are absent or an empty list don't narrow the
+// match. Anything else, including an expression, might.
 function isPlainPath(match) {
-  const listed = (value) => Array.isArray(value) && value.length > 0;
+  const unset = (value) =>
+    value === undefined || (Array.isArray(value) && value.length === 0);
   return (
     match.httpMethod === undefined &&
-    !listed(match.httpHeaders) &&
-    !listed(match.httpQueryParams)
+    unset(match.httpHeaders) &&
+    unset(match.httpQueryParams)
   );
 }
 

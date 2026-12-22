@@ -133,6 +133,7 @@ done
 
 for args in "deploy app.bicep -e prod" "deploy app.bicep --environment=prod" \
     "deploy app.bicep -eprod" "deploy app.bicep -e=prod" \
+    "deploy app.bicep -e prod -g default" "deploy app.bicep --workspace=default" \
     "deploy app.bicep -p image=x"; do
     reset
     # shellcheck disable=SC2086

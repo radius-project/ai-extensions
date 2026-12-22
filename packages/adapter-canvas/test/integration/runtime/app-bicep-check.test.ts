@@ -1856,6 +1856,14 @@ describe("route conflicts", () => {
             ]
           }
         ]),
+        computedHeader: route("computed-header", [
+          { matches: [{ httpPath: "/", httpHeaders: "[parameters('h')]" }] }
+        ]),
+        computedQuery: route("computed-query", [
+          {
+            matches: [{ httpPath: "/", httpQueryParams: "[parameters('q')]" }]
+          }
+        ]),
         a: route("a", [{ matches: [{ httpPath: "/a" }, { httpPath: "/" }] }]),
         b: route("b", [{ matches: [{ httpPath: "/b" }, { httpPath: "/" }] }])
       }),
