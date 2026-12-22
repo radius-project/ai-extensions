@@ -366,7 +366,5 @@ export interface RadiusExtensionDependencies {
   withGhcrDockerConfig(
     fn: (env: { DOCKER_CONFIG: string }) => Promise<unknown>
   ): Promise<unknown>;
-  // Whether a client without registry credentials, as a deploy is, can pull an
-  // OCI reference.
   checkAnonymousPull(reference: string): Promise<AnonymousPull>;
 }

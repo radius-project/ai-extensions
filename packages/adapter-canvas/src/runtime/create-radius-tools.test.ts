@@ -4,6 +4,7 @@ import {
   UNSUPPORTED_NO_DOCKERFILE_MESSAGE,
   type DeploymentState
 } from "@radius-project/core";
+import type { AnonymousPull } from "@radius-project/adapter-shared";
 import { createRadiusTools } from "./create-radius-tools.js";
 import {
   createMissingModelHandoffClaims,
@@ -1325,27 +1326,32 @@ describe("RU-10: radius_publish_recipe", () => {
     expect(result).toContain("Published recipe to");
   });
 
-  it("checks the published reference without br: and reports a refusal", async () => {
-    const { tools, deps } = setup();
-    deps.checkAnonymousPull = vi.fn(async () => ({
-      status: "denied" as const,
-      reason: "GHCR refused an anonymous pull with HTTP 401.",
-      name: "acme/widgets/recipe"
-    }));
-    const result = await findTool(tools, "radius_publish_recipe").handler({
-      file: ".radius/recipe.bicep",
-      target: "br:ghcr.io/acme/widgets/recipe:v1"
-    });
-    expect(deps.checkAnonymousPull).toHaveBeenCalledWith(
-      "ghcr.io/acme/widgets/recipe:v1"
-    );
-    expect(result).toContain(
-      "The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull with HTTP 401."
-    );
-    expect(result).toContain(
-      "https://github.com/users/acme/packages/container/widgets%2Frecipe/settings"
-    );
-  });
+  it.each<[AnonymousPull, string]>([
+    [
+      { status: "denied", name: "acme/widgets/recipe" },
+      "The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, make the package ghcr.io/acme/widgets/recipe public: open https://github.com/users/acme/packages/container/widgets%2Frecipe/settings, and under Danger Zone choose Change visibility, then Public. Anyone can then pull the Recipe, and GitHub cannot make a public package private again. Tell the user this step."
+    ],
+    [
+      { status: "unknown", error: new TypeError("fetch failed") },
+      "The deploy pulls Recipes without credentials, so the package must be public. Could not check whether it is: fetch failed"
+    ]
+  ])(
+    "adds to a published Recipe what the deploy can pull: %o",
+    async (pull, expected) => {
+      const { tools, deps } = setup();
+      deps.checkAnonymousPull = vi.fn(async () => pull);
+      const target = "br:ghcr.io/acme/widgets/recipe:v1";
+      expect(
+        await findTool(tools, "radius_publish_recipe").handler({
+          file: ".radius/recipe.bicep",
+          target
+        })
+      ).toBe(
+        `Published recipe to ${target}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type. ${expected}`
+      );
+      expect(deps.checkAnonymousPull).toHaveBeenCalledWith(target);
+    }
+  );
 
   it("surfaces a publish failure as a friendly warning", async () => {
     const { tools, deps } = setup();

@@ -30,17 +30,17 @@ interface Options {
   maxResponseBytes?: number;
 }
 
-// `reason` says what the registry answered, or why nothing was checked, as a
-// sentence. `name` is the GHCR repository that refused, `<owner>/<path>`.
+/**
+ * GHCR's answer to a client without credentials. `denied` names the package
+ * that GHCR refused, as `<owner>/<path>`. `unknown` means that the check got no
+ * clear answer, for example because of a network error or HTTP 503.
+ */
 export type AnonymousPull =
-  | { readonly status: "pullable" | "unknown"; readonly reason: string }
-  | {
-      readonly status: "denied";
-      readonly reason: string;
-      readonly name: string;
-    };
+  | { readonly status: "pullable" }
+  | { readonly status: "denied"; readonly name: string }
+  | { readonly status: "unknown"; readonly error: unknown };
 
-export class RecipeRequestError extends Error {
+class RecipeRequestError extends Error {
   readonly status: number;
 
   constructor(status: number) {
@@ -181,193 +181,81 @@ async function request(
   }
 }
 
-async function anonymousGhcrAuthorization(
-  name: string,
-  options: Options
-): Promise<string> {
-  const tokenResponse = await request(
-    `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
-    "application/json",
-    undefined,
-    undefined,
-    options
-  );
-  const token = parseObject(tokenResponse.bytes).token;
-  if (
-    typeof token !== "string" ||
-    token.length === 0 ||
-    /[\r\n]/u.test(token)
-  ) {
-    throw new Error("Recipe registry did not return an anonymous pull token.");
-  }
-  return `Bearer ${token}`;
-}
-
-// Requests a manifest as a client without credentials. GHCR first needs an
-// anonymous pull token.
-async function anonymousManifest(
+// Requests a manifest as a client without registry credentials. GHCR also needs
+// an anonymous pull token, which it grants only for a public package.
+async function requestManifest(
   host: string,
   name: string,
   reference: string,
   options: Options
 ) {
-  const authorization =
-    host === "ghcr.io" ?
-      await anonymousGhcrAuthorization(name, options)
-    : undefined;
-  const manifest = await request(
+  let authorization: string | undefined;
+  if (host === "ghcr.io") {
+    const tokenResponse = await request(
+      `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
+      "application/json",
+      undefined,
+      undefined,
+      options
+    );
+    const token = parseObject(tokenResponse.bytes).token;
+    if (
+      typeof token !== "string" ||
+      token.length === 0 ||
+      /[\r\n]/u.test(token)
+    ) {
+      throw new Error(
+        "Recipe registry did not return an anonymous pull token."
+      );
+    }
+    authorization = `Bearer ${token}`;
+  }
+  const manifestResponse = await request(
     `https://${host}/v2/${name}/manifests/${reference}`,
     MANIFEST_MEDIA_TYPE,
     authorization,
     undefined,
     options
   );
-  return { authorization, manifest };
+  return { authorization, manifestResponse };
 }
-
-// Checks that a manifest is a Bicep Recipe: an OCI image manifest, with the
-// requested and advertised digest, that has one bounded Bicep template layer.
-function recipeTemplateLayer(
-  response: { bytes: Uint8Array; declaredDigest: string | null },
-  requestedDigest: string | undefined,
-  maxResponseBytes: number
-): { manifestDigest: string; layer: { digest: string; size: number } } {
-  const manifestDigest = digest(response.bytes);
-  if (
-    (requestedDigest && requestedDigest !== manifestDigest) ||
-    (response.declaredDigest && response.declaredDigest !== manifestDigest)
-  ) {
-    throw new Error(
-      "Recipe manifest digest does not match the requested or advertised identity."
-    );
-  }
-  const manifest = parseObject(response.bytes);
-  if (manifest.schemaVersion !== 2 || !Array.isArray(manifest.layers)) {
-    throw new Error("Recipe artifact is not an OCI image manifest.");
-  }
-  const layers = manifest.layers.filter(
-    (layer: unknown) =>
-      isObject(layer) && layer.mediaType === TEMPLATE_MEDIA_TYPE
-  );
-  const layer: unknown = layers[0];
-  if (
-    layers.length !== 1 ||
-    !isObject(layer) ||
-    typeof layer.digest !== "string" ||
-    !DIGEST.test(layer.digest) ||
-    !Number.isSafeInteger(layer.size) ||
-    typeof layer.size !== "number" ||
-    layer.size <= 0 ||
-    layer.size > maxResponseBytes
-  ) {
-    throw new Error(
-      "Recipe manifest must identify one bounded Bicep template layer."
-    );
-  }
-  return { manifestDigest, layer: { digest: layer.digest, size: layer.size } };
-}
-
-const OCI_PATH_COMPONENT = /^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*$/u;
-const OCI_TAG = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/u;
-
-const PULLABLE: AnonymousPull = {
-  status: "pullable",
-  reason: "GHCR served the manifest without credentials."
-};
 
 /**
- * Classify an error that an anonymous pull of the GHCR repository `name` threw.
- * Only a refusal, HTTP 401, 403, or 404, is `denied`. Every other failure is
+ * Check whether the deploy can pull a published Recipe. Radius pulls it with
+ * only the registry secrets that the Environment sets
+ * (pkg/recipes/driver/bicep/bicep.go in radius-project/radius), and the deploy
+ * workflows set none.
+ *
+ * `reference` is `br:ghcr.io/<name>:<tag>` or `br:ghcr.io/<name>@<digest>`. Only
+ * the GHCR anonymous token flow is implemented, so any other reference is
  * `unknown`.
- */
-export function classifyAnonymousPullFailure(
-  error: unknown,
-  name: string
-): AnonymousPull {
-  if (error instanceof RecipeRequestError) {
-    return [401, 403, 404].includes(error.status) ?
-        {
-          status: "denied",
-          reason: `GHCR refused an anonymous pull with HTTP ${error.status}.`,
-          name
-        }
-      : {
-          status: "unknown",
-          reason: `GHCR answered an anonymous pull with HTTP ${error.status}.`
-        };
-  }
-  let reason =
-    "The anonymous pull from GHCR failed with a network error or an unreadable response.";
-  if (error instanceof SyntaxError)
-    reason = "GHCR answered an anonymous pull with malformed JSON.";
-  else if (error instanceof Error && error.name === "AbortError")
-    reason = "The anonymous pull from GHCR timed out.";
-  // Only this module's own messages are safe to repeat; fetch errors are not.
-  else if (error instanceof Error && error.message.startsWith("Recipe "))
-    reason = `The anonymous pull from GHCR failed: ${error.message}`;
-  return { status: "unknown", reason };
-}
-
-/**
- * Check whether a client without credentials can pull a Bicep Recipe, as
- * Radius pulls it when the Environment sets no registry credentials.
- * `reference` is `<registry>/<name>:<tag>` or `<registry>/<name>@sha256:<digest>`.
- *
- * Only the GHCR anonymous token flow is implemented, so other registries
- * return `unknown` without a request.
- *
- * The check asks only for an OCI image manifest, which `rad bicep publish`
- * writes. GHCR answers 404 for a public container image whose manifest is an
- * image index or a Docker manifest, so do not use this check for images.
  */
 export async function checkAnonymousPull(
   reference: string,
-  options: Pick<
-    Options,
-    "fetchImpl" | "fetchTimeoutMs" | "maxResponseBytes"
-  > = {}
+  options: Pick<Options, "fetchImpl"> = {}
 ): Promise<AnonymousPull> {
-  const slash = reference.indexOf("/");
-  // Host names are case-insensitive; OCI repository names are lowercase.
-  const registry = reference.slice(0, slash).toLowerCase();
-  if (slash > 0 && registry !== "ghcr.io") {
+  const [, name, version] =
+    /^br:ghcr\.io\/([^:@]+)[:@](.+)$/u.exec(reference) ?? [];
+  if (name === undefined || version === undefined) {
     return {
       status: "unknown",
-      reason: `Only the GHCR anonymous token flow is implemented, so ${registry} was not checked.`
-    };
-  }
-  const path = reference.slice(slash + 1);
-  const at = path.indexOf("@");
-  const split = at >= 0 ? at : path.lastIndexOf(":");
-  const name = path.slice(0, split);
-  const version = path.slice(split + 1);
-  if (
-    slash <= 0 ||
-    split <= 0 ||
-    !(at >= 0 ? DIGEST.test(version) : OCI_TAG.test(version)) ||
-    !name.split("/").every((part) => OCI_PATH_COMPONENT.test(part))
-  ) {
-    return {
-      status: "unknown",
-      reason: `${reference} is not an OCI reference with a tag or digest, so it was not checked.`
+      error: new Error(`${reference} is not a ghcr.io Recipe reference.`)
     };
   }
   try {
-    const { manifest } = await anonymousManifest(
-      registry,
-      name,
-      version,
-      options
-    );
-    recipeTemplateLayer(
-      manifest,
-      at >= 0 ? version : undefined,
-      options.maxResponseBytes ?? MAX_BYTES
-    );
+    await requestManifest("ghcr.io", name, version, options);
+    return { status: "pullable" };
   } catch (error) {
-    return classifyAnonymousPullFailure(error, name);
+    // GHCR refuses with 401 or 403. It answers 404 only after it grants the
+    // anonymous token, so a 404 does not mean that the package is private.
+    if (
+      error instanceof RecipeRequestError &&
+      (error.status === 401 || error.status === 403)
+    ) {
+      return { status: "denied", name };
+    }
+    return { status: "unknown", error };
   }
-  return PULLABLE;
 }
 
 /** Read public first-party Recipe artifacts without using local registry credentials. */
@@ -424,13 +312,45 @@ export async function resolveRecipeImplementation(
     ) {
       throw new Error("Recipe source contains an invalid repository path.");
     }
-    const { authorization, manifest: manifestResponse } =
-      await anonymousManifest(host, name, reference, options);
-    const { manifestDigest, layer } = recipeTemplateLayer(
-      manifestResponse,
-      match[3],
-      options.maxResponseBytes ?? MAX_BYTES
+    const { authorization, manifestResponse } = await requestManifest(
+      host,
+      name,
+      reference,
+      options
     );
+    const manifestDigest = digest(manifestResponse.bytes);
+    if (
+      (match[3] && match[3] !== manifestDigest) ||
+      (manifestResponse.declaredDigest &&
+        manifestResponse.declaredDigest !== manifestDigest)
+    ) {
+      throw new Error(
+        "Recipe manifest digest does not match the requested or advertised identity."
+      );
+    }
+    const manifest = parseObject(manifestResponse.bytes);
+    if (manifest.schemaVersion !== 2 || !Array.isArray(manifest.layers)) {
+      throw new Error("Recipe artifact is not an OCI image manifest.");
+    }
+    const layers = manifest.layers.filter(
+      (layer: unknown) =>
+        isObject(layer) && layer.mediaType === TEMPLATE_MEDIA_TYPE
+    );
+    const layer: unknown = layers[0];
+    if (
+      layers.length !== 1 ||
+      !isObject(layer) ||
+      typeof layer.digest !== "string" ||
+      !DIGEST.test(layer.digest) ||
+      !Number.isSafeInteger(layer.size) ||
+      typeof layer.size !== "number" ||
+      layer.size <= 0 ||
+      layer.size > (options.maxResponseBytes ?? MAX_BYTES)
+    ) {
+      throw new Error(
+        "Recipe manifest must identify one bounded Bicep template layer."
+      );
+    }
     const templateResponse = await request(
       `https://${host}/v2/${name}/blobs/${layer.digest}`,
       TEMPLATE_MEDIA_TYPE,
