@@ -1,0 +1,100 @@
+#!/bin/bash
+
+# Route verification for the "Run rad commands" step. Sourced, not run.
+#
+# After the app deploys, the manage-routes-gateway script checks that the
+# Gateway accepted each of the app's routes. Rad reports success as soon as the
+# route objects exist, so this is the only place a rejected route shows up.
+#
+# The caller owns ROUTES_REJECTED_JSON, which the step's EXIT trap writes into
+# rad-commands-result.json.
+
+readonly ROUTES_VERIFY_EXIT_REJECTED=3
+readonly ROUTES_VERIFY_EXIT_INCOMPLETE=4
+
+ROUTES_VERIFY_APP_DEPLOYED=false
+ROUTES_VERIFY_SKIP_REASON=""
+
+# Records a successful deploy of the app file from its rad argv (the verb and
+# the file are optional). A deploy that names another workspace, resource
+# group, application, or environment went somewhere this check can't see, so
+# the check is skipped with a warning instead.
+routes_verify_note_app_deploy() {
+    local -a argv=("$@")
+    local i=0
+    local token
+    local flag
+    local value
+
+    ROUTES_VERIFY_APP_DEPLOYED=true
+    while ((i < ${#argv[@]})); do
+        token="${argv[i]}"
+        flag="${token%%=*}"
+        value=""
+        if [[ "${token}" == *=* ]]; then
+            value="${token#*=}"
+        elif ((i + 1 < ${#argv[@]})); then
+            value="${argv[i + 1]}"
+        fi
+        case "${flag}" in
+            -w | --workspace | -g | --group | -a | --application)
+                ROUTES_VERIFY_SKIP_REASON="the deploy command sets ${flag}"
+                return 0
+                ;;
+            -e | --environment)
+                if [[ "${value}" != "${ENVIRONMENT}" ]]; then
+                    ROUTES_VERIFY_SKIP_REASON="the deploy command targets another environment"
+                    return 0
+                fi
+                ;;
+        esac
+        i=$((i + 1))
+    done
+}
+
+# Returns non-zero only when the Gateway rejected a route. Every other outcome
+# keeps the deploy's result: verification that can't finish only warns.
+run_routes_verification() {
+    local script="$1"
+    local result_file
+    local code=0
+
+    [[ "${ROUTES_VERIFY_APP_DEPLOYED}" == "true" ]] || return 0
+    if [[ -n "${ROUTES_VERIFY_SKIP_REASON}" ]]; then
+        echo "::warning::Route verification skipped: ${ROUTES_VERIFY_SKIP_REASON}."
+        return 0
+    fi
+
+    result_file="$(mktemp)"
+    echo "::group::Verify routes"
+    MODE=verify \
+        ENVIRONMENT_NAME="${ENVIRONMENT}" \
+        APP_FILE="${APP_FILE}" \
+        TARGET_KUBECONFIG="${RADIUS_TARGET_KUBECONFIG:-}" \
+        VERIFY_GATEWAY="${RADIUS_ROUTES_VERIFY_GATEWAY:-}" \
+        ROUTES_VERIFY_RESULT="${result_file}" \
+        bash "${script}" || code=$?
+    echo "::endgroup::"
+
+    case "${code}" in
+        0 | "${ROUTES_VERIFY_EXIT_INCOMPLETE}") ;;
+        "${ROUTES_VERIFY_EXIT_REJECTED}")
+            # The caller's EXIT trap writes ROUTES_REJECTED_JSON.
+            # shellcheck disable=SC2034
+            if ! ROUTES_REJECTED_JSON="$(
+                jq -ce 'if type == "array" and length > 0 then .
+                        else error("no rejected routes") end' \
+                    "${result_file}"
+            )"; then
+                # shellcheck disable=SC2034
+                ROUTES_REJECTED_JSON='[]'
+            fi
+            ;;
+        *)
+            echo "::warning::Route verification stopped unexpectedly (exit ${code}); the deploy result stands."
+            code=0
+            ;;
+    esac
+    rm -f "${result_file}"
+    [[ "${code}" != "${ROUTES_VERIFY_EXIT_REJECTED}" ]]
+}

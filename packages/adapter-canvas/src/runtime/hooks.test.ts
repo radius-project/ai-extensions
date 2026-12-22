@@ -712,6 +712,20 @@ describe("deployRepairHandoffPrompt", () => {
     expect(out).toMatch(/infrastructure or environment failure/i);
   });
 
+  it("leaves a route the Gateway rejected to the user", () => {
+    // Fixing a route conflict means choosing a hostname, path, or Gateway,
+    // possibly for another application's route, so the agent must not guess.
+    const out = deployRepairHandoffPrompt("octo/app", "main", {
+      error:
+        "Gateway radius-system/radius did not accept HTTPRoute default-shop/routes-abc: RuleMatchConflict."
+    });
+    const line = out
+      .split("\n")
+      .find((text) => text.includes("a route a Gateway rejected"));
+    expect(line).toContain("needs the user, not a model repair");
+    expect(line).toContain("do not redeploy");
+  });
+
   it("still renders without an error message or run URL", () => {
     const out = deployRepairHandoffPrompt("", "", {});
     expect(out).toContain("reported a failure with no error text");

@@ -21,6 +21,10 @@ readonly DEFAULT_ROUTES_SOURCE_PREFIX="ghcr.io/radius-project/kube-recipes/route
 readonly WAIT_TIMEOUT="${RADIUS_ROUTES_WAIT_TIMEOUT:-5m}"
 readonly RETRY_DELAY="${RADIUS_ROUTES_RETRY_DELAY:-5}"
 readonly RETRY_ATTEMPTS="${RADIUS_ROUTES_RETRY_ATTEMPTS:-12}"
+readonly KUBE_NAME_PAIR_PATTERN='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+readonly GATEWAY_API_GROUP="gateway.networking.k8s.io"
+readonly EXIT_ROUTES_REJECTED=3
+readonly EXIT_VERIFY_INCOMPLETE=4
 
 readonly -a REQUIRED_CRDS=(
     "gatewayclasses.gateway.networking.k8s.io"
@@ -64,6 +68,8 @@ GATEWAY_NAME="${GATEWAY_NAME-}"
 GATEWAY_NAMESPACE="${GATEWAY_NAMESPACE-}"
 GATEWAY_EXPLICIT="${GATEWAY_EXPLICIT:-false}"
 EXPOSURE="${EXPOSURE:-}"
+VERIFY_GATEWAY="${VERIFY_GATEWAY:-}"
+ROUTES_VERIFY_RESULT="${ROUTES_VERIFY_RESULT:-}"
 
 declare -a KUBE_ARGS=()
 declare -a HELM_KUBE_ARGS=()
@@ -78,8 +84,22 @@ cleanup_temp() {
 trap cleanup_temp EXIT
 
 fail() {
+    # Verify mode runs after a successful deploy. When it can't reach a
+    # verdict, the deploy keeps its result and the run gets a warning.
+    if [[ "${MODE}" == "verify" ]]; then
+        echo "::warning::Could not verify routes: $(escape_annotation "$*")" >&2
+        exit "${EXIT_VERIFY_INCOMPLETE}"
+    fi
     echo "::error::$*" >&2
     exit 1
+}
+
+escape_annotation() {
+    local value="$1"
+    value="${value//'%'/'%25'}"
+    value="${value//$'\r'/'%0D'}"
+    value="${value//$'\n'/'%0A'}"
+    printf '%s' "${value}"
 }
 
 kube() {
@@ -112,8 +132,8 @@ require_gateway_tools() {
 
 validate_basic_inputs() {
     case "${MODE}" in
-        ensure | cleanup) ;;
-        *) fail "mode must be 'ensure' or 'cleanup', got '${MODE}'" ;;
+        ensure | verify | cleanup) ;;
+        *) fail "mode must be 'ensure', 'verify', or 'cleanup', got '${MODE}'" ;;
     esac
     [[ -n "${ENVIRONMENT_NAME}" ]] ||
         fail "environment-name is required"
@@ -150,6 +170,10 @@ validate_gateway_inputs() {
         GATEWAY_NAMESPACE="${DEFAULT_GATEWAY_NAMESPACE}"
     fi
 
+    use_target_kubeconfig
+}
+
+use_target_kubeconfig() {
     if [[ -n "${TARGET_KUBECONFIG}" ]]; then
         if [[ ! -f "${TARGET_KUBECONFIG}" ||
             ! -r "${TARGET_KUBECONFIG}" ]]; then
@@ -164,7 +188,7 @@ compile_app() {
     local bicep_bin="${BICEP_BIN:-${BICEP:-${HOME}/.rad/bin/bicep}}"
     local output="$1"
 
-    [[ -n "${APP_FILE}" ]] || fail "app-file is required in ensure mode"
+    [[ -n "${APP_FILE}" ]] || fail "app-file is required in ${MODE} mode"
     [[ -f "${APP_FILE}" ]] || fail "application file not found at ${APP_FILE}"
     if [[ -d "${bicep_bin}" ]]; then
         bicep_bin="${bicep_bin}/bicep"
@@ -1164,9 +1188,22 @@ delete_owned_crds() {
     done <<<"${states}"
 }
 
+# Tells the deploy which Gateway its default-Recipe routes attach to, so it can
+# check each route's status after `rad deploy`. Cleared first, so a run that
+# stops on a no-op path never leaves an earlier value behind.
+publish_verify_gateway() {
+    local gateway="$1"
+    [[ -n "${GITHUB_ENV:-}" ]] || return 0
+    if [[ -n "${gateway}" && ! "${gateway}" =~ ${KUBE_NAME_PAIR_PATTERN} ]]; then
+        fail "Gateway ${gateway} is not a valid namespace/name pair"
+    fi
+    printf 'RADIUS_ROUTES_VERIFY_GATEWAY=%s\n' "${gateway}" >>"${GITHUB_ENV}"
+}
+
 ensure_gateway() {
     local compiled="${TEMP_DIR}/app.json"
     local route_kinds
+    publish_verify_gateway ""
     compile_app "${compiled}"
     route_kinds="$(app_route_kinds "${compiled}")" ||
         fail "compiled application template has invalid resources data"
@@ -1184,6 +1221,7 @@ ensure_gateway() {
     require_gateway_tools
     if [[ "${GATEWAY_EXPLICIT}" == "true" ]]; then
         validate_byo "${route_kinds}"
+        publish_verify_gateway "${GATEWAY_NAMESPACE}/${GATEWAY_NAME}"
         return 0
     fi
 
@@ -1200,6 +1238,7 @@ ensure_gateway() {
     create_gateway_if_missing
     validate_managed_gateway_ready
     validate_envoy_service
+    publish_verify_gateway "${GATEWAY_NAMESPACE}/${GATEWAY_NAME}"
     echo "Routes Gateway is ready with $(desired_service_type) exposure."
 }
 
@@ -1298,15 +1337,468 @@ cleanup_gateway() {
     echo "Unused Radius-owned routes Gateway infrastructure removed."
 }
 
+# Shared jq definitions for reading Gateway API route status. A route's parent
+# entry counts only when it names our Gateway (with the spec's defaults for
+# namespace, group, and kind) and comes from the GatewayClass's controller.
+# Each condition counts only for the route's current generation, so a verdict
+# left over from an earlier deploy is never read as this deploy's verdict.
+# shellcheck disable=SC2016  # jq variables, not shell expansions
+readonly ROUTE_STATUS_JQ='
+  def parent_verdict($gw_ns; $gw_name; $controller; $group):
+    (.metadata.namespace // "") as $route_ns |
+    (.metadata.generation // 0) as $gen |
+    [
+      (.status.parents // [])[] |
+      select(.controllerName == $controller) |
+      select(
+        (.parentRef.name // "") == $gw_name and
+        (.parentRef.namespace // $route_ns) == $gw_ns and
+        ((.parentRef.group // $group) |
+          if . == "" then $group else . end) == $group and
+        (.parentRef.kind // "Gateway") == "Gateway"
+      ) |
+      [(.conditions // [])[] |
+        select((.observedGeneration // $gen) >= $gen)] as $current |
+      ([$current[] |
+        select(.type == "PartiallyInvalid" and .status == "True")][0]
+      ) as $partial |
+      ([$current[] | select(.type == "Accepted")][0]) as $accepted |
+      if $partial != null then
+        {state: "rejected", partial: true,
+         reason: ($partial.reason // ""), message: ($partial.message // "")}
+      elif $accepted.status == "False" then
+        {state: "rejected", partial: false,
+         reason: ($accepted.reason // ""),
+         message: ($accepted.message // "")}
+      elif $accepted.status == "True" then {state: "accepted"}
+      else {state: "pending"}
+      end
+    ] as $verdicts |
+    if ($verdicts | length) == 0 then {state: "pending"}
+    elif any($verdicts[]; .state == "rejected") then
+      first($verdicts[] | select(.state == "rejected"))
+    elif all($verdicts[]; .state == "accepted") then {state: "accepted"}
+    else {state: "pending"}
+    end;
+'
+
+# Prints the application name and the declared route names from the compiled
+# template. Either is null when it is not a literal, for example a name built
+# from a parameter.
+app_route_identity() {
+    local compiled="$1"
+    jq -ce '
+      def literal:
+        type == "string" and length > 0 and (startswith("[") | not);
+      def typed($t):
+        ((.type // "") | ascii_downcase) as $x |
+        $x == $t or ($x | startswith($t + "@"));
+      def resources:
+        if type == "object" or type == "array" then
+          .[] | select(type == "object") |
+          if typed("microsoft.resources/deployments") and
+             ((.properties.template.resources // null) != null) then
+            .properties.template.resources | resources
+          else
+            .
+          end
+        else
+          empty
+        end;
+      [.resources | resources] as $all |
+      ([$all[] |
+        select(typed("radius.core/applications") or
+               typed("applications.core/applications")) |
+        .properties.name] | unique) as $apps |
+      [$all[] |
+        select(typed("radius.compute/routes") and
+               ((.existing // false) != true)) |
+        .properties.name] as $routes |
+      {
+        application:
+          (if ($apps | length) == 1 and ($apps[0] | literal) then
+             $apps[0]
+           else
+             null
+           end),
+        routes:
+          (if all($routes[]; literal) then
+             ($routes | map(ascii_downcase) | unique)
+           else
+             null
+           end)
+      }
+    ' "${compiled}"
+}
+
+gateway_controller() {
+    local class_name
+    local controller
+    class_name="$(
+        kube get gateway "${GATEWAY_NAME}" -n "${GATEWAY_NAMESPACE}" \
+            --request-timeout=30s -o jsonpath='{.spec.gatewayClassName}'
+    )" || return 1
+    [[ -n "${class_name}" ]] || return 1
+    controller="$(
+        kube get gatewayclass "${class_name}" --request-timeout=30s \
+            -o jsonpath='{.spec.controllerName}'
+    )" || return 1
+    [[ -n "${controller}" ]] || return 1
+    printf '%s\n' "${controller}"
+}
+
+# Prints the Kubernetes routes behind the application's Radius routes
+# resources, from each resource's recorded output resources. Limited to the
+# declared route names when they are all literal.
+app_route_targets() {
+    local app="$1"
+    local declared="$2"
+    local resources_json
+    resources_json="$(rad resource list --application "${app}" -o json)" ||
+        return 1
+    resources_json="$(
+        jq -sce '
+          if length != 1 then error("expected one JSON document")
+          elif (.[0] | type) == "array" then .[0]
+          elif (.[0].value | type) == "array" then .[0].value
+          elif .[0] == null then []
+          else error("expected an array")
+          end
+        ' <<<"${resources_json}"
+    )" || return 1
+    jq -ce --argjson declared "${declared}" '
+      def kinds: {
+        "httproute": "HTTPRoute", "tlsroute": "TLSRoute",
+        "tcproute": "TCPRoute", "udproute": "UDPRoute"
+      };
+      [
+        .[] | select(type == "object") |
+        select(
+          ((.type // .resourceType // "") | ascii_downcase) as $t |
+          $t == "radius.compute/routes" or
+          ($t | startswith("radius.compute/routes@"))
+        ) |
+        select(
+          $declared == null or
+          (((.name // "") | ascii_downcase) as $n |
+            any($declared[]; . == $n))
+        ) |
+        . as $resource |
+        (.properties.status.outputResources // [])[]? |
+        (.id // empty) | strings |
+        capture(
+          "^/planes/kubernetes/local/namespaces/(?<namespace>[^/]+)" +
+          "/providers/gateway\\.networking\\.k8s\\.io" +
+          "/(?<kind>httproute|tlsroute|tcproute|udproute)/(?<name>[^/]+)$";
+          "i") |
+        {
+          resourceId: ($resource.id // ""),
+          resourceName: ($resource.name // ""),
+          namespace: .namespace,
+          kind: kinds[.kind | ascii_downcase],
+          name: .name,
+          key: (.namespace + "/" + kinds[.kind | ascii_downcase] + "/" +
+                .name)
+        }
+      ] | unique_by(.key)
+    ' <<<"${resources_json}"
+}
+
+route_verdict() {
+    local controller="$1"
+    jq -ce --arg gw_ns "${GATEWAY_NAMESPACE}" --arg gw_name "${GATEWAY_NAME}" \
+        --arg controller "${controller}" --arg group "${GATEWAY_API_GROUP}" \
+        "${ROUTE_STATUS_JQ}"'
+        parent_verdict($gw_ns; $gw_name; $controller; $group)'
+}
+
+# Best effort: names other HTTPRoutes that the Gateway accepted earlier for
+# the same hostnames and matches. It never decides the verdict, so a failed
+# lookup only leaves the hint out.
+conflict_candidates() {
+    local route_json="$1"
+    local all_routes="$2"
+    local controller="$3"
+    jq -r --argjson route "${route_json}" \
+        --arg gw_ns "${GATEWAY_NAMESPACE}" --arg gw_name "${GATEWAY_NAME}" \
+        --arg controller "${controller}" --arg group "${GATEWAY_API_GROUP}" \
+        "${ROUTE_STATUS_JQ}"'
+      def match_key:
+        {
+          path: ((.path // {}) |
+            {type: (.type // "PathPrefix"), value: (.value // "/")}),
+          headers: ((.headers // []) | sort),
+          queryParams: ((.queryParams // []) | sort),
+          method: (.method // null)
+        };
+      def match_keys:
+        [
+          (.spec.rules // [])[] |
+          (if ((.matches // []) | length) == 0 then [{}]
+           else .matches end)[] |
+          match_key
+        ];
+      def order_key:
+        [(.metadata.creationTimestamp // ""),
+         ((.metadata.namespace // "") + "/" + (.metadata.name // ""))];
+      ($route | match_keys) as $route_matches |
+      ($route.spec.hostnames // []) as $route_hosts |
+      ($route | order_key) as $route_order |
+      [
+      (.items // [])[] |
+      select(
+        ((.metadata.namespace // "") + "/" + (.metadata.name // "")) !=
+        (($route.metadata.namespace // "") + "/" +
+         ($route.metadata.name // ""))
+      ) |
+      select(order_key < $route_order) |
+      select(
+        parent_verdict($gw_ns; $gw_name; $controller; $group).state ==
+        "accepted"
+      ) |
+      select(
+        (.spec.hostnames // []) as $hosts |
+        (($hosts | length) == 0 and ($route_hosts | length) == 0) or
+        (($hosts - ($hosts - $route_hosts)) | length) > 0
+      ) |
+      select(
+        match_keys as $matches |
+        any($matches[]; . as $m | any($route_matches[]; . == $m))
+      ) |
+      (.metadata.labels // {}) as $labels |
+      (.metadata.namespace + "/" + .metadata.name) +
+      (if ($labels["radapp.io/application"] // "") != "" then
+         " (application \u0027" + $labels["radapp.io/application"] +
+         "\u0027" +
+         (if ($labels["radapp.io/environment"] // "") != "" then
+            ", environment \u0027" + $labels["radapp.io/environment"] +
+            "\u0027"
+          else "" end) + ")"
+       else "" end)] | join(", ")
+    ' <<<"${all_routes}"
+}
+
+rejection_message() {
+    local app="$1"
+    local target="$2"
+    local verdict="$3"
+    local candidates="$4"
+    jq -r --arg app "${app}" --arg environment "${ENVIRONMENT_NAME}" \
+        --arg gateway "${GATEWAY_NAMESPACE}/${GATEWAY_NAME}" \
+        --arg candidates "${candidates}" --argjson verdict "${verdict}" '
+      ($verdict.message // "" | .[0:500]) as $detail |
+      ($verdict.reason // "") as $reason |
+      (.kind + " " + .namespace + "/" + .name +
+       " (routes resource \u0027" + .resourceName +
+       "\u0027, application \u0027" + $app +
+       "\u0027, environment \u0027" + $environment + "\u0027)") as $route |
+      (if $verdict.partial then
+         "Gateway " + $gateway + " dropped some rules of " + $route
+       else
+         "Gateway " + $gateway + " did not accept " + $route
+       end) +
+      (if $reason != "" then ": " + $reason else "" end) +
+      (if $detail != "" then " (" + $detail + ")" else "" end) + "." +
+      (if $candidates != "" then
+         " It likely conflicts with " + $candidates +
+         ", which the Gateway accepted first."
+       else "" end) +
+      (if $candidates != "" or ($reason | test("conflict"; "i")) then
+         " Two routes on one Gateway cannot serve the same hostname and" +
+         " path. Give one of them a hostname or a different path, or" +
+         " deploy to a different Gateway. Ask the owner before changing" +
+         " another application\u0027s route."
+       else
+         " Check the route and the Gateway\u0027s listeners."
+       end)
+    ' <<<"${target}"
+}
+
+verify_routes() {
+    local compiled="${TEMP_DIR}/app.json"
+    local route_kinds
+    local identity
+    local app
+    local declared
+    local controller
+    local targets="[]"
+    local listed="false"
+    local list_error=""
+    local listing
+    local verdicts="{}"
+    local attempt
+    local target
+    local key
+    local route_json
+    local verdict
+    local unresolved
+    local missing="[]"
+    local all_routes=""
+    local rejected="[]"
+    local candidates
+    local message
+    local pending
+
+    [[ -n "${ROUTES_VERIFY_RESULT}" ]] ||
+        fail "ROUTES_VERIFY_RESULT is required in verify mode"
+    printf '[]\n' >"${ROUTES_VERIFY_RESULT}"
+    if [[ -z "${VERIFY_GATEWAY}" ]]; then
+        echo "No routes Gateway was prepared for the default routes Recipe; route verification is a no-op."
+        return 0
+    fi
+    [[ "${VERIFY_GATEWAY}" =~ ${KUBE_NAME_PAIR_PATTERN} ]] ||
+        fail "routes Gateway '${VERIFY_GATEWAY}' is not a namespace/name pair"
+    GATEWAY_NAMESPACE="${VERIFY_GATEWAY%%/*}"
+    GATEWAY_NAME="${VERIFY_GATEWAY#*/}"
+    use_target_kubeconfig
+    command -v kubectl >/dev/null 2>&1 ||
+        fail "kubectl is required to verify routes"
+
+    compile_app "${compiled}"
+    route_kinds="$(app_route_kinds "${compiled}")" ||
+        fail "compiled application template has invalid resources data"
+    if [[ "${route_kinds}" == "[]" ]]; then
+        echo "Application declares no non-existing Radius.Compute/routes resources; route verification is a no-op."
+        return 0
+    fi
+    identity="$(app_route_identity "${compiled}")" ||
+        fail "could not read the application and routes from ${APP_FILE}"
+    app="$(jq -r '.application // empty' <<<"${identity}")"
+    [[ -n "${app}" ]] ||
+        fail "${APP_FILE} does not declare one application with a literal name"
+    declared="$(jq -c '.routes' <<<"${identity}")"
+    controller="$(gateway_controller)" ||
+        fail "could not read the controller of Gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME}"
+
+    for ((attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++)); do
+        if listing="$(
+            app_route_targets "${app}" "${declared}" 2>"${TEMP_DIR}/list.err"
+        )"; then
+            targets="${listing}"
+            list_error=""
+            listed="true"
+        else
+            list_error="$(tr '\r\n' '  ' <"${TEMP_DIR}/list.err" | cut -c1-300)"
+        fi
+        if [[ "${declared}" != "null" ]]; then
+            missing="$(
+                jq -c --argjson targets "${targets}" '
+                  [.[] | . as $n |
+                   select(any($targets[];
+                     (.resourceName | ascii_downcase) == $n) | not)]
+                ' <<<"${declared}"
+            )"
+        fi
+        while IFS= read -r target; do
+            [[ -n "${target}" ]] || continue
+            key="$(jq -r '.key' <<<"${target}")"
+            if jq -e --arg key "${key}" \
+                '.[$key].state == "accepted" or .[$key].state == "rejected"' \
+                <<<"${verdicts}" >/dev/null; then
+                continue
+            fi
+            if route_json="$(
+                kube get \
+                    "$(jq -r '.kind | ascii_downcase' <<<"${target}")s.${GATEWAY_API_GROUP}" \
+                    "$(jq -r '.name' <<<"${target}")" \
+                    -n "$(jq -r '.namespace' <<<"${target}")" \
+                    --request-timeout=30s -o json
+            )" && verdict="$(route_verdict "${controller}" <<<"${route_json}")"; then
+                verdicts="$(
+                    jq -c --arg key "${key}" --argjson target "${target}" \
+                        --argjson verdict "${verdict}" \
+                        --argjson route "${route_json}" '
+                      .[$key] = ($verdict + {target: $target, route: $route})
+                    ' <<<"${verdicts}"
+                )"
+            else
+                verdicts="$(
+                    jq -c --arg key "${key}" --argjson target "${target}" '
+                      .[$key] = {state: "pending", target: $target}
+                    ' <<<"${verdicts}"
+                )"
+            fi
+        done < <(jq -c '.[]' <<<"${targets}")
+        unresolved="$(
+            jq -n --argjson verdicts "${verdicts}" \
+                --argjson missing "${missing}" --argjson listed "${listed}" '
+              ([$verdicts[] | select(.state == "pending")] | length) +
+              ($missing | length) + (if $listed then 0 else 1 end)
+            '
+        )"
+        ((unresolved == 0)) && break
+        if ((attempt < RETRY_ATTEMPTS)); then
+            sleep "${RETRY_DELAY}"
+        fi
+    done
+
+    while IFS= read -r verdict; do
+        [[ -n "${verdict}" ]] || continue
+        target="$(jq -c '.target' <<<"${verdict}")"
+        candidates=""
+        if [[ "$(jq -r '.kind' <<<"${target}")" == "HTTPRoute" ]]; then
+            if [[ -z "${all_routes}" ]]; then
+                all_routes="$(
+                    kube get "httproutes.${GATEWAY_API_GROUP}" -A \
+                        --request-timeout=30s -o json
+                )" || all_routes='{"items":[]}'
+            fi
+            candidates="$(
+                conflict_candidates "$(jq -c '.route' <<<"${verdict}")" \
+                    "${all_routes}" "${controller}"
+            )" || candidates=""
+        fi
+        message="$(
+            rejection_message "${app}" "${target}" \
+                "$(jq -c 'del(.target, .route)' <<<"${verdict}")" \
+                "${candidates}"
+        )"
+        echo "::error::$(escape_annotation "${message}")"
+        rejected="$(
+            jq -c --argjson target "${target}" --arg message "${message}" \
+                --argjson verdict "${verdict}" '
+              . + [{
+                resourceId: $target.resourceId,
+                resourceName: $target.resourceName,
+                kind: $target.kind,
+                route: ($target.namespace + "/" + $target.name),
+                reason: ($verdict.reason // ""),
+                message: $message
+              }]
+            ' <<<"${rejected}"
+        )"
+    done < <(jq -c '.[] | select(.state == "rejected")' <<<"${verdicts}")
+    printf '%s\n' "${rejected}" >"${ROUTES_VERIFY_RESULT}"
+
+    pending="$(
+        jq -r --argjson verdicts "${verdicts}" '
+          [($verdicts[] | select(.state == "pending") | .target |
+             .kind + " " + .namespace + "/" + .name),
+           (.[] | "routes resource \u0027" + . + "\u0027")] | join(", ")
+        ' <<<"${missing}"
+    )"
+    if [[ "${listed}" != "true" ]]; then
+        echo "::warning::Could not verify routes: failed to list the routes of application ${app}: $(escape_annotation "${list_error}")"
+    elif [[ -n "${pending}" ]]; then
+        echo "::warning::Gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME} reported no verdict in time for: $(escape_annotation "${pending}"). The deploy result does not include them."
+    fi
+    if [[ "${rejected}" != "[]" ]]; then
+        exit "${EXIT_ROUTES_REJECTED}"
+    fi
+    if [[ "${listed}" == "true" && -z "${pending}" ]]; then
+        echo "Gateway ${GATEWAY_NAMESPACE}/${GATEWAY_NAME} accepted every route of application ${app}."
+    fi
+}
+
 main() {
     validate_basic_inputs
     require_detection_tools
     TEMP_DIR="$(mktemp -d)"
-    if [[ "${MODE}" == "ensure" ]]; then
-        ensure_gateway
-    else
-        cleanup_gateway
-    fi
+    case "${MODE}" in
+        ensure) ensure_gateway ;;
+        verify) verify_routes ;;
+        cleanup) cleanup_gateway ;;
+    esac
 }
 
 main "$@"

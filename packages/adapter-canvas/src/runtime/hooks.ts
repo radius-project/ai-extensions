@@ -423,7 +423,7 @@ export function deployRepairHandoffPrompt(
     "",
     "First decide what kind of failure this is:",
     `- A modeling or schema failure points at ${model} — ${modelFailureSummaryList()}. Repair these.`,
-    `- An infrastructure or environment failure (${infrastructureFailureSummaryList()}) is not caused by the app model. Do not repair the model for these: report the failure and the workflow run URL to the user, and do not redeploy.`,
+    `- An infrastructure or environment failure (${infrastructureFailureSummaryList()}), or a route a Gateway rejected, needs the user, not a model repair: report it and the workflow run URL to the user, and do not redeploy.`,
     "",
     `For a modeling or schema failure: use the skill that owns the failing part: radius-app-model for resources, connections, types, images, and ports; radius-app-plan for values that the provider limits; radius-app-complete for settings, credentials, and secrets. Repair ${model} in place; do not regenerate or substitute a different application model.`,
     `Run each of these skills with ${provider ? `\`--provider ${provider}\`, the provider of this deploy` : "`--provider` set to the provider of this deploy"}. After a repair with radius-app-model or radius-app-plan, if \`.radius/app.origin.json\` names a stage, run the later stages again: radius-app-plan if you repaired with radius-app-model, then radius-app-complete.`,

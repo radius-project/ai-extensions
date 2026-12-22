@@ -595,6 +595,26 @@ assert_status_files_differ "deploy-progress.json" "deploy-activity.log"
 assert_status_files_differ "deploy-progress.json" "deploy-controlplane.log"
 assert_status_files_differ "deploy-activity.log" "deploy-controlplane.log"
 
+# A route the Gateway rejected after rad succeeded is published as a failed
+# resource with the Gateway's message, and the run as failed. Other resources
+# and the inventory stay as rad reported them.
+reset_environment
+jq -nc '{outcome: "routes_rejected", exitCode: 1,
+         routesRejected: [{resourceId: "/planes/radius/local/rg/web",
+                           message: "Gateway rejected the web route"}]}' \
+    >"${RESULT_FILE}"
+run_publisher
+assert_exit_zero "rejected route"
+assert_run_state "failed"
+progress_jq '.resources | length == 3' ||
+    fail "rejected route: the resource inventory must not change"
+assert_resource_status "web" "failed"
+assert_resource_status "db" "failed"
+assert_resource_status "queue" "in_progress"
+progress_jq 'any(.resources[];
+    .name == "web" and .message == "Gateway rejected the web route")' ||
+    fail "rejected route: expected the Gateway message on the route's resource"
+
 for empty_list in '[]' 'null'; do
     reset_environment
     export RAD_ENV_LIST_JSON="${empty_list}"
