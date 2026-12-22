@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Gives UCP a GitHub OIDC token for the GCP environment's workload identity
+# provider, and writes the external_account credential configuration that
+# `rad credential register gcp wif` stores. The configuration names the token
+# file and holds no secret. The run-rad-commands action keeps the token fresh.
+name: Radius - Project the GCP OIDC token into UCP
+description: Mount a GitHub OIDC token into UCP and write its GCP credential configuration.
+
+inputs:
+  workload-identity-provider:
+    description: The provider, projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>.
+    required: true
+
+outputs:
+  credential-file:
+    description: Path of the external_account credential configuration.
+    value: ${{ steps.project.outputs.credential-file }}
+  oidc-audience:
+    description: Audience of the GitHub OIDC token, for the token refresher.
+    value: ${{ steps.project.outputs.oidc-audience }}
+
+runs:
+  using: composite
+  steps:
+    - name: Project the GCP OIDC token into UCP
+      id: project
+      shell: bash
+      env:
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload-identity-provider }}
+      run: bash "${GITHUB_ACTION_PATH}/gcp-oidc-credential.sh"

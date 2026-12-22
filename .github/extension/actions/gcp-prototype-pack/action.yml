@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# The gcp-kubernetes recipes and the gcp Bicep extension aren't published yet.
+# This packages the extension from the prototype Radius source, publishes the
+# pack's recipes from the pinned contrib commit into the control plane's
+# registry, and writes a copy of the pack that points at them. The extension
+# fills the repository and commit from GCP_KUBERNETES_RECIPE_PACK in its core
+# package, because the defaults catalog doesn't have the pack yet.
+# Needs setup-control-plane with a prototype.
+name: Radius - Publish the GCP prototype recipes
+description: Package the gcp Bicep extension and publish the gcp-kubernetes recipes into the cluster registry.
+
+inputs:
+  contrib-repository:
+    description: The repository the gcp-kubernetes pack comes from.
+    required: true
+  contrib-ref:
+    description: The commit the gcp-kubernetes pack comes from.
+    required: true
+  app-file:
+    description: Repository-relative application model path. Its directory gets gcp.tgz.
+    required: true
+
+outputs:
+  pack-file:
+    description: The pack, with every recipe source in the cluster registry.
+    value: ${{ steps.publish.outputs.pack-file }}
+  object-storage-type-file:
+    description: The Radius.Storage/objectStorage type definition that allows gcs.
+    value: ${{ steps.publish.outputs.object-storage-type-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Check out the gcp-kubernetes recipes
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ inputs.contrib-repository }}
+        ref: ${{ inputs.contrib-ref }}
+        path: .radius-prototype/contrib
+        persist-credentials: false
+
+    - name: Publish the gcp-kubernetes recipes
+      id: publish
+      shell: bash
+      env:
+        APP_FILE: ${{ inputs.app-file }}
+        CONTRIB_SOURCE: ${{ github.workspace }}/.radius-prototype/contrib
+        PROTOTYPE_SOURCE: ${{ github.workspace }}/.radius-prototype/radius
+      run: bash "${GITHUB_ACTION_PATH}/gcp-prototype-pack.sh"

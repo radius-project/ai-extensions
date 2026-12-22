@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Checks that this workflow's GitHub identity can act in the GCP project: it
+# exchanges a GitHub OIDC token with Google STS through the environment's
+# workload identity provider, then lists one bucket and one Pub/Sub topic.
+# Only reads.
+name: Radius - Check GCP access
+description: Exchange a GitHub OIDC token with Google STS and read the project.
+
+inputs:
+  project-id:
+    description: GCP_PROJECT_ID, already validated.
+    required: true
+  workload-identity-provider:
+    description: GCP_WORKLOAD_IDENTITY_PROVIDER, already validated.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Check GCP access
+      shell: bash
+      env:
+        GCP_PROJECT_ID: ${{ inputs.project-id }}
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload-identity-provider }}
+      run: bash "${GITHUB_ACTION_PATH}/gcp-access-check.sh"

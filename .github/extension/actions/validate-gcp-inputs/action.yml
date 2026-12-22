@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Checks the GCP environment's variables before anything changes, so a value
+# that environment setup never writes stops the run instead of reaching a
+# Bicep file or a gcloud-free API call.
+name: Radius - Check GCP deployment inputs
+description: Validate the GCP environment variables a GCP workflow reads.
+
+inputs:
+  project-id:
+    description: GCP_PROJECT_ID.
+    required: true
+  project-number:
+    description: GCP_PROJECT_NUMBER.
+    required: true
+  region:
+    description: GCP_REGION.
+    required: true
+  workload-identity-provider:
+    description: GCP_WORKLOAD_IDENTITY_PROVIDER, the provider the deploy exchanges its GitHub token with.
+    required: true
+  app-workload-identity-provider:
+    description: GCP_APP_WORKLOAD_IDENTITY_PROVIDER, the provider that trusts the cluster for apps. Optional.
+    required: false
+    default: ""
+  namespace:
+    description: KUBERNETES_NAMESPACE.
+    required: true
+  cluster:
+    description: RADIUS_GCP_CLUSTER, kind or runner.
+    required: true
+  fake:
+    description: RADIUS_GCP_FAKE, true or false.
+    required: false
+    default: "false"
+  bucket-prefix:
+    description: GCP_BUCKET_PREFIX. Required when require-bucket-prefix is "true".
+    required: false
+    default: ""
+  require-bucket-prefix:
+    description: Set to "true" when the run deploys the gcp-kubernetes pack.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Check GCP deployment inputs
+      shell: bash
+      env:
+        GCP_PROJECT_ID: ${{ inputs.project-id }}
+        GCP_PROJECT_NUMBER: ${{ inputs.project-number }}
+        GCP_REGION: ${{ inputs.region }}
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload-identity-provider }}
+        GCP_APP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.app-workload-identity-provider }}
+        KUBERNETES_NAMESPACE: ${{ inputs.namespace }}
+        RADIUS_GCP_CLUSTER: ${{ inputs.cluster }}
+        RADIUS_GCP_FAKE: ${{ inputs.fake }}
+        GCP_BUCKET_PREFIX: ${{ inputs.bucket-prefix }}
+        REQUIRE_BUCKET_PREFIX: ${{ inputs.require-bucket-prefix }}
+      run: bash "${GITHUB_ACTION_PATH}/validate-gcp-inputs.sh"

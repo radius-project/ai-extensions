@@ -1,6 +1,7 @@
 # yaml-language-server: $schema=https://www.schemastore.org/github-action.json
 ---
-# Provider-agnostic resource delete shared by delete-azure.yml and delete-aws.yml.
+# Provider-agnostic resource delete shared by delete-azure.yml, delete-aws.yml,
+# and delete-gcp.yml.
 # Runs after restore-state (rad startup) has brought back the control-plane state,
 # so the environment, its recipe packs, the application, and the Terraform recipe
 # state all exist and recipe deletes can run. Deletes a single application or
@@ -40,6 +41,12 @@ inputs:
     description: Region of the EKS cluster. Required with aws-role-arn.
     required: false
     default: ""
+  gcp-oidc-audience:
+    description: >-
+      Audience of the GCP workload identity provider UCP exchanges its GitHub
+      OIDC token with. When set, that token is refreshed while deletion runs.
+    required: false
+    default: ""
   force:
     description: >-
       Pass --force so the delete proceeds even when a resource is stranded in a non-terminal
@@ -62,6 +69,7 @@ runs:
         RADIUS_AWS_ROLE_ARN: ${{ inputs.aws-role-arn }}
         RADIUS_AWS_EKS_CLUSTER_NAME: ${{ inputs.aws-eks-cluster-name }}
         RADIUS_AWS_REGION: ${{ inputs.aws-region }}
+        GCP_OIDC_AUDIENCE: ${{ inputs.gcp-oidc-audience }}
         FORCE_DELETE: ${{ inputs.force }}
       run: |
         # pipefail so a failed `rad` whose output is piped through `tee` is detected
@@ -177,6 +185,16 @@ runs:
             exit 1
           fi
           bash "$AWS_TOKEN_REFRESH_SCRIPT" --watch &
+          OIDC_REFRESH_PID=$!
+        fi
+        if [ -n "${GCP_OIDC_AUDIENCE:-}" ]; then
+          GCP_TOKEN_REFRESH_SCRIPT="$GITHUB_ACTION_PATH/../../scripts/refresh-gcp-oidc-token.sh"
+          if ! bash "$GCP_TOKEN_REFRESH_SCRIPT" --prepare; then
+            OUTCOME="failed"
+            EXIT=1
+            exit 1
+          fi
+          bash "$GCP_TOKEN_REFRESH_SCRIPT" --watch &
           OIDC_REFRESH_PID=$!
         fi
 

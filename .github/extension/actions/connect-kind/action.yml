@@ -1,0 +1,15 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Points Radius at a kind cluster that a self-hosted runner shares a Docker
+# network with. It writes RADIUS_TARGET_KUBECONFIG, the same file every
+# cluster connection writes, so the steps after it don't depend on where the
+# cluster runs. The runner supplies the kubeconfig; see connect-kind.sh.
+name: Radius - Connect to a kind cluster
+description: Write the target kubeconfig for the kind cluster on the runner's Docker network.
+
+runs:
+  using: composite
+  steps:
+    - name: Connect to the kind cluster
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/connect-kind.sh"

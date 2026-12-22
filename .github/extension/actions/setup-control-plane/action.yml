@@ -5,7 +5,8 @@
 # k3d control-plane cluster, stores the target-cluster kubeconfig as a Secret, and
 # installs Radius. Reads RADIUS_TARGET_KUBECONFIG from the job environment (exported
 # via $GITHUB_ENV by the caller). The optional release override is an input;
-# it may select edge only when the caller also sets allow-edge.
+# it may select edge only when the caller also sets allow-edge. A prototype
+# replaces the release: see install-prototype.sh.
 name: Radius - Set up control plane
 description: Install tooling, create the ephemeral k3d control plane, and install Radius.
 
@@ -27,6 +28,19 @@ inputs:
       they don't need the key. Needs a registry login and RADIUS_STATE_REGISTRY.
     required: false
     default: "false"
+  prototype:
+    description: >-
+      Optional JSON object naming a prototype Radius build to install instead
+      of a release: the registry and tag of its images, and the Radius commit
+      its CLI and chart come from. Only the GCP templates set it.
+    required: false
+    default: ""
+  gcp-fake:
+    description: >-
+      Set to "true" to run the prototype's GCP fake and point UCP's GCP plane at
+      it, so nothing calls Google. Requires prototype.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -46,16 +60,51 @@ runs:
         TAG="${K3D_VERSION}" bash install-k3d.sh
         rm -f install-k3d.sh
 
+    - name: Check the prototype pins
+      if: ${{ inputs.prototype != '' }}
+      shell: bash
+      env:
+        RADIUS_PROTOTYPE: ${{ inputs.prototype }}
+        RADIUS_GCP_FAKE: ${{ inputs.gcp-fake }}
+      run: bash "${GITHUB_ACTION_PATH}/install-prototype.sh" check
+
+    - name: Refuse the GCP fake without a prototype
+      if: ${{ inputs.prototype == '' && inputs.gcp-fake == 'true' }}
+      shell: bash
+      run: |
+        echo "::error::The GCP fake comes from a prototype Radius build, and none is set."
+        exit 1
+
     - name: Create ephemeral Radius control plane cluster
       shell: bash
       env:
         GITHUB_WORKSPACE_SAFE: ${{ github.workspace }}
+        RADIUS_PROTOTYPE: ${{ inputs.prototype }}
       run: |
+        # A prototype's images are copied into a registry the cluster pulls
+        # from over plain HTTP. See install-prototype.sh for its names.
+        CLUSTER_FLAGS=()
+        if [ -n "$RADIUS_PROTOTYPE" ]; then
+          CLUSTER_FLAGS+=(--registry-create "k3d-radius-registry:0.0.0.0:5050")
+        fi
+        # A self-hosted runner in a container sets RADIUS_RUNNER_DOCKER_NETWORK
+        # to the Docker network it shares with the target cluster. k3d joins
+        # it, and the runner reaches the API through the load balancer's name:
+        # the kubeconfig's host port is the runner container itself from here.
+        # Volume paths are host paths, so such a runner's work directory must
+        # be mounted at the same path it has on the host.
+        if [ -n "${RADIUS_RUNNER_DOCKER_NETWORK:-}" ]; then
+          CLUSTER_FLAGS+=(--network "$RADIUS_RUNNER_DOCKER_NETWORK")
+        fi
         k3d cluster create radius-cp \
           --volume /var/run/docker.sock:/var/run/docker.sock \
           --volume "${GITHUB_WORKSPACE_SAFE}/:/app/demo" \
           --k3s-arg "--disable=traefik@server:*" \
+          "${CLUSTER_FLAGS[@]}" \
           --wait
+        if [ -n "${RADIUS_RUNNER_DOCKER_NETWORK:-}" ]; then
+          kubectl config set-cluster k3d-radius-cp --server=https://k3d-radius-cp-serverlb:6443
+        fi
         timeout 120s bash "${GITHUB_ACTION_PATH}/wait-for-control-plane.sh"
 
     # install.sh only needs the oras CLI for edge builds. Kept so switching back
@@ -63,7 +112,32 @@ runs:
     - name: Install oras
       uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
 
+    - name: Check out the prototype Radius source
+      if: ${{ inputs.prototype != '' }}
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: radius-project/radius
+        ref: ${{ env.RADIUS_PROTOTYPE_COMMIT }}
+        path: .radius-prototype/radius
+        persist-credentials: false
+
+    - name: Set up Go for the prototype CLI
+      if: ${{ inputs.prototype != '' }}
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version-file: .radius-prototype/radius/go.mod
+        cache-dependency-path: .radius-prototype/radius/go.sum
+
+    - name: Install the prototype Radius CLI and images
+      if: ${{ inputs.prototype != '' }}
+      shell: bash
+      env:
+        RADIUS_GCP_FAKE: ${{ inputs.gcp-fake }}
+        PROTOTYPE_SOURCE: ${{ github.workspace }}/.radius-prototype/radius
+      run: bash "${GITHUB_ACTION_PATH}/install-prototype.sh" install "$PROTOTYPE_SOURCE"
+
     - name: Install Radius CLI
+      if: ${{ inputs.prototype == '' }}
       shell: bash
       env:
         # Install the CLI from a pinned stable Radius release; `rad install kubernetes`
@@ -118,6 +192,10 @@ runs:
 
     - name: Install Radius on control plane
       shell: bash
+      env:
+        RADIUS_PROTOTYPE: ${{ inputs.prototype }}
+        RADIUS_GCP_FAKE: ${{ inputs.gcp-fake }}
+        PROTOTYPE_SOURCE: ${{ github.workspace }}/.radius-prototype/radius
       run: |
         # When a target kubeconfig is present, enable the chart's targetCluster
         # seam. It mounts the target-kubeconfig secret into applications-rp,
@@ -133,6 +211,29 @@ runs:
         TARGET_FLAGS=()
         if [ -f "$RADIUS_TARGET_KUBECONFIG" ]; then
           TARGET_FLAGS+=(--set global.targetCluster.enabled=true)
+        fi
+        # A prototype installs its own chart with the images copied into the
+        # cluster's registry. The GCP fake stands in for Google, and UCP sends
+        # it a static token instead of a registered credential.
+        if [ -n "$RADIUS_PROTOTYPE" ]; then
+          CLUSTER_REGISTRY="$RADIUS_CLUSTER_REGISTRY/radius"
+          TARGET_FLAGS+=(
+            --chart "$PROTOTYPE_SOURCE/deploy/Chart/"
+            --set global.imageRegistry="$CLUSTER_REGISTRY"
+            --set global.imageTag="$RADIUS_PROTOTYPE_TAG"
+            --set de.image="$CLUSTER_REGISTRY/deployment-engine"
+            --set de.tag="$RADIUS_PROTOTYPE_TAG"
+            --set dashboard.enabled=false
+          )
+          if [ "$RADIUS_GCP_FAKE" = true ]; then
+            kubectl create namespace radius-system --dry-run=client -o yaml | kubectl apply -f -
+            sed "s#image: gcp-fake:dev#image: $CLUSTER_REGISTRY/gcp-fake:$RADIUS_PROTOTYPE_TAG#" \
+              "$PROTOTYPE_SOURCE/deploy/gcp-fake/gcp-fake.yaml" | kubectl apply -f -
+            TARGET_FLAGS+=(
+              --set ucp.gcp.endpoint=http://gcp-fake.radius-system:8080
+              --set ucp.gcp.staticToken=fake-token
+            )
+          fi
         fi
         rad install kubernetes \
           --set database.enabled=true \

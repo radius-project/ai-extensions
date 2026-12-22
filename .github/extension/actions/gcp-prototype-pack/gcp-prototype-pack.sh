@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+# See action.yml. Reads the registry names install-prototype.sh exported.
+
+set -euo pipefail
+
+fail() {
+    echo "::error::$*" >&2
+    exit 1
+}
+
+for variable in RADIUS_CLUSTER_REGISTRY_CLIENT RADIUS_CLUSTER_REGISTRY_IN_CLUSTER; do
+    [[ -n "${!variable:-}" ]] || fail "${variable} is not set. The GCP recipes need a prototype control plane."
+done
+[[ -f "${PROTOTYPE_SOURCE}/hack/bicep-types-gcp/generated/index.json" ]] ||
+    fail "The prototype Radius source has no GCP Bicep types."
+readonly PACK="recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep"
+[[ -f "${CONTRIB_SOURCE}/${PACK}" ]] || fail "resource-types-contrib has no ${PACK} at this commit."
+
+# rad downloads Bicep on first use. Its binary is bicep or rad-bicep,
+# depending on the Radius version.
+rad bicep download >/dev/null
+bicep="${HOME}/.rad/bin/bicep"
+[[ -x "${bicep}" ]] || bicep="${HOME}/.rad/bin/rad-bicep"
+[[ -x "${bicep}" ]] || fail "rad didn't download Bicep."
+
+extension="${RUNNER_TEMP}/gcp.tgz"
+"${bicep}" publish-extension "${PROTOTYPE_SOURCE}/hack/bicep-types-gcp/generated/index.json" \
+    --target "${extension}" --force
+# The app's bicepconfig.json maps gcp to ./gcp.tgz next to it.
+cp "${extension}" "$(dirname "${APP_FILE}")/gcp.tgz"
+
+pack_file="${RUNNER_TEMP}/gcp-kubernetes.local.bicep"
+(
+    cd "${CONTRIB_SOURCE}"
+    GCP_BICEP_EXTENSION="${extension}" bash .github/scripts/update-bicepconfig.sh
+    RECIPE_REGISTRY_HOST="${RADIUS_CLUSTER_REGISTRY_CLIENT}" \
+        RECIPE_REGISTRY_CLUSTER_HOST="${RADIUS_CLUSTER_REGISTRY_IN_CLUSTER}" \
+        bash .github/scripts/prepare-local-recipe-pack.sh "${PACK}" "${pack_file}"
+)
+{
+    printf 'pack-file=%s\n' "${pack_file}"
+    printf 'object-storage-type-file=%s\n' "${CONTRIB_SOURCE}/Storage/objectStorage/objectStorage.yaml"
+} >>"${GITHUB_OUTPUT}"
+echo "Published the gcp-kubernetes recipes to ${RADIUS_CLUSTER_REGISTRY_IN_CLUSTER}."

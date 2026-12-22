@@ -34,7 +34,7 @@ on:
         required: false
         default: ''
       expected_provider:
-        description: 'Expected provider (azure or aws). The run fails if the GitHub Environment does not match it'
+        description: 'Expected provider (azure, aws, or gcp). The run fails if the GitHub Environment does not match it'
         required: false
         default: ''
 
@@ -65,11 +65,13 @@ jobs:
         env:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           EXPECTED_PROVIDER: ${{ inputs.expected_provider }}
           # GitHub prints a step's script in the run log, so messages live here,
           # where only the one that fires reads as an annotation.
           AZURE_CLIENT_ID_SET: "AZURE_CLIENT_ID is set for this AWS environment, usually as a repository variable. Move AZURE_CLIENT_ID off the repository and onto each Azure GitHub environment, where Radius Canvas sets it, then retry."
           AWS_ROLE_ARN_MISSING: "AWS_ROLE_ARN is not set on this GitHub environment, so it does not match the approved AWS provider."
+          GCP_PROVIDER_MISSING: "GCP_WORKLOAD_IDENTITY_PROVIDER is not set on this GitHub environment, or AZURE_CLIENT_ID or AWS_ROLE_ARN is, so it does not match the approved GCP provider."
         run: |
           # Repository variables show through here too, so an AWS environment
           # in a repository with AZURE_CLIENT_ID would otherwise pick Azure.
@@ -82,8 +84,13 @@ jobs:
               echo "::error::$AWS_ROLE_ARN_MISSING"
               exit 1
             fi
+          elif [ "$EXPECTED_PROVIDER" = gcp ]; then
+            if [ -z "$GCP_WORKLOAD_IDENTITY_PROVIDER" ] || [ -n "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+              echo "::error::$GCP_PROVIDER_MISSING"
+              exit 1
+            fi
           elif [ -n "$EXPECTED_PROVIDER" ]; then
-            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ]; then
+            if [ "$EXPECTED_PROVIDER" != azure ] || [ -z "$AZURE_CLIENT_ID" ] || [ -n "$AWS_ROLE_ARN" ] || [ -n "$GCP_WORKLOAD_IDENTITY_PROVIDER" ]; then
               echo "The GitHub Environment does not match the approved Azure provider." >&2
               exit 1
             fi
@@ -92,8 +99,10 @@ jobs:
             echo "provider=azure" >> "$GITHUB_OUTPUT"
           elif [ -n "$AWS_ROLE_ARN" ]; then
             echo "provider=aws" >> "$GITHUB_OUTPUT"
+          elif [ -n "$GCP_WORKLOAD_IDENTITY_PROVIDER" ]; then
+            echo "provider=gcp" >> "$GITHUB_OUTPUT"
           else
-            echo "No AZURE_CLIENT_ID or AWS_ROLE_ARN set on this environment." >&2
+            echo "No AZURE_CLIENT_ID, AWS_ROLE_ARN, or GCP_WORKLOAD_IDENTITY_PROVIDER set on this environment." >&2
             echo "provider=none" >> "$GITHUB_OUTPUT"
             exit 1
           fi
@@ -115,6 +124,18 @@ jobs:
     needs: detect
     if: ${{ needs.detect.outputs.provider == 'aws' }}
     uses: ./.github/workflows/delete-environment-aws.yml
+    with:
+      expected_provider: ${{ inputs.expected_provider }}
+      environment: ${{ inputs.environment || '{{ENV}}' }}
+      resource_type: environment
+      name: ${{ inputs.environment_name || inputs.environment || '{{ENV}}' }}
+    secrets: inherit
+
+  gcp:
+    name: GCP
+    needs: detect
+    if: ${{ needs.detect.outputs.provider == 'gcp' }}
+    uses: ./.github/workflows/delete-environment-gcp.yml
     with:
       expected_provider: ${{ inputs.expected_provider }}
       environment: ${{ inputs.environment || '{{ENV}}' }}

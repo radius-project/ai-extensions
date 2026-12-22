@@ -80,6 +80,12 @@ inputs:
     description: Region of the EKS cluster. Required with aws-role-arn.
     required: false
     default: ""
+  gcp-oidc-audience:
+    description: >-
+      Audience of the GCP workload identity provider UCP exchanges its GitHub
+      OIDC token with. When set, that token is refreshed while commands run.
+    required: false
+    default: ""
 
 runs:
   using: composite
@@ -187,6 +193,7 @@ runs:
         RADIUS_AWS_ROLE_ARN: ${{ inputs.aws-role-arn }}
         RADIUS_AWS_EKS_CLUSTER_NAME: ${{ inputs.aws-eks-cluster-name }}
         RADIUS_AWS_REGION: ${{ inputs.aws-region }}
+        GCP_OIDC_AUDIENCE: ${{ inputs.gcp-oidc-audience }}
       run: |
         # pipefail so a failed `rad` whose output is piped through `tee` is detected
         # via PIPESTATUS rather than masked by tee's exit code.
@@ -418,6 +425,14 @@ runs:
           OIDC_REFRESH_PID=$!
         }
 
+        start_gcp_oidc_refresh() {
+          [ -n "${GCP_OIDC_AUDIENCE:-}" ] || return 0
+          GCP_TOKEN_REFRESH_SCRIPT="$GITHUB_ACTION_PATH/../../scripts/refresh-gcp-oidc-token.sh"
+          bash "$GCP_TOKEN_REFRESH_SCRIPT" --prepare || return 1
+          bash "$GCP_TOKEN_REFRESH_SCRIPT" --watch &
+          OIDC_REFRESH_PID=$!
+        }
+
         if [ -n "${RAD_COMMANDS//[[:space:]]/}" ]; then
           # Caller-supplied commands: a single command string or a JSON array, run in
           # order with the `rad` prefix omitted.
@@ -453,6 +468,11 @@ runs:
             exit 1
           fi
           if [ "$REQUESTED" -gt 0 ] && ! start_aws_token_refresh; then
+            OVERALL_OUTCOME="command_failed"
+            OVERALL_EXIT=1
+            exit 1
+          fi
+          if [ "$REQUESTED" -gt 0 ] && ! start_gcp_oidc_refresh; then
             OVERALL_OUTCOME="command_failed"
             OVERALL_EXIT=1
             exit 1
@@ -556,6 +576,11 @@ runs:
             exit 1
           fi
           if ! start_aws_token_refresh; then
+            OVERALL_OUTCOME="command_failed"
+            OVERALL_EXIT=1
+            exit 1
+          fi
+          if ! start_gcp_oidc_refresh; then
             OVERALL_OUTCOME="command_failed"
             OVERALL_EXIT=1
             exit 1

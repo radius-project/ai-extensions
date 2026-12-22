@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
+---
+name: Radius - Verify Credentials
+on:
+  push:
+    branches:
+      - "radius/setup-**"
+    paths:
+      - ".github/workflows/radius-verify-credentials.yml"
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to verify'
+        required: true
+        default: '{{ENV}}'
+
+permissions:
+  id-token: write
+  contents: read
+  # Mirrors the run-rad-commands deploy workflow so the GHCR push-permission
+  # check below tests the same token capability the deploy will rely on.
+  packages: write
+
+# Every step only reads GCP and the cluster. With RADIUS_GCP_FAKE set to true,
+# deploys call the prototype's GCP fake, so there is no GCP access to check.
+jobs:
+  verify:
+    # The same runner the GCP deploy uses: see run-rad-commands-gcp.yml.
+    runs-on: ${{ fromJSON(vars.RADIUS_RUNNER_LABELS || '"ubuntu-24.04"') }}
+    timeout-minutes: 10
+    environment: ${{ inputs.environment || '{{ENV}}' }}
+    env:
+      RADIUS_TARGET_KUBECONFIG: ${{ vars.RADIUS_GCP_CLUSTER == 'kind' && format('{0}/.radius-target-kubeconfig', github.workspace) || '' }}
+    steps:
+      - name: Check GCP environment variables
+        timeout-minutes: 1
+        uses: radius-project/ai-extensions/.github/extension/actions/validate-gcp-inputs@{{RADIUS_REF}}
+        with:
+          project-id: ${{ vars.GCP_PROJECT_ID }}
+          project-number: ${{ vars.GCP_PROJECT_NUMBER }}
+          region: ${{ vars.GCP_REGION }}
+          workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          app-workload-identity-provider: ${{ vars.GCP_APP_WORKLOAD_IDENTITY_PROVIDER }}
+          namespace: ${{ vars.KUBERNETES_NAMESPACE }}
+          cluster: ${{ vars.RADIUS_GCP_CLUSTER }}
+          fake: ${{ vars.RADIUS_GCP_FAKE || 'false' }}
+          bucket-prefix: ${{ vars.GCP_BUCKET_PREFIX }}
+          require-bucket-prefix: "true"
+
+      - name: Verify GCP Credentials
+        if: ${{ vars.RADIUS_GCP_FAKE != 'true' }}
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/gcp-access-check@{{RADIUS_REF}}
+        with:
+          project-id: ${{ vars.GCP_PROJECT_ID }}
+          workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+
+      # Canvas reads "kind" in this name as a cluster failure.
+      - name: Verify kind cluster access
+        if: ${{ vars.RADIUS_GCP_CLUSTER == 'kind' }}
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/connect-kind@{{RADIUS_REF}}
+
+      - name: Verify GHCR package push permission
+        uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}
+        with:
+          state-registry: ${{ vars.RADIUS_STATE_REGISTRY }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Summary
+        env:
+          VERIFIED_ENVIRONMENT: ${{ inputs.environment || '{{ENV}}' }}
+          GCP_FAKE: ${{ vars.RADIUS_GCP_FAKE || 'false' }}
+          GCP_CLUSTER: ${{ vars.RADIUS_GCP_CLUSTER }}
+        run: |
+          echo "## ✅ Credentials Verified" >> $GITHUB_STEP_SUMMARY
+          echo "Environment: $VERIFIED_ENVIRONMENT" >> $GITHUB_STEP_SUMMARY
+          echo "Provider: gcp" >> $GITHUB_STEP_SUMMARY
+          echo "Cluster: $GCP_CLUSTER" >> $GITHUB_STEP_SUMMARY
+          if [ "$GCP_FAKE" = true ]; then
+            echo "GCP access: not checked, deploys use the GCP fake" >> $GITHUB_STEP_SUMMARY
+          fi
+          echo "GHCR package push: ${GHCR_PUSH_CHECK:-unknown}" >> $GITHUB_STEP_SUMMARY
