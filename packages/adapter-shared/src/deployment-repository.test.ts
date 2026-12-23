@@ -333,10 +333,22 @@ describe("deployment repository bindings", () => {
     expect(await repository.branchHead("owner/app", "topic")).toBe("");
   });
 
+  const HEAD = "a".repeat(40);
+  const OLD_BLOB = "b".repeat(40);
+  const NOT_FOUND = { error: { code: 1 }, stderr: "gh: Not Found (HTTP 404)" };
+  const committed = (oid: string) => ({
+    stdout: JSON.stringify({
+      data: { createCommitOnBranch: { commit: { oid } } }
+    })
+  });
+
   it("avoids committing an identical Git blob", async () => {
     const content = "name: workflow";
     const sha = workflowBlobSha(Buffer.from(content).toString("base64"));
-    const { repository, execute, end } = fixture({ stdout: sha });
+    const { repository, execute } = fixture(
+      { stdout: `${HEAD}\n` },
+      { stdout: `${sha}\n` }
+    );
     expect(
       await repository.commitFile(
         "owner/app",
@@ -346,79 +358,204 @@ describe("deployment repository bindings", () => {
         "message"
       )
     ).toBe(false);
-    expect(execute).toHaveBeenCalledTimes(1);
-    expect(end).not.toHaveBeenCalled();
+    expect(execute.mock.calls.map((call) => [call[1], call[2]])).toEqual([
+      [
+        ["api", "/repos/owner/app/git/ref/heads/topic", "--jq", ".object.sha"],
+        { timeout: 10000 }
+      ],
+      [
+        [
+          "api",
+          `/repos/owner/app/contents/workflow.yml?ref=${HEAD}`,
+          "--jq",
+          ".sha"
+        ],
+        { timeout: 10000 }
+      ]
+    ]);
   });
 
-  it.each(["", "old-blob"])(
-    "sends create/update contents on stdin with prior blob %s",
-    async (sha) => {
-      const { repository, execute, end } = fixture({ stdout: sha }, {});
+  it.each([
+    ["creates", NOT_FOUND],
+    ["updates", { stdout: OLD_BLOB }]
+  ])(
+    "%s the file with a GitHub-signed commit on the head it read",
+    async (_case, file) => {
+      const { repository, execute, end } = fixture(
+        { stdout: HEAD },
+        file,
+        committed("c".repeat(40))
+      );
       expect(
         await repository.commitFile(
           "owner/app",
-          "workflow.yml",
+          ".github/workflows/run.yml",
           "body",
           "topic",
-          "message",
+          "Add run.yml",
           71
         )
       ).toBe(true);
-      expect(execute.mock.calls[1][1]).toEqual([
+      expect(execute.mock.calls[2][1]).toEqual([
         "api",
-        "--method",
-        "PUT",
-        "/repos/owner/app/contents/workflow.yml",
+        "graphql",
         "--input",
         "-"
       ]);
-      expect(execute.mock.calls[1][2]).toEqual({ timeout: 71 });
-      expect(JSON.parse(end.mock.calls[0][0])).toEqual({
-        message: "message",
-        content: Buffer.from("body").toString("base64"),
-        branch: "topic",
-        ...(sha ? { sha } : {})
+      expect(execute.mock.calls[2][2]).toEqual({ timeout: 71 });
+      const body = JSON.parse(end.mock.calls.at(-1)?.[0]);
+      expect(body.variables.input).toEqual({
+        branch: { repositoryNameWithOwner: "owner/app", branchName: "topic" },
+        message: { headline: "Add run.yml" },
+        expectedHeadOid: HEAD,
+        fileChanges: {
+          additions: [
+            {
+              path: ".github/workflows/run.yml",
+              contents: Buffer.from("body").toString("base64")
+            }
+          ]
+        }
       });
     }
   );
 
-  it.each([{ code: 1, message: "private-detail" }, { code: 1 }])(
-    "rejects a failed write without credential retry %#",
-    async (error) => {
-      const { repository, execute } = fixture({}, { error });
+  it("does not write when the file cannot be read", async () => {
+    const { repository, execute } = fixture(
+      { stdout: HEAD },
+      { error: { code: 1 }, stderr: "private-detail (HTTP 502)" }
+    );
+    await expect(
+      repository.commitFile("owner/app", "workflow.yml", "body", "topic", "m")
+    ).rejects.toThrow(/\[redacted\] \(HTTP 502\)/);
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not write when the branch is not on GitHub", async () => {
+    const { repository, execute } = fixture(NOT_FOUND);
+    await expect(
+      repository.commitFile("owner/app", "workflow.yml", "body", "topic", "m")
+    ).rejects.toThrow('Radius could not read branch "topic"');
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a moved answer for a commit that landed as written", async () => {
+    const content = "body";
+    const landed = workflowBlobSha(Buffer.from(content).toString("base64"));
+    const moved = `is at ${"c".repeat(40)} but expected ${HEAD}`;
+    const { repository, execute } = fixture(
+      { stdout: HEAD },
+      NOT_FOUND,
+      {
+        error: { code: 1 },
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: ["createCommitOnBranch"],
+              message: moved
+            }
+          ]
+        })
+      },
+      { stdout: "c".repeat(40) },
+      { stdout: landed }
+    );
+    expect(
+      await repository.commitFile(
+        "owner/app",
+        "workflow.yml",
+        content,
+        "topic",
+        "m"
+      )
+    ).toBe(true);
+    expect(execute).toHaveBeenCalledTimes(5);
+  });
+
+  it("rejects a moved answer it cannot settle without resending", async () => {
+    const moved = `is at ${"c".repeat(40)} but expected ${HEAD}`;
+    const { repository, execute } = fixture(
+      { stdout: HEAD },
+      NOT_FOUND,
+      {
+        error: { code: 1 },
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: ["createCommitOnBranch"],
+              message: moved
+            }
+          ]
+        })
+      },
+      { stdout: "c".repeat(40) },
+      { stdout: OLD_BLOB }
+    );
+    await expect(
+      repository.commitFile("owner/app", "workflow.yml", "body", "topic", "m")
+    ).rejects.toThrow(moved);
+    expect(execute).toHaveBeenCalledTimes(5);
+  });
+
+  it("rejects with GitHub's redacted refusal", async () => {
+    const { repository } = fixture({ stdout: HEAD }, NOT_FOUND, {
+      error: { code: 1 },
+      stdout: JSON.stringify({
+        data: { createCommitOnBranch: null },
+        errors: [
+          {
+            type: "BRANCH_PROTECTION_RULE_VIOLATION",
+            path: ["createCommitOnBranch"],
+            message: "protected branch 'topic' check failed: private-detail"
+          }
+        ]
+      })
+    });
+    await expect(
+      repository.commitFile("owner/app", "workflow.yml", "body", "topic", "m")
+    ).rejects.toThrow("protected branch 'topic' check failed: [redacted]");
+  });
+
+  it.each([
+    [{ error: { code: 1, message: "private-detail" } }, "[redacted]"],
+    [{ error: { code: 1 } }, "[object Object]"]
+  ])(
+    "rejects a write without an answer and does not resend it %#",
+    async (write, message) => {
+      const { repository, execute } = fixture(
+        { stdout: HEAD },
+        NOT_FOUND,
+        write
+      );
       await expect(
-        repository.commitFile(
-          "owner/app",
-          "workflow.yml",
-          "body",
-          "topic",
-          "message"
-        )
-      ).rejects.toThrow(error.message ? "[redacted]" : "[object Object]");
-      expect(execute).toHaveBeenCalledTimes(2);
+        repository.commitFile("owner/app", "workflow.yml", "body", "topic", "m")
+      ).rejects.toThrow(message);
+      expect(execute).toHaveBeenCalledTimes(3);
     }
   );
 
-  it("prefers redacted write stderr and retains the callback result when stdin closes early", async () => {
+  it("keeps the callback result when stdin closes early", async () => {
     const { repository, end } = fixture(
-      {},
-      {
-        error: { code: 1, message: "fallback" },
-        stderr: "private-detail"
-      }
+      { stdout: HEAD },
+      NOT_FOUND,
+      committed("c".repeat(40))
     );
     end.mockImplementation(() => {
       throw new Error("already closed");
     });
-    await expect(
-      repository.commitFile(
+    expect(
+      await repository.commitFile(
         "owner/app",
         "workflow.yml",
-        "body",
+        "b",
         "topic",
-        "message"
+        "m"
       )
-    ).rejects.toThrow("[redacted]");
+    ).toBe(true);
   });
 
   it.each([

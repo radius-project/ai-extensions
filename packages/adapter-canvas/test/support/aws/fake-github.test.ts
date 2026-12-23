@@ -41,6 +41,12 @@ describe("FakeGitHub", () => {
       total_count: 1,
       variables: [{ name: "AWS_REGION", value: "us-west-2" }]
     });
+    // A repository with history, as setup's empty-repository preflight reads it.
+    expect(fake.gh(["api", "repos/octo/shop/commits?per_page=1"])).toEqual({
+      code: 0,
+      stdout: JSON.stringify([{ sha: "1".repeat(40) }]),
+      stderr: ""
+    });
   });
 
   it("answers 404 for an environment or variable that is not there", () => {

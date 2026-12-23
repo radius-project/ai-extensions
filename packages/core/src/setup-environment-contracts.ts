@@ -193,6 +193,17 @@ export interface SetupVerificationPlan {
   supportsOperationMarker?: boolean;
 }
 
+/** Where the legacy deploy workflow is removed. */
+export interface LegacyWorkflowDeleteTarget {
+  branch: string;
+  /** True for Radius's setup pull-request branch, false for the default branch. */
+  setupBranch: boolean;
+  /** Radius's own last commit on the branch in this run, used as its head. */
+  knownHead?: string;
+  /** Receives the removal's commit, or null when the branch head is unknown. */
+  recordHead?(commitSha: string | null): void;
+}
+
 export interface SetupEnvironmentPorts extends SetupProviderCredentialPorts {
   recovery: SetupWorkflowRecoveryPort;
   // Runtime shutdown is immediate; the user's Stop retains its batch boundaries.
@@ -277,7 +288,7 @@ export interface SetupEnvironmentPorts extends SetupProviderCredentialPorts {
   deleteLegacyDeployWorkflow(
     repo: string,
     beforeDelete: () => Promise<boolean>,
-    branch?: string
+    target: LegacyWorkflowDeleteTarget
   ): Promise<boolean | "cancelled">;
   encode(content: string): string;
   createPullRequest(

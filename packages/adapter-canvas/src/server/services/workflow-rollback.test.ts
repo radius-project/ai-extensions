@@ -229,6 +229,37 @@ describe("workflow cleanup interruption", () => {
     }
   );
 
+  it.each(["deleteFile", "restoreFile"] as const)(
+    "checks for a stop right before %s sends its change",
+    async (port) => {
+      let stopped = false;
+      const fixture = ports({
+        files: { [`main:${VERIFY_PATH}`]: unchanged },
+        blobs: { previous: "YmxvYg==" }
+      });
+      const sent: string[] = [];
+      const outcome = await rollback(
+        {
+          ...fixture.ports,
+          isStopped: () => stopped,
+          [port]: async (input: { beforeWrite?(): void }) => {
+            stopped = true;
+            input.beforeWrite?.();
+            sent.push(port);
+            return { ok: true };
+          }
+        },
+        {
+          files: [
+            file(port === "restoreFile" ? { previousBlobSha: "previous" } : {})
+          ]
+        }
+      );
+      expect(outcome).toMatchObject({ interrupted: true, blocked: true });
+      expect(sent).toEqual([]);
+    }
+  );
+
   it("does not restore a file after shutdown during its predecessor blob read", async () => {
     let stopped = false;
     const fixture = ports({
