@@ -218,6 +218,8 @@ runs:
         REQUESTED=0
         RAN=0
         OIDC_REFRESH_PID=""
+        # Routes the Gateway rejected after the deploy; see routes-verification.sh.
+        ROUTES_REJECTED_JSON='[]'
 
         write_result() {
           jq -n \
@@ -227,7 +229,8 @@ runs:
             --argjson requested "$REQUESTED" \
             --argjson ran "$RAN" \
             --argjson commands "$COMMANDS_JSON" \
-            '{schemaVersion:"1.0", outcome:$outcome, exitCode:$exitCode, environment:$environment, commandsRequested:$requested, commandsRan:$ran, commands:$commands}' \
+            --argjson routesRejected "$ROUTES_REJECTED_JSON" \
+            '{schemaVersion:"1.0", outcome:$outcome, exitCode:$exitCode, environment:$environment, commandsRequested:$requested, commandsRan:$ran, commands:$commands, routesRejected:$routesRejected}' \
             > "$RESULT_FILE"
         }
 
@@ -247,6 +250,8 @@ runs:
         # anything. The AWS deploy preflight checks the same set.
         # shellcheck source=allowed-commands.sh
         source "$GITHUB_ACTION_PATH/allowed-commands.sh"
+        # shellcheck source=routes-verification.sh
+        source "$GITHUB_ACTION_PATH/routes-verification.sh"
 
         # Record one command's result into the combined artifact. Keeps live console
         # output via tee while capturing it for the artifact.
@@ -460,6 +465,7 @@ runs:
 
           idx=0
           for cmd in "${CLEAN[@]}"; do
+            routes_verify_note_command "$cmd"
             verb="${cmd%% *}"
             if [ "$verb" = "deploy" ]; then
               # For deploy commands, build an argv array so secret values with
@@ -507,7 +513,9 @@ runs:
                 t=${t#./}
                 printf '%s' "$t"
               }
+              DEPLOYS_APP=false
               if [ "$(normalize_target "$DEPLOY_TARGET")" = "$(normalize_target "$APP_FILE")" ]; then
+                DEPLOYS_APP=true
                 if ! load_declared_app_params "$APP_FILE"; then
                   OVERALL_OUTCOME="command_failed"
                   OVERALL_EXIT=1
@@ -533,6 +541,9 @@ runs:
                 exit 1
               fi
               stop_live_deploy_progress || true
+              if [ "$DEPLOYS_APP" = true ]; then
+                routes_verify_note_app_deploy "${CMD_ARGV[@]}"
+              fi
             else
               # Intentional word-split: the command string carries its own args.
               # shellcheck disable=SC2086
@@ -593,7 +604,16 @@ runs:
             exit 1
           fi
           stop_live_deploy_progress || true
+          routes_verify_note_app_deploy
           echo "✅ Deployment complete."
+        fi
+
+        # A route the Gateway rejected is a failed deploy, even though rad
+        # reported success: the app isn't reachable the way it was modeled.
+        if ! run_routes_verification "$(dirname "$GITHUB_ACTION_PATH")/manage-routes-gateway/routes-gateway.sh"; then
+          OVERALL_OUTCOME="routes_rejected"
+          OVERALL_EXIT=1
+          exit 1
         fi
 
         # Earn the success verdict. Promote only from the seed, so an outcome a

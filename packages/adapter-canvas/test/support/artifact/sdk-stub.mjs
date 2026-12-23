@@ -37,6 +37,7 @@ const REQUIRED_SKILL_FILES = [
   "scripts/validate-bicep.mjs",
   "scripts/bicep-security-rules.mjs",
   "scripts/mongodb-credentials.mjs",
+  "scripts/route-conflicts.mjs",
   "scripts/prepare-ghcr-bicep.mjs",
   "scripts/write-app-origin.mjs",
   "references/example.bicep"

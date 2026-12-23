@@ -1817,6 +1817,7 @@ async function check(
   const { mongoCredentialsProblems } =
     await import("./mongodb-credentials.mjs");
   const valueRules = await import("./generated-parameter-values.mjs");
+  const { routeConflictProblems } = await import("./route-conflicts.mjs");
   // Only a model completed for AWS must connect each container to the
   // resources that grant it IAM access. Earlier stages cannot add connections.
   const awsIamRules =
@@ -1978,6 +1979,10 @@ async function check(
       : "TLS CA checks: the provider's managed Recipes."
     );
   }
+  const routeConflicts = routeConflictProblems(template);
+  for (const problem of routeConflicts) {
+    report(`${app}: error ${problem}`);
+  }
   const tlsCaProblems =
     tlsCaRules === null ?
       []
@@ -2010,6 +2015,7 @@ async function check(
         ungeneratableParameter ||
         providerValue ||
         awsIamConnection ||
+        routeConflicts.length > 0 ||
         tlsCaProblems.length > 0
     ) ?
       EXIT_MODEL_INVALID

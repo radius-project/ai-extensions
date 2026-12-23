@@ -891,6 +891,7 @@ process.stderr.write(${JSON.stringify(JSON.stringify({ runs: [{ results: [] }] }
       "skills/radius-app-model/scripts/validate-bicep.mjs",
       "skills/radius-app-model/scripts/bicep-security-rules.mjs",
       "skills/radius-app-model/scripts/mongodb-credentials.mjs",
+      "skills/radius-app-model/scripts/route-conflicts.mjs",
       "skills/radius-app-model/scripts/prepare-ghcr-bicep.mjs",
       "skills/radius-app-plan/scripts/provider-value-rules.mjs",
       "skills/radius-app-complete/scripts/tls-ca-rules.mjs",

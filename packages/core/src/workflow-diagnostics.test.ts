@@ -780,6 +780,53 @@ it("shows the coded cause when an AWS preflight check stops a deploy", async () 
   expect(result.authDriftMessage).toBe("");
 });
 
+it("shows the Gateway's rejection when Run rad commands fails after rad succeeded", async () => {
+  const steps = [
+    { name: "Run rad commands", conclusion: "failure" },
+    { name: "Publish deployed graph and status", conclusion: "success" },
+    { name: "Teardown", conclusion: "success" }
+  ];
+  const cause =
+    "Gateway radius-system/radius did not accept HTTPRoute default-shop/routes-abc (routes resource 'front', application 'shop', environment 'prod'): RuleMatchConflict. It likely conflicts with default-blog/routes-def (application 'blog', environment 'dev'), which the Gateway accepted first.";
+  const log = [
+    "Deployment Complete",
+    "Resources:",
+    "    front           Radius.Compute/routes",
+    "##[group]Verify routes",
+    "Compiling .radius/app.bicep",
+    `##[error]${cause}`,
+    "##[endgroup]",
+    "##[error]Process completed with exit code 1."
+  ]
+    .map(
+      (line) =>
+        `Deploy with Radius\tRun rad commands\t2026-12-22T00:00:00Z ${line}`
+    )
+    .join("\n");
+  const result = await collectWorkflowFailure(
+    { repo: "org/app", runId: 43 },
+    {
+      status: "completed",
+      conclusion: "failure",
+      steps,
+      jobs: [{ name: "Deploy with Radius", steps }]
+    },
+    { provider: "aws", resourcesTouched: true },
+    {
+      readLog: async () => log,
+      redactDiagnostic: redactCredentials,
+      sleep: async () => {},
+      readControlPlaneLog: async () => null
+    }
+  );
+  expect(result.message).toContain(
+    "Failed step: Run rad commands.\n\n##[error]" + cause
+  );
+  expect(result.radiusError.split("\n")[0]).toBe("##[error]" + cause);
+  expect(result.resourceErrors).toEqual([]);
+  expect(result.authDriftMessage).toBe("");
+});
+
 describe("explainOidcEnterpriseClaim", () => {
   it("explains the Microsoft-tenant rejection, parsing accepted + empty actual value", () => {
     const out = explainOidcEnterpriseClaim(MS_ERROR);
