@@ -83,7 +83,6 @@ import {
   type WorkflowRunLedger
 } from "../e2e-cloud/support/cloud-canvas-steps.js";
 import type { CloudCommandPort } from "../e2e-cloud/support/cloud-command-port.js";
-import { SETTLED_DELETE_CLAIM_REFUSAL } from "../e2e-cloud/support/deploy-journey.js";
 import {
   DEPLOYED_GRAPH_STATE_ID,
   DEPLOYING_PAGE_STATE_ID,
@@ -11084,17 +11083,13 @@ test.describe("Radius Canvas in Chromium", () => {
     });
   });
 
-  // Radius refuses the delete because it can't confirm what a failed recipe
-  // deployment created (#1302). The force question names the deployment, and
-  // once the forced delete finishes the Deployments page lists what it skipped.
   // The Cloud E2E force-delete case's helper, against the real deployed and
-  // Deployments pages. The dispatch's answers are the canvas's recorded ones,
-  // including the 409 the first forced delete gets after a refused delete in
-  // the same session (#1301).
+  // Deployments pages. The dispatch's answers are the canvas's recorded ones.
   async function routeCloudForceDelete(
     page: Page,
     answers: readonly { status: number; body: unknown }[],
-    forcedResult: { read: boolean; skippedDeployments: string[] }
+    forcedResult: { read: boolean; skippedDeployments: string[] },
+    offersForce = true
   ): Promise<{ dispatches: () => number }> {
     let deleted = false;
     let dispatches = 0;
@@ -11128,10 +11123,10 @@ test.describe("Radius Canvas in Chromium", () => {
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({
-          conflict: true,
+          conflict: offersForce,
           resourceState: "",
-          cleanupInventoryUnavailable: true,
-          unrecoverableDeployments: [CLOUD_FORCE_DEPLOYMENT],
+          cleanupInventoryUnavailable: offersForce,
+          unrecoverableDeployments: offersForce ? [CLOUD_FORCE_DEPLOYMENT] : [],
           forced: false,
           detail: ""
         })
@@ -11164,9 +11159,14 @@ test.describe("Radius Canvas in Chromium", () => {
   const CLOUD_FORCE_DEPLOYMENT =
     "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1797916298178860950";
   const CLOUD_FORCED_RUN = `https://github.com/${REPOSITORY}/actions/runs/77`;
+  // What the canvas answered a forced delete right after a refused one, before
+  // it released the finished delete's claim itself.
   const settledRefusal = {
     status: 409,
-    body: { error: SETTLED_DELETE_CLAIM_REFUSAL }
+    body: {
+      error:
+        "The original delete workflow finished. Refresh the deployment and confirm again before sending a new request."
+    }
   };
   const accepted = {
     status: 200,
@@ -11192,21 +11192,20 @@ test.describe("Radius Canvas in Chromium", () => {
       timeoutMs: 25_000
     });
 
-  test("the cloud force-delete helper confirms again past the refusal after a refused delete, and tracks the forced run", async ({
+  test("the cloud force-delete helper forces the delete with one confirmation, and tracks the forced run", async ({
     page,
     canvas
   }) => {
-    const routed = await routeCloudForceDelete(
-      page,
-      [settledRefusal, accepted],
-      { read: true, skippedDeployments: [CLOUD_FORCE_DEPLOYMENT] }
-    );
+    const routed = await routeCloudForceDelete(page, [accepted], {
+      read: true,
+      skippedDeployments: [CLOUD_FORCE_DEPLOYMENT]
+    });
     await gotoCanvas(page, canvas, "deployed");
     const listeners = requestListeners(page);
     const runs = createWorkflowRunLedger();
 
     expect(await forceThroughHelper(page, runs)).toBe("77");
-    expect(routed.dispatches()).toBe(2);
+    expect(routed.dispatches()).toBe(1);
     expect([...runs.owned]).toEqual(["77"]);
     expect(runs.untracked).toBe(false);
     expect(requestListeners(page)).toBe(listeners);
@@ -11245,9 +11244,9 @@ test.describe("Radius Canvas in Chromium", () => {
       'answered HTTP 409: {"error":"Another deployment operation is already starting."}'
     ],
     [
-      "the same refusal twice",
-      [settledRefusal, settledRefusal],
-      "answered HTTP 409 after the user confirmed again"
+      "a refusal that once asked the user to confirm again",
+      [settledRefusal, accepted],
+      `answered HTTP 409: ${JSON.stringify(settledRefusal.body)}`
     ],
     [
       "a server error",
@@ -11276,6 +11275,42 @@ test.describe("Radius Canvas in Chromium", () => {
     });
   }
 
+  test("the cloud force-delete helper tracks nothing when the canvas doesn't offer force", async ({
+    page,
+    canvas
+  }) => {
+    const routed = await routeCloudForceDelete(
+      page,
+      [accepted],
+      { read: true, skippedDeployments: [CLOUD_FORCE_DEPLOYMENT] },
+      false
+    );
+    await gotoCanvas(page, canvas, "deployed");
+    const listeners = requestListeners(page);
+    const runs = createWorkflowRunLedger();
+
+    await expect(
+      forceDeleteDeploymentThroughCanvas(page, {
+        commands: noRuns,
+        repository: REPOSITORY,
+        application: "radius-app",
+        environment: "fixture-environment",
+        deploymentId: CLOUD_FORCE_DEPLOYMENT,
+        runs,
+        buttonTimeoutMs: 2_000,
+        timeoutMs: 25_000
+      })
+    ).rejects.toThrow("#env-confirm-modal");
+    // Nothing was sent, so teardown has no run to wait for.
+    expect(routed.dispatches()).toBe(0);
+    expect(runs.untracked).toBe(false);
+    expect(runs.owned.size).toBe(0);
+    expect(requestListeners(page)).toBe(listeners);
+  });
+
+  // Radius refuses the delete because it can't confirm what a failed recipe
+  // deployment created (#1302). The force question names the deployment, and
+  // once the forced delete finishes the Deployments page lists what it skipped.
   test("forces past an unrecoverable recipe cleanup inventory and lists what Radius skipped @safety", async ({
     page,
     canvas

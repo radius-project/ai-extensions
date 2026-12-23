@@ -911,7 +911,7 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     return {
       runId,
       conclusion,
-      result: await readDeleteResult(ports.commands, cloud.repository, runId)
+      ...(await readDeleteResult(ports.commands, cloud.repository, runId))
     };
   }
 
