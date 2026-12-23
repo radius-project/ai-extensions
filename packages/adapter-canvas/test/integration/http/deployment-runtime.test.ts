@@ -8,6 +8,7 @@ import {
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { createWorkflowObservationScope } from "@radius-project/adapter-shared";
 import { hashAppBicep } from "../../../src/app-bicep-hash.js";
 import { setSessionPromptHandler } from "../../../src/server.js";
@@ -759,6 +760,19 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
         throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
       return result.stdout.trim();
     };
+    // The test's steps run git between requests to a server in this process.
+    // Synchronous git would stop the event loop, and with it the timers that
+    // retire an idle connection. After about 6 seconds of that, fetch reuses a
+    // connection that the server is about to close, and fails with ECONNRESET.
+    // The synchronous helpers above are for setup before the server starts, and
+    // for a single read inside a request.
+    const gitStep = async (cwd: string, ...args: string[]) => {
+      const { stdout } = await promisify(execFile)("git", args, {
+        cwd,
+        env: gitEnv
+      });
+      return stdout.trim();
+    };
     if (options.git) {
       writeFileSync(
         join(root, "gitconfig"),
@@ -855,17 +869,25 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       monitored,
       prompts,
       write,
-      git: (...args: string[]) => git(workspace, ...args),
+      git: (...args: string[]) => gitStep(workspace, ...args),
       // A commit that reaches the branch on GitHub without the workspace, as
       // Radius commits the deploy workflows through the API.
-      commitOnGitHub(path: string, text: string) {
+      async commitOnGitHub(path: string, text: string) {
         const clone = join(root, "github");
-        git(root, "clone", "--quiet", "--branch", "feature", origin, clone);
+        await gitStep(
+          root,
+          "clone",
+          "--quiet",
+          "--branch",
+          "feature",
+          origin,
+          clone
+        );
         mkdirSync(join(clone, path, ".."), { recursive: true });
         writeFileSync(join(clone, path), text);
-        git(clone, "add", "--", path);
-        git(clone, "commit", "--quiet", "-m", `Add ${path}`);
-        git(clone, "push", "--quiet", "origin", "feature");
+        await gitStep(clone, "add", "--", path);
+        await gitStep(clone, "commit", "--quiet", "-m", `Add ${path}`);
+        await gitStep(clone, "push", "--quiet", "origin", "feature");
         rmSync(clone, { recursive: true, force: true });
       },
       async panel() {
@@ -893,9 +915,9 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     const h = preparation({ git: true });
     h.write(".radius/app.bicep", MODEL);
     h.write(".radius/app.origin.json", record({ stage: "model" }));
-    h.git("add", "--", ".radius");
-    h.git("commit", "--quiet", "-m", "Add Radius application model");
-    h.git("push", "--quiet", "origin", "feature");
+    await h.git("add", "--", ".radius");
+    await h.git("commit", "--quiet", "-m", "Add Radius application model");
+    await h.git("push", "--quiet", "origin", "feature");
     // The user's own work, which nothing in this flow commits.
     h.write("README.md", "edited\n");
     const entry = await h.panel();
@@ -927,7 +949,7 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       ".radius/app.origin.json",
       record({ stage: "complete", provider: "azure" }, completed)
     );
-    h.git("add", "--", ".radius");
+    await h.git("add", "--", ".radius");
 
     // GitHub, which the workflow deploys, still has the Stage 1 model, so a
     // second click hands only the publish to Copilot.
@@ -945,11 +967,16 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
 
     // Radius committed the deploy workflow to the branch on GitHub, so the
     // workspace is behind and a plain push would be rejected.
-    h.commitOnGitHub(".github/workflows/radius.yml", "name: radius\n");
+    await h.commitOnGitHub(".github/workflows/radius.yml", "name: radius\n");
     // A tag and another branch that end in the same name must not be read
     // as this branch.
-    h.git("push", "--quiet", "origin", "HEAD~1:refs/tags/feature");
-    h.git("push", "--quiet", "origin", "HEAD~1:refs/heads/someone/feature");
+    await h.git("push", "--quiet", "origin", "HEAD~1:refs/tags/feature");
+    await h.git(
+      "push",
+      "--quiet",
+      "origin",
+      "HEAD~1:refs/heads/someone/feature"
+    );
     // Copilot runs the prompt's commands as written, after the user says yes.
     const publish = h.prompts[1].prompt;
     const run = (line: string) => {
@@ -963,12 +990,14 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     };
     const commands = /```console\n([^`]*)\n```/.exec(publish);
     if (!commands) throw new Error("The prompt has no commands.");
-    expect(h.git("status", "--porcelain", "-uall", "--", ".radius")).not.toBe(
-      ""
+    expect(
+      await h.git("status", "--porcelain", "-uall", "--", ".radius")
+    ).not.toBe("");
+    for (const line of commands[1].split("\n")) await run(line);
+    const modelCommit = await h.git("rev-parse", "HEAD");
+    await expect(h.git("push", "origin", "feature")).rejects.toThrow(
+      /rejected/
     );
-    for (const line of commands[1].split("\n")) run(line);
-    const modelCommit = h.git("rev-parse", "HEAD");
-    expect(() => h.git("push", "origin", "feature")).toThrow(/rejected/);
     for (const line of [
       "git ls-remote --exit-code origin refs/heads/feature",
       "git fetch origin refs/heads/feature",
@@ -978,22 +1007,27 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
     ]) {
       expect(publish).toContain(`\`${line}\``);
       if (line === "git log --oneline HEAD..FETCH_HEAD")
-        expect(run(line)).toContain("Add .github/workflows/radius.yml");
-      else run(line);
+        expect(await run(line)).toContain("Add .github/workflows/radius.yml");
+      else await run(line);
     }
     // The merge keeps the workspace's own commit as it was.
-    expect(h.git("rev-parse", "HEAD^1")).toBe(modelCommit);
+    expect(await h.git("rev-parse", "HEAD^1")).toBe(modelCommit);
     // Both commits carry a sign-off, so a branch that enforces DCO accepts
     // the push.
     for (const commit of [modelCommit, "HEAD"])
       expect(
-        h.git("log", "-1", "--format=%(trailers:key=Signed-off-by)", commit)
+        await h.git(
+          "log",
+          "-1",
+          "--format=%(trailers:key=Signed-off-by)",
+          commit
+        )
       ).toBe("Signed-off-by: Radius Fixture <radius-fixture@example.invalid>");
-    expect(h.git("log", "-1", "--format=%s", modelCommit)).toBe(
+    expect(await h.git("log", "-1", "--format=%s", modelCommit)).toBe(
       "Add Radius application model"
     );
     expect(publish).toContain("Merge, never rebase");
-    expect(h.git("status", "--porcelain")).toBe("M README.md");
+    expect(await h.git("status", "--porcelain")).toBe("M README.md");
 
     const deployed = await post(entry, "/api/deploy", click);
     expect(deployed.status, await deployed.clone().text()).toBe(200);
