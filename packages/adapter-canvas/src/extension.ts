@@ -31,6 +31,7 @@ import {
   resolveInstalledRadiusVersion,
   runRadBicepPublishExtension,
   runRadBicepPublish,
+  checkAnonymousPull,
   spawnRad,
   createDeploymentRepository,
   createGraphSourceBindings
@@ -323,7 +324,8 @@ const dependencies: RadiusExtensionDependencies = {
   beginManagedModel: beginManagedRun,
   renderPrDiffMarkdown,
   withGhcrDockerConfig: (fn) =>
-    withGhcrDockerConfig(fn, { ghCommandPresentation })
+    withGhcrDockerConfig(fn, { ghCommandPresentation }),
+  checkAnonymousPull
 };
 
 const reportOperationStore = (diagnostic: {

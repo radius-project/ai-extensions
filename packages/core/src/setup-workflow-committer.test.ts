@@ -5,7 +5,10 @@ import {
 } from "./setup-workflow-committer.js";
 import { describe, expect, it } from "vitest";
 import { createWorkflowFileCommitter } from "./setup-workflow-committer.js";
-import { setupEnvironmentHarness } from "../test/support/setup-environment.js";
+import {
+  SETUP_BASE_SHA,
+  setupEnvironmentHarness
+} from "../test/support/setup-environment.js";
 import type { SetupWorkflowCommandResult } from "./setup-workflow-contracts.js";
 import {
   assertSetupExecutionActive,
@@ -13,8 +16,36 @@ import {
 } from "./setup-recovery-error.js";
 import type { RecoverableMutationResult } from "./setup-azure-recovery.js";
 
-const target = { targetRepo: "octo/app", envName: "dev" };
+const target = {
+  targetRepo: "octo/app",
+  envName: "dev",
+  defaultBranch: "main"
+};
 const path = ".github/workflows/verify.yml";
+const HEAD = "1".repeat(40);
+const OLD_BLOB = "2".repeat(40);
+const COMMIT = "3".repeat(40);
+const head = { stdout: HEAD };
+const absent = { code: 1, stderr: "gh: Not Found (HTTP 404)" };
+const committed = (oid = COMMIT) => ({
+  code: 0,
+  stdout: JSON.stringify({
+    data: { createCommitOnBranch: { commit: { oid } } }
+  }),
+  stderr: ""
+});
+const refused = (type: string, message: string) => ({
+  code: 1,
+  stdout: JSON.stringify({
+    data: { createCommitOnBranch: null },
+    errors: [{ type, path: ["createCommitOnBranch"], message }]
+  }),
+  stderr: `gh: ${message}`
+});
+const PROTECTED = refused(
+  "BRANCH_PROTECTION_RULE_VIOLATION",
+  "protected branch 'main' check failed: Changes must be made through a pull request."
+);
 
 function harness(results: Partial<SetupWorkflowCommandResult>[] = []) {
   const h = setupEnvironmentHarness();
@@ -29,11 +60,7 @@ function harness(results: Partial<SetupWorkflowCommandResult>[] = []) {
   const ports = h.ports.workflowFiles({
     ...target,
     runGh: run,
-    runGhWorkflow: async () => ({
-      code: 0,
-      stdout: '{"content":{"sha":"blob"},"commit":{"sha":"commit"}}',
-      stderr: ""
-    })
+    runGhWorkflow: async () => committed()
   });
   ports.mutationRecovery = h.ports.recovery;
   return { ...h, ports, calls };
@@ -65,7 +92,7 @@ describe("workflow publication recovery decisions", () => {
   ] as const)(
     "fences workflow reads and temporary files across shutdown at %s",
     async (boundary) => {
-      const h = harness([{ code: 1, stderr: "HTTP 404" }]);
+      const h = harness([head, absent]);
       let stopped = boundary === "before";
       const recovery = h.ports.mutationRecovery;
       if (!recovery) throw new Error("Missing recovery fixture");
@@ -76,11 +103,7 @@ describe("workflow publication recovery decisions", () => {
         if (boundary === "preflight") stopped = true;
         return result;
       };
-      h.ports.runGhWorkflow = async () => ({
-        code: 1,
-        stdout: "",
-        stderr: "protected branch"
-      });
+      h.ports.runGhWorkflow = async () => PROTECTED;
       h.ports.getDefaultBranch = async () => {
         if (boundary === "default" || boundary === "empty-default")
           stopped = true;
@@ -104,7 +127,11 @@ describe("workflow publication recovery decisions", () => {
           "message"
         )
       ).rejects.toMatchObject({ code: "setup-execution-interrupted" });
-      expect(h.calls).toHaveLength(boundary === "before" ? 0 : 1);
+      expect(h.calls).toHaveLength(
+        boundary === "before" ? 0
+        : boundary === "preflight" ? 1
+        : 2
+      );
       if (boundary === "before" || boundary === "preflight")
         expect(
           h.transcript.some(
@@ -179,7 +206,7 @@ describe("workflow publication recovery decisions", () => {
   it.each(["pre-write", "after-prepare"] as const)(
     "observes stop %s on a direct contents write",
     async (when) => {
-      const h = harness([{ code: 1, stderr: "HTTP 404" }]);
+      const h = harness([head, absent]);
       const recovery = h.ports.mutationRecovery;
       if (!recovery) throw new Error("Missing recovery fixture");
       let stopObserved = when === "pre-write";
@@ -224,7 +251,7 @@ describe("workflow publication recovery decisions", () => {
   ] as const)(
     "rereads an interrupted workflow that is %s",
     async (_, current, expected) => {
-      const h = harness([{ stdout: "previous" }, current]);
+      const h = harness([head, { stdout: OLD_BLOB }, current]);
       h.mutations.push({
         mutationId: "workflow",
         kind: "github_workflow.put",
@@ -259,16 +286,17 @@ describe("workflow publication recovery decisions", () => {
         );
       }
       expect(
-        h.transcript.filter(
-          (entry) => Array.isArray(entry) && entry[0] === "remove"
+        h.transcript.some(
+          (entry) => Array.isArray(entry) && entry[0] === "file"
         )
-      ).toEqual([["remove", "body.json"]]);
+      ).toBe(false);
     }
   );
 
   it("does not accept identical content when the durable pre-write provenance disappeared", async () => {
     const h = harness([
-      { stdout: "previous" },
+      head,
+      { stdout: OLD_BLOB },
       { stdout: '{"sha":"blob","content":"content"}' }
     ]);
     h.mutations.push({
@@ -290,7 +318,7 @@ describe("workflow publication recovery decisions", () => {
   it.each(["before-branch", "after-branch-prepare"] as const)(
     "stops %s without the first fallback workflow write",
     async (when) => {
-      const h = harness([{ code: 1, stderr: "HTTP 404" }]);
+      const h = harness([head, absent]);
       const recovery = h.ports.mutationRecovery;
       if (!recovery) throw new Error("Missing recovery fixture");
       let observed = when === "before-branch";
@@ -299,11 +327,7 @@ describe("workflow publication recovery decisions", () => {
         beforeMutation: async (kind) =>
           kind !== "github_branch.create" || !observed
       };
-      h.ports.runGhWorkflow = async () => ({
-        code: 1,
-        stdout: "",
-        stderr: "HTTP 403: protected branch"
-      });
+      h.ports.runGhWorkflow = async () => PROTECTED;
       if (when === "after-branch-prepare") {
         recovery.persist = async () => {
           if (h.mutations.at(-1)?.kind === "github_branch.create") {
@@ -332,7 +356,7 @@ describe("workflow publication recovery decisions", () => {
   );
 
   it("stops before a new write on a previously recorded fallback branch", async () => {
-    const h = harness([{ stdout: "old" }]);
+    const h = harness([head, { stdout: OLD_BLOB }]);
     h.mutations.push(
       {
         mutationId: "branch",
@@ -367,7 +391,7 @@ describe("workflow publication recovery decisions", () => {
   it.each(["direct", "branch"] as const)(
     "preserves a recovery error from the %s intent checkpoint",
     async (phase) => {
-      const h = harness([{ stdout: "old" }]);
+      const h = harness([head, { stdout: OLD_BLOB }]);
       const recovery = h.ports.mutationRecovery;
       if (!recovery) throw new Error("Missing recovery fixture");
       const error = new ProviderMutationRecoveryError("save failed");
@@ -378,11 +402,7 @@ describe("workflow publication recovery decisions", () => {
         )
           throw error;
       };
-      h.ports.runGhWorkflow = async () => ({
-        code: 1,
-        stdout: "",
-        stderr: "HTTP 403: protected branch"
-      });
+      h.ports.runGhWorkflow = async () => PROTECTED;
       await expect(
         createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
           path,
@@ -396,7 +416,7 @@ describe("workflow publication recovery decisions", () => {
   it.each(["direct", "branch"] as const)(
     "does not invent a successful stop when the %s caller has no stop handler",
     async (phase) => {
-      const h = harness([{ stdout: "old" }]);
+      const h = harness([head, { stdout: OLD_BLOB }]);
       const recovery = h.ports.mutationRecovery;
       if (!recovery) throw new Error("Missing recovery fixture");
       recovery.persist = async () => {
@@ -406,11 +426,7 @@ describe("workflow publication recovery decisions", () => {
         )
           h.stop();
       };
-      h.ports.runGhWorkflow = async () => ({
-        code: 1,
-        stdout: "",
-        stderr: "HTTP 403: protected branch"
-      });
+      h.ports.runGhWorkflow = async () => PROTECTED;
       await expect(
         createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
           path,
@@ -615,6 +631,465 @@ describe("workflow publication recovery decisions", () => {
   );
 });
 
+describe("signed workflow commits", () => {
+  const fileBodies = (transcript: unknown[]) =>
+    transcript
+      .filter(
+        (entry): entry is ["file", unknown] =>
+          Array.isArray(entry) && entry[0] === "file"
+      )
+      .map(
+        ([, body]) => body as { variables: { input: Record<string, unknown> } }
+      );
+
+  it("commits a direct write to the resolved default branch through GraphQL", async () => {
+    const h = harness([head, absent]);
+    const writes: string[][] = [];
+    h.ports.runGhWorkflow = async (args) => {
+      writes.push(args);
+      return committed();
+    };
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "Y29udGVudA==", "Add verify.yml");
+
+    expect(result).toMatchObject({
+      ok: true,
+      changed: true,
+      viaPr: false,
+      commitSha: COMMIT,
+      blobSha: "blob:Y29udGVudA==",
+      previousBlobSha: null,
+      previousBlobKnown: true
+    });
+    expect(h.calls[0]).toEqual([
+      "api",
+      "/repos/octo/app/git/ref/heads/main",
+      "--jq",
+      ".object.sha"
+    ]);
+    expect(writes).toEqual([["api", "graphql", "--input", "body.json"]]);
+    const [body] = fileBodies(h.transcript);
+    expect(body.variables.input).toMatchObject({
+      branch: { repositoryNameWithOwner: "octo/app", branchName: "main" },
+      expectedHeadOid: HEAD,
+      message: {
+        headline: "Add verify.yml",
+        body: expect.stringMatching(
+          /^Radius-Operation: radius-operation:op_setup:workflow:/
+        )
+      },
+      fileChanges: { additions: [{ path, contents: "Y29udGVudA==" }] }
+    });
+    expect(h.mutations).toEqual([
+      expect.objectContaining({
+        kind: "github_workflow.put",
+        target: `octo/app:<default>:${path}`,
+        intent: expect.objectContaining({ branch: "<default>" })
+      })
+    ]);
+    expect(h.transcript).toContainEqual(["remove", "body.json"]);
+  });
+
+  it("resends a write on a moved default branch inside one journal entry", async () => {
+    const moved = "4".repeat(40);
+    const h = harness([
+      head,
+      { stdout: OLD_BLOB },
+      { stdout: moved },
+      { stdout: OLD_BLOB }
+    ]);
+    const answers = [
+      refused("STALE_DATA", "Expected branch to point to x but it did not."),
+      committed()
+    ];
+    h.ports.runGhWorkflow = async () =>
+      answers.shift() ?? committed("f".repeat(40));
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Update verify.yml");
+
+    expect(result).toMatchObject({ ok: true, previousBlobSha: OLD_BLOB });
+    expect(
+      fileBodies(h.transcript).map(
+        (body) => body.variables.input.expectedHeadOid
+      )
+    ).toEqual([HEAD, moved]);
+    expect(h.mutations).toHaveLength(1);
+  });
+
+  it("never stacks a write on someone else's commit on the setup branch", async () => {
+    const h = harness([head, absent, absent]);
+    const answers = [
+      PROTECTED,
+      refused("STALE_DATA", "Expected branch to point to x but it did not.")
+    ];
+    h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+    expect(result).toMatchObject({
+      ok: false,
+      viaPr: true,
+      stderr: "Expected branch to point to x but it did not."
+    });
+    expect(fileBodies(h.transcript)).toHaveLength(2);
+    expect(h.calls).toHaveLength(3);
+  });
+
+  it("falls back to a setup branch when GitHub refuses a protected default branch", async () => {
+    const h = harness([head, absent, absent]);
+    const answers = [PROTECTED, committed()];
+    h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+    expect(result).toMatchObject({ ok: true, viaPr: true, commitSha: COMMIT });
+    const branch = setupWorkflowBranchName("dev", "op_setup", 100);
+    // The new branch's first commit builds on the base it was just created at,
+    // not on a branch read that could lag behind its creation.
+    expect(h.calls[2][1]).toBe(
+      `/repos/octo/app/contents/${path}?ref=${SETUP_BASE_SHA}`
+    );
+    expect(fileBodies(h.transcript)[1].variables.input).toMatchObject({
+      branch: { branchName: branch },
+      expectedHeadOid: SETUP_BASE_SHA
+    });
+  });
+
+  // GitHub's answers, recorded live, for rulesets that block a direct commit.
+  it.each([
+    "Repository rule violations found\n\nWaiting for Code Scanning results. Code Scanning may not be configured for the target branch.\n\n",
+    "Repository rule violations found\n\nMissing successful active prod deployment.\n\n",
+    "Repository rule violations found\n\nCannot update this protected ref.\n\n"
+  ])(
+    "opens a setup branch when a ruleset refuses the commit: %j",
+    async (message) => {
+      const h = harness([head, absent, absent]);
+      const answers = [refused("FORBIDDEN", message), committed()];
+      h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
+
+      const result = await createWorkflowFileCommitter(
+        h.ports,
+        target
+      ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+      expect(result).toMatchObject({
+        ok: true,
+        viaPr: true,
+        commitSha: COMMIT
+      });
+    }
+  );
+
+  it("builds each commit on Radius's previous one, not on a branch read", async () => {
+    const h = harness([head, absent, absent]);
+    const committer = createWorkflowFileCommitter(h.ports, target);
+
+    await committer.commitWorkflowFileSmart(path, "Zmlyc3Q=", "Add first");
+    const second = await committer.commitWorkflowFileSmart(
+      ".github/workflows/deploy.yml",
+      "c2Vjb25k",
+      "Add second"
+    );
+
+    expect(second).toMatchObject({ ok: true });
+    expect(h.calls[2]).toEqual([
+      "api",
+      `/repos/octo/app/contents/.github/workflows/deploy.yml?ref=${COMMIT}`,
+      "--jq",
+      ".sha"
+    ]);
+    expect(fileBodies(h.transcript)[1].variables.input).toMatchObject({
+      expectedHeadOid: COMMIT
+    });
+    expect(committer.knownBranchHead("main")).toBe(COMMIT);
+  });
+
+  it("reads the branch again after a commit whose outcome is unknown", async () => {
+    const h = harness([absent, head, absent]);
+    const answers = [
+      { code: 1, stdout: "", stderr: "", timedOut: true },
+      committed()
+    ];
+    h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
+    const committer = createWorkflowFileCommitter(h.ports, target);
+    const earlier = "6".repeat(40);
+    committer.recordBranchHead("main", earlier);
+
+    await committer.commitWorkflowFileSmart(path, "Zmlyc3Q=", "Add first");
+    expect(committer.knownBranchHead("main")).toBeUndefined();
+    await committer.commitWorkflowFileSmart(
+      ".github/workflows/deploy.yml",
+      "c2Vjb25k",
+      "Add second"
+    );
+
+    expect(h.calls.map((args) => args[1])).toEqual([
+      `/repos/octo/app/contents/${path}?ref=${earlier}`,
+      "/repos/octo/app/git/ref/heads/main",
+      `/repos/octo/app/contents/.github/workflows/deploy.yml?ref=${HEAD}`
+    ]);
+  });
+
+  it("reads the head of a setup branch an earlier run created", async () => {
+    const earlier = "5".repeat(40);
+    const h = harness([
+      { stdout: JSON.stringify({ object: { sha: SETUP_BASE_SHA } }) },
+      { stdout: earlier },
+      absent
+    ]);
+    h.mutations.push({
+      mutationId: "branch",
+      kind: "github_branch.create",
+      target: `octo/app\0saved\0${SETUP_BASE_SHA}`,
+      status: "confirmed",
+      evidence: null
+    });
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+    expect(result).toMatchObject({ ok: true, viaPr: true });
+    expect(h.calls[1]).toEqual([
+      "api",
+      "/repos/octo/app/git/ref/heads/saved",
+      "--jq",
+      ".object.sha"
+    ]);
+    expect(fileBodies(h.transcript)[0].variables.input).toMatchObject({
+      expectedHeadOid: earlier
+    });
+  });
+
+  it.each([
+    ["a server error", "gh: Server Error (HTTP 502)"],
+    ["a missing diagnostic", ""]
+  ])(
+    "never writes a workflow it could not read (%s)",
+    async (_case, stderr) => {
+      const h = harness([head, { code: 1, stderr }]);
+
+      const result = await createWorkflowFileCommitter(
+        h.ports,
+        target
+      ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+      expect(result).toMatchObject({ ok: false, viaPr: false });
+      expect(result.stderr).toContain(
+        `Radius could not read "${path}" on "main"`
+      );
+      expect(h.mutations).toHaveLength(0);
+      expect(fileBodies(h.transcript)).toHaveLength(0);
+    }
+  );
+
+  it("does not open a setup branch because a read was refused", async () => {
+    const h = harness([head, { code: 1, stderr: "gh: Forbidden (HTTP 403)" }]);
+    h.ports.createBranchRef = async () => {
+      throw new Error("a refused read must not create a setup branch");
+    };
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+    expect(result).toMatchObject({ ok: false, viaPr: false });
+    expect(result.stderr).toContain("HTTP 403");
+    expect(result.stderr).not.toContain("PR fallback");
+    expect(h.mutations).toHaveLength(0);
+    expect(fileBodies(h.transcript)).toHaveLength(0);
+  });
+
+  it("does not resend on a moved default branch after shutdown", async () => {
+    const h = harness([
+      head,
+      { stdout: OLD_BLOB },
+      { stdout: "4".repeat(40) },
+      { stdout: OLD_BLOB }
+    ]);
+    const recovery = h.ports.mutationRecovery;
+    if (!recovery) throw new Error("Missing recovery fixture");
+    let stopped = false;
+    recovery.assertActive = () => assertSetupExecutionActive(() => stopped);
+    h.ports.runGhWorkflow = async () => {
+      stopped = true;
+      return refused(
+        "STALE_DATA",
+        "Expected branch to point to x but it did not."
+      );
+    };
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Update verify.yml");
+
+    expect(result).toMatchObject({ ok: false, viaPr: false });
+    expect(fileBodies(h.transcript)).toHaveLength(1);
+    expect(h.calls).toHaveLength(4);
+    expect(h.mutations[0]?.status).toBe("not_applied");
+  });
+
+  it.each([
+    ["could not be re-read", { code: 1, stderr: "gh: Forbidden (HTTP 403)" }],
+    ["changed after the read", { stdout: "5".repeat(40) }]
+  ])(
+    "does not open a setup branch when a moved file %s",
+    async (_case, reread) => {
+      const h = harness([
+        head,
+        { stdout: OLD_BLOB },
+        { stdout: "4".repeat(40) },
+        reread
+      ]);
+      h.ports.runGhWorkflow = async () =>
+        refused("STALE_DATA", "Expected branch to point to x but it did not.");
+
+      const result = await createWorkflowFileCommitter(
+        h.ports,
+        target
+      ).commitWorkflowFileSmart(path, "content", "Update verify.yml");
+
+      expect(result).toMatchObject({ ok: false, viaPr: false });
+      expect(result.stderr).not.toContain("PR fallback");
+      expect(
+        h.mutations.filter(({ kind }) => kind === "github_branch.create")
+      ).toHaveLength(0);
+      expect(fileBodies(h.transcript)).toHaveLength(1);
+    }
+  );
+
+  it("still reconciles a recorded write when the workflow cannot be read", async () => {
+    const h = harness([
+      head,
+      { code: 1, stderr: "gh: Server Error (HTTP 502)" },
+      absent
+    ]);
+    h.mutations.push({
+      mutationId: "workflow",
+      kind: "github_workflow.put",
+      target: `octo/app:<default>:${path}`,
+      status: "prepared",
+      evidence: null
+    });
+
+    expect(
+      await createWorkflowFileCommitter(
+        h.ports,
+        target
+      ).commitWorkflowFileSmart(path, "content", "Add verify.yml")
+    ).toMatchObject({
+      ok: false,
+      stderr: "GitHub confirmed the workflow write was not applied."
+    });
+    expect(h.transcript).toContainEqual([
+      "reconcile",
+      "github_workflow.put",
+      `octo/app:<default>:${path}`
+    ]);
+  });
+
+  it("never sends a write without a snapshot even if a journal asks", async () => {
+    const h = harness([
+      head,
+      { code: 1, stderr: "gh: Server Error (HTTP 502)" }
+    ]);
+    h.mutations.push({
+      mutationId: "workflow",
+      kind: "github_workflow.put",
+      target: `octo/app:<default>:${path}`,
+      status: "outcome_unknown",
+      evidence: null
+    });
+    const recovery = h.ports.mutationRecovery;
+    if (!recovery) throw new Error("Missing recovery fixture");
+    let verdict: [boolean | undefined, boolean | undefined] = [
+      undefined,
+      undefined
+    ];
+    recovery.execute = async (input) => {
+      const result = await input.mutate();
+      verdict = [
+        input.conclusiveRejection?.(result),
+        input.ambiguousRejection?.(result)
+      ];
+      return { state: "not_applied", result };
+    };
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("HTTP 502");
+    expect(verdict).toEqual([true, false]);
+    expect(fileBodies(h.transcript)).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      "a GraphQL refusal",
+      refused("NOT_FOUND", "Branch not found"),
+      [true, false],
+      undefined
+    ],
+    [
+      "a timeout",
+      { code: 1, stdout: "", stderr: "", timedOut: true },
+      [false, true],
+      true
+    ],
+    [
+      "an unreadable answer",
+      { code: 1, stdout: "", stderr: "gh: oops" },
+      [false, true],
+      undefined
+    ]
+  ] as const)(
+    "tells the journal whether %s was refused or may have landed",
+    async (_case, answer, expected, timedOut) => {
+      const h = harness([head, absent]);
+      h.ports.runGhWorkflow = async () => answer;
+      const recovery = h.ports.mutationRecovery;
+      if (!recovery) throw new Error("Missing recovery fixture");
+      let verdict: boolean[] = [];
+      let mutated: SetupWorkflowCommandResult | undefined;
+      recovery.execute = async (input) => {
+        const result = await input.mutate();
+        mutated = result;
+        verdict = [
+          input.conclusiveRejection?.(result) === true,
+          input.ambiguousRejection?.(result) === true
+        ];
+        return { state: "not_applied", result };
+      };
+
+      await createWorkflowFileCommitter(
+        h.ports,
+        target
+      ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+      expect(verdict).toEqual(expected);
+      expect(mutated?.timedOut).toBe(timedOut);
+    }
+  );
+});
+
 describe("setup workflow branch identity", () => {
   it("uses the persisted operation suffix and a clock fallback", () => {
     expect(setupWorkflowBranchName("dev", "op_abcdef123456789", 99)).toBe(
@@ -635,7 +1110,11 @@ describe("isProtectedBranchFailure", () => {
     "you do not have permission to push",
     "Resource not accessible by integration",
     "push declined due to repository rule violations",
-    "HTTP 403: review is required"
+    "HTTP 403: review is required",
+    "kachawla does not have the correct permissions to execute `CreateCommitOnBranch`",
+    "protected branch 'main' check failed: Changes must be made through a pull request.",
+    "Repository rule violations found Changes must be made through a pull request.",
+    "Repository rule violations found\n\nCannot update this protected ref.\n\n"
   ])("treats %s as a protected-branch refusal", (stderr) => {
     expect(isProtectedBranchFailure(stderr)).toBe(true);
   });

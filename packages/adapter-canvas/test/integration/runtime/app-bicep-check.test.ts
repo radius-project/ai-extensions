@@ -1700,6 +1700,392 @@ describe("MongoDB credentials secret", () => {
   });
 });
 
+describe("route conflicts", () => {
+  const routesType = "Radius.Compute/routes@2025-08-01-preview";
+
+  interface RouteRule {
+    path?: unknown;
+    matches?: unknown;
+  }
+
+  function route(
+    name: unknown,
+    rules: RouteRule[],
+    extra: { kind?: unknown; hostnames?: unknown } = {}
+  ) {
+    const resource = radiusResource(routesType, {
+      ...extra,
+      rules: rules.map((rule) => ({
+        matches:
+          "matches" in rule ? rule.matches
+          : rule.path === undefined ? [{}]
+          : [{ httpPath: rule.path }],
+        destinationContainer: {
+          resourceId: "[reference('web').id]",
+          containerName: "web",
+          containerPort: 8080
+        }
+      }))
+    });
+    return { ...resource, properties: { name, ...resource.properties } };
+  }
+
+  function module(resources: object, extra: object = {}) {
+    return {
+      type: "Microsoft.Resources/deployments",
+      ...extra,
+      properties: { template: { resources } }
+    };
+  }
+
+  async function problems(resources: object): Promise<string[]> {
+    const { routeConflictProblems } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/route-conflicts.mjs"
+        )
+      ).href
+    );
+    return routeConflictProblems({ resources });
+  }
+
+  it("rejects two routes on the same path with no host name, naming both", async () => {
+    const found = await problems({
+      front: route("front-route", [{ path: "/" }]),
+      admin: route("admin-route", [{ path: "/" }])
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^route-conflict: front \('front-route'\) and admin \('admin-route'\) both route path '\/' with no host name\. All routes share one Gateway/u
+    );
+    assert.match(found[0], /do not invent one/u);
+    assert.match(found[0], /abort and report this for Stage 1/u);
+  });
+
+  it("accepts routes with distinct paths or distinct host names", async () => {
+    assert.deepEqual(
+      await problems({
+        front: route("front", [{ path: "/" }]),
+        api: route("api", [{ path: "/api" }]),
+        admin: route("admin", [{ path: "/" }], {
+          hostnames: ["admin.example.test"]
+        }),
+        shop: route("shop", [{ path: "/" }], {
+          hostnames: ["shop.example.test"]
+        })
+      }),
+      []
+    );
+  });
+
+  it("rejects routes that share a host name on the same path", async () => {
+    const found = await problems({
+      front: route("front", [{ path: "/" }], {
+        hostnames: ["a.example.test", "B.example.test"]
+      }),
+      admin: route("admin", [{ path: "/" }], {
+        hostnames: ["b.example.test", "c.example.test"]
+      })
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(found[0], /for host name 'b\.example\.test'\./u);
+  });
+
+  it("compares wildcard host names as written", async () => {
+    assert.deepEqual(
+      await problems({
+        any: route("any", [{ path: "/" }], {
+          hostnames: ["*.example.test"]
+        }),
+        one: route("one", [{ path: "/" }], {
+          hostnames: ["shop.example.test"]
+        })
+      }),
+      []
+    );
+    assert.equal(
+      (
+        await problems({
+          a: route("a", [{ path: "/" }], { hostnames: ["*.example.test"] }),
+          b: route("b", [{ path: "/" }], { hostnames: ["*.example.test"] })
+        })
+      ).length,
+      1
+    );
+  });
+
+  it("treats a trailing slash and a missing path as the Gateway does", async () => {
+    const found = await problems({
+      docs: route("docs", [{ path: "/docs/" }]),
+      docsAgain: route("docs-again", [{ path: "/docs" }]),
+      root: route("root", [{}]),
+      rootAgain: route("root-again", [{ path: "/" }])
+    });
+
+    assert.equal(found.length, 2);
+    assert.match(found[0], /docs \('docs'\) and docsAgain .* path '\/docs'/u);
+    assert.match(found[1], /root \('root'\) and rootAgain .* path '\/'/u);
+  });
+
+  it("compares only the first match of a rule, and only a plain path", async () => {
+    // A method, header, or query match can keep rules apart under a supplied
+    // Recipe, so the deploy decides those.
+    assert.deepEqual(
+      await problems({
+        get: route("get", [
+          { matches: [{ httpPath: "/", httpMethod: "GET" }] }
+        ]),
+        post: route("post", [
+          { matches: [{ httpPath: "/", httpMethod: "POST" }] }
+        ]),
+        header: route("header", [
+          {
+            matches: [
+              { httpPath: "/", httpHeaders: [{ name: "x-v", value: "2" }] }
+            ]
+          }
+        ]),
+        query: route("query", [
+          {
+            matches: [
+              { httpPath: "/", httpQueryParams: [{ name: "v", value: "2" }] }
+            ]
+          }
+        ]),
+        computedHeader: route("computed-header", [
+          { matches: [{ httpPath: "/", httpHeaders: "[parameters('h')]" }] }
+        ]),
+        computedQuery: route("computed-query", [
+          {
+            matches: [{ httpPath: "/", httpQueryParams: "[parameters('q')]" }]
+          }
+        ]),
+        a: route("a", [{ matches: [{ httpPath: "/a" }, { httpPath: "/" }] }]),
+        b: route("b", [{ matches: [{ httpPath: "/b" }, { httpPath: "/" }] }])
+      }),
+      []
+    );
+    assert.equal(
+      (
+        await problems({
+          plain: route("plain", [
+            { matches: [{ httpPath: "/", httpHeaders: [] }] }
+          ]),
+          other: route("other", [
+            { matches: [{ httpPath: "/" }, { httpPath: "/x" }] }
+          ])
+        })
+      ).length,
+      1
+    );
+  });
+
+  it("rejects two rules with the same path in one route", async () => {
+    const found = await problems({
+      front: route("front", [{ path: "/" }, { path: "/api" }, { path: "/" }])
+    });
+
+    assert.deepEqual(found.length, 1);
+    assert.match(
+      found[0],
+      /^route-conflict: rules 1 and 3 of front \('front'\) both route path '\/'/u
+    );
+  });
+
+  it("finds conflicts between the root template and a module", async () => {
+    const found = await problems({
+      front: route("front", [{ path: "/" }]),
+      admin: module({ adminRoute: route("admin", [{ path: "/" }]) })
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /front \('front'\) and admin\.adminRoute \('admin'\)/u
+    );
+  });
+
+  it("skips what the template does not always deploy", async () => {
+    assert.deepEqual(
+      await problems({
+        front: route("front", [{ path: "/" }]),
+        existing: { ...route("existing", [{ path: "/" }]), existing: true },
+        optional: {
+          ...route("optional", [{ path: "/" }]),
+          condition: "[parameters('admin')]"
+        },
+        looped: { ...route("looped", [{ path: "/" }]), copy: { count: 2 } },
+        optionalModule: module(
+          { inner: route("inner", [{ path: "/" }]) },
+          { condition: "[parameters('admin')]" }
+        )
+      }),
+      []
+    );
+    assert.equal(
+      (
+        await problems({
+          front: route("front", [{ path: "/" }]),
+          always: {
+            ...route("always", [{ path: "/" }]),
+            condition: true
+          }
+        })
+      ).length,
+      1
+    );
+  });
+
+  it("skips values that are expressions and routes that are not HTTP", async () => {
+    assert.deepEqual(
+      await problems({
+        front: route("front", [{ path: "/" }]),
+        param: route("param", [{ path: "[parameters('path')]" }]),
+        hosted: route("hosted", [{ path: "/" }], {
+          hostnames: ["[parameters('host')]"]
+        }),
+        kind: route("kind", [{ path: "/" }], {
+          kind: "[parameters('kind')]"
+        }),
+        tcp: route("tcp", [{ path: "/" }], { kind: "TCP" }),
+        tls: route("tls", [{ path: "/" }], { kind: "TLS" }),
+        noMatch: route("no-match", [{ matches: [] }])
+      }),
+      []
+    );
+  });
+
+  it("skips a route or match whose property is a Bicep for expression", async () => {
+    // Bicep compiles `hostnames: [for h in hosts: h]` to a `copy` entry beside
+    // the other properties, so the property itself is absent.
+    function looped(name: string, path = "/") {
+      const resource = route(name, [{ path }]);
+      const body = resource.properties.properties as Record<string, unknown>;
+      body.copy = [
+        {
+          name: "hostnames",
+          count: "[length(parameters('hosts'))]",
+          input: "[parameters('hosts')[copyIndex('hostnames')]]"
+        }
+      ];
+      return resource;
+    }
+    assert.deepEqual(
+      await problems({
+        shop: looped("shop"),
+        admin: looped("admin"),
+        front: route("front", [{ path: "/" }]),
+        headers: route("headers", [
+          {
+            matches: [
+              {
+                httpPath: "/",
+                copy: [{ name: "httpHeaders", count: 1, input: {} }]
+              }
+            ]
+          }
+        ])
+      }),
+      []
+    );
+    assert.equal(
+      (
+        await problems({
+          a: looped("a"),
+          b: route("b", [{ path: "/" }]),
+          c: route("c", [{ path: "/" }])
+        })
+      ).length,
+      1
+    );
+  });
+
+  it("compares an escaped literal path and names a route by its symbol when its name is an expression", async () => {
+    const found = await problems({
+      a: route("[parameters('name')]", [{ path: "[[legacy" }]),
+      b: route("b", [{ path: "[[legacy" }]),
+      c: route("c", [{ path: "/" }], { kind: "HTTP" })
+    });
+
+    assert.equal(found.length, 1);
+    assert.match(
+      found[0],
+      /^route-conflict: a and b \('b'\) both route path '\[\[legacy'/u
+    );
+  });
+
+  it("reports each pair of routes once, however many of their rules collide", async () => {
+    const found = await problems({
+      front: route("front", [{ path: "/" }, { path: "/" }]),
+      admin: route("admin", [{ path: "/" }])
+    });
+
+    assert.deepEqual(
+      found.map((problem) => problem.split(" both route")[0]),
+      [
+        "route-conflict: rules 1 and 2 of front ('front')",
+        "route-conflict: front ('front') and admin ('admin')"
+      ]
+    );
+  });
+
+  it("skips a routes resource or rule it cannot read", async () => {
+    assert.deepEqual(
+      await problems({
+        front: route("front", [{ path: "/" }]),
+        bare: { type: routesType, properties: { name: "bare" } },
+        computed: route("computed", [{ matches: "[parameters('matches')]" }])
+      }),
+      []
+    );
+  });
+
+  it("ignores a template without resources", async () => {
+    const { routeConflictProblems } = await import(
+      pathToFileURL(
+        path.join(
+          root,
+          "extensions/radius/skills/radius-app-bicep/scripts/route-conflicts.mjs"
+        )
+      ).href
+    );
+    assert.deepEqual(routeConflictProblems(null), []);
+    assert.deepEqual(routeConflictProblems({}), []);
+    assert.deepEqual(
+      routeConflictProblems({
+        resources: [route("a", [{ path: "/" }]), route("b", [{ path: "/" }])]
+      }).length,
+      1
+    );
+    assert.deepEqual(
+      routeConflictProblems({
+        resources: { a: null, b: { type: 1 }, c: route("c", []) }
+      }),
+      []
+    );
+  });
+
+  it("fails the check for the captured aks-store-demo model", () => {
+    // Two LoadBalancer Services became two routes at / with no host name. The
+    // Gateway accepts only one of them, so the deploy now fails.
+    const directory = temporaryDirectory();
+    const result = runChecker(
+      directory,
+      fakeBicep(directory, sarif([]), 0, bicepFixture("aks-store-demo-after"))
+    );
+
+    assert.equal(result.status, 1);
+    assert.match(
+      result.stderr,
+      /error route-conflict: storeAdminRoute \('store-admin-route'\) and storeFrontRoute \('store-front-route'\) both route path '\/' with no host name\./u
+    );
+  });
+});
+
 describe("generated parameter values", () => {
   // As Bicep 0.46.1 compiles the source: @description joins @metadata.
   const source = `@secure()

@@ -79,6 +79,14 @@ export default [
     }
   },
   {
+    // The Copilot app shows no native dialogs from a canvas, so alert() is
+    // silent and confirm() returns false. Show messages in the page instead.
+    files: ["packages/adapter-canvas/src/browser/**/*.ts"],
+    rules: {
+      "no-alert": "error"
+    }
+  },
+  {
     files: ["packages/adapter-shared/src/**/*.ts"],
     rules: {
       "no-restricted-imports": [

@@ -25,7 +25,10 @@ import {
   createFakeDependencies,
   createFakeSession
 } from "../../support/runtime/fakes.js";
-import { successfulSelectedGhExecutor } from "../../support/server/selected-gh.js";
+import {
+  repositoryHistory,
+  successfulSelectedGhExecutor
+} from "../../support/server/selected-gh.js";
 import { captureSetupCheckpoint } from "../../support/server/setup-parity.js";
 import {
   mergeHandoff,
@@ -962,6 +965,8 @@ describe("registered environment tools with production runtime services", () => 
       const body =
         path === "user" ? { login: h.executor.login }
         : path === "repos/fixture/app" ? repository
+        : path === "repos/fixture/app/commits?per_page=1" ?
+          JSON.parse(repositoryHistory().stdout)
         : path === "repos/fixture/app/environments/dev" ?
           { name: "dev", id: 17 }
         : path === "repos/fixture/app/actions/oidc/customization/sub" ?
@@ -1442,6 +1447,8 @@ describe("registered environment tools with production runtime services", () => 
           path === "user" ? { login: "saved-account" }
           : path === "repos/fixture/app" ?
             { full_name: target.repo, permissions: { admin: true } }
+          : path === "repos/fixture/app/commits?per_page=1" ?
+            JSON.parse(repositoryHistory().stdout)
           : path === "repos/fixture/app/environments/dev" ?
             { name: "dev", id: 17 }
           : undefined;
@@ -1528,6 +1535,8 @@ describe("registered environment tools with production runtime services", () => 
               owner: { id: 11, login: "fixture" },
               permissions: { admin: true }
             }
+          : path === "repos/fixture/app/commits?per_page=1" ?
+            JSON.parse(repositoryHistory().stdout)
           : path === "repos/fixture/app/environments/dev" ?
             { name: "dev", id: 17 }
           : (
@@ -2411,6 +2420,8 @@ describe("registered environment tools with production runtime services", () => 
             return success(
               '{"id":23,"name":"app","full_name":"fixture/app","default_branch":"main","owner":{"id":11,"login":"fixture","type":"User"},"permissions":{"admin":true}}'
             );
+          if (endpoint === "repos/fixture/app/commits?per_page=1")
+            return repositoryHistory();
           if (endpoint === "repos/fixture/app/environments/dev")
             return success('{"name":"dev","id":17}');
           if (endpoint === "repos/fixture/app/actions/oidc/customization/sub")

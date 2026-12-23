@@ -72,6 +72,9 @@ export const INFRASTRUCTURE_FAILURE_CATEGORIES: readonly ModelFailureCategory[] 
       ]
     },
     { summary: "recipe download or execution", patterns: [] },
+    // The deploy fails after `rad deploy` when a Gateway rejects a route. The
+    // fix is a host name, a path, or a Gateway, which the user chooses.
+    { summary: "a route that a Gateway rejected", patterns: [] },
     {
       summary:
         "provider mismatch, cluster, credential, or connectivity problems",

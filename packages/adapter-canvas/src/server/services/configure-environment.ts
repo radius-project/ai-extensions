@@ -1,5 +1,8 @@
 import type { SelectedGhExecutor } from "../../gh.js";
-import type { SetupEnvironmentPorts } from "@radius-project/core";
+import type {
+  LegacyWorkflowDeleteTarget,
+  SetupEnvironmentPorts
+} from "@radius-project/core";
 import { isSetupExecutionInterrupted } from "@radius-project/core";
 import {
   admitCreateEnvironmentRequest,
@@ -198,9 +201,9 @@ export interface ConfigureEnvironmentDependencies
   ): void;
   deleteLegacyDeployWorkflow(
     repo: string,
-    executor?: SelectedGhExecutor,
-    beforeDelete?: () => Promise<boolean>,
-    branch?: string
+    executor: SelectedGhExecutor,
+    beforeDelete: (() => Promise<boolean>) | undefined,
+    target: LegacyWorkflowDeleteTarget
   ): Promise<boolean | "cancelled">;
   createPullRequestApi(
     repo: string,

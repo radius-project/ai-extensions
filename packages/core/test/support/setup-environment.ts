@@ -10,6 +10,11 @@ import type {
 } from "../../src/setup-workflow-recovery.js";
 import { ProviderMutationRecoveryError } from "../../src/setup-recovery-error.js";
 
+export const SETUP_HEAD_SHA = "1".repeat(40);
+export const SETUP_OLD_BLOB_SHA = "2".repeat(40);
+export const SETUP_COMMIT_SHA = "3".repeat(40);
+export const SETUP_BASE_SHA = "4".repeat(40);
+
 export function setupEnvironmentHarness(
   overrides: Partial<SetupEnvironmentPorts> = {}
 ) {
@@ -101,15 +106,19 @@ export function setupEnvironmentHarness(
   };
   const run = async (args: string[]) => {
     transcript.push(["gh", args]);
+    if (args[0] === "api" && args[1]?.includes("/git/ref/heads/"))
+      return { code: 0, stdout: SETUP_HEAD_SHA, stderr: "" };
     if (args[0] === "api" && args.includes("--jq"))
-      return { code: 0, stdout: "old-blob", stderr: "" };
+      return { code: 0, stdout: SETUP_OLD_BLOB_SHA, stderr: "" };
     throw new Error(`Unexpected read: ${args.join(" ")}`);
   };
   const write = async (args: string[]) => {
     transcript.push(["write", args]);
     return {
       code: 0,
-      stdout: '{"content":{"sha":"new-blob"},"commit":{"sha":"new-commit"}}',
+      stdout: JSON.stringify({
+        data: { createCommitOnBranch: { commit: { oid: SETUP_COMMIT_SHA } } }
+      }),
       stderr: ""
     };
   };
@@ -178,7 +187,7 @@ export function setupEnvironmentHarness(
       runGh,
       runGhWorkflow,
       getDefaultBranch: async () => "trunk",
-      getBranchHeadSha: async () => "base-sha",
+      getBranchHeadSha: async () => SETUP_BASE_SHA,
       createBranchRef: async (_repo, branch, sha) => {
         transcript.push(["branch", branch, sha]);
         return { ok: true, stderr: "" };

@@ -1,7 +1,10 @@
 import { createTestCanvasServerRuntime } from "../test/support/server/production-runtime.js";
 import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 import { ChildProcess } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProductionCanvasServerRuntime,
@@ -136,6 +139,47 @@ describe("production canvas server runtime", () => {
     expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
       `Missing canvas server dependency: ${missing}`
     );
+  });
+
+  it("reports a refused workspace model to the heartbeat without reading the linked file", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "radius-heartbeat-link-"));
+    const workspacePath = join(parent, "workspace");
+    const outside = join(parent, "outside.bicep");
+    const server = runtime({
+      createState: () => ({
+        workspacePath,
+        workspaceRepo: "octo/app",
+        workspaceBranch: "main",
+        graphFromWorkspace: true,
+        graphTargetRepo: "octo/app",
+        graphBranch: "main",
+        graphModelRevision: "rendered"
+      })
+    });
+    try {
+      await mkdir(join(workspacePath, ".radius"), { recursive: true });
+      await writeFile(outside, "outside model");
+      await symlink(
+        outside,
+        join(workspacePath, ".radius", "app.bicep"),
+        "file"
+      );
+      const { baseUrl } = await server.getOrCreateServer("panel-a", "graph");
+      const ping = async () =>
+        json(
+          await fetch(`${baseUrl}/api/ping`, {
+            headers: { "X-Radius-Workspace-Model": "1" }
+          })
+        );
+
+      const refused = await ping();
+      expect(refused).toMatchObject({ workspaceModelChanged: true });
+      await writeFile(outside, "edited outside model");
+      expect(await ping()).toEqual(refused);
+    } finally {
+      await server.stopServer("panel-a", true);
+      await rm(parent, { recursive: true, force: true });
+    }
   });
 
   it("reuses a loopback instance, updates its page, isolates instances, and cleans up idempotently", async () => {

@@ -48,6 +48,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # macOS ships bash 3.2, and the workflow step tests need 4.4 or later.
+      # Homebrew is already first on this runner's PATH.
+      - name: Install Bash for workflow step tests
+        if: runner.os == 'macOS'
+        run: brew install bash
+
       - name: Install Chromium for shared graph reliability
         run: pnpm exec playwright install --with-deps chromium
 

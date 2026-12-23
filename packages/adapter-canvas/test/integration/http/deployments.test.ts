@@ -7,7 +7,7 @@ import { createTestMutationClaims } from "../../support/server/mutation-claims.j
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -85,6 +85,7 @@ import {
   type WorkflowExecution
 } from "@radius-project/adapter-shared";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
+import { fetchWorkspaceFile } from "../../../src/workspace.js";
 import { createDeployOutcomeService } from "../../../src/server/services/deploy-outcome.js";
 import {
   DEPLOY_COMPLETED_UNCONFIRMED_MESSAGE,
@@ -650,13 +651,9 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           const committed = azureOnlyDeleteWorkflows(workflows);
           const read = run.getMockImplementation();
           if (!read) throw new Error("Missing GitHub fixture");
-          const puts: string[] = [];
+          const commits: Array<{ branch: string; path: string }> = [];
           const sent = vi.fn();
-          run.mockImplementation(async (args, options) => {
-            if (args.includes("PUT")) {
-              puts.push(args[3] ?? "");
-              return { code: 1, stdout: "", stderr: "Protected branch" };
-            }
+          const answer: typeof read = async (args, options) => {
             if (args.includes("POST")) {
               sent(JSON.parse(options?.stdin ?? ""));
               return {
@@ -678,6 +675,53 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
                 workflow_runs: []
               });
             return read(args, options);
+          };
+          run.mockImplementation(async (args, options) => {
+            // The signed workflow commit the protected branch refuses.
+            if (args[1] === "graphql") {
+              const input = JSON.parse(options?.stdin ?? "{}").variables.input;
+              for (const addition of input.fileChanges.additions ?? [])
+                commits.push({
+                  branch: input.branch.branchName,
+                  path: addition.path
+                });
+              const message =
+                "protected branch 'main' check failed: Changes must be made through a pull request.";
+              return {
+                code: 1,
+                stdout: JSON.stringify({
+                  data: { createCommitOnBranch: null },
+                  errors: [
+                    {
+                      type: "BRANCH_PROTECTION_RULE_VIOLATION",
+                      path: ["createCommitOnBranch"],
+                      message
+                    }
+                  ]
+                }),
+                stderr: `gh: ${message}`
+              };
+            }
+            const result = await answer(args, options);
+            // Applies the `.object.sha` and `.sha` filters the way gh does.
+            const filter =
+              args.includes("--jq") ?
+                args[args.indexOf("--jq") + 1]
+              : undefined;
+            if (!filter || result.code !== 0) return result;
+            const value = filter
+              .split(".")
+              .filter(Boolean)
+              .reduce<unknown>(
+                (current, key) =>
+                  current && typeof current === "object" ?
+                    (current as Record<string, unknown>)[key]
+                  : undefined,
+                JSON.parse(result.stdout)
+              );
+            if (typeof value !== "string")
+              throw new Error(`Unmodelled --jq ${filter}: ${args.join(" ")}`);
+            return { ...result, stdout: `${value}\n` };
           });
           start({
             bindDelete: createApplicationDeleteBinding(ports),
@@ -701,7 +745,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
               forced: false,
               runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
             });
-            expect(puts).toEqual([]);
+            expect(commits).toEqual([]);
             expect(sent).toHaveBeenCalledExactlyOnceWith(
               expect.objectContaining({
                 ref: "refs/heads/main",
@@ -713,8 +757,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             expect(await response.text()).toContain(
               "Could not synchronize delete-aws.yml"
             );
-            expect(puts).toEqual([
-              `/repos/${deleteFixtureTarget.repo}/contents/.github/workflows/delete-aws.yml`
+            expect(commits).toEqual([
+              { branch: "main", path: ".github/workflows/delete-aws.yml" }
             ]);
             expect(sent).not.toHaveBeenCalled();
           }
@@ -5122,6 +5166,43 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     });
     expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
     expect(h.runtime.owner.hasActiveWork()).toBe(false);
+    expect(h.monitorCalls).toEqual([]);
+  });
+
+  it("refuses a workspace model that is linked outside without reading GitHub", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "radius-deploy-link-"));
+    onTestFinished(() => rm(parent, { recursive: true, force: true }));
+    const workspacePath = join(parent, "workspace");
+    const outside = join(parent, "outside.bicep");
+    await mkdir(join(workspacePath, ".radius"), { recursive: true });
+    await writeFile(outside, "outside model");
+    await symlink(outside, join(workspacePath, ".radius", "app.bicep"), "file");
+    const h = startDeploy(undefined, {
+      readModelForSelection: createDeployModelSource({
+        readWorkspace: fetchWorkspaceFile,
+        readRepository: async () => {
+          throw new Error("A refused workspace model must not read GitHub");
+        },
+        redactDiagnostic: String
+      })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+    Object.assign(entry.state, {
+      workspacePath,
+      workspaceRepo: "acme/widgets",
+      workspaceBranch: "feat"
+    });
+    const response = await post(
+      entry.baseUrl,
+      "/api/deploy",
+      deployBody({ appFile: undefined })
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      error:
+        "Could not resolve the application model: .radius/app.bicep is a symlink that points outside the repository, so Radius did not read it. Point it to a path inside the repository."
+    });
+    expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
     expect(h.monitorCalls).toEqual([]);
   });
 

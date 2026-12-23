@@ -4,7 +4,6 @@ import type {
   BrowserContext,
   ClipboardPort,
   ClockPort,
-  DialogPort,
   DownloadPort,
   DomClassList,
   DomDocument,
@@ -79,7 +78,6 @@ export class FakeElement extends FakeEventTarget implements DomElement {
   readonly style: ElementStyle = { display: "" };
   className = "";
   innerHTML = "";
-  textContent: string | null = "";
   hidden = false;
   readonly dataset: Record<string, string | undefined> = {};
   parentNode: DomParentNode | null = null;
@@ -96,6 +94,7 @@ export class FakeElement extends FakeEventTarget implements DomElement {
   clientHeight = 0;
   removed = false;
   readonly classList: DomClassList;
+  private ownText: string | null = "";
 
   constructor(
     public id: string,
@@ -123,6 +122,18 @@ export class FakeElement extends FakeEventTarget implements DomElement {
       },
       contains: (token) => this.classTokens().has(token)
     };
+  }
+
+  // As in the DOM, reading includes the children's text, and writing removes
+  // the children.
+  get textContent(): string | null {
+    if (this.children.length === 0) return this.ownText;
+    return (this.ownText ?? "") + this.children.map(fakeText).join("");
+  }
+
+  set textContent(value: string | null) {
+    this.replaceChildren();
+    this.ownText = value;
   }
 
   setAttribute(name: string, value: string): void {
@@ -187,6 +198,7 @@ export class FakeElement extends FakeEventTarget implements DomElement {
   }
 
   replaceChildren(...children: DomElement[]): void {
+    this.ownText = "";
     for (const child of [...this.children]) this.removeChild(child);
     for (const child of children) this.appendChild(child);
   }
@@ -377,7 +389,7 @@ export function fakeTree(element: FakeElement): FakeElement[] {
 }
 
 export function fakeText(element: FakeElement): string {
-  return (element.textContent ?? "") + element.children.map(fakeText).join("");
+  return element.textContent ?? "";
 }
 
 export function fakeById(root: FakeElement, id: string): FakeElement {
@@ -676,21 +688,6 @@ export class FakeDownloads implements DownloadPort {
   }
 }
 
-export class FakeDialogs implements DialogPort {
-  readonly confirmations: string[] = [];
-  readonly notifications: string[] = [];
-  nextConfirmation = false;
-
-  confirm(message: string): boolean {
-    this.confirmations.push(message);
-    return this.nextConfirmation;
-  }
-
-  notify(message: string): void {
-    this.notifications.push(message);
-  }
-}
-
 export class FakeLogger implements LoggerPort {
   readonly errors: Array<{ message: string; detail: unknown }> = [];
 
@@ -710,7 +707,6 @@ export function createFakeBrowser() {
   const external = new FakeExternal();
   const clipboard = new FakeClipboard();
   const download = new FakeDownloads();
-  const dialogs = new FakeDialogs();
   const logger = new FakeLogger();
   class FakeBrowserEvent {
     constructor(readonly type: string) {}
@@ -727,7 +723,6 @@ export function createFakeBrowser() {
     external,
     clipboard,
     download,
-    dialogs,
     logger,
     bindings: createBindingRegistry()
   };
@@ -743,7 +738,6 @@ export function createFakeBrowser() {
     external,
     clipboard,
     download,
-    dialogs,
     logger,
     bindings: context.bindings
   };
@@ -794,8 +788,6 @@ export function createFakeBrowserScope() {
     navigator: {
       clipboard: { writeText: (text: string) => browser.clipboard.write(text) }
     },
-    confirm: (message: string) => browser.dialogs.confirm(message),
-    alert: (message: string) => browser.dialogs.notify(message),
     console: {
       error: (message: string, detail: unknown) =>
         browser.logger.error(message, detail)
