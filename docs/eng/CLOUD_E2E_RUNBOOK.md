@@ -244,7 +244,7 @@ The leftover check accepts the app's `default-cloud-e2e` namespace only while it
 
 ### Weekly extended runs
 
-Two AWS cases don't fit in the nightly, so each has its own weekly run on Monday morning, Pacific time: the force-delete case (#1301) at 03:32 and the S3 case at 03:42. The shared concurrency group runs the second after the first, and both finish about 8:00 AM. A weekly run always uses the harness host, and its run name says which case it ran: `Cloud E2E (weekly force-delete case)` or `Cloud E2E (weekly S3 case)`. Its failure goes to its own issue, `Cloud E2E weekly force-delete case failure` or `Cloud E2E weekly S3 case failure`, which only that case's next passing run closes. It fails if its AWS journey didn't run and pass, even when the job did.
+Two AWS cases don't fit in the nightly, so each has its own weekly run on Monday morning, Pacific time: the force-delete case (#1301) at 03:32 and the S3 case at 03:42. The shared concurrency group runs the second after the first, and both finish about 8:00 AM. A weekly run always uses the harness host, and its run name says which case it ran: `Cloud E2E (weekly force-delete case)` or `Cloud E2E (weekly S3 case)`. Its failure goes to its own issue, `Cloud E2E weekly force-delete case failure` or `Cloud E2E weekly S3 case failure`, which only that case's next passing run closes. If its AWS journey didn't run and pass, its `Scheduled cloud alert` job reports the failure and then fails the run, even when the journey job passed.
 
 To run either case by hand, dispatch the workflow with `aws-force-delete-case=true` or `aws-s3-case=true`, not both. Locally, set `RADIUS_CLOUD_E2E_AWS_FORCE_DELETE_CASE=on` or `RADIUS_CLOUD_E2E_AWS_S3_CASE=on`.
 

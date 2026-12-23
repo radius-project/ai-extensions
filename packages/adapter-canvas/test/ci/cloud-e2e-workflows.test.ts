@@ -1650,6 +1650,80 @@ describe("cloud-e2e.yml AWS steps", () => {
   });
 
   it.each([
+    [
+      "a weekly run whose AWS case skipped",
+      WEEKLY_FORCE_DELETE,
+      "success",
+      "skipped",
+      1,
+      "create"
+    ],
+    ["a weekly run that passed", WEEKLY_S3, "success", "success", 0, "none"],
+    [
+      "a weekly run that passed after a failure",
+      WEEKLY_S3,
+      "success",
+      "success",
+      0,
+      "close"
+    ],
+    ["a nightly run that failed", NIGHTLY, "failure", "failure", 1, "comment"]
+  ] as const)(
+    "fails the run for %s, after reporting it",
+    async (_label, cron, result, aws, status, action) => {
+      requireStepBash();
+      const notify = steps(
+        (await parseWorkflow(RUN_WORKFLOW)).jobs?.["notify-scheduled-result"]
+      )[0];
+      const run = {
+        ...scheduledRun(cron),
+        needs: { "cloud-e2e": { result, outputs: { aws } } }
+      };
+      // The step's env as GitHub sets it: each expression evaluated for this
+      // run, and a boolean written as "true" or "false".
+      const env = Object.fromEntries(
+        Object.entries(notify?.env ?? {}).map(([name, value]) => [
+          name,
+          String(evaluateWorkflowValue(value, run) ?? "")
+        ])
+      );
+      const open = action === "comment" || action === "close";
+      const outcome = spawnSync("bash", ["--noprofile", "--norc", "-s"], {
+        cwd: REPOSITORY_ROOT,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          ...env,
+          GH_TOKEN: "",
+          GITHUB_REPOSITORY: "radius-project/ai-extensions",
+          GITHUB_SERVER_URL: "https://github.com",
+          GITHUB_RUN_ID: "9"
+        },
+        input: `
+          gh() {
+            case "$1 $2" in
+              "issue list") ${open ? "echo 41" : "true"} ;;
+              "issue create"|"issue comment"|"issue close") echo "$1 $2" >&3 ;;
+              *) echo "unexpected gh $*" >&2; return 1 ;;
+            esac
+          }
+          exec 3>&1
+          ${notify?.run}
+        `
+      });
+      expect(outcome.status).toBe(status);
+      const reported = outcome.stdout
+        .split("\n")
+        .filter((line) => line.startsWith("issue "));
+      expect(reported).toEqual(action === "none" ? [] : [`issue ${action}`]);
+      if (status === 1)
+        expect(outcome.stdout).toContain(
+          "::error::The scheduled Cloud E2E workflow failed:"
+        );
+    }
+  );
+
+  it.each([
     [NIGHTLY, "success", "success", false],
     [NIGHTLY, "success", "skipped", false],
     [NIGHTLY, "failure", "failure", true],

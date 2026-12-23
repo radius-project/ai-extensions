@@ -754,6 +754,10 @@ jobs:
             else
               gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
             fi
+            # A weekly run whose AWS case didn't run and pass can have a green
+            # journey job, so the run fails here instead.
+            echo "::error::The scheduled Cloud E2E workflow failed: $RESULT."
+            exit 1
           elif [[ -n "$issue_number" ]]; then
             gh issue close "$issue_number" \
               --repo "$GITHUB_REPOSITORY" \
