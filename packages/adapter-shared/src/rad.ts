@@ -1189,10 +1189,11 @@ export function saveGraphJson(
 }
 
 // copyLocalExtensionArtifact - copy a local extension artifact (e.g. the
-// custom-types .tgz a bicepconfig alias references) from the workspace `.radius/`
+// custom-types .tgz a bicepconfig alias references) from the staged `.radius/`
 // into the compile dir, preserving its relative path so bicep resolves it next
 // to bicepconfig.json. Refuses absolute or `..`-escaping references and is
-// best-effort: a missing file or copy error is logged and skipped.
+// best-effort: a missing file or copy error is logged and skipped. Symlinks are
+// refused earlier: stageGraphArtifacts checks them and writes regular files.
 function copyLocalExtensionArtifact(
   srcRoot: string,
   destRoot: string,
@@ -1285,7 +1286,7 @@ function requireRadiusExtensionRef(ref: string, reason: string): string {
  * writeBicepCompileConfig - populate a temp compile dir with the effective
  * bicepconfig.json (and any local extension artifacts) a modeled app needs.
  *
- * When `radArtifactsDir` (a workspace or staged `.radius/`) has its own
+ * When `radArtifactsDir` (a staged `.radius/`) has its own
  * bicepconfig.json, that file is used verbatim as the compile config so the
  * canvas compiles against the repository's exact configured contract: its
  * pinned `extensions.radius` reference, every additional extension alias (e.g.

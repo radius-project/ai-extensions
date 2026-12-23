@@ -11,6 +11,7 @@ import { requireSuccessfulJsonResponse, ServerResponseError } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
 import { isRecord, readArray, readBoolean, readString } from "../json.js";
 import { environmentStatusMarkup, providerLabel } from "./environments.js";
+import { buildElement } from "../dom.js";
 import { tableErrorRowMarkup } from "./table-error.js";
 import type { BrowserTeardown } from "../lifecycle.js";
 import type {
@@ -19,10 +20,7 @@ import type {
   DomEventListener,
   DomEventTarget
 } from "../ports.js";
-import type {
-  EnvironmentDecisionPort,
-  EnvironmentFormPreset
-} from "./environments.js";
+import type { EnvironmentFormPreset } from "./environments.js";
 import type { RemediationView } from "@radius-project/core/remediations";
 import { isAwsAccountId, isAwsRegion } from "@radius-project/core/platforms";
 import type { EnvironmentConfirmDialog } from "./confirm-dialog.js";
@@ -148,7 +146,6 @@ export interface CredentialsPaneOptions {
   ghCommandPresentation?: GhCommandPresentation;
   // The developer-only AWS switch; off, AWS profiles cannot create environments.
   awsEnabled?: boolean;
-  decisions: EnvironmentDecisionPort;
   confirmDialog?: EnvironmentConfirmDialog;
 }
 
@@ -416,6 +413,7 @@ export function initializeCredentialsPane(
   const credSuccessBanner = context.dom.byId("cred-success-banner");
   const credSuccessBannerText = context.dom.byId("cred-success-banner-text");
   const credSuccessBannerClose = context.dom.byId("cred-success-banner-close");
+  const credDeleteError = context.dom.byId("cred-delete-error");
   const credNameInput = context.dom.inputById("cred-name-input");
   const azTenantId = context.dom.inputById("az-tenant-id");
   const azSubId = context.dom.inputById("az-sub-id");
@@ -424,6 +422,7 @@ export function initializeCredentialsPane(
   const credVerifyStatus = context.dom.byId("cred-verify-status");
   const credVerifyHint = context.dom.byId("cred-verify-hint");
   const saveCredBtn = context.dom.inputById("save-cred-btn");
+  const credSaveError = context.dom.byId("cred-save-error");
   const btnVerifyAzure = context.dom.inputById("btn-verify-azure");
   const btnVerifyAws = context.dom.inputById("btn-verify-aws");
   const credGhcrStatus = context.dom.byId("cred-ghcr-status");
@@ -449,6 +448,7 @@ export function initializeCredentialsPane(
     !credSuccessBanner ||
     !credSuccessBannerText ||
     !credSuccessBannerClose ||
+    !credDeleteError ||
     !credNameInput ||
     !azTenantId ||
     !azSubId ||
@@ -457,6 +457,7 @@ export function initializeCredentialsPane(
     !credVerifyStatus ||
     !credVerifyHint ||
     !saveCredBtn ||
+    !credSaveError ||
     !btnVerifyAzure ||
     !btnVerifyAws ||
     !credGhcrStatus ||
@@ -540,6 +541,21 @@ export function initializeCredentialsPane(
     );
   };
 
+  // Adds a line to the error area, so overlapping deletes cannot hide each
+  // other's errors. clearInlineError empties the area.
+  const showInlineError = (element: DomElement, message: string): void => {
+    element.appendChild(
+      buildElement(context.dom, { tag: "div", text: message })
+    );
+    element.hidden = false;
+    element.scrollIntoView({ block: "nearest" });
+  };
+
+  const clearInlineError = (element: DomElement): void => {
+    element.hidden = true;
+    element.textContent = "";
+  };
+
   const resetVerification = (): void => {
     formToken += 1;
     credVerified = null;
@@ -552,6 +568,7 @@ export function initializeCredentialsPane(
     credVerifyStatus.style.display = "none";
     credVerifyStatus.innerHTML = "";
     credVerifyHint.style.display = "";
+    clearInlineError(credSaveError);
     updateSaveState();
   };
 
@@ -719,6 +736,7 @@ export function initializeCredentialsPane(
     formContext = mode;
     setSaving(false);
     credSuccessBanner.style.display = "none";
+    clearInlineError(credDeleteError);
     credFormTitle.textContent = "Create Credential Profile";
     saveCredBtn.textContent = saveLabel();
     cancelCredBtn.textContent =
@@ -749,6 +767,8 @@ export function initializeCredentialsPane(
   };
 
   const deleteCredentialProfile = (name: string, button: DomElement): void => {
+    clearInlineError(credDeleteError);
+    const failure = `Could not delete the credential profile "${name}". Please try again.`;
     setButtonState(button, true, "Deleting…");
     void context.net
       .fetch(CREDENTIAL_DELETE_PATH, {
@@ -766,9 +786,7 @@ export function initializeCredentialsPane(
           const error = readString(result.body, "error");
           if (!result.ok || error !== "") {
             setButtonState(button, false, "Delete Profile");
-            options.decisions.notify(
-              error || "Could not delete the credential profile."
-            );
+            showInlineError(credDeleteError, error || failure);
             return;
           }
           loadCredentialTable();
@@ -776,9 +794,7 @@ export function initializeCredentialsPane(
         () => {
           if (!active) return;
           setButtonState(button, false, "Delete Profile");
-          options.decisions.notify(
-            "Could not delete the credential profile. Please try again."
-          );
+          showInlineError(credDeleteError, failure);
         }
       );
   };
@@ -864,6 +880,7 @@ export function initializeCredentialsPane(
   for (const input of [awsAccountId, awsRegion]) {
     scope.on(input, "input", () => resetVerification());
   }
+  scope.on(credNameInput, "input", () => clearInlineError(credSaveError));
 
   scope.on(newCredBtn, "click", () => showCredentialsForm("standalone"));
   scope.on(cancelCredBtn, "click", () => {
@@ -1012,13 +1029,17 @@ export function initializeCredentialsPane(
   });
 
   scope.on(saveCredBtn, "click", () => {
+    clearInlineError(credSaveError);
     const name = credNameInput.value.trim();
     if (!name) {
-      options.decisions.notify("Please enter a profile name.");
+      // Focus scrolls to the field at the top of the form. Showing the message
+      // second keeps it on screen when a short panel cannot fit both.
+      credNameInput.focus();
+      showInlineError(credSaveError, "Please enter a profile name.");
       return;
     }
     if (!credVerified) {
-      options.decisions.notify("Please verify your credentials first.");
+      showInlineError(credSaveError, "Please verify your credentials first.");
       return;
     }
     const provider = credVerified.provider;
@@ -1052,7 +1073,7 @@ export function initializeCredentialsPane(
           setSaving(false);
           const error = readString(payload, "error");
           if (error !== "") {
-            options.decisions.notify(`Could not save profile: ${error}`);
+            showInlineError(credSaveError, `Could not save profile: ${error}`);
             return;
           }
           if (wizard) {
@@ -1066,7 +1087,8 @@ export function initializeCredentialsPane(
         () => {
           if (!active || token !== formToken) return;
           setSaving(false);
-          options.decisions.notify(
+          showInlineError(
+            credSaveError,
             "Could not save the credential profile. Please try again."
           );
         }

@@ -265,7 +265,7 @@ copy-reset timer, empties the host, and makes a late response a no-op, so a
 surface teardown cannot leak a timer or repopulate a torn-down host.
 
 The high-impact second confirmation is rendered **in place**, not in a modal.
-`context.dialogs.confirm` fails closed in a host that sandboxes the canvas
+`window.confirm` returns `false` in a host that sandboxes the canvas
 without `allow-modals`, which would silently make the affordance unusable
 exactly where it is riskiest.
 
