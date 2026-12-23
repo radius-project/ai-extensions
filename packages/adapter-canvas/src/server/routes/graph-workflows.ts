@@ -883,17 +883,21 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     // the user asks for it: Generate model, or a Refresh of a modeling attempt
     // that failed, stopped, or timed out. A Refresh after any other failure,
     // such as a network error, does not. A run already under way, such as one
-    // the user asked for in chat, is waited for instead.
+    // the user asked for in chat, is waited for instead. A prompt sent for the
+    // target since a request arrived answered it, so it starts nothing more.
+    const promptsSent = modelPromptsSent(entry.state, repo, branch);
+    const answered =
+      retry.promptsSent !== undefined && retry.promptsSent !== promptsSent;
     const modelingRequested =
-      retry.generateModel === true ||
-      (retry.userRequested === true &&
-        (failureRetried ||
-          authoringCancelled ||
-          retry.retriesModeling === true)) ||
-      (record.graphProgressModelingRequested === true &&
-        record.graphProgressModelingPromptsSent ===
-          modelPromptsSent(entry.state, repo, branch) &&
-        !waitEnded);
+      !answered &&
+      (retry.generateModel === true ||
+        (retry.userRequested === true &&
+          (failureRetried ||
+            authoringCancelled ||
+            retry.retriesModeling === true)) ||
+        (record.graphProgressModelingRequested === true &&
+          record.graphProgressModelingPromptsSent === promptsSent &&
+          !waitEnded));
     if (!modelingRequested && !waitEnded) {
       if (!(await dependencies.modelingInFlight(entry.state, repo, [branch]))) {
         if (!isCurrent()) return json(409, STALE_PAYLOAD);
@@ -914,8 +918,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     record.graphProgressModelingRequested = true;
-    record.graphProgressModelingPromptsSent =
-      retry.promptsSent ?? modelPromptsSent(entry.state, repo, branch);
+    record.graphProgressModelingPromptsSent = promptsSent;
     // Both single-branch routes hand off as the "graph" page. The runtime's
     // dedupe key no longer derives from the page, but the page still names the
     // view in the prompt, and the graph view is the one the user is told to

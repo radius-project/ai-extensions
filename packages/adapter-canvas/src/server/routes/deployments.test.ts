@@ -1944,13 +1944,28 @@ describe("deployments routes (SU-06)", () => {
     );
 
     it.each([
-      ["the deployment is gone", { gone: true }, 409],
-      ["the run attempt changed", { runAttempt: 2 }, 409],
-      ["the deployment is deploying again", { status: "in_progress" }, 409],
-      ["the deployment is unchanged", {}, 200]
+      [
+        "the deployment is gone",
+        { gone: true },
+        409,
+        "The deployment changed. Refresh the listing before trying again."
+      ],
+      [
+        "the run attempt changed",
+        { runAttempt: 2 },
+        409,
+        "The deployment run attempt changed"
+      ],
+      [
+        "the deployment is deploying again",
+        { status: "in_progress" },
+        409,
+        "still being deployed"
+      ],
+      ["the deployment is unchanged", {}, 200, undefined]
     ] as const)(
       "admits a delete afresh after a finished delete's claim is released when %s",
-      async (_case, change, status) => {
+      async (_case, change, status, refusal) => {
         const h = setup();
         const reconcile = vi.fn(async () => ({
           settled: true,
@@ -1973,7 +1988,10 @@ describe("deployments routes (SU-06)", () => {
         await handleDeleteDeployment(ctx, h.deps);
 
         expect(reconcile).toHaveBeenCalledExactlyOnceWith(target);
+        expect(h.executor.resolveDeployment).toHaveBeenCalledWith(target);
         expect(recording.status).toBe(status);
+        if (refusal)
+          expect(JSON.parse(recording.body).error).toContain(refusal);
         if (status === 200) {
           expect(h.executor.execute).toHaveBeenCalledOnce();
           // A reconciling binding drops its lease once the dispatch answers.

@@ -3705,6 +3705,31 @@ describe("signed workflow commits through the recovery journal", () => {
       expect(writes(later)).toEqual([]);
     });
 
+    it("keeps a timed-out write open while the file still has its earlier content", async () => {
+      const h = harness({
+        runGh: [head(), present(BLOB_BEFORE), unchanged],
+        runGhWorkflow: [{ code: 1, stdout: "", stderr: "", timedOut: true }]
+      });
+      const { saved } = journal(h);
+
+      // GitHub may still be handling the commit, so the earlier content right
+      // after the timeout does not show it won't land.
+      await expect(
+        createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+          "p",
+          CONTENT,
+          "m"
+        )
+      ).rejects.toThrow(
+        'GitHub has not confirmed whether the commit for "p" landed.'
+      );
+      expect(saved.get("octo/app:<default>:p")).toEqual([
+        "prepared",
+        "outcome_unknown"
+      ]);
+      expect(writes(h)).toHaveLength(1);
+    });
+
     it("keeps a moved answer on the setup branch open", async () => {
       const h = harness({
         runGh: [head(), present(BLOB_BEFORE), present(BLOB_BEFORE), unchanged],
