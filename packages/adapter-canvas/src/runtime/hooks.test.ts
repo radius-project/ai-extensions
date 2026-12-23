@@ -721,8 +721,9 @@ describe("deployRepairHandoffPrompt", () => {
     });
     const line = out
       .split("\n")
-      .find((text) => text.includes("a route a Gateway rejected"));
-    expect(line).toContain("needs the user, not a model repair");
+      .find((text) => text.includes("a route that a Gateway rejected"));
+    expect(line).toMatch(/^- An infrastructure or environment failure /u);
+    expect(line).toContain("Do not repair the model for these");
     expect(line).toContain("do not redeploy");
   });
 
@@ -782,7 +783,10 @@ describe("deployRepairHandoffPrompt", () => {
       error: "x".repeat(DEPLOY_ERROR_CHAR_CAP * 3)
     });
     expect(out).toContain("(truncated; see the workflow run for the full log)");
-    expect(out.length).toBeLessThan(DEPLOY_ERROR_CHAR_CAP * 2);
+    // Measure the error's share, so the cap check doesn't depend on how long
+    // the rest of the prompt is.
+    const short = deployRepairHandoffPrompt("octo/app", "main", { error: "x" });
+    expect(out.length - short.length).toBeLessThan(DEPLOY_ERROR_CHAR_CAP + 100);
   });
 
   it("names the deploy attempt so the tools cannot act on a later deploy", () => {

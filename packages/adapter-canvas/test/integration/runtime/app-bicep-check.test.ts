@@ -1959,6 +1959,51 @@ describe("route conflicts", () => {
     );
   });
 
+  it("skips a route or match whose property is a Bicep for expression", async () => {
+    // Bicep compiles `hostnames: [for h in hosts: h]` to a `copy` entry beside
+    // the other properties, so the property itself is absent.
+    function looped(name: string, path = "/") {
+      const resource = route(name, [{ path }]);
+      const body = resource.properties.properties as Record<string, unknown>;
+      body.copy = [
+        {
+          name: "hostnames",
+          count: "[length(parameters('hosts'))]",
+          input: "[parameters('hosts')[copyIndex('hostnames')]]"
+        }
+      ];
+      return resource;
+    }
+    assert.deepEqual(
+      await problems({
+        shop: looped("shop"),
+        admin: looped("admin"),
+        front: route("front", [{ path: "/" }]),
+        headers: route("headers", [
+          {
+            matches: [
+              {
+                httpPath: "/",
+                copy: [{ name: "httpHeaders", count: 1, input: {} }]
+              }
+            ]
+          }
+        ])
+      }),
+      []
+    );
+    assert.equal(
+      (
+        await problems({
+          a: looped("a"),
+          b: route("b", [{ path: "/" }]),
+          c: route("c", [{ path: "/" }])
+        })
+      ).length,
+      1
+    );
+  });
+
   it("compares an escaped literal path and names a route by its symbol when its name is an expression", async () => {
     const found = await problems({
       a: route("[parameters('name')]", [{ path: "[[legacy" }]),

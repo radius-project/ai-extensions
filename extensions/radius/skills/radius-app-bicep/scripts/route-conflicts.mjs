@@ -16,7 +16,9 @@
 // Environment supplies, so those rules are left to the deploy, which checks
 // what the Gateway accepted. Only values the model fixes are compared: a
 // resource that is `existing`, conditional, or in a loop, and a path, host
-// name, or kind that is an expression, is skipped.
+// name, or kind that is an expression, is skipped. Bicep compiles a `for`
+// expression on a property to a `copy` entry beside the other properties, so a
+// route or match with one is skipped too.
 
 const ROUTES_TYPE = "radius.compute/routes";
 const DEPLOYMENTS_TYPE = "microsoft.resources/deployments";
@@ -65,6 +67,7 @@ function isPlainPath(match) {
   const unset = (value) =>
     value === undefined || (Array.isArray(value) && value.length === 0);
   return (
+    match.copy === undefined &&
     match.httpMethod === undefined &&
     unset(match.httpHeaders) &&
     unset(match.httpQueryParams)
@@ -74,6 +77,7 @@ function isPlainPath(match) {
 function routeRules(symbol, resource) {
   const body = resource.properties?.properties;
   if (!isPlainObject(body) || !Array.isArray(body.rules)) return [];
+  if (body.copy !== undefined) return [];
   if ((body.kind ?? "HTTP") !== "HTTP") return [];
   const hostnames = body.hostnames ?? [];
   if (!Array.isArray(hostnames) || !hostnames.every(isLiteralString)) return [];
