@@ -8,7 +8,10 @@ import {
   type LoadGraphStreamBicepSelection
 } from "../../../src/server/routes/graphs-planning.js";
 import { createTestRouteTable } from "../../support/server/route-table.js";
-import { GRAPH_MODELING_FAILURE_MESSAGE } from "../../../src/graph-progress-contract.js";
+import {
+  GRAPH_MODELING_FAILURE_MESSAGE,
+  appModelMissingMessage
+} from "../../../src/graph-progress-contract.js";
 import type { CanvasServerContainer } from "../../../src/server/create-canvas-server.js";
 import type { CanvasGraphResource, CanvasState } from "../../../src/shared.js";
 import type { CanvasServerEntry } from "../../../src/server/types.js";
@@ -447,7 +450,7 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
     ]);
   });
 
-  it("hands off generation and streams needsAppBicep when no app.bicep exists", async () => {
+  it("reports a missing model without requesting authoring", async () => {
     const harness = start({
       workspacePath: "/workspace",
       workspaceRepo: "octo/app",
@@ -468,18 +471,12 @@ describe("graphs-planning load-graph-stream real-loopback HIT", () => {
     expect(frames.at(-1)).toEqual({
       event: "done",
       data: {
-        error:
-          "Copilot is generating .radius/app.bicep with the Radius app-model skill.",
-        needsAppBicep: true,
+        modelMissing: appModelMissingMessage("octo/app", "feature/x"),
         repo: "octo/app",
         branch: "feature/x"
       }
     });
-
-    // The query branch reached the handoff, not the state default.
-    expect(harness.handoffs).toEqual([
-      { repo: "octo/app", branch: "feature/x" }
-    ]);
+    expect(harness.handoffs).toEqual([]);
   });
 
   it("closes a missing remote selection without requesting authoring", async () => {

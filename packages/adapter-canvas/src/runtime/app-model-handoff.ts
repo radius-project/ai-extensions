@@ -64,6 +64,12 @@ export interface AppModelHandoffRequest {
   isCurrent?: () => boolean;
   environmentKey?: string;
   userRequested?: boolean;
+  // The route rendered a model and asks only for a drift check. If the model
+  // is gone by the time it is read here, nobody asked to author one.
+  freshnessOnly?: boolean;
+  // Called once this handoff has sent the agent turn the user's request asked
+  // for, so the route stops treating later polls as that request.
+  onAuthoringSent?: () => void;
 }
 
 export interface CancelledAuthoringQuery {
@@ -136,6 +142,15 @@ export interface AppModelHandoffDependencies {
     context: CanvasState,
     waitStartedAtMs?: number
   ): Promise<boolean>;
+  // True only when the workspace could be read and shows no recent modeling.
+  // An unreadable workspace is not idle.
+  modelingIdle(
+    repo: string,
+    branches: ReadonlyArray<string>,
+    context: CanvasState
+  ): Promise<boolean>;
+  // Retires a registered run unless it is publishing a model.
+  retireAbandonedManaged(token: string): void;
   // Records that a modeling run was requested for these branches, so a later
   // render of an overlapping view, such as a diff that includes one of them,
   // waits for that run instead of asking again. The agent never calls
@@ -329,8 +344,8 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
   async function sendMissingNodeNotice(
     key: string,
     message: HandoffMessage
-  ): Promise<void> {
-    if (nodeNotices.has(key)) return;
+  ): Promise<boolean> {
+    if (nodeNotices.has(key)) return false;
     // This reservation only suppresses the notice; it never blocks a probe.
     const notice = Symbol(key);
     nodeNotices.set(key, notice);
@@ -344,6 +359,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
       if (nodeNotices.get(key) === notice) nodeNotices.delete(key);
       throw error;
     }
+    return true;
   }
 
   function rememberPromotion(
@@ -406,7 +422,9 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     state,
     isCurrent,
     environmentKey,
-    userRequested
+    userRequested,
+    freshnessOnly,
+    onAuthoringSent
   }) => {
     if (!repo) return;
     const targets = branches.filter((branch): branch is string =>
@@ -587,7 +605,23 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     }
 
     if (needsAuthoring) {
+      if (freshnessOnly) return;
       deps.authorizeMissingModel(page, state, statuses);
+      // A run registered for this model blocks a new one. When the user asks
+      // again, retire it only if it has finished without a model: the
+      // workspace shows no recent handoff and no recent file activity in its
+      // staging directory, and the run is not publishing. A run that is still
+      // working, or whose activity cannot be read, is kept, so no second run
+      // starts beside it.
+      const registered = currentManaged();
+      if (
+        registered &&
+        userRequested &&
+        (await deps.modelingIdle(repo, targets, context)) &&
+        stillCurrent() &&
+        currentManaged()?.token === registered.token
+      )
+        deps.retireAbandonedManaged(registered.token);
       if (currentManaged()) return;
       // Claim extension-wide before consuming the per-panel reservation. A
       // reopened panel that loses this claim must remain free to retry if the
@@ -765,16 +799,19 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
           );
           if (notice) {
             retire();
-            await sendMissingNodeNotice(
-              notice,
-              appBicepHandoffMessage(
-                repo,
-                skillHandoff,
-                page,
-                targets,
-                state.canvasInstanceId
+            if (
+              await sendMissingNodeNotice(
+                notice,
+                appBicepHandoffMessage(
+                  repo,
+                  skillHandoff,
+                  page,
+                  targets,
+                  state.canvasInstanceId
+                )
               )
-            );
+            )
+              onAuthoringSent?.();
             return;
           }
           skillHandoff = deps.beginManaged(
@@ -826,6 +863,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
         }
         throw sendError;
       }
+      onAuthoringSent?.();
       // send() resolves when the handoff is queued, not when the queued turn
       // runs. Keep the extension claim until its bounded expiry, while clearing
       // the panel reservation so this same view can retry after that expiry.
