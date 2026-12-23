@@ -161,19 +161,23 @@ function withoutTargetText(diagnostic: string, target?: string): string {
   return masked;
 }
 
+function providerProcessEndedWithoutAnswer(
+  result: ProviderMutationCommandResult
+): boolean {
+  if (result.timedOut === true) return true;
+  // A signal name or a negative/128+ status is the process dying, not an answer.
+  if (typeof result.code === "string" && /^SIG[A-Z0-9]+$/.test(result.code)) {
+    return true;
+  }
+  const status = Number(result.code);
+  return Number.isFinite(status) && (status < 0 || status >= 128);
+}
+
 export function classifyProviderMutationFailure(
   result: ProviderMutationCommandResult,
   target?: string
 ): ProviderMutationFailureVerdict {
-  if (result.timedOut === true) return "outcome_unknown";
-  // A signal name or a negative/128+ status is the process dying, not an answer.
-  if (typeof result.code === "string" && /^SIG[A-Z0-9]+$/.test(result.code)) {
-    return "outcome_unknown";
-  }
-  const status = Number(result.code);
-  if (Number.isFinite(status) && (status < 0 || status >= 128)) {
-    return "outcome_unknown";
-  }
+  if (providerProcessEndedWithoutAnswer(result)) return "outcome_unknown";
   const diagnostic = `${result.stderr || ""}\n${result.stdout || ""}`.trim();
   // Nothing came back to read, so nothing says the provider rejected anything.
   if (!diagnostic) return "outcome_unknown";
@@ -541,6 +545,12 @@ type RecoverableMutationInput<T> = {
    * reading the provider, like a lost answer.
    */
   ambiguousRejection?(result: ProviderMutationCommandResult): boolean;
+  /**
+   * A refusal the caller read from a structured provider answer, such as a
+   * GraphQL error type, that the shared diagnostic patterns cannot recognize.
+   * A process that died or timed out is never treated as one.
+   */
+  conclusiveRejection?(result: ProviderMutationCommandResult): boolean;
 };
 
 type NonCancelledMutationResult<T> = Exclude<
@@ -692,11 +702,15 @@ export async function executeRecoverableMutation<T>(
     // Ambiguity is read before success. A command that timed out, was killed,
     // or died on a signal can still exit 0 on some runners, and accepting that
     // as an acknowledgement records a mutation nobody saw the provider answer.
+    const failed = result.code !== 0 && result.code !== "0";
+    const conclusive =
+      failed &&
+      !providerProcessEndedWithoutAnswer(result) &&
+      input.conclusiveRejection?.(result) === true;
     const outcomeUnknown =
-      providerMutationOutcomeUnknown(result, input.target) ||
-      (result.code !== 0 &&
-        result.code !== "0" &&
-        input.ambiguousRejection?.(result) === true);
+      !conclusive &&
+      (providerMutationOutcomeUnknown(result, input.target) ||
+        (failed && input.ambiguousRejection?.(result) === true));
     if (outcomeUnknown || (result.code !== 0 && result.code !== "0")) {
       const diagnostic = [
         `Provider command exit code: ${result.code}${result.timedOut === true ? " (timed out)" : ""}.`,

@@ -67,6 +67,9 @@ import {
   STAGE_VERIFY
 } from "./operations.js";
 
+// The preflight's one-commit read: a repository that already has history.
+const PREFLIGHT_COMMITS = JSON.stringify([{ sha: "1".repeat(40) }]);
+
 function deferred() {
   let resolve = () => {};
   const promise = new Promise<void>((done) => {
@@ -210,6 +213,9 @@ function awsOperation(operationId: string) {
         stdout: '{"full_name":"fixture/app","permissions":{"admin":true}}',
         stderr: ""
       };
+
+    if (command === "api repos/fixture/app/commits?per_page=1")
+      return { code: 0, stdout: PREFLIGHT_COMMITS, stderr: "" };
 
     if (command === "api /repos/fixture/app/environments/dev")
       return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };
@@ -814,7 +820,8 @@ describe("production coordinator scheduling scopes", () => {
         try {
           await createWorkflowFileCommitter(ports, {
             targetRepo: "fixture/app",
-            envName: "dev"
+            envName: "dev",
+            defaultBranch: "main"
           }).commitWorkflowFileSmart(
             ".github/workflows/verify.yml",
             "content",
@@ -1015,6 +1022,8 @@ describe("production coordinator scheduling scopes", () => {
             stdout: '{"full_name":"fixture/app","permissions":{"admin":true}}',
             stderr: ""
           };
+        if (command === "api repos/fixture/app/commits?per_page=1")
+          return { code: 0, stdout: PREFLIGHT_COMMITS, stderr: "" };
         if (command === "api /repos/fixture/app/environments/dev") {
           if (shuttingDown) owner.shutdown();
           if (detached) {
@@ -2156,14 +2165,27 @@ describe("production coordinator scheduling scopes", () => {
           return success();
         }
         if (args[0] !== "api") throw new Error("Unexpected GitHub command");
+        // Reverts are signed GraphQL commits on top of the head they read.
+        if (args[1] === "graphql") {
+          lastWrite = "workflow";
+          await hold("workflow-write");
+          return success(
+            JSON.stringify({
+              data: {
+                createCommitOnBranch: { commit: { oid: "d".repeat(40) } }
+              }
+            })
+          );
+        }
         const path = args.find((arg) => arg.startsWith("/repos/"));
         if (path === "/repos/fixture/app") return success('{"id":23}');
+        if (
+          path === "/repos/fixture/app/git/ref/heads/main" &&
+          args.includes(".object.sha")
+        )
+          return success(`${"a".repeat(40)}\n`);
         if (path?.includes("/contents/")) {
-          if (args.includes("DELETE")) {
-            lastWrite = "workflow";
-            await hold("workflow-write");
-            return success();
-          }
+          if (args.includes(".sha")) return success(`${"b".repeat(40)}\n`);
           await hold("workflow-read");
           return success(
             JSON.stringify({
@@ -3387,6 +3409,8 @@ describe("production coordinator scheduling scopes", () => {
             stdout: '{"full_name":"fixture/app","permissions":{"admin":true}}',
             stderr: ""
           };
+        if (command === "api repos/fixture/app/commits?per_page=1")
+          return { code: 0, stdout: PREFLIGHT_COMMITS, stderr: "" };
         if (command === "api /repos/fixture/app/environments/dev") {
           if (when === "before") owner.shutdown();
           return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };

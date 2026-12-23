@@ -85,6 +85,8 @@ export interface WorkflowRollbackPorts extends WorkflowProvenancePorts {
     branch: string;
     blobSha: string;
     message: string;
+    /** Runs immediately before the change is sent; throws to stop it. */
+    beforeWrite?(): void;
   }): Promise<MutationResult>;
   restoreFile(input: {
     repo: string;
@@ -93,6 +95,8 @@ export interface WorkflowRollbackPorts extends WorkflowProvenancePorts {
     blobSha: string;
     contentBase64: string;
     message: string;
+    /** Runs immediately before the change is sent; throws to stop it. */
+    beforeWrite?(): void;
   }): Promise<MutationResult>;
   closePullRequest(input: {
     repo: string;
@@ -213,6 +217,7 @@ export async function runWorkflowRollback(
   ports: WorkflowRollbackPorts
 ): Promise<WorkflowRollbackOutcome> {
   const accumulated: Accumulated = { results: [], warnings: [], steps: [] };
+  const assertActive = () => assertSetupExecutionActive(ports.isStopped);
   const guarded =
     <Input, Output>(run: (value: Input) => Promise<Output>) =>
     (value: Input): Promise<Output> => {
@@ -232,8 +237,12 @@ export async function runWorkflowRollback(
         readBlob: guarded(ports.readBlob),
         closePullRequest: guarded(ports.closePullRequest),
         deleteBranch: guarded(ports.deleteBranch),
-        deleteFile: guarded(ports.deleteFile),
-        restoreFile: guarded(ports.restoreFile)
+        deleteFile: guarded((input) =>
+          ports.deleteFile({ ...input, beforeWrite: assertActive })
+        ),
+        restoreFile: guarded((input) =>
+          ports.restoreFile({ ...input, beforeWrite: assertActive })
+        )
       },
       accumulated
     );

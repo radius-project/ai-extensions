@@ -56,3 +56,19 @@ export function successfulSelectedGhExecutor(
       error instanceof Error ? error.message : String(error)
   };
 }
+
+/**
+ * GitHub's answer to setup's empty-repository preflight read,
+ * `api repos/<repo>/commits?per_page=1`, for a repository that has history.
+ */
+export function repositoryHistory(): {
+  code: number;
+  stdout: string;
+  stderr: string;
+} {
+  return {
+    code: 0,
+    stdout: JSON.stringify([{ sha: "1".repeat(40) }]),
+    stderr: ""
+  };
+}
