@@ -27,8 +27,20 @@ inputs:
     description: KUBERNETES_NAMESPACE.
     required: true
   cluster:
-    description: RADIUS_GCP_CLUSTER, kind or runner.
+    description: RADIUS_GCP_CLUSTER, kind, runner, or gke.
     required: true
+  gke-cluster:
+    description: GCP_GKE_CLUSTER. Required when cluster is gke.
+    required: false
+    default: ""
+  gke-location:
+    description: GCP_GKE_LOCATION. Required when cluster is gke.
+    required: false
+    default: ""
+  gke-rbac-user:
+    description: GCP_GKE_RBAC_USER. Optional.
+    required: false
+    default: ""
   fake:
     description: RADIUS_GCP_FAKE, true or false.
     required: false
@@ -55,6 +67,9 @@ runs:
         GCP_APP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.app-workload-identity-provider }}
         KUBERNETES_NAMESPACE: ${{ inputs.namespace }}
         RADIUS_GCP_CLUSTER: ${{ inputs.cluster }}
+        GCP_GKE_CLUSTER: ${{ inputs.gke-cluster }}
+        GCP_GKE_LOCATION: ${{ inputs.gke-location }}
+        GCP_GKE_RBAC_USER: ${{ inputs.gke-rbac-user }}
         RADIUS_GCP_FAKE: ${{ inputs.fake }}
         GCP_BUCKET_PREFIX: ${{ inputs.bucket-prefix }}
         REQUIRE_BUCKET_PREFIX: ${{ inputs.require-bucket-prefix }}

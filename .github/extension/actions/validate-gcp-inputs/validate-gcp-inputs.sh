@@ -20,7 +20,19 @@ need GCP_PROJECT_NUMBER "${GCP_PROJECT_NUMBER:-}" '^[1-9][0-9]{5,18}$' "a projec
 need GCP_REGION "${GCP_REGION:-}" '^[a-z]+-[a-z]+[0-9]{1,2}$' "a region such as us-central1"
 need KUBERNETES_NAMESPACE "${KUBERNETES_NAMESPACE:-}" '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$' \
     "a Kubernetes namespace name"
-need RADIUS_GCP_CLUSTER "${RADIUS_GCP_CLUSTER:-}" '^(kind|runner)$' "kind or runner"
+need RADIUS_GCP_CLUSTER "${RADIUS_GCP_CLUSTER:-}" '^(kind|runner|gke)$' "kind, runner, or gke"
+if [[ "${RADIUS_GCP_CLUSTER:-}" == gke ]]; then
+    # https://cloud.google.com/kubernetes-engine/docs/how-to/creating-a-zonal-cluster
+    need GCP_GKE_CLUSTER "${GCP_GKE_CLUSTER:-}" '^[a-z]([-a-z0-9]{0,38}[a-z0-9])?$' \
+        "a GKE cluster name: up to 40 lowercase letters, digits, and hyphens, starting with a letter"
+    need GCP_GKE_LOCATION "${GCP_GKE_LOCATION:-}" '^[a-z]+-[a-z]+[0-9]{1,2}(-[a-z])?$' \
+        "the cluster's region or zone, such as us-central1 or us-central1-a"
+    if [[ -n "${GCP_GKE_RBAC_USER:-}" ]]; then
+        need GCP_GKE_RBAC_USER "${GCP_GKE_RBAC_USER}" \
+            '^principal://iam\.googleapis\.com/projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/subject/[A-Za-z0-9:_.-]{1,127}$' \
+            "the deploy identity's principal:// name"
+    fi
+fi
 need RADIUS_GCP_FAKE "${RADIUS_GCP_FAKE:-false}" '^(true|false)$' "true or false"
 
 provider_pattern='^projects/([0-9]+)/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/providers/[a-z0-9-]{4,32}$'

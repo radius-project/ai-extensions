@@ -166,6 +166,28 @@ describe("classifyVerifyFailure", () => {
     expect(classifyVerifyFailure(input()).category).toBe("generic");
   });
 
+  it.each(["Verify GKE cluster access", "Verify kind cluster access"])(
+    "classifies the GCP cluster step %s",
+    (name) => {
+      expect(
+        classifyVerifyFailure(
+          input({
+            failedSteps: [{ name }],
+            log: "Could not reach GKE cluster demo: dial tcp 34.1.2.3:443: i/o timeout"
+          })
+        ).category
+      ).toBe("cluster-unreachable");
+      expect(
+        classifyVerifyFailure(
+          input({
+            failedSteps: [{ name }],
+            log: "Error from server (Forbidden): namespaces is forbidden"
+          })
+        ).category
+      ).toBe("permissions");
+    }
+  );
+
   it("prefers cluster-unreachable over authorization when both signals appear", () => {
     const result = classifyVerifyFailure(
       input({

@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=https://www.schemastore.org/github-action.json
+---
+# Points Radius at the environment's GKE cluster. It writes
+# RADIUS_TARGET_KUBECONFIG, the same file every cluster connection writes, so
+# the steps after it don't depend on where the cluster runs. The kubeconfig
+# carries a Google access token for the deploy identity, exchanged from this
+# job's GitHub OIDC token; the token refresher keeps it current during long
+# runs. See connect-gke.sh.
+#
+# With RADIUS_GCP_FAKE set to true there is no Google to ask, so the runner
+# kit's kind cluster stands in for the GKE cluster.
+name: Radius - Connect to a GKE cluster
+description: Write the target kubeconfig for the environment's GKE cluster.
+
+inputs:
+  project-id:
+    description: GCP_PROJECT_ID, already validated.
+    required: true
+  cluster:
+    description: GCP_GKE_CLUSTER, already validated.
+    required: true
+  location:
+    description: GCP_GKE_LOCATION, the cluster's region or zone, already validated.
+    required: true
+  workload-identity-provider:
+    description: GCP_WORKLOAD_IDENTITY_PROVIDER, already validated.
+    required: true
+  rbac-user:
+    description: GCP_GKE_RBAC_USER, the Kubernetes user environment setup bound cluster-admin to.
+    required: false
+    default: ""
+  fake:
+    description: RADIUS_GCP_FAKE, true or false.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Connect to the GKE cluster
+      shell: bash
+      env:
+        GCP_PROJECT_ID: ${{ inputs.project-id }}
+        GKE_CLUSTER: ${{ inputs.cluster }}
+        GKE_LOCATION: ${{ inputs.location }}
+        GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ inputs.workload-identity-provider }}
+        GKE_RBAC_USER: ${{ inputs.rbac-user }}
+        RADIUS_GCP_FAKE: ${{ inputs.fake }}
+      run: bash "${GITHUB_ACTION_PATH}/connect-gke.sh"

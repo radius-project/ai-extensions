@@ -12,8 +12,9 @@
 # GCP is a prototype. The control plane is a prototype Radius build named by the
 # RADIUS_GCP_PROTOTYPE repository variable, and the gcp-kubernetes recipes are
 # published from the pinned contrib commit in every run.
-# RADIUS_GCP_CLUSTER picks where workloads run: `kind`, a kind cluster that a
-# self-hosted runner shares a Docker network with, or `runner`, the control
+# RADIUS_GCP_CLUSTER picks where workloads run: `gke`, the GKE cluster named by
+# GCP_GKE_CLUSTER and GCP_GKE_LOCATION; `kind`, a kind cluster that a
+# self-hosted runner shares a Docker network with; or `runner`, the control
 # plane's own cluster, which is deleted at the end of the run. With
 # RADIUS_GCP_FAKE set to true, UCP's GCP plane calls the prototype's GCP fake
 # instead of Google.
@@ -74,9 +75,12 @@ jobs:
       RADIUS_STATE_REGISTRY: ${{ vars.RADIUS_STATE_REGISTRY }}
       RADIUS_STATE_ARCHIVE: ${{ vars.RADIUS_STATE_ARCHIVE }}
       RADIUS_GRAPH_REGISTRY: ${{ vars.RADIUS_GRAPH_REGISTRY }}
-      # Only a kind target has a kubeconfig. Without one, workloads run on the
+      # Only kind and GKE targets have a kubeconfig. Without one, workloads run on the
       # control plane's own cluster.
-      RADIUS_TARGET_KUBECONFIG: ${{ vars.RADIUS_GCP_CLUSTER == 'kind' && format('{0}/.radius-target-kubeconfig', github.workspace) || '' }}
+      RADIUS_TARGET_KUBECONFIG: ${{ (vars.RADIUS_GCP_CLUSTER == 'kind' || vars.RADIUS_GCP_CLUSTER == 'gke') && format('{0}/.radius-target-kubeconfig', github.workspace) || '' }}
+      # Set for a real GKE target, so the token refresher keeps its access
+      # token current. A fake run's stand-in kind cluster needs no token.
+      RADIUS_GKE_CLUSTER: ${{ vars.RADIUS_GCP_CLUSTER == 'gke' && vars.RADIUS_GCP_FAKE != 'true' && vars.GCP_GKE_CLUSTER || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -104,6 +108,9 @@ jobs:
           app-workload-identity-provider: ${{ vars.GCP_APP_WORKLOAD_IDENTITY_PROVIDER }}
           namespace: ${{ vars.KUBERNETES_NAMESPACE }}
           cluster: ${{ vars.RADIUS_GCP_CLUSTER }}
+          gke-cluster: ${{ vars.GCP_GKE_CLUSTER }}
+          gke-location: ${{ vars.GCP_GKE_LOCATION }}
+          gke-rbac-user: ${{ vars.GCP_GKE_RBAC_USER }}
           fake: ${{ vars.RADIUS_GCP_FAKE || 'false' }}
           bucket-prefix: ${{ vars.GCP_BUCKET_PREFIX }}
           require-bucket-prefix: "true"
@@ -114,6 +121,18 @@ jobs:
         if: ${{ vars.RADIUS_GCP_CLUSTER == 'kind' }}
         timeout-minutes: 2
         uses: radius-project/ai-extensions/.github/extension/actions/connect-kind@{{RADIUS_REF}}
+
+      - name: Connect to the GKE cluster
+        if: ${{ vars.RADIUS_GCP_CLUSTER == 'gke' }}
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/connect-gke@{{RADIUS_REF}}
+        with:
+          project-id: ${{ vars.GCP_PROJECT_ID }}
+          cluster: ${{ vars.GCP_GKE_CLUSTER }}
+          location: ${{ vars.GCP_GKE_LOCATION }}
+          workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          rbac-user: ${{ vars.GCP_GKE_RBAC_USER }}
+          fake: ${{ vars.RADIUS_GCP_FAKE || 'false' }}
 
       - name: Log in to GHCR for the state archive
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0

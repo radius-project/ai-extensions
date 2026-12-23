@@ -35,6 +35,11 @@ rejects() {
 
 accepts
 accepts RADIUS_GCP_CLUSTER=runner RADIUS_GCP_FAKE=true
+accepts RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER=demo GCP_GKE_LOCATION=us-central1
+accepts RADIUS_GCP_CLUSTER=gke "GCP_GKE_CLUSTER=a$(printf 'b%.0s' {1..39})" GCP_GKE_LOCATION=us-central1-a
+accepts RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER=demo GCP_GKE_LOCATION=us-central1 \
+    GCP_GKE_RBAC_USER=principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/radius-github/subject/gh:42:dev
+accepts RADIUS_GCP_CLUSTER=kind GCP_GKE_CLUSTER=Ignored
 accepts GCP_PROJECT_ID=abcdef GCP_REGION=northamerica-northeast1
 accepts "GCP_PROJECT_ID=a$(printf 'b%.0s' {1..29})"
 accepts GCP_APP_WORKLOAD_IDENTITY_PROVIDER=projects/123456789012/locations/global/workloadIdentityPools/radius/providers/kubernetes
@@ -51,7 +56,14 @@ rejects GCP_PROJECT_NUMBER=abc
 rejects GCP_REGION=US-CENTRAL1
 rejects GCP_REGION=us
 rejects KUBERNETES_NAMESPACE=Demo
+rejects RADIUS_GCP_CLUSTER=eks
 rejects RADIUS_GCP_CLUSTER=gke
+rejects RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER=Demo GCP_GKE_LOCATION=us-central1
+rejects RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER="demo;x" GCP_GKE_LOCATION=us-central1
+rejects "RADIUS_GCP_CLUSTER=gke" "GCP_GKE_CLUSTER=a$(printf 'b%.0s' {1..40})" GCP_GKE_LOCATION=us-central1
+rejects RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER=demo GCP_GKE_LOCATION=
+rejects RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER=demo GCP_GKE_LOCATION=us-central1-ab
+rejects RADIUS_GCP_CLUSTER=gke GCP_GKE_CLUSTER=demo GCP_GKE_LOCATION=us-central1 GCP_GKE_RBAC_USER=alice@example.com
 rejects RADIUS_GCP_FAKE=yes
 rejects GCP_WORKLOAD_IDENTITY_PROVIDER=
 rejects GCP_WORKLOAD_IDENTITY_PROVIDER=projects/999/locations/global/workloadIdentityPools/radius-github/providers/github

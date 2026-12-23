@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 10
     environment: ${{ inputs.environment || '{{ENV}}' }}
     env:
-      RADIUS_TARGET_KUBECONFIG: ${{ vars.RADIUS_GCP_CLUSTER == 'kind' && format('{0}/.radius-target-kubeconfig', github.workspace) || '' }}
+      RADIUS_TARGET_KUBECONFIG: ${{ (vars.RADIUS_GCP_CLUSTER == 'kind' || vars.RADIUS_GCP_CLUSTER == 'gke') && format('{0}/.radius-target-kubeconfig', github.workspace) || '' }}
     steps:
       - name: Check GCP environment variables
         timeout-minutes: 1
@@ -43,6 +43,9 @@ jobs:
           app-workload-identity-provider: ${{ vars.GCP_APP_WORKLOAD_IDENTITY_PROVIDER }}
           namespace: ${{ vars.KUBERNETES_NAMESPACE }}
           cluster: ${{ vars.RADIUS_GCP_CLUSTER }}
+          gke-cluster: ${{ vars.GCP_GKE_CLUSTER }}
+          gke-location: ${{ vars.GCP_GKE_LOCATION }}
+          gke-rbac-user: ${{ vars.GCP_GKE_RBAC_USER }}
           fake: ${{ vars.RADIUS_GCP_FAKE || 'false' }}
           bucket-prefix: ${{ vars.GCP_BUCKET_PREFIX }}
           require-bucket-prefix: "true"
@@ -55,11 +58,23 @@ jobs:
           project-id: ${{ vars.GCP_PROJECT_ID }}
           workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
 
-      # Canvas reads "kind" in this name as a cluster failure.
+      # Canvas reads "kind" and "GKE" in these names as cluster failures.
       - name: Verify kind cluster access
         if: ${{ vars.RADIUS_GCP_CLUSTER == 'kind' }}
         timeout-minutes: 2
         uses: radius-project/ai-extensions/.github/extension/actions/connect-kind@{{RADIUS_REF}}
+
+      - name: Verify GKE cluster access
+        if: ${{ vars.RADIUS_GCP_CLUSTER == 'gke' }}
+        timeout-minutes: 2
+        uses: radius-project/ai-extensions/.github/extension/actions/connect-gke@{{RADIUS_REF}}
+        with:
+          project-id: ${{ vars.GCP_PROJECT_ID }}
+          cluster: ${{ vars.GCP_GKE_CLUSTER }}
+          location: ${{ vars.GCP_GKE_LOCATION }}
+          workload-identity-provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          rbac-user: ${{ vars.GCP_GKE_RBAC_USER }}
+          fake: ${{ vars.RADIUS_GCP_FAKE || 'false' }}
 
       - name: Verify GHCR package push permission
         uses: radius-project/ai-extensions/.github/extension/actions/verify-ghcr-push@{{RADIUS_REF}}

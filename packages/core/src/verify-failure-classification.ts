@@ -16,6 +16,8 @@
 //     Verify GHCR package push permission
 //   verify-aws.yml:   Configure AWS Credentials / Verify AWS Credentials /
 //     Verify EKS Access / Verify GHCR package push permission
+//   verify-gcp.yml: Verify GCP Credentials / Verify kind cluster access /
+//     Verify GKE cluster access / Verify GHCR package push permission
 //
 // verify-aws.yml's "Check AWS environment variables", "Check the deploy role's
 // AWS account", and "Verify AWS subnets" steps match none of the patterns
@@ -79,8 +81,10 @@ const LOGIN_STEP =
 const CREDENTIAL_STEP =
   /verify\s+(?:azure|aws)\s+credentials|wait\s+for\s+azure\s+subscription/i;
 
-// Kubernetes cluster access step.
-const CLUSTER_STEP = /verify\s+(?:aks|eks)\s+access|kubelogin|\b(?:aks|eks)\b/i;
+// Kubernetes cluster access step: AKS and EKS, and GCP's GKE and kind
+// cluster steps.
+const CLUSTER_STEP =
+  /verify\s+(?:aks|eks|gke|kind)\s+(?:cluster\s+)?access|kubelogin|\b(?:aks|eks|gke)\b/i;
 
 // GHCR state-package push permission step.
 const GHCR_STEP = /ghcr|package\s*push/i;

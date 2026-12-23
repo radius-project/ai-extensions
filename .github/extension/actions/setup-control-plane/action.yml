@@ -182,9 +182,19 @@ runs:
           exit 0
         fi
         kubectl create namespace radius-system --dry-run=client -o yaml | kubectl apply -f -
+        # A connection whose kubeconfig names a token file, such as GKE's, also
+        # exports RADIUS_TARGET_TOKEN_FILE, which becomes the Secret's token key.
+        TOKEN_ARGS=()
+        if [ -n "${RADIUS_TARGET_TOKEN_FILE:-}" ]; then
+          if [ ! -f "$RADIUS_TARGET_TOKEN_FILE" ]; then
+            echo "::error::RADIUS_TARGET_TOKEN_FILE names $RADIUS_TARGET_TOKEN_FILE, which doesn't exist."
+            exit 1
+          fi
+          TOKEN_ARGS=(--from-file=token="$RADIUS_TARGET_TOKEN_FILE")
+        fi
         kubectl create secret generic target-kubeconfig \
           --namespace radius-system \
-          --from-file=kubeconfig="$RADIUS_TARGET_KUBECONFIG" \
+          --from-file=kubeconfig="$RADIUS_TARGET_KUBECONFIG" "${TOKEN_ARGS[@]}" \
           --dry-run=client -o yaml | kubectl apply -f -
 
     - name: Restore the AWS fingerprint key
