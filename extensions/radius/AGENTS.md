@@ -70,7 +70,9 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
   gh workflow run benchmark.yml -R radius-project/app-assembly-eval -f head=<branch>
   ```
 
-  It compares your branch with the commit where it branched from `main`. For a pull request from a fork, use its number instead of the branch name. You need write access to app-assembly-eval. Without it, ask a maintainer to run the benchmark.
+  It compares your branch with the commit where it branched from `main`. A run starts up to 240 Copilot sessions, and Copilot limits the request rate, so wait for it to finish before you start another. You need write access to app-assembly-eval. Without it, ask a maintainer to run the benchmark.
+
+  For a pull request from a fork, read its changes before you start, because the run executes its code. Then use the pull request number instead of the branch name.
 
 - Do not use the held-out samples in `benchmark/split.json` to choose or tune a change. Do not read their grader reasons.
 - In the pull request, give the word count before and after the change, and paste `stats.md` from the run's `benchmark-stats` artifact.
