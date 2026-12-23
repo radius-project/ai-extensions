@@ -2040,6 +2040,8 @@ describe("what the failed-deploy stage leaves", () => {
   // The failed deploy creates nothing, but Radius keeps its pending recipe
   // deployment, so the product's app delete is refused
   // (RecipeCleanupInventoryUnavailable) until a fixed redeploy clears it.
+  // The force-delete case leaves the same state when its stage fails after
+  // the refused delete, before the forced one: the sweep never forces.
   async function stoppedAfterFailedDeploy(): Promise<CleanupScenario> {
     const s = createCleanupScenario();
     await addAwsEnvironment(s, SECOND_ENV, { cluster: "second" });
@@ -2056,6 +2058,17 @@ describe("what the failed-deploy stage leaves", () => {
     expect(report.warnings).toContain(wentOn(SECOND_ENV));
     expect(retryInputs(s, SECOND_ENV)).toEqual([]);
     expect(s.deployments).toEqual([]);
+    expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
+  });
+
+  it("fails the first sweep on the refused delete, then passes the next, which finds nothing to retry", async () => {
+    const s = await stoppedAfterFailedDeploy();
+    const first = await runSweep(s);
+    expect(first.failures).toEqual([deleteFailed(SECOND_ENV)]);
+
+    const second = await runSweep(s);
+    expect(second.failures).toEqual([]);
+    expect(retryInputs(s, SECOND_ENV)).toEqual([]);
     expect(await runVerify(s)).toEqual({ findings: [], warnings: [] });
   });
 
