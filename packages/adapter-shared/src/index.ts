@@ -151,3 +151,7 @@ export * from "./application-delete-recovery.js";
 export { createRadiusEnvironmentWorkflowDeletion } from "./radius-environment-workflow-deletion.js";
 export * from "./azure-environment-delete-dispatch.js";
 export * from "./azure-environment-delete-binding.js";
+export {
+  checkAnonymousPull,
+  type AnonymousPull
+} from "./recipe-implementation.js";
