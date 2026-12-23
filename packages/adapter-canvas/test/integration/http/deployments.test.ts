@@ -651,13 +651,9 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           const committed = azureOnlyDeleteWorkflows(workflows);
           const read = run.getMockImplementation();
           if (!read) throw new Error("Missing GitHub fixture");
-          const puts: string[] = [];
+          const commits: Array<{ branch: string; path: string }> = [];
           const sent = vi.fn();
-          run.mockImplementation(async (args, options) => {
-            if (args.includes("PUT")) {
-              puts.push(args[3] ?? "");
-              return { code: 1, stdout: "", stderr: "Protected branch" };
-            }
+          const answer: typeof read = async (args, options) => {
             if (args.includes("POST")) {
               sent(JSON.parse(options?.stdin ?? ""));
               return {
@@ -679,6 +675,53 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
                 workflow_runs: []
               });
             return read(args, options);
+          };
+          run.mockImplementation(async (args, options) => {
+            // The signed workflow commit the protected branch refuses.
+            if (args[1] === "graphql") {
+              const input = JSON.parse(options?.stdin ?? "{}").variables.input;
+              for (const addition of input.fileChanges.additions ?? [])
+                commits.push({
+                  branch: input.branch.branchName,
+                  path: addition.path
+                });
+              const message =
+                "protected branch 'main' check failed: Changes must be made through a pull request.";
+              return {
+                code: 1,
+                stdout: JSON.stringify({
+                  data: { createCommitOnBranch: null },
+                  errors: [
+                    {
+                      type: "BRANCH_PROTECTION_RULE_VIOLATION",
+                      path: ["createCommitOnBranch"],
+                      message
+                    }
+                  ]
+                }),
+                stderr: `gh: ${message}`
+              };
+            }
+            const result = await answer(args, options);
+            // Applies the `.object.sha` and `.sha` filters the way gh does.
+            const filter =
+              args.includes("--jq") ?
+                args[args.indexOf("--jq") + 1]
+              : undefined;
+            if (!filter || result.code !== 0) return result;
+            const value = filter
+              .split(".")
+              .filter(Boolean)
+              .reduce<unknown>(
+                (current, key) =>
+                  current && typeof current === "object" ?
+                    (current as Record<string, unknown>)[key]
+                  : undefined,
+                JSON.parse(result.stdout)
+              );
+            if (typeof value !== "string")
+              throw new Error(`Unmodelled --jq ${filter}: ${args.join(" ")}`);
+            return { ...result, stdout: `${value}\n` };
           });
           start({
             bindDelete: createApplicationDeleteBinding(ports),
@@ -702,7 +745,7 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
               forced: false,
               runUrl: `https://github.com/${deleteFixtureTarget.repo}/actions/runs/8`
             });
-            expect(puts).toEqual([]);
+            expect(commits).toEqual([]);
             expect(sent).toHaveBeenCalledExactlyOnceWith(
               expect.objectContaining({
                 ref: "refs/heads/main",
@@ -714,8 +757,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             expect(await response.text()).toContain(
               "Could not synchronize delete-aws.yml"
             );
-            expect(puts).toEqual([
-              `/repos/${deleteFixtureTarget.repo}/contents/.github/workflows/delete-aws.yml`
+            expect(commits).toEqual([
+              { branch: "main", path: ".github/workflows/delete-aws.yml" }
             ]);
             expect(sent).not.toHaveBeenCalled();
           }

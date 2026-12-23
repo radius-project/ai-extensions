@@ -289,6 +289,8 @@ describe("bounded runtime shutdown drain", () => {
           : path === "repos/fixture/app" ? repoBody
           : path === "repos/fixture/app/environments/dev" ?
             { name: "dev", id: 17 }
+          : path === "repos/fixture/app/commits?per_page=1" ?
+            [{ sha: "1".repeat(40) }]
           : null;
         if (!json)
           throw new Error(`Unexpected GitHub request ${args.join(" ")}`);
@@ -651,6 +653,8 @@ describe("real server and fake SDK runtime ownership", () => {
             owner: { id: 7 },
             permissions: { admin: true }
           };
+        } else if (command === "api repos/fixture/app/commits?per_page=1") {
+          body = [{ sha: "1".repeat(40) }];
         } else if (command === "api /repos/fixture/app/environments/dev") {
           entered.resolve();
           await gate.promise;
@@ -1696,6 +1700,12 @@ describe("real server and fake SDK runtime ownership", () => {
             stderr: ""
           };
         }
+        if (endpoint === "repos/fixture/app/commits?per_page=1")
+          return {
+            code: 0,
+            stdout: JSON.stringify([{ sha: "1".repeat(40) }]),
+            stderr: ""
+          };
         if (args.includes("DELETE")) {
           expect(boundary).toBe("cleanup-delete");
           owner.shutdown();
@@ -1903,6 +1913,8 @@ describe("real server and fake SDK runtime ownership", () => {
           return success(
             '{"id":23,"name":"app","full_name":"fixture/app","default_branch":"main","owner":{"id":11,"login":"fixture","type":"User"},"permissions":{"admin":true}}'
           );
+        if (endpoint === "repos/fixture/app/commits?per_page=1")
+          return success(JSON.stringify([{ sha: "1".repeat(40) }]));
         if (
           endpoint === "repos/fixture/app/environments/dev" &&
           environmentDelay &&
@@ -2477,6 +2489,7 @@ describe("real server and fake SDK runtime ownership", () => {
           )
         : "";
       const branch = "radius/setup-dev-workflows-resumed";
+      const defaultHead = "1".repeat(40);
       let environmentReads = 0;
       const heldRead = async () => {
         entered.resolve();
@@ -2522,11 +2535,24 @@ describe("real server and fake SDK runtime ownership", () => {
         ) {
           return success('{"use_default":true,"use_immutable_subject":false}');
         }
+        const githubProvider =
+          provider === "github" ||
+          provider === "github-content" ||
+          provider === "github-history";
+        // The snapshot a signed workflow commit starts from: the default
+        // branch head, then the workflow blob at exactly that commit.
         if (
-          (provider === "github" ||
-            provider === "github-content" ||
-            provider === "github-history") &&
-          endpoint === `repos/fixture/app/contents/${workflowPath}`
+          githubProvider &&
+          endpoint === "repos/fixture/app/git/ref/heads/main" &&
+          args.includes(".object.sha")
+        )
+          return success(`${defaultHead}\n`);
+        if (
+          githubProvider &&
+          (endpoint === `repos/fixture/app/contents/${workflowPath}` ||
+            (endpoint ===
+              `repos/fixture/app/contents/${workflowPath}?ref=${defaultHead}` &&
+              args.includes("--jq")))
         ) {
           if (provider !== "github" && args.includes("--jq"))
             return { code: 1, stdout: "", stderr: "HTTP 404: Not Found" };

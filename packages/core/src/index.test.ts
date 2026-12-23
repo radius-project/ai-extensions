@@ -101,6 +101,8 @@ const EXPECTED_FUNCTIONS = [
   "setupWorkflowBranchName",
   "isProtectedBranchFailure",
   "readWorkflowCommitProvenance",
+  "commitSignedFileChange",
+  "readSignedCommitSnapshot",
   "needsWorkflowScope",
   "ProviderMutationRecoveryError",
   "assertSetupExecutionActive",
