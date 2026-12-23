@@ -1114,6 +1114,7 @@ describe("graph concurrency through production HTTP routes", () => {
       let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
       let sdk: Awaited<ReturnType<typeof createRuntimeSdkHarness>> | undefined;
       const handoffs: Promise<unknown>[] = [];
+      const gates: Array<() => void> = [];
       try {
         initCommittedGraphWorkspace(workspace);
         writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
@@ -1150,11 +1151,13 @@ describe("graph concurrency through production HTTP routes", () => {
         );
         if (!appBicepHandoff || !authoringLifecycle || !complete)
           throw new Error("Missing registered authoring callbacks");
-        // Holds each handoff until the test lets it go, like the seconds
-        // before the prompt in which the user selects Refresh again.
-        let release: () => void = () => {};
-        let gate = Promise.resolve();
+        // Holds each later handoff until the test lets it go, like the
+        // seconds before the prompt in which the user selects Refresh again.
         setAppBicepHandoff((...args: Parameters<typeof appBicepHandoff>) => {
+          const gate =
+            handoffs.length === 0 ?
+              Promise.resolve()
+            : new Promise<void>((resolve) => gates.push(resolve));
           const pending = gate.then(() => appBicepHandoff(...args));
           handoffs.push(pending);
           return pending;
@@ -1177,15 +1180,13 @@ describe("graph concurrency through production HTTP routes", () => {
         expect(sdk.session.send).toHaveBeenCalledOnce();
         await stop();
 
-        gate = new Promise((resolve) => {
-          release = resolve;
-        });
         for (const _click of [1, 2])
           expect(
             await (await h.load({ retryModeling: true }, route)).json()
           ).toMatchObject({ needsAppBicep: true });
-        release();
-        await settle();
+        expect(gates).toHaveLength(2);
+        gates[0]();
+        await handoffs[1];
         expect(sdk.session.send).toHaveBeenCalledTimes(2);
 
         // The user stops that turn in chat, which leaves its run registered,
@@ -1196,11 +1197,16 @@ describe("graph concurrency through production HTTP routes", () => {
           expect(await (await h.load({}, route)).json()).toMatchObject({
             modelMissing: appModelMissingMessage("octo/app", "main")
           });
-          await settle();
+          await Promise.allSettled(handoffs.slice(3));
         }
+        // The second Refresh's handoff, still on its way, was answered by the
+        // prompt the first one sent.
+        gates[1]();
+        await settle();
         expect(sdk.session.send).toHaveBeenCalledTimes(2);
       } finally {
         setAppBicepHandoff(null);
+        for (const open of gates) open();
         await Promise.allSettled(handoffs);
         await sdk?.extension.shutdown("test");
         await h?.close();

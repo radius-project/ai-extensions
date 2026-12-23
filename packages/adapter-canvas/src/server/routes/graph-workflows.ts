@@ -923,15 +923,22 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     // dedupe key no longer derives from the page, but the page still names the
     // view in the prompt, and the graph view is the one the user is told to
     // reopen from either route.
+    // A handoff still on its way when another prompt answers its request stops
+    // there. The run it sends itself stays current.
+    let sentHere = false;
     dependencies.triggerAppBicepHandoff(entry, repo, branch, {
       page: "graph",
       progressView,
-      isCurrent: selectionIsCurrent,
+      isCurrent: () =>
+        selectionIsCurrent() &&
+        (sentHere ||
+          modelPromptsSent(entry.state, repo, branch) === promptsSent),
       environmentKey: retry.environmentKey,
       onFailure: recordHandoffFailure(handle, selectionIsCurrent),
       userRequested: retry.userRequested || undefined,
       authorMissingModel: true,
       onAuthoringSent: () => {
+        sentHere = true;
         const target = appModelTargetKey(repo, branch);
         entry.state.appModelPromptsSent ??= {};
         entry.state.appModelPromptsSent[target] =
