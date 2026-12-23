@@ -217,6 +217,7 @@ describe("compiled page entry API contracts", () => {
         "/api/list-azure-app-registrations",
         "/api/azure-app-serves-repos",
         "/api/list-aws-roles",
+        "/api/discover-gke",
         "/api/operations",
         "/api/verify-status",
         "/api/bypass-verification",

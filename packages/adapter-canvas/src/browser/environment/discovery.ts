@@ -154,6 +154,10 @@ export interface EnvironmentInfrastructure {
   // the subscription. Separate from `resourceGroup`, which is where the
   // application deploys.
   readonly clusterResourceGroup?: string;
+  // GCP only: a GKE environment's cluster and location. Its `cluster` is the
+  // kind of cluster, "gke", "kind", or "runner".
+  readonly gkeCluster?: string;
+  readonly gkeLocation?: string;
 }
 
 export function abandonedOperationError(

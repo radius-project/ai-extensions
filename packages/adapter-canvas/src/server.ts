@@ -390,19 +390,24 @@ function record(value: unknown): Record<string, unknown> {
   return Object.fromEntries(Object.entries(value));
 }
 
-// Composition root for the `azure-discovery` routes. Four seams:
+// Composition root for the `azure-discovery` routes, which include GKE
+// discovery. Four seams:
 // `az` runner (which carries the agent-session-stripped `cliExec` environment
 // the Azure setup routes run under), the general trimmed-stdout CLI runner the
 // discovery enumeration branches on, and the two pure `azure-oidc` helpers,
 // injected rather than imported by the handler module.
-const azureDiscoveryRoutes = createAzureDiscoveryRoutes({
-  runAz: (command, args) => runCliCommand(command, args),
-  runCli: (command, args, options) => runCommand(command, args, options),
-  isUuid,
-  createTemporaryKubeconfig,
-  parseServedReposFromSubjects: (subjects) =>
-    parseServedReposFromSubjects(subjects as Iterable<unknown>)
-});
+// GKE discovery also needs the GCP switch, which each runtime is given.
+const azureDiscoveryRoutesFor = (gcp: GcpSwitch) =>
+  createAzureDiscoveryRoutes({
+    runAz: (command, args) => runCliCommand(command, args),
+    runCli: (command, args, options) => runCommand(command, args, options),
+    isUuid,
+    createTemporaryKubeconfig,
+    parseServedReposFromSubjects: (subjects) =>
+      parseServedReposFromSubjects(subjects as Iterable<unknown>),
+    runGcloud: (args) => runCliCommand("gcloud", args, 30000),
+    gcp
+  });
 
 // Composition root for the `aws-discovery` routes: the same trimmed-stdout CLI
 // runner the discovery enumeration uses.
@@ -2492,7 +2497,7 @@ export function createProductionCanvasServerRuntime(
     ...operationsControlRoutes,
     ...repositoriesRoutes,
     ...deploymentsRoutes,
-    ...azureDiscoveryRoutes,
+    ...azureDiscoveryRoutesFor(gcp),
     ...awsDiscoveryRoutes,
     ...identityProfilesRoutes,
     ...identityAuthRoutes,

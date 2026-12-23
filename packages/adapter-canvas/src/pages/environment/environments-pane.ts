@@ -24,11 +24,12 @@ const GCP_INFRA_PANEL = `
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:8px;">
           <div class="rad-field">
             <label for="gcp-cluster-select">Cluster</label>
-            <select id="gcp-cluster-select" aria-describedby="gcp-cluster-help">
+            <select id="gcp-cluster-select" aria-describedby="gcp-cluster-help gcp-cluster-status">
               <option value="kind" selected>Local kind cluster (self-hosted runner)</option>
               <option value="runner">The deploy runner's own cluster</option>
             </select>
-            <div class="rad-field__help" id="gcp-cluster-help">A kind cluster needs the Radius runner kit on the machine that runs it. On the deploy runner's own cluster, containers are removed when each run ends.</div>
+            <div class="rad-field__help" id="gcp-cluster-status" role="status" hidden></div>
+            <div class="rad-field__help" id="gcp-cluster-help">GKE clusters in the profile's region are listed first; setup gives the environment's deploys access to the one you pick. A kind cluster needs the Radius runner kit on the machine that runs it. On the deploy runner's own cluster, containers are removed when each run ends.</div>
           </div>
           <div class="rad-field">
             <label for="gcp-namespace-input">Namespace</label>

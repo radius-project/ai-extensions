@@ -515,6 +515,81 @@ describe("creating a GCP environment", () => {
     expect(createCalls(page)).toHaveLength(0);
   });
 
+  it("loads the region's GKE clusters and sends the chosen cluster's location and name", async () => {
+    const page = fixture({ gcpEnabled: true });
+    const status = createFakeElement("gcp-cluster-status");
+    page.browser.document.add(status);
+    page.browser.nav.search = "?page=environment&new=1&profile=gcp-dev";
+    page.browser.net.handle(
+      `${CREDENTIAL_PROFILES_PATH}?repo=${encodeURIComponent(page.repo)}`,
+      () => jsonResponse({ profiles: [GCP_PROFILE] })
+    );
+    page.browser.net.handle("/api/discover-gke", () =>
+      jsonResponse({
+        clusters: [
+          {
+            name: "demo",
+            location: "us-central1",
+            mode: "Autopilot",
+            usable: true
+          }
+        ]
+      })
+    );
+    initializeEnvironmentPage(page.browser.context);
+    await flushPromises();
+    await flushPromises();
+    pageInput(page, "env-name-input").value = "gcp-dev";
+    pageInput(page, "gcp-namespace-input").value = "gcp-demo";
+    expect(pageInput(page, "gcp-cluster-select").value).toBe(
+      "gke:us-central1/demo"
+    );
+    let body: Record<string, unknown> = {};
+    page.browser.net.handle(CREATE_ENVIRONMENT_OPERATION_PATH, (init) => {
+      body = JSON.parse(String(init?.body));
+      return jsonResponse({ operationId: "op-gke" }, true, 202);
+    });
+    page.elements["deploy-btn"].dispatch("click");
+    await flushPromises();
+    expect(body).toMatchObject({
+      provider: "gcp",
+      cluster: "gke:us-central1/demo",
+      gcpCluster: "gke",
+      gkeLocation: "us-central1",
+      gkeCluster: "demo",
+      namespace: "gcp-demo"
+    });
+  });
+
+  it("refuses a namespace another GCP environment holds on the same GKE cluster", async () => {
+    const page = await openGcp({}, [
+      {
+        name: "other",
+        status: "verified",
+        provider: "gcp",
+        config: {
+          cluster: "gke",
+          gkeLocation: "us-central1",
+          gkeCluster: "demo",
+          namespace: "gcp-demo"
+        }
+      }
+    ]);
+    pageInput(page, "gcp-cluster-select").value = "gke:us-central1/demo";
+    page.elements["deploy-btn"].dispatch("click");
+    expect(page.elements["deploy-status"].textContent).toContain(
+      'already belongs to environment "other"'
+    );
+    expect(createCalls(page)).toHaveLength(0);
+    pageInput(page, "gcp-cluster-select").value = "gke:us-central1/other";
+    page.browser.net.handle(CREATE_ENVIRONMENT_OPERATION_PATH, () =>
+      jsonResponse({ operationId: "op" }, true, 202)
+    );
+    page.elements["deploy-btn"].dispatch("click");
+    await flushPromises();
+    expect(createCalls(page)).toHaveLength(1);
+  });
+
   it("refuses a namespace another GCP environment holds on the same cluster", async () => {
     const page = await openGcp({}, [
       {

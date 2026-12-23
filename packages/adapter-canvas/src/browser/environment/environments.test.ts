@@ -238,7 +238,9 @@ describe("environment records and markup", () => {
         vpcId: "",
         subnetIds: "",
         accountId: "",
-        region: ""
+        region: "",
+        gkeCluster: "",
+        gkeLocation: ""
       },
       {
         cluster: "eks-1",
@@ -249,7 +251,9 @@ describe("environment records and markup", () => {
         subscriptionId: "",
         clusterResourceGroup: "",
         vpcId: "",
-        subnetIds: ""
+        subnetIds: "",
+        gkeCluster: "",
+        gkeLocation: ""
       }
     ]);
   });
@@ -287,7 +291,9 @@ describe("environment records and markup", () => {
           subscriptionId: "",
           clusterResourceGroup: "",
           accountId: "",
-          region: ""
+          region: "",
+          gkeCluster: "",
+          gkeLocation: ""
         }
       }
     ]);
@@ -1626,6 +1632,35 @@ describe("namespace conflict detection", () => {
     expect(findNamespaceConflict([listed()], claim)?.name).toBe("dev");
   });
 
+  it("compares GCP environments by the cluster identity, not the kind alone", () => {
+    const gke = listed({
+      provider: "gcp",
+      config: {
+        cluster: "gke",
+        gkeLocation: "us-central1",
+        gkeCluster: "demo",
+        namespace: "payments"
+      }
+    });
+    const gcpClaim = { provider: "gcp", namespace: "payments" };
+    expect(
+      findNamespaceConflict([gke], {
+        ...gcpClaim,
+        cluster: "gke:us-central1/demo"
+      })?.name
+    ).toBe("dev");
+    expect(
+      findNamespaceConflict([gke], { ...gcpClaim, cluster: "gke" })
+    ).toBeNull();
+    expect(
+      findNamespaceConflict([listed({ provider: "gcp", config: undefined })], {
+        ...gcpClaim,
+        cluster: "kind",
+        namespace: "default"
+      })
+    ).toBeNull();
+  });
+
   it("compares cluster and namespace ignoring case and padding", () => {
     expect(
       findNamespaceConflict([listed()], {
@@ -1882,7 +1917,9 @@ describe("environment pane namespace state", () => {
           subscriptionId: "",
           clusterResourceGroup: "",
           accountId: "",
-          region: ""
+          region: "",
+          gkeCluster: "",
+          gkeLocation: ""
         }
       }
     ]);

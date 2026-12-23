@@ -4,6 +4,9 @@ import {
   type DiscoveryCommandEvent
 } from "../services/discovery-diagnostics.js";
 import type { RouteHandlerRegistry } from "../route-table.js";
+import { GCP_OFF, type GcpSwitch } from "../../gcp-switch.js";
+import type { GcloudRunner } from "../services/gcp-cli-session.js";
+import { discoverGkeClusters } from "../services/gke-discovery.js";
 import {
   discoverResources,
   type DiscoveryDependencies,
@@ -39,6 +42,9 @@ export interface AzureAppRegistration {
 export interface AzureDiscoveryDependencies extends DiscoveryDependencies {
   runAz(command: string, args: string[]): Promise<AzureCommandResult>;
   parseServedReposFromSubjects(subjects: unknown): string[];
+  // GKE discovery, offered only while the GCP switch is on.
+  runGcloud?: GcloudRunner;
+  gcp?: GcpSwitch;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -214,6 +220,43 @@ export async function handleDiscover(
   }
 }
 
+// Lists the GKE clusters a GCP environment can use. A malformed body or a
+// switched-off GCP answers 400; everything else answers 200 with the result,
+// whose `error` names a failed listing.
+export async function handleDiscoverGke(
+  context: CanvasRequestContext,
+  dependencies: AzureDiscoveryDependencies
+): Promise<void> {
+  const gcp = dependencies.gcp ?? GCP_OFF;
+  const body = await context.readTextBody();
+  if (!gcp.enabled || !dependencies.runGcloud) {
+    context.json(400, {
+      error: "GCP environments aren't turned on.",
+      code: "provider-unsupported",
+      clusters: []
+    });
+    return;
+  }
+  let data: Record<string, unknown>;
+  try {
+    data = record(JSON.parse(body || "{}"));
+  } catch {
+    context.json(400, {
+      error: "Invalid request body.",
+      code: "invalid-json",
+      clusters: []
+    });
+    return;
+  }
+  context.json(
+    200,
+    await discoverGkeClusters(
+      { projectId: data.projectId, region: data.region },
+      { runGcloud: dependencies.runGcloud, fake: gcp.fake }
+    )
+  );
+}
+
 export function createAzureDiscoveryRoutes(
   dependencies: AzureDiscoveryDependencies
 ): RouteHandlerRegistry {
@@ -222,6 +265,8 @@ export function createAzureDiscoveryRoutes(
       handleListAzureAppRegistrations(context, dependencies),
     "GET /api/azure-app-serves-repos": (context) =>
       handleAzureAppServesRepos(context, dependencies),
-    "POST /api/discover": (context) => handleDiscover(context, dependencies)
+    "POST /api/discover": (context) => handleDiscover(context, dependencies),
+    "POST /api/discover-gke": (context) =>
+      handleDiscoverGke(context, dependencies)
   };
 }

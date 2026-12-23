@@ -11,6 +11,7 @@ import {
 import { createRequestContext } from "../request-context.js";
 import {
   createAzureDiscoveryRoutes,
+  handleDiscoverGke,
   handleAzureAppServesRepos,
   handleDiscover,
   handleListAzureAppRegistrations,
@@ -142,11 +143,12 @@ async function run(
 }
 
 describe("azure-discovery routes (SU-08)", () => {
-  it("declares exactly the three routes it owns", () => {
+  it("declares exactly the four routes it owns", () => {
     expect(Object.keys(createAzureDiscoveryRoutes(dependencies()))).toEqual([
       "GET /api/list-azure-app-registrations",
       "GET /api/azure-app-serves-repos",
-      "POST /api/discover"
+      "POST /api/discover",
+      "POST /api/discover-gke"
     ]);
   });
 
@@ -1107,6 +1109,117 @@ describe("azure-discovery routes (SU-08)", () => {
         vpcs: [],
         subnets: []
       });
+    });
+  });
+
+  describe("POST /api/discover-gke", () => {
+    const gcpOn = { enabled: true, fake: false };
+    const body = JSON.stringify({
+      projectId: "contoso-dev",
+      region: "us-central1"
+    });
+
+    it("lists the region's clusters with gcloud", async () => {
+      const calls: string[][] = [];
+      const recording = await run(
+        "/api/discover-gke",
+        handleDiscoverGke,
+        dependencies({
+          gcp: gcpOn,
+          runGcloud: async (args) => {
+            calls.push(args);
+            return {
+              code: 0,
+              stderr: "",
+              stdout: JSON.stringify([
+                {
+                  name: "demo",
+                  location: "us-central1",
+                  status: "RUNNING",
+                  autopilot: { enabled: true },
+                  endpoint: "34.1.2.3",
+                  masterAuth: { clusterCaCertificate: "Q0E=" },
+                  workloadIdentityConfig: {
+                    workloadPool: "contoso-dev.svc.id.goog"
+                  }
+                }
+              ])
+            };
+          }
+        }),
+        body
+      );
+      expect(recording.status).toBe(200);
+      expect(JSON.parse(recording.body)).toMatchObject({
+        simulated: false,
+        clusters: [{ name: "demo", mode: "Autopilot", usable: true }]
+      });
+      expect(calls[0]).toContain("--project=contoso-dev");
+    });
+
+    it("answers the simulated cluster in fake mode", async () => {
+      const recording = await run(
+        "/api/discover-gke",
+        handleDiscoverGke,
+        dependencies({
+          gcp: { enabled: true, fake: true },
+          runGcloud: async () => {
+            throw new Error("gcloud called in fake mode");
+          }
+        }),
+        body
+      );
+      expect(JSON.parse(recording.body)).toMatchObject({
+        simulated: true,
+        clusters: [{ name: "radius-demo" }]
+      });
+    });
+
+    it.each([
+      ["the GCP switch is off", { gcp: { enabled: false, fake: false } }, body],
+      ["no gcloud runner", { gcp: gcpOn }, body]
+    ])("refuses when %s", async (_label, overrides, requestBody) => {
+      const recording = await run(
+        "/api/discover-gke",
+        handleDiscoverGke,
+        dependencies(overrides),
+        requestBody
+      );
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body).code).toBe("provider-unsupported");
+    });
+
+    it("refuses a body that isn't JSON", async () => {
+      const recording = await run(
+        "/api/discover-gke",
+        handleDiscoverGke,
+        dependencies({
+          gcp: gcpOn,
+          runGcloud: async () => {
+            throw new Error("not called");
+          }
+        }),
+        "{"
+      );
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body).code).toBe("invalid-json");
+    });
+
+    it("reads an empty body as no project", async () => {
+      const recording = await run(
+        "/api/discover-gke",
+        handleDiscoverGke,
+        dependencies({
+          gcp: gcpOn,
+          runGcloud: async () => {
+            throw new Error("not called");
+          }
+        }),
+        ""
+      );
+      expect(JSON.parse(recording.body).code).toBe(
+        "invalid-gcp-discovery-input"
+      );
     });
   });
 });

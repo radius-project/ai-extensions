@@ -1,3 +1,4 @@
+import { gcpClusterIdentity } from "@radius-project/core/platforms";
 import { escapeBrowserHtml } from "@radius-project/react-graph/presentation";
 import { requireSuccessfulJsonResponse } from "../http.js";
 import { beginEntry, NOOP_TEARDOWN } from "../lifecycle.js";
@@ -139,7 +140,9 @@ export function parseEnvironmentRecords(payload: unknown): EnvironmentRecord[] {
           subscriptionId: readString(config, "subscriptionId"),
           clusterResourceGroup: readString(config, "clusterResourceGroup"),
           accountId: readString(config, "accountId"),
-          region: readString(config, "region")
+          region: readString(config, "region"),
+          gkeCluster: readString(config, "gkeCluster"),
+          gkeLocation: readString(config, "gkeLocation")
         }
       };
     })
@@ -172,9 +175,17 @@ function sameCluster(
   config: EnvironmentInfrastructure | undefined,
   claim: NamespaceClaim
 ): boolean {
-  if (
-    normalizeIdentifier(config?.cluster) !== normalizeIdentifier(claim.cluster)
-  )
+  // A GCP environment's cluster is the server's cluster identity: the kind,
+  // or a GKE cluster's location and name.
+  const listed =
+    normalizeIdentifier(claim.provider) === "gcp" ?
+      gcpClusterIdentity(
+        config?.cluster ?? "",
+        config?.gkeLocation ?? "",
+        config?.gkeCluster ?? ""
+      )
+    : config?.cluster;
+  if (normalizeIdentifier(listed) !== normalizeIdentifier(claim.cluster))
     return false;
   const scopes: ReadonlyArray<readonly [string, string]> =
     normalizeIdentifier(claim.provider) === "aws" ?

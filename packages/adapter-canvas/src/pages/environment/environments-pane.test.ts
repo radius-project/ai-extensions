@@ -623,6 +623,9 @@ describe("namespace constraint guidance", () => {
     expect(html).toContain('<option value="runner">');
     expect(html).toContain('id="gcp-namespace-input"');
     expect(html).toContain('id="gcp-namespace-error"');
+    expect(html).toContain(
+      '<div class="rad-field__help" id="gcp-cluster-status" role="status" hidden></div>'
+    );
     expect(unlabelledSelectIds(html)).toEqual([]);
     expect(unlabelledTextInputIds(html)).toEqual([]);
   });

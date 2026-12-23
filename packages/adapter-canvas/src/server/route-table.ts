@@ -236,6 +236,7 @@ export const SERVER_ROUTE_DECLARATIONS: readonly RouteDeclaration[] = [
   legacyPost("/api/deploy", "exact", "json", "deployments"),
   legacyPost("/api/deploy-reset", "exact", "none", "deployments"),
   legacyPost("/api/discover", "exact", "json", "azure-discovery"),
+  legacyPost("/api/discover-gke", "exact", "json", "azure-discovery"),
   declare(
     "POST",
     "/api/operations/:operationId/resume/:code",

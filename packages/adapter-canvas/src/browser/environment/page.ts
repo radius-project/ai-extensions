@@ -16,6 +16,11 @@ import {
   type DiscoveryPanelHandle
 } from "./discovery.js";
 import { initializeAwsDeployIdentity } from "./aws-deploy-identity.js";
+import {
+  gkeClusterValue,
+  initializeGkeClusterPicker,
+  parseGcpClusterChoice
+} from "./gke-clusters.js";
 import { createEnvironmentConfirmDialog } from "./confirm-dialog.js";
 import { validateEnvironmentName } from "./form-validation.js";
 import {
@@ -209,6 +214,8 @@ export function initializeEnvironmentPage(
     promptRoleSelection: discovery.promptAppSelection
   });
 
+  // Rendered only while the GCP switch is on.
+  const gkeClusters = initializeGkeClusterPicker(context);
   const profiles = initializeCredentialProfilesPanel(context, {
     repo: state.repo,
     selectableProviders: options.selectableProviders ?? [
@@ -226,6 +233,7 @@ export function initializeEnvironmentPage(
     onProfileChange(profile) {
       selectedProfile = profile;
       awsIdentity.setProfile(profile?.provider === "aws" ? profile : null);
+      if (profile?.provider === "gcp") void gkeClusters?.load(profile);
       refreshCreateEligibility();
       const summary = context.dom.byId("env-profile-summary");
       if (summary) {
@@ -732,7 +740,7 @@ export function initializeEnvironmentPage(
       );
       return;
     }
-    const gcpCluster = clusterSelect.value === "runner" ? "runner" : "kind";
+    const choice = parseGcpClusterChoice(clusterSelect.value);
     const namespace = namespaceInput.value.trim() || "default";
     gcpNamespaceError.hidden = true;
     namespaceInput.removeAttribute("aria-invalid");
@@ -743,11 +751,15 @@ export function initializeEnvironmentPage(
       namespaceInput.focus();
       return;
     }
+    const cluster =
+      choice.gcpCluster === "gke" ?
+        gkeClusterValue(choice.gkeLocation, choice.gkeCluster)
+      : choice.gcpCluster;
     const namespaceConflict = findNamespaceConflict(
       environments.listedEnvironments(),
       {
         provider: "gcp",
-        cluster: gcpCluster,
+        cluster,
         namespace,
         excludeEnvironment: environments.editingEnvironment()
       }
@@ -764,7 +776,7 @@ export function initializeEnvironmentPage(
           targetRepo,
           environment,
           "gcp",
-          gcpCluster,
+          cluster,
           namespace,
           profile,
           selectionHandle
@@ -772,7 +784,7 @@ export function initializeEnvironmentPage(
         projectId,
         projectNumber,
         region,
-        gcpCluster
+        ...choice
       },
       environment,
       "gcp"
