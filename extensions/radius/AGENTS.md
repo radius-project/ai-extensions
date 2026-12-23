@@ -64,6 +64,13 @@ Each fact in the model belongs to one stage. Put a rule in the skill of the stag
 ## Test each change
 
 - For a script change, add or change a case in the script's tests in [`packages/adapter-canvas/`](../../packages/adapter-canvas): `test/integration/runtime/app-bicep-check.test.ts` for `validate-bicep.mjs`, `src/promote-app-model.test.ts` for `promote-app-model.mjs`, and `src/app-origin-writer.test.ts` for `write-app-origin.mjs`.
-- For a change to the text of a modeling skill, run the App modeling benchmark in [radius-project/app-assembly-eval](https://github.com/radius-project/app-assembly-eval) on the development samples that the change affects, with 3 or more trials. Compare the result with the previous run of the same samples. Before the run, write which result keeps the change.
+- For a change to the text of a modeling skill, run the App modeling benchmark in [radius-project/app-assembly-eval](https://github.com/radius-project/app-assembly-eval) on all the development samples. Before the run, write which result keeps the change. Then push your branch to this repository and start the benchmark:
+
+  ```sh
+  gh workflow run benchmark.yml -R radius-project/app-assembly-eval -f head=<branch>
+  ```
+
+  It compares your branch with the commit where it branched from `main`. For a pull request from a fork, use its number instead of the branch name. You need write access to app-assembly-eval. Without it, ask a maintainer to run the benchmark.
+
 - Do not use the held-out samples in `benchmark/split.json` to choose or tune a change. Do not read their grader reasons.
-- In the pull request, give the word count before and after the change, and the benchmark run links.
+- In the pull request, give the word count before and after the change, and paste `stats.md` from the run's `benchmark-stats` artifact.
