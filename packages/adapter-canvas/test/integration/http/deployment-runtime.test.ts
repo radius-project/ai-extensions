@@ -760,12 +760,8 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
         throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
       return result.stdout.trim();
     };
-    // The test's steps run git between requests to a server in this process.
-    // Synchronous git would stop the event loop, and with it the timers that
-    // retire an idle connection. After about 6 seconds of that, fetch reuses a
-    // connection that the server is about to close, and fails with ECONNRESET.
-    // The synchronous helpers above are for setup before the server starts, and
-    // for a single read inside a request.
+    // Async because the server under test runs in this process. Blocking the
+    // event loop for about 6 seconds makes the next fetch fail with ECONNRESET.
     const gitStep = async (cwd: string, ...args: string[]) => {
       const { stdout } = await promisify(execFile)("git", args, {
         cwd,
