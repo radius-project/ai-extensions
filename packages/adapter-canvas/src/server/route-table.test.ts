@@ -361,6 +361,7 @@ const productionHandlers = {
       triggerAppBicepHandoff: () => {},
       observeModelingRun: () => Promise.resolve(null),
       isAuthoringCancelled: async () => false,
+      modelingInFlight: async () => false,
       readBranchSourceRevision: () => Promise.resolve(""),
       triggerGraphRepairHandoff: () => ({
         attempt: 1,

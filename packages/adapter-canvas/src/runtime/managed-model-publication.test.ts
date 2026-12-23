@@ -460,7 +460,12 @@ describe("direct managed authoring with production staging", () => {
         };
         const { tools } = createRadiusTools(
           deps,
-          { announce: vi.fn(), release: vi.fn(), inFlight: async () => false },
+          {
+            announce: vi.fn(),
+            release: vi.fn(),
+            inFlight: async () => false,
+            idle: async () => false
+          },
           createMissingModelHandoffClaims(() => 0),
           h.owner
         );
@@ -510,7 +515,12 @@ describe("direct managed authoring with production staging", () => {
       deps.withGhcrDockerConfig = h.credentials;
       const { tools } = createRadiusTools(
         deps,
-        { announce: vi.fn(), release: vi.fn(), inFlight: async () => false },
+        {
+          announce: vi.fn(),
+          release: vi.fn(),
+          inFlight: async () => false,
+          idle: async () => false
+        },
         createMissingModelHandoffClaims(() => 0),
         h.owner
       );

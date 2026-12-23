@@ -4750,6 +4750,151 @@ test.describe("Radius Canvas in Chromium", () => {
     }
   });
 
+  test("offers Generate model instead of starting modeling for a branch with no model @safety", async ({
+    page,
+    canvas
+  }) => {
+    await fs.unlink(path.join(canvas.workspacePath, ".radius", "app.bicep"));
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    const requests: { userRequested?: boolean }[] = [];
+    canvas.setAppBicepHandoff(async ({ userRequested, freshnessOnly }) => {
+      if (!freshnessOnly) requests.push({ userRequested });
+    });
+    try {
+      await gotoCanvas(page, canvas, "graph");
+      await expect(page.locator("#graph-status")).toHaveText(
+        `No application model exists for ${REPOSITORY} on branch ${WORKTREE_BRANCH}. Select Generate model to create one with Copilot.`
+      );
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(generate).toBeEnabled();
+      await page.reload();
+      await expect(generate).toBeVisible();
+      expect(requests).toEqual([]);
+      await expectNoWcagViolations(page);
+
+      // Keyboard only: reach Generate model with Tab and activate it.
+      for (let tab = 0; tab < 24; tab++) {
+        await page.keyboard.press("Tab");
+        if (
+          await generate.evaluate(
+            (element) => element === document.activeElement
+          )
+        )
+          break;
+      }
+      await expect(generate).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => requests).toEqual([{ userRequested: true }]);
+      await expect(page.locator("#graph-status")).toContainText(
+        "Copilot is generating"
+      );
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
+  test("offers Generate model on the Planned view and starts modeling from the keyboard @safety", async ({
+    page,
+    canvas
+  }) => {
+    await fs.unlink(path.join(canvas.workspacePath, ".radius", "app.bicep"));
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    await page.route("**/api/list-environments?**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          environments: [
+            { name: "first", provider: "azure", status: "success" }
+          ]
+        })
+      });
+    });
+    canvas.entry.state.plannedEnvironment = "first";
+    const requests: { userRequested?: boolean }[] = [];
+    canvas.setAppBicepHandoff(async ({ userRequested, freshnessOnly }) => {
+      if (!freshnessOnly) requests.push({ userRequested });
+    });
+    try {
+      await gotoCanvas(page, canvas, "planned");
+      await expect(page.locator("#plan-status")).toHaveText(
+        `No application model exists for ${REPOSITORY} on branch ${WORKTREE_BRANCH}. Select Generate model to create one with Copilot.`
+      );
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(generate).toBeEnabled();
+      expect(requests).toEqual([]);
+      await expectNoWcagViolations(page);
+
+      for (let tab = 0; tab < 24; tab++) {
+        await page.keyboard.press("Tab");
+        if (
+          await generate.evaluate(
+            (element) => element === document.activeElement
+          )
+        )
+          break;
+      }
+      await expect(generate).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => requests).toEqual([{ userRequested: true }]);
+      await expect(page.locator("#plan-status")).toContainText(
+        "Copilot is generating"
+      );
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
+  test("renders a model saved from chat while Generate model is offered @safety", async ({
+    page,
+    canvas
+  }) => {
+    const model = path.join(canvas.workspacePath, ".radius", "app.bicep");
+    const saved = await fs.readFile(model, "utf8");
+    await fs.unlink(model);
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    // A rendered model still gets its drift check; only authoring counts.
+    let handoffs = 0;
+    canvas.setAppBicepHandoff(async ({ freshnessOnly }) => {
+      if (!freshnessOnly) handoffs++;
+    });
+    try {
+      await page.clock.install();
+      await gotoCanvas(page, canvas, "graph");
+      await expect(
+        page.getByRole("button", { name: "Generate model", exact: true })
+      ).toBeVisible();
+
+      await fs.writeFile(model, saved);
+      await page.clock.fastForward(10_000);
+
+      await expect(
+        page.locator("#graph-refresh-status, #graph-status")
+      ).toHaveText("Application graph ready.");
+      await expect(
+        page.getByRole("button", { name: "Generate model", exact: true })
+      ).toHaveCount(0);
+      expect(handoffs).toBe(0);
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
   test("announces a rejected modeling handoff without waiting for authoring timeout @safety", async ({
     page,
     canvas
@@ -4764,6 +4909,9 @@ test.describe("Radius Canvas in Chromium", () => {
     });
     try {
       await gotoCanvas(page, canvas, "graph");
+      await page
+        .getByRole("button", { name: "Generate model", exact: true })
+        .click();
       await expect(page.getByRole("alert")).toContainText(
         "The workspace application model origin is unreadable."
       );
@@ -4855,7 +5003,7 @@ test.describe("Radius Canvas in Chromium", () => {
     try {
       await gotoCanvas(page, canvas, "graph");
       await expect(status).toContainText("Application model generation failed");
-      await expect(status).toContainText("change saved source files");
+      await expect(status).toContainText("A change to saved source files");
       await page.screenshot({ path: testInfo.outputPath("after.png") });
       await testInfo.attach("modeling-failure-warning", {
         path: testInfo.outputPath("after.png"),
@@ -4874,6 +5022,16 @@ test.describe("Radius Canvas in Chromium", () => {
         "// saved edit\n"
       );
       await page.reload();
+      // The saved edit lifts the failure, but modeling waits for the user.
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(page.locator("#graph-status")).toContainText(
+        "No application model exists"
+      );
+      expect(handoffs).toBe(0);
+      await generate.click();
       await expect.poll(() => handoffs).toBe(1);
       await expect
         .poll(
@@ -4970,6 +5128,13 @@ test.describe("Radius Canvas in Chromium", () => {
       await expect(alert).toContainText("Recipe unavailable for first.");
       expect(handoffs).toEqual([]);
       await page.locator("#planned-env").selectOption("second");
+      await expect(page.locator("#plan-status")).toContainText(
+        "No application model exists"
+      );
+      expect(handoffs).toEqual([]);
+      await page
+        .getByRole("button", { name: "Generate model", exact: true })
+        .click();
       await expect.poll(() => handoffs).toEqual(['["azure","second"]']);
       await page.reload();
       await expect(alert).toContainText("Recipe unavailable for second.");

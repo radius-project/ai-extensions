@@ -42,9 +42,11 @@ describe("observeWorkspaceModelingRun", () => {
       expect(read).toHaveBeenNthCalledWith(
         1,
         "/workspace",
-        "/workspace/.radius/.staging-managed-fixture"
+        "/workspace/.radius/.staging-managed-fixture",
+        false
       );
-      if (!survives) expect(read).toHaveBeenNthCalledWith(2, "/workspace");
+      if (!survives)
+        expect(read).toHaveBeenNthCalledWith(2, "/workspace", undefined, false);
     }
   );
 
@@ -55,7 +57,7 @@ describe("observeWorkspaceModelingRun", () => {
       observeWorkspaceModelingRun("a/b", ["main", "feat"], WORKSPACE, probe)
     ).resolves.toBe(42);
     expect(probe).toHaveBeenCalledOnce();
-    expect(probe).toHaveBeenCalledWith("/workspace");
+    expect(probe).toHaveBeenCalledWith("/workspace", undefined, false);
   });
 
   it.each([
@@ -76,6 +78,30 @@ describe("observeWorkspaceModelingRun", () => {
       observeWorkspaceModelingRun(repo, branches, workspace, probe)
     ).resolves.toBeNull();
     expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("passes a strict probe through and refuses a target outside the workspace", async () => {
+    const probe = vi.fn(async () => 42);
+
+    await observeWorkspaceModelingRun(
+      "a/b",
+      ["feat"],
+      WORKSPACE,
+      probe,
+      undefined,
+      true
+    );
+    expect(probe).toHaveBeenCalledWith("/workspace", undefined, true);
+    await expect(
+      observeWorkspaceModelingRun(
+        "other/repo",
+        ["feat"],
+        WORKSPACE,
+        probe,
+        undefined,
+        true
+      )
+    ).rejects.toThrow("not the workspace checkout");
   });
 
   it("propagates a matching workspace probe failure to its caller", async () => {
@@ -104,7 +130,12 @@ function harness(overrides: Partial<ModelingActivityDependencies> = {}) {
       repo: string,
       branches: ReadonlyArray<string>,
       workspace: ModelingWorkspace = WORKSPACE
-    ) => rawActivity.inFlight(repo, branches, workspace)
+    ) => rawActivity.inFlight(repo, branches, workspace),
+    idle: (
+      repo: string,
+      branches: ReadonlyArray<string>,
+      workspace: ModelingWorkspace = WORKSPACE
+    ) => rawActivity.idle(repo, branches, workspace)
   };
   return {
     activity,
@@ -212,7 +243,12 @@ describe("createModelingActivity", () => {
     advance(MODELING_ANNOUNCEMENT_TTL_MS);
 
     expect(await activity.inFlight("a/b", ["feat"])).toBe(true);
-    expect(observeStagedRun).toHaveBeenCalledWith("a/b", ["feat"], WORKSPACE);
+    expect(observeStagedRun).toHaveBeenCalledWith(
+      "a/b",
+      ["feat"],
+      WORKSPACE,
+      false
+    );
   });
 
   it("trusts staging activity until its inactivity window closes", async () => {
@@ -295,5 +331,44 @@ describe("createModelingActivity", () => {
     // only externally visible consequence of the bound.
     expect(await activity.inFlight("a/b", ["feat-249"])).toBe(true);
     expect(await activity.inFlight("a/b", ["feat-0"])).toBe(false);
+  });
+
+  describe("idle", () => {
+    it.each([
+      ["nothing is staged", async () => null, true],
+      [
+        "staging has been quiet past its window",
+        async () => 1_000_000 - MODELING_STAGING_ACTIVITY_TTL_MS,
+        true
+      ],
+      [
+        "staging changed recently",
+        async () => 1_000_000 - MODELING_STAGING_ACTIVITY_TTL_MS + 1,
+        false
+      ],
+      [
+        "the staging probe fails",
+        async () => {
+          throw new Error("EACCES");
+        },
+        false
+      ]
+    ])(
+      "is idle only when the probe answers: %s",
+      async (_case, observeStagedRun, idle) => {
+        const { activity } = harness({ observeStagedRun });
+
+        expect(await activity.idle("a/b", ["feat"])).toBe(idle);
+      }
+    );
+
+    it("is not idle while a handoff announcement is fresh, and needs a repository", async () => {
+      const { activity, observeStagedRun } = harness();
+      activity.announce({ repo: "a/b", branch: "feat" });
+
+      expect(await activity.idle("a/b", ["feat"])).toBe(false);
+      expect(await activity.idle("", ["feat"])).toBe(false);
+      expect(observeStagedRun).not.toHaveBeenCalled();
+    });
   });
 });
