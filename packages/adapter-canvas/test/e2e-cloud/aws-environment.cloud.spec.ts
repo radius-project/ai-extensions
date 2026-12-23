@@ -112,8 +112,10 @@ import {
   judgeFailedDeployRun,
   judgeForcedDeleteRun,
   judgeInventoryRefusedDeleteRun,
+  readDeleteResult,
   readFailedRecipeDeploymentId,
-  syncCloneToCommit
+  syncCloneToCommit,
+  type FinishedDeleteRun
 } from "./support/aws-failed-deploy.js";
 import {
   createKubectlCleanupKubernetes,
@@ -901,6 +903,18 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     return { conclusion: (await view()).conclusion ?? "", log };
   }
 
+  // A finished delete run's conclusion and its rad-delete-result.json, which
+  // decides what rad did; its log also prints the delete action's script.
+  async function readDeleteRun(runId: string): Promise<FinishedDeleteRun> {
+    const { cloud } = requireRun();
+    const { conclusion } = await readFinishedRun(runId);
+    return {
+      runId,
+      conclusion,
+      result: await readDeleteResult(ports.commands, cloud.repository, runId)
+    };
+  }
+
   // Nothing of the environment in AWS or on its cluster: what the cleanup
   // reads before it removes an environment whose app delete failed, and the
   // app's Secrets in every namespace, which nothing labels with the
@@ -1287,11 +1301,11 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           expect: "failed"
         }
       );
-      const refused = judgeInventoryRefusedDeleteRun({
-        runId: refusedRunId,
-        deploymentId,
-        ...(await readFinishedRun(refusedRunId))
-      });
+      const refused = judgeInventoryRefusedDeleteRun(
+        await readDeleteRun(refusedRunId),
+        FIXTURE_APPLICATION_NAME,
+        deploymentId
+      );
       expect(
         refused,
         describeProblems(
@@ -1315,11 +1329,11 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
         buttonTimeoutMs: BUTTON_TIMEOUT_MS,
         timeoutMs: AWS_WAITS.forcedAppDelete.ms
       });
-      const forced = judgeForcedDeleteRun({
-        runId: forcedRunId,
-        deploymentId,
-        ...(await readFinishedRun(forcedRunId))
-      });
+      const forced = judgeForcedDeleteRun(
+        await readDeleteRun(forcedRunId),
+        FIXTURE_APPLICATION_NAME,
+        deploymentId
+      );
       expect(
         forced,
         describeProblems(

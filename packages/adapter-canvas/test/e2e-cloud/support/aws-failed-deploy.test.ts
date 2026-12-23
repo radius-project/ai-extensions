@@ -1,18 +1,24 @@
+import { writeFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CLEANUP_INVENTORY_UNAVAILABLE,
   commitDirectoryFrom,
   deployedResourceStatus,
   FAILED_DEPLOY_KEY,
-  FORCED_DELETE_SKIPPED,
-  FORCING_THE_DELETE,
   judgeFailedDeployRun,
   judgeForcedDeleteRun,
   judgeInventoryRefusedDeleteRun,
   KUBERNETES_KEY_REJECTION,
+  readDeleteResult,
   readFailedRecipeDeploymentId,
-  syncCloneToCommit
+  syncCloneToCommit,
+  type FinishedDeleteRun
 } from "./aws-failed-deploy.js";
+import {
+  readDeleteResourceScript,
+  runDeleteResourceStep
+} from "../../support/delete-resource-step.js";
 import { createFakeCloudCommands } from "./fake-cloud-commands.js";
 import { FakeGitData, type FakeGitStop } from "./fake-git-data.js";
 import { GH_GIT_CREDENTIAL_ARGS } from "./github-fixture.js";
@@ -135,22 +141,52 @@ describe("readFailedRecipeDeploymentId", () => {
   });
 });
 
-describe("judgeInventoryRefusedDeleteRun", () => {
-  const LOG = `Code: ${CLEANUP_INVENTORY_UNAVAILABLE}\ncannot confirm which resources failed deployment "${DEPLOYMENT}" of recipe "default" created`;
-  const judge = (conclusion: string, log: string) =>
-    judgeInventoryRefusedDeleteRun({
-      runId: "8",
-      conclusion,
-      log,
-      deploymentId: DEPLOYMENT
-    });
+// rad's output, as radius-project/radius#13841 prints it: the refusal of an
+// ordinary delete, and the warning after a forced one.
+const REFUSAL = [
+  `Code: ${CLEANUP_INVENTORY_UNAVAILABLE}`,
+  `cannot confirm which resources failed deployment "${DEPLOYMENT}" of recipe "default" created, so they may still exist. To delete anyway, check for leftover resources by hand, then delete again with force (--force in rad, or force=true on the DELETE request). Cause: deployment inventory can't be recovered: the deployment engine no longer has the deployment (HTTP 204)`
+].join("\n");
+const FORCED_WARNING = `  Warning: /planes/radius/local/resourceGroups/default/providers/Radius.Security/secrets/rejected was deleted, but Radius could not confirm which resources its failed recipe deployments created, so the forced delete skipped them: ${DEPLOYMENT}. Check for leftover resources and remove them by hand.`;
+const OTHER = DEPLOYMENT.replace("recipe1797", "recipe2797");
+const APP = "cloud-e2e";
 
-  it("accepts an ordinary delete Radius refused on that deployment", () => {
-    expect(judge("failure", LOG)).toEqual([]);
+// One delete run as the stage reads it: the delete action's real step script
+// ran with a fake rad, and the run concluded as the step exited.
+async function deleteRun(
+  force: boolean,
+  radOutput: string,
+  radExit: number
+): Promise<FinishedDeleteRun & { readonly output: string }> {
+  const step = await runDeleteResourceStep({
+    application: APP,
+    force,
+    radOutput,
+    radExit
+  });
+  return {
+    runId: "8",
+    conclusion: step.status === 0 ? "success" : "failure",
+    result: step.result,
+    output: step.output
+  };
+}
+
+describe("judgeInventoryRefusedDeleteRun", () => {
+  it("accepts an ordinary delete Radius refused on that deployment, whose log prints the delete script's force and code lines anyway", async () => {
+    const run = await deleteRun(false, REFUSAL, 1);
+    const script = await readDeleteResourceScript();
+    // What fooled the log-based check: GitHub prints this script in every
+    // delete run's log, forced or not.
+    expect(script).toContain("Forcing the delete:");
+    expect(script).toContain(CLEANUP_INVENTORY_UNAVAILABLE);
+    expect(run.output).not.toContain("Forcing the delete:");
+    expect(judgeInventoryRefusedDeleteRun(run, APP, DEPLOYMENT)).toEqual([]);
   });
 
-  it("says a delete that went through may mean Radius stopped refusing it", () => {
-    expect(judge("success", LOG)).toEqual([
+  it("says a delete that went through may mean Radius stopped refusing it", async () => {
+    const run = await deleteRun(false, "Deleting application cloud-e2e", 0);
+    expect(judgeInventoryRefusedDeleteRun(run, APP, DEPLOYMENT)).toEqual([
       "Delete workflow run 8 concluded success, not failure. Radius deleted the app without inventorying the failed deploy's recipe deployment; check whether radius-project/radius#13841's refusal changed."
     ]);
   });
@@ -159,68 +195,146 @@ describe("judgeInventoryRefusedDeleteRun", () => {
     ["cancelled", "concluded cancelled"],
     ["", "concluded with no conclusion"]
   ])("refuses a run that concluded %j", (conclusion, message) => {
-    expect(judge(conclusion, LOG)).toEqual([
-      `Delete workflow run 8 ${message}, not failure.`
+    expect(
+      judgeInventoryRefusedDeleteRun(
+        { runId: "8", conclusion, result: undefined },
+        APP,
+        DEPLOYMENT
+      )
+    ).toEqual([`Delete workflow run 8 ${message}, not failure.`]);
+  });
+
+  it("refuses a delete that failed for another reason", async () => {
+    const run = await deleteRun(false, "Error: RecipeDeletionFailed", 1);
+    expect(judgeInventoryRefusedDeleteRun(run, APP, DEPLOYMENT)).toEqual([
+      `Delete workflow run 8's rad output doesn't say "${CLEANUP_INVENTORY_UNAVAILABLE}", so the delete failed for another reason.`
     ]);
   });
 
-  it("refuses a delete that failed for another reason", () => {
-    expect(judge("failure", "Error: RecipeDeletionFailed")).toEqual([
-      `Delete workflow run 8's log doesn't say "${CLEANUP_INVENTORY_UNAVAILABLE}", so the delete failed for another reason.`,
-      `Delete workflow run 8's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
+  it("refuses a refusal of another deployment", async () => {
+    const run = await deleteRun(false, REFUSAL.replace(DEPLOYMENT, OTHER), 1);
+    expect(judgeInventoryRefusedDeleteRun(run, APP, DEPLOYMENT)).toEqual([
+      `Delete workflow run 8's refusal names ${OTHER}, not the failed deploy's ${DEPLOYMENT}.`
     ]);
   });
 
-  it("refuses a refusal of another deployment", () => {
-    expect(judge("failure", LOG.replace("recipe1797", "recipe2797"))).toEqual([
-      `Delete workflow run 8's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
-    ]);
-  });
-
-  it("refuses a first delete that was forced", () => {
-    expect(judge("failure", `${FORCING_THE_DELETE} ...\n${LOG}`)).toEqual([
+  it("refuses a first delete that was forced", async () => {
+    const run = await deleteRun(true, REFUSAL, 1);
+    expect(judgeInventoryRefusedDeleteRun(run, APP, DEPLOYMENT)).toEqual([
       "Delete workflow run 8 forced the delete; the first delete must be an ordinary one."
+    ]);
+  });
+
+  it("refuses a run with no result, or one for another application", async () => {
+    const run = await deleteRun(false, REFUSAL, 1);
+    expect(
+      judgeInventoryRefusedDeleteRun(
+        { ...run, result: undefined },
+        APP,
+        DEPLOYMENT
+      )
+    ).toEqual([
+      "Delete workflow run 8's rad-delete-result.json is missing or unreadable."
+    ]);
+    expect(
+      judgeInventoryRefusedDeleteRun(run, "other-app", DEPLOYMENT)
+    ).toEqual([
+      "Delete workflow run 8's rad-delete-result.json is for another application."
     ]);
   });
 });
 
-describe("judgeForcedDeleteRun", () => {
-  const LOG = [
-    `${FORCING_THE_DELETE} resources stuck in a non-terminal state will be removed from Radius`,
-    `  Warning: /planes/radius/local/resourceGroups/default/providers/Radius.Security/secrets/rejected was deleted, but Radius ${FORCED_DELETE_SKIPPED} its failed recipe deployments created, so the forced delete skipped them: ${DEPLOYMENT}. Check for leftover resources and remove them by hand.`
-  ].join("\n");
-  const judge = (conclusion: string, log: string) =>
-    judgeForcedDeleteRun({
-      runId: "9",
-      conclusion,
-      log,
-      deploymentId: DEPLOYMENT
-    });
+describe("readDeleteResult", () => {
+  it("reads the run's rad-delete-result.json from its artifact", async () => {
+    const commands = createFakeCloudCommands([
+      {
+        tool: "gh",
+        match: ["run", "download", "8", "--name", "rad-delete-result", "--dir"],
+        respond: (args) => {
+          const directory = args[args.indexOf("--dir") + 1] ?? "";
+          writeFileSync(
+            path.join(directory, "rad-delete-result.json"),
+            '{"outcome":"failed"}'
+          );
+          return { code: 0 };
+        }
+      }
+    ]);
+    expect(await readDeleteResult(commands.port, REPO, "8")).toBe(
+      '{"outcome":"failed"}'
+    );
+    expect(commands.commandLines("gh")[0]).toMatch(
+      new RegExp(`--repo ${REPO}$`)
+    );
+  });
 
-  it("accepts a forced delete that reported the deployment skipped", () => {
-    expect(judge("success", LOG)).toEqual([]);
+  it("answers undefined when the run has no artifact, or it has no result file", async () => {
+    const missing = createFakeCloudCommands([
+      {
+        tool: "gh",
+        match: ["run", "download"],
+        respond: { code: 1, stderr: "no artifact matches any of the names" }
+      }
+    ]);
+    expect(await readDeleteResult(missing.port, REPO, "8")).toBeUndefined();
+    const empty = createFakeCloudCommands([
+      { tool: "gh", match: ["run", "download"], respond: { code: 0 } }
+    ]);
+    expect(await readDeleteResult(empty.port, REPO, "8")).toBeUndefined();
+  });
+});
+
+describe("judgeForcedDeleteRun", () => {
+  it("accepts a forced delete that reported the deployment skipped", async () => {
+    const run = await deleteRun(true, FORCED_WARNING, 0);
+    expect(run.output).toContain("Forcing the delete:");
+    expect(judgeForcedDeleteRun(run, APP, DEPLOYMENT)).toEqual([]);
   });
 
   it.each([
     ["failure", "concluded failure"],
     ["", "concluded with no conclusion"]
   ])("refuses a run that concluded %j", (conclusion, message) => {
-    expect(judge(conclusion, LOG)).toEqual([
-      `Delete workflow run 9 ${message}, not success.`
+    expect(
+      judgeForcedDeleteRun(
+        { runId: "8", conclusion, result: undefined },
+        APP,
+        DEPLOYMENT
+      )
+    ).toEqual([`Delete workflow run 8 ${message}, not success.`]);
+  });
+
+  it("refuses a delete that wasn't forced, even though its log prints the force line", async () => {
+    const run = await deleteRun(false, FORCED_WARNING, 0);
+    expect(judgeForcedDeleteRun(run, APP, DEPLOYMENT)).toEqual([
+      "Delete workflow run 8's rad-delete-result.json doesn't record a forced delete that succeeded."
     ]);
   });
 
-  it("refuses a delete that wasn't forced and reported nothing skipped", () => {
-    expect(judge("success", "Deleting application cloud-e2e")).toEqual([
-      `Delete workflow run 9's log doesn't say "${FORCING_THE_DELETE}", so it wasn't forced.`,
-      `Delete workflow run 9's log doesn't say "${FORCED_DELETE_SKIPPED}", so rad reported no skipped recipe deployment.`,
-      `Delete workflow run 9's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
+  it("refuses a forced delete that reported nothing, or another deployment, skipped", async () => {
+    const quiet = await deleteRun(true, "Deleting application cloud-e2e", 0);
+    expect(judgeForcedDeleteRun(quiet, APP, DEPLOYMENT)).toEqual([
+      `Delete workflow run 8's rad output reports no recipe deployment as skipped, not the failed deploy's ${DEPLOYMENT}.`
+    ]);
+    const other = await deleteRun(
+      true,
+      FORCED_WARNING.replace(DEPLOYMENT, OTHER),
+      0
+    );
+    expect(judgeForcedDeleteRun(other, APP, DEPLOYMENT)).toEqual([
+      `Delete workflow run 8's rad output reports ${OTHER} as skipped, not the failed deploy's ${DEPLOYMENT}.`
     ]);
   });
 
-  it("refuses a forced delete that skipped another deployment", () => {
-    expect(judge("success", LOG.replace("recipe1797", "recipe2797"))).toEqual([
-      `Delete workflow run 9's log doesn't name the failed deploy's recipe deployment ${DEPLOYMENT}.`
+  it("refuses a run with no result, or one for another application", async () => {
+    const run = await deleteRun(true, FORCED_WARNING, 0);
+    expect(
+      judgeForcedDeleteRun({ ...run, result: undefined }, APP, DEPLOYMENT)
+    ).toEqual([
+      "Delete workflow run 8's rad-delete-result.json is missing or unreadable."
+    ]);
+    expect(judgeForcedDeleteRun(run, "other-app", DEPLOYMENT)).toEqual([
+      "Delete workflow run 8's rad-delete-result.json is for another application."
     ]);
   });
 });
