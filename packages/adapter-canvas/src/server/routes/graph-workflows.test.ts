@@ -1030,6 +1030,31 @@ describe("graph planning workflows", () => {
             expect(handoff).toHaveBeenCalledOnce();
           });
 
+          it("keep a newer request current when an older one's prompt goes out after the user switched away and back", async () => {
+            const harness = start({
+              selections: {
+                main: selectionOf({ content: null }),
+                other: selectionOf({ branch: "other", content: null })
+              }
+            });
+            const handoff = vi.spyOn(
+              harness.dependencies,
+              "triggerAppBicepHandoff"
+            );
+            const generate = '{"repo":"octo/app","generateModel":true}';
+            await harness.run(workflow, generate);
+            await harness.run(workflow, '{"repo":"octo/app","branch":"other"}');
+            await harness.run(workflow, generate);
+            const [older, newer] = handoff.mock.calls
+              .filter((call) => call[2] === "main")
+              .map((call) => call[3]);
+
+            older?.onAuthoringSent?.();
+
+            expect(older?.isCurrent?.()).toBe(false);
+            expect(newer?.isCurrent?.()).toBe(true);
+          });
+
           it("still take Generate model after the prompt as a new request", async () => {
             const { harness, handoff, editSource } = stopped();
             await harness.run(workflow, refresh);

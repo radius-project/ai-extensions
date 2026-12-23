@@ -939,11 +939,14 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       authorMissingModel: true,
       onAuthoringSent: () => {
         sentHere = true;
+        delete record.graphProgressModelingRequested;
+        // A prompt for a selection the user has since left answers no request
+        // made after it.
+        if (!selectionIsCurrent()) return;
         const target = appModelTargetKey(repo, branch);
         entry.state.appModelPromptsSent ??= {};
         entry.state.appModelPromptsSent[target] =
           (entry.state.appModelPromptsSent[target] ?? 0) + 1;
-        delete record.graphProgressModelingRequested;
       }
     });
     return json(200, {
