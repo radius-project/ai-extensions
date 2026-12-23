@@ -488,6 +488,109 @@ run_verify
 assert_exit 0 "condition without a generation"
 assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-front"
 
+# A renamed routes resource leaves the old one in Radius, and its older route
+# holds the path. The hint names it as undeclared and says to delete it, read
+# in its own namespace even when the cluster-wide list is forbidden. The same
+# app's route in another environment is not undeclared, so it stays a "likely"
+# conflict.
+reset_case
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route web-route default-shop routes-web)]"
+ALL_ROUTES_FAIL="true"
+export RAD_RESOURCES_JSON ALL_ROUTES_FAIL
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[${rejected_parent}]" / 2026-12-16T00:00:00Z)"
+set_route_reads default-shop routes-web \
+    "$(route_object default-shop routes-web 1 "[$(accepted_parent 1)]" / 2026-12-15T00:00:00Z '{"radapp.io/application":"shop","radapp.io/environment":"prod"}')"
+run_verify
+assert_exit 3 "renamed routes resource"
+assert_output "It conflicts with default-shop/routes-web (routes resource 'web-route'), which the model no longer declares, so Radius kept it. Delete it, for example by deploying with rad_commands 'resource delete Radius.Compute/routes web-route --yes', then deploy again."
+assert_no_output "Ask the owner"
+assert_no_output "likely conflicts"
+
+reset_case
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front)]"
+ALL_ROUTES_JSON="$(jq -nc \
+    --argjson other "$(route_object default-shop routes-dev 1 "[$(accepted_parent 1)]" / 2026-12-15T00:00:00Z '{"radapp.io/application":"shop","radapp.io/environment":"dev"}')" \
+    '{items: [$other]}')"
+export RAD_RESOURCES_JSON ALL_ROUTES_JSON
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[${rejected_parent}]" / 2026-12-16T00:00:00Z)"
+run_verify
+assert_exit 3 "same app in another environment"
+assert_output "It likely conflicts with default-shop/routes-dev (application 'shop', environment 'dev')"
+assert_no_output "no longer declares"
+
+# With a route name from a parameter, no resource can be called undeclared.
+reset_case
+compile_template shop front "[parameters('route')]"
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route web-route default-shop routes-web)]"
+ALL_ROUTES_FAIL="true"
+export RAD_RESOURCES_JSON ALL_ROUTES_FAIL
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[${rejected_parent}]" / 2026-12-16T00:00:00Z)"
+set_route_reads default-shop routes-web \
+    "$(route_object default-shop routes-web 1 "[$(accepted_parent 1)]" / 2026-12-15T00:00:00Z)"
+run_verify
+assert_exit 3 "undeclared hint needs every name"
+assert_no_output "no longer declares"
+assert_no_call "routes-web"
+
+# A route behind a false condition, on the resource or on a module around it,
+# may never deploy: it is checked when Radius has it, never waited for.
+optional_template() {
+    jq -nc '
+      def route($name): {type: "Radius.Compute/routes@2025-08-01-preview",
+        properties: {name: $name, properties: {kind: "HTTP"}}};
+      {resources: [
+        {type: "Radius.Core/applications@2025-08-01-preview",
+         properties: {name: "shop", properties: {}}},
+        route("front"),
+        (route("extra") + {condition: "[parameters(\u0027extra\u0027)]"}),
+        {type: "Microsoft.Resources/deployments",
+         condition: "[parameters(\u0027admin\u0027)]",
+         properties: {template: {resources: [route("admin")]}}}
+      ]}' >"${COMPILED}"
+}
+reset_case
+optional_template
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[$(accepted_parent 1)]")"
+run_verify
+assert_exit 0 "conditional routes not deployed"
+assert_no_output "no verdict in time"
+assert_output "accepted every route of application shop"
+[[ "$(grep -c '^rad resource list' "${CALLS}")" == "1" ]] ||
+    fail "conditional routes not deployed: expected no wait
+$(cat "${CALLS}")"
+
+reset_case
+optional_template
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route admin default-shop routes-admin)]"
+export RAD_RESOURCES_JSON
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[$(accepted_parent 1)]")"
+set_route_reads default-shop routes-admin \
+    "$(route_object default-shop routes-admin 1 "[${rejected_parent}]")"
+run_verify
+assert_exit 3 "conditional route that deployed"
+assert_output "did not accept HTTPRoute default-shop/routes-admin"
+assert_no_output "no longer declares"
+
+# A rejection that is not a conflict gets the listener advice, and no search
+# for a conflicting route.
+reset_case
+ALL_ROUTES_JSON="$(jq -nc \
+    --argjson older "$(route_object default-blog routes-blog 1 "[$(accepted_parent 1)]" / 2026-12-14T00:00:00Z)" \
+    '{items: [$older]}')"
+export ALL_ROUTES_JSON
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[$(parent "${CONTOUR}" radius-system "[$(condition Accepted False 1 NotAllowedByListeners "No listener allows this route")]")]")"
+run_verify
+assert_exit 3 "rejection that is not a conflict"
+assert_output "Check the route and the Gateway's listeners."
+assert_no_output "likely conflicts"
+assert_no_call " -A "
+
 # Failures to reach a verdict warn and keep the deploy result.
 reset_case
 RAD_LIST_FAIL="true"

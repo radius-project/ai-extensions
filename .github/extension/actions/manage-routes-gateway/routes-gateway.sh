@@ -1388,7 +1388,9 @@ readonly ROUTE_STATUS_JQ='
 '
 
 # Prints the application name from the compiled template, null when it is not
-# a literal, and the declared route names that are literals. Names built from a
+# a literal, and the declared route names that are literals: `routes` always
+# deploy, and `optional` sit behind a `condition` or a loop, on the resource or
+# on a module around it, so the deploy may not create them. Names built from a
 # parameter are only counted, because they can't be matched to a resource.
 app_route_identity() {
     local compiled="$1"
@@ -1398,27 +1400,32 @@ app_route_identity() {
       def typed($t):
         ((.type // "") | ascii_downcase) as $x |
         $x == $t or ($x | startswith($t + "@"));
-      def resources:
+      def maybe: ((has("condition") and .condition != true) or has("copy"));
+      def resources($optional):
         if type == "object" or type == "array" then
           .[] | select(type == "object") |
+          ($optional or maybe) as $o |
           if typed("microsoft.resources/deployments") and
              ((.properties.template.resources // null) != null) then
-            .properties.template.resources | resources
+            .properties.template.resources | resources($o)
           else
-            .
+            . + {_optional: $o}
           end
         else
           empty
         end;
-      [.resources | resources] as $all |
+      [.resources | resources(false)] as $all |
       ([$all[] |
         select(typed("radius.core/applications") or
                typed("applications.core/applications")) |
         .properties.name] | unique) as $apps |
       [$all[] |
         select(typed("radius.compute/routes") and
-               ((.existing // false) != true)) |
-        .properties.name] as $routes |
+               ((.existing // false) != true))] as $route_resources |
+      [$route_resources[] | .properties.name] as $routes |
+      def names($o):
+        [$route_resources[] | select(._optional == $o) | .properties.name |
+         select(literal) | ascii_downcase] | unique;
       {
         application:
           (if ($apps | length) == 1 and ($apps[0] | literal) then
@@ -1426,7 +1433,8 @@ app_route_identity() {
            else
              null
            end),
-        routes: ([$routes[] | select(literal) | ascii_downcase] | unique),
+        routes: names(false),
+        optional: (names(true) - names(false)),
         unnamed: ([$routes[] | select(literal | not)] | length)
       }
     ' "${compiled}"
@@ -1459,8 +1467,9 @@ bounded() {
     fi
 }
 
-# Prints the Kubernetes routes behind the application's declared Radius routes
-# resources, from each resource's recorded output resources.
+# Prints the Kubernetes routes behind the application's Radius routes resources
+# in this environment, from each resource's recorded output resources, and
+# whether the model declares each resource.
 app_route_targets() {
     local app="$1"
     local declared="$2"
@@ -1491,9 +1500,8 @@ app_route_targets() {
           $t == "radius.compute/routes" or
           ($t | startswith("radius.compute/routes@"))
         ) |
-        select(
-          ((.name // "") | ascii_downcase) as $n | any($declared[]; . == $n)
-        ) |
+        (((.name // "") | ascii_downcase) as $n |
+          any($declared[]; . == $n)) as $is_declared |
         . as $resource |
         (.properties.status.outputResources // [])[]? |
         (.id // empty) | strings |
@@ -1505,6 +1513,7 @@ app_route_targets() {
         {
           resourceId: ($resource.id // ""),
           resourceName: ($resource.name // ""),
+          declared: $is_declared,
           namespace: .namespace,
           kind: kinds[.kind | ascii_downcase],
           name: .name,
@@ -1523,14 +1532,18 @@ route_verdict() {
         parent_verdict($gw_ns; $gw_name; $controller; $group)'
 }
 
-# Best effort: names other HTTPRoutes that the Gateway accepted earlier for
-# the same hostnames and matches. It never decides the verdict, so a failed
-# lookup only leaves the hint out.
+# Best effort: finds other HTTPRoutes that the Gateway accepted earlier for
+# the same hostnames and matches, as {leftover, other}. A leftover is the route
+# of a routes resource in this environment's app that the model no longer
+# declares, matched by the resource's output ID. The lookup never decides the
+# verdict, so a failed one only leaves the hint out.
 conflict_candidates() {
     local route_file="$1"
     local all_routes="$2"
     local controller="$3"
-    jq -r --slurpfile routes "${route_file}" \
+    local leftovers="$4"
+    jq -c --slurpfile routes "${route_file}" \
+        --slurpfile leftovers "${leftovers}" \
         --arg gw_ns "${GATEWAY_NAMESPACE}" --arg gw_name "${GATEWAY_NAME}" \
         --arg controller "${controller}" --arg group "${GATEWAY_API_GROUP}" \
         "${ROUTE_STATUS_JQ}"'
@@ -1557,7 +1570,7 @@ conflict_candidates() {
       ($route.spec.hostnames // []) as $route_hosts |
       ($route | order_key) as $route_order |
       [
-      (.items // [])[] |
+      ((.items // []) | unique_by(.metadata.namespace + "/" + .metadata.name))[] |
       select(
         ((.metadata.namespace // "") + "/" + (.metadata.name // "")) !=
         (($route.metadata.namespace // "") + "/" +
@@ -1577,8 +1590,15 @@ conflict_candidates() {
         match_keys as $matches |
         any($matches[]; . as $m | any($route_matches[]; . == $m))
       ) |
+      (.metadata.namespace + "/" + .metadata.name) as $id |
       (.metadata.labels // {}) as $labels |
-      (.metadata.namespace + "/" + .metadata.name) +
+      ([$leftovers[0][] | select(.kind == "HTTPRoute" and
+         .namespace + "/" + .name == $id) | .resourceName][0]) as $leftover |
+      if $leftover != null then
+        {leftover: ($id + " (routes resource \u0027" + $leftover + "\u0027)"),
+         name: $leftover}
+      else
+      {other: ($id +
       (if ($labels["radapp.io/application"] // "") != "" then
          " (application \u0027" + $labels["radapp.io/application"] +
          "\u0027" +
@@ -1586,8 +1606,47 @@ conflict_candidates() {
             ", environment \u0027" + $labels["radapp.io/environment"] +
             "\u0027"
           else "" end) + ")"
-       else "" end)] | join(", ")
+       else "" end))}
+      end] |
+      {leftover: ([.[].leftover | strings] | join(", ")),
+       names: [.[].name | strings],
+       other: ([.[].other | strings] | join(", "))}
     ' "${all_routes}"
+}
+
+# Writes the HTTPRoutes a conflict hint looks at: every HTTPRoute the cluster
+# lists, when it lets us, and the routes of the app's undeclared routes
+# resources, read in their own namespaces.
+collect_conflict_routes() {
+    local output="$1"
+    local leftovers="$2"
+    local deadline="$3"
+    local left
+    local route
+    local items="${output}.items"
+
+    left=$((deadline - SECONDS))
+    if ((left <= 0)) ||
+        ! bounded "${left}" kubectl "${KUBE_ARGS[@]}" get \
+            "httproutes.${GATEWAY_API_GROUP}" -A \
+            --request-timeout="$((left < 10 ? left : 10))s" \
+            -o json >"${output}"; then
+        printf '{"items":[]}\n' >"${output}"
+    fi
+    : >"${items}"
+    while IFS= read -r route; do
+        left=$((deadline - SECONDS))
+        ((left > 0)) || break
+        bounded "${left}" kubectl "${KUBE_ARGS[@]}" get \
+            "httproutes.${GATEWAY_API_GROUP}" \
+            "$(jq -r '.name' <<<"${route}")" \
+            -n "$(jq -r '.namespace' <<<"${route}")" \
+            --request-timeout="$((left < 10 ? left : 10))s" \
+            -o json >>"${items}" || true
+    done < <(jq -c '.[] | select(.kind == "HTTPRoute")' "${leftovers}")
+    jq -c --slurpfile extra "${items}" '.items = ((.items // []) + $extra)' \
+        "${output}" >"${output}.next" || cp "${output}" "${output}.next"
+    mv "${output}.next" "${output}"
 }
 
 rejection_message() {
@@ -1597,9 +1656,11 @@ rejection_message() {
     local candidates="$4"
     jq -r --arg app "${app}" --arg environment "${ENVIRONMENT_NAME}" \
         --arg gateway "${GATEWAY_NAMESPACE}/${GATEWAY_NAME}" \
-        --arg candidates "${candidates}" --argjson verdict "${verdict}" '
+        --argjson candidates "${candidates}" --argjson verdict "${verdict}" '
       ($verdict.message // "" | .[0:500]) as $detail |
       ($verdict.reason // "") as $reason |
+      ($candidates.leftover // "") as $leftover |
+      ($candidates.other // "") as $other |
       (.kind + " " + .namespace + "/" + .name +
        " (routes resource \u0027" + .resourceName +
        "\u0027, application \u0027" + $app +
@@ -1611,11 +1672,21 @@ rejection_message() {
        end) +
       (if $reason != "" then ": " + $reason else "" end) +
       (if $detail != "" then " (" + $detail + ")" else "" end) + "." +
-      (if $candidates != "" then
-         " It likely conflicts with " + $candidates +
+      (if $leftover != "" then
+         " It conflicts with " + $leftover + ", which the model no longer" +
+         " declares, so Radius kept it. Delete it, for example by deploying" +
+         " with rad_commands" +
+         ([$candidates.names[] | " \u0027resource delete" +
+           " Radius.Compute/routes " + . + " --yes\u0027"] | join(" and")) +
+         ", then deploy again."
+       else "" end) +
+      (if $other != "" then
+         " It likely conflicts with " + $other +
          ", which the Gateway accepted first."
        else "" end) +
-      (if $candidates != "" or ($reason | test("conflict"; "i")) then
+      (if $leftover != "" and $other == "" then
+         ""
+       elif ($reason + " " + $detail | test("conflict"; "i")) then
          " Two routes on one Gateway cannot serve the same hostname and" +
          " path. Give one of them a hostname or a different path, or" +
          " deploy to a different Gateway. Ask the owner before changing" +
@@ -1649,6 +1720,8 @@ verify_routes() {
     local compiled="${TEMP_DIR}/app.json"
     local verdicts="${TEMP_DIR}/verdicts.json"
     local targets="${TEMP_DIR}/targets.json"
+    local leftovers="${TEMP_DIR}/leftovers.json"
+    local required
     local route_kinds
     local identity
     local app
@@ -1700,7 +1773,8 @@ verify_routes() {
     app="$(jq -r '.application // empty' <<<"${identity}")"
     [[ -n "${app}" ]] ||
         fail "${APP_FILE} does not declare one application with a literal name"
-    declared="$(jq -c '.routes' <<<"${identity}")"
+    required="$(jq -c '.routes' <<<"${identity}")"
+    declared="$(jq -c '.routes + .optional' <<<"${identity}")"
     unnamed="$(jq -r '.unnamed' <<<"${identity}")"
     if ((unnamed > 0)); then
         echo "::warning::Could not verify ${unnamed} routes resources whose names come from parameters."
@@ -1711,13 +1785,20 @@ verify_routes() {
 
     printf '{}\n' >"${verdicts}"
     printf '[]\n' >"${targets}"
+    printf '[]\n' >"${leftovers}"
     deadline=$((SECONDS + VERIFY_SECONDS))
     for ((attempt = 1; attempt <= RETRY_ATTEMPTS; attempt++)); do
         left=$((deadline - SECONDS))
         ((left > 0)) || break
         if app_route_targets "${app}" "${declared}" "${left}" \
             >"${TEMP_DIR}/listing.json" 2>"${TEMP_DIR}/list.err"; then
-            mv "${TEMP_DIR}/listing.json" "${targets}"
+            jq -c '[.[] | select(.declared)]' "${TEMP_DIR}/listing.json" \
+                >"${targets}"
+            # Without every name, a resource can't be called undeclared.
+            if ((unnamed == 0)); then
+                jq -c '[.[] | select(.declared | not)]' \
+                    "${TEMP_DIR}/listing.json" >"${leftovers}"
+            fi
             list_error=""
             listed="true"
         else
@@ -1728,7 +1809,7 @@ verify_routes() {
               [.[] | . as $n |
                select(any($targets[0][];
                  (.resourceName | ascii_downcase) == $n) | not)]
-            ' <<<"${declared}"
+            ' <<<"${required}"
         )"
         while IFS= read -r target; do
             [[ -n "${target}" ]] || continue
@@ -1772,24 +1853,22 @@ verify_routes() {
         [[ -n "${verdict}" ]] || continue
         target="$(jq -c '.target' <<<"${verdict}")"
         route_file="$(jq -r '.routeFile' <<<"${verdict}")"
-        candidates=""
-        # Naming the other route is a hint, so it waits for no one once the
-        # window is over.
+        candidates='{}'
+        # Naming the other route is a hint for a conflict only, and it waits
+        # for no one once the window is over.
         if [[ "$(jq -r '.kind' <<<"${target}")" == "HTTPRoute" ]] &&
+            jq -e '(.reason // "") + " " + (.message // "") |
+                test("conflict"; "i")' <<<"${verdict}" >/dev/null &&
             ((SECONDS < deadline)); then
             if [[ -z "${all_routes}" ]]; then
                 all_routes="${TEMP_DIR}/all-routes.json"
-                left=$((deadline - SECONDS))
-                bounded "${left}" kubectl "${KUBE_ARGS[@]}" get \
-                    "httproutes.${GATEWAY_API_GROUP}" -A \
-                    --request-timeout="$((left < 10 ? left : 10))s" \
-                    -o json >"${all_routes}" ||
-                    printf '{"items":[]}\n' >"${all_routes}"
+                collect_conflict_routes "${all_routes}" "${leftovers}" \
+                    "${deadline}"
             fi
             candidates="$(
                 conflict_candidates "${route_file}" "${all_routes}" \
-                    "${controller}"
-            )" || candidates=""
+                    "${controller}" "${leftovers}"
+            )" || candidates='{}'
         fi
         message="$(
             rejection_message "${app}" "${target}" \
