@@ -751,7 +751,19 @@ export function createWorkflowFileCommitter(
             ]);
             if (current.code !== 0 && current.code !== "0") {
               const detail = `${current.stderr}\n${current.stdout}`;
-              if (/(?:HTTP\s+404|\bNot Found\b)/i.test(detail)) {
+              // After GitHub said the branch moved during this commit, a
+              // missing file can be a branch read that has not caught up with
+              // it yet, so only a later pass may conclude it did not land.
+              const answered = lastOutcome as SignedCommitOutcome | null;
+              if (answered?.state === "unknown" && answered.branchMoved) {
+                throw new Error(
+                  `GitHub has not confirmed whether the commit for "${path}" landed. Radius will check again before writing it.`
+                );
+              }
+              if (
+                /(?:HTTP\s+404|\bNot Found\b)/i.test(detail) &&
+                !/No commit found/i.test(detail)
+              ) {
                 return {
                   state: "not_applied" as const,
                   evidence: "GitHub confirmed the workflow path is absent."

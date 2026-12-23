@@ -331,14 +331,20 @@ export async function commitSignedFileChange(
 ): Promise<SignedCommitOutcome> {
   const blobSha = request.change.kind === "add" ? request.change.blobSha : null;
   let snapshot = request.snapshot;
+  // Once GitHub has said the branch moved during one of these sends, that send
+  // may have landed. Nothing later in this call (another refusal, a changed or
+  // unreadable file) can prove it did not, so the result stays unknown.
+  let mayHaveLanded: SignedCommitOutcome | null = null;
+  const settle = (outcome: SignedCommitOutcome) =>
+    mayHaveLanded && outcome.state === "rejected" ? mayHaveLanded : outcome;
   for (let attempt = 1; ; attempt += 1) {
     if (request.change.kind === "delete" && snapshot.state === "absent") {
-      return {
+      return settle({
         state: "rejected",
         reason: "conflict",
         errorType: null,
         detail: `"${request.path}" is no longer on "${request.branch}".`
-      };
+      });
     }
     const outcome = interpretSignedCommitResponse(
       await ports.write(requestBody(request, snapshot.headSha)),
@@ -347,36 +353,32 @@ export async function commitSignedFileChange(
     const stale =
       outcome.state === "rejected" && outcome.errorType === "STALE_DATA";
     const moved = outcome.state === "unknown" && outcome.branchMoved === true;
+    if (moved) mayHaveLanded ??= outcome;
     if ((!stale && !moved) || !request.retryStale || attempt >= MAX_ATTEMPTS) {
-      return outcome;
+      return settle(outcome);
     }
     const current = await readSignedCommitSnapshot(ports, request);
-    // After a "moved" answer this commit may have landed, so nothing below
-    // reports it as refused: it stays unknown unless a resend settles it.
     if (current.state === "unreadable") {
-      return moved ? outcome : (
-          {
-            state: "rejected",
-            reason: "unreadable",
-            errorType: null,
-            detail: current.detail
-          }
-        );
+      return settle({
+        state: "rejected",
+        reason: "unreadable",
+        errorType: null,
+        detail: current.detail
+      });
     }
-    if (moved && holdsChange(current, request.change)) {
-      return { ...outcome, changePresent: true };
+    if (mayHaveLanded && holdsChange(current, request.change)) {
+      return { ...mayHaveLanded, changePresent: true };
     }
     if (!sameFile(current, request.snapshot)) {
-      return moved ? outcome : (
-          {
-            state: "rejected",
-            reason: "conflict",
-            errorType: null,
-            detail: `"${request.path}" on "${request.branch}" changed after Radius read it, so Radius did not overwrite it.`
-          }
-        );
+      return settle({
+        state: "rejected",
+        reason: "conflict",
+        errorType: null,
+        detail: `"${request.path}" on "${request.branch}" changed after Radius read it, so Radius did not overwrite it.`
+      });
     }
-    if (request.beforeRetry && !(await request.beforeRetry())) return outcome;
+    if (request.beforeRetry && !(await request.beforeRetry()))
+      return settle(outcome);
     snapshot = current;
   }
 }

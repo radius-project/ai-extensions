@@ -3597,6 +3597,71 @@ describe("signed workflow commits through the recovery journal", () => {
     ]);
   });
 
+  it.each([
+    ["a missing file", { code: 1, stderr: "gh: Not Found (HTTP 404)" }],
+    [
+      "a commit GitHub cannot find yet",
+      {
+        code: 1,
+        stdout:
+          '{"message":"No commit found for the ref radius/setup","status":"404"}',
+        stderr: "gh: No commit found for the ref radius/setup (HTTP 404)"
+      }
+    ]
+  ])(
+    "keeps a moved answer unknown when the reconcile reads %s",
+    async (_case, reconcileRead) => {
+      const h = harness({
+        runGh: [head(), ABSENT, ABSENT, reconcileRead],
+        runGhWorkflow: [PROTECTED, moved("8".repeat(40), BRANCH_HEAD)],
+        defaultBranch: "main",
+        headSha: BRANCH_HEAD,
+        createBranch: { ok: true, stderr: "" }
+      });
+      const { saved } = journal(h);
+
+      await expect(
+        createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+          "p",
+          CONTENT,
+          "m"
+        )
+      ).rejects.toThrow(
+        'GitHub has not confirmed whether the commit for "p" landed.'
+      );
+      expect(saved.get(`octo/app:${SETUP_BRANCH}:p`)?.at(-1)).toBe(
+        "outcome_unknown"
+      );
+      expect(writes(h)).toHaveLength(2);
+    }
+  );
+
+  it("does not read a missing commit as a missing file after a lost answer", async () => {
+    const h = harness({
+      runGh: [
+        head(),
+        ABSENT,
+        {
+          code: 1,
+          stdout:
+            '{"message":"No commit found for the ref main","status":"404"}',
+          stderr: "gh: No commit found for the ref main (HTTP 404)"
+        }
+      ],
+      runGhWorkflow: [{ code: 1, stdout: "", stderr: "", timedOut: true }]
+    });
+    const { saved } = journal(h);
+
+    await expect(
+      createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+        "p",
+        CONTENT,
+        "m"
+      )
+    ).rejects.toThrow("No commit found for the ref main");
+    expect(saved.get("octo/app:<default>:p")?.at(-1)).toBe("outcome_unknown");
+  });
+
   it("builds each setup-branch commit on Radius's previous commit there", async () => {
     const second = "4".repeat(40);
     const h = harness({

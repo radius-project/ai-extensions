@@ -648,6 +648,46 @@ describe("commitSignedFileChange", () => {
     }
   );
 
+  it.each([
+    ["the next read shows the change", false],
+    ["every read lags", true]
+  ])(
+    "never reports a commit that may have landed as refused after a resend (%s)",
+    async (_case, alwaysLags) => {
+      const github = repository({ [PATH]: OLD });
+      const base = await snapshot(github);
+      // The first send lands but GitHub answers "moved"; a lagging branch
+      // read still shows the old head, so Radius resends and gets STALE_DATA.
+      github.beforeWrite = (attempt) => {
+        if (attempt !== 1) return;
+        const landed = github.push("main", { [PATH]: NEW });
+        return movedAnswer(landed, base.headSha);
+      };
+      const lag = () =>
+        github.failRead(/git\/ref/, {
+          code: 0,
+          stdout: `${base.headSha}\n`,
+          stderr: ""
+        });
+      lag();
+      if (alwaysLags) lag();
+      const outcome = await commitSignedFileChange(github.ports, {
+        repo: REPO,
+        branch: "main",
+        path: PATH,
+        message: "Update run.yml",
+        change: add(NEW),
+        snapshot: base,
+        retryStale: true
+      });
+
+      expect(outcome.state).toBe("unknown");
+      expect(outcome).toMatchObject({ branchMoved: true });
+      expect(github.file("main", PATH)).toBe(NEW);
+      expect(github.writes.length).toBeGreaterThan(1);
+    }
+  );
+
   it("does not resend after a moved answer when the caller declines", async () => {
     const github = repository({ [PATH]: OLD });
     const base = await snapshot(github);
