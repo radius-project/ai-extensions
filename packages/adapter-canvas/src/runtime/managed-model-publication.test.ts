@@ -532,7 +532,7 @@ describe("direct managed authoring with production staging", () => {
           target: registry
         })
       ).resolves.toBe(
-        `Published recipe to ${registry}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type.`
+        `Published recipe to ${registry}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type. GHCR serves it without credentials, so the deploy can pull it.`
       );
       await expect(
         invoke(compileTool, { requestToken: token })

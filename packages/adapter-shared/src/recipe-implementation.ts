@@ -30,6 +30,27 @@ interface Options {
   maxResponseBytes?: number;
 }
 
+/**
+ * GHCR's answer to a client without credentials. `denied` names the package
+ * that GHCR refused, as `<owner>/<path>`. `unknown` means that the check got no
+ * clear answer, for example because of a network error or HTTP 503.
+ */
+export type AnonymousPull =
+  | { readonly status: "pullable" }
+  | { readonly status: "denied"; readonly name: string }
+  | { readonly status: "unknown"; readonly error: unknown };
+
+class RecipeRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(
+      `Recipe artifact request failed with HTTP ${status} or an unexpected redirect.`
+    );
+    this.status = status;
+  }
+}
+
 function isObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -87,7 +108,10 @@ async function request(
   }: Options
 ): Promise<{ bytes: Uint8Array; declaredDigest: string | null }> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), fetchTimeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(new Error("Recipe artifact request timed out.")),
+    fetchTimeoutMs
+  );
   try {
     const headers: Record<string, string> = { accept };
     if (authorization) headers.authorization = authorization;
@@ -123,9 +147,7 @@ async function request(
       });
     }
     if (!response.ok || response.redirected) {
-      throw new Error(
-        `Recipe artifact request failed with HTTP ${response.status} or an unexpected redirect.`
-      );
+      throw new RecipeRequestError(response.status);
     }
     if (Number(response.headers.get("content-length")) > maxResponseBytes) {
       await response.body?.cancel();
@@ -159,6 +181,83 @@ async function request(
   } finally {
     clearTimeout(timer);
     controller.abort();
+  }
+}
+
+// Requests a manifest as a client without registry credentials. GHCR also needs
+// an anonymous pull token, which it grants only for a public package.
+async function requestManifest(
+  host: string,
+  name: string,
+  reference: string,
+  options: Options
+) {
+  let authorization: string | undefined;
+  if (host === "ghcr.io") {
+    const tokenResponse = await request(
+      `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
+      "application/json",
+      undefined,
+      undefined,
+      options
+    );
+    const token = parseObject(tokenResponse.bytes).token;
+    if (
+      typeof token !== "string" ||
+      token.length === 0 ||
+      /[\r\n]/u.test(token)
+    ) {
+      throw new Error(
+        "Recipe registry did not return an anonymous pull token."
+      );
+    }
+    authorization = `Bearer ${token}`;
+  }
+  const manifestResponse = await request(
+    `https://${host}/v2/${name}/manifests/${reference}`,
+    MANIFEST_MEDIA_TYPE,
+    authorization,
+    undefined,
+    options
+  );
+  return { authorization, manifestResponse };
+}
+
+/**
+ * Check whether the deploy can pull a published Recipe. Radius pulls it with
+ * only the registry secrets that the Environment sets
+ * (pkg/recipes/driver/bicep/bicep.go in radius-project/radius), and the deploy
+ * workflows set none.
+ *
+ * `reference` is `br:ghcr.io/<name>:<tag>` or `br:ghcr.io/<name>@<digest>`. Only
+ * the GHCR anonymous token flow is implemented, so any other reference is
+ * `unknown`.
+ */
+export async function checkAnonymousPull(
+  reference: string,
+  options: Pick<Options, "fetchImpl"> = {}
+): Promise<AnonymousPull> {
+  const [, name, version] =
+    /^br:ghcr\.io\/([^:@]+)[:@](.+)$/u.exec(reference) ?? [];
+  if (name === undefined || version === undefined) {
+    return {
+      status: "unknown",
+      error: new Error(`${reference} is not a ghcr.io Recipe reference.`)
+    };
+  }
+  try {
+    await requestManifest("ghcr.io", name, version, options);
+    return { status: "pullable" };
+  } catch (error) {
+    // GHCR refuses with 401 or 403. It answers 404 only after it grants the
+    // anonymous token, so a 404 does not mean that the package is private.
+    if (
+      error instanceof RecipeRequestError &&
+      (error.status === 401 || error.status === 403)
+    ) {
+      return { status: "denied", name };
+    }
+    return { status: "unknown", error };
   }
 }
 
@@ -216,32 +315,10 @@ export async function resolveRecipeImplementation(
     ) {
       throw new Error("Recipe source contains an invalid repository path.");
     }
-    let authorization: string | undefined;
-    if (host === "ghcr.io") {
-      const tokenResponse = await request(
-        `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
-        "application/json",
-        undefined,
-        undefined,
-        options
-      );
-      const token = parseObject(tokenResponse.bytes).token;
-      if (
-        typeof token !== "string" ||
-        token.length === 0 ||
-        /[\r\n]/u.test(token)
-      ) {
-        throw new Error(
-          "Recipe registry did not return an anonymous pull token."
-        );
-      }
-      authorization = `Bearer ${token}`;
-    }
-    const manifestResponse = await request(
-      `https://${host}/v2/${name}/manifests/${reference}`,
-      MANIFEST_MEDIA_TYPE,
-      authorization,
-      undefined,
+    const { authorization, manifestResponse } = await requestManifest(
+      host,
+      name,
+      reference,
       options
     );
     const manifestDigest = digest(manifestResponse.bytes);

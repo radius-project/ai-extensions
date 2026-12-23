@@ -25,6 +25,7 @@ fixes, features) as long as they follow a few guidelines:
 
 - [Node.js](https://nodejs.org/) 24 (the active major is recorded in [`.node-version`](./.node-version))
 - [pnpm](https://pnpm.io/), using the exact version selected by `packageManager` in the root [`package.json`](./package.json)
+- Bash 4.4 or later, as the first `bash` on `PATH`, to run the tests of the GitHub Actions bash steps. macOS ships bash 3.2. On a Mac, run `brew install bash`, then put Homebrew first on `PATH` with [`brew shellenv`](https://docs.brew.sh/Manpage#shellenv-shell-). With an older bash, the Vitest suites that need it fail and name this requirement. The `*_test.sh` suites need the same version, but some of them fail with a shell error instead.
 
 From the repository root, install the declared package manager with npm. This command works in Bash and PowerShell:
 

@@ -496,7 +496,8 @@ export function createFakeDependencies(options: FakeDependenciesOptions = {}) {
     renderPrDiffMarkdown,
     withGhcrDockerConfig: vi.fn(async (fn) =>
       fn({ DOCKER_CONFIG: "/tmp/fake-docker-config" })
-    )
+    ),
+    checkAnonymousPull: vi.fn(async () => ({ status: "pullable" as const }))
   };
 
   return {

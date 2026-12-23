@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolveRecipeImplementation } from "./recipe-implementation.js";
+import {
+  checkAnonymousPull,
+  resolveRecipeImplementation
+} from "./recipe-implementation.js";
 
 const commit = "0123456789abcdef0123456789abcdef01234567";
 const source = `ghcr.io/radius-project/kube-recipes/rabbitmq:${commit}`;
@@ -634,5 +637,109 @@ describe("resolveRecipeImplementation", () => {
     expect(result).toMatchObject({ status: "unavailable" });
     expect(JSON.stringify(result)).not.toContain("secret");
     expect(JSON.stringify(result)).not.toContain("sensitive");
+  });
+});
+
+describe("checkAnonymousPull", () => {
+  const name = "contoso/shop/recipes/widgets";
+  const ghcr = (tokenStatus: number, manifestStatus: number) =>
+    vi.fn<typeof fetch>(async (url) =>
+      String(url).includes("/token?") ?
+        Response.json({ token: "anonymous-fixture" }, { status: tokenStatus })
+      : new Response("{}", { status: manifestStatus })
+    );
+
+  it("requests the manifest with only an anonymous token", async () => {
+    const fetchImpl = ghcr(200, 200);
+    expect(
+      await checkAnonymousPull(`br:ghcr.io/${name}:v1`, { fetchImpl })
+    ).toEqual({ status: "pullable" });
+    expect(
+      fetchImpl.mock.calls.map(([url, init]) => [String(url), init?.headers])
+    ).toEqual([
+      [
+        `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${name}:pull`)}`,
+        { accept: "application/json" }
+      ],
+      [
+        `https://ghcr.io/v2/${name}/manifests/v1`,
+        {
+          accept: "application/vnd.oci.image.manifest.v1+json",
+          authorization: "Bearer anonymous-fixture"
+        }
+      ]
+    ]);
+  });
+
+  it.each([
+    ["tag", 401, ":v1"],
+    ["tag", 403, ":v1"],
+    ["digest", 401, `@sha256:${"1".repeat(64)}`]
+  ])(
+    "names the package of a %s reference that GHCR refuses with HTTP %s",
+    async (_, status, version) => {
+      expect(
+        await checkAnonymousPull(`br:ghcr.io/${name}${version}`, {
+          fetchImpl: ghcr(status, 200)
+        })
+      ).toEqual({ status: "denied", name });
+    }
+  );
+
+  it.each([
+    [503, 200, "HTTP 503"],
+    [200, 404, "HTTP 404"]
+  ])(
+    "does not call a token answer of %s and a manifest answer of %s a refusal",
+    async (tokenStatus, manifestStatus, message) => {
+      expect(
+        await checkAnonymousPull(`br:ghcr.io/${name}:v1`, {
+          fetchImpl: ghcr(tokenStatus, manifestStatus)
+        })
+      ).toEqual({
+        status: "unknown",
+        error: expect.objectContaining({
+          message: expect.stringContaining(message)
+        })
+      });
+    }
+  );
+
+  it("returns a network error instead of throwing it", async () => {
+    const error = new TypeError("fetch failed");
+    expect(
+      await checkAnonymousPull(`br:ghcr.io/${name}:v1`, {
+        fetchImpl: vi.fn<typeof fetch>().mockRejectedValue(error)
+      })
+    ).toEqual({ status: "unknown", error });
+  });
+
+  it("says that a request timed out", async () => {
+    vi.useFakeTimers();
+    // Rejects with the signal's reason, as the real fetch does.
+    const fetchImpl = vi.fn<typeof fetch>(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason)
+          );
+        })
+    );
+    const result = checkAnonymousPull(`br:ghcr.io/${name}:v1`, { fetchImpl });
+    await vi.advanceTimersToNextTimerAsync();
+    expect(await result).toEqual({
+      status: "unknown",
+      error: new Error("Recipe artifact request timed out.")
+    });
+  });
+
+  it("does not request a reference that is not on ghcr.io", async () => {
+    const fetchImpl = ghcr(200, 200);
+    expect(
+      await checkAnonymousPull("br:contoso.azurecr.io/recipes/widgets:v1", {
+        fetchImpl
+      })
+    ).toMatchObject({ status: "unknown" });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
