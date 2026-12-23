@@ -5,7 +5,8 @@
 //
 // Each journey profile (support/aws-journey-profile.ts) has its own stage
 // limits: the baseline's two MySQL databases, the recipe stage's every
-// aws-eks recipe service, and the recipe stage plus the S3 case.
+// aws-eks recipe service, the recipe stage plus the S3 case, and the recipe
+// stage with the force-delete case in place of the fixed redeploy.
 
 import type { AwsJourneyProfile } from "./aws-journey-profile.js";
 
@@ -55,6 +56,13 @@ export const AWS_WAITS = {
   fixedRedeploy: limit(9, 6.27),
   // Its ordinary delete: a 4.87-minute workflow (49363037112).
   fixedAppDelete: limit(8, 5.37),
+  // The force-delete case's two deletes, each a delete workflow like the
+  // fixed redeploy's ordinary delete: Radius refuses the first quickly, after
+  // the control plane starts, and the forced one deletes a single resource.
+  // Not yet measured, so each carries that delete's 5.37 (49363037112) until
+  // the first force-delete run measures them.
+  refusedAppDelete: limit(8, 5.37),
+  forcedAppDelete: limit(8, 5.37),
   // The baseline's two MySQL databases: 27.94 (49363037112).
   deploy: limit(40, 27.94),
   // Every recipe service: 28.99 and 29.27 (48949511319, 48875317528).
@@ -105,14 +113,27 @@ const recipeDeploy: AwsWaitingStage = {
   // 0.89 (48949511319): the RDS, Pod Identity, and recipe Pod reads.
   reserve: limit(2, 0.89)
 };
+const recipeDeleteApplication: AwsWaitingStage = {
+  waits: { delete: AWS_WAITS.recipeAppDelete },
+  // 0.88 (48875317528): each database's final snapshot check.
+  reserve: limit(4, 0.88)
+};
 
-/** The failed-deploy stages, on the second environment after it is created. */
+/**
+ * The failed deploy, on the second environment right after it is created.
+ * Every profile that runs it then removes its app with exactly one of the two
+ * recoveries below.
+ */
 export const AWS_FAILED_DEPLOY_WAITING_STAGES = {
   failedDeploy: {
     waits: { deploy: AWS_WAITS.failedDeploy },
     // 0.81 (49363037112): two model swaps and reads of AWS and the cluster.
     reserve: limit(2, 0.81)
-  },
+  }
+} as const satisfies Record<string, AwsWaitingStage>;
+
+/** The nightly's recovery: the fixed redeploy, then an ordinary delete. */
+export const AWS_FIXED_REDEPLOY_WAITING_STAGES = {
   fixedRedeployAndDelete: {
     waits: {
       redeploy: AWS_WAITS.fixedRedeploy,
@@ -124,12 +145,27 @@ export const AWS_FAILED_DEPLOY_WAITING_STAGES = {
   }
 } as const satisfies Record<string, AwsWaitingStage>;
 
+/** The force-delete case's recovery: a refused delete, then force. */
+export const AWS_FORCE_DELETE_WAITING_STAGES = {
+  forceDelete: {
+    waits: {
+      refusedDelete: AWS_WAITS.refusedAppDelete,
+      forcedDelete: AWS_WAITS.forcedAppDelete
+    },
+    // Not yet measured: the fixed redeploy stage's 1.01 (49363037112) for the
+    // reads that show the delete left nothing, plus the two delete runs' log
+    // reads and the force dialog, about a minute more.
+    reserve: limit(3, 2)
+  }
+} as const satisfies Record<string, AwsWaitingStage>;
+
 /** Each profile's stages that wait on operations. */
 const AWS_WAITING_STAGES = {
   baseline: {
     createMainEnvironment: createEnvironment,
     createSecondEnvironment: createEnvironment,
     ...AWS_FAILED_DEPLOY_WAITING_STAGES,
+    ...AWS_FIXED_REDEPLOY_WAITING_STAGES,
     // 0.47 (49363037112): the RDS and Pod Identity reads.
     deploy: { waits: { deploy: AWS_WAITS.deploy }, reserve: limit(5, 0.47) },
     // 0.9 (49363037112): each database's final snapshot check.
@@ -144,12 +180,9 @@ const AWS_WAITING_STAGES = {
     createMainEnvironment: createEnvironment,
     createSecondEnvironment: createEnvironment,
     ...AWS_FAILED_DEPLOY_WAITING_STAGES,
+    ...AWS_FIXED_REDEPLOY_WAITING_STAGES,
     deploy: recipeDeploy,
-    // 0.88 (48875317528): each database's final snapshot check.
-    deleteApplication: {
-      waits: { delete: AWS_WAITS.recipeAppDelete },
-      reserve: limit(4, 0.88)
-    },
+    deleteApplication: recipeDeleteApplication,
     deleteSecondEnvironment,
     deleteMainEnvironment
   },
@@ -169,6 +202,16 @@ const AWS_WAITING_STAGES = {
     },
     deleteSecondEnvironment,
     deleteMainEnvironment
+  },
+  "force-delete-case": {
+    createMainEnvironment: createEnvironment,
+    createSecondEnvironment: createEnvironment,
+    ...AWS_FAILED_DEPLOY_WAITING_STAGES,
+    ...AWS_FORCE_DELETE_WAITING_STAGES,
+    deploy: recipeDeploy,
+    deleteApplication: recipeDeleteApplication,
+    deleteSecondEnvironment,
+    deleteMainEnvironment
   }
 } as const satisfies Record<
   AwsJourneyProfile,
@@ -183,20 +226,30 @@ export function awsWaitingStages(
 }
 
 /**
- * The failed-deploy stages. A deploy or delete workflow takes about 5 minutes
- * to start its control plane and save its state; the secret itself takes
+ * The failed deploy. A deploy or delete workflow takes about 5 minutes to
+ * start its control plane and save its state; the secret itself takes
  * seconds.
  */
 export const AWS_FAILED_DEPLOY_TIMEOUTS_MS = {
-  failedDeploy: stageMs(AWS_FAILED_DEPLOY_WAITING_STAGES.failedDeploy),
+  failedDeploy: stageMs(AWS_FAILED_DEPLOY_WAITING_STAGES.failedDeploy)
+} as const;
+
+/** The fixed redeploy and its ordinary delete, right after the failed deploy. */
+export const AWS_FIXED_REDEPLOY_TIMEOUTS_MS = {
   fixedRedeployAndDelete: stageMs(
-    AWS_FAILED_DEPLOY_WAITING_STAGES.fixedRedeployAndDelete
+    AWS_FIXED_REDEPLOY_WAITING_STAGES.fixedRedeployAndDelete
   )
+} as const;
+
+/** The refused delete and the forced one, right after the failed deploy. */
+export const AWS_FORCE_DELETE_TIMEOUTS_MS = {
+  forceDelete: stageMs(AWS_FORCE_DELETE_WAITING_STAGES.forceDelete)
 } as const;
 
 const baseline = AWS_WAITING_STAGES.baseline;
 const recipes = AWS_WAITING_STAGES.recipes;
 const s3Case = AWS_WAITING_STAGES["s3-case"];
+const forceDeleteCase = AWS_WAITING_STAGES["force-delete-case"];
 
 /** The baseline's stages, in the order they run. */
 export const AWS_STAGE_TIMEOUTS_MS = {
@@ -207,6 +260,7 @@ export const AWS_STAGE_TIMEOUTS_MS = {
   createMainEnvironment: stageMs(baseline.createMainEnvironment),
   createSecondEnvironment: stageMs(baseline.createSecondEnvironment),
   ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
+  ...AWS_FIXED_REDEPLOY_TIMEOUTS_MS,
   deploy: stageMs(baseline.deploy),
   // 0.9 to 1.0 minutes for two databases, four probes. Each probe may take
   // 2 minutes to start and run; they run at the same time.
@@ -228,6 +282,7 @@ export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
   createMainEnvironment: stageMs(recipes.createMainEnvironment),
   createSecondEnvironment: stageMs(recipes.createSecondEnvironment),
   ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
+  ...AWS_FIXED_REDEPLOY_TIMEOUTS_MS,
   // The two databases stay the longest chain: database, client, second
   // database. The new services deploy beside it.
   deploy: stageMs(recipes.deploy),
@@ -244,9 +299,8 @@ export const AWS_RECIPE_STAGE_TIMEOUTS_MS = {
 } as const;
 
 /**
- * The S3 case's stages, in the order they run. It skips the failed-deploy
- * stages: it runs only when dispatched by hand, and its blocked delete leaves
- * no room for them in the job.
+ * The S3 case's stages, in the order they run. It skips the failed deploy
+ * and both recoveries: its blocked delete leaves no room for them in the job.
  */
 export const AWS_S3_CASE_TIMEOUTS_MS = {
   preflight: AWS_RECIPE_STAGE_TIMEOUTS_MS.preflight,
@@ -267,14 +321,35 @@ export const AWS_S3_CASE_TIMEOUTS_MS = {
   tokenRefresh: AWS_RECIPE_STAGE_TIMEOUTS_MS.tokenRefresh
 } as const;
 
+/**
+ * The force-delete case's stages, in the order they run: the recipe stage's,
+ * with the refused and forced deletes in place of the fixed redeploy.
+ */
+export const AWS_FORCE_DELETE_CASE_TIMEOUTS_MS = {
+  preflight: AWS_RECIPE_STAGE_TIMEOUTS_MS.preflight,
+  createMainEnvironment: stageMs(forceDeleteCase.createMainEnvironment),
+  createSecondEnvironment: stageMs(forceDeleteCase.createSecondEnvironment),
+  ...AWS_FAILED_DEPLOY_TIMEOUTS_MS,
+  ...AWS_FORCE_DELETE_TIMEOUTS_MS,
+  deploy: stageMs(forceDeleteCase.deploy),
+  connectionCheck: AWS_RECIPE_STAGE_TIMEOUTS_MS.connectionCheck,
+  deleteApplication: stageMs(forceDeleteCase.deleteApplication),
+  deleteSecondEnvironment: stageMs(forceDeleteCase.deleteSecondEnvironment),
+  deleteMainEnvironment: stageMs(forceDeleteCase.deleteMainEnvironment),
+  leftovers: AWS_RECIPE_STAGE_TIMEOUTS_MS.leftovers,
+  tokenRefresh: AWS_RECIPE_STAGE_TIMEOUTS_MS.tokenRefresh
+} as const;
+
 /** One profile's stage limits. */
 export function awsStageTimeouts(
   profile: AwsJourneyProfile
 ):
   | typeof AWS_STAGE_TIMEOUTS_MS
   | typeof AWS_RECIPE_STAGE_TIMEOUTS_MS
-  | typeof AWS_S3_CASE_TIMEOUTS_MS {
+  | typeof AWS_S3_CASE_TIMEOUTS_MS
+  | typeof AWS_FORCE_DELETE_CASE_TIMEOUTS_MS {
   if (profile === "s3-case") return AWS_S3_CASE_TIMEOUTS_MS;
+  if (profile === "force-delete-case") return AWS_FORCE_DELETE_CASE_TIMEOUTS_MS;
   return profile === "recipes" ?
       AWS_RECIPE_STAGE_TIMEOUTS_MS
     : AWS_STAGE_TIMEOUTS_MS;

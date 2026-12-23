@@ -19,7 +19,15 @@
 //         Then an ordinary delete, never a forced one, removes the app,
 //         which Radius allows only because the successful redeploy cleared
 //         the failed deploy's pending recipe deployment
-//         (radius-project/radius#13841). Nothing of it is left.
+//         (radius-project/radius#13841). Nothing of it is left. In the
+//         force-delete case, this replaces it:
+//     3c. Delete the app without a redeploy. Radius refuses the ordinary
+//         delete, because it can't confirm what 3a's recipe deployment
+//         created (RecipeCleanupInventoryUnavailable), and the canvas
+//         offers Retry Delete. The retry offers force and names that
+//         deployment; the forced delete removes the app, and the Deployments
+//         page lists the deployment as skipped (#1301). Nothing of it is
+//         left.
 //     Each model is committed onto the fixture's default branch for its
 //     deploy, and the profile's baseline model is put back after it.
 //  4. Deploy the fixture's app to the main environment. Its client container
@@ -56,10 +64,12 @@
 //     so a run that can't prove it still cleans up after itself.
 //
 // The journey profile (support/aws-journey-profile.ts) picks the baseline,
-// the recipe stage, or the recipe stage with the S3 case. The S3 case runs
-// only when dispatched by hand, and skips stages 3a and 3b. The run never
-// forces a delete: when a delete stage fails, the later stages skip and the
-// Cloud E2E cleanup workflow removes what is left.
+// the recipe stage, the recipe stage with the S3 case, or the recipe stage
+// with the force-delete case. Each case runs in its own weekly run or when
+// dispatched by hand. The S3 case skips stages 3a to 3c; the force-delete
+// case runs 3c in place of 3b. Only 3c forces a delete: when a delete stage
+// fails, the later stages skip and the Cloud E2E cleanup workflow removes
+// what is left.
 //
 // Only the harness host runs it for now. The spec deploys the fixture's
 // committed model; the Copilot app host's modeling stage comes later.
@@ -100,7 +110,12 @@ import {
   deployedResourceStatus,
   FAILED_DEPLOY_RESOURCE,
   judgeFailedDeployRun,
-  syncCloneToCommit
+  judgeForcedDeleteRun,
+  judgeInventoryRefusedDeleteRun,
+  readDeleteResult,
+  readFailedRecipeDeploymentId,
+  syncCloneToCommit,
+  type FinishedDeleteRun
 } from "./support/aws-failed-deploy.js";
 import {
   createKubectlCleanupKubernetes,
@@ -127,6 +142,8 @@ import type { AwsJourneyPorts } from "./support/aws-journey-support.js";
 import { readAwsRunVersions } from "./support/aws-node-groups.js";
 import {
   awsRunsFailedDeploy,
+  awsRunsFixedRedeploy,
+  awsRunsForceDelete,
   resolveAwsJourneyProfile,
   type AwsJourneyProfile
 } from "./support/aws-journey-profile.js";
@@ -166,6 +183,8 @@ import {
 } from "./support/aws-snapshot-check.js";
 import {
   AWS_FAILED_DEPLOY_TIMEOUTS_MS,
+  AWS_FIXED_REDEPLOY_TIMEOUTS_MS,
+  AWS_FORCE_DELETE_TIMEOUTS_MS,
   AWS_RECIPE_POD_WAIT_MS,
   AWS_S3_CASE_TIMEOUTS_MS,
   AWS_TEARDOWN_RUN_WAIT_MS,
@@ -195,6 +214,7 @@ import {
   deployThroughCanvas,
   discoverNewWorkflowRunId,
   expectRetryDeleteOffered,
+  forceDeleteDeploymentThroughCanvas,
   listWorkflowRunIds,
   readCanvasJson,
   runGhJson,
@@ -281,6 +301,10 @@ const FIXED_MODEL_MESSAGE = "Cloud E2E: deploy the fixed failed-deploy model";
 const BASELINE_MODEL_MESSAGE = "Cloud E2E: restore the AWS baseline model";
 const FAILED_DEPLOY_SKIP =
   "The S3 case skips the failed deploy, so its blocked delete fits in the job.";
+const FIXED_REDEPLOY_SKIP =
+  "Only the baseline and the recipe stage fix the failed deploy and delete it ordinarily.";
+const FORCE_DELETE_SKIP =
+  "Only the force-delete case forces the failed deploy's delete; set RADIUS_CLOUD_E2E_AWS_FORCE_DELETE_CASE to on.";
 const BUTTON_TIMEOUT_MS = 5 * 60 * 1000;
 const POSTCONDITION_TIMEOUT_MS = 2 * 60 * 1000;
 const CHECK_POLL_MS = 15_000;
@@ -386,6 +410,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   let targets: ConnectionTargets | undefined;
   let docdbCluster: RecipeDocDbCluster | undefined;
   let tokenGap: TokenRefreshGap | string | undefined;
+  // The recipe deployment the failed deploy left pending, for 3c.
+  let failedRecipeDeployment = "";
   let leftoversVerified = false;
 
   const refreshGitHubToken = createGitHubTokenRefresh(
@@ -877,6 +903,18 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
     return { conclusion: (await view()).conclusion ?? "", log };
   }
 
+  // A finished delete run's conclusion and its rad-delete-result.json, which
+  // decides what rad did; its log also prints the delete action's script.
+  async function readDeleteRun(runId: string): Promise<FinishedDeleteRun> {
+    const { cloud } = requireRun();
+    const { conclusion } = await readFinishedRun(runId);
+    return {
+      runId,
+      conclusion,
+      result: await readDeleteResult(ports.commands, cloud.repository, runId)
+    };
+  }
+
   // Nothing of the environment in AWS or on its cluster: what the cleanup
   // reads before it removes an environment whose app delete failed, and the
   // app's Secrets in every namespace, which nothing labels with the
@@ -1092,10 +1130,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
           throw new Error(
             `The failed deploy reported no workflow run: ${describeDeployFailure(finished, finished.logs)}`
           );
-        const failed = judgeFailedDeployRun({
-          runId,
-          ...(await readFinishedRun(runId))
-        });
+        const finishedRun = await readFinishedRun(runId);
+        const failed = judgeFailedDeployRun({ runId, ...finishedRun });
         expect(
           failed,
           describeProblems(
@@ -1103,6 +1139,12 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
             failed
           )
         ).toEqual([]);
+        // The force-delete case's delete must name this deployment.
+        if (awsRunsForceDelete(profile))
+          failedRecipeDeployment = readFailedRecipeDeploymentId(
+            runId,
+            finishedRun.log
+          );
         await expectFailedDeployStatus(
           page,
           environment,
@@ -1133,8 +1175,8 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
   test("redeploys the fixed app without new credentials, and an ordinary delete then leaves nothing of it", async ({
     cloudCanvas
   }, testInfo) => {
-    test.skip(!awsRunsFailedDeploy(profile), FAILED_DEPLOY_SKIP);
-    testInfo.setTimeout(AWS_FAILED_DEPLOY_TIMEOUTS_MS.fixedRedeployAndDelete);
+    test.skip(!awsRunsFixedRedeploy(profile), FIXED_REDEPLOY_SKIP);
+    testInfo.setTimeout(AWS_FIXED_REDEPLOY_TIMEOUTS_MS.fixedRedeployAndDelete);
     const { cloud, config } = requireRun();
     const environment = cloud.environmentNames[1];
     const second = config.cleanup.clusters[1];
@@ -1224,6 +1266,83 @@ test.describe("Radius Canvas manages AWS environments against real AWS", () => {
       ]
     );
     await expectNothingOf(environment, second, "The ordinary delete left:");
+  });
+
+  test("deletes the failed app without a redeploy: Radius refuses the ordinary delete, and a forced one leaves nothing of it", async ({
+    cloudCanvas
+  }, testInfo) => {
+    test.skip(!awsRunsForceDelete(profile), FORCE_DELETE_SKIP);
+    testInfo.setTimeout(AWS_FORCE_DELETE_TIMEOUTS_MS.forceDelete);
+    const { cloud, config } = requireRun();
+    const environment = cloud.environmentNames[1];
+    const second = config.cleanup.clusters[1];
+    const deploymentId = failedRecipeDeployment;
+    if (deploymentId === "")
+      throw new Error(
+        "The failed-deploy stage recorded no recipe deployment, so the forced delete can't be checked against it."
+      );
+    const canvas = await openCanvas(
+      cloudCanvas,
+      "aws-force-delete",
+      "deploying"
+    );
+    await withCanvas(canvas, async ({ target: page }) => {
+      await canvas.goto("deploying");
+      const { runId: refusedRunId } = await deleteDeploymentThroughCanvas(
+        page,
+        {
+          commands: ports.commands,
+          repository: cloud.repository,
+          application: FIXTURE_APPLICATION_NAME,
+          environment,
+          runs,
+          buttonTimeoutMs: BUTTON_TIMEOUT_MS,
+          timeoutMs: AWS_WAITS.refusedAppDelete.ms,
+          expect: "failed"
+        }
+      );
+      const refused = judgeInventoryRefusedDeleteRun(
+        await readDeleteRun(refusedRunId),
+        FIXTURE_APPLICATION_NAME,
+        deploymentId
+      );
+      expect(
+        refused,
+        describeProblems(
+          "Radius didn't refuse the ordinary delete on the failed deploy's recipe deployment:",
+          refused
+        )
+      ).toEqual([]);
+
+      await expectRetryDeleteOffered(page, {
+        application: FIXTURE_APPLICATION_NAME,
+        environment,
+        timeoutMs: 2 * MINUTE_MS
+      });
+      const forcedRunId = await forceDeleteDeploymentThroughCanvas(page, {
+        commands: ports.commands,
+        repository: cloud.repository,
+        application: FIXTURE_APPLICATION_NAME,
+        environment,
+        deploymentId,
+        runs,
+        buttonTimeoutMs: BUTTON_TIMEOUT_MS,
+        timeoutMs: AWS_WAITS.forcedAppDelete.ms
+      });
+      const forced = judgeForcedDeleteRun(
+        await readDeleteRun(forcedRunId),
+        FIXTURE_APPLICATION_NAME,
+        deploymentId
+      );
+      expect(
+        forced,
+        describeProblems(
+          "The forced delete didn't report the failed deploy's recipe deployment as skipped:",
+          forced
+        )
+      ).toEqual([]);
+    });
+    await expectNothingOf(environment, second, "The forced delete left:");
   });
 
   test("deploys the app to the main environment, where its client reaches RDS and has its Pod Identity role", async ({

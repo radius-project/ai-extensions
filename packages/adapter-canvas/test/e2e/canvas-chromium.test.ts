@@ -7,6 +7,7 @@ import {
 } from "@radius-project/core";
 import { remediationView } from "@radius-project/core/remediations";
 import { createHash } from "node:crypto";
+import type { EventEmitter } from "node:events";
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
@@ -76,6 +77,13 @@ import { createUnconfirmedMonitor } from "../support/server/unconfirmed-monitor.
 import { createDeferred } from "../support/browser/fakes.js";
 import { DELETE_DIALOG_RESOURCE_LIMIT } from "../../src/browser/delete-dialog.js";
 import { workspaceSourceRevision } from "../../src/workspace.js";
+import {
+  createWorkflowRunLedger,
+  forceDeleteDeploymentThroughCanvas,
+  type WorkflowRunLedger
+} from "../e2e-cloud/support/cloud-canvas-steps.js";
+import type { CloudCommandPort } from "../e2e-cloud/support/cloud-command-port.js";
+import { SETTLED_DELETE_CLAIM_REFUSAL } from "../e2e-cloud/support/deploy-journey.js";
 import {
   DEPLOYED_GRAPH_STATE_ID,
   DEPLOYING_PAGE_STATE_ID,
@@ -11244,6 +11252,195 @@ test.describe("Radius Canvas in Chromium", () => {
   // Radius refuses the delete because it can't confirm what a failed recipe
   // deployment created (#1302). The force question names the deployment, and
   // once the forced delete finishes the Deployments page lists what it skipped.
+  // The Cloud E2E force-delete case's helper, against the real deployed and
+  // Deployments pages. The dispatch's answers are the canvas's recorded ones,
+  // including the 409 the first forced delete gets after a refused delete in
+  // the same session (#1301).
+  async function routeCloudForceDelete(
+    page: Page,
+    answers: readonly { status: number; body: unknown }[],
+    forcedResult: { read: boolean; skippedDeployments: string[] }
+  ): Promise<{ dispatches: () => number }> {
+    let deleted = false;
+    let dispatches = 0;
+    await routeDeployedPage(page, () => "delete-failed");
+    await page.route("**/api/list-deployments**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          deleteLogin: "fixture-user",
+          deployments:
+            deleted ?
+              []
+            : [
+                {
+                  app: "radius-app",
+                  environment: "fixture-environment",
+                  status: "delete-failed",
+                  deploymentId: "7",
+                  provider: "aws",
+                  runAttempt: 1,
+                  runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+                  identity: { state: "known", application: "radius-app" }
+                }
+              ]
+        })
+      });
+    });
+    await page.route("**/api/delete-conflict**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conflict: true,
+          resourceState: "",
+          cleanupInventoryUnavailable: true,
+          unrecoverableDeployments: [CLOUD_FORCE_DEPLOYMENT],
+          forced: false,
+          detail: ""
+        })
+      });
+    });
+    await page.route("**/api/delete-deployment", async (route) => {
+      const answer = answers[Math.min(dispatches, answers.length - 1)];
+      dispatches += 1;
+      if (answer?.status === 200) deleted = true;
+      await route.fulfill({
+        status: answer?.status ?? 500,
+        contentType: "application/json",
+        body: JSON.stringify(answer?.body ?? {})
+      });
+    });
+    await page.route("**/api/forced-delete-result**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ...forcedResult,
+          skippedListIncomplete: false,
+          detail: ""
+        })
+      });
+    });
+    return { dispatches: () => dispatches };
+  }
+
+  const CLOUD_FORCE_DEPLOYMENT =
+    "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1797916298178860950";
+  const CLOUD_FORCED_RUN = `https://github.com/${REPOSITORY}/actions/runs/77`;
+  const settledRefusal = {
+    status: 409,
+    body: { error: SETTLED_DELETE_CLAIM_REFUSAL }
+  };
+  const accepted = {
+    status: 200,
+    body: { success: true, runUrl: CLOUD_FORCED_RUN, forced: true }
+  };
+  const noRuns: Pick<CloudCommandPort, "runGh"> = {
+    runGh: async () => ({ code: 0, stdout: "[]", stderr: "" })
+  };
+  // Playwright's Page is an event emitter, though its type doesn't say so.
+  const requestListeners = (page: Page) =>
+    (page as Page & Pick<EventEmitter, "listenerCount">).listenerCount(
+      "request"
+    );
+  const forceThroughHelper = (page: Page, runs: WorkflowRunLedger) =>
+    forceDeleteDeploymentThroughCanvas(page, {
+      commands: noRuns,
+      repository: REPOSITORY,
+      application: "radius-app",
+      environment: "fixture-environment",
+      deploymentId: CLOUD_FORCE_DEPLOYMENT,
+      runs,
+      buttonTimeoutMs: 10_000,
+      timeoutMs: 25_000
+    });
+
+  test("the cloud force-delete helper confirms again past the refusal after a refused delete, and tracks the forced run", async ({
+    page,
+    canvas
+  }) => {
+    const routed = await routeCloudForceDelete(
+      page,
+      [settledRefusal, accepted],
+      { read: true, skippedDeployments: [CLOUD_FORCE_DEPLOYMENT] }
+    );
+    await gotoCanvas(page, canvas, "deployed");
+    const listeners = requestListeners(page);
+    const runs = createWorkflowRunLedger();
+
+    expect(await forceThroughHelper(page, runs)).toBe("77");
+    expect(routed.dispatches()).toBe(2);
+    expect([...runs.owned]).toEqual(["77"]);
+    expect(runs.untracked).toBe(false);
+    expect(requestListeners(page)).toBe(listeners);
+  });
+
+  test("the cloud force-delete helper names what differed when the page can't list the skipped deployment", async ({
+    page,
+    canvas
+  }) => {
+    await routeCloudForceDelete(page, [accepted], {
+      read: false,
+      skippedDeployments: []
+    });
+    await gotoCanvas(page, canvas, "deployed");
+    const listeners = requestListeners(page);
+    const runs = createWorkflowRunLedger();
+
+    await expect(forceThroughHelper(page, runs)).rejects.toThrow(
+      `The canvas didn't force the delete as expected:\n  - The Deployments page didn't list recipe deployment ${CLOUD_FORCE_DEPLOYMENT} as skipped`
+    );
+    // The run was found, so teardown owns it.
+    expect([...runs.owned]).toEqual(["77"]);
+    expect(runs.untracked).toBe(false);
+    expect(requestListeners(page)).toBe(listeners);
+  });
+
+  for (const [label, answers, message] of [
+    [
+      "another refusal",
+      [
+        {
+          status: 409,
+          body: { error: "Another deployment operation is already starting." }
+        }
+      ],
+      'answered HTTP 409: {"error":"Another deployment operation is already starting."}'
+    ],
+    [
+      "the same refusal twice",
+      [settledRefusal, settledRefusal],
+      "answered HTTP 409 after the user confirmed again"
+    ],
+    [
+      "a server error",
+      [{ status: 500, body: { error: "boom" } }],
+      "answered HTTP 500"
+    ]
+  ] as const) {
+    test(`the cloud force-delete helper fails on ${label}, and keeps the dispatch untracked`, async ({
+      page,
+      canvas
+    }) => {
+      await routeCloudForceDelete(page, answers, {
+        read: true,
+        skippedDeployments: [CLOUD_FORCE_DEPLOYMENT]
+      });
+      await gotoCanvas(page, canvas, "deployed");
+      const listeners = requestListeners(page);
+      const runs = createWorkflowRunLedger();
+
+      await expect(forceThroughHelper(page, runs)).rejects.toThrow(message);
+      // The canvas may have dispatched a run nobody found, so teardown keeps
+      // the fixture's state.
+      expect(runs.untracked).toBe(true);
+      expect(runs.owned.size).toBe(0);
+      expect(requestListeners(page)).toBe(listeners);
+    });
+  }
+
   test("forces past an unrecoverable recipe cleanup inventory and lists what Radius skipped @safety", async ({
     page,
     canvas
