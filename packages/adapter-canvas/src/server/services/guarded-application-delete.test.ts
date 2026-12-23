@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createApplicationDeleteRecovery,
-  createDeploymentMutationClaims
+  createDeploymentMutationClaims,
+  workflowBlobSha
 } from "@radius-project/adapter-shared";
 import { stripAwsDispatcherJob } from "@radius-project/core";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -447,11 +448,16 @@ describe("guarded application delete dispatch", () => {
     "rollout cannot verify the branch commit",
     "rollout branch changed",
     "rollout authorization changed before the write",
-    "rollout dispatcher changed after it was read"
+    "rollout dispatcher changed after it was read",
+    "rollout install lands despite a moved answer"
   ] as const)("guards dispatch when the outcome is %s", async (outcome) => {
     const rollout = outcome.startsWith("rollout");
     const force = outcome !== "ordinary delete";
-    const installs = outcome === "rollout installs missing workflows";
+    const movedButLanded =
+      outcome === "rollout install lands despite a moved answer";
+    const installs =
+      outcome === "rollout installs missing workflows" || movedButLanded;
+    const landed = new Set<string>();
     const updates =
       outcome === "rollout updated dispatcher still registering" ||
       outcome === "rollout cannot write the dispatcher" ||
@@ -506,7 +512,25 @@ describe("guarded application delete dispatch", () => {
         writes.push(name);
         if (outcome === "rollout cannot write the dispatcher")
           return protectedAnswer;
-        return heads.commit();
+        landed.add(addition.path);
+        const before = heads.head();
+        const answer = heads.commit();
+        // GitHub's recorded answer when the branch moves during a commit; it
+        // can come back for a commit that did land, as this one did.
+        if (movedButLanded && writes.length === 1) {
+          const message = `is at ${heads.head()} but expected ${before}`;
+          return {
+            code: 1,
+            stdout: JSON.stringify({
+              data: { createCommitOnBranch: null },
+              errors: [
+                { type: "FORBIDDEN", path: ["createCommitOnBranch"], message }
+              ]
+            }),
+            stderr: `gh: ${message}`
+          };
+        }
+        return answer;
       }
       if (args.includes("--jq")) {
         snapshotRead = true;
@@ -515,6 +539,23 @@ describe("guarded application delete dispatch", () => {
           args[1].startsWith(`/repos/${repo}/contents/${workflowPath}?`)
         )
           return { code: 0, stdout: `${"c".repeat(40)}\n`, stderr: "" };
+        const path = [...landed].find((file) =>
+          args[1].startsWith(`/repos/${repo}/contents/${file}?`)
+        );
+        if (path)
+          return {
+            code: 0,
+            stdout: `${workflowBlobSha(
+              Buffer.from(
+                workflows[
+                  path.slice(
+                    ".github/workflows/".length
+                  ) as keyof typeof workflows
+                ]
+              ).toString("base64")
+            )}\n`,
+            stderr: ""
+          };
         return answerSignedRead(
           args,
           (current) => run(["api", current], undefined),

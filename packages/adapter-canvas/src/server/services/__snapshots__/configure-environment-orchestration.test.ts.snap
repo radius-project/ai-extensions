@@ -1222,10 +1222,6 @@ exports[`publication baseline parity > preserves the direct command, journal, na
     ],
     [
       "gh",
-      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
-    ],
-    [
-      "gh",
       "api /repos/octo/app/contents/.github/workflows/run-rad-commands.yml?ref=dddddddddddddddddddddddddddddddddddddddd --jq .sha",
     ],
     [
@@ -1377,10 +1373,6 @@ exports[`publication baseline parity > preserves the direct command, journal, na
     [
       "journal",
       "generateDeleteWorkflow:dev",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/main --jq .object.sha",
     ],
     [
       "gh",
@@ -2903,12 +2895,12 @@ protected branch 'main' check failed: Changes must be made through a pull reques
         {
           "evidence": null,
           "kind": "github_branch.create",
-          "mutationId": "pm_0c447855accf3b2f5511ea9160b9d542",
+          "mutationId": "pm_c7e61bc649a3b2271bd78aceccc14529",
           "preparedAt": "2023-11-14T22:13:20.000Z",
           "providerId": null,
           "providerIdempotencyKey": "radius/setup-dev-workflows-op-http",
           "status": "prepared",
-          "target": "octo/app radius/setup-dev-workflows-op-http sha-base",
+          "target": "octo/app radius/setup-dev-workflows-op-http aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "updatedAt": "2023-11-14T22:13:20.000Z",
         },
       ],
@@ -2927,12 +2919,12 @@ protected branch 'main' check failed: Changes must be made through a pull reques
         {
           "evidence": "The provider acknowledged the mutation.",
           "kind": "github_branch.create",
-          "mutationId": "pm_0c447855accf3b2f5511ea9160b9d542",
+          "mutationId": "pm_c7e61bc649a3b2271bd78aceccc14529",
           "preparedAt": "2023-11-14T22:13:20.000Z",
           "providerId": null,
           "providerIdempotencyKey": "radius/setup-dev-workflows-op-http",
           "status": "confirmed",
-          "target": "octo/app radius/setup-dev-workflows-op-http sha-base",
+          "target": "octo/app radius/setup-dev-workflows-op-http aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "updatedAt": "2023-11-14T22:13:20.000Z",
         },
       ],
@@ -2941,10 +2933,6 @@ protected branch 'main' check failed: Changes must be made through a pull reques
     [
       "step",
       "ℹ️ No permission to push to "main" directly — committing workflows to branch "radius/setup-dev-workflows-op-http" and opening a pull request.",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
       "gh",
@@ -3070,10 +3058,6 @@ protected branch 'main' check failed: Changes must be made through a pull reques
     [
       "journal",
       "generateDeployWorkflow:dev",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
       "gh",
@@ -3228,10 +3212,6 @@ protected branch 'main' check failed: Changes must be made through a pull reques
     [
       "journal",
       "generateDeleteWorkflow:dev",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
       "gh",
@@ -4744,12 +4724,12 @@ protected branch 'main' check failed: Changes must be made through a pull reques
         {
           "evidence": null,
           "kind": "github_branch.create",
-          "mutationId": "pm_0c447855accf3b2f5511ea9160b9d542",
+          "mutationId": "pm_c7e61bc649a3b2271bd78aceccc14529",
           "preparedAt": "2023-11-14T22:13:20.000Z",
           "providerId": null,
           "providerIdempotencyKey": "radius/setup-dev-workflows-op-http",
           "status": "prepared",
-          "target": "octo/app radius/setup-dev-workflows-op-http sha-base",
+          "target": "octo/app radius/setup-dev-workflows-op-http aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "updatedAt": "2023-11-14T22:13:20.000Z",
         },
       ],
@@ -4768,12 +4748,12 @@ protected branch 'main' check failed: Changes must be made through a pull reques
         {
           "evidence": "The provider acknowledged the mutation.",
           "kind": "github_branch.create",
-          "mutationId": "pm_0c447855accf3b2f5511ea9160b9d542",
+          "mutationId": "pm_c7e61bc649a3b2271bd78aceccc14529",
           "preparedAt": "2023-11-14T22:13:20.000Z",
           "providerId": null,
           "providerIdempotencyKey": "radius/setup-dev-workflows-op-http",
           "status": "confirmed",
-          "target": "octo/app radius/setup-dev-workflows-op-http sha-base",
+          "target": "octo/app radius/setup-dev-workflows-op-http aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "updatedAt": "2023-11-14T22:13:20.000Z",
         },
       ],
@@ -4782,10 +4762,6 @@ protected branch 'main' check failed: Changes must be made through a pull reques
     [
       "step",
       "ℹ️ No permission to push to "main" directly — committing workflows to branch "radius/setup-dev-workflows-op-http" and opening a pull request.",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
       "gh",
@@ -4921,10 +4897,6 @@ protected branch 'main' check failed: Changes must be made through a pull reques
     [
       "journal",
       "generateDeployWorkflow:dev",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
       "gh",
@@ -5119,10 +5091,6 @@ protected branch 'main' check failed: Changes must be made through a pull reques
     [
       "journal",
       "generateDeleteWorkflow:dev",
-    ],
-    [
-      "gh",
-      "api /repos/octo/app/git/ref/heads/radius%2Fsetup-dev-workflows-op-http --jq .object.sha",
     ],
     [
       "gh",

@@ -868,6 +868,8 @@ function start(script: Script = {}): Harness {
       if (script.pairedProvider)
         script.trace?.(["branch-create-request", repo, branch, sha]);
       if (!script.createBranch) throw new Error("unscripted createBranchRef");
+      // A created branch starts at the commit it was cut from.
+      if (script.createBranch.ok) branchHeads.set(branch, sha);
       return script.createBranch;
     },
     tempFile: {
@@ -1158,7 +1160,7 @@ describe("matched headless and panel-bound setup service parity", () => {
               result: PROTECTED_BRANCH_REFUSAL
             }
           ],
-          headSha: "sha-base",
+          headSha: BRANCH_HEAD_SHA,
           createBranch: { ok: true, stderr: "" },
           pullRequest: {
             ok: true,
@@ -1715,7 +1717,7 @@ describe("matched headless and panel-bound setup service parity", () => {
                   }
                 }
               ],
-              headSha: "sha-base",
+              headSha: BRANCH_HEAD_SHA,
               createBranch: { ok: true, stderr: "" },
               pullRequest: { ok: false, stderr: "ECONNRESET" }
             }
@@ -1974,7 +1976,7 @@ describe("publication baseline parity", () => {
                 result: PROTECTED_BRANCH_REFUSAL
               }
             ],
-            headSha: "sha-base",
+            headSha: BRANCH_HEAD_SHA,
             createBranch: { ok: true, stderr: "" },
             pullRequest: {
               ok: true,
@@ -4079,7 +4081,7 @@ describe("environment configuration service: the protected-branch path", () => {
         result: PROTECTED_BRANCH_REFUSAL
       }
     ],
-    headSha: "sha-base",
+    headSha: BRANCH_HEAD_SHA,
     createBranch: { ok: true, stderr: "" },
     pullRequest: {
       ok: true,
@@ -5031,7 +5033,7 @@ describe("environment configuration service: the cancellation gates", () => {
   // refusal's cleanup.
   it("honors a stop after an unresolvable pull-request attempt", async () => {
     const harness = start({
-      headSha: "sha-base",
+      headSha: BRANCH_HEAD_SHA,
       createBranch: { ok: true, stderr: "" },
       gh: [
         {
@@ -5247,7 +5249,7 @@ describe("environment configuration service: the cancellation gates", () => {
           result: PROTECTED_BRANCH_REFUSAL
         }
       ],
-      headSha: "sha-base",
+      headSha: BRANCH_HEAD_SHA,
       createBranch: { ok: true, stderr: "" },
       pullRequest: {
         ok: true,

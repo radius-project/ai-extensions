@@ -473,7 +473,13 @@ export async function configureSetupEnvironment(
           : await ports.deleteLegacyDeployWorkflow(
               repo,
               () => ports.stopBoundary("before-legacy-workflow-delete"),
-              { branch: branch || defaultBranch, setupBranch: !!branch }
+              {
+                branch: branch || defaultBranch,
+                setupBranch: !!branch,
+                knownHead: committer.knownBranchHead(branch || defaultBranch),
+                recordHead: (commitSha) =>
+                  committer.recordBranchHead(branch || defaultBranch, commitSha)
+              }
             );
         if (legacyDelete === "cancelled") return legacyDelete;
         if (

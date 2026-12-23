@@ -258,7 +258,13 @@ export function createDeploymentRepository(ports: {
       // A deploy branch is the user's; nothing deletes it by its head commit.
       retryStale: true
     });
-    if (outcome.state === "committed") return true;
+    // A "moved" answer for a commit that turns out to be on the branch is the
+    // file this sync wanted, whoever landed it.
+    if (
+      outcome.state === "committed" ||
+      (outcome.state === "unknown" && outcome.changePresent === true)
+    )
+      return true;
     throw new Error(ports.redactDiagnostic(outcome.detail));
   }
   async function environmentProvider(

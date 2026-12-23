@@ -522,6 +522,49 @@ describe("writing the revert", () => {
     }
   );
 
+  it("builds a second revert on the commit GitHub returned for the first", async () => {
+    const github = createSignedCommitGitHub({
+      repo: REPO,
+      branches: { main: { [WORKFLOW_PATH]: OLD, "deploy.yml": OLD } }
+    });
+    const reads: string[] = [];
+    const ports = createWorkflowRollbackPorts(async (input) => {
+      const result =
+        input.args[1] === "graphql" ?
+          await github.ports.write(input.stdin ?? "")
+        : await github.ports.read(input.args);
+      reads.push(input.args[1]);
+      return {
+        ok: result.code === 0,
+        status: result.code === 0 ? 200 : null,
+        stdout: result.stdout,
+        stderr: result.stderr
+      };
+    });
+    const revert = (path: string) =>
+      ports.deleteFile({
+        repo: REPO,
+        path,
+        branch: "main",
+        blobSha: gitBlobSha(OLD),
+        message: "Roll back"
+      });
+
+    await expect(revert(WORKFLOW_PATH)).resolves.toEqual({ ok: true });
+    const first = github.head("main");
+    await expect(revert("deploy.yml")).resolves.toEqual({ ok: true });
+
+    expect(reads.filter((path) => path.includes("/git/ref/"))).toHaveLength(1);
+    expect(reads).toContain(`/repos/${REPO}/contents/deploy.yml?ref=${first}`);
+    expect(
+      (
+        github.writes[1] as {
+          variables: { input: { expectedHeadOid: string } };
+        }
+      ).variables.input.expectedHeadOid
+    ).toBe(first);
+  });
+
   it("does not resend on a branch that moved after the read", async () => {
     const { github, ports } = signedRepository();
     github.beforeWrite = () => {

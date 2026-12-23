@@ -87,6 +87,10 @@ export interface WorkflowFileCommitter {
     contentB64: string,
     message: string
   ): Promise<WorkflowCommitOutcome>;
+  /** The commit Radius last left at the head of `branch` in this run. */
+  knownBranchHead(branch: string): string | undefined;
+  /** Records Radius's own commit on `branch`; null when its head is unknown. */
+  recordBranchHead(branch: string, commitSha: string | null): void;
 }
 
 // A protected-branch / missing-write-access failure (as opposed to a missing
@@ -96,7 +100,7 @@ export interface WorkflowFileCommitter {
 export function isProtectedBranchFailure(stderr: string): boolean {
   const s = stderr || "";
   if (needsWorkflowScope(s)) return false;
-  return /HTTP 40[39]|does not have the correct permissions|protected branch|through a pull request|required status check|approving review|not have permission|Resource not accessible|refusing to allow|review is required|push declined|branch protection/i.test(
+  return /HTTP 40[39]|repository rule violations|does not have the correct permissions|protected branch|through a pull request|required status check|approving review|not have permission|Resource not accessible|refusing to allow|review is required|push declined|branch protection/i.test(
     s
   );
 }
@@ -191,6 +195,14 @@ export function createWorkflowFileCommitter(
   let atomicFallbackWrite = false;
 
   const assertActive = () => ports.mutationRecovery?.assertActive();
+  // Radius's own last commit on each branch in this run. A branch read can
+  // briefly answer with an older head after a commit lands, so the next commit
+  // builds on this instead, and anyone else's commit since then is refused.
+  const knownHeads = new Map<string, string>();
+  const recordBranchHead = (branch: string, commitSha: string | null) => {
+    if (commitSha) knownHeads.set(branch, commitSha);
+    else knownHeads.delete(branch);
+  };
   // Reads inside one journaled write, including retries after a moved branch,
   // are not fenced: stopping between them would turn a write that was never
   // sent into an unknown outcome. Reads before the journal entry are fenced.
@@ -295,6 +307,7 @@ export function createWorkflowFileCommitter(
         ports.mutationRecovery?.operationId || "",
         ports.now()
       );
+    let createdNow = true;
     if (ports.mutationRecovery) {
       const mutationTarget = `${target.targetRepo}\0${branch}\0${baseSha}`;
       const recordedCreate = ports.mutationRecovery.find(
@@ -401,6 +414,7 @@ export function createWorkflowFileCommitter(
       if (creation.state === "not_applied") {
         throw new Error(`could not create branch "${branch}"`);
       }
+      createdNow = !creation.recovered;
       if (creation.recovered && ports.mutationRecovery.rollbackPending()) {
         const removal = await ports.mutationRecovery.execute({
           kind: "github_branch.delete",
@@ -504,6 +518,9 @@ export function createWorkflowFileCommitter(
         );
     }
     prState = { branch, base };
+    // A branch created in an earlier run may already hold Radius's commits
+    // from that run, so only a branch created now starts at its base.
+    if (createdNow) knownHeads.set(branch, baseSha);
     ports.report({ kind: "branch-fallback", branch, base });
     return prState;
   };
@@ -537,7 +554,11 @@ export function createWorkflowFileCommitter(
       branch: branch || target.defaultBranch,
       path
     };
-    const read = await readSignedCommitSnapshot(fencedReads, signedTarget);
+    const read = await readSignedCommitSnapshot(
+      fencedReads,
+      signedTarget,
+      knownHeads.get(signedTarget.branch)
+    );
     const snapshot: SignedCommitSnapshot | null =
       read.state === "unreadable" ? null : read;
     const unreadableDetail = read.state === "unreadable" ? read.detail : "";
@@ -685,6 +706,12 @@ export function createWorkflowFileCommitter(
           retryStale: !branch,
           beforeRetry: isActive
         }
+      );
+      recordBranchHead(
+        signedTarget.branch,
+        lastOutcome.state === "committed" ? lastOutcome.commitSha
+        : lastOutcome.state === "unknown" ? null
+        : (knownHeads.get(signedTarget.branch) ?? null)
       );
       return signedCommitCommandResult(lastOutcome);
     };
@@ -1032,6 +1059,8 @@ export function createWorkflowFileCommitter(
 
   return {
     pullRequestState: () => prState,
+    knownBranchHead: (branch) => knownHeads.get(branch),
+    recordBranchHead,
     commitWorkflowFileSmart
   };
 }

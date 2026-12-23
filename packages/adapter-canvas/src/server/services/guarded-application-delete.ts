@@ -421,7 +421,13 @@ async function executePreparedDelete(
         snapshot,
         retryStale: true
       });
-      if (commit.state !== "committed") throw unsynchronized;
+      // The branch is read back and every workflow verified below, so a
+      // "moved" answer for a change already on the branch can continue.
+      if (
+        commit.state !== "committed" &&
+        !(commit.state === "unknown" && commit.changePresent === true)
+      )
+        throw unsynchronized;
     }
     const head = data(
       data(

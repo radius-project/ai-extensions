@@ -5,7 +5,10 @@ import {
 } from "./setup-workflow-committer.js";
 import { describe, expect, it } from "vitest";
 import { createWorkflowFileCommitter } from "./setup-workflow-committer.js";
-import { setupEnvironmentHarness } from "../test/support/setup-environment.js";
+import {
+  SETUP_BASE_SHA,
+  setupEnvironmentHarness
+} from "../test/support/setup-environment.js";
 import type { SetupWorkflowCommandResult } from "./setup-workflow-contracts.js";
 import {
   assertSetupExecutionActive,
@@ -720,7 +723,7 @@ describe("signed workflow commits", () => {
   });
 
   it("never stacks a write on someone else's commit on the setup branch", async () => {
-    const h = harness([head, absent, head, absent]);
+    const h = harness([head, absent, absent]);
     const answers = [
       PROTECTED,
       refused("STALE_DATA", "Expected branch to point to x but it did not.")
@@ -738,11 +741,11 @@ describe("signed workflow commits", () => {
       stderr: "Expected branch to point to x but it did not."
     });
     expect(fileBodies(h.transcript)).toHaveLength(2);
-    expect(h.calls).toHaveLength(4);
+    expect(h.calls).toHaveLength(3);
   });
 
   it("falls back to a setup branch when GitHub refuses a protected default branch", async () => {
-    const h = harness([head, absent, head, absent]);
+    const h = harness([head, absent, absent]);
     const answers = [PROTECTED, committed()];
     h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
 
@@ -753,11 +756,121 @@ describe("signed workflow commits", () => {
 
     expect(result).toMatchObject({ ok: true, viaPr: true, commitSha: COMMIT });
     const branch = setupWorkflowBranchName("dev", "op_setup", 100);
+    // The new branch's first commit builds on the base it was just created at,
+    // not on a branch read that could lag behind its creation.
     expect(h.calls[2][1]).toBe(
-      `/repos/octo/app/git/ref/heads/${encodeURIComponent(branch)}`
+      `/repos/octo/app/contents/${path}?ref=${SETUP_BASE_SHA}`
     );
     expect(fileBodies(h.transcript)[1].variables.input).toMatchObject({
-      branch: { branchName: branch }
+      branch: { branchName: branch },
+      expectedHeadOid: SETUP_BASE_SHA
+    });
+  });
+
+  // GitHub's answers, recorded live, for rulesets that block a direct commit.
+  it.each([
+    "Repository rule violations found\n\nWaiting for Code Scanning results. Code Scanning may not be configured for the target branch.\n\n",
+    "Repository rule violations found\n\nMissing successful active prod deployment.\n\n",
+    "Repository rule violations found\n\nCannot update this protected ref.\n\n"
+  ])(
+    "opens a setup branch when a ruleset refuses the commit: %j",
+    async (message) => {
+      const h = harness([head, absent, absent]);
+      const answers = [refused("FORBIDDEN", message), committed()];
+      h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
+
+      const result = await createWorkflowFileCommitter(
+        h.ports,
+        target
+      ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+      expect(result).toMatchObject({
+        ok: true,
+        viaPr: true,
+        commitSha: COMMIT
+      });
+    }
+  );
+
+  it("builds each commit on Radius's previous one, not on a branch read", async () => {
+    const h = harness([head, absent, absent]);
+    const committer = createWorkflowFileCommitter(h.ports, target);
+
+    await committer.commitWorkflowFileSmart(path, "Zmlyc3Q=", "Add first");
+    const second = await committer.commitWorkflowFileSmart(
+      ".github/workflows/deploy.yml",
+      "c2Vjb25k",
+      "Add second"
+    );
+
+    expect(second).toMatchObject({ ok: true });
+    expect(h.calls[2]).toEqual([
+      "api",
+      `/repos/octo/app/contents/.github/workflows/deploy.yml?ref=${COMMIT}`,
+      "--jq",
+      ".sha"
+    ]);
+    expect(fileBodies(h.transcript)[1].variables.input).toMatchObject({
+      expectedHeadOid: COMMIT
+    });
+    expect(committer.knownBranchHead("main")).toBe(COMMIT);
+  });
+
+  it("reads the branch again after a commit whose outcome is unknown", async () => {
+    const h = harness([absent, head, absent]);
+    const answers = [
+      { code: 1, stdout: "", stderr: "", timedOut: true },
+      committed()
+    ];
+    h.ports.runGhWorkflow = async () => answers.shift() ?? committed();
+    const committer = createWorkflowFileCommitter(h.ports, target);
+    const earlier = "6".repeat(40);
+    committer.recordBranchHead("main", earlier);
+
+    await committer.commitWorkflowFileSmart(path, "Zmlyc3Q=", "Add first");
+    expect(committer.knownBranchHead("main")).toBeUndefined();
+    await committer.commitWorkflowFileSmart(
+      ".github/workflows/deploy.yml",
+      "c2Vjb25k",
+      "Add second"
+    );
+
+    expect(h.calls.map((args) => args[1])).toEqual([
+      `/repos/octo/app/contents/${path}?ref=${earlier}`,
+      "/repos/octo/app/git/ref/heads/main",
+      `/repos/octo/app/contents/.github/workflows/deploy.yml?ref=${HEAD}`
+    ]);
+  });
+
+  it("reads the head of a setup branch an earlier run created", async () => {
+    const earlier = "5".repeat(40);
+    const h = harness([
+      { stdout: JSON.stringify({ object: { sha: SETUP_BASE_SHA } }) },
+      { stdout: earlier },
+      absent
+    ]);
+    h.mutations.push({
+      mutationId: "branch",
+      kind: "github_branch.create",
+      target: `octo/app\0saved\0${SETUP_BASE_SHA}`,
+      status: "confirmed",
+      evidence: null
+    });
+
+    const result = await createWorkflowFileCommitter(
+      h.ports,
+      target
+    ).commitWorkflowFileSmart(path, "content", "Add verify.yml");
+
+    expect(result).toMatchObject({ ok: true, viaPr: true });
+    expect(h.calls[1]).toEqual([
+      "api",
+      "/repos/octo/app/git/ref/heads/saved",
+      "--jq",
+      ".object.sha"
+    ]);
+    expect(fileBodies(h.transcript)[0].variables.input).toMatchObject({
+      expectedHeadOid: earlier
     });
   });
 
@@ -1000,7 +1113,8 @@ describe("isProtectedBranchFailure", () => {
     "HTTP 403: review is required",
     "kachawla does not have the correct permissions to execute `CreateCommitOnBranch`",
     "protected branch 'main' check failed: Changes must be made through a pull request.",
-    "Repository rule violations found Changes must be made through a pull request."
+    "Repository rule violations found Changes must be made through a pull request.",
+    "Repository rule violations found\n\nCannot update this protected ref.\n\n"
   ])("treats %s as a protected-branch refusal", (stderr) => {
     expect(isProtectedBranchFailure(stderr)).toBe(true);
   });

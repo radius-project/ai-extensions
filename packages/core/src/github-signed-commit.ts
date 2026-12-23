@@ -66,13 +66,26 @@ export type SignedCommitOutcome =
       errorType: string | null;
       detail: string;
     }
-  | { state: "unknown"; detail: string; timedOut: boolean };
+  | {
+      state: "unknown";
+      detail: string;
+      timedOut: boolean;
+      // GitHub said the branch moved while it handled this commit. That answer
+      // can come back for a commit that landed, so it is never a refusal.
+      branchMoved?: true;
+      // A re-read after that answer found the branch already holds the change.
+      changePresent?: true;
+    };
 
 const MAX_ATTEMPTS = 3;
 const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 
 // Mutation-level error types GitHub answered with in live checks, each meaning
 // nothing was written. Any other type is treated as an unknown outcome.
+// GitHub's answer when another commit moves the branch while it is handling
+// this one, observed live as type FORBIDDEN.
+const MOVED_DURING_COMMIT = /^is at [0-9a-f]{40} but expected [0-9a-f]{40}$/;
+
 const REFUSAL_TYPES = new Set([
   "STALE_DATA",
   "NOT_FOUND",
@@ -94,11 +107,20 @@ function contentsPath(target: SignedCommitTarget, headSha: string): string {
   return `/repos/${target.repo}/contents/${path}?ref=${headSha}`;
 }
 
-/** Reads the branch head and the file's blob at that exact commit. */
+/**
+ * Reads the branch head and the file's blob at that exact commit.
+ *
+ * `knownHead` is a commit the caller itself just left at the head of the
+ * branch, such as the one GitHub returned for its last commit there. It is used
+ * instead of reading the branch, because a read can briefly answer with an
+ * older head after a commit lands.
+ */
 export async function readSignedCommitSnapshot(
   ports: Pick<SignedCommitPorts, "read">,
-  target: SignedCommitTarget
+  target: SignedCommitTarget,
+  knownHead?: string
 ): Promise<SignedCommitRead> {
+  if (knownHead !== undefined) return readFileAt(ports, target, knownHead);
   const head = await ports.read([
     "api",
     `/repos/${target.repo}/git/ref/heads/${encodeURIComponent(target.branch)}`,
@@ -111,7 +133,14 @@ export async function readSignedCommitSnapshot(
       detail: `Radius could not read branch "${target.branch}" in ${target.repo}: ${commandDetail(head, "GitHub did not answer.")}`
     };
   }
-  const headSha = head.stdout.trim();
+  return readFileAt(ports, target, head.stdout.trim());
+}
+
+async function readFileAt(
+  ports: Pick<SignedCommitPorts, "read">,
+  target: SignedCommitTarget,
+  headSha: string
+): Promise<SignedCommitRead> {
   if (!OBJECT_ID.test(headSha)) {
     return {
       state: "unreadable",
@@ -133,9 +162,11 @@ export async function readSignedCommitSnapshot(
           detail: `GitHub did not report a file blob for "${target.path}" on "${target.branch}".`
         };
   }
-  // The commit was just read, so a 404 for a path at that commit is the path
-  // being absent, not the repository being hidden.
-  if (/\bHTTP\s*404\b/.test(`${file.stderr}\n${file.stdout}`)) {
+  // A 404 for a path at a commit Radius just saw is the path being absent. A
+  // 404 for the commit itself means GitHub could not find that commit yet, which
+  // says nothing about the file.
+  const answer = `${file.stderr}\n${file.stdout}`;
+  if (/\bHTTP\s*404\b/.test(answer) && !/No commit found/i.test(answer)) {
     return { state: "absent", headSha };
   }
   return {
@@ -245,6 +276,19 @@ export function interpretSignedCommitResponse(
           : null;
       })
     : [];
+  const [first] = refusal;
+  if (
+    refusal.length === 1 &&
+    first?.type === "FORBIDDEN" &&
+    MOVED_DURING_COMMIT.test(first.message.trim())
+  ) {
+    return {
+      state: "unknown",
+      detail: first.message.trim(),
+      timedOut: false,
+      branchMoved: true
+    };
+  }
   if (
     refusal.length > 0 &&
     refusal.every((entry) => entry !== null && REFUSAL_TYPES.has(entry.type))
@@ -272,6 +316,14 @@ const sameFile = (a: SignedCommitSnapshot, b: SignedCommitSnapshot) =>
   a.state === b.state &&
   (a.state === "absent" || (b.state === "present" && a.blobSha === b.blobSha));
 
+const holdsChange = (
+  snapshot: SignedCommitSnapshot,
+  change: SignedFileChange
+) =>
+  change.kind === "delete" ?
+    snapshot.state === "absent"
+  : snapshot.state === "present" && snapshot.blobSha === change.blobSha;
+
 /** Commits one file change on top of the snapshot's head, signed by GitHub. */
 export async function commitSignedFileChange(
   ports: SignedCommitPorts,
@@ -292,30 +344,37 @@ export async function commitSignedFileChange(
       await ports.write(requestBody(request, snapshot.headSha)),
       blobSha
     );
-    if (
-      outcome.state !== "rejected" ||
-      outcome.errorType !== "STALE_DATA" ||
-      !request.retryStale ||
-      attempt >= MAX_ATTEMPTS
-    ) {
+    const stale =
+      outcome.state === "rejected" && outcome.errorType === "STALE_DATA";
+    const moved = outcome.state === "unknown" && outcome.branchMoved === true;
+    if ((!stale && !moved) || !request.retryStale || attempt >= MAX_ATTEMPTS) {
       return outcome;
     }
     const current = await readSignedCommitSnapshot(ports, request);
+    // After a "moved" answer this commit may have landed, so nothing below
+    // reports it as refused: it stays unknown unless a resend settles it.
     if (current.state === "unreadable") {
-      return {
-        state: "rejected",
-        reason: "unreadable",
-        errorType: null,
-        detail: current.detail
-      };
+      return moved ? outcome : (
+          {
+            state: "rejected",
+            reason: "unreadable",
+            errorType: null,
+            detail: current.detail
+          }
+        );
+    }
+    if (moved && holdsChange(current, request.change)) {
+      return { ...outcome, changePresent: true };
     }
     if (!sameFile(current, request.snapshot)) {
-      return {
-        state: "rejected",
-        reason: "conflict",
-        errorType: null,
-        detail: `"${request.path}" on "${request.branch}" changed after Radius read it, so Radius did not overwrite it.`
-      };
+      return moved ? outcome : (
+          {
+            state: "rejected",
+            reason: "conflict",
+            errorType: null,
+            detail: `"${request.path}" on "${request.branch}" changed after Radius read it, so Radius did not overwrite it.`
+          }
+        );
     }
     if (request.beforeRetry && !(await request.beforeRetry())) return outcome;
     snapshot = current;

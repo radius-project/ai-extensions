@@ -13,6 +13,7 @@ import { ProviderMutationRecoveryError } from "../../src/setup-recovery-error.js
 export const SETUP_HEAD_SHA = "1".repeat(40);
 export const SETUP_OLD_BLOB_SHA = "2".repeat(40);
 export const SETUP_COMMIT_SHA = "3".repeat(40);
+export const SETUP_BASE_SHA = "4".repeat(40);
 
 export function setupEnvironmentHarness(
   overrides: Partial<SetupEnvironmentPorts> = {}
@@ -186,7 +187,7 @@ export function setupEnvironmentHarness(
       runGh,
       runGhWorkflow,
       getDefaultBranch: async () => "trunk",
-      getBranchHeadSha: async () => "base-sha",
+      getBranchHeadSha: async () => SETUP_BASE_SHA,
       createBranchRef: async (_repo, branch, sha) => {
         transcript.push(["branch", branch, sha]);
         return { ok: true, stderr: "" };

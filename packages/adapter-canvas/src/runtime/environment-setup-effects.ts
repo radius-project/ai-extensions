@@ -249,7 +249,11 @@ export async function deleteLegacyDeployWorkflow(
     branch: target.branch,
     path: ".github/workflows/" + LEGACY_DEPLOY_WORKFLOW_FILE
   };
-  const snapshot = await readSignedCommitSnapshot(ports, file);
+  const snapshot = await readSignedCommitSnapshot(
+    ports,
+    file,
+    target.knownHead
+  );
   if (snapshot.state !== "present") return false;
   if (beforeDelete && !(await beforeDelete())) return "cancelled";
   let stopped = false;
@@ -270,8 +274,16 @@ export async function deleteLegacyDeployWorkflow(
       return !stopped;
     }
   });
+  target.recordHead?.(
+    outcome.state === "committed" ? outcome.commitSha
+    : outcome.state === "unknown" ? null
+    : (target.knownHead ?? null)
+  );
   if (stopped) return "cancelled";
-  return outcome.state === "committed";
+  return (
+    outcome.state === "committed" ||
+    (outcome.state === "unknown" && outcome.changePresent === true)
+  );
 }
 
 export interface CleanupGitHubContext {

@@ -4969,6 +4969,18 @@ describe("GitHub App repository preflight", () => {
   });
 });
 
+function movedAnswer(at: string, expected: string) {
+  const message = `is at ${at} but expected ${expected}`;
+  return {
+    code: 1,
+    stdout: JSON.stringify({
+      data: { createCommitOnBranch: null },
+      errors: [{ type: "FORBIDDEN", path: ["createCommitOnBranch"], message }]
+    }),
+    stderr: `gh: ${message}`
+  };
+}
+
 describe("deleteLegacyDeployWorkflow", () => {
   const REPO = "octo/app";
   const LEGACY = ".github/workflows/radius-deploy.yml";
@@ -5085,6 +5097,62 @@ describe("deleteLegacyDeployWorkflow", () => {
     expect(checks).toBe(2);
     expect(github.writes).toHaveLength(1);
     expect(github.file("main", LEGACY)).toBe(legacy);
+  });
+
+  it("builds on Radius's known head and reports its own commit", async () => {
+    const { github, executor, calls } = repository();
+    const known = github.head("radius/setup") ?? "";
+    const recorded: Array<string | null> = [];
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "radius/setup",
+        setupBranch: true,
+        knownHead: known,
+        recordHead: (sha) => recorded.push(sha)
+      })
+    ).toBe(true);
+    expect(calls.map(({ args }) => args[1])).toEqual([
+      `/repos/${REPO}/contents/.github/workflows/radius-deploy.yml?ref=${known}`,
+      "graphql"
+    ]);
+    expect(recorded).toEqual([github.head("radius/setup")]);
+  });
+
+  it("counts a removal that landed despite a moved answer, and forgets the head", async () => {
+    const { github, executor } = repository();
+    const base = github.head("main") ?? "";
+    github.beforeWrite = () =>
+      movedAnswer(github.push("main", { [LEGACY]: null }), base);
+    const recorded: Array<string | null> = [];
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "main",
+        setupBranch: false,
+        recordHead: (sha) => recorded.push(sha)
+      })
+    ).toBe(true);
+    expect(github.writes).toHaveLength(1);
+    expect(recorded).toEqual([null]);
+  });
+
+  it("keeps the known head after a refusal", async () => {
+    const { github, executor } = repository();
+    const known = github.head("radius/setup") ?? "";
+    github.push("radius/setup", { "other.txt": other });
+    const recorded: Array<string | null> = [];
+
+    expect(
+      await deleteLegacyDeployWorkflow(REPO, executor, undefined, {
+        branch: "radius/setup",
+        setupBranch: true,
+        knownHead: known,
+        recordHead: (sha) => recorded.push(sha)
+      })
+    ).toBe(false);
+    expect(recorded).toEqual([known]);
+    expect(github.file("radius/setup", LEGACY)).toBe(legacy);
   });
 
   it("stops before sending the removal", async () => {

@@ -439,6 +439,68 @@ describe("deployment repository bindings", () => {
     expect(execute).toHaveBeenCalledTimes(1);
   });
 
+  it("treats a moved answer for a commit that landed as written", async () => {
+    const content = "body";
+    const landed = workflowBlobSha(Buffer.from(content).toString("base64"));
+    const moved = `is at ${"c".repeat(40)} but expected ${HEAD}`;
+    const { repository, execute } = fixture(
+      { stdout: HEAD },
+      NOT_FOUND,
+      {
+        error: { code: 1 },
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: ["createCommitOnBranch"],
+              message: moved
+            }
+          ]
+        })
+      },
+      { stdout: "c".repeat(40) },
+      { stdout: landed }
+    );
+    expect(
+      await repository.commitFile(
+        "owner/app",
+        "workflow.yml",
+        content,
+        "topic",
+        "m"
+      )
+    ).toBe(true);
+    expect(execute).toHaveBeenCalledTimes(5);
+  });
+
+  it("rejects a moved answer it cannot settle without resending", async () => {
+    const moved = `is at ${"c".repeat(40)} but expected ${HEAD}`;
+    const { repository, execute } = fixture(
+      { stdout: HEAD },
+      NOT_FOUND,
+      {
+        error: { code: 1 },
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: ["createCommitOnBranch"],
+              message: moved
+            }
+          ]
+        })
+      },
+      { stdout: "c".repeat(40) },
+      { stdout: OLD_BLOB }
+    );
+    await expect(
+      repository.commitFile("owner/app", "workflow.yml", "body", "topic", "m")
+    ).rejects.toThrow(moved);
+    expect(execute).toHaveBeenCalledTimes(5);
+  });
+
   it("rejects with GitHub's redacted refusal", async () => {
     const { repository } = fixture({ stdout: HEAD }, NOT_FOUND, {
       error: { code: 1 },

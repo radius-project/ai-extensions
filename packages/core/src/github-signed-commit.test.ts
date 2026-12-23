@@ -163,6 +163,64 @@ describe("readSignedCommitSnapshot", () => {
   );
 });
 
+describe("readSignedCommitSnapshot with a known head", () => {
+  it("reads the file at the known head without reading the branch", async () => {
+    const github = repository({ [PATH]: OLD });
+    const known = github.head("main") ?? "";
+    github.push("main", { [PATH]: NEW });
+
+    expect(
+      await readSignedCommitSnapshot(
+        github.ports,
+        { repo: REPO, branch: "main", path: PATH },
+        known
+      )
+    ).toEqual({ state: "present", headSha: known, blobSha: gitBlobSha(OLD) });
+    expect(github.reads).toEqual([
+      [
+        "api",
+        `/repos/${REPO}/contents/.github/workflows/run.yml?ref=${known}`,
+        "--jq",
+        ".sha"
+      ]
+    ]);
+  });
+
+  it.each([
+    [
+      "a malformed known head",
+      "abc",
+      undefined,
+      /did not report the head commit/
+    ],
+    [
+      "a commit GitHub cannot find yet",
+      "f".repeat(40),
+      {
+        code: 1,
+        stdout: `{"message":"No commit found for the ref ${"f".repeat(40)}","status":"404"}`,
+        stderr: `gh: No commit found for the ref ${"f".repeat(40)} (HTTP 404)`
+      },
+      /No commit found/
+    ]
+  ])(
+    "never reads %s as an absent file",
+    async (_case, known, answer, detail) => {
+      const github = repository();
+      if (answer) github.failRead(/contents/, answer);
+
+      const read = await readSignedCommitSnapshot(
+        github.ports,
+        { repo: REPO, branch: "main", path: PATH },
+        known
+      );
+
+      expect(read.state).toBe("unreadable");
+      expect(read.state === "unreadable" && read.detail).toMatch(detail);
+    }
+  );
+});
+
 describe("commitSignedFileChange", () => {
   it("commits an addition on the snapshot head with the message split into headline and body", async () => {
     const github = repository();
@@ -478,6 +536,141 @@ describe("commitSignedFileChange", () => {
     expect(github.writes).toHaveLength(1);
   });
 
+  // GitHub's answer, recorded live, when another commit lands while it is
+  // handling this one.
+  const movedAnswer = (at: string, expected: string) => ({
+    code: 1,
+    stdout: JSON.stringify({
+      data: { createCommitOnBranch: null },
+      errors: [
+        {
+          type: "FORBIDDEN",
+          path: ["createCommitOnBranch"],
+          locations: [{ line: 1, column: 41 }],
+          message: `is at ${at} but expected ${expected}`
+        }
+      ]
+    }),
+    stderr: `gh: is at ${at} but expected ${expected}`
+  });
+
+  it("resends after another commit lands while GitHub handles this one", async () => {
+    const github = repository({ [PATH]: OLD });
+    const base = await snapshot(github);
+    github.beforeWrite = (attempt) => {
+      if (attempt !== 1) return;
+      const moved = github.push("main", { "other.txt": OTHER });
+      return movedAnswer(moved, base.headSha);
+    };
+
+    const outcome = await commitSignedFileChange(github.ports, {
+      repo: REPO,
+      branch: "main",
+      path: PATH,
+      message: "Update run.yml",
+      change: add(NEW),
+      snapshot: base,
+      retryStale: true
+    });
+
+    expect(outcome).toMatchObject({ state: "committed" });
+    expect(github.writes).toHaveLength(2);
+    expect(github.file("main", PATH)).toBe(NEW);
+    expect(github.file("main", "other.txt")).toBe(OTHER);
+  });
+
+  it.each([
+    ["an addition", add(NEW), NEW],
+    ["a deletion", { kind: "delete" as const }, null]
+  ])(
+    "does not resend %s that landed despite a moved answer",
+    async (_case, change, content) => {
+      const github = repository({ [PATH]: OLD });
+      const base = await snapshot(github);
+      github.beforeWrite = () => {
+        const landed = github.push("main", { [PATH]: content });
+        return movedAnswer(landed, base.headSha);
+      };
+
+      const outcome = await commitSignedFileChange(github.ports, {
+        repo: REPO,
+        branch: "main",
+        path: PATH,
+        message: "Change run.yml",
+        change,
+        snapshot: base,
+        retryStale: true
+      });
+
+      expect(outcome).toMatchObject({
+        state: "unknown",
+        branchMoved: true,
+        changePresent: true
+      });
+      expect(github.writes).toHaveLength(1);
+    }
+  );
+
+  it.each([
+    ["retries are off", false, false, { "other.txt": OTHER }],
+    ["the re-read fails", true, true, { "other.txt": OTHER }],
+    ["someone else changed the file", true, false, { [PATH]: OTHER }]
+  ])(
+    "reports a moved answer as unknown, never refused, when %s",
+    async (_case, retryStale, failReread, race) => {
+      const github = repository({ [PATH]: OLD });
+      const base = await snapshot(github);
+      github.beforeWrite = (attempt) => {
+        if (attempt !== 1) return;
+        const moved = github.push("main", race);
+        if (failReread)
+          github.failRead(/contents/, {
+            code: 1,
+            stdout: "",
+            stderr: "gh: Server Error (HTTP 502)"
+          });
+        return movedAnswer(moved, base.headSha);
+      };
+
+      const outcome = await commitSignedFileChange(github.ports, {
+        repo: REPO,
+        branch: "main",
+        path: PATH,
+        message: "Update run.yml",
+        change: add(NEW),
+        snapshot: base,
+        retryStale
+      });
+
+      expect(outcome).toMatchObject({ state: "unknown", branchMoved: true });
+      expect(outcome).not.toHaveProperty("changePresent");
+      expect(github.writes).toHaveLength(1);
+    }
+  );
+
+  it("does not resend after a moved answer when the caller declines", async () => {
+    const github = repository({ [PATH]: OLD });
+    const base = await snapshot(github);
+    github.beforeWrite = () => {
+      const moved = github.push("main", { "other.txt": OTHER });
+      return movedAnswer(moved, base.headSha);
+    };
+
+    const outcome = await commitSignedFileChange(github.ports, {
+      repo: REPO,
+      branch: "main",
+      path: PATH,
+      message: "Update run.yml",
+      change: add(NEW),
+      snapshot: base,
+      retryStale: true,
+      beforeRetry: () => false
+    });
+
+    expect(outcome).toMatchObject({ state: "unknown", branchMoved: true });
+    expect(github.writes).toHaveLength(1);
+  });
+
   it("reports a refusal on a missing branch without writing", async () => {
     const github = repository({ [PATH]: OLD });
     const base = await snapshot(github);
@@ -562,6 +755,37 @@ describe("interpretSignedCommitResponse", () => {
         null
       )
     ).toMatchObject({ state: "rejected", detail: "NOT_FOUND" });
+  });
+
+  it.each([
+    [
+      "the moved answer",
+      "is at " + "a".repeat(40) + " but expected " + "b".repeat(40),
+      true
+    ],
+    [
+      "a moved answer with extra text",
+      "is at " +
+        "a".repeat(40) +
+        " but expected " +
+        "b".repeat(40) +
+        " (retry)",
+      false
+    ],
+    [
+      "another FORBIDDEN message",
+      "Resource not accessible by integration",
+      false
+    ]
+  ])("treats only %s as a moved branch", (_case, message, moved) => {
+    const outcome = interpretSignedCommitResponse(
+      refusal([{ type: "FORBIDDEN", path: ["createCommitOnBranch"], message }]),
+      null
+    );
+    expect(outcome.state).toBe(moved ? "unknown" : "rejected");
+    expect(outcome.state === "unknown" && outcome.branchMoved).toBe(
+      moved ? true : false
+    );
   });
 
   it.each([

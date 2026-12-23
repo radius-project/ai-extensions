@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import { configureSetupEnvironment } from "./setup-environment.js";
 import { ProviderMutationRecoveryError } from "./setup-recovery-error.js";
 import {
+  SETUP_COMMIT_SHA,
   SETUP_HEAD_SHA,
   setupEnvironmentHarness
 } from "../test/support/setup-environment.js";
+import type { LegacyWorkflowDeleteTarget } from "./setup-environment-contracts.js";
 
 describe("configureSetupEnvironment", () => {
   it.each(["plan", "dispatch", "automatic"] as const)(
@@ -384,6 +386,37 @@ describe("configureSetupEnvironment", () => {
       }
     }
   );
+
+  it("chains the legacy workflow removal into the commits around it", async () => {
+    const h = setupEnvironmentHarness();
+    const removal = "7".repeat(40);
+    let seen: LegacyWorkflowDeleteTarget | undefined;
+    h.ports.deleteLegacyDeployWorkflow = async (_repo, _stop, target) => {
+      seen = target;
+      target.recordHead?.(removal);
+      return true;
+    };
+
+    const result = await configureSetupEnvironment(h.input, h.ports);
+
+    expect(result.kind).toBe("configured");
+    expect(seen).toMatchObject({
+      branch: "trunk",
+      setupBranch: false,
+      knownHead: SETUP_COMMIT_SHA
+    });
+    const reads = h.transcript
+      .filter(
+        (entry): entry is ["gh", string[]] =>
+          Array.isArray(entry) && entry[0] === "gh"
+      )
+      .map(([, args]) => args[1]);
+    const after = reads.findIndex((path) => path.includes(`?ref=${removal}`));
+    expect(after).toBeGreaterThan(0);
+    expect(reads.slice(after).some((path) => path.includes("/git/ref/"))).toBe(
+      false
+    );
+  });
 
   it("honors a stop recorded by the PR-intent save before sending the PR", async () => {
     const h = setupEnvironmentHarness();
