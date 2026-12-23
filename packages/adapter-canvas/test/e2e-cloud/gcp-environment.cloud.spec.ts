@@ -9,6 +9,7 @@
 //   RADIUS_GCP_JOURNEY_WORKSPACE=/abs/path/to/a/clone \
 //   RADIUS_GCP_JOURNEY_PROJECT_ID=... RADIUS_GCP_JOURNEY_PROJECT_NUMBER=... \
 //   RADIUS_GCP_JOURNEY_REGION=us-central1 RADIUS_GCP_JOURNEY_FAKE=1 \
+//   RADIUS_GCP_JOURNEY_CLUSTER=gke \
 //   GH_TOKEN=... pnpm test:cloud
 //
 // The prototype doesn't let Canvas delete a GCP application yet, so the app
@@ -63,6 +64,11 @@ const input = {
   environment: process.env.RADIUS_GCP_JOURNEY_ENVIRONMENT?.trim() || "gcp-dev",
   namespace: process.env.RADIUS_GCP_JOURNEY_NAMESPACE?.trim() || "gcp-canvas",
   branch: process.env.RADIUS_GCP_JOURNEY_BRANCH?.trim() || "main",
+  // "kind", or "gke" for a GKE cluster the form discovers. In fake mode that
+  // is the simulated cluster the runner kit's kind cluster stands in for.
+  cluster: process.env.RADIUS_GCP_JOURNEY_CLUSTER?.trim() || "kind",
+  gkeCluster:
+    process.env.RADIUS_GCP_JOURNEY_GKE_CLUSTER?.trim() || "radius-demo",
   screenshots: process.env.RADIUS_GCP_JOURNEY_SCREENSHOTS?.trim() ?? ""
 };
 
@@ -113,7 +119,7 @@ async function capture(
 }
 
 test.describe.serial("GCP environment journey", () => {
-  test("creates a GCP credential profile and an environment on the runner's kind cluster", async ({
+  test("creates a GCP credential profile and an environment on the chosen cluster", async ({
     cloudCanvas
   }, testInfo) => {
     testInfo.setTimeout(STAGE_TIMEOUT_MS);
@@ -157,7 +163,19 @@ test.describe.serial("GCP environment journey", () => {
       await page.locator("#env-step1-next").click();
       await expect(page.locator("#panel-gcp")).toBeVisible();
       await page.getByLabel("Environment name").fill(input.environment);
-      await page.locator("#gcp-cluster-select").selectOption("kind");
+      if (input.cluster === "gke") {
+        const value = `gke:${input.region}/${input.gkeCluster}`;
+        await expect(
+          page.locator(`#gcp-cluster-select option[value="${value}"]`)
+        ).toHaveCount(1, { timeout: 60_000 });
+        await page.locator("#gcp-cluster-select").selectOption(value);
+        if (input.fake)
+          await expect(page.locator("#gcp-cluster-status")).toContainText(
+            "simulated"
+          );
+      } else {
+        await page.locator("#gcp-cluster-select").selectOption("kind");
+      }
       await page.locator("#gcp-namespace-input").fill(input.namespace);
       await capture(canvas, testInfo, "02-gcp-create-environment");
 
@@ -176,7 +194,7 @@ test.describe.serial("GCP environment journey", () => {
     }
   });
 
-  test("deploys the app through Canvas to the kind cluster", async ({
+  test("deploys the app through Canvas to the chosen cluster", async ({
     cloudCanvas
   }, testInfo) => {
     testInfo.setTimeout(STAGE_TIMEOUT_MS);
