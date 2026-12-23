@@ -93,7 +93,8 @@ function selectionOf(
   branch: string,
   content: string | null
 ): AppBicepSelection {
-  return { content, fromWorkspace: false, branch, bicepPath: "" };
+  // A missing model is confirmed by reading the worktree.
+  return { content, fromWorkspace: content === null, branch, bicepPath: "" };
 }
 
 // Most scenarios script the pipeline; those testing cache inputs use the real
@@ -633,7 +634,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     const harness = checkOut(
       start({
         selections: {
-          main: { ...selectionOf("main", null), fromWorkspace: true }
+          main: selectionOf("main", null)
         }
       })
     );
@@ -714,7 +715,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
       modelingFailed: true,
-      error: expect.stringContaining("click Refresh")
+      error: expect.stringContaining("Click Refresh to retry.")
     });
     expect(harness.state.appModelFailures).not.toEqual({});
   });
@@ -911,7 +912,7 @@ describe("graphs-planning writes real-loopback HIT", () => {
     harness.script.commits = { main: "source-1" };
     expect(await (await load()).json()).toMatchObject({
       modelingFailed: true,
-      error: expect.stringContaining("change saved source files")
+      error: expect.stringContaining("A change to saved source files")
     });
     expect(
       harness.state.appModelFailures?.["octo/app::main"]?.sourceRevision

@@ -4977,7 +4977,7 @@ test.describe("Radius Canvas in Chromium", () => {
     try {
       await gotoCanvas(page, canvas, "graph");
       await expect(status).toContainText("Application model generation failed");
-      await expect(status).toContainText("change saved source files");
+      await expect(status).toContainText("A change to saved source files");
       await page.screenshot({ path: testInfo.outputPath("after.png") });
       await testInfo.attach("modeling-failure-warning", {
         path: testInfo.outputPath("after.png"),
