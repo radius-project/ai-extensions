@@ -1,7 +1,10 @@
 import { createTestCanvasServerRuntime } from "../test/support/server/production-runtime.js";
 import { createProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 import { ChildProcess } from "node:child_process";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createProductionCanvasServerRuntime,
@@ -44,6 +47,7 @@ const deletionPorts: EnvironmentDeletionCoordinatorPorts = {
   runAz: unexpectedDeletion,
   readAzureIdentity: unexpectedDeletion,
   deleteGitHubEnvironment: unexpectedDeletion,
+  readGitHubEnvironmentExists: unexpectedDeletion,
   deleteStatePackage: unexpectedDeletion,
   recordRadiusEnvironmentDeleted: unexpectedDeletion,
   readRadiusEnvironmentDeleted: unexpectedDeletion,
@@ -68,10 +72,11 @@ function runtime(
         typeof createProductionCanvasServerRuntime
       >[0]["serverDependencies"]
     >
-  > = {}
+  > = {},
+  mutations = createTestMutationClaims()
 ) {
   return createTestCanvasServerRuntime({
-    ...createTestMutationClaims(),
+    ...mutations,
     deploymentRuntime: createTestDeploymentRuntime(),
     executionOwner: createEnvironmentExecutionOwner(),
     accountContext: accountContext(),
@@ -132,6 +137,47 @@ describe("production canvas server runtime", () => {
     expect(() => createProductionCanvasServerRuntime(complete)).toThrow(
       `Missing canvas server dependency: ${missing}`
     );
+  });
+
+  it("reports a refused workspace model to the heartbeat without reading the linked file", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "radius-heartbeat-link-"));
+    const workspacePath = join(parent, "workspace");
+    const outside = join(parent, "outside.bicep");
+    const server = runtime({
+      createState: () => ({
+        workspacePath,
+        workspaceRepo: "octo/app",
+        workspaceBranch: "main",
+        graphFromWorkspace: true,
+        graphTargetRepo: "octo/app",
+        graphBranch: "main",
+        graphModelRevision: "rendered"
+      })
+    });
+    try {
+      await mkdir(join(workspacePath, ".radius"), { recursive: true });
+      await writeFile(outside, "outside model");
+      await symlink(
+        outside,
+        join(workspacePath, ".radius", "app.bicep"),
+        "file"
+      );
+      const { baseUrl } = await server.getOrCreateServer("panel-a", "graph");
+      const ping = async () =>
+        json(
+          await fetch(`${baseUrl}/api/ping`, {
+            headers: { "X-Radius-Workspace-Model": "1" }
+          })
+        );
+
+      const refused = await ping();
+      expect(refused).toMatchObject({ workspaceModelChanged: true });
+      await writeFile(outside, "edited outside model");
+      expect(await ping()).toEqual(refused);
+    } finally {
+      await server.stopServer("panel-a", true);
+      await rm(parent, { recursive: true, force: true });
+    }
   });
 
   it("reuses a loopback instance, updates its page, isolates instances, and cleans up idempotently", async () => {
@@ -355,6 +401,7 @@ describe("production canvas server runtime", () => {
     const entry = await server.getOrCreateServer("pages", "environment");
 
     try {
+      entry.state.contextRepo = "fixture/app";
       entry.state.deployStatus = "in_progress";
       const implicit = await fetch(entry.baseUrl);
       expect(implicit.status).toBe(200);
@@ -872,6 +919,37 @@ describe("production canvas server runtime", () => {
       done.resolve();
       await work;
       await server.stopServer("deploy-conflict", true);
+    }
+  });
+
+  it("refuses Delete Env while a deploy holds the environment's mutation claim", async () => {
+    const mutations = createTestMutationClaims();
+    const server = runtime({}, mutations);
+    const entry = await server.getOrCreateServer("env-delete", "environment");
+    const deploy = await mutations.reserveDeploymentMutation({
+      repo: "fixture/app",
+      environment: "dev"
+    });
+    try {
+      const response = await fetch(`${entry.baseUrl}/api/delete-environment`, {
+        method: "POST",
+        headers: mutationHeaders(
+          entry.baseUrl,
+          entry.state.browserMutationNonce
+        ),
+        body: JSON.stringify({ repo: "fixture/app", environment: "dev" })
+      });
+      expect(response.status).toBe(409);
+      expect(await json(response)).toEqual({
+        error:
+          "A deploy or delete run is still in progress in this environment. The environment was not deleted. Try again after the run finishes.",
+        code: "deployment-mutation-in-progress",
+        environment: "dev"
+      });
+      expect(operations.all()).toEqual([]);
+    } finally {
+      deploy?.();
+      await server.stopServer("env-delete", true);
     }
   });
 });

@@ -11,13 +11,14 @@ Read the application's repository and write `.radius/app.bicep`, which shows the
 
 Stage 1 writes the application, the workloads, their image sources and ports, the backing services, routes, persistent volumes, the connections between resources, resource names, and a `codeReference` on each resource except the application.
 
-Leave everything else to Stage 3, even when the source shows it: `Radius.Security/secrets`, environment variables, `command` and `args`, probes, volume mounts, build platforms and build args, and the registry secret. Those settings take most of the time in a full model, and the user may never deploy. The one exception is the username and password that a database type requires, because the check fails without them.
+Leave everything else to Stage 3, even when the source shows it: `Radius.Security/secrets`, environment variables, `command` and `args`, probes, volume mounts, build platforms and build args, and the registry secret. Those settings take most of the time in a full model, and the user may never deploy. The exceptions are the database credentials that the check requires: a type's `username` and `password`, and a MongoDB database's secret.
 
 Gotchas:
 
 - **Do not build images or run containers to check the model.** Read the Dockerfiles and the git checkout instead. The check covers the rest, and the deploy workflow builds the images.
 - **Do not stop because deployment looks hard.** Settings, credentials, file permissions, and missing Recipes belong to Stages 2 and 3. Model the graph, and name the concern in your reply. Stop only when the repository has no app to model.
 - **Set the credentials that a type requires.** When a database type requires `username` and `password`, the check fails on Bicep's BCP035 warning without them. Set `username` to `myadmin` unless the app's code fixes another name; a name in a connection string or a deployment file is a setting, not a fixed name. Set `password` to a `@secure()` parameter with no default, named `<symbolic name>Password`. Stage 3 wires them into the app.
+- **Give each MongoDB database its credentials secret:** a `Radius.Security/secrets` resource named `<database resource name>-mongodb-credentials`, with the database's `codeReference` and a `password` key set as above. Its Recipes read the password from it. Add it to the database's `dependsOn`, so that Radius creates it first.
 - **Keep the source's values.** If the source uses a database name that a cloud reserves, such as `postgres`, keep it. Stage 2 fixes cloud limits.
 - **An existing model is the start point.** If `.radius/app.bicep` exists, step 3 copies it into the run. Edit that copy: keep its names, its usernames, and any later-stage content, and change only what the source shows is wrong or missing.
 - **Ask only when the source cannot decide something that changes the graph,** such as which of two unrelated apps to model. When nobody can answer, choose the most likely answer and state it in your reply. When the request includes a `brief`, follow the brief instead.
@@ -50,7 +51,6 @@ Make one `Radius.Compute/containers` resource for each process that the app runs
 
 - Build from the repository when its Dockerfile builds the process from source: a `Radius.Compute/containerImages` resource with `build.source` set to `git::https://github.com/<owner>/<repo>.git?ref=<full commit SHA of HEAD>`. HEAD does not need to be on GitHub yet, because the user pushes the branch, which contains HEAD, before a deploy. Do not fetch or query GitHub to check it. When the build context is a folder, add `//<folder>` before `?ref=`. Set `build.dockerfile`, relative to the build context, when the file is not `Dockerfile`. The container's image is `<image>.properties.imageReference`.
 - The Recipe builds from a clean checkout of that commit. A Dockerfile that copies a file that is not in git, and that no earlier stage of the same Dockerfile makes, cannot build. `.git` is the exception: Stage 3 keeps it in the build context. Then, or when there is no Dockerfile, use the published image that the README or the deployment files name. A published image is one that a registry serves, with a tag or digest, such as `ghcr.io/org/app:1.4.2`. A compose `image:` value on a service that also has a `build:` section only tags the local build. When no published image exists, keep the build and name the build problem in your reply, for Stage 3.
-- A backing service that the app's client cannot reach through any Radius type runs as a container from the image that the deployment files name, with a `Radius.Compute/persistentVolumes` resource if it keeps data.
 
 ### Ports
 
@@ -60,13 +60,15 @@ Use the port that the process listens on, from its code, its configuration defau
 
 Model each service that the app's main feature uses, with its Radius type: PostgreSQL, MySQL, SQL Server, MongoDB, Redis, RabbitMQ, Kafka, object storage, an AI model, or a search service. This includes a service that the process can start without but exists to work with, such as the service that the app is a UI, client, or proxy for. Leave out a service that only an optional feature uses, or that the app replaces with a built-in default, such as an embedded SQLite database or local file storage. Name each one in your reply with the setting that turns it on. Set `database` or similar values only when the source names them.
 
+A client can use TLS when its driver turns TLS on through a setting outside the code, such as a URL option (`sslmode`, `rediss://`, `tls=true`), an environment variable (`PGSSLMODE`), or a flag. A MySQL or PostgreSQL client that can't use TLS keeps its type with `tls: 'optional'`, unless the user asks to run the database in the cluster; say in your reply that its connection is not encrypted. When the code fixes the host or password, or a Redis, MongoDB, or SQL Server client can't use TLS, which their managed services require, no managed service works without a source change. Do not change the source. Ask the user whether to run the service in the cluster, which needs no source change but leaves its updates and backups to them, or to change the source so that the cloud runs it. Without an answer, run it in the cluster: a container from the image that the deployment files name, with a `Radius.Compute/persistentVolumes` resource if it keeps data, and names that produce the host that the code fixes, as [Names](#names) says. When no names can, such as a host with no `-`, the app works only after a source change: name it in your reply, and make it only if the user asks.
+
 A custom resource type is rare. Define one only for a service that a deployment must create for the app, when no Radius type fits it and the deployment files do not run it from a published image, such as a managed message broker that the app's SDK calls. See [references/custom-types.md](references/custom-types.md). The platform that the app runs on or manages, such as the Kubernetes API, is not a resource of the app.
 
 When a workload keeps data on its own disk, such as a SQLite file, uploaded files, or repositories, add a `Radius.Compute/persistentVolumes` resource for it, and connect the workload to it.
 
 ### Connections
 
-A uses B when A's code or configuration connects to B. Write each connection as `dependsOn: [b]` on A. The image reference and a route's destination already connect their resources. Do not add a connection for start order alone, and avoid cycles.
+A uses B when A's code or configuration connects to B. Write each connection as `dependsOn: [b]` on A. The image reference and a route's destination already connect their resources. Do not add a connection for start order alone, and avoid cycles. When several instances of object storage, an AI model, search, or a custom type for an IAM-only service come from one resource loop, loop over a literal array, a `range` of fixed numbers, or a variable built only from those, not over a parameter or a variable set from one. On AWS, each workload that uses them needs a connection to each instance, which Stage 3 can write only when the model fixes how many there are.
 
 ### Routes
 

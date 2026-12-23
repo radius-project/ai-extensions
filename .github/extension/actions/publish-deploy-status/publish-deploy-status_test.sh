@@ -207,8 +207,9 @@ redirect_result_file() {
 
 write_rad_stub() {
     mkdir -p "${STUB_BIN}"
+    # Use the bash on PATH: macOS /bin/bash is 3.2 and prints invalid JSON here.
     cat >"${STUB_BIN}/rad" <<'EOF'
-#!/bin/bash
+#!/usr/bin/env bash
 set -uo pipefail
 
 case "${1:-} ${2:-}" in

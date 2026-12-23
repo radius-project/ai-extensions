@@ -68,6 +68,7 @@ export function credentialFormMarkup(): string {
 
     <div class="rad-section">
       <div id="cred-verify-hint" style="font-size:13px; color:var(--rad-text-tertiary); padding:12px 14px; background:var(--rad-bg-subtle); border-radius:8px; margin-bottom:16px;">Verify your credentials above to continue profile setup.</div>
+      <div id="cred-save-error" class="status error" role="alert" hidden style="margin:0 0 16px;"></div>
       <div style="display:flex; align-items:center; gap:16px;">
         <button id="save-cred-btn" class="rad-btn rad-btn--primary" style="margin:0; padding:11px 22px; font-size:14px;" disabled>Save Credential Profile</button>
         <button id="cancel-cred-btn" type="button" class="rad-link" style="background:none; border:none; padding:0; font-size:12px; font-weight:500; cursor:pointer;">← Back to credentials</button>

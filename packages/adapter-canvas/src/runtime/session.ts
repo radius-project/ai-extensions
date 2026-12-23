@@ -68,11 +68,17 @@ export interface SessionPort {
 export interface SessionHolder {
   get(): SessionPort;
   tryGet(): SessionPort | undefined;
+  // Resolves once a session is attached. The host can call a canvas handler
+  // while joinSession() is still in flight (restoring a panel that was open
+  // before the extension restarted), so such a handler waits on this instead
+  // of reading the session.
+  whenAttached(): Promise<SessionPort>;
   set(session: SessionPort): void;
 }
 
 export function createSessionHolder(): SessionHolder {
   let current: SessionPort | undefined;
+  const waiters: Array<(session: SessionPort) => void> = [];
   return {
     get(): SessionPort {
       if (!current) {
@@ -85,8 +91,15 @@ export function createSessionHolder(): SessionHolder {
     tryGet(): SessionPort | undefined {
       return current;
     },
+    whenAttached(): Promise<SessionPort> {
+      if (current) return Promise.resolve(current);
+      return new Promise((resolve) => {
+        waiters.push(resolve);
+      });
+    },
     set(session: SessionPort): void {
       current = session;
+      for (const resolve of waiters.splice(0)) resolve(session);
     }
   };
 }

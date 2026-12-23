@@ -29,6 +29,7 @@ import {
   initializeEnvironmentPage
 } from "./page.js";
 import {
+  createDeferred,
   createFakeBrowser,
   createFakeElement,
   createFakeInput,
@@ -124,6 +125,8 @@ const REQUIRED_ELEMENTS = [
   "cred-success-banner",
   "cred-success-banner-text",
   "cred-success-banner-close",
+  "cred-delete-error",
+  "cred-save-error",
   "cred-verify-status",
   "cred-verify-hint",
   "cred-ghcr-status",
@@ -2134,6 +2137,47 @@ describe("initializeEnvironmentPage", () => {
     page.elements["env-confirm-ok"].dispatch("click");
     await flushPromises();
     expect(page.elements["env-confirm-modal"].style.display).toBe("none");
+
+    teardown();
+  });
+
+  it("keeps a refused delete's error when an older delete is accepted later", async () => {
+    const page = fixture();
+    const [older, newer] = ["dev", "prod"].map((name) => {
+      const button = createFakeInput(`delete-${name}`);
+      button.setAttribute("data-env", name);
+      return button;
+    });
+    page.browser.document.addSelectorAll(".js-delete-env", [older, newer]);
+    page.browser.net.handle(
+      `${ENVIRONMENT_LIST_PATH}?repo=${encodeURIComponent(page.repo)}`,
+      () => jsonResponse({ environments: [] })
+    );
+    page.browser.net.handle(
+      `${OPERATIONS_PATH}?repo=${encodeURIComponent(page.repo)}`,
+      () => jsonResponse({ operation: null })
+    );
+    const teardown = initializeEnvironmentPage(page.browser.context);
+    await flushPromises();
+
+    const accepted = createDeferred<HttpResponse>();
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () => accepted.promise);
+    older.dispatch("click");
+    page.elements["env-confirm-ok"].dispatch("click");
+    page.browser.net.handle(ENVIRONMENT_DELETE_PATH, () =>
+      jsonResponse({ error: "prod is locked." }, false, 409)
+    );
+    newer.dispatch("click");
+    page.elements["env-confirm-ok"].dispatch("click");
+    await flushPromises();
+    accepted.resolve(jsonResponse({ success: true }, true, 202));
+    await flushPromises();
+
+    expect(page.elements["env-progress-panel"].style.display).not.toBe("none");
+    expect(page.elements["env-error-banner"].style.display).toBe("flex");
+    expect(page.elements["env-error-banner-text"].textContent).toBe(
+      "prod is locked."
+    );
 
     teardown();
   });

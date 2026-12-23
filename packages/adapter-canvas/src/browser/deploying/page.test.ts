@@ -45,6 +45,12 @@ import {
   AWS_REPAIR_HELP_ID,
   AWS_REPAIR_PATH,
   AWS_REPAIR_STATUS_ID,
+  COPILOT_DEPLOY_PATH,
+  COPILOT_DEPLOY_POLL_MS,
+  COPILOT_NOT_STARTED_NOTE,
+  COPILOT_START_SOFT_LIMIT_MS,
+  COPILOT_PUBLISH_BUTTON_ID,
+  COPILOT_PUBLISH_STATUS_ID,
   DEPLOY_STATUS_PATH,
   DEPLOY_WORKFLOW_POLL_LIMIT,
   DEPLOY_WORKFLOW_POLL_MS,
@@ -162,13 +168,6 @@ function fixture(options: FixtureOptions = {}) {
   const progressFailActions = createFakeElement("deploy-progress-fail-actions");
   const failRepairNote = createFakeElement("deploy-fail-repair-note");
   const backBtn = createFakeInput("deploy-fail-back");
-  // showDeployFailed renders the copy-push button as raw innerHTML markup on
-  // progressSubtitle. The fake DOM does not parse innerHTML into real nodes,
-  // so this button is pre-registered under its well-known id the same way a
-  // real browser would make it discoverable via getElementById once the
-  // markup renders; production wiring (context.dom.byId) finds it exactly as
-  // it would find the real parsed element.
-  const pushActionHost = createFakeElement("deploy-push-action");
   const fixCredentialsBtn = createFakeInput("deploy-fix-credentials");
   const reverifyCredentialsBtn = createFakeInput("deploy-reverify-credentials");
   if (withProgressModal) {
@@ -181,7 +180,6 @@ function fixture(options: FixtureOptions = {}) {
       progressFailActions,
       failRepairNote,
       backBtn,
-      pushActionHost,
       fixCredentialsBtn,
       reverifyCredentialsBtn
     );
@@ -256,7 +254,6 @@ function fixture(options: FixtureOptions = {}) {
     progressFailActions,
     failRepairNote,
     backBtn,
-    pushActionHost,
     fixCredentialsBtn,
     reverifyCredentialsBtn,
     deleteModal,
@@ -1042,6 +1039,85 @@ describe("deployments table", () => {
       expect(page.tableBody.innerHTML).toContain("View Run");
       expect(page.tableBody.innerHTML).not.toContain("Monitor Graph");
       expect(page.tableBody.innerHTML).toContain('js-del-dep" disabled');
+    }
+  );
+
+  it.each([
+    ["pending", "todo", "todo"],
+    ["deleting", "todo", "todo"],
+    ["pending", undefined, "Waiting for workflow"],
+    ["pending", HOSTILE, "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"]
+  ])(
+    "shows a %s run that hasn't reported its application as in progress (%s)",
+    async (status, application, shown) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              app: "",
+              environment: "dev",
+              status,
+              runUrl: "https://github.com/octo/app/actions/runs/8",
+              identity: {
+                state: "pending",
+                reason: "The workflow run is in progress.",
+                ...(application === undefined ? {} : { application })
+              }
+            }
+          ]
+        }
+      });
+      init(page);
+      await flushPromises();
+      const html = page.tableBody.innerHTML;
+      expect(html).toContain(`<td class="rad-table__env">${shown}</td>`);
+      expect(html).toContain("<span>The workflow run is in progress.</span>");
+      expect(html).not.toContain("Application identity unavailable");
+      expect(html).not.toContain("missing or expired");
+      expect(html).not.toContain("Monitor Graph");
+      expect(html).toContain('js-del-dep" disabled');
+      expect(html).not.toContain("js-cleanup-dep");
+    }
+  );
+
+  it.each([
+    [
+      "deploy",
+      "https://github.com/octo/app/actions/runs/50",
+      'The last deploy failed before it changed anything. <a href="https://github.com/octo/app/actions/runs/50" target="_blank" rel="noopener noreferrer" title="View the failed workflow run on GitHub">View failed run</a>'
+    ],
+    [
+      "delete",
+      `https://github.com/octo/app/actions/runs/51?${HOSTILE}`,
+      `The last delete failed before it changed anything. <a href="https://github.com/octo/app/actions/runs/51?&lt;img`
+    ],
+    [
+      "deploy",
+      "javascript:alert(1)",
+      "The last deploy failed before it changed anything.</span>"
+    ]
+  ])(
+    "keeps the running app deletable and notes a %s that failed before changes",
+    async (workflow, runUrl, note) => {
+      const page = fixture({
+        deploymentsPayload: {
+          deployments: [
+            {
+              ...knownDeployment("app", "dev", "success"),
+              preflightFailure: { workflow, runUrl }
+            }
+          ]
+        }
+      });
+      init(page);
+      await flushPromises();
+      const rows = page.tableBody.innerHTML;
+      expect(rows).toContain(`<td>Success<span class="rad-deploy-note">`);
+      expect(rows).toContain(note);
+      expect(rows).not.toContain("javascript:");
+      expect(rows).toMatch(
+        /class="rad-btn rad-btn--danger-outline js-del-dep" data-env="dev" data-app="app"/
+      );
     }
   );
 
@@ -2830,120 +2906,929 @@ describe("deploy flow", () => {
     );
   });
 
-  it("shows the branch-not-pushed panel and offers to push the branch", async () => {
-    const page = fixture();
-    init(page);
-    await flushPromises();
-    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
-    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
-      jsonResponse({
-        status: "failed",
-        errorKind: "branch-not-pushed",
-        errorBranch: "feature",
-        handoff: { pending: false, state: "idle" }
-      })
-    );
-    page.deployBtn.dispatch("click");
-    await flushPromises();
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
-    await flushPromises();
+  describe("only the newest deploy owns the dialog", () => {
+    const TWO_ENVIRONMENTS = {
+      environments: [
+        { name: "dev", provider: "azure", status: "success" },
+        { name: "prod", provider: "azure", status: "success" }
+      ]
+    };
+    const HANDED =
+      "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is making it ready to deploy and publishing it in the chat.";
+    const PROD_STATUS = `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=prod&branch=feature`;
 
-    expect(page.progressTitle.innerHTML).toContain("Branch not pushed yet");
-    // The markup rendered into progressSubtitle.innerHTML is a plain string in
-    // the fake DOM (not parsed into real nodes), so the callout mounts into the
-    // pre-registered document-level host that production discovers by id.
-    expect(fakeText(page.pushActionHost)).toContain(
-      "git push -u origin feature"
-    );
-    expect(fakeText(page.pushActionHost)).toContain("Run with Copilot");
-  });
-
-  it("removes a previously mounted push action when a later status cannot authorize it", async () => {
-    const page = fixture();
-    init(page);
-    await flushPromises();
-    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
-    let branch = "feature";
-    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
-      jsonResponse({
-        status: "failed",
-        errorKind: "branch-not-pushed",
-        errorBranch: branch,
-        handoff: { pending: true, state: "pending" }
-      })
-    );
-    page.deployBtn.dispatch("click");
-    await flushPromises();
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
-    await flushPromises();
-    expect(fakeText(page.pushActionHost)).toContain("Run with Copilot");
-
-    branch = "";
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
-    await flushPromises();
-
-    expect(fakeText(page.pushActionHost)).toBe("");
-  });
-
-  it("offers commit-then-push when the server reports uncommitted generated files", async () => {
-    const page = fixture({ branch: "feature" });
-    init(page);
-    await flushPromises();
-    page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
-    page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
-      jsonResponse({
-        status: "failed",
-        errorKind: "branch-not-pushed",
-        errorBranch: "feature",
-        errorPaths: ".radius,app.bicep",
-        handoff: { pending: false, state: "idle" }
-      })
-    );
-    page.deployBtn.dispatch("click");
-    await flushPromises();
-    page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
-    await flushPromises();
-
-    // A bare push would publish the branch without the model the deploy reads,
-    // so the offer has to carry the staging and commit steps too.
-    const offered = fakeText(page.pushActionHost);
-    expect(offered).toContain("git add -- .radius app.bicep");
-    expect(offered).toContain(
-      'git commit -m "Add Radius application model" -- .radius app.bicep'
-    );
-    expect(offered).toContain("git push -u origin feature");
-  });
-
-  it.each(["", "feature/worktree"])(
-    "does not mount commit-then-push with absent or mismatched workspace branch %s",
-    async (branch) => {
-      const page = fixture({ branch });
+    async function twoDeploys() {
+      const page = fixture({ envPayload: TWO_ENVIRONMENTS });
       init(page);
+      await flushPromises();
+      page.browser.net.handle(PROD_STATUS, () =>
+        jsonResponse({ generation: 0 })
+      );
+      return page;
+    }
+
+    it("keeps a newer Copilot wait on screen when a closed deploy's run starts", async () => {
+      const page = await twoDeploys();
+      const answers = [
+        () => jsonResponse({ ok: true }),
+        () =>
+          jsonResponse(
+            { error: HANDED, severity: "info", copilot: { since: 0 } },
+            false,
+            409
+          )
+      ];
+      page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+      let devStatus: Record<string, unknown> = {
+        status: "in_progress",
+        attempt: { targetRepo: "octo/app", environment: "dev" },
+        handoff: { pending: false, state: "idle" }
+      };
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse(devStatus)
+      );
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      page.envSelect.value = "prod";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+
+      devStatus = { ...devStatus, deployRunUrl: "https://x/runs/1" };
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+      expect(inlineMessage(page.inlineStatus)).not.toContain("has started");
+    });
+
+    it("keeps a newer deploy's dialog and row when a closed deploy's answer lands late", async () => {
+      const page = await twoDeploys();
+      const first = createDeferred<HttpResponse>();
+      const answers = [
+        () => first.promise,
+        () => new Promise<HttpResponse>(() => {})
+      ];
+      page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain("Pending");
+
+      first.resolve(jsonResponse({ error: "environment is busy" }, false, 409));
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.deployBtn.disabled).toBe(true);
+      expect(inlineMessage(page.inlineStatus)).toBe("");
+      expect(page.tableBody.innerHTML).toContain("Pending");
+    });
+
+    it("does not open an older deploy's failure over a newer Copilot wait", async () => {
+      const page = await twoDeploys();
+      const answers = [
+        () => jsonResponse({ ok: true }),
+        () =>
+          jsonResponse(
+            { error: HANDED, severity: "info", copilot: { since: 0 } },
+            false,
+            409
+          )
+      ];
+      page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          error: "dev failed",
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      page.envSelect.value = "prod";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+      expect(page.progressSubtitle.innerHTML).not.toContain("dev failed");
+    });
+
+    it.each([
+      [
+        "stops being confirmed",
+        () => new Promise<HttpResponse>(() => {}),
+        {},
+        DEPLOY_WORKFLOW_POLL_LIMIT + 1
+      ],
+      [
+        "is replaced by another attempt",
+        () => jsonResponse({ ok: true }),
+        { attempt: { targetRepo: "other/repo", environment: "x" } },
+        1
+      ],
+      [
+        "fails while its repair hand-off is pending",
+        () => jsonResponse({ ok: true }),
+        {
+          status: "failed",
+          error: "dev failed",
+          handoff: { pending: true, state: "pending" }
+        },
+        1
+      ],
+      [
+        "cannot reach the server",
+        () => Promise.reject(new Error("offline")),
+        {},
+        0
+      ]
+    ] as const)(
+      "leaves a newer Copilot wait alone when the closed deploy %s",
+      async (_label, firstAnswer, status, ticks) => {
+        const page = await twoDeploys();
+        const first = createDeferred<void>();
+        const answers = [
+          () => first.promise.then(firstAnswer),
+          () =>
+            jsonResponse(
+              { error: HANDED, severity: "info", copilot: { since: 0 } },
+              false,
+              409
+            )
+        ];
+        page.browser.net.handle(DEPLOY_PATH, () => answers.shift()!());
+        page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+          jsonResponse({
+            status: "in_progress",
+            attempt: { targetRepo: "octo/app", environment: "dev" },
+            handoff: { pending: false, state: "idle" },
+            ...status
+          })
+        );
+
+        page.envSelect.value = "dev";
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        page.backBtn.dispatch("click");
+        page.envSelect.value = "prod";
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        first.resolve();
+        await flushPromises();
+        for (let count = 0; count < ticks; count++) {
+          page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+          await flushPromises();
+        }
+
+        expect(page.progressModal.style.display).toBe("flex");
+        expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+        expect(page.progressSubtitle.innerHTML).not.toContain("dev failed");
+        expect(inlineMessage(page.inlineStatus)).toBe("");
+        // The newer wait still blocks Deploy until its own soft limit.
+        expect(page.deployBtn.disabled).toBe(
+          ticks * DEPLOY_WORKFLOW_POLL_MS < COPILOT_START_SOFT_LIMIT_MS
+        );
+      }
+    );
+
+    it("does not let a redirected deploy's failure take over a newer deploy's dialog", async () => {
+      const page = fixture({
+        search: "&application=app&environment=dev"
+      });
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          error: "redirected failed",
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      page.browser.net.handle(DEPLOY_PATH, () => new Promise(() => {}));
+      init(page);
+      await flushPromises();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(RESUME_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+      expect(page.progressSubtitle.innerHTML).not.toContain(
+        "redirected failed"
+      );
+    });
+
+    it("still reopens a closed deploy's failure when no newer deploy took the dialog", async () => {
+      const page = await twoDeploys();
+      page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          error: "dev failed",
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+
+      page.envSelect.value = "dev";
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.progressSubtitle.innerHTML).toContain("dev failed");
+    });
+  });
+
+  describe("a deploy Copilot takes over in the chat", () => {
+    const COPILOT_STATUS = `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`;
+    const HANDED =
+      "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is making it ready to deploy and publishing it in the chat. It asks you before it commits and pushes, and then it deploys.";
+
+    async function handOff(search = "", options: FixtureOptions = {}) {
+      const page = fixture({ search, ...options });
+      let copilot: unknown = { generation: 3 };
+      page.browser.net.handle(COPILOT_STATUS, () => jsonResponse(copilot));
+      page.browser.net.handle(DEPLOY_PATH, () =>
+        jsonResponse(
+          { error: HANDED, severity: "info", copilot: { since: 3 } },
+          false,
+          409
+        )
+      );
+      const teardown = init(page);
+      await flushPromises();
+      const polls = () =>
+        page.browser.net.calls.filter((call) => call.url === COPILOT_STATUS)
+          .length;
+      return {
+        page,
+        teardown,
+        polls,
+        report(value: unknown) {
+          copilot = value;
+        },
+        async tick() {
+          page.browser.clock.tick(COPILOT_DEPLOY_POLL_MS);
+          await flushPromises();
+        }
+      };
+    }
+
+    it("keeps the dialog open and says Copilot is getting the app ready", async () => {
+      const { page, polls, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.progressTitle.innerHTML).toBe(
+        "Copilot is getting <strong>app</strong> ready to deploy to <strong>dev</strong>"
+      );
+      expect(page.progressSubtitle.textContent).toBe(HANDED);
+      expect(page.failRepairNote.textContent).toBe(
+        "Follow along in the chat. This dialog shows the deploy when Copilot starts it. Closing it does not stop Copilot."
+      );
+      expect(page.progressFailActions.style.display).toBe("block");
+      expect(page.progressLinks.style.display).toBe("none");
+      expect(page.deployBtn.disabled).toBe(true);
+      expect(page.deployBtn.getAttribute("title")).toBe(
+        "Copilot is deploying in the chat. Close the dialog to deploy again."
+      );
+      expect(inlineMessage(page.inlineStatus)).toBe("");
+
+      // The deploy the page was handed is not Copilot's, and a status
+      // without a generation names none.
+      await tick();
+      report({ status: "complete" });
+      await tick();
+      expect(polls()).toBe(2);
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+    });
+
+    it("follows the deploy Copilot starts through to its success", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+
+      report({ generation: 4, status: "in_progress", runUrl: "" });
+      await tick();
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+      expect(page.progressSubtitle.textContent).toBe(
+        "Copilot started the deploy. Track progress in the deployments list below."
+      );
+      expect(page.progressLinks.style.display).toBe("flex");
+      expect(page.progressFailActions.style.display).toBe("none");
+      expect(page.tableBody.innerHTML).toContain("Pending");
+
+      report({
+        generation: 4,
+        status: "in_progress",
+        runUrl: "https://github.com/octo/app/actions/runs/9"
+      });
+      await tick();
+      await tick();
+      expect(inlineMessage(page.inlineStatus)).toBe(
+        "Deployment of application <strong>app</strong> to environment <strong>dev</strong> has started."
+      );
+      // As for a deploy started here, the dialog steps aside once it runs.
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      expect(page.progressModal.style.display).toBe("none");
+      expect(page.deployBtn.getAttribute("title")).not.toBe(
+        "Copilot is deploying in the chat. Close the dialog to deploy again."
+      );
+
+      report({ generation: 4, status: "complete" });
+      await tick();
+      expect(page.progressModal.style.display).toBe("none");
+      expect(inlineMessage(page.inlineStatus)).toContain("has started.");
+      expect(page.browser.clock.intervals).toBe(0);
+      expect(page.deployBtn.disabled).toBe(false);
+    });
+
+    it("says the deploy finished when it finished before the page saw it start", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 5, status: "success" });
+      await tick();
+
+      expect(page.progressModal.style.display).toBe("none");
+      expect(inlineMessage(page.inlineStatus)).toBe(
+        "Deployment of application <strong>app</strong> to environment <strong>dev</strong> finished."
+      );
+    });
+
+    it("shows the failure of the deploy Copilot started, and that Copilot reports it", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({
+        generation: 4,
+        status: "failed",
+        error: "rad deploy failed",
+        errorKind: "",
+        runUrl: "https://github.com/octo/app/actions/runs/9"
+      });
+      await tick();
+
+      expect(page.progressTitle.innerHTML).toContain("failed");
+      expect(page.progressSubtitle.innerHTML).toContain("rad deploy failed");
+      expect(page.progressSubtitle.innerHTML).toContain(
+        'href="https://github.com/octo/app/actions/runs/9"'
+      );
+      expect(page.failRepairNote.textContent).toBe(
+        "Copilot started this deploy, so it reports the failure in the chat."
+      );
+      expect(page.browser.clock.intervals).toBe(0);
+      expect(page.deployBtn.disabled).toBe(false);
+    });
+
+    it.each(["back", "backdrop"])(
+      "stops waiting when the user closes the dialog with %s",
+      async (how) => {
+        const { page, polls, report, tick } = await handOff();
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        if (how === "back") page.backBtn.dispatch("click");
+        else
+          page.progressModal.dispatch("click", { target: page.progressModal });
+        await flushPromises();
+
+        expect(page.progressModal.style.display).toBe("none");
+        expect(page.deployBtn.disabled).toBe(false);
+        const seen = polls();
+        report({ generation: 4, status: "failed", error: "late" });
+        await tick();
+        expect(polls()).toBe(seen);
+        expect(page.progressSubtitle.innerHTML).not.toContain("late");
+      }
+    );
+
+    it("drops the pending row when the user closes the dialog while following", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "" });
+      await tick();
+      expect(page.tableBody.innerHTML).toContain("Pending");
+
+      page.backBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.tableBody.innerHTML).not.toContain("Pending");
+      expect(page.browser.clock.pending).toBe(0);
+    });
+
+    it("cancels the dialog's hide when the user closes it first", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+      await tick();
+      expect(page.browser.clock.timeouts).toBeGreaterThan(0);
+
+      page.backBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.browser.clock.pending).toBe(0);
+    });
+
+    it("ignores a status that lands after the dialog was closed", async () => {
+      const { page, report } = await handOff();
+      const answer = createDeferred<HttpResponse>();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.net.handle(
+        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`,
+        () => answer.promise
+      );
+      page.browser.clock.tick(COPILOT_DEPLOY_POLL_MS);
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      report({});
+      answer.resolve(
+        jsonResponse({ generation: 4, status: "failed", error: "late" })
+      );
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("none");
+      expect(page.progressSubtitle.innerHTML).not.toContain("late");
+    });
+
+    it("keeps waiting through an unreadable status", async () => {
+      const { page, polls, tick } = await handOff();
+      page.browser.net.handle(
+        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`,
+        () => Promise.reject(new Error("offline"))
+      );
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      await tick();
+      await tick();
+
+      expect(polls()).toBe(2);
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+    });
+
+    it.each([
+      ["with", {}],
+      ["without", { withProgressModal: false, withProgressModalElement: false }]
+    ] as const)(
+      "stops following a started deploy that never finishes, %s the dialog",
+      async (_label, options) => {
+        const { page, report, tick } = await handOff("", options);
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        report({ generation: 4, status: "in_progress", runUrl: "" });
+        await tick();
+        for (let count = 0; count < DEPLOY_WORKFLOW_POLL_LIMIT; count++)
+          await tick();
+        expect(page.browser.clock.intervals).toBe(1);
+        await tick();
+
+        expect(page.browser.clock.intervals).toBe(0);
+        expect(page.deployBtn.disabled).toBe(false);
+        expect(page.tableBody.innerHTML).not.toContain("Pending");
+        expect(page.progressModal.style.display).not.toBe("flex");
+        expect(inlineMessage(page.inlineStatus)).toBe(
+          "Deployment status is taking longer than expected. Check the deployments list or GitHub Actions for the latest status."
+        );
+      }
+    );
+
+    it("does not let a closed deploy's late hand-off take over a newer dialog", async () => {
+      const { page, polls } = await handOff();
+      const first = createDeferred<HttpResponse>();
+      page.browser.net.handle(DEPLOY_PATH, () => first.promise);
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.backBtn.dispatch("click");
+      await flushPromises();
+      page.browser.net.handle(DEPLOY_PATH, () => new Promise(() => {}));
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+
+      first.resolve(
+        jsonResponse(
+          { error: HANDED, severity: "info", copilot: { since: 3 } },
+          false,
+          409
+        )
+      );
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).not.toContain("Copilot is getting");
+      expect(polls()).toBe(0);
+    });
+
+    it("stops following Copilot's deploy when the user starts another one", async () => {
+      const { page, polls, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+      await tick();
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      const seen = polls();
+      page.browser.net.handle(DEPLOY_PATH, () => new Promise(() => {}));
+
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      await tick();
+
+      expect(polls()).toBe(seen);
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+    });
+
+    it("replaces an earlier wait with a newer hand-off", async () => {
+      const { page, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+      await tick();
+      page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+      report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+
+      expect(page.browser.clock.intervals).toBe(1);
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+    });
+
+    it("keeps a dialog closed before the hand-off answered, and says Copilot took over", async () => {
+      const { page, polls } = await handOff();
+      const answer = createDeferred<HttpResponse>();
+      page.browser.net.handle(DEPLOY_PATH, () => answer.promise);
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.progressModal.dispatch("click", { target: page.progressModal });
+      answer.resolve(
+        jsonResponse(
+          { error: HANDED, severity: "info", copilot: { since: 3 } },
+          false,
+          409
+        )
+      );
+      await flushPromises();
+
+      expect(page.progressModal.style.display).toBe("none");
+      expect(inlineMessage(page.inlineStatus)).toBe(HANDED);
+      expect(polls()).toBe(0);
+      expect(page.deployBtn.disabled).toBe(false);
+    });
+
+    it.each(["failed", "complete"])(
+      "follows Copilot's deploy to %s without the dialog's markup",
+      async (outcome) => {
+        const { page, report, tick } = await handOff("", {
+          withProgressModal: false,
+          withProgressModalElement: false
+        });
+        page.deployBtn.dispatch("click");
+        await flushPromises();
+        report({ generation: 4, status: "in_progress", runUrl: "https://x/1" });
+        await tick();
+        page.browser.clock.tick(DEPLOY_AUTO_HIDE_MS);
+        report({ generation: 4, status: outcome, error: "rad deploy failed" });
+        await tick();
+
+        expect(page.browser.clock.intervals).toBe(0);
+        expect(page.deployBtn.disabled).toBe(false);
+      }
+    );
+
+    it("says Copilot hasn't started after a while, re-enables Deploy, and keeps watching", async () => {
+      // Also without the note's markup, Deploy still works again.
+      {
+        const bare = await handOff("", {
+          withProgressModal: false,
+          withProgressModalElement: false
+        });
+        bare.page.deployBtn.dispatch("click");
+        await flushPromises();
+        bare.page.browser.clock.tick(COPILOT_START_SOFT_LIMIT_MS);
+        await flushPromises();
+        expect(bare.page.deployBtn.disabled).toBe(false);
+      }
+
+      const { page, polls, report, tick } = await handOff();
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      const limit = COPILOT_START_SOFT_LIMIT_MS / COPILOT_DEPLOY_POLL_MS;
+      for (let count = 1; count < limit; count++) await tick();
+      expect(page.deployBtn.disabled).toBe(true);
+      expect(page.failRepairNote.textContent).not.toBe(
+        COPILOT_NOT_STARTED_NOTE
+      );
+
+      await tick();
+
+      expect(page.failRepairNote.textContent).toBe(COPILOT_NOT_STARTED_NOTE);
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.deployBtn.disabled).toBe(false);
+      expect(page.deployBtn.getAttribute("title")).toBeNull();
+      const seen = polls();
+      report({ generation: 4, status: "in_progress", runUrl: "" });
+      await tick();
+      expect(polls()).toBe(seen + 1);
+      expect(page.progressTitle.innerHTML).toBe(
+        "Deploying <strong>app</strong> to environment <strong>dev</strong>"
+      );
+    });
+
+    it("treats a hand-off without a generation as waiting for any deploy", async () => {
+      const { page, report, tick } = await handOff();
+      page.browser.net.handle(DEPLOY_PATH, () =>
+        jsonResponse({ error: HANDED, copilot: {} }, false, 409)
+      );
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      report({ generation: 1, status: "complete" });
+      await tick();
+
+      expect(inlineMessage(page.inlineStatus)).toContain("finished.");
+    });
+
+    it("resumes the wait for a graph page's Deploy that Copilot took over", async () => {
+      const { page, report, tick } = await handOff(
+        "&application=app&environment=dev&branch=feature&copilot=3"
+      );
+
+      expect(page.progressModal.style.display).toBe("flex");
+      expect(page.progressSubtitle.textContent).toBe(
+        "Copilot is getting the app ready to deploy in the chat. It asks you before it commits and pushes, and then it deploys."
+      );
+      report({ generation: 3, status: "complete" });
+      await tick();
+      expect(page.progressModal.style.display).toBe("flex");
+      report({ generation: 4, status: "complete" });
+      await tick();
+      expect(page.progressModal.style.display).toBe("none");
+    });
+
+    it.each(["-1", "1.5", "x", ""])(
+      "does not resume a wait for generation %j",
+      async (since) => {
+        const { page } = await handOff(
+          `&application=app&environment=dev&copilot=${since}`
+        );
+        expect(page.progressTitle.innerHTML).not.toContain(
+          "Copilot is getting"
+        );
+      }
+    );
+  });
+
+  describe("Push and deploy with Copilot on an unpushed branch", () => {
+    async function failPush(status: Record<string, unknown> = {}) {
+      const page = fixture();
+      // The panel's markup is a string in the fake DOM, so the controls it
+      // renders are registered by id the way a real browser exposes them.
+      const publishButton = createFakeInput(COPILOT_PUBLISH_BUTTON_ID);
+      const publishStatus = createFakeElement(COPILOT_PUBLISH_STATUS_ID);
+      page.browser.document.add(publishButton);
+      page.browser.document.add(publishStatus);
+      const teardown = init(page);
       await flushPromises();
       page.browser.net.handle(DEPLOY_PATH, () => jsonResponse({ ok: true }));
       page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
         jsonResponse({
           status: "failed",
           errorKind: "branch-not-pushed",
-          errorBranch: "feature/selected",
-          errorPaths: ".radius",
-          handoff: { pending: false, state: "idle" }
+          errorBranch: "feature",
+          generation: 7,
+          attempt: { targetRepo: "octo/app", environment: "dev" },
+          handoff: { pending: false, state: "idle" },
+          ...status
         })
       );
-
       page.deployBtn.dispatch("click");
       await flushPromises();
       page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
       await flushPromises();
-
-      if (branch)
-        expect(fakeText(page.pushActionHost)).toContain(
-          "checked-out branch feature/worktree, not the selected branch feature/selected"
+      const publishCalls = () =>
+        page.browser.net.calls.filter(
+          (call) =>
+            call.url === COPILOT_DEPLOY_PATH && call.init?.method === "POST"
         );
-      else expect(fakeText(page.pushActionHost)).toBe("");
-      expect(fakeText(page.pushActionHost)).not.toContain("Run with Copilot");
+      return { page, publishButton, publishStatus, publishCalls, teardown };
     }
-  );
+
+    it("offers to push and deploy with Copilot, and says it asks first", async () => {
+      const { page } = await failPush();
+      expect(page.progressTitle.innerHTML).toContain("Branch not pushed yet");
+      const markup = page.progressSubtitle.innerHTML;
+      expect(markup).toContain(
+        "Copilot can push the branch, and deploy. It asks you in the chat before it commits or pushes."
+      );
+      expect(markup).toContain(
+        `<button type="button" id="${COPILOT_PUBLISH_BUTTON_ID}" class="rad-btn rad-btn--primary" style="margin:0;">Push and deploy with Copilot</button>`
+      );
+      expect(markup).toContain(
+        `id="${COPILOT_PUBLISH_STATUS_ID}" role="status"`
+      );
+    });
+
+    it("says Copilot commits the Radius files when some are uncommitted", async () => {
+      const { page } = await failPush({ errorPaths: ".radius,app.bicep" });
+      expect(page.progressSubtitle.innerHTML).toContain(
+        "Copilot can commit the Radius files, push the branch, and deploy."
+      );
+    });
+
+    it("offers nothing to run for a branch outside this workspace", async () => {
+      const { page } = await failPush({ errorBranch: "" });
+      const markup = page.progressSubtitle.innerHTML;
+      expect(markup).toContain("<code");
+      expect(markup).toContain(">your branch</code>");
+      expect(markup).toContain(
+        "Push it from its own workspace, then deploy again."
+      );
+      expect(markup).not.toContain(COPILOT_PUBLISH_BUTTON_ID);
+    });
+
+    it("asks the server once, with the nonce and the panel's deploy, then waits for Copilot", async () => {
+      const { page, publishButton, publishStatus, publishCalls } =
+        await failPush();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(COPILOT_DEPLOY_PATH, () => response.promise);
+
+      publishButton.dispatch("click");
+      await flushPromises();
+
+      expect(publishButton.disabled).toBe(true);
+      expect(publishStatus.textContent).toBe("Asking Copilot…");
+      expect(publishCalls()).toHaveLength(1);
+      expect(publishCalls()[0]?.init).toMatchObject({
+        method: "POST",
+        headers: { "X-Radius-Mutation-Nonce": "test-nonce" },
+        body: '{"generation":7}'
+      });
+
+      response.resolve(jsonResponse({ ok: true, since: 7 }));
+      await flushPromises();
+
+      expect(page.progressTitle.innerHTML).toBe(
+        "Copilot is getting <strong>app</strong> ready to deploy to <strong>dev</strong>"
+      );
+      expect(page.progressSubtitle.textContent).toBe(
+        "Copilot is publishing branch feature in the chat. It asks you before it commits and pushes, and then it deploys."
+      );
+      expect(page.deployBtn.disabled).toBe(true);
+    });
+
+    it.each([
+      [
+        "the server's refusal",
+        () =>
+          jsonResponse(
+            { error: "This deploy is no longer the canvas's latest one." },
+            false,
+            409
+          ),
+        "This deploy is no longer the canvas's latest one."
+      ],
+      [
+        "a refusal without a reason",
+        () => jsonResponse(null, false, 502),
+        "Radius could not ask Copilot to push and deploy."
+      ],
+      [
+        "an unreadable refusal",
+        () => ({
+          ok: false,
+          status: 502,
+          text: () => Promise.resolve(""),
+          json: () => Promise.reject(new Error("not json"))
+        }),
+        "Radius could not ask Copilot to push and deploy."
+      ],
+      [
+        "an unreachable server",
+        () => Promise.reject(new Error("offline")),
+        "Radius could not reach the canvas server, so Copilot was not asked. Try again."
+      ]
+    ])("shows %s and lets the user try again", async (_label, answer, text) => {
+      const { page, publishButton, publishStatus } = await failPush();
+      page.browser.net.handle(COPILOT_DEPLOY_PATH, answer);
+
+      publishButton.dispatch("click");
+      await flushPromises();
+
+      expect(publishStatus.textContent).toBe(text);
+      expect(publishButton.disabled).toBe(false);
+      expect(page.progressTitle.innerHTML).toContain("Branch not pushed yet");
+    });
+
+    it("asks without a status line when the panel has none", async () => {
+      const { page, publishButton, publishStatus } = await failPush();
+      page.browser.document.remove(COPILOT_PUBLISH_STATUS_ID);
+      page.browser.net.handle(COPILOT_DEPLOY_PATH, () =>
+        jsonResponse({ error: "refused" }, false, 409)
+      );
+
+      publishButton.dispatch("click");
+      await flushPromises();
+
+      expect(publishButton.disabled).toBe(false);
+      expect(publishStatus.textContent).toBe("");
+    });
+
+    it("waits past the panel's own deploy when the answer is unreadable", async () => {
+      const { page, publishButton } = await failPush();
+      page.browser.net.handle(COPILOT_DEPLOY_PATH, () => ({
+        ok: true,
+        status: 200,
+        text: () => Promise.resolve(""),
+        json: () => Promise.reject(new Error("not json"))
+      }));
+      let copilot: unknown = { generation: 7, status: "failed" };
+      page.browser.net.handle(
+        `${COPILOT_DEPLOY_PATH}?repo=octo%2Fapp&environment=dev&branch=feature`,
+        () => jsonResponse(copilot)
+      );
+
+      publishButton.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(COPILOT_DEPLOY_POLL_MS);
+      await flushPromises();
+      expect(page.progressTitle.innerHTML).toContain("Copilot is getting");
+
+      copilot = { generation: 8, status: "complete" };
+      page.browser.clock.tick(COPILOT_DEPLOY_POLL_MS);
+      await flushPromises();
+      expect(page.progressModal.style.display).toBe("none");
+    });
+
+    it("ignores an answer for a panel that a newer failure replaced", async () => {
+      const { page, publishButton, publishStatus } = await failPush();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(COPILOT_DEPLOY_PATH, () => response.promise);
+      publishButton.dispatch("click");
+      await flushPromises();
+      page.browser.net.handle(DEPLOY_STATUS_PATH, () =>
+        jsonResponse({
+          status: "failed",
+          errorKind: "branch-not-pushed",
+          errorBranch: "feature",
+          generation: 8,
+          handoff: { pending: false, state: "idle" }
+        })
+      );
+      page.deployBtn.dispatch("click");
+      await flushPromises();
+      page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
+      await flushPromises();
+      publishStatus.textContent = "";
+
+      response.resolve(jsonResponse({ error: "late" }, false, 409));
+      await flushPromises();
+
+      expect(publishStatus.textContent).toBe("");
+      expect(page.progressTitle.innerHTML).toContain("Branch not pushed yet");
+    });
+
+    it("ignores a hand-off that lands after the page is left", async () => {
+      const { page, publishButton, publishStatus, teardown } = await failPush();
+      const response = createDeferred<HttpResponse>();
+      page.browser.net.handle(COPILOT_DEPLOY_PATH, () => response.promise);
+      publishButton.dispatch("click");
+      await flushPromises();
+      teardown();
+
+      response.resolve(jsonResponse({ ok: true, since: 7 }));
+      await flushPromises();
+
+      expect(publishStatus.textContent).toBe("Asking Copilot…");
+      expect(page.progressTitle.innerHTML).toContain("Branch not pushed yet");
+      expect(page.browser.clock.pending).toBe(0);
+    });
+  });
 
   it("ignores uncommitted paths reported for a failure that is not a missing push", async () => {
     const page = fixture();
@@ -2964,7 +3849,9 @@ describe("deploy flow", () => {
     page.browser.clock.tick(DEPLOY_WORKFLOW_POLL_MS);
     await flushPromises();
 
-    expect(fakeText(page.pushActionHost)).toBe("");
+    expect(page.progressSubtitle.innerHTML).not.toContain(
+      COPILOT_PUBLISH_BUTTON_ID
+    );
   });
 
   it("falls back to 'your branch' when the branch-not-pushed failure omits errorBranch", async () => {
@@ -3514,9 +4401,10 @@ describe("deploy flow", () => {
     expect(page.failRepairNote.textContent).toContain("Copilot is analyzing");
     expect(page.deployBtn.disabled).toBe(false);
 
-    // A generic failure has no branch to push, so no run-command callout is
-    // offered at all rather than one naming an empty branch.
-    expect(page.pushActionHost.children).toHaveLength(0);
+    // A generic failure has no branch to push, so Copilot is not offered it.
+    expect(page.progressSubtitle.innerHTML).not.toContain(
+      COPILOT_PUBLISH_BUTTON_ID
+    );
   });
 
   it("shows the handoff-pending note for a retryable handoff state", async () => {
@@ -4708,6 +5596,56 @@ describe("in-flight listing refresh", () => {
     }
   );
 
+  it.each([
+    ["a deploy started on this page", "click", DEPLOY_WORKFLOW_POLL_MS],
+    ["a redirected deploy", "resume", RESUME_POLL_MS]
+  ] as const)(
+    "keeps refreshing %s past a starting record that has no run link yet",
+    async (_, entry, step) => {
+      const page = entry === "click" ? await startDeploy() : resumeDeploy();
+      const startingDeploy = {
+        deployments: [
+          {
+            app: "",
+            environment: "dev",
+            status: "pending",
+            deploymentId: "5",
+            runUrl: "",
+            identity: {
+              state: "pending",
+              reason:
+                "A workflow run is starting and hasn't reported its application yet."
+            }
+          }
+        ]
+      };
+      let recorded = false;
+      let calls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        calls++;
+        return jsonResponse(recorded ? recordedDeploy : startingDeploy);
+      });
+      if (entry === "click") page.deployBtn.dispatch("click");
+      else init(page);
+      await flushPromises();
+      expect(page.tableBody.innerHTML).toContain(
+        "A workflow run is starting and hasn&#39;t reported its application yet."
+      );
+      expect(page.tableBody.innerHTML).not.toContain(
+        "Application identity unavailable"
+      );
+
+      recorded = true;
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS, step);
+      expect(page.tableBody.innerHTML).toContain(
+        "https://github.com/octo/app/actions/runs/7"
+      );
+      const settled = calls;
+      await advance(page, 5 * 60 * 1000, step);
+      expect(calls).toBe(settled);
+    }
+  );
+
   it("keeps refreshing a deploy after cleanup details removed the environment's record", async () => {
     const page = fixture({
       deploymentsPayload: {
@@ -5135,6 +6073,85 @@ describe("delete completion poll", () => {
       await advance(page, 5 * 60 * 1000, 15_000);
       expect(polls).toBe(seen);
       expect(page.browser.clock.pending).toBe(0);
+    }
+  );
+
+  it.each([
+    ["its run", { success: true, runUrl: DELETE_RUN }, DELETE_RUN],
+    [
+      "a new note when no run was resolved",
+      { success: true },
+      "https://github.com/octo/app/actions/runs/10"
+    ]
+  ])(
+    "stops when the delete fails before changing anything, matched by %s",
+    async (_, dispatch, stoppedRun) => {
+      const { page, button } = await startDelete({
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1",
+          preflightFailure: { workflow: "delete", runUrl: PREVIOUS_RUN }
+        },
+        dispatch
+      });
+      let polls = 0;
+      page.browser.net.handle(freshListing(page.repo), () => {
+        polls++;
+        return jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "success"),
+              deploymentId: "1",
+              preflightFailure: { workflow: "delete", runUrl: stoppedRun }
+            }
+          ]
+        });
+      });
+      await confirm(page, button);
+      await advance(page, IN_FLIGHT_LIST_REFRESH_MS);
+      const seen = polls;
+
+      expect(inlineMessage(page.inlineStatus)).toContain(
+        "Deleting deployment of application <strong>app</strong> in environment <strong>dev</strong> failed before it changed anything. The application is still deployed."
+      );
+      expect(page.tableBody.innerHTML).toContain("<td>Success");
+      expect(page.tableBody.innerHTML).not.toContain("Deleting");
+      await advance(page, 5 * 60 * 1000, 15_000);
+      expect(polls).toBe(seen);
+      expect(page.browser.clock.pending).toBe(0);
+    }
+  );
+
+  it.each([
+    ["an earlier delete's note", "delete", PREVIOUS_RUN],
+    ["a deploy's note", "deploy", DELETE_RUN]
+  ])(
+    "keeps polling past %s when no run was resolved",
+    async (_, workflow, runUrl) => {
+      const { page, button } = await startDelete({
+        row: {
+          ...knownDeployment("app", "dev", "success"),
+          deploymentId: "1",
+          preflightFailure: { workflow: "delete", runUrl: PREVIOUS_RUN }
+        },
+        dispatch: { success: true }
+      });
+      page.browser.net.handle(freshListing(page.repo), () =>
+        jsonResponse({
+          deployments: [
+            {
+              ...listed("app", "dev", "success"),
+              deploymentId: "1",
+              preflightFailure: { workflow, runUrl }
+            }
+          ]
+        })
+      );
+      await confirm(page, button);
+      await advance(page, 2 * IN_FLIGHT_LIST_REFRESH_MS);
+      expect(inlineMessage(page.inlineStatus)).not.toContain("failed");
+      expect(page.tableBody.innerHTML).toContain("Deleting");
+      expect(page.browser.clock.pending).toBeGreaterThan(0);
     }
   );
 

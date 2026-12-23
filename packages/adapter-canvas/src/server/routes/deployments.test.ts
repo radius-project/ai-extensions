@@ -195,6 +195,14 @@ function dependencies(
         throw new Error("abandonment.abandon not stubbed");
       }
     },
+    deployCopilot: {
+      status: () => {
+        throw new Error("deployCopilot.status not stubbed");
+      },
+      publish: () => {
+        throw new Error("deployCopilot.publish not stubbed");
+      }
+    },
     awsTrustRepair: {
       repair: () => {
         throw new Error("awsTrustRepair.repair not stubbed");
@@ -275,6 +283,8 @@ describe("deployments routes (SU-06)", () => {
     expect(Object.keys(routes)).toEqual([
       "GET /api/deploy-status",
       "POST /api/deploy/repair-aws-trust",
+      "GET /api/deploy/copilot",
+      "POST /api/deploy/copilot",
       "GET /api/deploy-notification",
       "GET /api/list-applications",
       "GET /api/list-deployments",
@@ -1818,6 +1828,12 @@ describe("deployments routes (SU-06)", () => {
       provider: identity.provider,
       deleteLogin: "fixture"
     };
+    const confirmed = {
+      deploymentId: identity.deploymentId,
+      runUrl: identity.runUrl,
+      runAttempt: identity.runAttempt,
+      provider: identity.provider
+    };
 
     function setup(
       input: {
@@ -1939,7 +1955,8 @@ describe("deployments routes (SU-06)", () => {
       expect(h.executor.execute).toHaveBeenCalledExactlyOnceWith(
         target,
         identity,
-        false
+        false,
+        confirmed
       );
       expect(h.executor.probeConflict).not.toHaveBeenCalled();
       expect(h.executor.discover).toHaveBeenCalledExactlyOnceWith(
@@ -2063,7 +2080,8 @@ describe("deployments routes (SU-06)", () => {
           expect(h.executor.execute).toHaveBeenCalledExactlyOnceWith(
             target,
             identity,
-            true
+            true,
+            confirmed
           );
         else expect(h.executor.execute).not.toHaveBeenCalled();
       }
@@ -2602,5 +2620,132 @@ describe("POST /api/deploy/repair-aws-trust", () => {
     expect(calls).toEqual([{ instanceId: "panel-a", generation: 4 }]);
     expect(recording.status).toBe(409);
     expect(JSON.parse(recording.body)).toEqual({ code: "aws-lock-busy" });
+  });
+});
+
+describe("/api/deploy/copilot", () => {
+  it("reads the named target's deploy without caching", async () => {
+    const calls: unknown[] = [];
+    const routes = createDeploymentsRoutes(
+      dependencies({
+        deployCopilot: {
+          status: (input) => {
+            calls.push(input);
+            return { status: 200, body: { generation: 3, status: "failed" } };
+          },
+          publish: () => {
+            throw new Error("deployCopilot.publish not stubbed");
+          }
+        }
+      })
+    );
+    const { context: ctx, recording } = context(
+      "GET",
+      "/api/deploy/copilot?repo=octo%2Ftodolist&environment=dev&branch=feature"
+    );
+
+    await routes["GET /api/deploy/copilot"](ctx);
+
+    expect(calls).toEqual([
+      { repo: "octo/todolist", environment: "dev", branch: "feature" }
+    ]);
+    expect(recording.status).toBe(200);
+    expect(recording.headers).toMatchObject(JSON_HEADERS);
+    expect(JSON.parse(recording.body)).toEqual({
+      generation: 3,
+      status: "failed"
+    });
+  });
+
+  it("passes empty values for a request that names no target", async () => {
+    const calls: unknown[] = [];
+    const routes = createDeploymentsRoutes(
+      dependencies({
+        deployCopilot: {
+          status: (input) => {
+            calls.push(input);
+            return { status: 400, body: { error: "bad" } };
+          },
+          publish: () => {
+            throw new Error("deployCopilot.publish not stubbed");
+          }
+        }
+      })
+    );
+    const { context: ctx, recording } = context("GET", "/api/deploy/copilot");
+
+    await routes["GET /api/deploy/copilot"](ctx);
+
+    expect(calls).toEqual([{ repo: "", environment: "", branch: "" }]);
+    expect(recording.status).toBe(400);
+  });
+
+  it.each([
+    ["no body", ""],
+    ["text that is not JSON", "not json"],
+    ["no generation", "{}"],
+    ["a fractional generation", '{"generation":1.5}'],
+    ["a string generation", '{"generation":"4"}'],
+    ["JSON null", "null"]
+  ])(
+    "answers 400 for a hand-off with %s, without asking Copilot",
+    async (_label, body) => {
+      const calls: unknown[] = [];
+      const routes = createDeploymentsRoutes(
+        dependencies({
+          deployCopilot: {
+            status: () => {
+              throw new Error("deployCopilot.status not stubbed");
+            },
+            publish: async (input) => {
+              calls.push(input);
+              return { status: 200, body: {} };
+            }
+          }
+        })
+      );
+      const { context: ctx, recording } = context(
+        "POST",
+        "/api/deploy/copilot",
+        body
+      );
+
+      await routes["POST /api/deploy/copilot"](ctx);
+
+      expect(recording.status).toBe(400);
+      expect(JSON.parse(recording.body)).toEqual({
+        error:
+          "Push and deploy needs the deploy the panel shows, as an integer generation. Reload the page and try again."
+      });
+      expect(calls).toEqual([]);
+    }
+  );
+
+  it("hands only the panel's generation to the service and returns its result", async () => {
+    const calls: unknown[] = [];
+    const routes = createDeploymentsRoutes(
+      dependencies({
+        deployCopilot: {
+          status: () => {
+            throw new Error("deployCopilot.status not stubbed");
+          },
+          publish: async (input) => {
+            calls.push(input);
+            return { status: 200, body: { ok: true, since: 4 } };
+          }
+        }
+      })
+    );
+    const { context: ctx, recording } = context(
+      "POST",
+      "/api/deploy/copilot",
+      '{"branch":"ignored","generation":4}'
+    );
+
+    await routes["POST /api/deploy/copilot"](ctx);
+
+    expect(calls).toEqual([{ instanceId: "panel-a", generation: 4 }]);
+    expect(recording.status).toBe(200);
+    expect(JSON.parse(recording.body)).toEqual({ ok: true, since: 4 });
   });
 });

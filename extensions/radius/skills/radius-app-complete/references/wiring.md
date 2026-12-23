@@ -5,7 +5,9 @@ Each pattern shows one shape. Check the facts for your model with the type cards
 ## Contents
 
 - A database whose credentials you choose
+- TLS to a managed database
 - A service whose Recipe makes the credential
+- An AWS service that uses IAM access
 - The Region of an AWS service
 - A credential property that takes a secret resource
 - The app's own secrets
@@ -49,7 +51,55 @@ env: {
 }
 ```
 
-The managed cloud databases require TLS by default. Turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them. A connection to a database does not pass its password to the container, so read it from your secret as above.
+A connection to a database does not pass its password to the container, so read it from your secret as above.
+
+MongoDB's Recipes read its password from the `<database resource name>-mongodb-credentials` secret that Stage 1 writes, which the database depends on. Keep both, and read the Recipe's connection string as the next section shows. If the check reports them missing, add them as it says.
+
+## TLS to a managed database
+
+The managed cloud databases require TLS by default. Do not set the database's own `tls` or `port` property: Stage 1 and the Recipe own them. When Stage 1 set `tls` to `'optional'` for a client that can't use TLS, that client connects without TLS. Wire every other client of the database with TLS as below.
+
+On Azure, turn TLS on in the client's own setting, such as `sslmode=require` in a URL, or a TLS flag. Azure's database certificates chain to CAs that default trust stores have.
+
+On AWS, MySQL, PostgreSQL, SQL Server, and MongoDB certificates chain to the Amazon RDS CA, which default trust stores lack, so a client that verifies the server fails without it. In the provider's managed Recipe pack, the Recipe of each of these types stores the CA bundle as `ca.pem` in a Kubernetes Secret. A Recipe that the user supplies for the target Environment decides its own CA, so take it from that Recipe's outputs instead. With the managed pack, mount the Secret in each container that connects to the database, and point the client at the file:
+
+```bicep
+// On the containers resource, one volume for each of these databases that it connects to.
+// The Recipe names the Secret with this expression: copy it with your database's symbolic name,
+// and its type's word before -rds-ca: mysql, postgresql, sqlserver, or mongodb.
+volumes: {
+  postgresDbCa: {
+    secretName: '${length(postgresDb.name) <= 43 && postgresDb.name == toLower(postgresDb.name) ? postgresDb.name : '${toLower(take(postgresDb.name, 29))}-${uniqueString(postgresDb.name)}'}-postgresql-rds-ca'
+  }
+}
+// On each container that connects to it:
+volumeMounts: [
+  {
+    volumeName: 'postgresDbCa'
+    mountPath: '/etc/ssl/rds/postgres'
+  }
+]
+```
+
+Kubernetes mounts a secret volume read-only. Here the file is `/etc/ssl/rds/postgres/ca.pem`. Set it in the client's setting, in the form that its parser reads, and verify the server:
+
+| Client | Setting |
+| --- | --- |
+| libpq: psql, psycopg, pgx, Ruby pg | `sslmode=verify-full&sslrootcert=<file>` in the URL, or `PGSSLMODE=verify-full` and `PGSSLROOTCERT=<file>` |
+| node-postgres (`pg`) | `sslmode=verify-full&sslrootcert=<file>` in the connection string, or `ssl: { ca: <file contents> }`. It reads `sslmode=require` as `verify-full`, so `require` without the CA fails. |
+| Npgsql | `SSL Mode=VerifyFull;Root Certificate=<file>` |
+| mysql2 | `ssl: { ca: <file contents>, verifyIdentity: true }`: without `verifyIdentity`, it doesn't check the host name |
+| mysql for Node.js | `ssl: { ca: <file contents> }`. It checks the chain, and has no setting to check the host name. |
+| MySQL CLI and C clients | `--ssl-mode=VERIFY_IDENTITY --ssl-ca=<file>` |
+| PyMySQL | `ssl_ca=<file>`, `ssl_verify_cert=True`, and `ssl_verify_identity=True`: `ssl_ca` alone does not verify |
+| mysqlclient | `ssl={'ca': <file>}` and `ssl_mode='VERIFY_IDENTITY'` |
+| MongoDB drivers for Node.js, Python, and Go, mongosh | `tls=true&tlsCAFile=<file>` in the URI, or the app's own CA file setting |
+| tedious and mssql for Node.js | `options: { encrypt: true, cryptoCredentialsDetails: { ca: <file contents> } }` |
+| ODBC Driver 18, .NET on Linux (SqlClient, the MongoDB driver), Go | `SSL_CERT_FILE=<file>`. It replaces the system CA bundle file, so use it only when the process makes no other TLS calls. |
+| JDBC | PostgreSQL: `sslmode=verify-full&sslrootcert=<file>`. MariaDB Connector/J: `sslMode=verify-full&serverSslCert=<file>`. MySQL Connector/J (with `sslMode=VERIFY_IDENTITY`), the SQL Server driver, and the Java MongoDB driver read only a trust store (`trustCertificateKeyStoreUrl`, `trustStore`, `javax.net.ssl.trustStore`): when the image has `keytool`, build one from the file in `command` before the app starts. |
+| A Node.js client with no CA setting | `NODE_EXTRA_CA_CERTS=<file>`, which Node.js adds to its trust store at start. It doesn't turn TLS on, so also set the client's TLS setting, such as `PGSSLMODE=verify-full`. |
+
+When the client can't take the file, name it as a gap. Never add a parameter or a secret for the CA: deploy fills a `@secure()` parameter that has no default with random characters. On Azure, add no such volume: no Azure Recipe creates the Secret.
 
 ## A service whose Recipe makes the credential
 
@@ -60,11 +110,26 @@ Redis, MongoDB, Kafka, object storage, AI models, and search services: the Recip
 
 Do not invent a password for these services.
 
+## An AWS service that uses IAM access
+
+On AWS, object storage, AI models, search, and each custom type that declares `awsIamPolicy` give the app access through its container's IAM role, not a key. The containers Recipe adds a resource's access to the role only when the container has a connection to it, so give each container that uses such a resource one, even when it also reads the resource's outputs. The predefined types get `awsIamPolicy` from the AWS deploy even when their type cards lack it, so a card without it is not a gap:
+
+```bicep
+connections: {
+  orders: {
+    source: ordersQueue.id
+    disableDefaultEnvVars: true
+  }
+}
+```
+
+This keeps the Stage 1 connection; it does not add one. Remove the Stage 1 `dependsOn` entry for the resource, as for any reference. Without the connection the model deploys, and the app's calls fail with `AccessDenied`. The check fails on it as `aws-iam-connection`.
+
+The pods get credentials for the role through EKS Pod Identity, and the app's AWS SDK finds them through its default credentials. Set the resource's identifiers, such as a bucket or queue name, a URL, and its Region, from its outputs. Do not add an access key, a secret key, or a profile setting. If the app's code works only with keys that it reads from its own settings, name that gap in your reply.
+
 ## The Region of an AWS service
 
-On AWS, the object storage and AI model Recipes return the AWS Region of the S3 bucket or the Bedrock model as `region`. When the app reads a Region setting for its S3 or Bedrock client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. Azure Recipes do not return `region`.
-
-The AWS search Recipe does not return `region` yet. To sign OpenSearch requests, the app reads the `AWS_REGION` environment variable, which EKS sets to the cluster's Region, the domain's, so add no setting for it; if the app reads the Region only from another setting, name that as a gap.
+On AWS, the object storage, AI model, and search Recipes return the AWS Region of the S3 bucket, the Bedrock model, or the OpenSearch domain as `region`. When the app reads a Region setting for its S3, Bedrock, or OpenSearch client, set it from that output, such as `STORAGE_REGION: { value: bucket.properties.region }`. OpenSearch clients sign each request for that Region. Azure Recipes do not return `region`.
 
 ## A credential property that takes a secret resource
 
@@ -73,6 +138,8 @@ Some types take a `Radius.Security/secrets` resource ID for a credential, such a
 ## The app's own secrets
 
 Keys that the app needs and that no service creates, such as a session secret, an encryption key, or an admin password: take each from a `@secure()` parameter with no default, put them all in one `Radius.Security/secrets` resource, except a credential that a type takes as a secret resource ID, and read each with `secretKeyRef`.
+
+Deploy fills each such parameter with random characters. When the code checks a key's length or decodes it, state that on the parameter: `@minLength` and `@maxLength`, and `@metadata({ format: 'hex' })` or `@metadata({ format: 'base64', bytes: <n> })`. A 32-byte hex key takes `@minLength(64)`, `@maxLength(64)`, and `format: 'hex'`.
 
 ```bicep
 resource appSecrets 'Radius.Security/secrets@2025-08-01-preview' = {

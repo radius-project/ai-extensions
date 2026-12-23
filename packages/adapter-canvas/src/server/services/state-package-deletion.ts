@@ -5,6 +5,7 @@ import type { GhCommandPresentation } from "../../gh-command-display.js";
 export interface StatePackageDeletionInput {
   repo: string;
   environment: string;
+  onDeleteRequest?: DeleteGhcrOptions["onDeleteRequest"];
 }
 
 export interface StatePackageDeletionDependencies {
@@ -17,7 +18,7 @@ export interface StatePackageDeletionDependencies {
 export function createStatePackageDeletion(
   dependencies: StatePackageDeletionDependencies
 ): (input: StatePackageDeletionInput) => Promise<DeleteGhcrOutcome["outcome"]> {
-  return async ({ repo, environment }) => {
+  return async ({ repo, environment, onDeleteRequest }) => {
     const registry = dependencies.stateRegistryForEnvironment(
       repo,
       environment
@@ -27,7 +28,8 @@ export function createStatePackageDeletion(
       targetRepository: repo,
       registry,
       credentials,
-      ghCommandPresentation: dependencies.ghCommandPresentation
+      ghCommandPresentation: dependencies.ghCommandPresentation,
+      ...(onDeleteRequest ? { onDeleteRequest } : {})
     });
     return outcome.outcome;
   };

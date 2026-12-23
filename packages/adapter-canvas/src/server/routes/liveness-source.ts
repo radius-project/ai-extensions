@@ -69,14 +69,14 @@ export async function handlePing(
         PING_MODEL_REVISION_BUDGET_MS
       )
     : null;
-  const renderedModelRevision = dependencies.readInstanceState(
-    context.instanceId
-  )?.graphModelRevision;
+  const instanceState = dependencies.readInstanceState(context.instanceId);
+  const renderedModelRevision = instanceState?.graphModelRevision;
   context.json(
     200,
     {
       ok: true,
       instanceId: context.instanceId,
+      ...(instanceState?.contextRestoring ? { contextRestoring: true } : {}),
       ...(workspaceModelRevision ?
         {
           workspaceModelRevision,

@@ -78,10 +78,7 @@ When it finishes, the callout points back at **Verify Credentials**.
 
 #### User story 2
 
-A user deploys from a branch that was never pushed. The deploying page shows
-`git push -u origin feature-branch`. Because a remote write is high impact, the
-first click asks again in place, naming what will change. The second click hands
-it off. **Cancel** leaves the branch untouched and says so.
+A user deploys from a branch that was never pushed. The deploying page showed `git push -u origin feature-branch`, asked again in place because a remote write is high impact, and handed the push off on the second click. Since #1524 the panel offers **Push and deploy with Copilot** instead: Copilot names the files and commits it would publish, asks once in the chat, and only after a yes commits, pushes, and deploys. The user does not select Deploy again.
 
 ## User experience
 
@@ -229,6 +226,8 @@ deploy, but retrying the deploy is the user's action in the canvas, so naming it
 in the agent's prompt only invites the agent to take it. The stand-in reads
 `Committing the generated Radius files and pushing <branch> to GitHub.`
 
+Since #1524 the deploying page no longer hands off the `git-push-branch` prompt. Its **Push and deploy with Copilot** action queues a different prompt, `deployPreparationPrompt` in `src/deploy-tools.ts`, whose job is to publish and then deploy: it reuses the `git-push-branch` commands, asks the user once in the chat, and calls `radius_deploy` only after the push. The `git-push-branch` prompt itself still never mentions deployment.
+
 `remediationView(id, params)` is the projection that travels to a UI. When the
 registry refuses, it still returns a complete view with `runnable: false` and
 `unsupportedReason` set, so a surface never has to decide what a refusal looks
@@ -266,7 +265,7 @@ copy-reset timer, empties the host, and makes a late response a no-op, so a
 surface teardown cannot leak a timer or repopulate a torn-down host.
 
 The high-impact second confirmation is rendered **in place**, not in a modal.
-`context.dialogs.confirm` fails closed in a host that sandboxes the canvas
+`window.confirm` returns `false` in a host that sandboxes the canvas
 without `allow-modals`, which would silently make the affordance unusable
 exactly where it is riskiest.
 
@@ -319,7 +318,7 @@ unaffected.
 - New `src/browser/command-action.ts`.
 - `src/browser/environment/credentials.ts` mounts a callout for the GHCR access
   warning and for Azure and AWS verify errors, replacing the bespoke copy row.
-  `src/browser/deploying/page.ts` mounts one for the unpushed branch.
+  `src/browser/deploying/page.ts` mounted one for the unpushed branch. Since #1524, that panel hands the push and the deploy to Copilot instead (**Push and deploy with Copilot**): Copilot asks in the chat before it commits or pushes, then deploys, so the user does not select Deploy again. `git-push-branch` still builds the commands that Copilot runs and that the deploy error names.
 - `src/pages/environment/credential-form.ts` provides empty host elements
   (`cred-verify-action`, and the former GHCR command row) that the browser
   fills; `src/pages/deploying-page.ts` serializes `mutationNonce` into the

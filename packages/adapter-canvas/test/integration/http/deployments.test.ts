@@ -7,7 +7,7 @@ import { createTestMutationClaims } from "../../support/server/mutation-claims.j
 import { createServer } from "node:http";
 import { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -33,6 +33,7 @@ import type {
 } from "@radius-project/adapter-shared";
 import { createDeployDispatchService } from "../../../src/server/services/deploy-dispatch.js";
 import { resolveEnvironmentDeployment } from "../../../src/server/services/deployment-resolver.js";
+import { createDeploymentLookup } from "@radius-project/adapter-shared";
 import {
   probeDeleteConflict,
   readForcedDeleteResult
@@ -66,6 +67,9 @@ import type {
 import type { DeployMonitorRequest } from "../../../src/server/services/deploy-monitor.js";
 import type { CanvasState } from "../../../src/shared.js";
 import { createAwsTrustRepairService } from "../../../src/server/services/aws-trust-repair.js";
+import { createDeployCopilotService } from "../../../src/server/services/deploy-copilot.js";
+import type { DeploymentPreparation } from "../../../src/deploy-tools.js";
+import { hashAppBicep } from "../../../src/app-bicep-hash.js";
 import type { EnvironmentTarget } from "../../../src/server/services/environment-target.js";
 import type { AwsEnvironmentRepairResult } from "../../../src/server/services/aws-environment-access.js";
 import { observeWorkflowRun } from "@radius-project/core";
@@ -81,6 +85,7 @@ import {
   type WorkflowExecution
 } from "@radius-project/adapter-shared";
 import { createDeployModelSource } from "../../../src/server/services/deploy-model-source.js";
+import { fetchWorkspaceFile } from "../../../src/workspace.js";
 import { createDeployOutcomeService } from "../../../src/server/services/deploy-outcome.js";
 import {
   DEPLOY_COMPLETED_UNCONFIRMED_MESSAGE,
@@ -319,7 +324,7 @@ function start(
               listArtifacts: async () => artifacts,
               downloadArtifact: async () => artifactFiles
             }),
-          execute: async (target, identity, force) => {
+          execute: async (target, identity, force, _confirmed) => {
             workflowSyncs.push([
               target.repo,
               target.environment,
@@ -414,6 +419,16 @@ function start(
       deployRequest: {
         deploy: () => {
           throw new Error("unexpected deploy dispatch from the read harness");
+        }
+      },
+      deployCopilot: {
+        status: () => {
+          throw new Error(
+            "unexpected Copilot deploy read from the read harness"
+          );
+        },
+        publish: () => {
+          throw new Error("unexpected Copilot hand-off from the read harness");
         }
       },
       abandonment,
@@ -1305,6 +1320,115 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(h.workflowSyncs).toEqual([]);
   });
 
+  it("lists and deletes the running app past a deploy that failed before changing anything", async () => {
+    const runUrl = (run: number) =>
+      `https://github.com/octo/todo/actions/runs/${run}`;
+    // Records 10 and 9 are the failed run's detect and deploy jobs.
+    const records: Record<string, number> = { "10": 50, "9": 50, "8": 40 };
+    const lookup = createDeploymentLookup({
+      repository: {
+        readJson: async () => {
+          throw new Error("Unexpected repository read");
+        },
+        readContentResult: async () => {
+          throw new Error("Unexpected repository read");
+        }
+      },
+      deployWorkflowFile: "run-rad-commands.yml",
+      deleteWorkflowFile: "delete-application.yml",
+      readApplicationIdentity: async () => ({
+        state: "known",
+        application: "todo-app"
+      }),
+      ghOrThrow: async (args) => {
+        const path = args[1];
+        if (path.includes("/variables?")) return "AWS_ROLE_ARN";
+        if (path.includes("/deployments?")) return "10\n9\n8";
+        const status = /\/deployments\/(\d+)\/statuses/.exec(path);
+        if (status)
+          return `${records[status[1]] === 50 ? "failure" : "success"}\t${runUrl(records[status[1]])}\t`;
+        const jobs = /\/actions\/runs\/50\/attempts\/1\/jobs/.exec(path);
+        if (jobs)
+          return JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                status: "completed",
+                steps: [
+                  { name: "Verify EKS Access", conclusion: "failure" },
+                  { name: "Set up control plane", conclusion: "skipped" }
+                ]
+              }
+            ]
+          });
+        const run = /\/actions\/runs\/(\d+)$/.exec(path);
+        if (run)
+          return [
+            "run-rad-commands.yml",
+            "completed",
+            run[1] === "50" ? "failure" : "success",
+            "1",
+            "a".repeat(40),
+            "",
+            run[1],
+            "octo/todo",
+            "workflow_dispatch"
+          ].join("\t");
+        throw new Error(`Unexpected history read: ${path}`);
+      }
+    });
+    const h = start({ listEnvDeployment: lookup.listEnvDeployment });
+    h.environments.push("dev");
+    h.setDeploymentResolver(lookup.resolveEnvDeployment);
+    const entry = await container!.getOrCreate("panel-a");
+
+    const listing = await fetch(
+      `${entry.baseUrl}/api/list-deployments?repo=octo/todo`
+    );
+    expect(await listing.json()).toMatchObject({
+      deployments: [
+        {
+          app: "todo-app",
+          environment: "dev",
+          provider: "aws",
+          status: "success",
+          deploymentId: "8",
+          runUrl: runUrl(40),
+          preflightFailure: { workflow: "deploy", runUrl: runUrl(50) },
+          deleteAnchor: {
+            deploymentId: "10",
+            runUrl: runUrl(50),
+            runAttempt: 1
+          },
+          cleanupSelection: { deploymentId: "8", runId: 40, runAttempt: 1 }
+        }
+      ]
+    });
+    // The request confirms the row the user saw; the dispatch names the
+    // newest record, the only one the delete workflow accepts.
+    const response = await post(
+      entry.baseUrl,
+      "/api/delete-deployment",
+      deleteBody({
+        repo: "octo/todo",
+        environment: "dev",
+        application: "todo-app",
+        provider: "aws",
+        deploymentId: "8",
+        runUrl: runUrl(40)
+      })
+    );
+    expect(response.status).toBe(200);
+    expect(h.dispatches).toEqual([
+      [
+        "application=todo-app",
+        "approved_deployment_id=10",
+        "approved_run_id=50",
+        "approved_run_attempt=1"
+      ]
+    ]);
+  });
+
   it("checks complete history beyond record 100 before admitting application deletion or conflict clearance", async () => {
     const h = start();
     const pages: number[] = [];
@@ -1426,6 +1550,153 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     expect(h.dispatches).toEqual([]);
     expect(h.workflowSyncs).toEqual([]);
   });
+
+  it.each([
+    [
+      "a first deploy that failed before changing anything",
+      ["10", "9"],
+      "10",
+      50
+    ],
+    [
+      "several runs that failed before changing anything",
+      ["11", "10", "9"],
+      "11",
+      51
+    ],
+    [
+      "a run restored past runs that changed nothing",
+      ["11", "10", "9", "8"],
+      "8",
+      40
+    ]
+  ] as const)(
+    "prepares and completes cleanup over HTTP for %s",
+    async (_name, ids, shownId, shownRun) => {
+      const harness = start();
+      // Run 51 (delete) and run 50 (deploy, two records) stopped before
+      // setup; run 40 failed after it.
+      const runOf: Record<string, number> = {
+        "11": 51,
+        "10": 50,
+        "9": 50,
+        "8": 40
+      };
+      const markers = new Map<string, string>();
+      const writes: string[] = [];
+      const gh = async (args: string[]): Promise<string> => {
+        const endpoint = args.find((arg) => arg.startsWith("/repos/")) ?? "";
+        if (endpoint === "/repos/octo/todo/environments?per_page=100")
+          return "dev";
+        if (endpoint.endsWith("/environments/dev/variables?per_page=100"))
+          return "AWS_ROLE_ARN";
+        if (endpoint.includes("/deployments?")) return ids.join("\n");
+        const status = /\/deployments\/(\d+)\/statuses/.exec(endpoint);
+        if (status) {
+          const id = status[1];
+          if (args.includes("POST")) {
+            writes.push(id);
+            const description = args.find((arg) =>
+              arg.startsWith("description=")
+            );
+            markers.set(id, description?.slice("description=".length) ?? "");
+            return "";
+          }
+          if (args.at(-1) === '.[0].description // ""')
+            return markers.get(id) ?? "";
+          return [
+            markers.has(id) ? "inactive" : "failure",
+            `https://github.com/octo/todo/actions/runs/${runOf[id]}`,
+            markers.get(id) ?? ""
+          ].join("\t");
+        }
+        const jobs = /\/actions\/runs\/(\d+)\/attempts\/1\/jobs/.exec(endpoint);
+        if (jobs)
+          return JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                status: "completed",
+                steps: [
+                  {
+                    name: "Set up control plane",
+                    conclusion: jobs[1] === "40" ? "failure" : "skipped"
+                  }
+                ]
+              }
+            ]
+          });
+        const run = /\/actions\/runs\/(\d+)$/.exec(endpoint);
+        if (run)
+          return [
+            `.github/workflows/${run[1] === "51" ? "delete-application" : "run-rad-commands"}.yml`,
+            "completed",
+            "failure",
+            "1",
+            "a".repeat(40),
+            "",
+            run[1],
+            "octo/todo",
+            "workflow_dispatch"
+          ].join("\t");
+        throw new Error(`Unexpected GitHub operation: ${JSON.stringify(args)}`);
+      };
+      harness.setGhOrThrow(gh);
+      harness.setDeploymentResolver((repo, environment, application) =>
+        resolveEnvironmentDeployment(repo, environment, application, {
+          readApplicationIdentity: async () => ({
+            state: "unavailable",
+            reason: "Identity artifacts expired."
+          }),
+          ghOrThrow: gh,
+          deployWorkflowFile: "run-rad-commands.yml",
+          deleteWorkflowFile: "delete-application.yml",
+          maxParallelRecords: 10
+        })
+      );
+      const entry = await container!.getOrCreate("panel-a");
+      const target = { repo: "octo/todo", environment: "dev" };
+      const discovery = await post(
+        entry.baseUrl,
+        "/api/deployment-cleanup-details",
+        JSON.stringify(target)
+      );
+      const { selection } = await discovery.json();
+      const prepared = await post(
+        entry.baseUrl,
+        "/api/deployment-cleanup-details",
+        JSON.stringify({ ...target, ...selection })
+      );
+      expect(prepared.status).toBe(200);
+      const { deployment } = await prepared.json();
+      expect(deployment).toMatchObject({
+        deploymentId: shownId,
+        recovery: {
+          runId: shownRun,
+          canMarkCleanupComplete: true,
+          confirmation: `octo/todo/run-${shownRun}@1/dev`
+        }
+      });
+      const response = await post(
+        entry.baseUrl,
+        "/api/abandon-deployment",
+        JSON.stringify({
+          ...target,
+          application: deployment.app,
+          deploymentId: deployment.deploymentId,
+          runUrl: deployment.runUrl,
+          ...deployment.recovery
+        })
+      );
+      expect(response.status).toBe(200);
+      expect(writes.sort()).toEqual([...ids].sort());
+      const refreshed = await fetch(
+        `${entry.baseUrl}/api/list-deployments?repo=octo%2Ftodo&fresh=1`
+      );
+      expect((await refreshed.json()).deployments).toEqual([]);
+      expect(harness.dispatches).toEqual([]);
+    }
+  );
 
   it("retains the local attempt when marker writes race an active rerun without recovery metadata", async () => {
     const h = start();
@@ -2652,7 +2923,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
     "stale",
     "provider-changed",
     "attempt-changed",
-    "unavailable"
+    "unavailable",
+    "pending"
   ] as const)(
     "revalidates %s application identity between an HTTP listing and Delete",
     async (scenario) => {
@@ -2689,6 +2961,13 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
           state: "unavailable",
           reason: "Identity artifact expired."
         };
+      if (scenario === "pending")
+        recorded.identity = {
+          state: "pending",
+          reason:
+            "The workflow run is in progress and hasn't reported its application yet.",
+          application: "custom-app"
+        };
       const response = await post(
         entry.baseUrl,
         "/api/delete-deployment",
@@ -2711,6 +2990,12 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
       if (scenario === "attempt-changed") {
         expect(await response.json()).toMatchObject({
           error: expect.stringContaining("run attempt changed")
+        });
+      }
+      if (scenario === "pending") {
+        expect(await response.json()).toMatchObject({
+          error:
+            "A deploy or delete run is still in progress in this environment. Nothing was changed. Try again after the run finishes."
         });
       }
       if (scenario === "matching") {
@@ -3619,6 +3904,19 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
             markers.get(id) ?? ""
           ].join("\t");
         }
+        if (
+          endpoint ===
+          "/repos/octo/todo/actions/runs/42/attempts/1/jobs?per_page=100"
+        )
+          return JSON.stringify({
+            total_count: 1,
+            jobs: [
+              {
+                status: "completed",
+                steps: [{ name: "Set up control plane", conclusion: "success" }]
+              }
+            ]
+          });
         const run = /\/actions\/runs\/(41|42)$/.exec(endpoint ?? "");
         if (run)
           return [
@@ -3889,6 +4187,8 @@ describe("deployments routes real-loopback HIT (RF-05)", () => {
 // monitor, the persisted GitHub deployment lookup, and the default-branch
 // subprocess. Nothing here reaches the network, a CLI, or a cloud.
 
+const DEPLOY_HARNESS_NONCE = "deploy-harness-nonce";
+
 interface DeployHarness {
   runtime: DeploymentRuntime;
   views: ReturnType<typeof createDeploymentViews>;
@@ -3896,6 +4196,7 @@ interface DeployHarness {
   branchLookups: string[][];
   handoffs: string[];
   observationDelays: number[];
+  preparations: DeploymentPreparation[];
   stateOf(instanceId: string): CanvasState;
   settleMonitor(error?: Error): Promise<void>;
   setPersistedDeployment(row: DeploymentRow | null): void;
@@ -3906,6 +4207,7 @@ function startDeploy(
   monitorOverride?: DeployMonitorService,
   callbacks: {
     readModelForSelection?: DeployRequestDependencies["readModelForSelection"];
+    readModelOnGitHub?: DeployRequestDependencies["readModelOnGitHub"];
     deletion?: Pick<
       Awaited<ReturnType<DeploymentsDependencies["bindDelete"]>>,
       "execute" | "discover"
@@ -4002,6 +4304,11 @@ function startDeploy(
     })
   });
   const views = createDeploymentViews(runtime);
+  const preparations: DeploymentPreparation[] = [];
+  const queuePreparation = async (preparation: DeploymentPreparation) => {
+    preparations.push(preparation);
+    return { status: 200 };
+  };
   const deployRequest = createDeployRequestService({
     runtime,
     plannedGraph: { recover: async () => null },
@@ -4020,10 +4327,15 @@ function startDeploy(
     },
     errorMessage: (error) =>
       error instanceof Error ? error.message : String(error),
-    readModelOnGitHub: async () => ({ status: "missing" }),
-    queuePreparation: async () => {
-      throw new Error("Unexpected preparation prompt");
-    }
+    readModelOnGitHub:
+      callbacks.readModelOnGitHub ?? (async () => ({ status: "missing" })),
+    queuePreparation
+  });
+  const deployCopilot = createDeployCopilotService({
+    runtime,
+    readInstanceEntry: (instanceId) => container?.instances.get(instanceId),
+    isValidRepoSlug,
+    queuePreparation
   });
 
   const routes = createTestRouteTable(
@@ -4095,6 +4407,7 @@ function startDeploy(
       localDeploymentBlocksMutation: () => false,
       readProcessEnv: () => ({}),
       deployRequest,
+      deployCopilot,
       abandonment: {
         abandon: () => {
           throw new Error("the deploy harness must not abandon deployments");
@@ -4116,6 +4429,12 @@ function startDeploy(
         instances,
         routes,
         markActivity,
+        validateBrowserMutation: (context) =>
+          validateBrowserMutationRequest({
+            request: context.request,
+            baseUrl: instances.get(instanceId)?.baseUrl ?? "",
+            nonce: DEPLOY_HARNESS_NONCE
+          }),
         handleUnmatchedRequest: (_request, response) => {
           response.writeHead(404);
           response.end("unmatched");
@@ -4146,6 +4465,7 @@ function startDeploy(
     branchLookups,
     handoffs,
     observationDelays,
+    preparations,
     stateOf: (instanceId) => {
       const entry = container?.instances.get(instanceId);
       if (!entry) throw new Error(`no instance ${instanceId}`);
@@ -4360,6 +4680,165 @@ describe("POST /api/deploy/repair-aws-trust real-loopback HIT", () => {
   });
 });
 
+describe("Deploy hands an unpublished model to Copilot real-loopback HIT", () => {
+  const MODEL =
+    "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
+  // A workspace model and its record, as a stage left them.
+  const stageModel =
+    (
+      stage: Record<string, string>
+    ): DeployRequestDependencies["readModelForSelection"] =>
+    async (_entry, _repo, _branch, path) => ({
+      status: "available",
+      fromWorkspace: true,
+      content:
+        path === ".radius/app.bicep" ? MODEL : (
+          JSON.stringify({
+            generatedAt: "2026-12-01T00:00:00Z",
+            sourceCommit: "a".repeat(40),
+            appBicepHash: hashAppBicep(MODEL),
+            ...stage
+          })
+        )
+    });
+  const statusOf = (baseUrl: string, query: string) =>
+    fetch(`${baseUrl}/api/deploy/copilot?${query}`);
+
+  it("hands a stage model to Copilot and reports no newer deploy yet", async () => {
+    const h = startDeploy(undefined, {
+      readModelForSelection: stageModel({ stage: "model" })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+
+    const response = await post(
+      entry.baseUrl,
+      "/api/deploy",
+      deployBody({ appFile: undefined })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "This app is not ready to deploy to Azure yet, so nothing was deployed yet. Copilot is planning it for Azure, making it ready to deploy, and publishing it in the chat. It asks you before it commits and pushes, and then it deploys.",
+      severity: "info",
+      copilot: { since: 0 }
+    });
+    expect(h.preparations).toEqual([
+      {
+        target: expect.objectContaining({
+          repo: "acme/widgets",
+          branch: "feat",
+          environment: "production",
+          provider: "azure"
+        }),
+        stages: ["plan", "complete"],
+        paths: [".radius"]
+      }
+    ]);
+    const status = await statusOf(
+      entry.baseUrl,
+      "repo=acme%2Fwidgets&environment=production&branch=feat"
+    );
+    expect(status.status).toBe(200);
+    expect(status.headers.get("cache-control")).toBe("no-store");
+    expect(await status.json()).toEqual({ generation: 0 });
+    expect(h.monitorCalls).toEqual([]);
+  });
+
+  it("reports a deploy the runtime started for the target", async () => {
+    const h = startDeploy(undefined, {
+      readModelForSelection: stageModel({
+        stage: "complete",
+        provider: "azure"
+      }),
+      readModelOnGitHub: async () => ({
+        status: "available",
+        content: MODEL,
+        fromWorkspace: false
+      })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+    const started = await h.runtime.start({
+      repo: "acme/widgets",
+      environment: "production",
+      branch: "feat",
+      provider: "azure"
+    });
+    if (!started.ok) throw new Error(started.error);
+    await vi.waitFor(() => expect(h.monitorCalls).toHaveLength(1));
+
+    const status = await statusOf(
+      entry.baseUrl,
+      "repo=acme%2Fwidgets&environment=production"
+    );
+
+    expect(await status.json()).toMatchObject({
+      generation: started.invocation.generation,
+      status: expect.any(String)
+    });
+    expect(started.invocation.generation).toBeGreaterThan(0);
+    expect(h.preparations).toEqual([]);
+  });
+
+  it("refuses a status read without a valid target", async () => {
+    startDeploy();
+    const entry = await container!.getOrCreate("panel-a");
+    const status = await statusOf(entry.baseUrl, "repo=not-a-repo");
+    expect(status.status).toBe(400);
+  });
+
+  it("requires the page's nonce before it asks Copilot to push", async () => {
+    const h = startDeploy();
+    const entry = await container!.getOrCreate("panel-a");
+    Object.assign(h.stateOf("panel-a"), {
+      workspaceRepo: "acme/widgets",
+      workspaceBranch: "feat",
+      deployStatus: "failed",
+      deployErrorKind: "branch-not-pushed",
+      deployErrorPaths: ".radius",
+      deployGeneration: 2,
+      deployAttempt: {
+        id: "attempt",
+        targetRepo: "acme/widgets",
+        branch: "feat",
+        environment: "production",
+        provider: "azure"
+      }
+    });
+    const publish = (headers: Record<string, string>) =>
+      fetch(`${entry.baseUrl}/api/deploy/copilot`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ generation: 2 })
+      });
+
+    const untrusted = await publish({});
+    expect(untrusted.status).toBe(403);
+    expect(h.preparations).toEqual([]);
+
+    const trusted = await publish({
+      Origin: entry.baseUrl,
+      "Sec-Fetch-Site": "same-origin",
+      "X-Radius-Mutation-Nonce": DEPLOY_HARNESS_NONCE
+    });
+    expect(trusted.status).toBe(200);
+    expect(await trusted.json()).toEqual({ ok: true, since: 0 });
+    expect(h.preparations).toEqual([
+      {
+        target: {
+          repo: "acme/widgets",
+          branch: "feat",
+          environment: "production",
+          provider: "azure",
+          appFile: ""
+        },
+        stages: [],
+        paths: [".radius"]
+      }
+    ]);
+  });
+});
+
 describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
   it.each([
     {
@@ -4507,6 +4986,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       });
       const dispatch = createDeployDispatchService({
         id: () => "root-model",
+        environmentProvider: async () => "",
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: ["run-rad-commands.yml"],
         branchNotPushedKind: "branch-not-pushed",
@@ -4606,6 +5086,43 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     expect(h.monitorCalls).toEqual([]);
   });
 
+  it("refuses a workspace model that is linked outside without reading GitHub", async () => {
+    const parent = await mkdtemp(join(tmpdir(), "radius-deploy-link-"));
+    onTestFinished(() => rm(parent, { recursive: true, force: true }));
+    const workspacePath = join(parent, "workspace");
+    const outside = join(parent, "outside.bicep");
+    await mkdir(join(workspacePath, ".radius"), { recursive: true });
+    await writeFile(outside, "outside model");
+    await symlink(outside, join(workspacePath, ".radius", "app.bicep"), "file");
+    const h = startDeploy(undefined, {
+      readModelForSelection: createDeployModelSource({
+        readWorkspace: fetchWorkspaceFile,
+        readRepository: async () => {
+          throw new Error("A refused workspace model must not read GitHub");
+        },
+        redactDiagnostic: String
+      })
+    });
+    const entry = await container!.getOrCreate("panel-a");
+    Object.assign(entry.state, {
+      workspacePath,
+      workspaceRepo: "acme/widgets",
+      workspaceBranch: "feat"
+    });
+    const response = await post(
+      entry.baseUrl,
+      "/api/deploy",
+      deployBody({ appFile: undefined })
+    );
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({
+      error:
+        "Could not resolve the application model: .radius/app.bicep is a symlink that points outside the repository, so Radius did not read it. Point it to a path inside the repository."
+    });
+    expect(h.runtime.owner.lookup()).toEqual({ kind: "missing" });
+    expect(h.monitorCalls).toEqual([]);
+  });
+
   it.each([null, 42, "../app.bicep", ""])(
     "rejects malformed HTTP model path %j before shared admission",
     async (appFile) => {
@@ -4688,6 +5205,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       const runGhWithStdin = vi.fn(unexpected);
       const dispatch = createDeployDispatchService({
         id: () => "legacy-contract",
+        environmentProvider: async () => "",
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: workflows.files,
         branchNotPushedKind: "branch-not-pushed",
@@ -5006,6 +5524,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
       };
       const dispatch = createDeployDispatchService({
         id: () => "execution",
+        environmentProvider: async () => "",
         verifyAppFileInput: async () => ({ parameterSecrets: true }),
         deployWorkflowFile: "run-rad-commands.yml",
         deployWorkflowFiles: [
@@ -5290,6 +5809,7 @@ describe("POST /api/deploy real-loopback HIT (RF-07)", () => {
     const workflowDispatches: string[][] = [];
     const dispatch = createDeployDispatchService({
       id: () => "execution",
+      environmentProvider: async () => "",
       verifyAppFileInput: async () => ({ parameterSecrets: true }),
       deployWorkflowFile: "run-rad-commands.yml",
       deployWorkflowFiles: [

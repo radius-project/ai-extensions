@@ -1,5 +1,5 @@
 export { generateVerifyWorkflow, verifyTemplateFile } from "./verify.js";
-export { AWS_RADIUS_TYPES } from "./aws-radius-release.js";
+export { AWS_BICEP_TYPES, AWS_RADIUS_TYPES } from "./aws-radius-release.js";
 export {
   generateDeployWorkflow,
   RADIUS_REF,
@@ -31,3 +31,7 @@ export {
   DELETE_AWS_FILE
 } from "./delete.js";
 export type { DeleteWorkflowFiles } from "./delete.js";
+export {
+  LEGACY_DEPLOY_WORKFLOW_FILE,
+  RADIUS_AUTHORED_WORKFLOW_PATHS
+} from "./authored.js";

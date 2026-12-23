@@ -1320,7 +1320,9 @@ describe("discoverResources", () => {
       "ignored server-authored command text"
     );
     const runButton = fakeTree(page.azureRemediation).find(
-      (element) => element.textContent === COMMAND_RUN_LABEL
+      (element) =>
+        element.tagName === "button" &&
+        element.textContent === COMMAND_RUN_LABEL
     );
     if (!runButton)
       throw new Error("unsupported remediation did not render Run");

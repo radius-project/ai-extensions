@@ -21,7 +21,8 @@ export function createDeploymentIdentityReader(ports: {
     repo: string,
     environment: string,
     runId: number,
-    workflow: "deploy" | "delete"
+    workflow: "deploy" | "delete",
+    running: boolean
   ): Promise<DeploymentApplicationIdentity> => {
     const unavailable = (reason: string): DeploymentApplicationIdentity => ({
       state: "unavailable",
@@ -109,11 +110,18 @@ export function createDeploymentIdentityReader(ports: {
           sequence = nextSequence;
         }
       }
-      return application ?
-          { state: "known", application }
-        : unavailable(
-            "Application identity is unavailable; the run's identity artifact is missing or expired."
-          );
+      if (application) return { state: "known", application };
+      // A deploy publishes its first identity artifact a few steps in, and a
+      // delete only when it finishes, so a running run has none yet.
+      if (running)
+        return {
+          state: "pending",
+          reason:
+            "The workflow run is in progress and hasn't reported its application yet."
+        };
+      return unavailable(
+        "Application identity is unavailable; the run's identity artifact is missing or expired."
+      );
     } catch (error) {
       return {
         state: "unavailable",

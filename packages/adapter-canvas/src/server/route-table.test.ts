@@ -171,6 +171,18 @@ const productionHandlers = {
         );
       }
     },
+    deployCopilot: {
+      status: () => {
+        throw new Error(
+          "unexpected Copilot deploy read from the route-table suite"
+        );
+      },
+      publish: () => {
+        throw new Error(
+          "unexpected Copilot hand-off from the route-table suite"
+        );
+      }
+    },
     awsTrustRepair: {
       repair: () => {
         throw new Error(
@@ -392,6 +404,7 @@ const productionHandlers = {
         repoId: 1
       }),
     activeDeleteOperation: () => null,
+    reserveMutation: async () => null,
     createOperation: () => ({ operationId: "op", currentStage: null }),
     buildDeleteStages: () => [],
     startOperation: () => ({
@@ -479,6 +492,7 @@ describe("server route ownership boundary", () => {
       "POST /api/abandon-deployment",
       "POST /api/deployment-cleanup-details",
       "POST /api/deploy/repair-aws-trust",
+      "POST /api/deploy/copilot",
       "POST /api/operations/:operationId/resume/:code",
       "POST /api/operations/:operationId/abandon",
       "POST /api/operations/:operationId/dismiss",

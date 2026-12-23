@@ -1,4 +1,7 @@
-import { admitEnvironmentDelete } from "@radius-project/core";
+import {
+  admitEnvironmentDelete,
+  pendingRunRefusal
+} from "@radius-project/core";
 import { observeVerificationStatus } from "../services/verification-status.js";
 import type { CanvasRequestContext } from "../request-context.js";
 import type { RouteHandlerRegistry } from "../route-table.js";
@@ -139,6 +142,8 @@ export async function handleDeleteEnvironment(
       {
         activeDeleteOperation: (repo, environment) =>
           dependencies.activeDeleteOperation(repo, environment),
+        reserveMutation: (repo, environment) =>
+          dependencies.reserveMutation({ repo, environment }),
         readActiveDeployment: (repo, environment) =>
           dependencies.resolveEnvDeployment(repo, environment, ""),
         discoverEnvironmentTarget: (repo, environment) =>
@@ -155,6 +160,30 @@ export async function handleDeleteEnvironment(
           code: "delete-operation-in-progress",
           operationId: existingDelete.operationId,
           operation: dependencies.toClientView(existingDelete)
+        })
+      );
+      return;
+    }
+    if (admission.kind === "mutation-in-progress") {
+      response.setHeader("Content-Type", "application/json");
+      response.writeHead(409);
+      response.end(
+        JSON.stringify({
+          error: pendingRunRefusal("The environment was not deleted."),
+          code: "deployment-mutation-in-progress",
+          environment: envName
+        })
+      );
+      return;
+    }
+    if (admission.kind === "mutation-unreadable") {
+      response.setHeader("Content-Type", "application/json");
+      response.writeHead(503);
+      response.end(
+        JSON.stringify({
+          error: `Could not check whether a deploy or delete is in progress in "${envName}" (${dependencies.redactDiagnostic(
+            dependencies.errorMessage(admission.error)
+          )}). The environment was not deleted. Try again.`
         })
       );
       return;

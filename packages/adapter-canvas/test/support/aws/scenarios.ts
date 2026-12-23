@@ -44,6 +44,7 @@ import { rollbackAwsSetupArtifacts } from "../../../src/server/services/aws-setu
 import { releaseRecordedAwsLock } from "../../../src/server/services/aws-recorded-lock.js";
 import { removeAwsDeployIdentityLock } from "../../../src/server/services/aws-deploy-identity-lock.js";
 import { runEnvironmentDeletion } from "../../../src/server/services/environment-deletion.js";
+import { githubEnvironmentStaysListed } from "../../../src/server/services/github-environment.js";
 import { createAwsTrustRepairService } from "../../../src/server/services/aws-trust-repair.js";
 import { honorStopBoundary } from "../../../src/server/services/operation-stop-boundary.js";
 import {
@@ -101,6 +102,12 @@ export interface AwsScenario {
   stopped: boolean;
   // Runs on every sleep, as a person acting while a run waits.
   onSleep: (() => Promise<void>) | null;
+  // Whether dev's GHCR state package exists. It is named by repository and
+  // environment, so a setup of dev again adopts the one that is there.
+  statePackage: boolean;
+  // Runs just before a deletion deletes the state package, after its check
+  // for an environment of the same name, as another session acting then.
+  beforeStatePackageDelete: (() => Promise<void>) | null;
   // An application is deployed to the environment, so the delete workflow's
   // guard refuses once its preflight passes.
   appsDeployed: boolean;
@@ -197,6 +204,8 @@ export async function createAwsScenario(
     clock,
     stopped: false,
     onSleep: null,
+    statePackage: true,
+    beforeStatePackageDelete: null,
     appsDeployed: false,
     executor: successfulSelectedGhExecutor({
       login: LOGIN,
@@ -566,11 +575,32 @@ export async function runDelete(
       outside.outside(`DELETE environment ${input.environment}`, true, () => ({
         outcome: scenario.github.deleteEnvironment(input.environment)
       })),
-    // Always deleted, even when an earlier run already deleted it. A real
-    // retry then gets a 404, which ghcr.ts accepts only when the token lists
+    // A package an earlier run already deleted answers not_found. A real
+    // retry gets a 404, which ghcr.ts accepts only when the token lists
     // read:packages (#1466).
-    deleteStatePackage: () =>
-      outside.outside("DELETE state package", true, () => "deleted" as const),
+    readGitHubEnvironmentExists: ({ repo, environment }) =>
+      githubEnvironmentStaysListed(repo, environment, {
+        runGh: (args) => outside.gh(args),
+        sleep: async (milliseconds) => {
+          scenario.clock.now += milliseconds;
+        }
+      }),
+    // A refused call is GitHub rejecting the DELETE for access, which deletes
+    // nothing.
+    deleteStatePackage: async ({ onDeleteRequest }) => {
+      await scenario.beforeStatePackageDelete?.();
+      await onDeleteRequest("sending");
+      try {
+        return await outside.outside("DELETE state package", true, () => {
+          if (!scenario.statePackage) return "not_found" as const;
+          scenario.statePackage = false;
+          return "deleted" as const;
+        });
+      } catch (error) {
+        await onDeleteRequest("refused");
+        throw error;
+      }
+    },
     reportStatePackageDeletionFailure: unexpected("package failure report"),
     readCredentialProvenance: () => [],
     readAzureIdentity: unexpected("Azure identity read"),

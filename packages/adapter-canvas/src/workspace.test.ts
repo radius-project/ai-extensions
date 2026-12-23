@@ -1233,6 +1233,25 @@ describe("hasRadiusApplicationModel", () => {
       await Promise.all([emptyWorkspace.cleanup(), missingWorkspace.cleanup()]);
     }
   });
+
+  it("counts a refused .radius model but not a refused root app.bicep", async () => {
+    const outside = await workspace({ "app.bicep": "extension radius\n" });
+    const linked = await workspace({ ".radius/README.md": "" });
+    const target = path.join(outside.dir, "app.bicep");
+    try {
+      await fs.symlink(target, path.join(linked.dir, "app.bicep"), "file");
+      expect(await hasRadiusApplicationModel(linked.dir)).toBe(false);
+
+      await fs.symlink(
+        target,
+        path.join(linked.dir, ".radius", "app.bicep"),
+        "file"
+      );
+      expect(await hasRadiusApplicationModel(linked.dir)).toBe(true);
+    } finally {
+      await Promise.all([outside.cleanup(), linked.cleanup()]);
+    }
+  });
 });
 
 // The origin record records the commit a model was generated from, and this
@@ -1748,6 +1767,135 @@ describe("workspaceSourceChangedSince", () => {
       );
       await fs.writeFile(path.join(dir, "src", "app.js"), "console.log(3)\n");
       commitAll(dir, "model and source");
+
+      expect(await workspaceSourceChangedSince(dir, first)).toBe(true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  const writeWorkflows = async (dir: string, files: readonly string[]) => {
+    await fs.mkdir(path.join(dir, ".github", "workflows"), {
+      recursive: true
+    });
+    for (const file of files) {
+      await fs.writeFile(
+        path.join(dir, ".github", "workflows", file),
+        "name: radius\n"
+      );
+    }
+  };
+
+  it.each([
+    [
+      "Azure",
+      [
+        "radius-verify-credentials.yml",
+        "run-rad-commands.yml",
+        "run-rad-commands-azure.yml",
+        "delete-application.yml",
+        "delete-azure.yml",
+        "delete-environment.yml",
+        "delete-environment-azure.yml"
+      ]
+    ],
+    [
+      "AWS",
+      [
+        "radius-verify-credentials.yml",
+        "run-rad-commands.yml",
+        "run-rad-commands-aws.yml",
+        "delete-application.yml",
+        "delete-aws.yml",
+        "delete-environment.yml",
+        "delete-environment-aws.yml"
+      ]
+    ]
+  ])(
+    "is false when later commits only wrote the Radius %s workflows",
+    async (_provider, files) => {
+      const { dir, first } = await checkout();
+      try {
+        await writeWorkflows(dir, files);
+        expect(await workspaceSourceChangedSince(dir, first)).toBe(false);
+        commitAll(dir, "add Radius workflows");
+        await fs.writeFile(
+          path.join(dir, ".github", "workflows", "run-rad-commands.yml"),
+          "name: radius v2\n"
+        );
+        commitAll(dir, "update Radius workflows");
+
+        expect(await workspaceSourceChangedSince(dir, first)).toBe(false);
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it("is false after Radius workflow syncs and a committed model refresh", async () => {
+    const { dir, first } = await checkout();
+    try {
+      for (const file of [
+        "radius-verify-credentials.yml",
+        "delete-environment-azure.yml",
+        "delete-aws.yml",
+        "run-rad-commands.yml"
+      ]) {
+        await writeWorkflows(dir, [file]);
+        commitAll(
+          dir,
+          `Update ${file} to match upstream Radius workflow templates`
+        );
+      }
+      await fs.mkdir(path.join(dir, ".radius"), { recursive: true });
+      await fs.writeFile(path.join(dir, ".radius", "app.origin.json"), "{}\n");
+      commitAll(dir, "Refresh the Radius model's source commit");
+
+      expect(await workspaceSourceChangedSince(dir, first)).toBe(false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is false when a later commit removed the legacy Radius deploy workflow", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "rad-drift-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir });
+    try {
+      git("init", "--quiet", "--initial-branch", "main");
+      git("config", "user.email", "radius@example.invalid");
+      git("config", "user.name", "Radius Test");
+      await fs.writeFile(path.join(dir, "app.js"), "console.log(1)\n");
+      await writeWorkflows(dir, ["radius-deploy.yml"]);
+      commitAll(dir, "source");
+      const first = git("rev-parse", "HEAD").toString().trim();
+      git("rm", "--quiet", ".github/workflows/radius-deploy.yml");
+      git("commit", "--quiet", "-m", "remove legacy workflow");
+
+      expect(await workspaceSourceChangedSince(dir, first)).toBe(false);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is true when the user's own workflow changed", async () => {
+    const { dir, first } = await checkout();
+    try {
+      await writeWorkflows(dir, ["build.yml"]);
+      expect(await workspaceSourceChangedSince(dir, first)).toBe(true);
+      commitAll(dir, "add build workflow");
+
+      expect(await workspaceSourceChangedSince(dir, first)).toBe(true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("is true when a source change rides along with Radius workflows", async () => {
+    const { dir, first } = await checkout();
+    try {
+      await writeWorkflows(dir, ["run-rad-commands.yml"]);
+      await fs.writeFile(path.join(dir, "src", "app.js"), "console.log(5)\n");
+      commitAll(dir, "workflows and source");
 
       expect(await workspaceSourceChangedSince(dir, first)).toBe(true);
     } finally {

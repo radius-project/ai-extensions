@@ -73,6 +73,12 @@ describe("credentialFormMarkup", () => {
     expect(credentialFormMarkup()).toMatch(/id="save-cred-btn"[^>]*disabled/);
   });
 
+  it("holds a hidden alert for save errors directly above the save action", () => {
+    expect(credentialFormMarkup()).toMatch(
+      /<div id="cred-save-error"[^>]*role="alert" hidden[^>]*><\/div>\s*<div[^>]*>\s*<button id="save-cred-btn"/
+    );
+  });
+
   it("declares every element id exactly once so the node can be relocated", () => {
     const ids = [...credentialFormMarkup().matchAll(/id="([^"]+)"/g)].map(
       (match) => match[1]

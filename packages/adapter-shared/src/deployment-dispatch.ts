@@ -29,7 +29,8 @@ import {
 } from "@radius-project/core";
 import {
   commandsMatchWorkflowApplication,
-  literalWorkflowApplication
+  literalWorkflowApplication,
+  secureParamProblems
 } from "@radius-project/core";
 
 // Second runtime stage of a background deploy: everything between "we have a
@@ -121,7 +122,8 @@ export interface DeployDispatchDependencies {
     branch: string,
     environment: string,
     log: (message: string) => void,
-    onWorkflowWritten: (file: string) => void
+    onWorkflowWritten: (file: string) => void,
+    provider: string
   ): Promise<void>;
   ensureWorkflowsCurrent(
     repo: string,
@@ -136,6 +138,12 @@ export interface DeployDispatchDependencies {
     environment: string,
     provider: string
   ): Promise<DeployWorkflowContract>;
+  // The provider the GitHub environment was set up for, from its own
+  // variables: "" when it names neither. Throws when they can't be read.
+  environmentProvider(
+    repo: string,
+    environment: string
+  ): Promise<"azure" | "aws" | "">;
   // Suspends for `ms` so a dispatch can wait out GitHub's workflow
   // registration delay (#767: a just-authored/updated workflow file 404s on
   // `gh workflow run` for a short window after it is committed, because
@@ -205,6 +213,7 @@ export interface DeployDispatchService {
 const REQUIRED_DEPENDENCIES: readonly (keyof DeployDispatchDependencies)[] = [
   "id",
   "verifyAppFileInput",
+  "environmentProvider",
   "getBranchHeadSha",
   "getDefaultBranch",
   "runGh",
@@ -330,7 +339,10 @@ export function createDeployDispatchService(
     request: DeployDispatchRequest,
     environment: string,
     dispatchArgs: string[]
-  ): Promise<Record<string, string>> => {
+  ): Promise<{
+    secretParams: Record<string, string>;
+    unsatisfied: Record<string, string>;
+  }> => {
     const { entry, repo, branch, appFile, log } = request;
     entry.state.deployAppName = "";
     const bicepSource = await dependencies.fetchFileForSelection(
@@ -353,6 +365,12 @@ export function createDeployDispatchService(
     const resolved = dependencies.resolveDeployParams(parsed);
     const { public: publicParams, secret: secretParams } =
       dependencies.partitionParams(parsed, resolved);
+    // Secure parameters deploy can't generate. Each must already be stored.
+    const unsatisfied = Object.fromEntries(
+      Object.entries(secureParamProblems(parsed)).filter(
+        ([name]) => !(name in resolved)
+      )
+    );
     const literal = literalWorkflowApplication(bicepSource);
     const appName = literal || dependencies.extractAppName(bicepSource);
     entry.state.deployAppName = appName;
@@ -388,7 +406,7 @@ export function createDeployDispatchService(
         "The deployment identity title exceeds the supported 256-character budget. Shorten the environment name. No workflow was dispatched."
       );
     log("Deploying with rad commands: " + commands.join("  |  "));
-    return secretParams;
+    return { secretParams, unsatisfied };
   };
 
   // Fail fast (with clear, actionable guidance) when the selected branch has
@@ -820,6 +838,36 @@ export function createDeployDispatchService(
         return { dispatched: false };
       }
 
+      // The dispatcher runs the job of the environment's provider, not the
+      // request's, unless the request binds it. An Azure request for an AWS
+      // environment would deploy a model prepared for Azure to AWS, so a
+      // request must match the provider the environment was set up for.
+      let savedProvider: "azure" | "aws" | "";
+      try {
+        savedProvider = await dependencies.environmentProvider(
+          repo,
+          envForDeploy
+        );
+      } catch (error) {
+        assertDispatchCurrent(request);
+        const message = `Could not read which cloud environment "${envForDeploy}" is set up for (${dependencies.errorMessage(error)}), so nothing was deployed. Retry the deploy.`;
+        log("❌ " + message);
+        entry.state.deployError = redactCredentials(message);
+        entry.state.deployErrorKind = "workflow-preflight-failed";
+        entry.state.deployStatus = "failed";
+        return { dispatched: false };
+      }
+      assertDispatchCurrent(request);
+      if (savedProvider && savedProvider !== provider) {
+        const name = (value: string) => (value === "aws" ? "AWS" : "Azure");
+        const message = `Environment "${envForDeploy}" is set up for ${name(savedProvider)}, but this deploy asked for ${name(provider)}, so nothing was deployed. Deploy again with provider "${savedProvider}".`;
+        log("❌ " + message);
+        entry.state.deployError = redactCredentials(message);
+        entry.state.deployErrorKind = "workflow-preflight-failed";
+        entry.state.deployStatus = "failed";
+        return { dispatched: false };
+      }
+
       // After the branch check on purpose: an unpushed branch is the cheaper,
       // more local failure, and reporting federated credentials first would name
       // the wrong blocker.
@@ -878,12 +926,13 @@ export function createDeployDispatchService(
         log("❌ " + entry.state.deployError);
       };
       let secretParams: Record<string, string>;
+      let unsatisfied: Record<string, string>;
       try {
-        secretParams = await prepareRadCommands(
+        ({ secretParams, unsatisfied } = await prepareRadCommands(
           request,
           envForDeploy,
           dispatchArgs
-        );
+        ));
         assertDispatchCurrent(request);
       } catch (error) {
         assertDispatchCurrent(request);
@@ -906,7 +955,8 @@ export function createDeployDispatchService(
           log,
           (file) => {
             if (file === deployWorkflowFile) publishedDispatcher = true;
-          }
+          },
+          provider
         );
         assertDispatchCurrent(request);
       } catch (e) {
@@ -953,7 +1003,10 @@ export function createDeployDispatchService(
         );
         return { dispatched: false };
       }
-      if (Object.keys(secretParams).length > 0) {
+      if (
+        Object.keys(secretParams).length > 0 ||
+        Object.keys(unsatisfied).length > 0
+      ) {
         try {
           // The workflow reads secure parameters only from environment
           // secrets, never from dispatch inputs, so a missing one would fail
@@ -965,6 +1018,7 @@ export function createDeployDispatchService(
             branch: deployRef,
             parameterSecrets: contract.parameterSecrets,
             secretParams,
+            unsatisfied,
             log,
             assertCurrent: () => assertDispatchCurrent(request)
           });

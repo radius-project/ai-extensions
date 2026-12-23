@@ -21,7 +21,8 @@ import path from "node:path";
 import {
   GENERATED_MODEL_PATHS,
   IGNORED_SOURCE_DIRS,
-  isStagingDirName
+  isStagingDirName,
+  RADIUS_AUTHORED_WORKFLOW_PATHS
 } from "@radius-project/core";
 import type { CanvasState } from "./shared.js";
 
@@ -531,17 +532,23 @@ export async function hasRadiusApplicationModel(
   workspacePath: string | null | undefined
 ): Promise<boolean> {
   // `.radius` is Radius-owned, so any non-empty model is an activation signal
-  // even before it compiles. The ambiguous root filename must prove it is Radius.
-  const radiusModel = await readWorkspaceFile(
-    workspacePath,
-    WORKSPACE_BICEP_PATHS[0]
-  );
-  if (radiusModel?.trim()) return true;
+  // even before it compiles. A refused symlink is one too: the graph and deploy
+  // report the refusal. The ambiguous root filename must prove it is Radius,
+  // which a refused symlink cannot do.
+  try {
+    const radiusModel = await readWorkspaceFile(
+      workspacePath,
+      WORKSPACE_BICEP_PATHS[0]
+    );
+    if (radiusModel?.trim()) return true;
+  } catch {
+    return true;
+  }
 
   const legacyModel = await readWorkspaceFile(
     workspacePath,
     WORKSPACE_BICEP_PATHS[1]
-  );
+  ).catch(() => null);
   return legacyModel ? isLegacyRadiusAppModel(legacyModel) : false;
 }
 
@@ -754,35 +761,41 @@ export async function workspaceSourceRevision(
 }
 
 // Whether application source changed between `sinceCommit` and the current
-// working tree, ignoring paths the generator owns. This includes committed,
-// staged, unstaged, and untracked source so a model cannot be reported current
-// merely because newer work has not been committed yet.
+// working tree, ignoring paths the generator owns and the workflows Radius
+// writes. This includes committed, staged, unstaged, and untracked source so a
+// model cannot be reported current merely because newer work has not been
+// committed yet.
 //
-// The exclusion is the point: committing a freshly generated model advances HEAD
-// past the commit that model recorded, so a plain commit comparison would make
-// every committed model instantly stale, regenerate it, and stale it again on
-// the next commit. Only .radius/ changed in that commit, so this reports false.
+// The exclusions are the point: committing a freshly generated model advances
+// HEAD past the commit that model recorded, so a plain commit comparison would
+// make every committed model instantly stale, regenerate it, and stale it again
+// on the next commit. Only .radius/ changed in that commit, so this reports
+// false. The same holds for commits of the workflows Radius writes during setup
+// and deploy. Workflows the user wrote still count.
 export async function workspaceSourceChangedSince(
   workspacePath: string | null | undefined,
   sinceCommit: string | null | undefined
 ): Promise<boolean | undefined> {
   if (!workspacePath || !sinceCommit) return undefined;
+  const sourcePaths = [
+    "--",
+    ".",
+    ...GENERATED_PATHS.map((path) => `:(exclude)${path}`),
+    // GitHub reads workflows only from the repository root.
+    ...RADIUS_AUTHORED_WORKFLOW_PATHS.map((path) => `:(top,exclude)${path}`)
+  ];
   const result = await runGitResult(workspacePath, [
     "diff",
     "--name-only",
     sinceCommit,
-    "--",
-    ".",
-    ...GENERATED_PATHS.map((path) => `:(exclude)${path}`)
+    ...sourcePaths
   ]);
   if (!result.ok) return undefined;
   const untracked = await runGitResult(workspacePath, [
     "ls-files",
     "--others",
     "--exclude-standard",
-    "--",
-    ".",
-    ...GENERATED_PATHS.map((path) => `:(exclude)${path}`)
+    ...sourcePaths
   ]);
   if (!untracked.ok) return undefined;
   return result.stdout.length > 0 || untracked.stdout.length > 0;

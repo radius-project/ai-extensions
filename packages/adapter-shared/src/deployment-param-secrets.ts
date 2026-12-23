@@ -1,4 +1,8 @@
-import { redactCredentials } from "@radius-project/core";
+import {
+  BARE_GH_COMMAND_PRESENTATION,
+  displayGhCommand,
+  redactCredentials
+} from "@radius-project/core";
 import type {
   DeployCommandOptions,
   DeployCommandResult
@@ -71,6 +75,9 @@ export interface DeployParamSecretRequest {
   // Generated values keyed by parameter name. Only the ones the environment
   // doesn't have yet are stored.
   secretParams: Readonly<Record<string, string>>;
+  // Secure parameters deploy can't generate, each with the reason. The deploy
+  // stops unless the environment already stores each one.
+  unsatisfied?: Readonly<Record<string, string>>;
   log(message: string): void;
   assertCurrent(): void;
 }
@@ -133,6 +140,7 @@ export async function provisionDeployParamSecrets(
   const environmentUrl = environmentPath(repo, environment);
   const lockPath = `${environmentUrl}/variables/${DEPLOY_PARAM_LOCK_VARIABLE}`;
   const names = Object.keys(request.secretParams);
+  const unsatisfied = Object.entries(request.unsatisfied ?? {});
   const legacy = !request.parameterSecrets;
   const missingParameter = (parameter: string) =>
     `The deploy would fail for a missing required parameter (${parameter}), so it was not started.`;
@@ -167,6 +175,21 @@ export async function provisionDeployParamSecrets(
         }))
       ];
   const updateHint = `update the Radius deploy workflows on branch "${branch}" (commit the current templates, using a pull request if the branch is protected), then retry.`;
+  const cannotGenerate = (parameter: string, problem: string): string =>
+    `Deploy can't generate a value for the secure parameter "${parameter}": ${problem}.`;
+  const storeYourself = (parameter: string): string => {
+    const secret = deployParamSecretName(parameter);
+    const command = displayGhCommand(BARE_GH_COMMAND_PRESENTATION, [
+      "secret",
+      "set",
+      secret,
+      "--env",
+      environment,
+      "--repo",
+      repo
+    ]);
+    return `Store a value that meets its rules as the environment secret ${secret} (${command}), or fix the parameter's rules in the model, then retry.`;
+  };
 
   // Leaves the lock set: GitHub may still store the value, and another deploy
   // must not store a different one meanwhile. GitHub ends any REST request
@@ -182,7 +205,7 @@ export async function provisionDeployParamSecrets(
   const nothingToWrite = (): null => {
     if (legacy)
       log(
-        `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${names.join(", ")}), ${updateHint}`
+        `⚠ The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, which can't be changed here. If the deploy fails for a missing parameter (${[...names, ...unsatisfied.map(([name]) => name)].join(", ")}), ${updateHint}`
       );
     return null;
   };
@@ -205,6 +228,25 @@ export async function provisionDeployParamSecrets(
       throw new Refusal(
         `The deploy workflows on branch "${branch}" can't read the secrets this environment stores for ${stored.join(", ")}. To deploy, ${updateHint}`
       );
+    // Without a stored value, the deploy would fail for the missing parameter.
+    const refusals =
+      legacy ?
+        present.has(LEGACY_DEPLOY_PARAMS_SECRET) ?
+          []
+        : unsatisfied.map(
+            ([parameter, problem]) =>
+              `${cannotGenerate(parameter, problem)} The deploy workflows on branch "${branch}" read secure parameters only from ${LEGACY_DEPLOY_PARAMS_SECRET}, so fix the parameter's rules in the model, or ${updateHint}`
+          )
+      : unsatisfied
+          .filter(
+            ([parameter]) => !present.has(deployParamSecretName(parameter))
+          )
+          .map(
+            ([parameter, problem]) =>
+              `${cannotGenerate(parameter, problem)} ${storeYourself(parameter)}`
+          );
+    if (refusals.length > 0)
+      throw new Refusal(`${refusals.join(" ")} The deploy was not started.`);
     return wanted.filter(({ secret }) => !present.has(secret));
   };
 

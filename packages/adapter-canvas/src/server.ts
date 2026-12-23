@@ -235,11 +235,16 @@ import type { EnvironmentsDependencies } from "./server/routes/environments-type
 import { createDeployRequestService } from "./server/services/deploy-request.js";
 import { createDeployModelSource } from "./server/services/deploy-model-source.js";
 import { radiusModelingNodeCommand } from "./skill.js";
-import { deployPreparationPrompt } from "./deploy-tools.js";
+import {
+  deployPreparationPrompt,
+  type DeploymentPreparation
+} from "./deploy-tools.js";
+import { createDeployCopilotService } from "./server/services/deploy-copilot.js";
 import { createPlannedGraphRecoveryService } from "./server/services/deploy-planned-graph.js";
 import { toGhCommandResult } from "./server/services/gh-command-result.js";
 import {
   deleteGitHubEnvironmentIdempotent as deleteGitHubEnvironmentPrimitive,
+  githubEnvironmentStaysListed,
   selectedEnvironmentReader
 } from "./server/services/github-environment.js";
 
@@ -264,6 +269,7 @@ import {
   withCredentialProvenanceLock
 } from "./credential-provenance.js";
 import type { GitHubEnvDeletionOutcome } from "./server/services/environment-deletion.js";
+import { holdMutationDuringEnvironmentDeletion } from "./server/services/environment-deletion-mutation.js";
 import { createDeploymentAbandonmentService } from "./server/services/deployment-abandonment.js";
 import type { DeploymentRow } from "./server/services/deployment-resolver.js";
 
@@ -1563,6 +1569,12 @@ function productionEnvironmentDeletionPorts(
       readAwsEnvironmentPolicy(input, { runAws: runAwsCli }),
     deleteGitHubEnvironment: (input) =>
       deleteGitHubEnvironmentIdempotent(input.repo, input.environment),
+    readGitHubEnvironmentExists: ({ repo, environment }) =>
+      githubEnvironmentStaysListed(repo, environment, {
+        runGh: (args) => runGhForDeploy(args),
+        sleep: (milliseconds) =>
+          new Promise((resolve) => setTimeout(resolve, milliseconds))
+      }),
     deleteStatePackage: createStatePackageDeletion({
       stateRegistryForEnvironment,
       getCredentials: getGhPackageCredentials,
@@ -1921,11 +1933,13 @@ export function createProductionCanvasServerRuntime(
       ) {
         return null;
       }
+      // A refused model is a revision too, so the page rebuilds the graph and
+      // shows the refusal.
       const model = await resolveWorkspaceBicep(
         state,
         state.graphTargetRepo,
         state.graphBranch
-      );
+      ).catch((error: unknown) => ({ content: errorMessage(error) }));
       // Model content only: the revision must not move when a staged-artifact
       // fingerprint changes, or every stage would look like a model edit.
       return model ? graphDefinitionHash(model.content, "") : null;
@@ -2136,6 +2150,9 @@ export function createProductionCanvasServerRuntime(
     get deployRequest() {
       return deployRequestService;
     },
+    get deployCopilot() {
+      return deployCopilotService;
+    },
     get abandonment() {
       return deploymentAbandonmentService;
     }
@@ -2328,6 +2345,7 @@ export function createProductionCanvasServerRuntime(
       resolveEnvDeployment(repo, environment, appName),
     logError: (message) => console.error(message),
     discoverEnvironmentTarget: createEnvironmentTargetReader(runCommand),
+    reserveMutation: (target) => options.reserveDeploymentMutation(target),
     activeDeleteOperation: (repo, environment) => {
       return matchDeleteOperationEnvironment(
         operations.running(repo),
@@ -2440,8 +2458,11 @@ export function createProductionCanvasServerRuntime(
           > = createInstanceRequestCoordinator(
             instanceId,
             () => baseUrl,
-            environmentDeletionPorts ??
-              productionEnvironmentDeletionPorts(awsEnvironmentAccess),
+            holdMutationDuringEnvironmentDeletion(
+              environmentDeletionPorts ??
+                productionEnvironmentDeletionPorts(awsEnvironmentAccess),
+              options.reserveDeploymentMutation
+            ),
             {
               executionOwner,
               createExecution: environment.createExecution,
@@ -2513,6 +2534,20 @@ export function createProductionCanvasServerRuntime(
     readRepository: readDeployModelFromRepository,
     redactDiagnostic: redactGhCredentials
   });
+  const queueDeployPreparation = async (
+    preparation: DeploymentPreparation
+  ): Promise<{ status: number; error?: string }> => {
+    const message = deployPreparationPrompt(
+      preparation,
+      radiusModelingNodeCommand()
+    );
+    return message.ok ?
+        invokeSessionPrompt(sessionPromptHandler, {
+          prompt: message.prompt,
+          displayPrompt: message.displayPrompt
+        })
+      : { status: 400, error: message.error };
+  };
   const deployRequestService = createDeployRequestService({
     runtime: deploymentRuntime,
     plannedGraph: createPlannedGraphRecoveryService({
@@ -2540,11 +2575,17 @@ export function createProductionCanvasServerRuntime(
     reportError: (error) =>
       console.error(redactGhCredentials(errorMessage(error))),
     errorMessage,
-    queuePreparation: (preparation) =>
-      invokeSessionPrompt(
-        sessionPromptHandler,
-        deployPreparationPrompt(preparation, radiusModelingNodeCommand())
-      )
+    queuePreparation: queueDeployPreparation
+  });
+  const deployCopilotService = createDeployCopilotService({
+    runtime: deploymentRuntime,
+    readInstanceEntry: (instanceId) => {
+      const entry = canvasServer.instances.get(instanceId);
+      if (entry) deploymentViews.refresh(instanceId, entry.state);
+      return entry;
+    },
+    isValidRepoSlug,
+    queuePreparation: queueDeployPreparation
   });
 
   const abandonment = createDeploymentAbandonmentService({

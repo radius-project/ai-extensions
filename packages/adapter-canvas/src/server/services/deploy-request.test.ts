@@ -173,10 +173,12 @@ describe("deployment HTTP request adapter", () => {
     const MODEL =
       "resource app 'Radius.Core/applications@2025-08-01-preview' = {}\n";
     const needs =
-      "This app is not ready to deploy to Azure yet, so nothing was deployed.";
-    const ask = "plan my app for Azure and make it ready to deploy";
-    const next =
-      "commit and push the changes in .radius/, and select Deploy again.";
+      "This app is not ready to deploy to Azure yet, so nothing was deployed yet.";
+    const ask = "plan my app for Azure, make it ready to deploy, and deploy it";
+    const handed =
+      "It asks you before it commits and pushes, and then it deploys.";
+    const unpublished =
+      "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Nothing was deployed yet.";
     // The model and its origin record from one source.
     function files(
       record: Record<string, string> | undefined,
@@ -221,8 +223,9 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error: `${needs} Copilot is planning it for Azure and making it ready to deploy in the chat. When Copilot finishes, ${next}`,
-          severity: "info"
+          error: `${needs} Copilot is planning it for Azure, making it ready to deploy, and publishing it in the chat. ${handed}`,
+          severity: "info",
+          copilot: { since: 0 }
         }
       });
       expect(h.dependencies.queuePreparation).toHaveBeenCalledOnce();
@@ -233,9 +236,54 @@ describe("deployment HTTP request adapter", () => {
           environment: "production",
           provider: "azure"
         },
-        stages: ["plan", "complete"]
+        stages: ["plan", "complete"],
+        paths: [".radius"]
       });
       expectNoDeployment(h);
+    });
+
+    it("names only Complete when the model is already planned", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "plan", provider: "azure" })
+      );
+      expect(await deploy(h)).toMatchObject({
+        status: 409,
+        body: {
+          error: `${needs} Copilot is making it ready to deploy and publishing it in the chat. ${handed}`
+        }
+      });
+      expect(h.dependencies.queuePreparation.mock.calls[0][0].stages).toEqual([
+        "complete"
+      ]);
+    });
+
+    it("hands Copilot the newest deploy of the target, so the page waits for a later one", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "complete", provider: "azure" })
+      );
+      h.dependencies.readModelOnGitHub.mockImplementation(
+        files({ stage: "complete", provider: "azure" }, false)
+      );
+      expect(await deploy(h)).toMatchObject({ status: 200 });
+      h.finished.resolve();
+      const found = h.runtime.owner.lookupTarget({
+        repo: "acme/widgets",
+        environment: "production"
+      });
+      if (found.kind !== "found") throw new Error("No deploy was admitted.");
+      await vi.waitFor(() =>
+        expect(h.runtime.owner.hasActiveWork()).toBe(false)
+      );
+      h.dependencies.readModelOnGitHub.mockImplementation(
+        files({ stage: "model" }, false, "earlier model")
+      );
+      expect(await deploy(h)).toMatchObject({
+        status: 409,
+        body: { copilot: { since: found.invocation.generation } }
+      });
+      expect(found.invocation.generation).toBeGreaterThan(0);
     });
 
     it("names the stages without a prompt for a model read from GitHub", async () => {
@@ -246,7 +294,7 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error: `${needs} Open a Copilot session on branch feature of acme/widgets, ask Copilot to "${ask}", then ${next}`,
+          error: `${needs} Open a Copilot session on branch feature of acme/widgets, and ask Copilot to "${ask}".`,
           severity: "info"
         }
       });
@@ -266,7 +314,7 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error: `${needs} Radius could not ask Copilot to do this. Could not reach the Copilot session to run this command. In the chat, ask Copilot to "${ask}", then ${next}`
+          error: `${needs} Radius could not ask Copilot to do this. Could not reach the Copilot session to run this command. In the chat, ask Copilot to "${ask}".`
         }
       });
       expectNoDeployment(h);
@@ -371,7 +419,7 @@ describe("deployment HTTP request adapter", () => {
       h.finished.resolve();
     });
 
-    it("refuses a ready worktree model while GitHub has an earlier model", async () => {
+    it("hands a ready worktree model that GitHub does not have to Copilot", async () => {
       const h = harness();
       h.dependencies.readModelForSelection.mockImplementation(
         files({ stage: "complete", provider: "azure" })
@@ -382,16 +430,25 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toEqual({
         status: 409,
         body: {
-          error:
-            "Your app is ready to deploy, but deployments run from GitHub, and branch feature on GitHub does not have these changes yet. Commit and push the changes in .radius/, then select Deploy again. Nothing was deployed.",
-          severity: "info"
+          error: `${unpublished} Copilot is publishing it in the chat. ${handed}`,
+          severity: "info",
+          copilot: { since: 0 }
         }
       });
-      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      expect(h.dependencies.queuePreparation).toHaveBeenCalledWith({
+        target: expect.objectContaining({
+          repo: "acme/widgets",
+          branch: "feature",
+          environment: "production",
+          provider: "azure"
+        }),
+        stages: [],
+        paths: [".radius"]
+      });
       expectNoDeployment(h);
     });
 
-    it("refuses a ready worktree model while GitHub has no model", async () => {
+    it("hands Copilot a ready worktree model while GitHub has no model", async () => {
       const h = harness();
       h.dependencies.readModelForSelection.mockImplementation(
         files({ stage: "complete", provider: "azure" })
@@ -399,12 +456,27 @@ describe("deployment HTTP request adapter", () => {
       expect(await deploy(h)).toMatchObject({
         status: 409,
         body: {
-          error: expect.stringContaining("does not have these changes yet")
+          error: expect.stringContaining("does not have these changes yet"),
+          copilot: { since: 0 }
         }
       });
       expect(h.dependencies.readModelOnGitHub).toHaveBeenCalledOnce();
-      expect(h.dependencies.queuePreparation).not.toHaveBeenCalled();
+      expect(h.dependencies.queuePreparation).toHaveBeenCalledOnce();
       expectNoDeployment(h);
+    });
+
+    it("says what to ask Copilot when the ready model's prompt is refused", async () => {
+      const h = harness();
+      h.dependencies.readModelForSelection.mockImplementation(
+        files({ stage: "complete", provider: "azure" })
+      );
+      h.dependencies.queuePreparation.mockResolvedValue({ status: 400 });
+      expect(await deploy(h)).toEqual({
+        status: 409,
+        body: {
+          error: `${unpublished} Radius could not ask Copilot to do this. The session did not accept the prompt. In the chat, ask Copilot to "commit and push the changes in .radius/, and deploy my app".`
+        }
+      });
     });
 
     it("deploys a ready worktree model that GitHub has", async () => {

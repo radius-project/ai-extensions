@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   ABANDONED_DEPLOYMENT_DESCRIPTION,
+  deploymentIdentityRefusal,
   type DeploymentApplicationIdentity
 } from "@radius-project/core";
+import { createDeploymentIdentityReader } from "./deployment-identity.js";
 import { createDeploymentLookup } from "./deployment-lookup.js";
 import { cleanupMarker } from "./deployment-cleanup-marker.js";
 import { createDeploymentRepository } from "./deployment-repository.js";
@@ -13,6 +15,7 @@ const REPO = "octo/app";
 const ENVIRONMENT = "dev";
 const DEPLOY_WORKFLOW = "run-rad-commands.yml";
 const DELETE_WORKFLOW = "delete-application.yml";
+const NOW = Date.parse("2026-12-18T12:00:00Z");
 const unexpectedRepository = createDeploymentRepository({
   execute: () => {
     throw new Error("Unexpected repository read");
@@ -164,8 +167,39 @@ interface RecordFixture {
   headSha?: string;
   runId?: number;
   runRepository?: string;
+  runTitle?: string;
+  /** The record's `created_at`, read only when no status links a run. */
+  createdAt?: string;
   runError?: Error;
+  /** Jobs pages per attempt; by default every attempt reached control plane setup. */
+  jobs?: readonly unknown[] | Error;
 }
+
+const reachedSetup = {
+  total_count: 1,
+  jobs: [
+    {
+      status: "completed",
+      steps: [{ name: "Set up control plane", conclusion: "failure" }]
+    }
+  ]
+};
+const stoppedAtPreflight = {
+  total_count: 2,
+  jobs: [
+    {
+      status: "completed",
+      steps: [{ name: "Determine provider", conclusion: "success" }]
+    },
+    {
+      status: "completed",
+      steps: [
+        { name: "Check AWS deployment inputs", conclusion: "failure" },
+        { name: "Set up control plane", conclusion: "skipped" }
+      ]
+    }
+  ]
+};
 
 const activeRecord: RecordFixture = {
   state: "in_progress",
@@ -218,6 +252,28 @@ function resolver(
         [record.state, record.logUrl ?? "", record.description ?? ""].join("\t")
       );
     }
+    const recordMatch = /\/deployments\/(\d+)$/.exec(path);
+    if (recordMatch) {
+      const record = records[recordMatch[1]];
+      if (record?.createdAt === undefined)
+        throw new Error(`unexpected record read ${recordMatch[1]}`);
+      return Promise.resolve(record.createdAt);
+    }
+    const jobsMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs/.exec(
+      path
+    );
+    if (jobsMatch) {
+      const record = Object.values(records).find((candidate) =>
+        candidate.logUrl?.endsWith(`/runs/${jobsMatch[1]}`)
+      );
+      if (!record) throw new Error(`missing jobs for run ${jobsMatch[1]}`);
+      if (record.jobs instanceof Error) return Promise.reject(record.jobs);
+      return Promise.resolve(
+        JSON.stringify(
+          record.jobs ? record.jobs[Number(jobsMatch[2]) - 1] : reachedSetup
+        )
+      );
+    }
     const runMatch = /\/actions\/runs\/(\d+)/.exec(path);
     if (runMatch) {
       const record = Object.values(records).find((candidate) =>
@@ -234,7 +290,7 @@ function resolver(
           record.runConclusion ?? "",
           record.runAttempt ?? "",
           record.headSha ?? "",
-          "",
+          record.runTitle ?? "",
           record.runId ?? runMatch[1],
           record.runRepository ?? REPO,
           "workflow_dispatch"
@@ -256,7 +312,8 @@ function resolver(
           },
         ghOrThrow,
         deployWorkflowFile: DEPLOY_WORKFLOW,
-        deleteWorkflowFile: DELETE_WORKFLOW
+        deleteWorkflowFile: DELETE_WORKFLOW,
+        now: () => NOW
       }).listEnvDeployment(REPO, ENVIRONMENT, ""),
     resolve: (appName = "radius-app") =>
       createDeploymentLookup({
@@ -270,7 +327,8 @@ function resolver(
         ghOrThrow,
         deployWorkflowFile: DEPLOY_WORKFLOW,
         deleteWorkflowFile: DELETE_WORKFLOW,
-        maxParallelRecords: options.maxParallelRecords ?? 10
+        maxParallelRecords: options.maxParallelRecords ?? 10,
+        now: () => NOW
       }).resolveEnvDeployment(REPO, ENVIRONMENT, appName)
   };
 }
@@ -548,7 +606,8 @@ describe("resolveEnvironmentDeployment", () => {
       let runReads = 0;
       h.ghOrThrow.mockImplementation(async (args) => {
         const response = await read(args);
-        if (!args[1].includes("/actions/runs/")) return response;
+        if (!args[1].includes("/actions/runs/") || args[1].includes("/jobs"))
+          return response;
         if (++runReads === 1) return response;
         const fields = response.split("\t");
         fields[index] = value;
@@ -1305,7 +1364,15 @@ describe("resolveEnvironmentDeployment", () => {
   });
 
   it.each([
-    ["no status or run URL", { state: "" }],
+    [
+      "no status or run URL for over five minutes",
+      { state: "", createdAt: "2026-12-18T11:54:59Z" }
+    ],
+    ["no status or a readable creation time", { state: "", createdAt: "" }],
+    [
+      "a creation time far ahead of the local clock",
+      { state: "", createdAt: "2027-01-18T12:00:00Z" }
+    ],
     [
       "a non-Actions target URL",
       { state: "pending", logUrl: "https://example.test/deployment" }
@@ -1437,6 +1504,279 @@ describe("resolveEnvironmentDeployment", () => {
         maxParallelRecords: 10
       }).resolveEnvDeployment(REPO, ENVIRONMENT, "app")
     ).rejects.toBe(failure);
+  });
+});
+
+describe("runs that failed before changing anything", () => {
+  const run = (
+    runId: number,
+    overrides: Partial<RecordFixture> = {}
+  ): RecordFixture => ({
+    state: "failure",
+    logUrl: `https://github.com/${REPO}/actions/runs/${runId}`,
+    runPath: DEPLOY_WORKFLOW,
+    runStatus: "completed",
+    runConclusion: "failure",
+    runAttempt: 1,
+    headSha: "a".repeat(40),
+    ...overrides
+  });
+  const stopped = (runId: number, overrides: Partial<RecordFixture> = {}) =>
+    run(runId, { jobs: [stoppedAtPreflight], ...overrides });
+  const healthy = run(40, { state: "success", runConclusion: "success" });
+  const jobReads = (h: ReturnType<typeof resolver>) =>
+    h.ghOrThrow.mock.calls.filter(([args]) => args[1].includes("/jobs")).length;
+
+  it("keeps the running app listed and notes the failed deploy", async () => {
+    // A dispatched deploy run has two records: the detect job and the deploy job.
+    const records = { "10": stopped(50), "9": stopped(50), "8": healthy };
+    const h = resolver(["10", "9", "8"], records);
+    const note = {
+      workflow: "deploy",
+      runUrl: `https://github.com/${REPO}/actions/runs/50`
+    };
+    expect(await h.list()).toMatchObject({
+      deployment: {
+        deploymentId: "8",
+        status: "success",
+        identity: { state: "known", application: "radius-app" },
+        preflightFailure: note
+      },
+      selection: { deploymentId: "8", runId: 40 },
+      incomplete: false
+    });
+    expect(jobReads(h)).toBe(1);
+    // A delete must still name the newest record, the failed run's deploy job.
+    expect((await h.list()).deployment?.deleteAnchor).toEqual({
+      deploymentId: "10",
+      runUrl: `https://github.com/${REPO}/actions/runs/50`,
+      runAttempt: 1
+    });
+    // Delete and cleanup resolve the same row the listing offered.
+    expect(await h.resolve()).toMatchObject({
+      deploymentId: "8",
+      status: "success",
+      preflightFailure: note
+    });
+  });
+
+  it("notes the newest of several stopped runs, including a delete", async () => {
+    const h = resolver(["11", "10", "8"], {
+      "11": stopped(51, { runPath: DELETE_WORKFLOW }),
+      "10": stopped(50, { runConclusion: "cancelled" }),
+      "8": healthy
+    });
+    for (const result of [(await h.list()).deployment, await h.resolve()])
+      expect(result).toMatchObject({
+        deploymentId: "8",
+        status: "success",
+        preflightFailure: {
+          workflow: "delete",
+          runUrl: `https://github.com/${REPO}/actions/runs/51`
+        },
+        deleteAnchor: { deploymentId: "11", runAttempt: 1 }
+      });
+  });
+
+  it("keeps a deploy that failed partway as the current row", async () => {
+    const h = resolver(["10", "9"], { "10": stopped(50), "9": run(49) });
+    expect(await h.list()).toMatchObject({
+      deployment: {
+        deploymentId: "9",
+        status: "failed",
+        preflightFailure: { workflow: "deploy" }
+      }
+    });
+  });
+
+  it.each([
+    ["no older deployment", ["10"], {}],
+    [
+      "an app deleted before the failed deploy",
+      ["10", "9"],
+      { "9": run(49, { runPath: DELETE_WORKFLOW, runConclusion: "success" }) }
+    ],
+    [
+      "abandoned tracking before the failed deploy",
+      ["10", "9"],
+      {
+        "9": {
+          state: "inactive",
+          description: ABANDONED_DEPLOYMENT_DESCRIPTION
+        }
+      }
+    ]
+  ] as const)(
+    "shows the failed run itself when there is %s",
+    async (_name, ids, older) => {
+      const h = resolver([...ids], { "10": stopped(50), ...older });
+      const listed = (await h.list()).deployment;
+      const resolved = await h.resolve();
+      for (const result of [listed, resolved]) {
+        expect(result).toMatchObject({ deploymentId: "10", status: "failed" });
+        expect(result?.preflightFailure).toBeUndefined();
+        expect(result?.deleteAnchor).toBeUndefined();
+      }
+      // Cleanup details need the run's recovery evidence, as before.
+      expect(resolved?.recovery).toMatchObject({
+        runId: 50,
+        runAttempt: 1,
+        deploymentIds: ["10"],
+        canMarkCleanupComplete: true,
+        confirmation: "radius-app/dev"
+      });
+    }
+  );
+
+  it("clears a lone failed run once its own cleanup is marked", async () => {
+    const records = { "10": stopped(50), "9": stopped(50) };
+    const h = resolver(["10", "9"], records);
+    const recovery = (await h.resolve())?.recovery;
+    if (!recovery) throw new Error("Missing recovery");
+    expect(recovery.deploymentIds).toEqual(["10", "9"]);
+    for (const id of ["10", "9"] as const) {
+      records[id].state = "inactive";
+      records[id].description = cleanupMarker(recovery);
+    }
+    expect(await h.resolve()).toBeNull();
+    expect(await h.list()).toEqual({ deployment: null, incomplete: false });
+  });
+
+  it("clears every failed run in one cleanup when nothing older is deployed", async () => {
+    const records = { "11": stopped(51), "10": stopped(50) };
+    const h = resolver(["11", "10"], records);
+    const recovery = (await h.resolve())?.recovery;
+    if (!recovery?.preflightRuns) throw new Error("Missing preflight runs");
+    expect(recovery).toMatchObject({ runId: 51, deploymentIds: ["11"] });
+    expect(recovery.preflightRuns).toEqual([
+      expect.objectContaining({ runId: 50, deploymentIds: ["10"] })
+    ]);
+    for (const run of [recovery, ...recovery.preflightRuns])
+      for (const id of run.deploymentIds) {
+        const record = records[id as keyof typeof records];
+        record.state = "inactive";
+        record.description = cleanupMarker(run);
+      }
+    expect(await h.resolve()).toBeNull();
+  });
+
+  it("keeps a failed run hidden when an earlier build marked its cleanup", async () => {
+    const records = { "10": stopped(50), "8": healthy };
+    const marked = resolver(["10"], { "10": stopped(50) });
+    const recovery = (await marked.resolve())?.recovery;
+    if (!recovery) throw new Error("Missing recovery");
+    records["10"].state = "inactive";
+    records["10"].description = cleanupMarker(recovery);
+    const h = resolver(["10", "8"], records);
+    for (const result of [(await h.list()).deployment, await h.resolve()]) {
+      expect(result).toMatchObject({ deploymentId: "8", status: "success" });
+      expect(result?.preflightFailure).toBeUndefined();
+      expect(result?.deleteAnchor).toBeUndefined();
+    }
+  });
+
+  it("lets cleanup of the restored row also mark the runs above it", async () => {
+    const records = {
+      "11": stopped(51, { runPath: DELETE_WORKFLOW }),
+      "10": stopped(50),
+      "9": stopped(50),
+      "8": run(40)
+    };
+    const h = resolver(["11", "10", "9", "8"], records);
+    const recovery = (await h.resolve())?.recovery;
+    if (!recovery?.preflightRuns) throw new Error("Missing preflight runs");
+    expect(recovery).toMatchObject({ runId: 40, deploymentIds: ["8"] });
+    expect(recovery.preflightRuns).toEqual([
+      expect.objectContaining({ runId: 51, deploymentIds: ["11"] }),
+      expect.objectContaining({ runId: 50, deploymentIds: ["10", "9"] })
+    ]);
+    for (const run of [recovery, ...recovery.preflightRuns])
+      for (const id of run.deploymentIds) {
+        const record = records[id as keyof typeof records];
+        record.state = "inactive";
+        record.description = cleanupMarker(run);
+      }
+    expect(await h.resolve()).toBeNull();
+    expect(await h.list()).toEqual({ deployment: null, incomplete: false });
+  });
+
+  it("shows the failed run when the first history page holds nothing else", async () => {
+    // Only a full page reports more history; fill it with one run's records.
+    const page = Array.from({ length: 100 }, (_, i) => String(1000 + i));
+    const records: Record<string, RecordFixture> = Object.fromEntries(
+      page.map((id) => [id, stopped(50)])
+    );
+    const h = resolver([], records, { pages: [page, ["9"]] });
+    expect(await h.list()).toMatchObject({
+      deployment: { deploymentId: "1000", status: "failed" },
+      incomplete: true
+    });
+    expect(jobReads(h)).toBe(1);
+  });
+
+  it.each([
+    [
+      "an earlier attempt reached setup",
+      { runAttempt: 2, jobs: [reachedSetup, stoppedAtPreflight] }
+    ],
+    ["the jobs list is incomplete", { jobs: [{ total_count: 3, jobs: [] }] }],
+    ["the run has too many attempts", { runAttempt: 11 }],
+    ["the run is from another repository", { runRepository: "other/app" }]
+  ] as const)(
+    "keeps a failed run current when %s",
+    async (_name, overrides) => {
+      const h = resolver(["10", "8"], {
+        "10": stopped(50, overrides),
+        "8": healthy
+      });
+      expect(await h.list()).toMatchObject({
+        deployment: { deploymentId: "10", status: "failed" }
+      });
+      expect(await h.resolve()).toMatchObject({ deploymentId: "10" });
+    }
+  );
+
+  it("skips a run only when every attempt stopped before changes", async () => {
+    const h = resolver(["10", "8"], {
+      "10": stopped(50, {
+        runAttempt: 2,
+        jobs: [stoppedAtPreflight, stoppedAtPreflight]
+      }),
+      "8": healthy
+    });
+    expect(await h.list()).toMatchObject({
+      deployment: {
+        deploymentId: "8",
+        preflightFailure: { workflow: "deploy" },
+        deleteAnchor: { deploymentId: "10", runAttempt: 2 }
+      }
+    });
+    expect(
+      h.ghOrThrow.mock.calls
+        .map(([args]) => args[1])
+        .filter((path) => path.includes("/jobs"))
+    ).toEqual([
+      `/repos/${REPO}/actions/runs/50/attempts/1/jobs?per_page=100`,
+      `/repos/${REPO}/actions/runs/50/attempts/2/jobs?per_page=100`
+    ]);
+  });
+
+  it("never reads jobs for a successful or unfinished run", async () => {
+    const h = resolver(["8"], { "8": healthy });
+    const active = resolver(["9"], { "9": activeRecord });
+    await h.list();
+    await h.resolve();
+    await active.list();
+    expect(jobReads(h) + jobReads(active)).toBe(0);
+  });
+
+  it("propagates a jobs read failure", async () => {
+    const h = resolver(["10", "8"], {
+      "10": stopped(50, { jobs: new Error("HTTP 502: jobs unavailable") }),
+      "8": healthy
+    });
+    await expect(h.list()).rejects.toThrow("jobs unavailable");
+    await expect(h.resolve()).rejects.toThrow("jobs unavailable");
   });
 });
 
@@ -1628,5 +1968,207 @@ describe("repository application-name compatibility", () => {
       unavailable: true
     });
     h.assertReads();
+  });
+});
+
+describe("a run that hasn't reported its application yet", () => {
+  const PENDING_REASON =
+    "The workflow run is in progress and hasn't reported its application yet.";
+  const runningDelete: RecordFixture = {
+    ...activeRecord,
+    runPath: DELETE_WORKFLOW,
+    runTitle: "Radius - Delete dev [radius:v1 app=todo] dep-abc"
+  };
+  const runningDeploy: RecordFixture = {
+    ...activeRecord,
+    runTitle: "Radius - Deploy dev [radius:v1 app=todo] dep-abc"
+  };
+  // The real identity reader over a run with no artifacts yet.
+  const listWithoutArtifacts = (record: RecordFixture) => {
+    const h = resolver(["7"], { "7": record });
+    const listWorkflowArtifacts = vi.fn(async () => []);
+    const lookup = createDeploymentLookup({
+      repository: unexpectedRepository,
+      ghOrThrow: h.ghOrThrow,
+      readApplicationIdentity: createDeploymentIdentityReader({
+        listWorkflowArtifacts,
+        downloadWorkflowArtifact: () => {
+          throw new Error("Unexpected artifact download");
+        },
+        redactDiagnostic: String
+      }),
+      deployWorkflowFile: DEPLOY_WORKFLOW,
+      deleteWorkflowFile: DELETE_WORKFLOW
+    });
+    return { list: () => lookup.listEnvDeployment(REPO, ENVIRONMENT, "") };
+  };
+
+  it.each([
+    ["deploy", runningDeploy, "pending"],
+    ["delete", runningDelete, "deleting"]
+  ] as const)(
+    "shows a running %s with the application its title declares",
+    async (_workflow, record, status) => {
+      const { deployment } = await listWithoutArtifacts(record).list();
+      expect(deployment).toMatchObject({
+        app: "",
+        status,
+        identity: {
+          state: "pending",
+          reason: PENDING_REASON,
+          application: "todo"
+        }
+      });
+    }
+  );
+
+  it.each([
+    [
+      "an unknown application",
+      "Radius - Deploy dev [radius:v1 app=unknown] dep-abc"
+    ],
+    [
+      "another environment",
+      "Radius - Deploy prod [radius:v1 app=todo] dep-abc"
+    ],
+    ["the other workflow", "Radius - Delete dev [radius:v1 app=todo] dep-abc"],
+    ["no marker", "Radius - Deploy dev"],
+    ["no title", undefined]
+  ])("names no application when the title has %s", async (_case, runTitle) => {
+    const { deployment } = await listWithoutArtifacts({
+      ...runningDeploy,
+      runTitle
+    }).list();
+    expect(deployment?.identity).toEqual({
+      state: "pending",
+      reason: PENDING_REASON
+    });
+  });
+
+  it.each([
+    ["completed", "failure"],
+    ["", ""]
+  ])(
+    "keeps a finished or unreadable run (status %j) without evidence missing or expired",
+    async (runStatus, runConclusion) => {
+      const { deployment } = await listWithoutArtifacts({
+        ...runningDeploy,
+        state: "failure",
+        runStatus,
+        runConclusion
+      }).list();
+      expect(deployment?.identity).toEqual({
+        state: "unavailable",
+        reason:
+          "Application identity is unavailable; the run's identity artifact is missing or expired."
+      });
+    }
+  );
+
+  it("does not use the title to override evidence the run already published", async () => {
+    const h = resolver(["7"], { "7": runningDeploy });
+    const readApplicationIdentity = vi.fn(
+      async (): Promise<DeploymentApplicationIdentity> => ({
+        state: "unavailable",
+        reason: "Mismatch"
+      })
+    );
+    const { deployment } = await createDeploymentLookup({
+      repository: unexpectedRepository,
+      ghOrThrow: h.ghOrThrow,
+      readApplicationIdentity,
+      deployWorkflowFile: DEPLOY_WORKFLOW,
+      deleteWorkflowFile: DELETE_WORKFLOW
+    }).listEnvDeployment(REPO, ENVIRONMENT, "");
+    expect(deployment?.identity).toEqual({
+      state: "unavailable",
+      reason: "Mismatch"
+    });
+    expect(readApplicationIdentity).toHaveBeenCalledWith(
+      REPO,
+      ENVIRONMENT,
+      42,
+      "deploy",
+      true
+    );
+  });
+});
+
+describe("a deployment record GitHub hasn't linked to its run yet", () => {
+  const starting = {
+    app: "",
+    status: "pending",
+    deploymentId: "30",
+    runUrl: "",
+    identity: {
+      state: "pending",
+      reason:
+        "A workflow run is starting and hasn't reported its application yet."
+    }
+  };
+  const older: RecordFixture = {
+    state: "success",
+    logUrl: `https://github.com/${REPO}/actions/runs/200`,
+    runPath: `.github/workflows/${DEPLOY_WORKFLOW}`,
+    runStatus: "completed",
+    runConclusion: "success"
+  };
+
+  it.each([
+    ["just now", "2026-12-18T12:00:00Z"],
+    ["almost five minutes ago", "2026-12-18T11:55:01Z"],
+    ["ahead of the local clock", "2026-12-18T12:00:30Z"]
+  ])(
+    "shows a record created %s as a starting run instead of the older deployment",
+    async (_when, createdAt) => {
+      const h = resolver(["30", "20"], {
+        "30": { state: "", createdAt },
+        "20": older
+      });
+      expect((await h.list()).deployment).toMatchObject(starting);
+      expect(await h.resolve()).toMatchObject(starting);
+      expect(h.ghOrThrow).toHaveBeenCalledWith([
+        "api",
+        `/repos/${REPO}/deployments/30`,
+        "--jq",
+        '.created_at // ""'
+      ]);
+    }
+  );
+
+  it("answers from a starting newest record without reading older history", async () => {
+    const h = resolver(["30", "20"], {
+      "30": { state: "", createdAt: "2026-12-18T12:00:00Z" },
+      "20": missingOlderRun
+    });
+    expect(await h.resolve()).toMatchObject(starting);
+    expect((await h.list()).deployment).toMatchObject(starting);
+  });
+
+  it("refuses a delete of a starting run", async () => {
+    const h = resolver(["30"], {
+      "30": { state: "", createdAt: "2026-12-18T12:00:00Z" }
+    });
+    const row = await h.resolve();
+    expect(deploymentIdentityRefusal(row, "radius-app")).toEqual({
+      status: 409,
+      error:
+        "A deploy or delete run is still in progress in this environment. Nothing was changed. Try again after the run finishes."
+    });
+  });
+
+  it("propagates a failed creation-time read", async () => {
+    const h = resolver(["30"], { "30": { state: "" } });
+    await expect(h.resolve()).rejects.toThrow("unexpected record read 30");
+  });
+
+  it("does not read the creation time of a record that links its run", async () => {
+    const h = resolver(["20"], { "20": older });
+    await h.resolve();
+    expect(
+      h.ghOrThrow.mock.calls.some(([args]) =>
+        /\/deployments\/\d+$/.test(args[1] ?? "")
+      )
+    ).toBe(false);
   });
 });

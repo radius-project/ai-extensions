@@ -54,17 +54,70 @@ export function safeWorkspacePath(
   return resolved;
 }
 
+/** A symlink that Radius does not follow. The message names the symlink. */
+class RefusedSymlinkError extends Error {}
+
+/**
+ * Returns the path of a workspace file after checking every symlink on it.
+ * Throws when one leaves the workspace or does not resolve, which
+ * `safeWorkspacePath` cannot see because it compares only the text of the path.
+ * A path where nothing exists is returned, so the read reports it as missing.
+ * Only symlinks are resolved, because native `realpath` fails for every path on
+ * some Windows volumes, such as ImDisk RAM disks
+ * (https://github.com/nodejs/node/issues/6861).
+ */
+export async function confineWorkspacePath(
+  workspacePath: string,
+  repoPath: string
+): Promise<string> {
+  const root = path.resolve(workspacePath);
+  const file = safeWorkspacePath(root, repoPath);
+  let entry = root;
+  for (const name of path.relative(root, file).split(path.sep)) {
+    entry = path.join(entry, name);
+    const stat = await fs.lstat(entry).catch(() => null);
+    // The read stops at this entry too, and reports the reason.
+    if (!stat) break;
+    if (!stat.isSymbolicLink()) continue;
+    const link = path.relative(root, entry).split(path.sep).join("/");
+    const [realRoot, target] = await Promise.all([
+      fs.realpath(root),
+      fs.realpath(entry)
+    ]).catch((error: unknown) => {
+      const missing =
+        error instanceof Error && "code" in error && error.code === "ENOENT";
+      throw new RefusedSymlinkError(
+        missing ?
+          `${link} is a symlink whose target does not exist.`
+        : `${link} is a symlink that cannot be resolved: ${String(error)}`,
+        { cause: error }
+      );
+    });
+    if (target !== realRoot && !target.startsWith(realRoot + path.sep))
+      throw new RefusedSymlinkError(
+        `${link} is a symlink that points outside the repository, so Radius did not read it. Point it to a path inside the repository.`
+      );
+  }
+  return file;
+}
+
+/**
+ * Reads a workspace file, or returns null when the workspace has no readable
+ * copy, so that callers can use the remote one. A refused symlink throws
+ * instead, because using the remote copy would hide it.
+ */
 export async function readWorkspaceFile(
   workspacePath: string | null | undefined,
   repoPath: string | null | undefined
 ): Promise<string | null> {
+  if (!workspacePath || !repoPath) return null;
   try {
     return await fs.readFile(
-      safeWorkspacePath(workspacePath, repoPath),
+      await confineWorkspacePath(workspacePath, repoPath),
       "utf8"
     );
-  } catch {
-    // Retain the existing optional workspace read and remote-source fallback.
+  } catch (error) {
+    if (error instanceof RefusedSymlinkError) throw error;
     return null;
   }
 }

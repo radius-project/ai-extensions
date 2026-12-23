@@ -122,6 +122,12 @@ export interface EnvironmentsDependencies extends VerificationStatusDependencies
     repo: string,
     environment: string
   ): DeleteOperationRecord | null;
+  // The per-environment claim a deploy or application delete holds while it
+  // runs; null when one does.
+  reserveMutation(target: {
+    repo: string;
+    environment: string;
+  }): Promise<(() => void) | null>;
   createOperation(input: unknown): DeleteOperationRecord;
   buildDeleteStages(options: {
     includeAzureCleanup: boolean;

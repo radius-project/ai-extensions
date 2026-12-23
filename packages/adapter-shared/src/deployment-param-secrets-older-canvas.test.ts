@@ -25,6 +25,7 @@ type Fake = ReturnType<typeof createGitHubEnvironmentFake>;
 function shared(github: Fake) {
   return {
     id: () => "deploy",
+    environmentProvider: async () => "aws" as const,
     deployWorkflowFile: "run-rad-commands.yml",
     deployWorkflowFiles: ["run-rad-commands.yml", "run-rad-commands-azure.yml"],
     branchNotPushedKind: "branch-not-pushed" as const,

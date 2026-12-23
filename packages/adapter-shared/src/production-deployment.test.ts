@@ -14,6 +14,8 @@ import {
   DEPLOY_STATUS_FILES,
   DEPLOY_RAD_COMMANDS_STEP,
   DEPLOY_DISPATCHER_FILE,
+  DEPLOY_AWS_FILE,
+  stripAwsDispatcherJob,
   generateDeployWorkflow,
   stripWorkflowRunTrigger
 } from "@radius-project/core";
@@ -48,6 +50,8 @@ function fixture(
     dispatch?: "success" | "failure" | "timeout";
     azure?: boolean;
     variableResponse?: string;
+    // The environment variables list, as `name\tvalue` lines.
+    environmentVariables?: string;
     models?: Readonly<Record<string, string>>;
     conclusions?: Readonly<Record<string, "success" | "failure">>;
     live?: boolean;
@@ -55,6 +59,9 @@ function fixture(
     // Templates for the workflows committed in the repository, when they
     // differ from the current ones.
     committedTemplates?: Readonly<Record<string, string>>;
+    // The branch's workflows from before AWS, on a protected branch: the AWS
+    // workflow is missing and writes are refused.
+    protectedAzureBranch?: boolean;
   } = {}
 ) {
   const calls: string[][] = [];
@@ -73,6 +80,12 @@ function fixture(
   generated[DEPLOY_DISPATCHER_FILE] = stripWorkflowRunTrigger(
     generated[DEPLOY_DISPATCHER_FILE]
   );
+  if (options.protectedAzureBranch) {
+    delete generated[DEPLOY_AWS_FILE];
+    generated[DEPLOY_DISPATCHER_FILE] = stripAwsDispatcherJob(
+      generated[DEPLOY_DISPATCHER_FILE]
+    );
+  }
   const http = (value: unknown) => "HTTP/2 200\n\n" + JSON.stringify(value);
   const execute: ProductionDeploymentPorts["execute"] = (
     command,
@@ -127,7 +140,7 @@ function fixture(
           `/repos/owner/app/environments/${environment}/variables?per_page=100`
       )
     ) {
-      stdout = "";
+      stdout = options.environmentVariables ?? "";
     } else if (
       ["dev", "prod"].some(
         (environment) =>
@@ -286,6 +299,19 @@ function fixture(
         encoding: "base64",
         size: Buffer.byteLength(source)
       });
+    } else if (
+      options.protectedAzureBranch &&
+      (args[2] === "PUT" ||
+        endpoint.startsWith(
+          `/repos/owner/app/contents/.github/workflows/${DEPLOY_AWS_FILE}?`
+        ))
+    ) {
+      const stderr =
+        args[2] === "PUT" ?
+          "gh: Could not create file: Changes must be made through a pull request. (HTTP 409)"
+        : "gh: Not Found (HTTP 404)";
+      callback(Object.assign(new Error(stderr), { code: 1 }), "", stderr);
+      return {};
     } else if (
       options.dispatch &&
       endpoint.includes("/contents/") &&
@@ -1083,6 +1109,31 @@ describe("shared production deployment composition", () => {
     await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
   });
 
+  it("refuses a deploy with no prior target to an AWS environment before changing anything", async () => {
+    const { runtime, calls, diagnostics } = fixture({
+      dispatch: "success",
+      environmentVariables:
+        "AWS_ROLE_ARN\tarn:aws:iam::123456789012:role/radius-deploy\n"
+    });
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "topic",
+      environment: "dev"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+    expect(result.invocation.target.provider).toBe("azure");
+    expect(result.invocation.state).toMatchObject({
+      deployStatus: "failed",
+      deployErrorKind: "workflow-preflight-failed",
+      deployError:
+        'Environment "dev" is set up for AWS, but this deploy asked for Azure, so nothing was deployed. Deploy again with provider "aws".'
+    });
+    expect(calls.some((args) => args[0] === "workflow")).toBe(false);
+    expect(calls.some((args) => args.includes("PUT"))).toBe(false);
+    expect(diagnostics).not.toHaveBeenCalled();
+  });
+
   it("uses the actual default branch and refuses a missing branch result", async () => {
     const { runtime } = fixture();
     const result = await runtime.start({
@@ -1173,6 +1224,35 @@ describe("shared production deployment composition", () => {
         .every((args) => args.includes("app_file=models/repeat.bicep"))
     ).toBe(true);
     expect(events).toHaveBeenCalledTimes(1);
+  });
+
+  it("deploys Azure from a protected branch without the AWS workflow, and without a publication warning", async () => {
+    const { runtime, calls, diagnostics } = fixture({
+      dispatch: "success",
+      environmentVariables: "AZURE_CLIENT_ID\tclient-id\n",
+      protectedAzureBranch: true
+    });
+    const result = await runtime.start({
+      repo: "owner/app",
+      branch: "main",
+      environment: "dev"
+    });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(() => expect(runtime.owner.hasActiveWork()).toBe(false));
+    expect(result.invocation.state.deployStatus).toBe("complete");
+    expect(calls.filter((args) => args[0] === "workflow")).toHaveLength(1);
+    expect(result.invocation.state.deployLogs).not.toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(
+          /Publishing deploy workflow|Could not publish deploy workflows/
+        )
+      ])
+    );
+    expect(diagnostics).toHaveBeenCalledWith(
+      expect.stringContaining(
+        `could not create .github/workflows/${DEPLOY_AWS_FILE} on "main": gh: Could not create file: Changes must be made through a pull request. (HTTP 409)`
+      )
+    );
   });
 
   it("adds a model's new secure parameter to an environment deployed before it", async () => {

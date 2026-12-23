@@ -329,7 +329,6 @@ export function initializeEnvironmentPage(
       repo: state.repo,
       mutationNonce: state.mutationNonce,
       ghCommandPresentation: state.ghCommandPresentation,
-      decisions: context.dialogs,
       ...(confirmDialog ? { confirmDialog } : {})
     },
     {
@@ -359,7 +358,6 @@ export function initializeEnvironmentPage(
     context,
     {
       repo: state.repo,
-      decisions: context.dialogs,
       ...(confirmDialog ? { confirmDialog } : {})
     },
     {
@@ -390,7 +388,6 @@ export function initializeEnvironmentPage(
         );
       },
       startDeleteProgress(environment, provider) {
-        environments.hideTerminalBanners();
         operations.stopProgress();
         operations.renderProgress(
           optimisticOperation(
