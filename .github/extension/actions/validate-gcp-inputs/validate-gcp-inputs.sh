@@ -29,7 +29,7 @@ if [[ "${RADIUS_GCP_CLUSTER:-}" == gke ]]; then
         "the cluster's region or zone, such as us-central1 or us-central1-a"
     if [[ -n "${GCP_GKE_RBAC_USER:-}" ]]; then
         need GCP_GKE_RBAC_USER "${GCP_GKE_RBAC_USER}" \
-            '^principal://iam\.googleapis\.com/projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/subject/[A-Za-z0-9:_.-]{1,127}$' \
+            '^principal://iam\.googleapis\.com/projects/[0-9]+/locations/global/workloadIdentityPools/[a-z0-9-]{4,32}/subject/gh:[0-9]+:[^[:space:]/]{1,120}$' \
             "the deploy identity's principal:// name"
     fi
 fi

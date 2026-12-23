@@ -206,7 +206,7 @@ import { createEnvironmentListingCache } from "./server/services/environment-lis
 import { createRepositoriesRoutes } from "./server/routes/repositories.js";
 import { createAzureDiscoveryRoutes } from "./server/routes/azure-discovery.js";
 import { createAwsDiscoveryRoutes } from "./server/routes/aws-discovery.js";
-import { createTemporaryKubeconfig } from "./server/temporary-kubeconfig.js";
+import { createTemporaryKubeconfig } from "./server/services/temporary-kubeconfig.js";
 
 import { createIdentityProfilesRoutes } from "./server/routes/identity-profiles.js";
 import { createIdentityAuthRoutes } from "./server/routes/identity-auth.js";

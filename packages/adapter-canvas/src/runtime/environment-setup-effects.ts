@@ -6,7 +6,7 @@ import {
 } from "@radius-project/core";
 import { createAzureRecoveryPort } from "../server/services/azure-setup-recovery.js";
 import { createGkeKubectl } from "../server/services/gke-cluster-access.js";
-import { createTemporaryKubeconfig } from "../server/temporary-kubeconfig.js";
+import { createTemporaryKubeconfig } from "../server/services/temporary-kubeconfig.js";
 import { writeFileSync } from "node:fs";
 import type { RemediationView } from "@radius-project/core";
 import {
