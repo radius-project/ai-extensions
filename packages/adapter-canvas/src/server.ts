@@ -313,6 +313,7 @@ interface AppBicepHandoffInput {
   // Set when the route rendered a model and only wants it checked for drift.
   // A model that is gone by the time the runtime reads it must not be authored.
   freshnessOnly?: boolean;
+  onAuthoringSent?: () => void;
 }
 
 export interface DeployRepairHandoffInput {
@@ -990,7 +991,8 @@ function triggerAppBicepHandoff(
     environmentKey,
     onFailure,
     userRequested,
-    authorMissingModel
+    authorMissingModel,
+    onAuthoringSent
   }: AppBicepHandoffOptions
 ): void {
   const handoff = appBicepHandoff;
@@ -1010,7 +1012,8 @@ function triggerAppBicepHandoff(
         environmentKey,
         ...(userRequested === undefined ? {} : { userRequested }),
         // Always explicit, so the runtime authors only on this opt-in.
-        freshnessOnly: authorMissingModel !== true
+        freshnessOnly: authorMissingModel !== true,
+        onAuthoringSent
       })
     )
     .catch((error: unknown) => {

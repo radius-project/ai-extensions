@@ -12,8 +12,7 @@ import {
   watchForModelArrival
 } from "./model-arrival-watch.js";
 
-const BODY =
-  '{"repo":"octo/app","branch":"main","followWorkspaceBranch":true,"probeModel":true}';
+const BODY = '{"repo":"octo/app","branch":"main","probeModel":true}';
 
 function start(responses: Array<() => Promise<HttpResponse>>) {
   const browser = createFakeBrowser();
@@ -30,7 +29,6 @@ function start(responses: Array<() => Promise<HttpResponse>>) {
   const watch = watchForModelArrival(browser.context, scope, {
     repo: "octo/app",
     branch: "main",
-    followWorkspaceBranch: true,
     onChange
   });
   const tick = async (): Promise<void> => {

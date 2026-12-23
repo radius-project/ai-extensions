@@ -1233,6 +1233,69 @@ describe("createAppModelHandoff", () => {
     expect(sent[0].displayPrompt).toContain("Generating the application model");
   });
 
+  describe("reports the turn the user asked for once it is sent", () => {
+    const missing = {
+      statuses: { main: modelStatus("a/b", "main", { status: "missing" }) }
+    };
+
+    it("after the modeling prompt is sent", async () => {
+      const onAuthoringSent = vi.fn();
+      const { handOff, sent } = harness(missing);
+
+      await handOff({
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel" },
+        onAuthoringSent
+      });
+
+      expect(sent).toHaveLength(1);
+      expect(onAuthoringSent).toHaveBeenCalledOnce();
+    });
+
+    it("not when the prompt cannot be sent", async () => {
+      const onAuthoringSent = vi.fn();
+      const { handOff } = harness({
+        ...missing,
+        send: async () => {
+          throw new Error("session closed");
+        }
+      });
+
+      await expect(
+        handOff({
+          repo: "a/b",
+          branches: ["main"],
+          page: "graph",
+          onAuthoringSent
+        })
+      ).rejects.toThrow("session closed");
+      expect(onAuthoringSent).not.toHaveBeenCalled();
+    });
+
+    it("after a missing-Node notice is sent, but not when it is suppressed", async () => {
+      const onAuthoringSent = vi.fn();
+      const { handOff, sent } = harness({
+        ...missing,
+        skillHandoff: async () => NODE_UNAVAILABLE_HANDOFF
+      });
+      const request = {
+        repo: "a/b",
+        branches: ["main"],
+        page: "graph",
+        state: { canvasInstanceId: "model-panel" },
+        onAuthoringSent
+      };
+
+      await handOff(request);
+      await handOff(request);
+
+      expect(sent).toHaveLength(1);
+      expect(onAuthoringSent).toHaveBeenCalledOnce();
+    });
+  });
+
   it("does not author a model that disappeared before a drift check read it", async () => {
     const state: CanvasState = {};
     const { handOff, sent, announced } = harness({

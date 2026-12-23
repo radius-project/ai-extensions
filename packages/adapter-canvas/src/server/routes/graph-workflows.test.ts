@@ -162,7 +162,9 @@ function selectionOf(
 ): AppBicepSelection {
   return {
     content: "resource app 'Radius.Compute/containers' = {}",
-    fromWorkspace: false,
+    // A missing model is confirmed by reading the worktree. A test of a read
+    // that left it says so.
+    fromWorkspace: overrides.content === null,
     branch: "main",
     bicepPath: "",
     ...overrides
@@ -725,6 +727,60 @@ describe("graph planning workflows", () => {
         }
       );
 
+      it.each(["loadGraph", "planGraph"] as const)(
+        "ends a Generate model request in %s once its turn is sent",
+        async (workflow) => {
+          const harness = start({
+            selections: { main: selectionOf({ content: null }) },
+            modelingInFlight: true
+          });
+          const handoff = vi.spyOn(
+            harness.dependencies,
+            "triggerAppBicepHandoff"
+          );
+
+          await harness.run(
+            workflow,
+            '{"repo":"octo/app","generateModel":true}'
+          );
+          handoff.mock.calls[0]?.[3].onAuthoringSent?.();
+
+          // The run is still under way, so the view waits without asking again.
+          expect(
+            (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+          ).toMatchObject({ needsAppBicep: true });
+          harness.script.modelingInFlight = false;
+          expect(
+            (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+          ).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          expect(handoff).toHaveBeenCalledOnce();
+        }
+      );
+
+      it.each(["loadGraph", "planGraph"] as const)(
+        "says %s is read-only when the read left the worktree, though the cached branch still matches",
+        async (workflow) => {
+          const harness = start({
+            selections: {
+              main: selectionOf({ content: null, fromWorkspace: false })
+            }
+          });
+
+          for (const body of [
+            '{"repo":"octo/app","branch":"main"}',
+            '{"repo":"octo/app","branch":"main","generateModel":true}'
+          ])
+            expect((await harness.run(workflow, body)).payload).toEqual({
+              error: READ_ONLY_MODEL_SELECTION,
+              repo: "octo/app",
+              branch: "main"
+            });
+          expect(harness.handoffs).toEqual([]);
+        }
+      );
+
       it("asks only for a drift check when a model rendered and for authoring when the user requested one", async () => {
         const harness = start({
           selections: { main: selectionOf() },
@@ -771,15 +827,6 @@ describe("graph planning workflows", () => {
           "a read that left the worktree",
           { remote: true },
           { modelChanged: true }
-        ],
-        [
-          "a pinned branch whose read left the worktree",
-          { remote: true, pinned: true },
-          {
-            modelMissing: appModelMissingMessage("octo/app", "main"),
-            repo: "octo/app",
-            branch: "main"
-          }
         ]
       ] as const)(
         "answers a read-only model check for %s without building or authoring",
@@ -804,7 +851,6 @@ describe("graph planning workflows", () => {
             JSON.stringify({
               repo: "octo/app",
               branch,
-              followWorkspaceBranch: !("pinned" in scenario),
               probeModel: true
             })
           );
@@ -1127,7 +1173,7 @@ describe("graph planning workflows", () => {
 
       expect(outcome.payload).toEqual({
         error:
-          "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.",
+          "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Click Refresh to retry.",
         modelingFailed: true,
         appModelAuthoringFailed: true,
         repo: "octo/app",
@@ -1287,18 +1333,18 @@ describe("graph planning workflows", () => {
       const result = await harness.run("loadGraph", '{"repo":"octo/app"}');
       expect(result.payload).toMatchObject({
         error: expect.stringContaining(
-          "Automatic retry is paused. Click Refresh"
+          "could not be read. Click Refresh to retry."
         )
       });
       expect(harness.handoffs).toEqual([]);
     });
 
     it.each([
-      [undefined, "change saved source files, update the branch, or click"],
-      ["", "change saved source files, update the branch, or click"],
+      [undefined, "A change to saved source files or the branch also clears"],
+      ["", "A change to saved source files or the branch also clears"],
       [
         '["azure","prod"]',
-        "change saved source files, update the branch or target environment, or click"
+        "A change to saved source files, the branch, or the target environment also clears"
       ]
     ])(
       "offers environment recovery only for an attempt with environment %j",
@@ -3164,7 +3210,7 @@ describe("graph planning workflows", () => {
         expect(outcome.status).toBe(200);
         expect(outcome.payload).toEqual({
           error:
-            "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.",
+            "Application model generation failed: The configured Recipe rejects the required credential shape. The source revision could not be read. Click Refresh to retry.",
           modelingFailed: true,
           appModelAuthoringFailed: true,
           repo: "octo/app"

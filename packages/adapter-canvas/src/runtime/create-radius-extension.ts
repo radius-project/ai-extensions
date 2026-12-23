@@ -298,7 +298,8 @@ export function createRadiusExtension(
       isCurrent,
       environmentKey,
       userRequested,
-      freshnessOnly
+      freshnessOnly,
+      onAuthoringSent
     }) => {
       const panelIsCurrent = state && authoring.capturePanel(state);
       return handOffAppModel({
@@ -311,7 +312,8 @@ export function createRadiusExtension(
           panelIsCurrent?.() !== false && isCurrent?.() !== false,
         environmentKey,
         userRequested,
-        freshnessOnly
+        freshnessOnly,
+        onAuthoringSent
       });
     }
   );

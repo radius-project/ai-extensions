@@ -261,19 +261,16 @@ describe("initializePlannedGraphPage", () => {
         {
           repo: "octo/app",
           branch: "feature",
-          followWorkspaceBranch: false,
           probeModel: true
         },
         {
           repo: "octo/app",
           branch: "feature",
-          followWorkspaceBranch: false,
           probeModel: true
         },
         {
           repo: "octo/app",
           branch: "feature",
-          followWorkspaceBranch: false,
           probeModel: true
         }
       ]);
@@ -325,7 +322,6 @@ describe("initializePlannedGraphPage", () => {
           {
             repo: "octo/app",
             branch: "feature",
-            followWorkspaceBranch: false,
             probeModel: true
           }
         ]);

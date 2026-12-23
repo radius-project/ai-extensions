@@ -67,6 +67,9 @@ export interface AppModelHandoffRequest {
   // The route rendered a model and asks only for a drift check. If the model
   // is gone by the time it is read here, nobody asked to author one.
   freshnessOnly?: boolean;
+  // Called once this handoff has sent the agent turn the user's request asked
+  // for, so the route stops treating later polls as that request.
+  onAuthoringSent?: () => void;
 }
 
 export interface CancelledAuthoringQuery {
@@ -341,8 +344,8 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
   async function sendMissingNodeNotice(
     key: string,
     message: HandoffMessage
-  ): Promise<void> {
-    if (nodeNotices.has(key)) return;
+  ): Promise<boolean> {
+    if (nodeNotices.has(key)) return false;
     // This reservation only suppresses the notice; it never blocks a probe.
     const notice = Symbol(key);
     nodeNotices.set(key, notice);
@@ -356,6 +359,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
       if (nodeNotices.get(key) === notice) nodeNotices.delete(key);
       throw error;
     }
+    return true;
   }
 
   function rememberPromotion(
@@ -419,7 +423,8 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
     isCurrent,
     environmentKey,
     userRequested,
-    freshnessOnly
+    freshnessOnly,
+    onAuthoringSent
   }) => {
     if (!repo) return;
     const targets = branches.filter((branch): branch is string =>
@@ -794,16 +799,19 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
           );
           if (notice) {
             retire();
-            await sendMissingNodeNotice(
-              notice,
-              appBicepHandoffMessage(
-                repo,
-                skillHandoff,
-                page,
-                targets,
-                state.canvasInstanceId
+            if (
+              await sendMissingNodeNotice(
+                notice,
+                appBicepHandoffMessage(
+                  repo,
+                  skillHandoff,
+                  page,
+                  targets,
+                  state.canvasInstanceId
+                )
               )
-            );
+            )
+              onAuthoringSent?.();
             return;
           }
           skillHandoff = deps.beginManaged(
@@ -855,6 +863,7 @@ export function createAppModelHandoff(deps: AppModelHandoffDependencies) {
         }
         throw sendError;
       }
+      onAuthoringSent?.();
       // send() resolves when the handoff is queued, not when the queued turn
       // runs. Keep the extension claim until its bounded expiry, while clearing
       // the panel reservation so this same view can retry after that expiry.

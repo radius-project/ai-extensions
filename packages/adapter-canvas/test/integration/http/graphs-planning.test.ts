@@ -1014,6 +1014,93 @@ describe("graph concurrency through production HTTP routes", () => {
     }
   );
 
+  it.each([
+    ["graph", "load-graph"],
+    ["planned", "plan-graph"]
+  ])(
+    "sends one modeling turn per Generate model in the %s view after the user stops it and edits source",
+    async (_view, route) => {
+      const workspace = mkdtempSync(path.join(tmpdir(), "radius-one-turn-"));
+      let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+      let sdk: Awaited<ReturnType<typeof createRuntimeSdkHarness>> | undefined;
+      const handoffs: Promise<unknown>[] = [];
+      try {
+        initCommittedGraphWorkspace(workspace);
+        writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+        h = await concurrentGraphRuntime(workspace);
+        h.entry.state.canvasInstanceId = "graph-races";
+        let revision = "saved-source-1";
+        let now = Date.now();
+        sdk = await createRuntimeSdkHarness(
+          {
+            workspaceTreeByRepoBranch: { "octo/app@main": ["Dockerfile"] },
+            workspaceContext: {
+              workspacePath: workspace,
+              repo: "octo/app",
+              branch: "main"
+            }
+          },
+          (deps) => {
+            deps.clock.now = () => now;
+            deps.appModel.workspaceSourceRevision = async () => revision;
+            deps.radiusAppBicepSkill = () =>
+              JSON.stringify({
+                skill: "radius-app-bicep",
+                skillBase: workspace,
+                nodeCommand: process.execPath,
+                instruction: "Run the skill."
+              });
+          }
+        );
+        sdk.servers.set("graph-races", h.entry);
+        const { appBicepHandoff, authoringLifecycle } =
+          sdk.capturedHostCallbacks;
+        if (!appBicepHandoff || !authoringLifecycle)
+          throw new Error("Missing registered authoring callbacks");
+        setAppBicepHandoff((...args: Parameters<typeof appBicepHandoff>) => {
+          const pending = appBicepHandoff(...args);
+          handoffs.push(pending);
+          return pending;
+        });
+        h.setAuthoringLifecycle(authoringLifecycle);
+        const settle = () => Promise.allSettled(handoffs);
+
+        expect(
+          await (await h.load({ generateModel: true }, route)).json()
+        ).toMatchObject({ needsAppBicep: true });
+        await settle();
+        expect(sdk.session.send).toHaveBeenCalledOnce();
+
+        // The user stops the turn, which leaves its run registered, and then
+        // saves a source edit. The view keeps polling.
+        revision = "saved-source-2";
+        now += AUTHORING_REVISION_POLL_MS;
+        for (let poll = 0; poll < 3; poll++) {
+          await h.load({}, route);
+          await settle();
+        }
+        expect(sdk.session.send).toHaveBeenCalledOnce();
+
+        expect(
+          await (await h.load({ generateModel: true }, route)).json()
+        ).toMatchObject({ needsAppBicep: true });
+        await settle();
+        expect(sdk.session.send).toHaveBeenCalledTimes(2);
+      } finally {
+        setAppBicepHandoff(null);
+        await Promise.allSettled(handoffs);
+        await sdk?.extension.shutdown("test");
+        await h?.close();
+        rmSync(workspace, {
+          force: true,
+          recursive: true,
+          maxRetries: 5,
+          retryDelay: 100
+        });
+      }
+    }
+  );
+
   it("keeps the newer same-selection stream when the older compiler finishes last", async () => {
     const h = await concurrentGraphRuntime();
     try {

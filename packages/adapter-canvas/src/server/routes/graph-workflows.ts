@@ -95,21 +95,22 @@ const AUTHORING_STOPPED =
 const CREATING_APP_BICEP_DETAIL =
   "Copilot is creating .radius/app.bicep with the Radius app-model skill.";
 
-// Reloading unchanged source never requests another attempt.
+// Only Refresh tries again. A source or environment change clears the failure
+// the next time the view loads, which then offers Generate model.
 function appModelAuthoringFailureDetail(
   failure: AppModelAuthoringFailure,
   sourceUnavailable = false
 ): string {
-  // Only planned attempts record an environment, so only they retry on an
+  // Only planned attempts record an environment, so only they clear on an
   // environment change.
-  const update =
+  const changes =
     failure.environmentKey ?
-      "update the branch or target environment"
-    : "update the branch";
+      "saved source files, the branch, or the target environment"
+    : "saved source files or the branch";
   const recovery =
     failure.sourceRevision && !sourceUnavailable ?
-      `To retry, change saved source files, ${update}, or click Refresh.`
-    : "The source revision could not be read. Automatic retry is paused. Click Refresh to retry, or reload to check the source again.";
+      `Click Refresh to retry. A change to ${changes} also clears this error the next time the view loads.`
+    : "The source revision could not be read. Click Refresh to retry.";
   return `Application model generation failed: ${failure.error} ${recovery}`;
 }
 
@@ -151,6 +152,10 @@ export interface AppBicepHandoffOptions {
   // Without it the handoff checks an existing model for drift and never
   // authors one, even if the model disappears before the runtime reads it.
   authorMissingModel?: boolean;
+  // Called once the runtime has sent the agent turn this request asked for.
+  // One request starts at most one turn, so the route stops treating later
+  // polls as that request.
+  onAuthoringSent?: () => void;
 }
 
 export interface GraphWorkflowDependencies<
@@ -747,6 +752,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     entry: TEntry,
     repo: string,
     branch: string,
+    // Whether the read came from the worktree. The cached workspace branch
+    // can be out of date after a checkout or rename; the read is not.
+    fromWorkspace: boolean,
     progressView: Extract<GraphProgressView, "graph" | "planned">,
     reportModelEvent: (
       eventState: GraphBuildEvent["state"],
@@ -842,7 +850,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     }
     // Modeling writes only the checked-out branch, so another selection gets
     // no action that would fail, including an explicit retry.
-    if (!isWorkspaceSelection(entry.state, repo, branch)) {
+    if (!fromWorkspace || !isWorkspaceSelection(entry.state, repo, branch)) {
       reportModelEvent("failed", READ_ONLY_MODEL_SELECTION);
       return json(200, { error: READ_ONLY_MODEL_SELECTION, repo, branch });
     }
@@ -900,7 +908,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       environmentKey: retry.environmentKey,
       onFailure: recordHandoffFailure(handle, selectionIsCurrent),
       userRequested: retry.userRequested || undefined,
-      authorMissingModel: true
+      authorMissingModel: true,
+      onAuthoringSent: () => {
+        delete record.graphProgressModelingRequested;
+      }
     });
     return json(200, {
       error: GENERATING_APP_BICEP_MESSAGE,
@@ -918,20 +929,18 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
   async function probeModel(
     entry: TEntry,
     repo: string,
-    branch: string,
-    followsWorkspaceBranch: boolean
+    branch: string
   ): Promise<GraphWorkflowOutcome> {
     const changed = json(200, { modelChanged: true });
     if (!repo || !branch || !isWorkspaceSelection(entry.state, repo, branch))
       return changed;
     try {
       const selection = await pipeline.selectAppBicep(entry, repo, branch);
-      // A read that left the worktree means the checkout moved on. Only a page
-      // that follows the workspace branch loads a different branch then; a
-      // pinned branch would get the same missing model back.
+      // A read that left the worktree means the checkout moved on. The full
+      // load then follows the new branch or says this one is read-only.
       if (
         selection.content ||
-        (!selection.fromWorkspace && followsWorkspaceBranch) ||
+        !selection.fromWorkspace ||
         (await dependencies.modelingInFlight(entry.state, repo, [branch]))
       )
         return changed;
@@ -969,12 +978,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const entry = dependencies.readInstanceEntry(instanceId);
       if (!entry) return MISSING_ENTRY_OUTCOME;
       if (data.probeModel === true)
-        return await probeModel(
-          entry,
-          repo,
-          requestedBranch,
-          data.followWorkspaceBranch === true
-        );
+        return await probeModel(entry, repo, requestedBranch);
       const state = entry.state;
       activeState = state;
       // Claim the request before resolving the live branch so arrival order,
@@ -1131,6 +1135,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           entry,
           repo,
           branch,
+          selection.fromWorkspace,
           "graph",
           (eventState, detail) =>
             addEvent("creating_model", eventState, detail),
@@ -1512,6 +1517,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           entry,
           repo,
           branch,
+          selection.fromWorkspace,
           "planned",
           (eventState, detail) =>
             addEvent("creating_model", eventState, detail),

@@ -232,7 +232,6 @@ export function initializeGraphPage(
     modelWatch = watchForModelArrival(context, entry, {
       repo: page.repo,
       branch: currentBranch(),
-      followWorkspaceBranch,
       onChange: () => {
         modelWatch = null;
         stopRequest();
