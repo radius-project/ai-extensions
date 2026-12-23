@@ -63,6 +63,7 @@ import {
 } from "../../workspace.js";
 import {
   appModelAuthoringFailure,
+  appModelTargetKey,
   clearAppModelAuthoringFailure,
   reconcileAppModelAuthoringFailure,
   type AppModelAuthoringFailure
@@ -319,6 +320,16 @@ function graphProgressRecord(
   view: GraphProgressView
 ): GraphProgressRecord | undefined {
   return state.graphProgressRecords?.[view];
+}
+
+// Modeling prompts sent so far for the target. A request reads it when it
+// arrives, so a prompt sent while it was still being handled answers it.
+function modelPromptsSent(
+  state: CanvasState,
+  repo: string,
+  branch: string
+): number {
+  return state.appModelPromptsSent?.[appModelTargetKey(repo, branch)] ?? 0;
 }
 
 // Whether this view's last build for the same selection was a modeling
@@ -772,6 +783,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       generateModel?: boolean;
       // This view's previous build for the selection was a modeling attempt.
       retriesModeling?: boolean;
+      // The target's modeling prompts sent when the request arrived, read
+      // together with `retriesModeling`.
+      promptsSent?: number;
       environmentKey?: string;
     },
     handle: GraphProgressHandle
@@ -876,7 +890,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         (failureRetried ||
           authoringCancelled ||
           retry.retriesModeling === true)) ||
-      (record.graphProgressModelingRequested === true && !waitEnded);
+      (record.graphProgressModelingRequested === true &&
+        record.graphProgressModelingPromptsSent ===
+          modelPromptsSent(entry.state, repo, branch) &&
+        !waitEnded);
     if (!modelingRequested && !waitEnded) {
       if (!(await dependencies.modelingInFlight(entry.state, repo, [branch]))) {
         if (!isCurrent()) return json(409, STALE_PAYLOAD);
@@ -897,6 +914,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     record.graphProgressModelingRequested = true;
+    record.graphProgressModelingPromptsSent =
+      retry.promptsSent ?? modelPromptsSent(entry.state, repo, branch);
     // Both single-branch routes hand off as the "graph" page. The runtime's
     // dedupe key no longer derives from the page, but the page still names the
     // view in the prompt, and the graph view is the one the user is told to
@@ -910,6 +929,10 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       userRequested: retry.userRequested || undefined,
       authorMissingModel: true,
       onAuthoringSent: () => {
+        const target = appModelTargetKey(repo, branch);
+        entry.state.appModelPromptsSent ??= {};
+        entry.state.appModelPromptsSent[target] =
+          (entry.state.appModelPromptsSent[target] ?? 0) + 1;
         delete record.graphProgressModelingRequested;
       }
     });
@@ -1023,6 +1046,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const explicitRetry =
         data.retryModeling === true || data.generateModel === true;
       const retriesModeling = priorModelingAttempt(state, "graph", progressKey);
+      const promptsSent = modelPromptsSent(state, repo, branch);
       const progressHandle = beginGraphProgress(
         state,
         "graph",
@@ -1149,7 +1173,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           {
             userRequested: explicitRetry && !resolvedBranch,
             generateModel: data.generateModel === true && !resolvedBranch,
-            retriesModeling
+            retriesModeling,
+            promptsSent
           },
           progressHandle
         );
@@ -1440,6 +1465,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         "planned",
         progressKey
       );
+      const promptsSent = modelPromptsSent(state, repo, branch);
       const progressHandle = beginGraphProgress(
         state,
         "planned",
@@ -1527,6 +1553,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
             userRequested: explicitRetry && !resolvedBranch,
             generateModel: data.generateModel === true && !resolvedBranch,
             retriesModeling,
+            promptsSent,
             environmentKey
           },
           progressHandle
