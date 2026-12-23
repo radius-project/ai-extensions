@@ -712,6 +712,21 @@ describe("deployRepairHandoffPrompt", () => {
     expect(out).toMatch(/infrastructure or environment failure/i);
   });
 
+  it("leaves a route the Gateway rejected to the user", () => {
+    // Fixing a route conflict means choosing a hostname, path, or Gateway,
+    // possibly for another application's route, so the agent must not guess.
+    const out = deployRepairHandoffPrompt("octo/app", "main", {
+      error:
+        "Gateway radius-system/radius did not accept HTTPRoute default-shop/routes-abc: RuleMatchConflict."
+    });
+    const line = out
+      .split("\n")
+      .find((text) => text.includes("a route that a Gateway rejected"));
+    expect(line).toMatch(/^- An infrastructure or environment failure /u);
+    expect(line).toContain("Do not repair the model for these");
+    expect(line).toContain("do not redeploy");
+  });
+
   it("still renders without an error message or run URL", () => {
     const out = deployRepairHandoffPrompt("", "", {});
     expect(out).toContain("reported a failure with no error text");
@@ -768,7 +783,10 @@ describe("deployRepairHandoffPrompt", () => {
       error: "x".repeat(DEPLOY_ERROR_CHAR_CAP * 3)
     });
     expect(out).toContain("(truncated; see the workflow run for the full log)");
-    expect(out.length).toBeLessThan(DEPLOY_ERROR_CHAR_CAP * 2);
+    // Measure the error's share, so the cap check doesn't depend on how long
+    // the rest of the prompt is.
+    const short = deployRepairHandoffPrompt("octo/app", "main", { error: "x" });
+    expect(out.length - short.length).toBeLessThan(DEPLOY_ERROR_CHAR_CAP + 100);
   });
 
   it("names the deploy attempt so the tools cannot act on a later deploy", () => {

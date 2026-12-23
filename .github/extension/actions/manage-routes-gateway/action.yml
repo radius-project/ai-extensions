@@ -3,7 +3,8 @@
 name: Radius - Manage routes Gateway
 description: >-
   Ensure or clean up the target-cluster Gateway API infrastructure used by the
-  Radius default routes recipe.
+  Radius default routes recipe. The deploy also runs its script in verify mode
+  after `rad deploy`, from the run-rad-commands action.
 
 inputs:
   mode:
