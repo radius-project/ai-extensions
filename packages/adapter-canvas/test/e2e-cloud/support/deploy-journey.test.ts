@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { DELETE_FAILED_STATUS } from "@radius-project/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -25,6 +26,8 @@ import {
   describeProblems,
   findDeleteEnvironmentRefusalProblems,
   findForcedDeleteProblems,
+  isSettledDeleteClaimRefusal,
+  SETTLED_DELETE_CLAIM_REFUSAL,
   FORCED_DELETE_SKIPPED_NOTICE,
   type ForcedDeleteEvidence,
   findDeployedApplicationProblems,
@@ -1140,6 +1143,36 @@ describe("refuseForcedDelete", () => {
     expect(() => refuseForcedDelete(evidence, "demo", "dev")).toThrow(
       `${message} Only the force-delete case forces a delete; the Cloud E2E cleanup workflow removes what is left.`
     );
+  });
+});
+
+describe("isSettledDeleteClaimRefusal", () => {
+  it("is the canvas's own answer after a delete it started finished", () => {
+    const binding = readFileSync(
+      new URL(
+        "../../../src/server/services/application-delete-binding.ts",
+        import.meta.url
+      ),
+      "utf8"
+    ).replace(/"\s*\n\s*"/g, "");
+    expect(binding).toContain(`"${SETTLED_DELETE_CLAIM_REFUSAL}"`);
+  });
+
+  it("accepts only that 409", () => {
+    expect(
+      isSettledDeleteClaimRefusal(409, { error: SETTLED_DELETE_CLAIM_REFUSAL })
+    ).toBe(true);
+    expect(
+      isSettledDeleteClaimRefusal(500, { error: SETTLED_DELETE_CLAIM_REFUSAL })
+    ).toBe(false);
+    expect(
+      isSettledDeleteClaimRefusal(409, {
+        error:
+          "The original delete may still be in progress (c-1). The target remains blocked. Radius did not resend it."
+      })
+    ).toBe(false);
+    expect(isSettledDeleteClaimRefusal(409, undefined)).toBe(false);
+    expect(isSettledDeleteClaimRefusal(409, "not an object")).toBe(false);
   });
 });
 

@@ -580,6 +580,28 @@ export function refuseForcedDelete(
 }
 
 /**
+ * What the canvas answers, with HTTP 409, to the first delete it gets after
+ * one it started in the same session finished: it clears that delete's claim
+ * and asks the user to confirm again (`application-delete-binding.ts`). A
+ * user who forces a delete after a refused one sees it once.
+ */
+export const SETTLED_DELETE_CLAIM_REFUSAL =
+  "The original delete workflow finished. Refresh the deployment and confirm again before sending a new request.";
+
+/**
+ * Whether a forced delete's dispatch answer is the one refusal a user meets
+ * after a refused delete, and confirms again past.
+ */
+export function isSettledDeleteClaimRefusal(
+  status: number,
+  payload: unknown
+): boolean {
+  return (
+    status === 409 && asRecord(payload)?.error === SETTLED_DELETE_CLAIM_REFUSAL
+  );
+}
+
+/**
  * The start of the Deployments page's notice, after a forced delete, of the
  * failed recipe deployments Radius skipped (src/browser/force-delete.ts).
  */

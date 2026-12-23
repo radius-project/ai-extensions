@@ -7,7 +7,7 @@
 // Every workflow a click dispatches is recorded in a WorkflowRunLedger, so
 // teardown can wait for it, or leave the fixture alone when it couldn't find
 // the run.
-import { expect, type Request } from "@playwright/test";
+import { expect, type Request, type Response } from "@playwright/test";
 import { FORCED_DELETE_RESULT_PATH } from "../../../src/browser/force-delete.js";
 import { expectSuccess, type CloudCommandPort } from "./cloud-command-port.js";
 import { canvasPageUrl } from "./copilot-app-cdp.js";
@@ -33,6 +33,7 @@ import {
   DELETE_DEPLOYMENT_WORKFLOW,
   DELETE_ENVIRONMENT_WORKFLOW,
   findForcedDeleteProblems,
+  isSettledDeleteClaimRefusal,
   quiesceOwnedWorkflowRuns,
   waitForDeploymentDeletion,
   withReadTimeout,
@@ -603,7 +604,8 @@ const CHECKING_SKIPPED = "Checking which recipe deployments Radius skipped";
  * Forces the delete of a deployment whose last delete Radius refused because
  * it can't confirm what a failed recipe deployment created (#1301). The
  * canvas must already be on the deployed application's page, offering Retry
- * Delete. Clicks it, reads the force dialog, forces the delete, follows the
+ * Delete. Clicks it, reads the force dialog, forces the delete (confirming
+ * again past the one refusal a user meets after a refused delete), follows the
  * Deployments page until the deployment is gone and the page lists what
  * Radius skipped, then fails on anything that differs from a forced delete
  * of `deploymentId`. Only the force-delete case calls this. Answers the
@@ -632,39 +634,53 @@ export async function forceDeleteDeploymentThroughCanvas(
   };
   browser.on("request", recordForcedResultRead);
   try {
-    await page.locator("#deployed-delete-btn").click();
-    const dialog = page.locator("#env-confirm-modal");
-    await expect(dialog).toContainText("Force delete this deployment?", {
-      timeout: input.buttonTimeoutMs
-    });
-    const dialogDeployments = (
-      await page.locator("#env-confirm-usage-list li").allTextContents()
-    ).map((item) => item.trim());
-    const runsBefore = await listWorkflowRunIds(
-      input.commands,
-      repository,
-      DELETE_DEPLOYMENT_WORKFLOW
-    );
-
-    const deleteResponse = browser.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === "/api/delete-deployment" &&
-        response.request().method() === "POST"
-    );
-    // Before the click, so a failure from here on keeps the fixture's state
-    // until the run is found.
+    // Before the first click, so a failure from here on keeps the fixture's
+    // state until the run is found.
     const dispatch = beginTrackedDispatch(runs);
-    await page
-      .getByRole("button", { name: "Force delete", exact: true })
-      .click();
-    const response = await deleteResponse;
+    let dialogDeployments: string[] = [];
+    let runsBefore: ReadonlySet<string> = new Set();
+    let response: Response | undefined;
+    // A forced delete right after a refused one, in the same canvas session,
+    // is refused once with SETTLED_DELETE_CLAIM_REFUSAL, and the user confirms
+    // again. Any other refusal, or a second one, fails the step.
+    for (let attempt = 1; ; attempt += 1) {
+      await page.locator("#deployed-delete-btn").click();
+      const dialog = page.locator("#env-confirm-modal");
+      await expect(dialog).toContainText("Force delete this deployment?", {
+        timeout: input.buttonTimeoutMs
+      });
+      dialogDeployments = (
+        await page.locator("#env-confirm-usage-list li").allTextContents()
+      ).map((item) => item.trim());
+      runsBefore = await listWorkflowRunIds(
+        input.commands,
+        repository,
+        DELETE_DEPLOYMENT_WORKFLOW
+      );
+      const deleteResponse = browser.waitForResponse(
+        (candidate) =>
+          new URL(candidate.url()).pathname === "/api/delete-deployment" &&
+          candidate.request().method() === "POST"
+      );
+      await page
+        .getByRole("button", { name: "Force delete", exact: true })
+        .click();
+      response = await deleteResponse;
+      if (response.ok()) break;
+      // The page stays put on a refusal, so its body is still readable.
+      const refusal = (await response.json().catch(() => undefined)) as unknown;
+      if (
+        attempt === 1 &&
+        isSettledDeleteClaimRefusal(response.status(), refusal)
+      )
+        continue;
+      throw new Error(
+        `The forced delete's dispatch answered HTTP ${response.status()}${attempt > 1 ? " after the user confirmed again" : ""}: ${JSON.stringify(refusal)}`
+      );
+    }
     // The deployed page sends the browser to the Deployments page as soon as
     // the dispatch answers, which discards the response's body, so the run
     // URL is read from where that page gets it: its `run` query parameter.
-    expect(
-      response.ok(),
-      `The forced delete's dispatch answered HTTP ${response.status()}.`
-    ).toBe(true);
     await page.waitForURL(/[?&]page=deploying&/, {
       timeout: input.buttonTimeoutMs
     });
