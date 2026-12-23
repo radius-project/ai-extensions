@@ -131,6 +131,24 @@ describe("reading a namespace claim from an environment's variables", () => {
     ).toEqual({ kind: "indeterminate", missing: "its cluster" });
   });
 
+  it("names a GKE claim by its cluster's location and name", () => {
+    const variables = {
+      RADIUS_MANAGED: "true",
+      GCP_WORKLOAD_IDENTITY_PROVIDER: "fake",
+      RADIUS_GCP_CLUSTER: "gke",
+      GCP_GKE_CLUSTER: "demo",
+      GCP_GKE_LOCATION: "us-central1",
+      KUBERNETES_NAMESPACE: "gcp-demo"
+    };
+    expect(claimantFromVariables("dev", variables)).toMatchObject({
+      kind: "claim",
+      claimant: { cluster: "gke:us-central1/demo" }
+    });
+    expect(
+      claimantFromVariables("dev", { ...variables, GCP_GKE_CLUSTER: "" })
+    ).toEqual({ kind: "indeterminate", missing: "its cluster" });
+  });
+
   // Environments created before the cluster's resource group was stored read as
   // recording none. That is an unrecorded scope, not a mismatch, and must not
   // stop the claim from being read at all.

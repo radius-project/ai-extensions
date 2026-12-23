@@ -5,6 +5,9 @@ import {
   LEGACY_DEPLOY_WORKFLOW_FILE
 } from "@radius-project/core";
 import { createAzureRecoveryPort } from "../server/services/azure-setup-recovery.js";
+import { createGkeKubectl } from "../server/services/gke-cluster-access.js";
+import { createTemporaryKubeconfig } from "../server/temporary-kubeconfig.js";
+import { writeFileSync } from "node:fs";
 import type { RemediationView } from "@radius-project/core";
 import {
   BARE_GH_COMMAND_PRESENTATION,
@@ -170,6 +173,14 @@ export function runAwsCli(args: string[]): Promise<CommandResult> {
 export function runGcloudCli(args: string[]): Promise<CommandResult> {
   return runCliCommand("gcloud", args, 180000);
 }
+
+// kubectl against a GKE cluster with the developer's gcloud token, for the
+// RBAC binding GCP setup creates and environment delete removes.
+export const withGkeKubectl = createGkeKubectl({
+  createTemporaryKubeconfig,
+  write: (path, content) => writeFileSync(path, content, { mode: 0o600 }),
+  runKubectl: (args) => runCliCommand("kubectl", args, 60000)
+});
 
 export async function runGitHubJsonRequest(
   apiPath: string,

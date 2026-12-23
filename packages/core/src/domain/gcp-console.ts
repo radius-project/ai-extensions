@@ -9,11 +9,14 @@ const GCP_PROJECT_ID = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 // Each recognized GCP resource type (keyed by its lowercased UCP type) maps to
 // the console list page of its service. A UCP resource is keyed by its alias,
 // not its GCP name, so a list page is the only page the ID can name. Only the
-// bucket path is documented; the Pub/Sub paths are the console's own URLs.
+// bucket path is documented; the Pub/Sub and GKE paths are the console's own
+// URLs.
 const GCP_CONSOLE_PATHS: Readonly<Record<string, string>> = {
   "gcp.storage/bucket": "/storage/browser",
   "gcp.pubsub/topic": "/cloudpubsub/topic/list",
-  "gcp.pubsub/subscription": "/cloudpubsub/subscription/list"
+  "gcp.pubsub/subscription": "/cloudpubsub/subscription/list",
+  // The GKE counterpart of the EKS cluster link AWS has.
+  "gcp.container/cluster": "/kubernetes/list/overview"
 };
 
 /**

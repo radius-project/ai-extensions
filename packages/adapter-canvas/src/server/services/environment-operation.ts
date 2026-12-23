@@ -467,7 +467,9 @@ export function createSetupCoordinatorPorts(
       return result.ok ?
           {
             kind: "completed",
-            workloadIdentityProvider: result.workloadIdentityProvider
+            workloadIdentityProvider: result.workloadIdentityProvider,
+            gcpAccess: result.gcpAccess,
+            gkeRbacUser: result.gkeRbacUser
           }
         : {
             kind: "failed",

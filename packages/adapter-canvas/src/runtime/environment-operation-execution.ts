@@ -1,7 +1,8 @@
 import { GCP_OFF, type GcpSwitch } from "../gcp-switch.js";
 import {
   createGcpEnvironmentAccess,
-  type GcloudRunner
+  type GcloudRunner,
+  type GkeKubectl
 } from "../server/services/gcp-environment-access.js";
 import {
   assertSetupExecutionActive,
@@ -128,6 +129,7 @@ export interface EnvironmentOperationExecutionDependencies {
   // gcloud GCP setup runs with the developer's account.
   gcp?: GcpSwitch;
   runGcloud?: GcloudRunner;
+  withGkeKubectl?: GkeKubectl;
   invalidateEnvironmentListing: (repo: string) => void;
   awsEnvironmentAccess: Pick<
     AwsEnvironmentAccess<EnvironmentOperationRecord>,
@@ -607,6 +609,9 @@ export function createEnvironmentOperationExecution(
               return createGcpEnvironmentAccess({
                 fake: gcp.fake,
                 runGcloud: dependencies.runGcloud,
+                ...(dependencies.withGkeKubectl ?
+                  { withGkeKubectl: dependencies.withGkeKubectl }
+                : {}),
                 report: (message) => addLegacyStep(operation, message)
               }).setup(
                 {
@@ -614,7 +619,11 @@ export function createEnvironmentOperationExecution(
                   environment: String(input.environment || ""),
                   projectId: input.projectId,
                   projectNumber: input.projectNumber,
-                  region: input.region
+                  region: input.region,
+                  gcpCluster: input.gcpCluster,
+                  gkeCluster: input.gkeCluster,
+                  gkeLocation: input.gkeLocation,
+                  namespace: input.namespace
                 },
                 async (repo) => {
                   const result = await selectedExecutor.run([

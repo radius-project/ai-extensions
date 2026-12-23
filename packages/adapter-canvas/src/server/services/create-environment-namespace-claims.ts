@@ -21,6 +21,11 @@ import {
   parseGitHubEnvironmentVariables
 } from "../../provider-classification.js";
 import { mapWithLimit } from "./map-with-limit.js";
+import {
+  GCP_GKE_CLUSTER_VARIABLE,
+  GCP_GKE_LOCATION_VARIABLE,
+  gcpClusterIdentity
+} from "@radius-project/core/platforms";
 
 export interface NamespaceClaimant {
   readonly environment: string;
@@ -108,7 +113,7 @@ export type ClaimantReading =
 const CLUSTER_VARIABLE_BY_PROVIDER: Record<string, string> = {
   azure: "AZURE_AKS_CLUSTER_NAME",
   aws: "AWS_EKS_CLUSTER_NAME",
-  // "kind" or "runner": where the deploy runner sends GCP workloads.
+  // "kind", "runner", or "gke": where the deploy runner sends GCP workloads.
   gcp: "RADIUS_GCP_CLUSTER"
 };
 
@@ -142,9 +147,18 @@ export function claimantFromVariables(
   if (provider === "") {
     return { kind: "indeterminate", missing: "its cloud provider" };
   }
-  const cluster = (
+  const recorded = (
     variables[CLUSTER_VARIABLE_BY_PROVIDER[provider]] ?? ""
   ).trim();
+  // A GKE environment names its cluster in two more variables.
+  const cluster =
+    provider === "gcp" ?
+      gcpClusterIdentity(
+        recorded,
+        (variables[GCP_GKE_LOCATION_VARIABLE] ?? "").trim(),
+        (variables[GCP_GKE_CLUSTER_VARIABLE] ?? "").trim()
+      )
+    : recorded;
   if (cluster === "") {
     return { kind: "indeterminate", missing: "its cluster" };
   }

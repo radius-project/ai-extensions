@@ -55,6 +55,8 @@ const AWS_CONFIG_VARIABLES = {
 } as const;
 const GCP_CONFIG_VARIABLES = {
   cluster: ["RADIUS_GCP_CLUSTER"],
+  gkeCluster: ["GCP_GKE_CLUSTER"],
+  gkeLocation: ["GCP_GKE_LOCATION"],
   namespace: NAMESPACE_VARIABLES,
   projectId: ["GCP_PROJECT_ID"],
   region: ["GCP_REGION"]

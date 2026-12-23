@@ -22,6 +22,11 @@ describe("Google Cloud console link for a resource ID", () => {
       "https://console.cloud.google.com/cloudpubsub/subscription/list?project=contoso-dev"
     ],
     [
+      "a GKE cluster",
+      `${scope}/GCP.Container/Cluster/demo`,
+      "https://console.cloud.google.com/kubernetes/list/overview?project=contoso-dev"
+    ],
+    [
       "a type and plane written in another case",
       "/planes/GCP/gcp/Projects/contoso-dev/locations/us-central1/providers/gcp.storage/bucket/b",
       "https://console.cloud.google.com/storage/browser?project=contoso-dev"

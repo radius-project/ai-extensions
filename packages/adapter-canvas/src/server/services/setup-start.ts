@@ -1,5 +1,10 @@
 import {
   gcpBucketPrefix,
+  gcpClusterIdentity,
+  isGcpClusterKind,
+  isGkeClusterName,
+  isGkeLocation,
+  gkeLocationInRegion,
   isGcpProjectId,
   isGcpProjectNumber,
   isGcpRegion,
@@ -131,11 +136,23 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         !isGcpProjectId(data.projectId) ||
         !isGcpProjectNumber(data.projectNumber) ||
         !isGcpRegion(data.region) ||
-        (data.gcpCluster !== "kind" && data.gcpCluster !== "runner")
+        !isGcpClusterKind(data.gcpCluster)
       ) {
         return result(400, {
           error:
-            'GCP setup requires a valid projectId, projectNumber, region, and gcpCluster of "kind" or "runner".',
+            'GCP setup requires a valid projectId, projectNumber, region, and gcpCluster of "kind", "runner", or "gke".',
+          code: "invalid-gcp-operation-input"
+        });
+      }
+      if (
+        data.gcpCluster === "gke" &&
+        (!isGkeClusterName(data.gkeCluster) ||
+          !isGkeLocation(data.gkeLocation) ||
+          !gkeLocationInRegion(data.gkeLocation, data.region))
+      ) {
+        return result(400, {
+          error:
+            "A GKE environment requires a gkeCluster name and a gkeLocation in the profile's region.",
           code: "invalid-gcp-operation-input"
         });
       }
@@ -212,7 +229,16 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
         repo,
         environment,
         provider,
-        cluster: data.cluster || "",
+        // GCP names its cluster from the request's own fields, so the namespace
+        // check compares the cluster this environment will really use.
+        cluster:
+          provider === "gcp" ?
+            gcpClusterIdentity(
+              String(data.gcpCluster),
+              String(data.gkeLocation || ""),
+              String(data.gkeCluster || "")
+            )
+          : data.cluster || "",
         namespace,
         profileName: data.profileName || "",
         branch: data.branch || "",
@@ -236,6 +262,9 @@ export function createSetupStartService(dependencies: SetupStartDependencies) {
             projectId: data.projectId,
             projectNumber: data.projectNumber,
             gcpCluster: data.gcpCluster,
+            ...(data.gcpCluster === "gke" ?
+              { gkeCluster: data.gkeCluster, gkeLocation: data.gkeLocation }
+            : {}),
             gcpFake: gcp.fake,
             bucketPrefix: gcpBucketPrefix(String(data.projectId), environment)
           }

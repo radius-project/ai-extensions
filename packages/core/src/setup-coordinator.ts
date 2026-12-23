@@ -40,7 +40,14 @@ export type SetupCoordinatorAwsResult =
   | { kind: "stopped" };
 
 export type SetupCoordinatorGcpResult =
-  | { kind: "completed"; workloadIdentityProvider: string }
+  | {
+      kind: "completed";
+      workloadIdentityProvider: string;
+      // The grants setup made, as a GcpAccessRecord's JSON. Empty when none.
+      gcpAccess?: string;
+      // GKE only: the Kubernetes user bound cluster-admin.
+      gkeRbacUser?: string;
+    }
   | { kind: "failed"; error: unknown };
 
 export type SetupCoordinatorFailure =
@@ -327,6 +334,7 @@ export async function runSetupCoordinator(
       awsAppBoundaryArn = aws.appBoundaryArn;
     }
     let gcpProvider = "";
+    let gcpGrants: { gcpAccess?: string; gkeRbacUser?: string } = {};
     if (target.provider === "gcp") {
       const gcp = await ports.authorizeGcp({
         ...environmentRequest,
@@ -344,6 +352,10 @@ export async function runSetupCoordinator(
         return { shouldMonitor: false };
       }
       gcpProvider = gcp.workloadIdentityProvider;
+      gcpGrants = {
+        ...(gcp.gcpAccess ? { gcpAccess: gcp.gcpAccess } : {}),
+        ...(gcp.gkeRbacUser ? { gkeRbacUser: gcp.gkeRbacUser } : {})
+      };
     }
     const clientId =
       setupResult && "clientId" in setupResult ?
@@ -364,6 +376,7 @@ export async function runSetupCoordinator(
         : {}),
         appBoundaryArn: awsAppBoundaryArn,
         ...(gcpProvider ? { workloadIdentityProvider: gcpProvider } : {}),
+        ...gcpGrants,
         clientId:
           (typeof clientId === "string" && clientId) ||
           (typeof liveContext?.clientId === "string" && liveContext.clientId) ||

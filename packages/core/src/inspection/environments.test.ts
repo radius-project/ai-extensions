@@ -62,3 +62,22 @@ it("reads a GCP environment's cluster, namespace, project, and region", () => {
     region: "us-central1"
   });
 });
+
+it("reads a GKE environment's cluster name and location", () => {
+  expect(
+    inspectedEnvironmentConfig(
+      {
+        RADIUS_GCP_CLUSTER: "gke",
+        GCP_GKE_CLUSTER: "demo",
+        GCP_GKE_LOCATION: "us-central1",
+        KUBERNETES_NAMESPACE: "gcp-demo"
+      },
+      "gcp"
+    )
+  ).toEqual({
+    cluster: "gke",
+    gkeCluster: "demo",
+    gkeLocation: "us-central1",
+    namespace: "gcp-demo"
+  });
+});

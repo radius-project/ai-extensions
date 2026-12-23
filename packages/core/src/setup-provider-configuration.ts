@@ -1,4 +1,10 @@
 import { GCP_WORKLOAD_IDENTITY_PROVIDER_VARIABLE } from "./platforms/gcp.js";
+import {
+  GCP_ACCESS_VARIABLE,
+  GCP_GKE_CLUSTER_VARIABLE,
+  GCP_GKE_LOCATION_VARIABLE,
+  GCP_GKE_RBAC_USER_VARIABLE
+} from "./platforms/gcp-gke.js";
 import type { CloudProvider } from "./platforms/types.js";
 
 export const AWS_TRUST_SUBJECTS_VARIABLE = "AWS_TRUST_SUBJECTS";
@@ -32,9 +38,17 @@ export interface SetupProviderConfigurationInput {
   projectNumber?: string;
   workloadIdentityProvider?: string;
   bucketPrefix?: string;
-  // Where workloads run: "kind", a cluster a self-hosted runner shares a
-  // Docker network with, or "runner", the control plane's own cluster.
+  // Where workloads run: "gke", a GKE cluster in the project; "kind", a
+  // cluster a self-hosted runner shares a Docker network with; or "runner",
+  // the control plane's own cluster.
   gcpCluster?: string;
+  // GKE only: the cluster, and the Kubernetes user setup bound cluster-admin.
+  gkeCluster?: string;
+  gkeLocation?: string;
+  gkeRbacUser?: string;
+  // The grants setup made, as a GcpAccessRecord's JSON, so environment delete
+  // removes them. Empty when setup made none, as in fake mode.
+  gcpAccess?: string;
   // True when deploys call the prototype's GCP fake instead of Google.
   gcpFake?: boolean;
 }
@@ -197,6 +211,24 @@ export async function applySetupProviderConfiguration(
     await ports.setEnvironmentVariable(
       "RADIUS_GCP_CLUSTER",
       data.gcpCluster || "kind"
+    );
+    // Written for every cluster, so moving an environment off GKE clears them.
+    const gke = data.gcpCluster === "gke";
+    await ports.setEnvironmentVariable(
+      GCP_GKE_CLUSTER_VARIABLE,
+      gke ? data.gkeCluster || "" : ""
+    );
+    await ports.setEnvironmentVariable(
+      GCP_GKE_LOCATION_VARIABLE,
+      gke ? data.gkeLocation || "" : ""
+    );
+    await ports.setEnvironmentVariable(
+      GCP_GKE_RBAC_USER_VARIABLE,
+      gke ? data.gkeRbacUser || "" : ""
+    );
+    await ports.setEnvironmentVariable(
+      GCP_ACCESS_VARIABLE,
+      data.gcpAccess || ""
     );
     await ports.setEnvironmentVariable(
       "RADIUS_GCP_FAKE",

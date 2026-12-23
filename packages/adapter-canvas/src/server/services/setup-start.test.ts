@@ -40,10 +40,31 @@ const aws = {
   vpcId: "vpc-0f1e",
   subnetIds: "subnet-a,subnet-b"
 };
-function harness(awsEnabled = true) {
+const gcp = {
+  provider: "gcp",
+  repo: "fixture/app",
+  environment: "dev",
+  branch: "feature/setup",
+  projectId: "contoso-dev",
+  projectNumber: "123456789012",
+  region: "us-central1",
+  gcpCluster: "kind",
+  namespace: "gcp-demo"
+};
+const gke = {
+  ...gcp,
+  gcpCluster: "gke",
+  gkeCluster: "demo",
+  gkeLocation: "us-central1-a"
+};
+function harness(
+  awsEnabled = true,
+  gcpSwitch = { enabled: true, fake: false }
+) {
   const registry = createRegistry();
   const deps: SetupStartDependencies = {
     awsEnabled,
+    gcp: gcpSwitch,
     isValidRepoSlug,
     isResourceGroupName,
     isAksClusterName,
@@ -351,5 +372,71 @@ describe("shared setup admission", () => {
     ).toBe(202);
     expect(h.deps.scheduleEnvironmentOperation).not.toHaveBeenCalled();
     expect(h.registry.latest("fixture/app")?.state).toBe("failed");
+  });
+});
+
+describe("GCP setup admission", () => {
+  it("admits a kind environment with its cluster kind as its cluster", async () => {
+    const h = harness();
+    expect(
+      (await h.start({ data: gcp, claimAccount: h.claimAccount })).status
+    ).toBe(202);
+    expect(h.registry.latest(gcp.repo).request.environment).toMatchObject({
+      provider: "gcp",
+      cluster: "kind",
+      gcpCluster: "kind",
+      gcpFake: false,
+      bucketPrefix: "contoso-dev-dev"
+    });
+    expect(h.registry.latest(gcp.repo).request.environment).not.toHaveProperty(
+      "gkeCluster"
+    );
+  });
+
+  it("admits a GKE environment named by its location and cluster", async () => {
+    const h = harness(true, { enabled: true, fake: true });
+    expect(
+      (
+        await h.start({
+          data: { ...gke, cluster: "browser-chosen" },
+          claimAccount: h.claimAccount
+        })
+      ).status
+    ).toBe(202);
+    expect(h.registry.latest(gke.repo).request.environment).toMatchObject({
+      cluster: "gke:us-central1-a/demo",
+      gcpCluster: "gke",
+      gkeCluster: "demo",
+      gkeLocation: "us-central1-a",
+      gcpFake: true
+    });
+  });
+
+  it.each([
+    [{ gcpCluster: "eks" }],
+    [{ projectNumber: "12" }],
+    [{ ...gke, gkeCluster: "Demo" }],
+    [{ ...gke, gkeLocation: "" }],
+    [{ ...gke, gkeLocation: "europe-west1-b" }]
+  ])("refuses %j before claiming the account", async (patch) => {
+    const h = harness();
+    expect(
+      await h.start({
+        data: { ...gcp, ...patch },
+        claimAccount: h.claimAccount
+      })
+    ).toMatchObject({
+      status: 400,
+      body: { code: "invalid-gcp-operation-input" }
+    });
+    expect(h.claimAccount).not.toHaveBeenCalled();
+  });
+
+  it("refuses GCP while the GCP switch is off", async () => {
+    const h = harness(true, { enabled: false, fake: false });
+    expect(
+      await h.start({ data: gke, claimAccount: h.claimAccount })
+    ).toMatchObject({ status: 400 });
+    expect(h.claimAccount).not.toHaveBeenCalled();
   });
 });

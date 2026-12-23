@@ -714,6 +714,27 @@ describe("runSetupCoordinator", () => {
       ]);
     });
 
+    it("configures the environment with the grants GCP setup recorded", async () => {
+      const test = gcpHarness({
+        authorizeGcp: async () => ({
+          kind: "completed",
+          workloadIdentityProvider: GCP_PROVIDER,
+          gcpAccess: '{"version":1,"projectBindings":[]}',
+          gkeRbacUser: "principal://user"
+        })
+      });
+      await runSetupCoordinator(test.target, test.ports);
+      const configured = test.transcript.find(
+        (entry): entry is unknown[] =>
+          Array.isArray(entry) && entry[0] === "configure"
+      );
+      expect(configured?.[1]).toMatchObject({
+        workloadIdentityProvider: GCP_PROVIDER,
+        gcpAccess: '{"version":1,"projectBindings":[]}',
+        gkeRbacUser: "principal://user"
+      });
+    });
+
     it("finalizes a GCP authorization failure without configuring the environment", async () => {
       const test = gcpHarness({
         authorizeGcp: async () => ({ kind: "failed", error: "denied" })

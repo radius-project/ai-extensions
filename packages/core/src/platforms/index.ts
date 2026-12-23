@@ -23,6 +23,7 @@ export * from "./aws-cli-error.js";
 export * from "./aws-identity.js";
 export * from "./aws-network.js";
 export * from "./gcp-identity.js";
+export * from "./gcp-gke.js";
 
 /**
  * Every platform, in the order an environment's provider is decided: an

@@ -73,10 +73,35 @@ const gcpWrites = [
   ["GCP_REGION", "us-central1"],
   ["GCP_BUCKET_PREFIX", "contoso-dev-dev"],
   ["RADIUS_GCP_CLUSTER", "kind"],
+  ["GCP_GKE_CLUSTER", ""],
+  ["GCP_GKE_LOCATION", ""],
+  ["GCP_GKE_RBAC_USER", ""],
+  ["RADIUS_GCP_ACCESS", ""],
   ["RADIUS_GCP_FAKE", "true"],
   ["KUBERNETES_NAMESPACE", "radius"],
   ["RADIUS_ENVIRONMENT_DELETED", "false"]
 ];
+const gkeInput = {
+  ...gcpInput,
+  gcpCluster: "gke",
+  gcpFake: false,
+  gkeCluster: "demo",
+  gkeLocation: "us-central1",
+  gkeRbacUser:
+    "principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/radius-github/subject/gh:42:dev",
+  gcpAccess: '{"version":1,"projectBindings":[]}'
+};
+const gkeWrites = gcpWrites.map(([name, value]) => {
+  const written: Record<string, string> = {
+    RADIUS_GCP_CLUSTER: "gke",
+    GCP_GKE_CLUSTER: "demo",
+    GCP_GKE_LOCATION: "us-central1",
+    GCP_GKE_RBAC_USER: gkeInput.gkeRbacUser,
+    RADIUS_GCP_ACCESS: gkeInput.gcpAccess,
+    RADIUS_GCP_FAKE: "false"
+  };
+  return [name, written[name ?? ""] ?? value];
+});
 const start = ["event", { kind: "configuration-started" }];
 
 function recorder(overrides: Partial<SetupProviderConfigurationPorts> = {}) {
@@ -147,6 +172,16 @@ describe("setup provider configuration", () => {
         ["read", "aws"]
       ],
       writes: gcpWrites,
+      events: []
+    },
+    {
+      provider: "gcp",
+      input: gkeInput,
+      reads: [
+        ["read", "azure"],
+        ["read", "aws"]
+      ],
+      writes: gkeWrites,
       events: []
     }
   ])(
