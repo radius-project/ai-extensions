@@ -19,6 +19,7 @@ import type { EnvironmentExecutionOwner } from "./environment-execution-owner.js
 import type { EnvironmentTools } from "./environment-tools.js";
 import type { PluginUpdatePreferences } from "./plugin-update-preferences.js";
 import type {
+  AnonymousPull,
   DeploymentRuntime,
   GraphSourceBindings
 } from "@radius-project/adapter-shared";
@@ -373,4 +374,5 @@ export interface RadiusExtensionDependencies {
   withGhcrDockerConfig(
     fn: (env: { DOCKER_CONFIG: string }) => Promise<unknown>
   ): Promise<unknown>;
+  checkAnonymousPull(reference: string): Promise<AnonymousPull>;
 }

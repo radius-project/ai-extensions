@@ -4,6 +4,7 @@ import {
   UNSUPPORTED_NO_DOCKERFILE_MESSAGE,
   type DeploymentState
 } from "@radius-project/core";
+import type { AnonymousPull } from "@radius-project/adapter-shared";
 import { createRadiusTools } from "./create-radius-tools.js";
 import {
   createMissingModelHandoffClaims,
@@ -1325,6 +1326,33 @@ describe("RU-10: radius_publish_recipe", () => {
     );
     expect(result).toContain("Published recipe to");
   });
+
+  it.each<[AnonymousPull, string]>([
+    [
+      { status: "denied", name: "acme/widgets/recipe" },
+      "The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, the package ghcr.io/acme/widgets/recipe must be public. That is the user's decision, so do not change it yourself. Tell the user that anyone can then pull the Recipe, that GitHub cannot make a public package private again, and how to do it: open https://github.com/users/acme/packages/container/widgets%2Frecipe/settings, and under Danger Zone choose Change visibility, then Public."
+    ],
+    [
+      { status: "unknown", error: new TypeError("fetch failed") },
+      "The deploy pulls Recipes without credentials, so the package must be public. Tell the user to check the package's visibility on GitHub before the app deploys, because this tool could not check it: fetch failed"
+    ]
+  ])(
+    "adds to a published Recipe what the deploy can pull: %o",
+    async (pull, expected) => {
+      const { tools, deps } = setup();
+      deps.checkAnonymousPull = vi.fn(async () => pull);
+      const target = "br:ghcr.io/acme/widgets/recipe:v1";
+      expect(
+        await findTool(tools, "radius_publish_recipe").handler({
+          file: ".radius/recipe.bicep",
+          target
+        })
+      ).toBe(
+        `Published recipe to ${target}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type. ${expected}`
+      );
+      expect(deps.checkAnonymousPull).toHaveBeenCalledWith(target);
+    }
+  );
 
   it("surfaces a publish failure as a friendly warning", async () => {
     const { tools, deps } = setup();

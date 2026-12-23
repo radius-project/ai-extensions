@@ -169,7 +169,12 @@ export async function assertArtifactRecipePublication(recipeTarget) {
     file: ".radius/recipe.bicep",
     target: recipeTarget
   });
-  if (!String(published).startsWith(`Published recipe to ${recipeTarget}.`)) {
+  if (
+    !String(published).startsWith(`Published recipe to ${recipeTarget}.`) ||
+    !String(published).includes(
+      "https://github.com/users/fixture/packages/container/app%2Frecipe/settings"
+    )
+  ) {
     throw new Error(`The packaged standalone publisher failed: ${published}`);
   }
 }
