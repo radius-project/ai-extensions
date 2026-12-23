@@ -122,9 +122,9 @@ describe("gkeAppBindings", () => {
       "roles/pubsub.subscriber"
     ]);
     expect(bindings[0]?.condition).toEqual({
-      title: "radius-contoso-dev-dev",
+      title: "Radius buckets contoso-dev-dev",
       expression:
-        'resource.name.startsWith("projects/_/buckets/contoso-dev-dev")'
+        'resource.name.startsWith("projects/_/buckets/contoso-dev-dev-")'
     });
     expect(bindings[1]?.condition).toBeUndefined();
     expect(new Set(bindings.map((binding) => binding.member)).size).toBe(1);

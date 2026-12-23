@@ -164,8 +164,13 @@ export function gkeAppBindings(input: {
       member,
       role: "roles/storage.objectUser",
       condition: {
-        title: `radius-${input.bucketPrefix}`.slice(0, 100),
-        expression: `resource.name.startsWith("projects/_/buckets/${input.bucketPrefix}")`
+        // The same title as the recipe pack's gcp-setup.sh --gke. gcloud matches
+        // the whole condition when it removes a binding, so the two must agree
+        // to remove each other's grants.
+        title: `Radius buckets ${input.bucketPrefix}`,
+        // The recipe pack names buckets PREFIX-HASH. The hyphen keeps one
+        // environment's prefix from matching another's that extends it.
+        expression: `resource.name.startsWith("projects/_/buckets/${input.bucketPrefix}-")`
       }
     },
     { member, role: "roles/pubsub.publisher" },

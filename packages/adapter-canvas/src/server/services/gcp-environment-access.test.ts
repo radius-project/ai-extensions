@@ -469,7 +469,7 @@ describe("GCP environment access on GKE", () => {
   const PODS =
     "principalSet://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/contoso-dev.svc.id.goog/namespace/gcp-canvas";
   const BUCKET_CONDITION =
-    'expression=resource.name.startsWith("projects/_/buckets/contoso-dev-dev"),title=radius-contoso-dev-dev';
+    'expression=resource.name.startsWith("projects/_/buckets/contoso-dev-dev-"),title=Radius buckets contoso-dev-dev';
 
   it("lets the deploys into the cluster and the pods into GCP, and records every grant", async () => {
     const { gcloud, kubectl, service, steps } = access();
