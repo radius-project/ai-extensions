@@ -944,7 +944,15 @@ async function existingWorkflowCommands(
   };
   const contents = (file: string) =>
     `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
-  const commands: FakeCliCommand[] = [];
+  // Signed workflow commits read the default branch head, then each file's
+  // blob at exactly that commit.
+  const head = "1".repeat(40);
+  const commands: FakeCliCommand[] = [
+    ghCommand(
+      ["api", `/repos/${REPOSITORY}/git/ref/heads/main`, "--jq", ".object.sha"],
+      `${head}\n`
+    )
+  ];
   for (const [file, content] of Object.entries(workflows)) {
     const bytes = Buffer.from(content);
     const base64 = bytes.toString("base64");
@@ -966,7 +974,7 @@ async function existingWorkflowCommands(
         ["api", `${contents(file)}?ref=main`, "--jq", ".content"],
         base64
       ),
-      ghCommand(["api", contents(file), "--jq", ".sha"], sha)
+      ghCommand(["api", `${contents(file)}?ref=${head}`, "--jq", ".sha"], sha)
     );
   }
   for (const file of [...Object.keys(workflows), "radius-deploy.yml"]) {
@@ -985,7 +993,7 @@ async function existingWorkflowCommands(
       GH_NOT_FOUND
     ),
     ghCommand(
-      ["api", contents("radius-deploy.yml"), "--jq", ".sha"],
+      ["api", `${contents("radius-deploy.yml")}?ref=${head}`, "--jq", ".sha"],
       "",
       GH_NOT_FOUND
     )
@@ -1011,6 +1019,10 @@ function retrySetupGitHubCommands(
         default_branch: "main",
         permissions: { admin: true, push: true }
       })
+    ),
+    ghCommand(
+      ["api", `repos/${REPOSITORY}/commits?per_page=1`],
+      JSON.stringify([{ sha: "1".repeat(40) }])
     ),
     ghCommand(
       ["api", `/repos/${REPOSITORY}/actions/oidc/customization/sub`],
@@ -2260,6 +2272,8 @@ test.describe("Radius Canvas in Chromium", () => {
         args,
         stdout
       });
+      // The pushed head the signed-commit sync writer commits on top of.
+      const pushedHead = "2".repeat(40);
       const json = (endpoint: string, value: unknown): FakeCliCommand =>
         command(
           ["api", endpoint, "-H", "X-GitHub-Api-Version: 2022-11-28"],
@@ -2368,7 +2382,7 @@ test.describe("Radius Canvas in Chromium", () => {
             "--jq",
             ".object.sha"
           ],
-          "fixture-pushed-head\n"
+          `${pushedHead}\n`
         ),
         json(
           `/repos/${REPOSITORY}/environments/${environment}/variables/AZURE_CLIENT_ID`,
@@ -2552,6 +2566,10 @@ test.describe("Radius Canvas in Chromium", () => {
           .update(bytes)
           .digest("hex");
         const endpoint = `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
+        // The signed-commit sync writer reads the blob at the pushed head.
+        scenario.commands.unshift(
+          command(["api", `${endpoint}?ref=${pushedHead}`, "--jq", ".sha"], sha)
+        );
         for (const branch of ["main", WORKTREE_BRANCH]) {
           scenario.commands.unshift(
             command(
@@ -2564,7 +2582,7 @@ test.describe("Radius Canvas in Chromium", () => {
               })
             )
           );
-          // The publication guard encodes the ref; the sync writer uses it raw.
+          // The publication guard reads the file by its branch ref.
           for (const ref of new Set([branch, encodeURIComponent(branch)])) {
             scenario.commands.unshift(
               command(["api", `${endpoint}?ref=${ref}`, "--jq", ".sha"], sha)
@@ -5907,7 +5925,8 @@ test.describe("Radius Canvas in Chromium", () => {
     canvas
   }, testInfo) => {
     const workflowPath = ".github/workflows/radius-verify-credentials.yml";
-    const diagnostic = `HTTP 403: refusing to allow a GitHub App to create or update workflow \`${workflowPath}\` without \`workflows\` permission`;
+    const diagnostic = `refusing to allow a GitHub App to create or update workflow \`${workflowPath}\` without \`workflows\` permission`;
+    const head = "1".repeat(40);
     const selected = {
       id: "fixture-cluster",
       name: "Fixture Cluster",
@@ -5925,7 +5944,17 @@ test.describe("Radius Canvas in Chromium", () => {
         tool: "gh",
         args: [
           "api",
-          `/repos/${REPOSITORY}/contents/${workflowPath}`,
+          `/repos/${REPOSITORY}/git/ref/heads/${encodeURIComponent(WORKTREE_BRANCH)}`,
+          "--jq",
+          ".object.sha"
+        ],
+        stdout: `${head}\n`
+      },
+      {
+        tool: "gh",
+        args: [
+          "api",
+          `/repos/${REPOSITORY}/contents/${workflowPath}?ref=${head}`,
           "--jq",
           ".sha"
         ],
@@ -5934,14 +5963,19 @@ test.describe("Radius Canvas in Chromium", () => {
       },
       {
         tool: "gh",
-        argsPrefix: [
-          "api",
-          "--method",
-          "PUT",
-          `/repos/${REPOSITORY}/contents/${workflowPath}`
-        ],
+        argsPrefix: ["api", "graphql", "--input"],
         exitCode: 1,
-        stderr: diagnostic
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: ["createCommitOnBranch"],
+              message: diagnostic
+            }
+          ]
+        }),
+        stderr: `gh: ${diagnostic}`
       }
     );
     await canvas.setScenario(scenario);
@@ -5994,7 +6028,11 @@ test.describe("Radius Canvas in Chromium", () => {
           pushStep: (message) => ops.addLegacyStep(operation, message),
           now: () => 0
         },
-        { targetRepo: REPOSITORY, envName: "fixture-environment" }
+        {
+          targetRepo: REPOSITORY,
+          envName: "fixture-environment",
+          defaultBranch: WORKTREE_BRANCH
+        }
       );
       const result = await committer.commitWorkflowFileSmart(
         workflowPath,
@@ -6049,9 +6087,7 @@ test.describe("Radius Canvas in Chromium", () => {
       const calls = await canvas.cliCalls();
       expect(
         calls.filter(
-          (call) =>
-            call.args.slice(0, 4).join(" ") ===
-            `api --method PUT /repos/${REPOSITORY}/contents/${workflowPath}`
+          (call) => call.args.slice(0, 3).join(" ") === "api graphql --input"
         )
       ).toHaveLength(1);
       expect(
@@ -9958,18 +9994,39 @@ test.describe("Radius Canvas in Chromium", () => {
           content: Buffer.from(VERIFICATION_WORKFLOW_CONTENT).toString("base64")
         })
       },
+      // The revert is a signed GraphQL commit on top of the branch head it
+      // read, removing exactly the blob Radius verified.
       {
         tool: "gh",
         args: [
           "api",
-          "--method",
-          "DELETE",
-          `/repos/${REPOSITORY}/contents/.github/workflows/radius-verify-credentials.yml`,
-          "--input",
-          "-"
+          `/repos/${REPOSITORY}/git/ref/heads/${encodeURIComponent(WORKTREE_BRANCH)}`,
+          "--jq",
+          ".object.sha"
         ],
         env: { GH_TOKEN: "fixture-repo-token" },
-        stdout: "{}"
+        stdout: `${"1".repeat(40)}\n`
+      },
+      {
+        tool: "gh",
+        args: [
+          "api",
+          `/repos/${REPOSITORY}/contents/.github/workflows/radius-verify-credentials.yml?ref=${"1".repeat(40)}`,
+          "--jq",
+          ".sha"
+        ],
+        env: { GH_TOKEN: "fixture-repo-token" },
+        stdout: `${VERIFICATION_WORKFLOW_BLOB_SHA}\n`
+      },
+      {
+        tool: "gh",
+        args: ["api", "graphql", "--input", "-"],
+        env: { GH_TOKEN: "fixture-repo-token" },
+        stdout: JSON.stringify({
+          data: {
+            createCommitOnBranch: { commit: { oid: "2".repeat(40) } }
+          }
+        })
       },
       {
         tool: "az",
@@ -10129,14 +10186,10 @@ test.describe("Radius Canvas in Chromium", () => {
           (call) =>
             call.tool === "gh" &&
             JSON.stringify(call.args) ===
-              JSON.stringify([
-                "api",
-                "--method",
-                "DELETE",
-                `/repos/${REPOSITORY}/contents/.github/workflows/radius-verify-credentials.yml`,
-                "--input",
-                "-"
-              ])
+              JSON.stringify(["api", "graphql", "--input", "-"]) &&
+            JSON.parse(call.stdin || "{}").variables?.input?.fileChanges
+              ?.deletions?.[0]?.path ===
+              ".github/workflows/radius-verify-credentials.yml"
         )
       )
       .toBe(true);

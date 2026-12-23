@@ -262,4 +262,52 @@ exit_line="$(action_line '^[[:space:]]*exit "\$OVERALL_EXIT"$' tail)"
 [[ "${exit_line}" -gt "${success_line}" ]] ||
     fail "the run block must end with 'exit \"\$OVERALL_EXIT\"' after the promotion"
 
+# ---------------------------------------------------------------------------
+# A route the Gateway rejected fails the step after rad succeeded, and the EXIT
+# trap writes which routes into the result that publish-deploy-status reads.
+#
+# Runs the verification block exactly as action.yml has it, after the
+# prologue, with routes-gateway.sh replaced by a fake that rejects one route.
+# ---------------------------------------------------------------------------
+verify_block="${TEST_ROOT}/verify-block.sh"
+awk '
+  /^[[:space:]]*# A route the Gateway rejected is a failed deploy/ { found = 1 }
+  found { print }
+  found && /^[[:space:]]*fi$/ { exit }
+' "${ACTION_FILE}" | sed -E 's/^ {8}//' >"${verify_block}"
+grep -q 'run_routes_verification' "${verify_block}" ||
+    fail "could not extract the route verification block from action.yml"
+verify_line="$(action_line 'if ! run_routes_verification' head)"
+[[ "${verify_line}" -lt "${success_line}" ]] ||
+    fail "route verification must run before the success promotion"
+
+fake_action="${TEST_ROOT}/action/run-rad-commands"
+mkdir -p "${fake_action}" "${TEST_ROOT}/action/manage-routes-gateway"
+cat >"${TEST_ROOT}/action/manage-routes-gateway/routes-gateway.sh" <<'EOF'
+#!/bin/bash
+printf '[{"resourceId":"/r/front","message":"rejected"}]' >"${ROUTES_VERIFY_RESULT}"
+exit 3
+EOF
+
+rm -f "${RESULT_FILE}"
+if ENVIRONMENT="aks-dev" APP_FILE="app.bicep" RUNNER_TEMP="${TEST_ROOT}" \
+    RADIUS_ROUTES_VERIFY_GATEWAY="radius-system/radius" \
+    GITHUB_ACTION_PATH="${fake_action}" bash -eo pipefail -c "
+    source '${PROGRESS_LIB}'
+    source '${PROLOGUE}'
+    source '${SCRIPT_DIR}/routes-verification.sh'
+    routes_verify_note_app_deploy
+    source '${verify_block}'
+    OVERALL_OUTCOME=\"succeeded\"
+" >"${VICTIM_LOG}" 2>&1; then
+    fail "a rejected route must fail the step"
+fi
+[[ "$(result_outcome)" == "routes_rejected" ]] ||
+    fail "a rejected route published '$(result_outcome)'; expected routes_rejected"
+[[ "$(result_exit_code)" == "1" ]] ||
+    fail "a rejected route published exitCode '$(result_exit_code)'; expected 1"
+jq -e '.routesRejected == [{"resourceId":"/r/front","message":"rejected"}]' \
+    "${RESULT_FILE}" >/dev/null ||
+    fail "the result does not carry the rejected routes: $(cat "${RESULT_FILE}")"
+
 echo "run-rad-commands command outcome tests passed"

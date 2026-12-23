@@ -82,6 +82,10 @@ export type AzureMutationInput<T> = {
    */
   rejectionGuidance?(result: ProviderMutationCommandResult): string;
   rethrowReconciliationError?(error: unknown): boolean;
+  /** A failure this write's caller knows the provider refused outright. */
+  conclusiveRejection?(result: ProviderMutationCommandResult): boolean;
+  /** A failure this write's caller knows may have landed anyway. */
+  ambiguousRejection?(result: ProviderMutationCommandResult): boolean;
 };
 export interface AzureMutationRecord {
   kind: string;

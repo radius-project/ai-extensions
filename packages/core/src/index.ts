@@ -449,6 +449,14 @@ export * from "./setup-azure-credentials.js";
 export * from "./setup-azure-account.js";
 export * from "./setup-azure.js";
 export * from "./setup-github-preflight.js";
+export {
+  commitSignedFileChange,
+  readSignedCommitSnapshot,
+  type SignedCommitCommandResult,
+  type SignedCommitOutcome,
+  type SignedCommitPorts,
+  type SignedCommitSnapshot
+} from "./github-signed-commit.js";
 
 export * from "./setup-workflow-committer.js";
 export * from "./setup-workflow-contracts.js";

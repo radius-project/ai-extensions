@@ -242,23 +242,45 @@ describe("Canvas setup configuration adapter", () => {
         remove: (path) => removed.push(path)
       }
     });
-    const target = { targetRepo: "octo/app", envName: "dev" };
-    const command = ["api", "--method", "PUT", "/repos/octo/app/contents/p"];
+    const target = {
+      targetRepo: "octo/app",
+      envName: "dev",
+      defaultBranch: "trunk"
+    };
+    const head = "1".repeat(40);
+    const refusal =
+      "protected branch 'trunk' check failed: Changes must be made through a pull request.";
+    const reads: string[][] = [];
     const committer = createWorkflowFileCommitter(
       h.ports.workflowFiles({
         ...target,
         runGh: async (args) => {
-          expect(args).toEqual([
-            "api",
-            "/repos/octo/app/contents/p",
-            "--jq",
-            ".sha"
-          ]);
-          return { code: 1, stdout: "", stderr: "HTTP 404" };
+          reads.push(args);
+          return reads.length === 1 ?
+              { code: 0, stdout: `${head}\n`, stderr: "" }
+            : { code: 1, stdout: "", stderr: "HTTP 404" };
         },
         runGhWorkflow: async (args) => {
-          expect(args).toEqual([...command, "--input", "workflow-body.json"]);
-          return { code: 1, stdout: "", stderr: "protected branch" };
+          expect(args).toEqual([
+            "api",
+            "graphql",
+            "--input",
+            "workflow-body.json"
+          ]);
+          return {
+            code: 1,
+            stdout: JSON.stringify({
+              data: { createCommitOnBranch: null },
+              errors: [
+                {
+                  type: "BRANCH_PROTECTION_RULE_VIOLATION",
+                  path: ["createCommitOnBranch"],
+                  message: refusal
+                }
+              ]
+            }),
+            stderr: `gh: ${refusal}`
+          };
         }
       }),
       target
@@ -273,9 +295,12 @@ describe("Canvas setup configuration adapter", () => {
     ).resolves.toMatchObject({
       ok: false,
       viaPr: false,
-      stderr:
-        'protected branch (PR fallback failed: Selected account: could not resolve head of base branch "trunk")'
+      stderr: `${refusal} (PR fallback failed: Selected account: could not resolve head of base branch "trunk")`
     });
+    expect(reads).toEqual([
+      ["api", "/repos/octo/app/git/ref/heads/trunk", "--jq", ".object.sha"],
+      ["api", `/repos/octo/app/contents/p?ref=${head}`, "--jq", ".sha"]
+    ]);
     expect(formatted).toHaveLength(1);
     expect(removed).toEqual(["workflow-body.json"]);
     expect(committer.pullRequestState()).toBeUndefined();
