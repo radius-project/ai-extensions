@@ -81,6 +81,29 @@ describe("reading the environment a deletion targets", () => {
     ]);
   });
 
+  it("returns the project and recorded grants of a GCP environment without reading the repository", async () => {
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce(
+        [
+          "GCP_WORKLOAD_IDENTITY_PROVIDER\tprojects/1/locations/global/workloadIdentityPools/p/providers/g",
+          "GCP_PROJECT_ID\tcontoso-dev",
+          'RADIUS_GCP_ACCESS\t{"version":1,"projectBindings":[]}',
+          "RADIUS_GCP_FAKE\tfalse"
+        ].join("\n")
+      );
+    expect(
+      await createEnvironmentTargetReader(run)("octo/shop", "dev one")
+    ).toMatchObject({
+      provider: "gcp",
+      repoId: 0,
+      gcpProjectId: "contoso-dev",
+      gcpAccess: '{"version":1,"projectBindings":[]}',
+      gcpFake: false
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
   it("returns the trust subjects setup recorded", async () => {
     const subjects = [
       "repo:octo/shop:environment:dev",

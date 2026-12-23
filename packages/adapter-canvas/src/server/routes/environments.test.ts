@@ -715,7 +715,8 @@ describe("environments — delete-environment refusal ladder", () => {
     );
     expect(buildDeleteStages).toHaveBeenCalledWith({
       includeAzureCleanup: true,
-      includeAwsCleanup: false
+      includeAwsCleanup: false,
+      includeGcpCleanup: false
     });
     expect(op.request).toEqual({
       repo: "o/r",
@@ -736,6 +737,57 @@ describe("environments — delete-environment refusal ladder", () => {
       ctx.instanceId,
       op
     );
+  });
+
+  it("starts a GCP delete with the GCP access stage and the recorded grants", async () => {
+    const op: DeleteOperationRecord = {
+      operationId: "op-del-gcp",
+      currentStage: "delete-radius-env"
+    };
+    const buildDeleteStages = vi.fn(() => [{ id: "s", state: "pending" }]);
+    const { recording, ctx } = context(
+      "POST",
+      "/api/delete-environment",
+      JSON.stringify({ repo: "o/r", environment: "dev" })
+    );
+    await handleDeleteEnvironment(
+      ctx,
+      deps({
+        gcpEnabled: true,
+        readInstanceEntry: () => entryWith(),
+        resolveRepoAppName: () => Promise.resolve("app"),
+        resolveEnvDeployment: () => Promise.resolve(null),
+        discoverEnvironmentTarget: vi.fn(() =>
+          Promise.resolve({
+            provider: "gcp",
+            clientId: "",
+            tenantId: "",
+            repoId: 0,
+            gcpProjectId: "contoso-dev",
+            gcpAccess: '{"version":1,"projectBindings":[]}',
+            gcpFake: false
+          })
+        ),
+        createOperation: vi.fn(() => op),
+        buildDeleteStages,
+        startOperation: vi.fn(() => ({ ok: true as const, operation: op })),
+        persistOperations: vi.fn(() => Promise.resolve()),
+        toClientView: vi.fn(() => ({ operationId: "op-del-gcp" })),
+        scheduleEnvironmentOperation: vi.fn(() => true)
+      })
+    );
+    expect(recording.status).toBe(202);
+    expect(buildDeleteStages).toHaveBeenCalledWith({
+      includeAzureCleanup: false,
+      includeAwsCleanup: false,
+      includeGcpCleanup: true
+    });
+    expect(op.request).toMatchObject({
+      provider: "gcp",
+      gcpProjectId: "contoso-dev",
+      gcpAccess: '{"version":1,"projectBindings":[]}',
+      gcpFake: false
+    });
   });
 
   it("records a scheduling failure even when its corrective save fails", async () => {
@@ -823,7 +875,8 @@ describe("environments — delete-environment refusal ladder", () => {
     );
     expect(buildDeleteStages).toHaveBeenCalledWith({
       includeAzureCleanup: true,
-      includeAwsCleanup: false
+      includeAwsCleanup: false,
+      includeGcpCleanup: false
     });
     expect(op.request).toEqual({
       repo: "o/r",
@@ -967,7 +1020,8 @@ describe("environments — delete-environment refusal ladder", () => {
     );
     expect(buildDeleteStages).toHaveBeenCalledWith({
       includeAzureCleanup: false,
-      includeAwsCleanup: true
+      includeAwsCleanup: true,
+      includeGcpCleanup: false
     });
     expect(createOperation).toHaveBeenCalledWith(
       expect.objectContaining({

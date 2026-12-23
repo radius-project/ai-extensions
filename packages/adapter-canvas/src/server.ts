@@ -1,10 +1,13 @@
 import { GCP_OFF, type GcpSwitch } from "./gcp-switch.js";
+import { createGcpEnvironmentAccess } from "./server/services/gcp-environment-access.js";
 import { optionalString } from "./runtime/util.js";
 import type { ProductionEnvironmentBinding } from "./runtime/production-environment-binding.js";
 import {
   type CommandResult,
   runCliCommand,
   runAwsCli,
+  runGcloudCli,
+  withGkeKubectl,
   runGitHubJsonRequest,
   VERIFY_WORKFLOW_FILE,
   type EnvironmentOperationRunner,
@@ -1576,6 +1579,20 @@ function productionEnvironmentDeletionPorts(
       return id;
     },
     removeAwsEnvironmentAccess: awsEnvironmentAccess.remove,
+    // The environment's own RADIUS_GCP_FAKE decides whether there is
+    // anything to remove, so this always acts on GCP.
+    removeGcpEnvironmentAccess: (input) =>
+      includeGcp ?
+        createGcpEnvironmentAccess({
+          fake: false,
+          runGcloud: runGcloudCli,
+          withGkeKubectl,
+          report: () => {}
+        }).removeGrants(input)
+      : Promise.resolve({
+          ok: false,
+          error: "Deleting GCP environments isn't turned on."
+        }),
     removeAwsDeployIdentityLock: (lock) =>
       removeAwsDeployIdentityLock(lock, runAwsCli),
     recordRadiusEnvironmentDeleted: createRadiusEnvironmentDeletedRecorder(

@@ -302,7 +302,7 @@ export function initializeEnvironmentPage(
           withWarnings ?
             "Environment deleted with warnings"
           : "Environment deleted",
-        message: `${outcome}\n\nRadius kept the project's workload identity pool and this environment's IAM grants, because other environments may use the pool. If nothing needs them, remove them with gcloud or in the `,
+        message: `${outcome}\n\nThe progress panel lists the grants and cluster access Radius removed. It kept the project's workload identity pool, because other environments may use it. If nothing needs it, delete it with gcloud or in the `,
         messageLink: {
           label: "Google Cloud console",
           href: "https://console.cloud.google.com/iam-admin/workload-identity-pools",

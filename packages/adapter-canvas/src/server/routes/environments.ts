@@ -286,6 +286,7 @@ export async function handleDeleteEnvironment(
     // identity each cleanup stage targets was readable.
     const includeAzureCleanup = provider === "azure";
     const includeAwsCleanup = provider === "aws";
+    const includeGcpCleanup = provider === "gcp";
     const op = dependencies.createOperation({
       kind: "delete",
       provider,
@@ -293,7 +294,8 @@ export async function handleDeleteEnvironment(
       environment: envName,
       stages: dependencies.buildDeleteStages({
         includeAzureCleanup,
-        includeAwsCleanup
+        includeAwsCleanup,
+        includeGcpCleanup
       })
     });
     op.request = {
@@ -309,6 +311,13 @@ export async function handleDeleteEnvironment(
           trustSubjects: target.trustSubjects,
           region: target.region || "",
           cluster: target.cluster || ""
+        }
+      : {}),
+      ...(includeGcpCleanup ?
+        {
+          gcpProjectId: target.gcpProjectId || "",
+          gcpAccess: target.gcpAccess || "",
+          gcpFake: target.gcpFake === true
         }
       : {})
     };

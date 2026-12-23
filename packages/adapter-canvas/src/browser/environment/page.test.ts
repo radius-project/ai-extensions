@@ -2730,7 +2730,10 @@ describe("deleting a GCP environment", () => {
       const acknowledgement = fakeText(page.elements["env-confirm-message"]);
       expect(acknowledgement).toContain('The environment "dev" was deleted');
       expect(acknowledgement).toContain(
-        "kept the project's workload identity pool and this environment's IAM grants"
+        "lists the grants and cluster access Radius removed"
+      );
+      expect(acknowledgement).toContain(
+        "kept the project's workload identity pool"
       );
       expect(acknowledgement).not.toContain("Microsoft Entra");
       const consoleLink = page.elements["env-confirm-message"].children[1];

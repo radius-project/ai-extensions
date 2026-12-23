@@ -1,5 +1,6 @@
 import {
   AWS_TRUST_SUBJECTS_VARIABLE,
+  GCP_ACCESS_VARIABLE,
   RADIUS_ENVIRONMENT_DELETED_VARIABLE
 } from "@radius-project/core";
 import type { GitHubJsonRunner } from "../../azure-oidc.js";
@@ -31,6 +32,12 @@ export interface EnvironmentTarget {
   // environment that did not record it.
   region: string;
   cluster: string;
+  // GCP only: the project, and the grants setup recorded there
+  // (RADIUS_GCP_ACCESS), which deletion removes. Empty when none were
+  // recorded. True for a fake environment, which granted nothing.
+  gcpProjectId?: string;
+  gcpAccess?: string;
+  gcpFake?: boolean;
 }
 
 // Null when `value` is not a JSON list of subjects.
@@ -135,7 +142,14 @@ export function createEnvironmentTargetReader(
           []
         : readTrustSubjects(vars[AWS_TRUST_SUBJECTS_VARIABLE]),
       region: vars.AWS_REGION || "",
-      cluster: vars.AWS_EKS_CLUSTER_NAME || ""
+      cluster: vars.AWS_EKS_CLUSTER_NAME || "",
+      ...(provider === "gcp" ?
+        {
+          gcpProjectId: vars.GCP_PROJECT_ID || "",
+          gcpAccess: vars[GCP_ACCESS_VARIABLE] || "",
+          gcpFake: vars.RADIUS_GCP_FAKE === "true"
+        }
+      : {})
     };
   };
 }

@@ -113,6 +113,7 @@ function coordinator(
       readAzureIdentity: unavailable,
       readRepositoryId: unavailable,
       removeAwsEnvironmentAccess: unavailable,
+      removeGcpEnvironmentAccess: unavailable,
       removeAwsDeployIdentityLock: unavailable,
       deleteGitHubEnvironment: unavailable,
       readGitHubEnvironmentExists: unavailable,

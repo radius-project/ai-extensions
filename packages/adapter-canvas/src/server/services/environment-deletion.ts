@@ -43,11 +43,14 @@
 
 import {
   parseAwsRoleArn,
+  parseGcpAccessRecord,
+  type GcpAccessRecord,
   RADIUS_ENVIRONMENT_DELETED_VARIABLE,
   readRecordedAwsLock,
   stateRegistryForEnvironment,
   type RadiusEnvDeletionOutcome
 } from "@radius-project/core";
+import type { GcpRemovalResult } from "./gcp-environment-access.js";
 import {
   enterStage,
   addStep,
@@ -63,7 +66,8 @@ import {
   STAGE_DELETE_STATE_PACKAGE,
   STAGE_REVIEW_APP_REGISTRATION,
   STAGE_DELETE_AWS_ROLE_ACCESS,
-  STAGE_REVIEW_IAM_ROLE
+  STAGE_REVIEW_IAM_ROLE,
+  STAGE_DELETE_GCP_ACCESS
 } from "../../operations.js";
 import {
   buildFederatedCredentialListArgs,
@@ -157,6 +161,13 @@ export interface EnvironmentDeletionPorts {
     repoId: number,
     environment: string
   ): Promise<void>;
+  // GCP only: remove the grants setup recorded for the environment: the
+  // deploys' and app's IAM bindings, and the deploys' GKE ClusterRoleBinding.
+  // The workload identity pool and provider stay.
+  removeGcpEnvironmentAccess(input: {
+    projectId: string;
+    record: GcpAccessRecord;
+  }): Promise<GcpRemovalResult>;
   // AWS only: the ID of the repository GitHub serves at `repo` now. Throws
   // when GitHub can't say.
   readRepositoryId(repo: string): Promise<number>;
@@ -948,6 +959,12 @@ async function runDeletionPass(
     if (stopped) return;
   }
 
+  // GCP access goes after the Radius environment, whose delete workflow still
+  // needs it, and before the GitHub environment, which holds the record.
+  if (stagePending(op, STAGE_DELETE_GCP_ACCESS)) {
+    if (await removeGcpAccessStage(op, ports)) return;
+  }
+
   const clientId = String(op.request?.clientId || "");
   const tenantId = String(op.request?.tenantId || "");
   const repoId = Number(op.request?.repoId);
@@ -1381,6 +1398,86 @@ async function releaseLeftoverAwsLock(
     });
   }
   await ports.persist();
+}
+
+// Removes the GCP grants the environment's setup recorded. Answers true when
+// the deletion stopped, with the GitHub environment and its record kept for a
+// retry.
+async function removeGcpAccessStage(
+  op: DeletionOperation,
+  ports: EnvironmentDeletionPorts
+): Promise<boolean> {
+  enterStage(op, STAGE_DELETE_GCP_ACCESS);
+  const raw = String(op.request?.gcpAccess || "");
+  const stop = async (message: string): Promise<boolean> => {
+    addStep(op, {
+      stage: STAGE_DELETE_GCP_ACCESS,
+      kind: "warning",
+      label: "Could not remove the environment's GCP access",
+      warning: {
+        code: "gcp-access-removal-failed",
+        message,
+        impact: "The GitHub environment was kept so deletion can be retried."
+      }
+    });
+    setStageState(op, STAGE_DELETE_GCP_ACCESS, "failed");
+    finish(op, "failed_partial", {
+      failure: {
+        code: "gcp-access-removal-failed",
+        stage: STAGE_DELETE_GCP_ACCESS,
+        stepSeq: null,
+        message,
+        classification: "user-fixable",
+        evidence: null
+      }
+    });
+    await ports.persist();
+    return true;
+  };
+  if (op.request?.gcpFake === true || raw === "") {
+    addStep(op, {
+      stage: STAGE_DELETE_GCP_ACCESS,
+      kind: "observation",
+      label:
+        op.request?.gcpFake === true ?
+          "A GCP fake environment granted nothing in GCP"
+        : "Setup recorded no GCP grants for this environment"
+    });
+    setStageState(op, STAGE_DELETE_GCP_ACCESS, "succeeded");
+    await ports.persist();
+    return false;
+  }
+  const record = parseGcpAccessRecord(raw);
+  if (!record)
+    return stop(
+      "The environment's RADIUS_GCP_ACCESS variable isn't a record Radius wrote, so Radius can't tell which grants to remove. Remove the environment's grants in GCP, clear the variable, and delete the environment again."
+    );
+  addStep(op, {
+    stage: STAGE_DELETE_GCP_ACCESS,
+    kind: "mutation",
+    label: "Removing the environment's GCP grants and GKE access"
+  });
+  await ports.persist();
+  let removal: GcpRemovalResult;
+  try {
+    removal = await ports.removeGcpEnvironmentAccess({
+      projectId: String(op.request?.gcpProjectId || ""),
+      record
+    });
+  } catch (error) {
+    return stop(ports.errorMessage(error));
+  }
+  if (!removal.ok) return stop(removal.error);
+  for (const line of removal.lines) {
+    addStep(op, {
+      stage: STAGE_DELETE_GCP_ACCESS,
+      kind: "observation",
+      label: line
+    });
+  }
+  setStageState(op, STAGE_DELETE_GCP_ACCESS, "succeeded");
+  await ports.persist();
+  return false;
 }
 
 async function deleteGitHubEnvironmentStage(

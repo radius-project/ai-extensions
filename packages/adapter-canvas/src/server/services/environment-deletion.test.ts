@@ -22,6 +22,7 @@ import {
   STAGE_DELETE_STATE_PACKAGE,
   STAGE_REVIEW_APP_REGISTRATION,
   STAGE_DELETE_AWS_ROLE_ACCESS,
+  STAGE_DELETE_GCP_ACCESS,
   STAGE_REVIEW_IAM_ROLE,
   canRetryDeletion,
   enterStage,
@@ -152,6 +153,9 @@ function makePorts(
       outcome: "deleted" as const
     })),
     readRepositoryId: vi.fn(async () => 42),
+    removeGcpEnvironmentAccess: async () => {
+      throw new Error("unexpected GCP access cleanup");
+    },
     removeAwsEnvironmentAccess: vi.fn(async () => {
       throw new Error("unexpected AWS role cleanup");
     }),
@@ -928,6 +932,9 @@ describe("runEnvironmentDeletion — AWS", () => {
     await runEnvironmentDeletion(
       op,
       makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removing({
           ok: true,
           removed: ["policy radius-deploy-dev"],
@@ -1376,6 +1383,9 @@ describe("runEnvironmentDeletion — AWS", () => {
         if (events.at(-1) === "github") throw new Error("disk full");
       });
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removing(removed, events),
         deleteGitHubEnvironment,
         persist
@@ -1401,6 +1411,9 @@ describe("runEnvironmentDeletion — AWS", () => {
     it("keeps the GitHub environment and the AWS verdict when the save before its delete fails", async () => {
       const op = makeAwsOp();
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removing(removed),
         persist: failingSave(SAVES_BEFORE_LOCKED_WORK + 1)
       });
@@ -1454,6 +1467,9 @@ describe("runEnvironmentDeletion — AWS", () => {
       const op = makeAwsOp();
       const saved: unknown[] = [];
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: locking("released"),
         persist: vi.fn(async () => {
           saved.push(op.context?.awsDeployIdentityLock ?? null);
@@ -1653,6 +1669,9 @@ describe("runEnvironmentDeletion — AWS", () => {
     };
     const seen: unknown[] = [];
     const ports = makePorts({
+      removeGcpEnvironmentAccess: async () => {
+        throw new Error("unexpected GCP access cleanup");
+      },
       removeAwsEnvironmentAccess: vi.fn(async ({ waiting, whileLocked }) => {
         op.lastActivityAt = "2000-01-01T00:00:00.000Z";
         await waiting(wait, "⏳ Waiting for the lock on IAM role deploy.");
@@ -1682,6 +1701,9 @@ describe("runEnvironmentDeletion — AWS", () => {
   it("finishes with a warning when the lock could not be released", async () => {
     const op = makeAwsOp();
     const ports = makePorts({
+      removeGcpEnvironmentAccess: async () => {
+        throw new Error("unexpected GCP access cleanup");
+      },
       removeAwsEnvironmentAccess: vi.fn(async ({ whileLocked }) => {
         const removed = {
           ok: true as const,
@@ -1716,6 +1738,9 @@ describe("runEnvironmentDeletion — AWS", () => {
   it("reports a lock it could not release after a failed GitHub environment delete", async () => {
     const op = makeAwsOp();
     const ports = makePorts({
+      removeGcpEnvironmentAccess: async () => {
+        throw new Error("unexpected GCP access cleanup");
+      },
       removeAwsEnvironmentAccess: vi.fn(async ({ whileLocked }) => {
         await whileLocked(nothing as Extract<Removal, { ok: true }>);
         return { ...nothing, lockWarning: "not allowed iam:DeletePolicy" };
@@ -1749,6 +1774,9 @@ describe("runEnvironmentDeletion — AWS", () => {
       await runEnvironmentDeletion(
         op,
         makePorts({
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
+          },
           removeAwsEnvironmentAccess: removing({
             ...nothing,
             warnings: ["IAM role radius-deploy-octo-app was already gone."]
@@ -1856,6 +1884,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           order.push("record");
           return "recorded" as const;
         }),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing, order),
         deleteGitHubEnvironment: vi.fn(async () => {
           order.push("github");
@@ -1890,6 +1921,9 @@ describe("runEnvironmentDeletion — AWS", () => {
         recordRadiusEnvironmentDeleted: vi.fn(
           async () => "environment_missing" as const
         ),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing),
         deleteGitHubEnvironment: vi.fn(async () => ({
           outcome: "not_found" as const
@@ -1909,6 +1943,9 @@ describe("runEnvironmentDeletion — AWS", () => {
         .mockResolvedValue("recorded");
       const ports = makePorts({
         recordRadiusEnvironmentDeleted,
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: vi.fn(async (input: RemovalInput) => {
           events.push("lock");
           try {
@@ -1957,6 +1994,9 @@ describe("runEnvironmentDeletion — AWS", () => {
       setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
       setStageState(op, STAGE_DELETE_AWS_ROLE_ACCESS, "succeeded");
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -1978,6 +2018,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           order.push("record");
           return "recorded" as const;
         }),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2047,6 +2090,9 @@ describe("runEnvironmentDeletion — AWS", () => {
             order.push("record");
             return "recorded" as const;
           }),
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
+          },
           removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
         });
         await runEnvironmentDeletion(op, ports);
@@ -2083,6 +2129,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           ok: true as const,
           present: true
         })),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2126,6 +2175,9 @@ describe("runEnvironmentDeletion — AWS", () => {
             present: false
           })),
           ...over,
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
+          },
           removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
         });
         await runEnvironmentDeletion(op, ports);
@@ -2165,6 +2217,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           ok: true as const,
           present: false
         })),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2202,6 +2257,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           recordRadiusEnvironmentDeleted: vi.fn(
             async () => "environment_missing" as const
           ),
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
+          },
           removeAwsEnvironmentAccess: removingUnderLock(nothing),
           deleteGitHubEnvironment: vi.fn(async () => ({
             outcome: "not_found" as const
@@ -2251,6 +2309,9 @@ describe("runEnvironmentDeletion — AWS", () => {
               detail: "Environment 'dev' still has 1 deployed application(s)."
             };
           }),
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
+          },
           removeAwsEnvironmentAccess: removingUnderLock(nothing, order)
         });
         await runEnvironmentDeletion(op, ports);
@@ -2265,6 +2326,9 @@ describe("runEnvironmentDeletion — AWS", () => {
     it("is checked again under the lock by a Retry after the deletion stopped between its workflow and the lock, and runs the workflow again", async () => {
       const op = makeAwsOp();
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: vi
           .fn<EnvironmentDeletionPorts["removeAwsEnvironmentAccess"]>()
           .mockResolvedValueOnce({
@@ -2301,6 +2365,9 @@ describe("runEnvironmentDeletion — AWS", () => {
         deleteRadiusEnvironment: vi.fn(async () => ({
           outcome: "not_found" as const
         })),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: vi
           .fn<EnvironmentDeletionPorts["removeAwsEnvironmentAccess"]>()
           .mockResolvedValueOnce({ ok: false, message: "Lock busy." })
@@ -2347,6 +2414,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           ok: true as const,
           present: false
         })),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing, order),
         deleteGitHubEnvironment: vi.fn(async () => {
           order.push("github");
@@ -2371,6 +2441,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           expect(saved.at(-1)).toBe(true);
           return "recorded" as const;
         }),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2381,6 +2454,9 @@ describe("runEnvironmentDeletion — AWS", () => {
     it("isn't checked again under the lock in the hold that records the deletion", async () => {
       const op = makeAwsOp();
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removingUnderLock(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2397,6 +2473,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           ok: true as const,
           present: true
         })),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removing(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2416,6 +2495,9 @@ describe("runEnvironmentDeletion — AWS", () => {
           ok: false as const,
           message: "No active AWS CLI session."
         })),
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removing(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -2500,6 +2582,9 @@ describe("runEnvironmentDeletion — AWS", () => {
       const op = makeAwsOp();
       setStageState(op, STAGE_DELETE_RADIUS_ENV, "succeeded");
       const ports = makePorts({
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         removeAwsEnvironmentAccess: removing(nothing)
       });
       await runEnvironmentDeletion(op, ports);
@@ -3150,6 +3235,9 @@ describe("runEnvironmentDeletion — fallbacks and optional ports", () => {
       readRepositoryId: vi.fn(async () => {
         throw new Error("unexpected repository read");
       }),
+      removeGcpEnvironmentAccess: async () => {
+        throw new Error("unexpected GCP access cleanup");
+      },
       removeAwsEnvironmentAccess: vi.fn(async () => {
         throw new Error("unexpected AWS role cleanup");
       }),
@@ -3529,3 +3617,162 @@ describe.skipIf(process.platform === "win32")(
     });
   }
 );
+
+describe("runEnvironmentDeletion — GCP", () => {
+  const RECORD = JSON.stringify({
+    version: 1,
+    projectBindings: [
+      {
+        member:
+          "principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/radius-github/subject/gh:42:dev",
+        role: "roles/storage.admin"
+      }
+    ],
+    gkeBinding: {
+      location: "us-central1",
+      cluster: "demo",
+      name: "radius-deploy-42-0a1b2c3d"
+    }
+  });
+
+  function makeGcpOp(request: Record<string, unknown> = {}) {
+    const op = createOperation({
+      provider: "gcp",
+      repo: "octo/app",
+      environment: "dev",
+      kind: OPERATION_KIND_DELETE,
+      stages: buildDeleteStages({
+        includeAzureCleanup: false,
+        includeGcpCleanup: true
+      })
+    });
+    op.request = {
+      repo: "octo/app",
+      repoId: 42,
+      environment: "dev",
+      provider: "gcp",
+      gcpProjectId: "contoso-dev",
+      gcpAccess: RECORD,
+      gcpFake: false,
+      ...request
+    };
+    return op;
+  }
+
+  it("removes the recorded grants after the Radius environment and before the GitHub environment", async () => {
+    const events: string[] = [];
+    const op = makeGcpOp();
+    const ports = makePorts({
+      deleteRadiusEnvironment: vi.fn(async () => {
+        events.push("radius");
+        return { outcome: "deleted" as const };
+      }),
+      removeGcpEnvironmentAccess: vi.fn(async (input) => {
+        events.push("gcp");
+        expect(input.projectId).toBe("contoso-dev");
+        expect(input.record.gkeBinding?.cluster).toBe("demo");
+        return { ok: true as const, lines: ["Removed roles/storage.admin."] };
+      }),
+      deleteGitHubEnvironment: vi.fn(async () => {
+        events.push("github");
+        return { outcome: "deleted" as const };
+      })
+    });
+    await runEnvironmentDeletion(op, ports);
+    expect(events).toEqual(["radius", "gcp", "github"]);
+    expect(stage(op, STAGE_DELETE_GCP_ACCESS)).toBe("succeeded");
+    expect(op.steps.map((step: { label?: unknown }) => step.label)).toContain(
+      "Removed roles/storage.admin."
+    );
+    expect(op.state).toBe("succeeded");
+  });
+
+  it.each([
+    ["a fake environment", { gcpFake: true }, "granted nothing"],
+    [
+      "an environment with no record",
+      { gcpAccess: "" },
+      "recorded no GCP grants"
+    ]
+  ])("removes nothing for %s", async (_label, request, label) => {
+    const op = makeGcpOp(request);
+    const ports = makePorts();
+    await runEnvironmentDeletion(op, ports);
+    expect(stage(op, STAGE_DELETE_GCP_ACCESS)).toBe("succeeded");
+    expect(
+      op.steps.some((step: { label?: unknown }) =>
+        String(step.label).includes(label)
+      )
+    ).toBe(true);
+    expect(ports.deleteGitHubEnvironment).toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "an unreadable record",
+      { gcpAccess: "{" },
+      undefined,
+      "isn't a record Radius wrote"
+    ],
+    [
+      "a refused removal",
+      {},
+      async () => ({ ok: false as const, error: "PERMISSION_DENIED" }),
+      "PERMISSION_DENIED"
+    ],
+    [
+      "a thrown removal",
+      {},
+      async () => {
+        throw new Error("gcloud vanished");
+      },
+      "gcloud vanished"
+    ]
+  ])(
+    "keeps the GitHub environment and its record after %s",
+    async (_label, request, remove, message) => {
+      const op = makeGcpOp(request);
+      const ports = makePorts(
+        remove ? { removeGcpEnvironmentAccess: vi.fn(remove) } : {}
+      );
+      await runEnvironmentDeletion(op, ports);
+      expect(stage(op, STAGE_DELETE_GCP_ACCESS)).toBe("failed");
+      expect(op.state).toBe("failed_partial");
+      expect(op.failure.code).toBe("gcp-access-removal-failed");
+      expect(op.failure.message).toContain(message);
+      expect(ports.deleteGitHubEnvironment).not.toHaveBeenCalled();
+      expect(ports.deleteStatePackage).not.toHaveBeenCalled();
+    }
+  );
+
+  it("doesn't remove access while the Radius environment still has apps", async () => {
+    const op = makeGcpOp();
+    const remove = vi.fn();
+    const ports = makePorts({
+      deleteRadiusEnvironment: vi.fn(async () => ({
+        outcome: "apps_present" as const,
+        detail: "web"
+      })),
+      removeGcpEnvironmentAccess: remove
+    });
+    await runEnvironmentDeletion(op, ports);
+    expect(remove).not.toHaveBeenCalled();
+    expect(stage(op, STAGE_DELETE_GCP_ACCESS)).not.toBe("succeeded");
+    expect(ports.deleteGitHubEnvironment).not.toHaveBeenCalled();
+  });
+
+  it("resumes at the GCP stage when the Radius environment is already deleted", async () => {
+    const op = makeGcpOp();
+    markStagesDone(op, [STAGE_DELETE_RADIUS_ENV]);
+    const ports = makePorts({
+      removeGcpEnvironmentAccess: vi.fn(async () => ({
+        ok: true as const,
+        lines: []
+      }))
+    });
+    await runEnvironmentDeletion(op, ports);
+    expect(ports.deleteRadiusEnvironment).not.toHaveBeenCalled();
+    expect(stage(op, STAGE_DELETE_GCP_ACCESS)).toBe("succeeded");
+    expect(op.state).toBe("succeeded");
+  });
+});

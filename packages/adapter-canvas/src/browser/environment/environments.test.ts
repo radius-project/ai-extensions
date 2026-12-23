@@ -1117,14 +1117,15 @@ describe("deleteEnvironmentMessage", () => {
     );
   });
 
-  it("says the GCP pool and grants stay for a GCP environment", () => {
+  it("says the GCP grants go and the pool stays for a GCP environment", () => {
     const message = deleteEnvironmentMessage("dev", { provider: "gcp" });
     expect(message).toContain(
-      "removes the Radius environment from its cluster."
+      "removes the Radius environment from its cluster,"
     );
     expect(message).toContain(
-      "workload identity pool and this environment's IAM grants are kept"
+      "removes the IAM grants and GKE cluster access its setup recorded"
     );
+    expect(message).toContain("workload identity pool is kept");
     expect(message).not.toContain("federated credential");
   });
 

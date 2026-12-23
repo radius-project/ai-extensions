@@ -39,6 +39,7 @@ const accountContext = () =>
 const deletionPorts: EnvironmentDeletionCoordinatorPorts = {
   deleteRadiusEnvironment: unexpectedDeletion,
   removeAwsEnvironmentAccess: unexpectedDeletion,
+  removeGcpEnvironmentAccess: unexpectedDeletion,
   removeAwsDeployIdentityLock: unexpectedDeletion,
   readRepositoryId: unexpectedDeletion,
   runAz: unexpectedDeletion,

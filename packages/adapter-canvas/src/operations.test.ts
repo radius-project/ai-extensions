@@ -147,6 +147,7 @@ import {
   STAGE_CONFIGURE_ENVIRONMENT,
   STAGE_VERIFY,
   buildDeleteStages,
+  STAGE_DELETE_GCP_ACCESS,
   OPERATION_KIND_CREATE,
   OPERATION_KIND_DELETE,
   STAGE_DELETE_RADIUS_ENV,
@@ -2138,6 +2139,20 @@ describe("delete stage inventory", () => {
       stages.find((stage) => stage.id === STAGE_DELETE_STATE_PACKAGE)?.label
     ).toBe("Delete GHCR state package");
     expect(stages.every((s) => s.state === "pending")).toBe(true);
+  });
+
+  it("removes GCP access between the Radius and GitHub environments", () => {
+    const stages = buildDeleteStages({
+      includeAzureCleanup: false,
+      includeGcpCleanup: true
+    });
+    expect(stages.map((s) => s.id)).toEqual([
+      STAGE_DELETE_RADIUS_ENV,
+      STAGE_DELETE_GCP_ACCESS,
+      STAGE_DELETE_GITHUB_ENV,
+      STAGE_DELETE_STATE_PACKAGE
+    ]);
+    expect(stages[1]?.label).toBe("Remove GCP access");
   });
 
   it("omits the Azure-only credential and app-registration stages for non-Azure providers", () => {

@@ -1792,6 +1792,9 @@ describe("environment deletion session reporting coordinator", () => {
         removeAwsEnvironmentAccess: async () => {
           throw new Error("unexpected AWS role cleanup");
         },
+        removeGcpEnvironmentAccess: async () => {
+          throw new Error("unexpected GCP access cleanup");
+        },
         readRepositoryId: async () => {
           throw new Error("unexpected repository read");
         },

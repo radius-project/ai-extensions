@@ -618,6 +618,9 @@ export async function runDelete(
       }
       return id;
     },
+    removeGcpEnvironmentAccess: async () => {
+      throw new Error("unexpected GCP access cleanup");
+    },
     removeAwsEnvironmentAccess: scenario.access.remove,
     removeAwsDeployIdentityLock: (lock) =>
       removeAwsDeployIdentityLock(lock, outside.runAws),

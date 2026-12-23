@@ -136,6 +136,7 @@ export interface EnvironmentsDependencies extends VerificationStatusDependencies
   buildDeleteStages(options: {
     includeAzureCleanup: boolean;
     includeAwsCleanup?: boolean;
+    includeGcpCleanup?: boolean;
   }): unknown;
   startOperation(op: DeleteOperationRecord): DeleteStartResult;
   toClientView(op: DeleteOperationRecord): unknown;

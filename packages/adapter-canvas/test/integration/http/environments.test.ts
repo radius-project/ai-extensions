@@ -1008,6 +1008,9 @@ describe("the async delete route through its background runner", () => {
               throw new Error("Unexpected lock removal");
             },
             readRepositoryId: unexpectedCleanup,
+            removeGcpEnvironmentAccess: async () => {
+              throw new Error("unexpected GCP access cleanup");
+            },
             removeAwsEnvironmentAccess: unexpectedCleanup,
             persist: async () => {},
             errorMessage: (error) =>
@@ -1143,6 +1146,9 @@ describe("the async delete route through its background runner", () => {
                 clearEnvironmentCredentialProvenance: unexpected,
                 removeAwsDeployIdentityLock: unexpected,
                 readRepositoryId: unexpected,
+                removeGcpEnvironmentAccess: async () => {
+                  throw new Error("unexpected GCP access cleanup");
+                },
                 removeAwsEnvironmentAccess: unexpected,
                 persist: async () => {},
                 errorMessage: (error) =>
@@ -1260,6 +1266,9 @@ describe("the async delete route through its background runner", () => {
           },
           readRepositoryId: async () => {
             throw new Error("unexpected repository read");
+          },
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
           },
           removeAwsEnvironmentAccess: async () => {
             throw new Error("unexpected AWS role cleanup");
@@ -1498,6 +1507,9 @@ describe("the async delete route through its background runner", () => {
           },
           readRepositoryId: async () => {
             throw new Error("unexpected repository read");
+          },
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
           },
           removeAwsEnvironmentAccess: async () => {
             throw new Error("unexpected AWS role cleanup");
@@ -1783,6 +1795,9 @@ describe("the async delete route through its background runner", () => {
             throw new Error("Unexpected lock removal");
           },
           readRepositoryId: async () => 42,
+          removeGcpEnvironmentAccess: async () => {
+            throw new Error("unexpected GCP access cleanup");
+          },
           removeAwsEnvironmentAccess: access.remove,
           readGitHubEnvironmentExists: async () => false,
           deleteStatePackage: async () => "deleted",

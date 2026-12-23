@@ -242,7 +242,7 @@ export function deleteEnvironmentMessage(
     return `This deletes the GitHub environment "${name}" and removes the Radius environment from ${cluster}. It removes this environment's trust subjects and its repository-scoped permission policy from the deploy IAM role, and the role's access entry on ${cluster} when nothing else can use it. The role itself and the account's GitHub identity provider are kept, because other environments or repositories may use them. Applications already deployed to it must be deleted first.`;
   }
   if (environment?.provider === "gcp") {
-    return `This deletes the GitHub environment "${name}" and removes the Radius environment from its cluster. The project's workload identity pool and this environment's IAM grants are kept; remove them with gcloud when nothing else uses them. Applications already deployed to it must be deleted first.`;
+    return `This deletes the GitHub environment "${name}", removes the Radius environment from its cluster, and removes the IAM grants and GKE cluster access its setup recorded. The project's workload identity pool is kept, because other environments may use it. Applications already deployed to it must be deleted first.`;
   }
   return `This deletes the GitHub environment "${name}", removes the Radius environment from the cluster, and permanently deletes the environment's federated credential from its Azure app registration (which may be shared). Applications already deployed to it must be deleted first.`;
 }

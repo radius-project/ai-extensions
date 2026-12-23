@@ -160,6 +160,7 @@ describe("Canvas Azure environment delete journal", () => {
         readAzureIdentity: unexpected,
         readRepositoryId: unexpected,
         removeAwsEnvironmentAccess: unexpected,
+        removeGcpEnvironmentAccess: unexpected,
         removeAwsDeployIdentityLock: unexpected,
         readGitHubEnvironmentExists: vi.fn(async () => false),
         reportStatePackageDeletionFailure: vi.fn(async () => {}),

@@ -13,6 +13,10 @@ export interface EnvironmentDeleteTarget {
   trustSubjects?: string[] | null;
   region?: string;
   cluster?: string;
+  // GCP only: see the canvas's EnvironmentTarget.
+  gcpProjectId?: string;
+  gcpAccess?: string;
+  gcpFake?: boolean;
 }
 
 interface ActiveDeployment {

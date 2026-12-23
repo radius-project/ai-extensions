@@ -1215,6 +1215,8 @@ export const STAGE_REVIEW_APP_REGISTRATION = "review_app_registration";
 // policy from the shared IAM role, then record that the role was retained.
 export const STAGE_DELETE_AWS_ROLE_ACCESS = "delete_aws_role_access";
 export const STAGE_REVIEW_IAM_ROLE = "review_iam_role";
+// GCP counterpart: remove the grants setup recorded for the environment.
+export const STAGE_DELETE_GCP_ACCESS = "delete_gcp_access";
 
 const STAGE_LABELS = {
   [STAGE_AUTHORIZE_IDENTITY]: "Authorize deploy identity",
@@ -1226,7 +1228,8 @@ const STAGE_LABELS = {
   [STAGE_DELETE_STATE_PACKAGE]: "Delete GHCR state package",
   [STAGE_REVIEW_APP_REGISTRATION]: "Review app registration",
   [STAGE_DELETE_AWS_ROLE_ACCESS]: "Remove deploy identity trust",
-  [STAGE_REVIEW_IAM_ROLE]: "Review IAM role"
+  [STAGE_REVIEW_IAM_ROLE]: "Review IAM role",
+  [STAGE_DELETE_GCP_ACCESS]: "Remove GCP access"
 };
 
 // The operation kinds. A create operation prepares credentials and an
@@ -1297,11 +1300,13 @@ export function buildStages({
  */
 export function buildDeleteStages({
   includeAzureCleanup = true,
-  includeAwsCleanup = false
+  includeAwsCleanup = false,
+  includeGcpCleanup = false
 }: any = {}): any[] {
   const ids = [STAGE_DELETE_RADIUS_ENV];
   if (includeAzureCleanup) ids.push(STAGE_DELETE_CREDENTIAL);
   if (includeAwsCleanup) ids.push(STAGE_DELETE_AWS_ROLE_ACCESS);
+  if (includeGcpCleanup) ids.push(STAGE_DELETE_GCP_ACCESS);
   ids.push(STAGE_DELETE_GITHUB_ENV, STAGE_DELETE_STATE_PACKAGE);
   if (includeAzureCleanup) ids.push(STAGE_REVIEW_APP_REGISTRATION);
   if (includeAwsCleanup) ids.push(STAGE_REVIEW_IAM_ROLE);
