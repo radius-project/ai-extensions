@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import type { FakeKubernetes } from "./aws/fake-kubernetes.js";
+import { requireStepBash } from "./bash.js";
 
 export const REPOSITORY_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -82,6 +83,7 @@ export async function runScript(
   input: string,
   env: NodeJS.ProcessEnv
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  requireStepBash();
   const child = spawn("bash", ["--noprofile", "--norc", "-s"], {
     cwd: REPOSITORY_ROOT,
     env
