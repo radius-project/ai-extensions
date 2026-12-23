@@ -77,13 +77,22 @@ test("resolveRadiusArtifactTarget verifies the nearest existing parent for a new
   const ws = fs.mkdtempSync(path.join(os.tmpdir(), "ws-parent-"));
   try {
     fs.mkdirSync(path.join(ws, ".radius", "existing"), { recursive: true });
+    // The resolver returns a canonical path. On macOS the temporary directory
+    // is under /var, a link to /private/var.
     assert.equal(
       resolveRadiusArtifactTarget(
         ws,
         "existing/new/deeper/custom-types.tgz",
         null
       ),
-      path.join(ws, ".radius", "existing", "new", "deeper", "custom-types.tgz")
+      path.join(
+        fs.realpathSync(ws),
+        ".radius",
+        "existing",
+        "new",
+        "deeper",
+        "custom-types.tgz"
+      )
     );
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
