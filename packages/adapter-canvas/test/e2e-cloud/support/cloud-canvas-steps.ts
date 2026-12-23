@@ -644,11 +644,13 @@ export async function forceDeleteDeploymentThroughCanvas(
     // is refused once with SETTLED_DELETE_CLAIM_REFUSAL, and the user confirms
     // again. Any other refusal, or a second one, fails the step.
     for (let attempt = 1; ; attempt += 1) {
-      await page.locator("#deployed-delete-btn").click();
       const dialog = page.locator("#env-confirm-modal");
-      await expect(dialog).toContainText("Force delete this deployment?", {
-        timeout: input.buttonTimeoutMs
-      });
+      // The dialog only hides on close and keeps its text, so a second
+      // attempt waits for it to close and open again before reading it.
+      await expect(dialog).toBeHidden({ timeout: input.buttonTimeoutMs });
+      await page.locator("#deployed-delete-btn").click();
+      await expect(dialog).toBeVisible({ timeout: input.buttonTimeoutMs });
+      await expect(dialog).toContainText("Force delete this deployment?");
       dialogDeployments = (
         await page.locator("#env-confirm-usage-list li").allTextContents()
       ).map((item) => item.trim());
