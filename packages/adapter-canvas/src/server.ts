@@ -1487,7 +1487,7 @@ function productionEnvironmentDeletionPorts(
 ): EnvironmentDeletionCoordinatorPorts {
   return {
     deleteRadiusEnvironment: createRadiusEnvironmentWorkflowDeletion({
-      workflowFiles: deleteEnvironmentWorkflowFiles(true),
+      workflowFiles: deleteEnvironmentWorkflowFiles(),
       ensureWorkflowsCurrent,
       generateDeleteWorkflow: workflowTemplates.delete,
       getDefaultBranch,

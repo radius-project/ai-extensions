@@ -178,7 +178,7 @@ export function createApplicationDeleteBinding(
           sourceRevision
         );
         const workflows = Object.fromEntries(
-          deleteApplicationWorkflowFiles(true).map((name) => [
+          deleteApplicationWorkflowFiles().map((name) => [
             name,
             generated[name]
           ])

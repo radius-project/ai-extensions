@@ -1174,7 +1174,7 @@ describe("AWS workflows", () => {
       "delete-environment-aws.yml"
     ]
   ])("lists the AWS provider workflow", (list, azure, aws) => {
-    expect(list(true)).toEqual([...azure, aws]);
+    expect(list()).toEqual([...azure, aws]);
   });
 
   it("commits the AWS workflows from the templates a runtime uses", async () => {

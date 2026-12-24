@@ -548,8 +548,8 @@ export async function syncRepoWorkflows(
   // dispatcher is only written once every provider it references is there.
   const dispatcherProviders = new Map<string, string[]>([
     [DEPLOY_DISPATCHER_FILE, deployWorkflowFiles().slice(1)],
-    [DELETE_APP_DISPATCHER_FILE, deleteApplicationWorkflowFiles(true).slice(1)],
-    [DELETE_ENV_DISPATCHER_FILE, deleteEnvironmentWorkflowFiles(true).slice(1)]
+    [DELETE_APP_DISPATCHER_FILE, deleteApplicationWorkflowFiles().slice(1)],
+    [DELETE_ENV_DISPATCHER_FILE, deleteEnvironmentWorkflowFiles().slice(1)]
   ]);
   return synchronizeWorkflowCandidates(
     {

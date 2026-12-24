@@ -161,8 +161,8 @@ export function bindAzureEnvironmentDelete(
         throw new Error("GitHub returned no trusted delete workflow revision.");
       }
       const templates = await ports.workflowTemplates(target.environment);
-      const applicationFiles = deleteApplicationWorkflowFiles(true);
-      const environmentFiles = deleteEnvironmentWorkflowFiles(true);
+      const applicationFiles = deleteApplicationWorkflowFiles();
+      const environmentFiles = deleteEnvironmentWorkflowFiles();
       const files = Object.keys(templates).filter(
         (file) => !applicationFiles.includes(file)
       );
