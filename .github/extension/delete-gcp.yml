@@ -153,6 +153,16 @@ jobs:
           state-registry: ${{ vars.RADIUS_STATE_REGISTRY }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # A hosted runner's disk is about 90% full. The prototype's CLI build and
+      # images then push the control plane's node past the kubelet's eviction
+      # threshold, and Radius's pods are evicted. Remove SDKs the job doesn't use.
+      - name: Free disk space on a hosted runner
+        if: ${{ runner.environment == 'github-hosted' }}
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
       - name: Set up control plane
         id: setup-control-plane
         uses: radius-project/ai-extensions/.github/extension/actions/setup-control-plane@{{RADIUS_REF}}
