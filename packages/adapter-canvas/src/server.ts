@@ -114,13 +114,11 @@ import { readAwsEnvironmentPolicy } from "./server/services/aws-deploy-identity.
 import { deleteGHCRStatePackage } from "./ghcr.js";
 import { resolveGeneratorVersion } from "./generator-version.js";
 import {
-  createEnvironmentProviderReader,
   createEnvironmentTargetReader,
   createRadiusEnvironmentDeletedReader,
   createRadiusEnvironmentDeletedRecorder
 } from "./server/services/environment-target.js";
 import { createAwsTrustRepairService } from "./server/services/aws-trust-repair.js";
-import { requireCurrentAwsWorkflows } from "./server/services/aws-workflow-compatibility.js";
 import { appParams } from "./bicep.js";
 import {
   commitWorkspaceBranchResolution,
@@ -723,12 +721,10 @@ function kickoffWorkflowSync(
 // templates, so the dispatch never 404s on a missing file or executes a drifted
 // copy. Unlike the throttled background pass (kickoffWorkflowSync), this is
 // scoped to just the workflow about to run (`only`), authors a missing file
-// (`create`), and is awaited so any create/update lands before the dispatch —
-// but Azure keeps its best-effort behavior. AWS provider workflows must pass
-// read-back verification before dispatch because older copies administer EKS
-// access that the deployment role no longer grants. `provider`
-// may be "" when unknown; deploy and delete workflow content is
-// provider-agnostic, so it only matters for verify. `workingBranch` (when it
+// (`create`), and is awaited so any create/update lands before the dispatch.
+// It stays best-effort: the caller verifies the files it runs. `provider` may
+// be "" when unknown; deploy and delete workflow content is provider-agnostic,
+// so it only matters for verify. `workingBranch` (when it
 // matches the repo) is synced alongside the default branch so a
 // worktree-consistent run uses current files on both.
 async function ensureWorkflowsCurrent(
@@ -785,20 +781,6 @@ async function ensureWorkflowsCurrent(
   } catch (e) {
     console.error(`[radius workflow-presync] ${repo}: ${errorMessage(e)}`);
   }
-  await requireCurrentAwsWorkflows(
-    { provider, files: only, workingBranch },
-    {
-      environmentProvider: () =>
-        createEnvironmentProviderReader(runCommand)(repo, environment),
-      defaultBranch: () => getDefaultBranch(repo),
-      templates: async () => ({
-        ...(await workflowTemplates.deploy(environment, ".radius/app.bicep")),
-        ...(await workflowTemplates.delete(environment))
-      }),
-      readFile: (path, branch) => fetchFileFromRepo(repo, path, branch),
-      errorMessage
-    }
-  );
   return result;
 }
 
