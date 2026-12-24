@@ -472,11 +472,19 @@ function isLegacyRadiusAppModel(content: string): boolean {
 //
 // Any read failure answers null. This decides whether to keep waiting, so an
 // unreadable `.radius/` must let the wait end rather than renew it forever.
+// `strict` reports a read failure instead of treating it as no activity, for a
+// caller that must prove a run is idle before discarding it. A missing
+// directory is still no activity: the run published or was never staged.
 export async function modelingRunLastActivityAtMs(
   workspacePath: string | null | undefined,
-  liveManagedStage?: string
+  liveManagedStage?: string,
+  strict = false
 ): Promise<number | null> {
   if (!workspacePath) return null;
+  const absent = (error: unknown): null => {
+    if (strict && !isMissingPathError(error)) throw error;
+    return null;
+  };
   try {
     const dir = safeWorkspacePath(workspacePath, ".radius");
     const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -503,8 +511,8 @@ export async function modelingRunLastActivityAtMs(
               .map(async (stagedEntry) => {
                 try {
                   return await fs.stat(path.join(stagingDir, stagedEntry.name));
-                } catch {
-                  return null;
+                } catch (error) {
+                  return absent(error);
                 }
               })
           );
@@ -512,10 +520,10 @@ export async function modelingRunLastActivityAtMs(
             stagingStat.mtimeMs,
             ...stagedStats.flatMap((stat) => (stat ? [stat.mtimeMs] : []))
           );
-        } catch {
+        } catch (error) {
           // The run may have published between listing `.radius/` and probing
           // its staging directory. That completed run is no longer activity.
-          return null;
+          return absent(error);
         }
       })
     );
@@ -523,9 +531,17 @@ export async function modelingRunLastActivityAtMs(
       (activityAtMs): activityAtMs is number => activityAtMs !== null
     );
     return observed.length > 0 ? Math.max(...observed) : null;
-  } catch {
-    return null;
+  } catch (error) {
+    return absent(error);
   }
+}
+
+function isMissingPathError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "code" in error &&
+    (error.code === "ENOENT" || error.code === "ENOTDIR")
+  );
 }
 
 export async function hasRadiusApplicationModel(

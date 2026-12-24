@@ -7,6 +7,7 @@ import {
 } from "@radius-project/core";
 import { remediationView } from "@radius-project/core/remediations";
 import { createHash } from "node:crypto";
+import type { EventEmitter } from "node:events";
 import { promises as fs, type Dirent } from "node:fs";
 import path from "node:path";
 import AxeBuilder from "@axe-core/playwright";
@@ -76,6 +77,13 @@ import { createUnconfirmedMonitor } from "../support/server/unconfirmed-monitor.
 import { createDeferred } from "../support/browser/fakes.js";
 import { DELETE_DIALOG_RESOURCE_LIMIT } from "../../src/browser/delete-dialog.js";
 import { workspaceSourceRevision } from "../../src/workspace.js";
+import {
+  createWorkflowRunLedger,
+  forceDeleteDeploymentThroughCanvas,
+  type WorkflowRunLedger
+} from "../e2e-cloud/support/cloud-canvas-steps.js";
+import type { CloudCommandPort } from "../e2e-cloud/support/cloud-command-port.js";
+import { SETTLED_DELETE_CLAIM_REFUSAL } from "../e2e-cloud/support/deploy-journey.js";
 import {
   DEPLOYED_GRAPH_STATE_ID,
   DEPLOYING_PAGE_STATE_ID,
@@ -941,7 +949,15 @@ async function existingWorkflowCommands(
   };
   const contents = (file: string) =>
     `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
-  const commands: FakeCliCommand[] = [];
+  // Signed workflow commits read the default branch head, then each file's
+  // blob at exactly that commit.
+  const head = "1".repeat(40);
+  const commands: FakeCliCommand[] = [
+    ghCommand(
+      ["api", `/repos/${REPOSITORY}/git/ref/heads/main`, "--jq", ".object.sha"],
+      `${head}\n`
+    )
+  ];
   for (const [file, content] of Object.entries(workflows)) {
     const bytes = Buffer.from(content);
     const base64 = bytes.toString("base64");
@@ -963,7 +979,7 @@ async function existingWorkflowCommands(
         ["api", `${contents(file)}?ref=main`, "--jq", ".content"],
         base64
       ),
-      ghCommand(["api", contents(file), "--jq", ".sha"], sha)
+      ghCommand(["api", `${contents(file)}?ref=${head}`, "--jq", ".sha"], sha)
     );
   }
   for (const file of [...Object.keys(workflows), "radius-deploy.yml"]) {
@@ -982,7 +998,7 @@ async function existingWorkflowCommands(
       GH_NOT_FOUND
     ),
     ghCommand(
-      ["api", contents("radius-deploy.yml"), "--jq", ".sha"],
+      ["api", `${contents("radius-deploy.yml")}?ref=${head}`, "--jq", ".sha"],
       "",
       GH_NOT_FOUND
     )
@@ -1008,6 +1024,10 @@ function retrySetupGitHubCommands(
         default_branch: "main",
         permissions: { admin: true, push: true }
       })
+    ),
+    ghCommand(
+      ["api", `repos/${REPOSITORY}/commits?per_page=1`],
+      JSON.stringify([{ sha: "1".repeat(40) }])
     ),
     ghCommand(
       ["api", `/repos/${REPOSITORY}/actions/oidc/customization/sub`],
@@ -2257,6 +2277,8 @@ test.describe("Radius Canvas in Chromium", () => {
         args,
         stdout
       });
+      // The pushed head the signed-commit sync writer commits on top of.
+      const pushedHead = "2".repeat(40);
       const json = (endpoint: string, value: unknown): FakeCliCommand =>
         command(
           ["api", endpoint, "-H", "X-GitHub-Api-Version: 2022-11-28"],
@@ -2365,7 +2387,7 @@ test.describe("Radius Canvas in Chromium", () => {
             "--jq",
             ".object.sha"
           ],
-          "fixture-pushed-head\n"
+          `${pushedHead}\n`
         ),
         json(
           `/repos/${REPOSITORY}/environments/${environment}/variables/AZURE_CLIENT_ID`,
@@ -2552,6 +2574,10 @@ test.describe("Radius Canvas in Chromium", () => {
           .update(bytes)
           .digest("hex");
         const endpoint = `/repos/${REPOSITORY}/contents/.github/workflows/${file}`;
+        // The signed-commit sync writer reads the blob at the pushed head.
+        scenario.commands.unshift(
+          command(["api", `${endpoint}?ref=${pushedHead}`, "--jq", ".sha"], sha)
+        );
         for (const branch of ["main", WORKTREE_BRANCH]) {
           scenario.commands.unshift(
             command(
@@ -2564,7 +2590,7 @@ test.describe("Radius Canvas in Chromium", () => {
               })
             )
           );
-          // The publication guard encodes the ref; the sync writer uses it raw.
+          // The publication guard reads the file by its branch ref.
           for (const ref of new Set([branch, encodeURIComponent(branch)])) {
             scenario.commands.unshift(
               command(["api", `${endpoint}?ref=${ref}`, "--jq", ".sha"], sha)
@@ -4728,6 +4754,151 @@ test.describe("Radius Canvas in Chromium", () => {
     }
   });
 
+  test("offers Generate model instead of starting modeling for a branch with no model @safety", async ({
+    page,
+    canvas
+  }) => {
+    await fs.unlink(path.join(canvas.workspacePath, ".radius", "app.bicep"));
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    const requests: { userRequested?: boolean }[] = [];
+    canvas.setAppBicepHandoff(async ({ userRequested, freshnessOnly }) => {
+      if (!freshnessOnly) requests.push({ userRequested });
+    });
+    try {
+      await gotoCanvas(page, canvas, "graph");
+      await expect(page.locator("#graph-status")).toHaveText(
+        `No application model exists for ${REPOSITORY} on branch ${WORKTREE_BRANCH}. Select Generate model to create one with Copilot.`
+      );
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(generate).toBeEnabled();
+      await page.reload();
+      await expect(generate).toBeVisible();
+      expect(requests).toEqual([]);
+      await expectNoWcagViolations(page);
+
+      // Keyboard only: reach Generate model with Tab and activate it.
+      for (let tab = 0; tab < 24; tab++) {
+        await page.keyboard.press("Tab");
+        if (
+          await generate.evaluate(
+            (element) => element === document.activeElement
+          )
+        )
+          break;
+      }
+      await expect(generate).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => requests).toEqual([{ userRequested: true }]);
+      await expect(page.locator("#graph-status")).toContainText(
+        "Copilot is generating"
+      );
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
+  test("offers Generate model on the Planned view and starts modeling from the keyboard @safety", async ({
+    page,
+    canvas
+  }) => {
+    await fs.unlink(path.join(canvas.workspacePath, ".radius", "app.bicep"));
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    await page.route("**/api/list-environments?**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          environments: [
+            { name: "first", provider: "azure", status: "success" }
+          ]
+        })
+      });
+    });
+    canvas.entry.state.plannedEnvironment = "first";
+    const requests: { userRequested?: boolean }[] = [];
+    canvas.setAppBicepHandoff(async ({ userRequested, freshnessOnly }) => {
+      if (!freshnessOnly) requests.push({ userRequested });
+    });
+    try {
+      await gotoCanvas(page, canvas, "planned");
+      await expect(page.locator("#plan-status")).toHaveText(
+        `No application model exists for ${REPOSITORY} on branch ${WORKTREE_BRANCH}. Select Generate model to create one with Copilot.`
+      );
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(generate).toBeEnabled();
+      expect(requests).toEqual([]);
+      await expectNoWcagViolations(page);
+
+      for (let tab = 0; tab < 24; tab++) {
+        await page.keyboard.press("Tab");
+        if (
+          await generate.evaluate(
+            (element) => element === document.activeElement
+          )
+        )
+          break;
+      }
+      await expect(generate).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect.poll(() => requests).toEqual([{ userRequested: true }]);
+      await expect(page.locator("#plan-status")).toContainText(
+        "Copilot is generating"
+      );
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
+  test("renders a model saved from chat while Generate model is offered @safety", async ({
+    page,
+    canvas
+  }) => {
+    const model = path.join(canvas.workspacePath, ".radius", "app.bicep");
+    const saved = await fs.readFile(model, "utf8");
+    await fs.unlink(model);
+    await fs.writeFile(
+      path.join(canvas.workspacePath, "Dockerfile"),
+      "FROM scratch\n"
+    );
+    // A rendered model still gets its drift check; only authoring counts.
+    let handoffs = 0;
+    canvas.setAppBicepHandoff(async ({ freshnessOnly }) => {
+      if (!freshnessOnly) handoffs++;
+    });
+    try {
+      await page.clock.install();
+      await gotoCanvas(page, canvas, "graph");
+      await expect(
+        page.getByRole("button", { name: "Generate model", exact: true })
+      ).toBeVisible();
+
+      await fs.writeFile(model, saved);
+      await page.clock.fastForward(10_000);
+
+      await expect(
+        page.locator("#graph-refresh-status, #graph-status")
+      ).toHaveText("Application graph ready.");
+      await expect(
+        page.getByRole("button", { name: "Generate model", exact: true })
+      ).toHaveCount(0);
+      expect(handoffs).toBe(0);
+    } finally {
+      canvas.setAppBicepHandoff(null);
+    }
+  });
+
   test("announces a rejected modeling handoff without waiting for authoring timeout @safety", async ({
     page,
     canvas
@@ -4742,6 +4913,9 @@ test.describe("Radius Canvas in Chromium", () => {
     });
     try {
       await gotoCanvas(page, canvas, "graph");
+      await page
+        .getByRole("button", { name: "Generate model", exact: true })
+        .click();
       await expect(page.getByRole("alert")).toContainText(
         "The workspace application model origin is unreadable."
       );
@@ -4833,7 +5007,7 @@ test.describe("Radius Canvas in Chromium", () => {
     try {
       await gotoCanvas(page, canvas, "graph");
       await expect(status).toContainText("Application model generation failed");
-      await expect(status).toContainText("change saved source files");
+      await expect(status).toContainText("A change to saved source files");
       await page.screenshot({ path: testInfo.outputPath("after.png") });
       await testInfo.attach("modeling-failure-warning", {
         path: testInfo.outputPath("after.png"),
@@ -4852,6 +5026,16 @@ test.describe("Radius Canvas in Chromium", () => {
         "// saved edit\n"
       );
       await page.reload();
+      // The saved edit lifts the failure, but modeling waits for the user.
+      const generate = page.getByRole("button", {
+        name: "Generate model",
+        exact: true
+      });
+      await expect(page.locator("#graph-status")).toContainText(
+        "No application model exists"
+      );
+      expect(handoffs).toBe(0);
+      await generate.click();
       await expect.poll(() => handoffs).toBe(1);
       await expect
         .poll(
@@ -4948,6 +5132,13 @@ test.describe("Radius Canvas in Chromium", () => {
       await expect(alert).toContainText("Recipe unavailable for first.");
       expect(handoffs).toEqual([]);
       await page.locator("#planned-env").selectOption("second");
+      await expect(page.locator("#plan-status")).toContainText(
+        "No application model exists"
+      );
+      expect(handoffs).toEqual([]);
+      await page
+        .getByRole("button", { name: "Generate model", exact: true })
+        .click();
       await expect.poll(() => handoffs).toEqual(['["azure","second"]']);
       await page.reload();
       await expect(alert).toContainText("Recipe unavailable for second.");
@@ -5746,7 +5937,8 @@ test.describe("Radius Canvas in Chromium", () => {
     canvas
   }, testInfo) => {
     const workflowPath = ".github/workflows/radius-verify-credentials.yml";
-    const diagnostic = `HTTP 403: refusing to allow a GitHub App to create or update workflow \`${workflowPath}\` without \`workflows\` permission`;
+    const diagnostic = `refusing to allow a GitHub App to create or update workflow \`${workflowPath}\` without \`workflows\` permission`;
+    const head = "1".repeat(40);
     const selected = {
       id: "fixture-cluster",
       name: "Fixture Cluster",
@@ -5764,7 +5956,17 @@ test.describe("Radius Canvas in Chromium", () => {
         tool: "gh",
         args: [
           "api",
-          `/repos/${REPOSITORY}/contents/${workflowPath}`,
+          `/repos/${REPOSITORY}/git/ref/heads/${encodeURIComponent(WORKTREE_BRANCH)}`,
+          "--jq",
+          ".object.sha"
+        ],
+        stdout: `${head}\n`
+      },
+      {
+        tool: "gh",
+        args: [
+          "api",
+          `/repos/${REPOSITORY}/contents/${workflowPath}?ref=${head}`,
           "--jq",
           ".sha"
         ],
@@ -5773,14 +5975,19 @@ test.describe("Radius Canvas in Chromium", () => {
       },
       {
         tool: "gh",
-        argsPrefix: [
-          "api",
-          "--method",
-          "PUT",
-          `/repos/${REPOSITORY}/contents/${workflowPath}`
-        ],
+        argsPrefix: ["api", "graphql", "--input"],
         exitCode: 1,
-        stderr: diagnostic
+        stdout: JSON.stringify({
+          data: { createCommitOnBranch: null },
+          errors: [
+            {
+              type: "FORBIDDEN",
+              path: ["createCommitOnBranch"],
+              message: diagnostic
+            }
+          ]
+        }),
+        stderr: `gh: ${diagnostic}`
       }
     );
     await canvas.setScenario(scenario);
@@ -5833,7 +6040,11 @@ test.describe("Radius Canvas in Chromium", () => {
           pushStep: (message) => ops.addLegacyStep(operation, message),
           now: () => 0
         },
-        { targetRepo: REPOSITORY, envName: "fixture-environment" }
+        {
+          targetRepo: REPOSITORY,
+          envName: "fixture-environment",
+          defaultBranch: WORKTREE_BRANCH
+        }
       );
       const result = await committer.commitWorkflowFileSmart(
         workflowPath,
@@ -5888,9 +6099,7 @@ test.describe("Radius Canvas in Chromium", () => {
       const calls = await canvas.cliCalls();
       expect(
         calls.filter(
-          (call) =>
-            call.args.slice(0, 4).join(" ") ===
-            `api --method PUT /repos/${REPOSITORY}/contents/${workflowPath}`
+          (call) => call.args.slice(0, 3).join(" ") === "api graphql --input"
         )
       ).toHaveLength(1);
       expect(
@@ -9797,18 +10006,39 @@ test.describe("Radius Canvas in Chromium", () => {
           content: Buffer.from(VERIFICATION_WORKFLOW_CONTENT).toString("base64")
         })
       },
+      // The revert is a signed GraphQL commit on top of the branch head it
+      // read, removing exactly the blob Radius verified.
       {
         tool: "gh",
         args: [
           "api",
-          "--method",
-          "DELETE",
-          `/repos/${REPOSITORY}/contents/.github/workflows/radius-verify-credentials.yml`,
-          "--input",
-          "-"
+          `/repos/${REPOSITORY}/git/ref/heads/${encodeURIComponent(WORKTREE_BRANCH)}`,
+          "--jq",
+          ".object.sha"
         ],
         env: { GH_TOKEN: "fixture-repo-token" },
-        stdout: "{}"
+        stdout: `${"1".repeat(40)}\n`
+      },
+      {
+        tool: "gh",
+        args: [
+          "api",
+          `/repos/${REPOSITORY}/contents/.github/workflows/radius-verify-credentials.yml?ref=${"1".repeat(40)}`,
+          "--jq",
+          ".sha"
+        ],
+        env: { GH_TOKEN: "fixture-repo-token" },
+        stdout: `${VERIFICATION_WORKFLOW_BLOB_SHA}\n`
+      },
+      {
+        tool: "gh",
+        args: ["api", "graphql", "--input", "-"],
+        env: { GH_TOKEN: "fixture-repo-token" },
+        stdout: JSON.stringify({
+          data: {
+            createCommitOnBranch: { commit: { oid: "2".repeat(40) } }
+          }
+        })
       },
       {
         tool: "az",
@@ -9968,14 +10198,10 @@ test.describe("Radius Canvas in Chromium", () => {
           (call) =>
             call.tool === "gh" &&
             JSON.stringify(call.args) ===
-              JSON.stringify([
-                "api",
-                "--method",
-                "DELETE",
-                `/repos/${REPOSITORY}/contents/.github/workflows/radius-verify-credentials.yml`,
-                "--input",
-                "-"
-              ])
+              JSON.stringify(["api", "graphql", "--input", "-"]) &&
+            JSON.parse(call.stdin || "{}").variables?.input?.fileChanges
+              ?.deletions?.[0]?.path ===
+              ".github/workflows/radius-verify-credentials.yml"
         )
       )
       .toBe(true);
@@ -11030,6 +11256,195 @@ test.describe("Radius Canvas in Chromium", () => {
   // Radius refuses the delete because it can't confirm what a failed recipe
   // deployment created (#1302). The force question names the deployment, and
   // once the forced delete finishes the Deployments page lists what it skipped.
+  // The Cloud E2E force-delete case's helper, against the real deployed and
+  // Deployments pages. The dispatch's answers are the canvas's recorded ones,
+  // including the 409 the first forced delete gets after a refused delete in
+  // the same session (#1301).
+  async function routeCloudForceDelete(
+    page: Page,
+    answers: readonly { status: number; body: unknown }[],
+    forcedResult: { read: boolean; skippedDeployments: string[] }
+  ): Promise<{ dispatches: () => number }> {
+    let deleted = false;
+    let dispatches = 0;
+    await routeDeployedPage(page, () => "delete-failed");
+    await page.route("**/api/list-deployments**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          deleteLogin: "fixture-user",
+          deployments:
+            deleted ?
+              []
+            : [
+                {
+                  app: "radius-app",
+                  environment: "fixture-environment",
+                  status: "delete-failed",
+                  deploymentId: "7",
+                  provider: "aws",
+                  runAttempt: 1,
+                  runUrl: `https://github.com/${REPOSITORY}/actions/runs/42`,
+                  identity: { state: "known", application: "radius-app" }
+                }
+              ]
+        })
+      });
+    });
+    await page.route("**/api/delete-conflict**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          conflict: true,
+          resourceState: "",
+          cleanupInventoryUnavailable: true,
+          unrecoverableDeployments: [CLOUD_FORCE_DEPLOYMENT],
+          forced: false,
+          detail: ""
+        })
+      });
+    });
+    await page.route("**/api/delete-deployment", async (route) => {
+      const answer = answers[Math.min(dispatches, answers.length - 1)];
+      dispatches += 1;
+      if (answer?.status === 200) deleted = true;
+      await route.fulfill({
+        status: answer?.status ?? 500,
+        contentType: "application/json",
+        body: JSON.stringify(answer?.body ?? {})
+      });
+    });
+    await page.route("**/api/forced-delete-result**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ...forcedResult,
+          skippedListIncomplete: false,
+          detail: ""
+        })
+      });
+    });
+    return { dispatches: () => dispatches };
+  }
+
+  const CLOUD_FORCE_DEPLOYMENT =
+    "/planes/radius/local/resourceGroups/default/providers/Microsoft.Resources/deployments/recipe1797916298178860950";
+  const CLOUD_FORCED_RUN = `https://github.com/${REPOSITORY}/actions/runs/77`;
+  const settledRefusal = {
+    status: 409,
+    body: { error: SETTLED_DELETE_CLAIM_REFUSAL }
+  };
+  const accepted = {
+    status: 200,
+    body: { success: true, runUrl: CLOUD_FORCED_RUN, forced: true }
+  };
+  const noRuns: Pick<CloudCommandPort, "runGh"> = {
+    runGh: async () => ({ code: 0, stdout: "[]", stderr: "" })
+  };
+  // Playwright's Page is an event emitter, though its type doesn't say so.
+  const requestListeners = (page: Page) =>
+    (page as Page & Pick<EventEmitter, "listenerCount">).listenerCount(
+      "request"
+    );
+  const forceThroughHelper = (page: Page, runs: WorkflowRunLedger) =>
+    forceDeleteDeploymentThroughCanvas(page, {
+      commands: noRuns,
+      repository: REPOSITORY,
+      application: "radius-app",
+      environment: "fixture-environment",
+      deploymentId: CLOUD_FORCE_DEPLOYMENT,
+      runs,
+      buttonTimeoutMs: 10_000,
+      timeoutMs: 25_000
+    });
+
+  test("the cloud force-delete helper confirms again past the refusal after a refused delete, and tracks the forced run", async ({
+    page,
+    canvas
+  }) => {
+    const routed = await routeCloudForceDelete(
+      page,
+      [settledRefusal, accepted],
+      { read: true, skippedDeployments: [CLOUD_FORCE_DEPLOYMENT] }
+    );
+    await gotoCanvas(page, canvas, "deployed");
+    const listeners = requestListeners(page);
+    const runs = createWorkflowRunLedger();
+
+    expect(await forceThroughHelper(page, runs)).toBe("77");
+    expect(routed.dispatches()).toBe(2);
+    expect([...runs.owned]).toEqual(["77"]);
+    expect(runs.untracked).toBe(false);
+    expect(requestListeners(page)).toBe(listeners);
+  });
+
+  test("the cloud force-delete helper names what differed when the page can't list the skipped deployment", async ({
+    page,
+    canvas
+  }) => {
+    await routeCloudForceDelete(page, [accepted], {
+      read: false,
+      skippedDeployments: []
+    });
+    await gotoCanvas(page, canvas, "deployed");
+    const listeners = requestListeners(page);
+    const runs = createWorkflowRunLedger();
+
+    await expect(forceThroughHelper(page, runs)).rejects.toThrow(
+      `The canvas didn't force the delete as expected:\n  - The Deployments page didn't list recipe deployment ${CLOUD_FORCE_DEPLOYMENT} as skipped`
+    );
+    // The run was found, so teardown owns it.
+    expect([...runs.owned]).toEqual(["77"]);
+    expect(runs.untracked).toBe(false);
+    expect(requestListeners(page)).toBe(listeners);
+  });
+
+  for (const [label, answers, message] of [
+    [
+      "another refusal",
+      [
+        {
+          status: 409,
+          body: { error: "Another deployment operation is already starting." }
+        }
+      ],
+      'answered HTTP 409: {"error":"Another deployment operation is already starting."}'
+    ],
+    [
+      "the same refusal twice",
+      [settledRefusal, settledRefusal],
+      "answered HTTP 409 after the user confirmed again"
+    ],
+    [
+      "a server error",
+      [{ status: 500, body: { error: "boom" } }],
+      "answered HTTP 500"
+    ]
+  ] as const) {
+    test(`the cloud force-delete helper fails on ${label}, and keeps the dispatch untracked`, async ({
+      page,
+      canvas
+    }) => {
+      await routeCloudForceDelete(page, answers, {
+        read: true,
+        skippedDeployments: [CLOUD_FORCE_DEPLOYMENT]
+      });
+      await gotoCanvas(page, canvas, "deployed");
+      const listeners = requestListeners(page);
+      const runs = createWorkflowRunLedger();
+
+      await expect(forceThroughHelper(page, runs)).rejects.toThrow(message);
+      // The canvas may have dispatched a run nobody found, so teardown keeps
+      // the fixture's state.
+      expect(runs.untracked).toBe(true);
+      expect(runs.owned.size).toBe(0);
+      expect(requestListeners(page)).toBe(listeners);
+    });
+  }
+
   test("forces past an unrecoverable recipe cleanup inventory and lists what Radius skipped @safety", async ({
     page,
     canvas

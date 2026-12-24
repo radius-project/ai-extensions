@@ -247,4 +247,38 @@ for workflow in \
         "${workflow}" || fail "$(basename "${workflow}") does not prepare the artifact runtime"
 done
 
+# A route the Gateway rejected marks its own routes resource failed, matched by
+# resource id in any case, without adding or dropping entries.
+route_id="/planes/radius/local/resourcegroups/default/providers/Radius.Compute/routes/front"
+resources="$(jq -nc --arg id "${route_id}" '[
+  {id: $id, name: "front", type: "Radius.Compute/routes",
+   status: "success", message: ""},
+  {id: "/planes/radius/local/resourcegroups/default/providers/Radius.Compute/containers/web",
+   name: "web", type: "Radius.Compute/containers", status: "success", message: ""}
+]')"
+rejected="$(jq -nc --arg id "${route_id^^}" '[
+  {resourceId: $id, message: "Gateway rejected front"},
+  {resourceId: $id, message: "Gateway dropped some rules of front"},
+  {resourceId: "/planes/radius/local/resourcegroups/default/providers/Radius.Compute/routes/gone",
+   message: "not in the list"},
+  "not an object",
+  {resourceId: $id, message: ""}
+]')"
+marked="$(radius_mark_rejected_routes "${rejected}" <<<"${resources}")"
+jq -e '
+  length == 2 and
+  .[0].status == "failed" and
+  .[0].message == "Gateway rejected front\nGateway dropped some rules of front" and
+  .[1].status == "success" and .[1].message == ""
+' <<<"${marked}" >/dev/null ||
+    fail "rejected routes were not marked in place: ${marked}"
+[[ "$(radius_mark_rejected_routes '[]' <<<"${resources}")" == \
+    "$(jq -c . <<<"${resources}")" ]] ||
+    fail "no rejected routes must leave the resources unchanged"
+no_id="$(jq -c '.[0].id = ""' <<<"${resources}")"
+[[ "$(radius_mark_rejected_routes \
+    '[{"resourceId":"","message":"x"}]' <<<"${no_id}")" == \
+    "$(jq -c . <<<"${no_id}")" ]] ||
+    fail "a resource without an id must never match"
+
 echo "deploy progress tests passed"

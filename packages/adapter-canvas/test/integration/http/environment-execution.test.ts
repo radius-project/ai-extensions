@@ -7,7 +7,10 @@ import { createEnvironmentExecutionOwner } from "../../../src/runtime/environmen
 import { createProductionGitHubAccountContext } from "../../../src/runtime/production-github-account-context.js";
 import { createEnvironmentAccountContext } from "../../../src/runtime/environment-account-context.js";
 import { createGitHubAccountCoordinator } from "../../../src/server/services/github-account-coordinator.js";
-import { successfulSelectedGhExecutor } from "../../support/server/selected-gh.js";
+import {
+  repositoryHistory,
+  successfulSelectedGhExecutor
+} from "../../support/server/selected-gh.js";
 import * as gh from "../../../src/gh.js";
 import { createProductionCanvasServerRuntime } from "../../../src/server.js";
 import { createTestCanvasServerRuntime } from "../../support/server/production-runtime.js";
@@ -104,6 +107,8 @@ describe("production environment owner HTTP binding", () => {
             stdout: '{"permissions":{"admin":true}}',
             stderr: ""
           };
+        if (command === "api repos/fixture/app/commits?per_page=1")
+          return repositoryHistory();
         if (command === "api /repos/fixture/app/environments/dev")
           return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };
         if (
@@ -1745,6 +1750,8 @@ describe("production environment owner HTTP binding", () => {
             stderr: ""
           };
         }
+        if (command === "api repos/fixture/app/commits?per_page=1")
+          return repositoryHistory();
         if (command === "api /repos/fixture/app/environments/dev") {
           return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };
         }
@@ -3021,6 +3028,8 @@ function awsSetupRuntime(subjectCustomization?: unknown) {
         stderr: ""
       };
     }
+    if (command === "api repos/fixture/app/commits?per_page=1")
+      return repositoryHistory();
     if (command === "api /repos/fixture/app/environments/dev") {
       return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };
     }

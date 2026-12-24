@@ -28,6 +28,7 @@ const REQUIRED_FILES = [
   path.join("scripts", "prepare-ghcr-bicep.mjs"),
   path.join("scripts", "bicep-security-rules.mjs"),
   path.join("scripts", "mongodb-credentials.mjs"),
+  path.join("scripts", "route-conflicts.mjs"),
   path.join("references", "example.bicep")
 ];
 const INSTRUCTION =

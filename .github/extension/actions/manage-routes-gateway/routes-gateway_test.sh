@@ -22,6 +22,7 @@ readonly OUTPUT="${TEST_ROOT}/output.log"
 readonly APP_FILE="${TEST_ROOT}/app.bicep"
 readonly COMPILED="${TEST_ROOT}/compiled.json"
 readonly BICEP="${BIN}/bicep"
+readonly GITHUB_ENV_FILE="${TEST_ROOT}/github-env"
 
 ACTION_EXIT=0
 
@@ -468,6 +469,7 @@ reset_case() {
     mkdir -p "${STATE}"
     : >"${CALLS}"
     : >"${OUTPUT}"
+    : >"${GITHUB_ENV_FILE}"
     touch "${APP_FILE}"
     jq -nc '{
       resources:{
@@ -579,6 +581,7 @@ run_action() {
         export BICEP_BIN="${BICEP}" RADIUS_ROUTES_WAIT_TIMEOUT="1s"
         export RADIUS_ROUTES_RETRY_DELAY="0"
         export TARGET_KUBECONFIG="${TARGET_KUBECONFIG_OVERRIDE}"
+        export GITHUB_ENV="${GITHUB_ENV_FILE}"
         bash "${SCRIPT}"
     ) >"${OUTPUT}" 2>&1
     ACTION_EXIT=$?
@@ -609,6 +612,16 @@ assert_call() {
 $(cat "${CALLS}")"
 }
 
+# The deploy reads the last value ensure wrote for the Gateway its routes use.
+assert_verify_gateway() {
+    local expected="$1"
+    local actual
+    actual="$(grep '^RADIUS_ROUTES_VERIFY_GATEWAY=' "${GITHUB_ENV_FILE}" |
+        tail -n 1)" || fail "ensure did not write RADIUS_ROUTES_VERIFY_GATEWAY"
+    [[ "${actual}" == "RADIUS_ROUTES_VERIFY_GATEWAY=${expected}" ]] ||
+        fail "expected RADIUS_ROUTES_VERIFY_GATEWAY=${expected}, got ${actual}"
+}
+
 assert_no_call() {
     if grep -qF -- "$1" "${CALLS}"; then
         fail "unexpected call '$1'
@@ -626,6 +639,7 @@ run_action
 assert_success "app without routes"
 assert_output "declares no non-existing Radius.Compute/routes"
 assert_no_call "kubectl"
+assert_verify_gateway ""
 
 # Gateway-specific variables are irrelevant to no-route applications.
 run_action ensure invalid true byo ""
@@ -730,6 +744,7 @@ run_action ensure invalid true byo ""
 assert_success "custom routes recipe"
 assert_output "Custom routes recipe detected"
 assert_no_call "kubectl"
+assert_verify_gateway ""
 
 reset_case
 PACK_JSON_OVERRIDE="$(jq -nc '{properties:{recipes:[]}}')"
@@ -803,6 +818,15 @@ assert_success "complete BYO"
 assert_output "BYO Gateway byo-system/byo is ready"
 assert_no_call "kubectl create"
 assert_no_call "helm "
+assert_verify_gateway "byo-system/byo"
+
+# A run that stops on a no-op path clears the Gateway an earlier run wrote.
+printf 'RADIUS_ROUTES_VERIFY_GATEWAY=byo-system/byo\n' >"${GITHUB_ENV_FILE}"
+jq -nc '{resources:{container:{type:"Radius.Compute/containers"}}}' \
+    >"${COMPILED}"
+run_action ensure "" true byo byo-system
+assert_success "no-route run after BYO"
+assert_verify_gateway ""
 
 reset_case
 jq -nc '{
@@ -891,6 +915,7 @@ reset_case
 run_action ensure
 assert_success "private default"
 assert_output "ClusterIP exposure"
+assert_verify_gateway "radius-system/radius"
 assert_call "rad recipe-pack show /scope/providers/Radius.Core/recipePacks/default -o json"
 assert_no_call "envoy.service.type=LoadBalancer"
 

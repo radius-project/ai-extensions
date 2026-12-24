@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { successfulSelectedGhExecutor } from "../../test/support/server/selected-gh.js";
+import {
+  successfulSelectedGhExecutor,
+  repositoryHistory
+} from "../../test/support/server/selected-gh.js";
 import { createOperation, operations, requestStop } from "../operations.js";
 import { createGitHubAccountCoordinator } from "../server/services/github-account-coordinator.js";
 import type { SetupServices } from "../server/services/setup-outcome.js";
@@ -126,6 +129,8 @@ describe("environment operation execution", () => {
             stdout: '{"permissions":{"admin":true}}',
             stderr: ""
           };
+        if (args.join(" ") === "api repos/fixture/app/commits?per_page=1")
+          return repositoryHistory();
         if (!args.includes(envPath))
           throw new Error(`Unexpected command: ${args.join(" ")}`);
         if (args.includes("PUT")) {
@@ -318,6 +323,8 @@ describe("environment operation execution", () => {
             stdout: '{"full_name":"fixture/app","permissions":{"admin":true}}',
             stderr: ""
           };
+        if (command === "api repos/fixture/app/commits?per_page=1")
+          return repositoryHistory();
         if (command === "api /repos/fixture/app/environments/dev") {
           if (when === "before") owner.shutdown();
           return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };

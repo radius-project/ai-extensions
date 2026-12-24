@@ -545,10 +545,10 @@ export interface DeleteForceEvidence {
 }
 
 /**
- * Throws when a delete was forced or about to be. The journey never forces
- * a delete: a forced delete drops Radius's records of resources that may
- * still exist, and the cleanup workflow removes what an ordinary delete
- * left.
+ * Throws when a delete was forced or about to be. Only the AWS force-delete
+ * case's stage forces a delete, through its own helper: a forced delete drops
+ * Radius's records of resources that may still exist, and the cleanup
+ * workflow removes what an ordinary delete left.
  */
 export function refuseForcedDelete(
   evidence: DeleteForceEvidence,
@@ -571,8 +571,96 @@ export function refuseForcedDelete(
   ];
   if (problems.length > 0)
     throw new Error(
-      `${problems.join(" ")} The journey never forces a delete; the Cloud E2E cleanup workflow removes what is left.`
+      `${problems.join(" ")} Only the force-delete case forces a delete; the Cloud E2E cleanup workflow removes what is left.`
     );
+}
+
+/**
+ * What the canvas answers, with HTTP 409, to the first delete it gets after
+ * one it started in the same session finished: it clears that delete's claim
+ * and asks the user to confirm again (`application-delete-binding.ts`). A
+ * user who forces a delete after a refused one sees it once.
+ */
+export const SETTLED_DELETE_CLAIM_REFUSAL =
+  "The original delete workflow finished. Refresh the deployment and confirm again before sending a new request.";
+
+/**
+ * Whether a forced delete's dispatch answer is the one refusal a user meets
+ * after a refused delete, and confirms again past.
+ */
+export function isSettledDeleteClaimRefusal(
+  status: number,
+  payload: unknown
+): boolean {
+  return (
+    status === 409 && asRecord(payload)?.error === SETTLED_DELETE_CLAIM_REFUSAL
+  );
+}
+
+/**
+ * The start of the Deployments page's notice, after a forced delete, of the
+ * failed recipe deployments Radius skipped (src/browser/force-delete.ts).
+ */
+export const FORCED_DELETE_SKIPPED_NOTICE =
+  "Radius skipped, or may have skipped, cleanup for these failed recipe deployments";
+
+/** What the canvas showed and sent while it forced one delete. */
+export interface ForcedDeleteEvidence {
+  // The recipe deployments the force dialog listed.
+  readonly dialogDeployments: readonly string[];
+  // The body of the POST to /api/delete-deployment.
+  readonly requestBody: unknown;
+  // The run URL the dispatch gave the Deployments page, or "" when none.
+  readonly runUrl: string;
+  // The `runUrl` of each forced-delete result the page read.
+  readonly forcedResultRunUrls: readonly string[];
+  // The Deployments page's inline status once the delete settled.
+  readonly status: string;
+}
+
+/**
+ * How a forced delete differs from one the canvas offered for the failed
+ * deploy's recipe deployment, sent as forced, and then reported with that
+ * deployment skipped (#1301).
+ */
+export function findForcedDeleteProblems(
+  evidence: ForcedDeleteEvidence,
+  deploymentId: string,
+  application: string,
+  environment: string
+): string[] {
+  const subject = `the forced delete of deployment "${application}" in environment "${environment}"`;
+  return [
+    ...(evidence.dialogDeployments.includes(deploymentId) ?
+      []
+    : [
+        `The force dialog for ${subject} didn't list recipe deployment ${deploymentId}; it listed ${evidence.dialogDeployments.length > 0 ? evidence.dialogDeployments.join(", ") : "none"}.`
+      ]),
+    ...(asRecord(evidence.requestBody)?.force === true ?
+      []
+    : [`The canvas didn't send ${subject} with force.`]),
+    ...(evidence.runUrl === "" ?
+      [
+        `The dispatch of ${subject} answered with no workflow run URL, so the canvas can't read which recipe deployments Radius skipped.`
+      ]
+    : evidence.forcedResultRunUrls.includes(evidence.runUrl) ? []
+    : [
+        `The canvas never read the result of ${subject} from run ${evidence.runUrl}.`
+      ]),
+    ...(evidence.status.includes("has been successfully deleted.") ?
+      []
+    : [
+        `The Deployments page didn't report ${subject} as done: "${evidence.status}".`
+      ]),
+    ...((
+      evidence.status.includes(FORCED_DELETE_SKIPPED_NOTICE) &&
+      evidence.status.includes(deploymentId)
+    ) ?
+      []
+    : [
+        `The Deployments page didn't list recipe deployment ${deploymentId} as skipped by ${subject}: "${evidence.status}".`
+      ])
+  ];
 }
 
 // The canvas caches the listing for 15 seconds and drops the cache when a

@@ -1054,24 +1054,33 @@ describe("commitFileToRepo", { concurrent: false }, () => {
     restorePlatform();
   });
 
-  it("commits missing files", async () => {
-    const { commitFileToRepo } = await loadGh("linux");
-    let requestBody = "";
+  const HEAD = "1".repeat(40);
+  const COMMITTED = JSON.stringify({
+    data: { createCommitOnBranch: { commit: { oid: "3".repeat(40) } } }
+  });
+
+  function answer(blob: { sha: string } | "absent") {
+    const bodies: string[] = [];
     childProcess.execFile.mockImplementation((_file, args, _opts, callback) => {
-      const readingFile = !args?.includes("--method");
-      callback(
-        readingFile ? new Error("not found") : null,
-        "",
-        readingFile ? "HTTP 404: Not Found" : ""
-      );
+      if (args?.[1] === "graphql") callback(null, COMMITTED, "");
+      else if (args?.[1]?.includes("/git/ref/heads/")) callback(null, HEAD, "");
+      else if (blob === "absent")
+        callback(new Error("not found"), "", "gh: Not Found (HTTP 404)");
+      else callback(null, blob.sha, "");
       return {
         stdin: {
           end(value?: string) {
-            if (value) requestBody = value;
+            if (value) bodies.push(value);
           }
         }
       };
     });
+    return bodies;
+  }
+
+  it("commits missing files with a GitHub-signed commit", async () => {
+    const { commitFileToRepo } = await loadGh("linux");
+    const bodies = answer("absent");
 
     await expect(
       commitFileToRepo(
@@ -1083,53 +1092,46 @@ describe("commitFileToRepo", { concurrent: false }, () => {
       )
     ).resolves.toBe(true);
 
-    expect(JSON.parse(requestBody)).toEqual({
-      message: "Update Radius workflow",
-      content: Buffer.from("on: workflow_dispatch").toString("base64"),
-      branch: "main"
+    expect(childProcess.execFile.mock.calls.at(-1)?.[1]).toEqual([
+      "api",
+      "graphql",
+      "--input",
+      "-"
+    ]);
+    expect(JSON.parse(bodies.at(-1) ?? "").variables.input).toEqual({
+      branch: { repositoryNameWithOwner: "octo/app", branchName: "main" },
+      message: { headline: "Update Radius workflow" },
+      expectedHeadOid: HEAD,
+      fileChanges: {
+        additions: [
+          {
+            path: ".github/workflows/radius.yml",
+            contents: Buffer.from("on: workflow_dispatch").toString("base64")
+          }
+        ]
+      }
     });
   });
 
   it("does not commit a workflow whose content already matches", async () => {
     const { commitFileToRepo } = await loadGh("linux");
-    const content = "on: workflow_dispatch";
-    const sha = "0ed39ed01473b7fb142b9b1d2fb06bb03b7791b2";
-    childProcess.execFile.mockImplementation(
-      (_file, _args, _opts, callback) => {
-        callback(null, sha, "");
-        return { stdin: { end: vi.fn() } };
-      }
-    );
+    answer({ sha: "0ed39ed01473b7fb142b9b1d2fb06bb03b7791b2" });
 
     await expect(
       commitFileToRepo(
         "octo/app",
         ".github/workflows/radius.yml",
-        content,
+        "on: workflow_dispatch",
         "main",
         "Update Radius workflow"
       )
     ).resolves.toBe(false);
-    expect(childProcess.execFile).toHaveBeenCalledTimes(1);
+    expect(childProcess.execFile).toHaveBeenCalledTimes(2);
   });
 
   it("updates a workflow when its existing content has drifted", async () => {
     const { commitFileToRepo } = await loadGh("linux");
-    let requestBody = "";
-    childProcess.execFile.mockImplementation((_file, args, _opts, callback) => {
-      if (!args?.includes("--method")) {
-        callback(null, "existing-sha", "");
-      } else {
-        callback(null, "", "");
-      }
-      return {
-        stdin: {
-          end(value?: string) {
-            if (value) requestBody = value;
-          }
-        }
-      };
-    });
+    const bodies = answer({ sha: "2".repeat(40) });
 
     await expect(
       commitFileToRepo(
@@ -1140,7 +1142,12 @@ describe("commitFileToRepo", { concurrent: false }, () => {
         "Update Radius workflow"
       )
     ).resolves.toBe(true);
-    expect(JSON.parse(requestBody)).toMatchObject({ sha: "existing-sha" });
+    expect(JSON.parse(bodies.at(-1) ?? "").variables.input).toMatchObject({
+      expectedHeadOid: HEAD,
+      fileChanges: {
+        additions: [{ contents: Buffer.from("current").toString("base64") }]
+      }
+    });
   });
 });
 
@@ -3197,8 +3204,10 @@ describe("remaining GitHub boundary fallbacks", { concurrent: false }, () => {
     });
     childProcess.execFile.mockImplementation(
       (_file, args, _options, callback) => {
-        if (!args?.includes("--method")) {
-          callback(null, "", "");
+        if (args?.[1] !== "graphql") {
+          if (args?.[1]?.includes("/git/ref/heads/"))
+            callback(null, "1".repeat(40), "");
+          else callback(new Error("missing"), "", "gh: Not Found (HTTP 404)");
           return stubChild();
         }
         callback(new Error("fixture-secret failed"), "", "");

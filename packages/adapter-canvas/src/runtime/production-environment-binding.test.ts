@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { successfulSelectedGhExecutor } from "../../test/support/server/selected-gh.js";
+import {
+  successfulSelectedGhExecutor,
+  repositoryHistory
+} from "../../test/support/server/selected-gh.js";
 import {
   createOperation,
   enterStage,
@@ -66,6 +69,8 @@ describe("production environment binding", () => {
           stdout: '{"permissions":{"admin":true}}',
           stderr: ""
         };
+      if (command === "api repos/fixture/app/commits?per_page=1")
+        return repositoryHistory();
       if (command === "api /repos/fixture/app/environments/dev")
         return { code: 0, stdout: '{"name":"dev","id":17}', stderr: "" };
       if (command === listEnvironments)
@@ -124,6 +129,7 @@ describe("production environment binding", () => {
       expect(run.mock.calls.map(([args]) => args.join(" "))).toEqual([
         "api user",
         "api repos/fixture/app",
+        "api repos/fixture/app/commits?per_page=1",
         "api /repos/fixture/app/environments/dev",
         listEnvironments
       ]);

@@ -192,6 +192,10 @@ export class FakeGitHub {
         permissions: { admin: true }
       });
     }
+    // Setup's preflight lists one commit to tell an empty repository apart.
+    if (path === `${base}/commits`) {
+      return json([{ sha: "1".repeat(40) }]);
+    }
     if (path === `${base}/actions/oidc/customization/sub`) {
       return json(this.oidcCustomization);
     }

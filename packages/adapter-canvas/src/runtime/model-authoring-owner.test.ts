@@ -239,6 +239,49 @@ describe("model authoring owner", () => {
     await owner.finish("replacement");
   });
 
+  it.each(["publishing", "finalizing"] as const)(
+    "keeps a run that is %s when asked to retire an abandoned run",
+    async (activity) => {
+      const { owner, validate, first } = fixture();
+      const started = createDeferred<void>();
+      const release = createDeferred<void>();
+      const work =
+        activity === "publishing" ?
+          owner.publish("one", extension, async () => {
+            started.resolve();
+            await release.promise;
+            return "published";
+          })
+        : (validate.mockImplementationOnce(() => {
+            started.resolve();
+            return release.promise;
+          }),
+          owner.finish("one"));
+      await started.promise;
+
+      owner.retireAbandoned("one");
+
+      expect(
+        owner.currentRun("org/repo", ["work"], "/workspace")
+      ).toMatchObject({ token: "one" });
+      expect(first.cancel).not.toHaveBeenCalled();
+      release.resolve();
+      await work;
+    }
+  );
+
+  it("retires an abandoned run that is not publishing", () => {
+    const { owner, first } = fixture();
+
+    owner.retireAbandoned("one");
+    owner.retireAbandoned("missing");
+
+    expect(
+      owner.currentRun("org/repo", ["work"], "/workspace")
+    ).toBeUndefined();
+    expect(first.cancel).toHaveBeenCalledOnce();
+  });
+
   it("does not start publication once validation has begun", async () => {
     const { owner, validate, first } = fixture();
     const started = createDeferred<void>();

@@ -891,6 +891,7 @@ process.stderr.write(${JSON.stringify(JSON.stringify({ runs: [{ results: [] }] }
       "skills/radius-app-model/scripts/validate-bicep.mjs",
       "skills/radius-app-model/scripts/bicep-security-rules.mjs",
       "skills/radius-app-model/scripts/mongodb-credentials.mjs",
+      "skills/radius-app-model/scripts/route-conflicts.mjs",
       "skills/radius-app-model/scripts/prepare-ghcr-bicep.mjs",
       "skills/radius-app-plan/scripts/provider-value-rules.mjs",
       "skills/radius-app-complete/scripts/tls-ca-rules.mjs",
@@ -1185,10 +1186,9 @@ process.stderr.write(${JSON.stringify(JSON.stringify({ runs: [{ results: [] }] }
       expect(guidance).not.toMatch(
         /(?<!or )\bend (?:the current|the) turn\b/iu
       );
-      expect(guidance).toMatch(
-        /do not start missing-model generation independently/iu
-      );
-      expect(guidance).toMatch(/canvas[^\n]*authoring handoff/iu);
+      expect(guidance).toMatch(/do not start missing-model generation/iu);
+      expect(guidance).toMatch(/canvas[^\n]*Generate model/iu);
+      expect(guidance).not.toMatch(/automatic[^\n]*authoring handoff/iu);
     }
     expect(graphGuidance).toContain(
       "run the `radius-app-model` skill as a repair of the existing model"

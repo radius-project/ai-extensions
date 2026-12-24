@@ -149,7 +149,11 @@ describe("setup repository preflight", () => {
       record: (value) => Object(value)
     });
     expect(result.kind).toBe(kind);
-    expect(calls).toEqual(["user", "repos/octo/app"]);
+    expect(calls).toEqual(
+      kind === "allowed" ?
+        ["user", "repos/octo/app", "repos/octo/app/commits?per_page=1"]
+      : ["user", "repos/octo/app"]
+    );
   });
 
   it.each([
@@ -157,7 +161,8 @@ describe("setup repository preflight", () => {
     ["permitted probes", 200, [200, 200], "allowed", undefined],
     ["explicit forbidden", 200, [200, 403], "app-denied", "Variables"],
     ["explicit missing", 200, [404], "app-denied", "Environments"],
-    ["ambiguous probe", 200, [503], "ambiguous", undefined]
+    ["ambiguous probe", 200, [503], "ambiguous", undefined],
+    ["empty repository probe", 200, [409], "empty-repository", undefined]
   ])("%s", async (_, repoStatus, statuses, kind, permission) => {
     const calls: string[] = [];
     let probe = 0;
@@ -167,9 +172,16 @@ describe("setup repository preflight", () => {
         if (path === "user") return { ok: false };
         if (path === "repos/octo/app")
           return { ok: repoStatus === 200, status: repoStatus };
+        if (path === "repos/octo/app/commits?per_page=1") return { ok: true };
         const status = statuses[probe++];
         if (status === undefined) throw new Error("unexpected probe");
-        return { ok: status === 200, status };
+        return status === 409 ?
+            {
+              ok: false,
+              status,
+              stderr: "gh: Git Repository is empty. (HTTP 409)"
+            }
+          : { ok: status === 200, status };
       },
       fallbackLogin: async () => {
         calls.push("fallback");
@@ -190,5 +202,64 @@ describe("setup repository preflight", () => {
       expect(result.permission).toBe(permission);
     expect(calls.slice(0, 3)).toEqual(["user", "fallback", "repos/octo/app"]);
     expect(probe).toBe(statuses.length);
+  });
+
+  it.each([
+    [
+      "an empty repository for an admin",
+      false,
+      { ok: false, status: 409, json: { message: "Git Repository is empty." } },
+      "empty-repository"
+    ],
+    [
+      "an empty repository for a GitHub App",
+      true,
+      {
+        ok: false,
+        status: 409,
+        stderr: "gh: Git Repository is empty. (HTTP 409)"
+      },
+      "empty-repository"
+    ],
+    [
+      "another 409",
+      false,
+      { ok: false, status: 409, json: { message: "Conflict" } },
+      "allowed"
+    ],
+    [
+      "a 404",
+      false,
+      { ok: false, status: 404, json: { message: "Not Found" } },
+      "allowed"
+    ],
+    ["a 409 without a body", false, { ok: false, status: 409 }, "allowed"],
+    [
+      "a non-string message",
+      false,
+      { ok: false, status: 409, json: { message: 1 } },
+      "allowed"
+    ],
+    ["a commit list", false, { ok: true, status: 200, json: [{}] }, "allowed"]
+  ] as const)("reports %s precisely", async (_, app, commits, kind) => {
+    const result = await preflightSetupRepository("octo/app", {
+      read: async (path) => {
+        if (path === "user") return { ok: true, json: { login: "octo" } };
+        if (path === "repos/octo/app")
+          return {
+            ok: true,
+            status: 200,
+            json: { permissions: { admin: true } }
+          };
+        if (path === "repos/octo/app/commits?per_page=1") return commits;
+        throw new Error(`unexpected ${path}`);
+      },
+      fallbackLogin: async () => "octo",
+      isAppLogin: () => app,
+      probes: [],
+      optionalString: (value) => (typeof value === "string" ? value : ""),
+      record: (value) => Object(value)
+    });
+    expect(result.kind).toBe(kind);
   });
 });

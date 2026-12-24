@@ -4,15 +4,19 @@ import {
   dispatchApprovedApplicationDelete,
   matchesApplicationDeleteWorkflow,
   resolveApplicationDeleteRevision,
+  workflowBlobSha,
   type ApplicationDeleteDispatchResult,
   type ApplicationDeleteRecovery,
   type PrepareDeleteJournal
 } from "@radius-project/adapter-shared";
 import {
+  commitSignedFileChange,
   confirmedWorkflowConclusion,
   DELETE_APP_DISPATCHER_FILE,
   parseGhHttpStatus,
-  type AdmittedApplicationDelete
+  readSignedCommitSnapshot,
+  type AdmittedApplicationDelete,
+  type SignedCommitPorts
 } from "@radius-project/core";
 import type {
   cliExec,
@@ -374,6 +378,15 @@ async function executePreparedDelete(
       (a, b) => Number(a === workflowFile) - Number(b === workflowFile)
     );
     let updatedDispatcher = false;
+    const signed: SignedCommitPorts = {
+      read: (args) => executor.run(args, { timeout: 30000 }),
+      write: (body) =>
+        executor.run(["api", "graphql", "--input", "-"], {
+          timeout: 30000,
+          beforeExecute: assertCurrent,
+          stdin: body
+        })
+    };
     for (const name of files) {
       const path = `.github/workflows/${name}`;
       const current = await github.file(repo, path, branch);
@@ -384,23 +397,37 @@ async function executePreparedDelete(
       )
         continue;
       if (name === workflowFile) updatedDispatcher = true;
-      const commit = await executor.run(
-        ["api", "--method", "PUT", `${base}/contents/${path}`, "--input", "-"],
-        {
-          timeout: 30000,
-          beforeExecute: assertCurrent,
-          stdin: JSON.stringify({
-            message: `Update Radius application deletion workflow: ${name}`,
-            branch,
-            content: Buffer.from(expected).toString("base64"),
-            ...(current ? { sha: current.sha } : {})
-          })
-        }
+      const unsynchronized = new Error(
+        `Could not synchronize ${name} on the default branch. Check branch protection and the selected account's workflow permissions.`
       );
-      if (commit.code !== 0)
-        throw new Error(
-          `Could not synchronize ${name} on the default branch. Check branch protection and the selected account's workflow permissions.`
-        );
+      const file = { repo, branch, path };
+      const snapshot = await readSignedCommitSnapshot(signed, file);
+      if (
+        snapshot.state === "unreadable" ||
+        (current ?
+          snapshot.state !== "present" || snapshot.blobSha !== current.sha
+        : snapshot.state !== "absent")
+      )
+        throw unsynchronized;
+      const contentBase64 = Buffer.from(expected).toString("base64");
+      const commit = await commitSignedFileChange(signed, {
+        ...file,
+        message: `Update Radius application deletion workflow: ${name}`,
+        change: {
+          kind: "add",
+          contentBase64,
+          blobSha: workflowBlobSha(contentBase64)
+        },
+        snapshot,
+        retryStale: true
+      });
+      // The branch is read back and every workflow verified below, so a
+      // "moved" answer for a change already on the branch can continue.
+      if (
+        commit.state !== "committed" &&
+        !(commit.state === "unknown" && commit.changePresent === true)
+      )
+        throw unsynchronized;
     }
     const head = data(
       data(

@@ -1,7 +1,12 @@
 import {
   classifyProvider,
+  commitSignedFileChange,
   parseGitHubEnvironmentVariables,
-  type ClassifiedProvider
+  readSignedCommitSnapshot,
+  toGhCommandResult,
+  type ClassifiedProvider,
+  type SignedCommitCommandResult,
+  type SignedCommitPorts
 } from "@radius-project/core";
 import {
   createDeploymentCommandBindings,
@@ -192,6 +197,34 @@ export function createDeploymentRepository(ports: {
       timeout
     );
 
+  const runSignedCommitCommand = (
+    args: string[],
+    timeout: number,
+    stdin?: string
+  ): Promise<SignedCommitCommandResult> =>
+    new Promise((resolve) => {
+      const child = ports.execute(
+        "gh",
+        args,
+        { timeout },
+        (error, stdout, stderr) => {
+          const result = toGhCommandResult(error, stdout, stderr);
+          resolve({
+            ...result,
+            stderr: ports.redactDiagnostic(
+              result.stderr.trim() ||
+                (error ? error.message || String(error) : "")
+            )
+          });
+        }
+      );
+      try {
+        child.stdin?.end(stdin);
+      } catch {
+        // The process callback remains authoritative if stdin already closed.
+      }
+    });
+
   async function commitFile(
     repo: string,
     path: string,
@@ -200,48 +233,39 @@ export function createDeploymentRepository(ports: {
     message: string,
     timeout = 30000
   ): Promise<boolean> {
-    const sha = await readText(
-      ["api", `/repos/${repo}/contents/${path}?ref=${branch}`, "--jq", ".sha"],
-      10000
-    );
+    const signed: SignedCommitPorts = {
+      read: (args) => runSignedCommitCommand(args, 10000),
+      write: (body) =>
+        runSignedCommitCommand(
+          ["api", "graphql", "--input", "-"],
+          timeout,
+          body
+        )
+    };
+    const target = { repo, branch, path };
+    const snapshot = await readSignedCommitSnapshot(signed, target);
+    if (snapshot.state === "unreadable")
+      throw new Error(ports.redactDiagnostic(snapshot.detail));
     const encoded = Buffer.from(content, "utf8").toString("base64");
-    if (sha && sha === workflowBlobSha(encoded)) return false;
-    const body = JSON.stringify({
+    const blobSha = workflowBlobSha(encoded);
+    if (snapshot.state === "present" && snapshot.blobSha === blobSha)
+      return false;
+    const outcome = await commitSignedFileChange(signed, {
+      ...target,
       message,
-      content: encoded,
-      branch,
-      ...(sha ? { sha } : {})
+      change: { kind: "add", contentBase64: encoded, blobSha },
+      snapshot,
+      // A deploy branch is the user's; nothing deletes it by its head commit.
+      retryStale: true
     });
-    return new Promise((resolve, reject) => {
-      const child = ports.execute(
-        "gh",
-        [
-          "api",
-          "--method",
-          "PUT",
-          `/repos/${repo}/contents/${path}`,
-          "--input",
-          "-"
-        ],
-        { timeout },
-        (error, _stdout, stderr) => {
-          if (error)
-            reject(
-              new Error(
-                ports.redactDiagnostic(
-                  (stderr && stderr.trim()) || error.message || String(error)
-                )
-              )
-            );
-          else resolve(true);
-        }
-      );
-      try {
-        child.stdin?.end(body);
-      } catch {
-        // Preserve best-effort stdin close; the executor callback owns the result.
-      }
-    });
+    // A "moved" answer for a commit that turns out to be on the branch is the
+    // file this sync wanted, whoever landed it.
+    if (
+      outcome.state === "committed" ||
+      (outcome.state === "unknown" && outcome.changePresent === true)
+    )
+      return true;
+    throw new Error(ports.redactDiagnostic(outcome.detail));
   }
   async function environmentProvider(
     repo: string,

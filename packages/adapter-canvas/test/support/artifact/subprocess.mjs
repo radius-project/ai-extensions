@@ -70,6 +70,13 @@ function loopbackConnect(args) {
 
 globalThis.fetch = async (input, init) => {
   if (
+    checkingRecipePublication &&
+    String(input).startsWith("https://ghcr.io/token?")
+  ) {
+    // GHCR refuses an anonymous pull token for a private package.
+    return new Response(null, { status: 401 });
+  }
+  if (
     checkingReadiness &&
     String(input).startsWith("https://ghcr.io/token?") &&
     !init?.method &&

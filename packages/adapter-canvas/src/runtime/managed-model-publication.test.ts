@@ -460,7 +460,12 @@ describe("direct managed authoring with production staging", () => {
         };
         const { tools } = createRadiusTools(
           deps,
-          { announce: vi.fn(), release: vi.fn(), inFlight: async () => false },
+          {
+            announce: vi.fn(),
+            release: vi.fn(),
+            inFlight: async () => false,
+            idle: async () => false
+          },
           createMissingModelHandoffClaims(() => 0),
           h.owner
         );
@@ -510,7 +515,12 @@ describe("direct managed authoring with production staging", () => {
       deps.withGhcrDockerConfig = h.credentials;
       const { tools } = createRadiusTools(
         deps,
-        { announce: vi.fn(), release: vi.fn(), inFlight: async () => false },
+        {
+          announce: vi.fn(),
+          release: vi.fn(),
+          inFlight: async () => false,
+          idle: async () => false
+        },
         createMissingModelHandoffClaims(() => 0),
         h.owner
       );
@@ -532,7 +542,7 @@ describe("direct managed authoring with production staging", () => {
           target: registry
         })
       ).resolves.toBe(
-        `Published recipe to ${registry}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type.`
+        `Published recipe to ${registry}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type. GHCR serves it without credentials, so the deploy can pull it.`
       );
       await expect(
         invoke(compileTool, { requestToken: token })

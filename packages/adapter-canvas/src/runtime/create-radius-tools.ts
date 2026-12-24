@@ -10,7 +10,10 @@ import {
   prepareAppAuthoring,
   unsupportedAppSourceReport
 } from "@radius-project/core";
-import { isRadProcessExitUnconfirmed } from "@radius-project/adapter-shared";
+import {
+  isRadProcessExitUnconfirmed,
+  type AnonymousPull
+} from "@radius-project/adapter-shared";
 import { createManagedModelPublication } from "./managed-model-publication.js";
 import { errorMessage, optionalString } from "./util.js";
 import {
@@ -38,6 +41,23 @@ import {
 
 interface ToolArgs {
   [key: string]: unknown;
+}
+
+// Says whether the deploy can pull a published Recipe, and what the user must do
+// if it cannot. GitHub also routes this users/ settings path for a package that
+// an organization owns.
+function deployPullResult(pull: AnonymousPull): string {
+  switch (pull.status) {
+    case "pullable":
+      return "GHCR serves it without credentials, so the deploy can pull it.";
+    case "denied": {
+      const [owner, ...path] = pull.name.split("/");
+      const settings = `https://github.com/users/${owner}/packages/container/${encodeURIComponent(path.join("/"))}/settings`;
+      return `The deploy cannot pull it yet, because the deploy pulls Recipes without credentials and GHCR refused an anonymous pull. Before the app deploys, the package ghcr.io/${pull.name} must be public. That is the user's decision, so do not change it yourself. Tell the user that anyone can then pull the Recipe, that GitHub cannot make a public package private again, and how to do it: open ${settings}, and under Danger Zone choose Change visibility, then Public.`;
+    }
+    case "unknown":
+      return `The deploy pulls Recipes without credentials, so the package must be public. Tell the user to check the package's visibility on GitHub before the app deploys, because this tool could not check it: ${errorMessage(pull.error)}`;
+  }
 }
 
 export function createRadiusTools(
@@ -424,7 +444,8 @@ export function createRadiusTools(
           if (result.kind === "missing") {
             return `Recipe file not found at ${result.path}. Author it first (see the radius-app-plan custom-recipes reference), then re-run this tool.`;
           }
-          return `Published recipe to ${result.reference}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type.`;
+          const pull = await deps.checkAnonymousPull(result.reference);
+          return `Published recipe to ${result.reference}. Reference it from the recipe pack (Radius.Core/recipePacks) for the custom type. ${deployPullResult(pull)}`;
         } catch (err) {
           return `⚠️ Could not publish the recipe: ${errorMessage(err)}`;
         }

@@ -153,6 +153,20 @@ runs:
           echo "::warning::rad resource list failed; deploy progress will contain no resources. ${RESOURCE_ERROR}"
         fi
         [[ -n "$RESOURCES_JSON" ]] || RESOURCES_JSON="[]"
+        # Routes the Gateway rejected after `rad deploy` succeeded. Rad still
+        # reports their resources as Succeeded, so mark them failed here.
+        ROUTES_REJECTED="[]"
+        if [ -f "$RESULT_FILE" ]; then
+          ROUTES_REJECTED=$(jq -c '.routesRejected // [] | if type == "array" then . else [] end' "$RESULT_FILE" 2>/dev/null || echo "[]")
+        fi
+        if [ "$ROUTES_REJECTED" != "[]" ]; then
+          if ! MARKED_JSON=$(printf '%s' "$RESOURCES_JSON" |
+            radius_mark_rejected_routes "$ROUTES_REJECTED"); then
+            echo "::warning::Could not mark the rejected routes in deploy progress."
+          else
+            RESOURCES_JSON="$MARKED_JSON"
+          fi
+        fi
         TERMINAL_SEQUENCE=$(radius_next_terminal_sequence)
 
         jq -n \

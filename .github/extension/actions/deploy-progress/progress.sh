@@ -128,6 +128,28 @@ radius_normalize_resources() {
     '
 }
 
+# Marks the routes resources whose Kubernetes route the Gateway rejected after
+# the deploy. Reads the normalized resources on stdin and the rejected routes
+# (from rad-commands-result.json) as $1. Only existing entries change, so the
+# list stays the same inventory rad reported.
+radius_mark_rejected_routes() {
+    local rejected="$1"
+    jq -ce --argjson rejected "${rejected}" '
+        map(
+            (.id // "" | ascii_downcase) as $id |
+            [$rejected[]? | select(type == "object") |
+             select($id != "" and
+                    ((.resourceId // "") | ascii_downcase) == $id) |
+             (.message // "") | strings | select(length > 0)] as $messages |
+            if ($messages | length) > 0 then
+                .status = "failed" | .message = ($messages | join("\n"))
+            else
+                .
+            end
+        )
+    '
+}
+
 radius_publish_live_progress_once() {
     local application="$1"
     local environment="$2"
