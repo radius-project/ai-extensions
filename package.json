@@ -47,8 +47,8 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
-    "@babel/core": "^8.1.7",
-    "@babel/eslint-parser": "^8.1.7",
+    "@babel/core": "^8.1.8",
+    "@babel/eslint-parser": "^8.1.8",
     "@babel/plugin-syntax-typescript": "^8.1.5",
     "@changesets/changelog-github": "2.0.1",
     "@changesets/cli": "3.2.0",
