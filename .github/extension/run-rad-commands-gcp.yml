@@ -208,6 +208,7 @@ jobs:
           GCP_APP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_APP_WORKLOAD_IDENTITY_PROVIDER }}
           RECIPE_PACK_BICEP: ${{ steps.gcp-pack.outputs.pack-file }}
           OBJECT_STORAGE_TYPE: ${{ steps.gcp-pack.outputs.object-storage-type-file }}
+          QUEUES_TYPE: ${{ steps.gcp-pack.outputs.queues-type-file }}
         run: |
           NAMESPACE="$KUBERNETES_NAMESPACE"
           BUILD_REGISTRY=$(echo "$RADIUS_BUILD_REGISTRY" | tr '[:upper:]' '[:lower:]')
@@ -231,6 +232,8 @@ jobs:
           # The gcp-kubernetes object storage recipe needs a type whose protocol
           # allows gcs, which no Radius release has yet.
           rad resource-type create objectStorage --from-file "$OBJECT_STORAGE_TYPE"
+          # No Radius release has Radius.Messaging/queues, and the pack references it.
+          rad resource-type create queues --from-file "$QUEUES_TYPE"
 
           echo "Recipe pack file:"
           cat "$RECIPE_PACK_BICEP"

@@ -28,6 +28,9 @@ outputs:
   object-storage-type-file:
     description: The Radius.Storage/objectStorage type definition that allows gcs.
     value: ${{ steps.publish.outputs.object-storage-type-file }}
+  queues-type-file:
+    description: The Radius.Messaging/queues type definition, which no Radius release has yet.
+    value: ${{ steps.publish.outputs.queues-type-file }}
 
 runs:
   using: composite

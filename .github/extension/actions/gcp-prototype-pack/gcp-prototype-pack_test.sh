@@ -18,7 +18,8 @@ fail() {
 reset() {
     rm -rf "${TEMP_DIR:?}"/*
     mkdir -p "${TEMP_DIR}"/{bin,home/.rad/bin,tmp,app/.radius,radius/hack/bicep-types-gcp/generated}
-    mkdir -p "${TEMP_DIR}"/contrib/{.github/scripts,recipe-packs/gcp-kubernetes,Storage/objectStorage}
+    mkdir -p "${TEMP_DIR}"/contrib/{.github/scripts,recipe-packs/gcp-kubernetes,Storage/objectStorage,Messaging/queues}
+    echo queues >"${TEMP_DIR}/contrib/Messaging/queues/queues.yaml"
     echo '{}' >"${TEMP_DIR}/radius/hack/bicep-types-gcp/generated/index.json"
     echo pack >"${TEMP_DIR}/contrib/recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep"
     : >"${TEMP_DIR}/calls" "${TEMP_DIR}/output"
@@ -62,6 +63,10 @@ test_publishes_the_recipes_and_the_extension() {
     grep -qx "pack-file=${TEMP_DIR}/app/.radius/radius-recipe-pack.bicep" "${TEMP_DIR}/output" || fail "pack-file output missing"
     grep -qx "object-storage-type-file=${TEMP_DIR}/contrib/Storage/objectStorage/objectStorage.yaml" "${TEMP_DIR}/output" ||
         fail "object storage type output missing"
+    grep -qx "rad bicep publish-extension --from-file ${TEMP_DIR}/contrib/Messaging/queues/queues.yaml --target ${TEMP_DIR}/app/.radius/queues.tgz" "${TEMP_DIR}/calls" ||
+        fail "the queues extension was not put next to the app"
+    grep -qx "queues-type-file=${TEMP_DIR}/contrib/Messaging/queues/queues.yaml" "${TEMP_DIR}/output" ||
+        fail "queues type output missing"
 }
 
 test_uses_rad_bicep_on_older_radius() {
@@ -84,8 +89,17 @@ test_needs_the_pack_at_the_commit() {
     [[ ! -s "${TEMP_DIR}/calls" ]] || fail "ran commands without the pack"
 }
 
+test_needs_the_queues_type_at_the_commit() {
+    reset
+    rm "${TEMP_DIR}/contrib/Messaging/queues/queues.yaml"
+    run env RADIUS_CLUSTER_REGISTRY_CLIENT=localhost:5050 RADIUS_CLUSTER_REGISTRY_IN_CLUSTER=k3d-radius-registry:5000 >/dev/null 2>&1 &&
+        fail "ran without the queues type"
+    [[ ! -s "${TEMP_DIR}/calls" ]] || fail "ran commands without the queues type"
+}
+
 test_publishes_the_recipes_and_the_extension
 test_uses_rad_bicep_on_older_radius
 test_needs_a_prototype_control_plane
 test_needs_the_pack_at_the_commit
+test_needs_the_queues_type_at_the_commit
 echo "PASS: gcp-prototype-pack"

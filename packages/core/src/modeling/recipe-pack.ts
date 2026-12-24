@@ -35,7 +35,7 @@ export const AWS_EKS_RECIPE_PACK = {
 // Its Cloud Storage and containers recipes aren't published to GHCR, so the GCP
 // deploy workflow publishes them from this commit itself.
 export const GCP_KUBERNETES_RECIPE_PACK = {
-  ref: "33c720c02bb671e18b82769276b0a3b227a7399a",
+  ref: "54f4379b862447a5b12750af237f3acae8c7eccb",
   path: "recipe-packs/gcp-kubernetes/gcp-kubernetes.bicep"
 } as const;
 
