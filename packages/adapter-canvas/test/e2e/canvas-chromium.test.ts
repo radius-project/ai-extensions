@@ -3808,6 +3808,41 @@ test.describe("Radius Canvas in Chromium", () => {
     await expect(page.locator("#env-progress-panel")).toBeHidden();
   });
 
+  test("shows a delete refusal in the page instead of a native alert @safety", async ({
+    page,
+    canvas
+  }) => {
+    // Hosts such as the Copilot app refuse native dialogs from a canvas, so a
+    // refusal sent to window.alert would vanish there.
+    const nativeDialogs: string[] = [];
+    page.on("dialog", (dialog) => {
+      nativeDialogs.push(dialog.message());
+      void dialog.dismiss();
+    });
+    const message =
+      'Could not read the configuration for environment "dev". The environment was not deleted — please try again.';
+    await page.route("**/api/delete-environment", (route) =>
+      route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: message })
+      })
+    );
+
+    await gotoCanvas(page, canvas, "environment");
+    await page.locator(".js-delete-env").first().click();
+    await page.getByRole("button", { name: "Delete environment" }).click();
+
+    const dialog = page.locator("#env-confirm-modal");
+    await expect(dialog).toBeVisible();
+    await expect(page.locator("#env-confirm-message")).toHaveText(message);
+    await expect(page.locator("#env-confirm-cancel")).toBeHidden();
+    await page.getByRole("button", { name: "OK" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator(".js-delete-env").first()).toBeEnabled();
+    expect(nativeDialogs).toEqual([]);
+  });
+
   test("does not expose a pre-existing credential cache in browser state, requests, logs, or artifacts @safety", async ({
     page,
     canvas

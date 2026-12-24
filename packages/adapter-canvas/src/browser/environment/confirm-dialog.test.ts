@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { createEnvironmentConfirmDialog } from "./confirm-dialog.js";
+import {
+  createEnvironmentConfirmDialog,
+  inPageNotices
+} from "./confirm-dialog.js";
 import {
   createFakeBrowser,
   createFakeElement,
@@ -474,5 +477,36 @@ describe("createEnvironmentConfirmDialog", () => {
     expect(browser.document.listenerCount("keydown")).toBe(0);
     elements["env-confirm-ok"].dispatch("click");
     expect(onConfirm).not.toHaveBeenCalled();
+  });
+});
+
+describe("inPageNotices", () => {
+  it("shows a notice in the page's dialog, not through a native alert", () => {
+    const { browser, dialog, elements } = openDialog();
+    const fallback = { confirm: vi.fn(), notify: vi.fn() };
+
+    inPageNotices(dialog, fallback).notify("Could not delete the environment.");
+
+    expect(fallback.notify).not.toHaveBeenCalled();
+    expect(browser.dialogs.notifications).toEqual([]);
+    expect(elements["env-confirm-modal"].style.display).toBe("flex");
+    expect(elements["env-confirm-message"].textContent).toBe(
+      "Could not delete the environment."
+    );
+    expect(elements["env-confirm-ok"].textContent).toBe("OK");
+    expect(elements["env-confirm-cancel"].style.display).toBe("none");
+
+    elements["env-confirm-ok"].dispatch("click");
+    expect(elements["env-confirm-modal"].style.display).toBe("none");
+  });
+
+  it("falls back to the native dialog on a page without dialog markup", () => {
+    const fallback = { confirm: vi.fn(), notify: vi.fn() };
+
+    inPageNotices(null, fallback).notify("Please enter a profile name.");
+
+    expect(fallback.notify).toHaveBeenCalledWith(
+      "Please enter a profile name."
+    );
   });
 });

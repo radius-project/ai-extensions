@@ -1,5 +1,6 @@
 import type {
   BrowserContext,
+  DialogPort,
   DomElement,
   DomEventListener,
   DomEventTarget
@@ -187,6 +188,31 @@ export function createEnvironmentConfirmDialog(
           registration.listener
         );
       }
+    }
+  };
+}
+
+// Hosts such as the Copilot app refuse native dialogs from an extension
+// canvas, so a notice sent to `alert` would never reach the user there. Show
+// notices in the page's own dialog, and use the native one only on a page
+// that has no dialog markup.
+export function inPageNotices(
+  dialog: EnvironmentConfirmDialog | null,
+  fallback: DialogPort
+): Pick<DialogPort, "notify"> {
+  return {
+    notify(message) {
+      if (!dialog) {
+        fallback.notify(message);
+        return;
+      }
+      dialog.show({
+        title: "Radius",
+        message,
+        confirmLabel: "OK",
+        confirmVariant: "primary",
+        hideCancel: true
+      });
     }
   };
 }

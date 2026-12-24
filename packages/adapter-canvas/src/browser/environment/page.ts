@@ -21,7 +21,10 @@ import {
   initializeGkeClusterPicker,
   parseGcpClusterChoice
 } from "./gke-clusters.js";
-import { createEnvironmentConfirmDialog } from "./confirm-dialog.js";
+import {
+  createEnvironmentConfirmDialog,
+  inPageNotices
+} from "./confirm-dialog.js";
 import { validateEnvironmentName } from "./form-validation.js";
 import {
   findNamespaceConflict,
@@ -208,6 +211,7 @@ export function initializeEnvironmentPage(
     return NOOP_TEARDOWN;
   }
   const confirmDialog = createEnvironmentConfirmDialog(context);
+  const notices = inPageNotices(confirmDialog, context.dialogs);
   const awsIdentity = initializeAwsDeployIdentity(context, scope, {
     repo: state.repo,
     environmentName: () => environmentInput.value,
@@ -370,7 +374,7 @@ export function initializeEnvironmentPage(
       ghCommandPresentation: state.ghCommandPresentation,
       awsEnabled: state.awsEnabled,
       gcpEnabled: state.gcpEnabled,
-      decisions: context.dialogs,
+      decisions: notices,
       ...(confirmDialog ? { confirmDialog } : {})
     },
     {
@@ -400,7 +404,7 @@ export function initializeEnvironmentPage(
     context,
     {
       repo: state.repo,
-      decisions: context.dialogs,
+      decisions: notices,
       ...(confirmDialog ? { confirmDialog } : {})
     },
     {
