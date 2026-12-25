@@ -536,15 +536,22 @@ it("distinguishes legacy application ownership from invalid storage", () => {
   expect(second.acquireTransient(target)).toBeNull();
 });
 
-it.skipIf(process.platform === "win32")(
-  "reports ENOTDIR as unavailable rather than an absent operation",
-  () => {
+it.each(["", "nested"])(
+  "distinguishes missing storage from a file blocking its path (%s)",
+  (suffix) => {
     const { directory } = fixture();
     const file = join(directory, "file");
+    const claims = createDeploymentMutationClaims(join(file, suffix));
+    expect(claims.lookupAzureDelete(reservation)).toEqual({
+      kind: "not-found"
+    });
+    expect(claims.readAzureDelete(target)).toBeNull();
+    expect(readdirSync(directory)).toEqual([]);
     writeFileSync(file, "");
-    expect(
-      createDeploymentMutationClaims(file).lookupAzureDelete(reservation)
-    ).toEqual({ kind: "unavailable" });
+    expect(claims.lookupAzureDelete(reservation)).toEqual({
+      kind: "unavailable"
+    });
+    expect(() => claims.readAzureDelete(target)).toThrow();
   }
 );
 
