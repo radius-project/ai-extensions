@@ -114,17 +114,29 @@ export interface FinishedDeleteRun {
    * forced or not.
    */
   readonly result: string | undefined;
+  /**
+   * Why `result` is undefined, such as the error `gh run download` printed,
+   * so a GitHub problem can be told apart from a product one.
+   */
+  readonly resultProblem?: string;
 }
 
+/** What `readDeleteResult` found, ready to spread into a `FinishedDeleteRun`. */
+export type DeleteResultRead = Pick<
+  FinishedDeleteRun,
+  "result" | "resultProblem"
+>;
+
 /**
- * Downloads a delete run's `rad-delete-result.json`. Answers undefined when
- * the run has no such artifact, so the judge reports it missing.
+ * Downloads a delete run's `rad-delete-result.json`. Answers no result, with
+ * the reason, when the download fails or the artifact has no such file, so
+ * the judge reports it missing and says why.
  */
 export async function readDeleteResult(
   commands: Pick<CloudCommandPort, "runGh">,
   repository: string,
   runId: string
-): Promise<string | undefined> {
+): Promise<DeleteResultRead> {
   const directory = await mkdtemp(path.join(tmpdir(), "rad-delete-result-"));
   try {
     const download = await commands.runGh([
@@ -138,15 +150,24 @@ export async function readDeleteResult(
       "--repo",
       repository
     ]);
-    if (download.code !== 0) return undefined;
-    return await readFile(
-      path.join(directory, DELETE_RESULT_FILE),
-      "utf8"
-    ).catch(() => undefined);
+    if (download.code !== 0)
+      return {
+        result: undefined,
+        resultProblem: `gh run download failed: ${download.stderr.trim() || download.stdout.trim() || `exit code ${download.code}`}`
+      };
+    return await readFile(path.join(directory, DELETE_RESULT_FILE), "utf8")
+      .then((result) => ({ result }))
+      .catch(() => ({
+        result: undefined,
+        resultProblem: `the ${DELETE_RESULT_ARTIFACT} artifact has no ${DELETE_RESULT_FILE}`
+      }));
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+const missingResult = (subject: string, run: FinishedDeleteRun) =>
+  `${subject}'s ${DELETE_RESULT_FILE} is missing or unreadable${run.resultProblem ? ` (${run.resultProblem})` : ""}.`;
 
 /**
  * How the ordinary delete after the failed deploy differs from one Radius
@@ -166,8 +187,7 @@ export function judgeInventoryRefusedDeleteRun(
       `${subject} concluded ${run.conclusion || "with no conclusion"}, not failure.${run.conclusion === "success" ? " Radius deleted the app without inventorying the failed deploy's recipe deployment; check whether radius-project/radius#13841's refusal changed." : ""}`
     ];
   const evidence = evaluateDeleteConflictEvidence(run.result, application);
-  if (evidence.state === "unreadable")
-    return [`${subject}'s ${DELETE_RESULT_FILE} is missing or unreadable.`];
+  if (evidence.state === "unreadable") return [missingResult(subject, run)];
   if (evidence.state === "wrong-application")
     return [`${subject}'s ${DELETE_RESULT_FILE} is for another application.`];
   if (evidence.state === "clear" || !evidence.cleanupInventoryUnavailable)
@@ -204,8 +224,7 @@ export function judgeForcedDeleteRun(
       `${subject} concluded ${run.conclusion || "with no conclusion"}, not success.`
     ];
   const evidence = evaluateForcedDeleteResult(run.result, application);
-  if (evidence.state === "unreadable")
-    return [`${subject}'s ${DELETE_RESULT_FILE} is missing or unreadable.`];
+  if (evidence.state === "unreadable") return [missingResult(subject, run)];
   if (evidence.state === "wrong-application")
     return [`${subject}'s ${DELETE_RESULT_FILE} is for another application.`];
   if (evidence.state === "not-forced-success")

@@ -754,7 +754,10 @@ export async function handleDeleteDeployment(
     const selected = await dependencies.bindDelete(data.deleteLogin);
     if (selected.reconcile) {
       const blocked = await selected.reconcile(target);
-      if (blocked) {
+      // A claim whose delete finished is released by the reconcile. The
+      // admission below reads the deployment again and refuses one that
+      // changed since the user confirmed it, so the user confirms only once.
+      if (blocked && !blocked.settled) {
         releaseReservation();
         respond(409, { error: blocked.message });
         return;

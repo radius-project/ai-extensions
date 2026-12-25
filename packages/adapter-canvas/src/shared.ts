@@ -110,6 +110,10 @@ export interface GraphProgressRecord {
   // Set once the user asks to generate a missing model, so the page's later
   // polls in the same wait keep waiting instead of offering to start again.
   graphProgressModelingRequested?: boolean;
+  // How many modeling prompts the target had been sent when that request
+  // arrived. A prompt sent since then answered it, also when a second request
+  // replaced this record before the first one sent.
+  graphProgressModelingPromptsSent?: number;
 }
 
 // Append one event to the instance's build record.
@@ -253,6 +257,9 @@ export interface CanvasState {
   // deduplicate both targets.
   appBicepHandoffKeys?: Record<string, string>;
   appBicepHandoffKey?: string;
+  // Modeling prompts sent for each repo+branch target, so a request for a
+  // missing model knows whether a prompt has answered it since it arrived.
+  appModelPromptsSent?: Record<string, number>;
   appModelAttemptClaims?: Record<
     string,
     import("./runtime/missing-model-handoff-claims.js").MissingModelHandoffClaim

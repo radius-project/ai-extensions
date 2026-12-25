@@ -3636,6 +3636,186 @@ describe("signed workflow commits through the recovery journal", () => {
     }
   );
 
+  describe("a file that existed before setup", () => {
+    const EARLIER = Buffer.from("on: workflow_dispatch").toString("base64");
+    // What the contents API answers while the file still holds what Radius
+    // replaced.
+    const unchanged = {
+      stdout: JSON.stringify({ sha: BLOB_BEFORE, content: EARLIER })
+    };
+    const MOVED = ["8", "9", "a"].map((digit) => digit.repeat(40));
+
+    it("keeps a moved answer open, then settles it as not applied on a later pass", async () => {
+      const h = harness({
+        runGh: [
+          head(),
+          present(BLOB_BEFORE),
+          head(MOVED[0]),
+          present(BLOB_BEFORE),
+          head(MOVED[1]),
+          present(BLOB_BEFORE),
+          unchanged
+        ],
+        runGhWorkflow: [
+          moved(MOVED[0], HEAD),
+          moved(MOVED[1], MOVED[0]),
+          moved(MOVED[2], MOVED[1])
+        ]
+      });
+      const { operation, saved } = journal(h);
+
+      await expect(
+        createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+          "p",
+          CONTENT,
+          "m"
+        )
+      ).rejects.toThrow(
+        'GitHub has not confirmed whether the commit for "p" landed.'
+      );
+      expect(saved.get("octo/app:<default>:p")).toEqual([
+        "prepared",
+        "outcome_unknown"
+      ]);
+      expect(writes(h)).toHaveLength(3);
+
+      // A later pass, from what was saved, did not hear the moved answer, so
+      // the earlier content means this write did not land.
+      const restored = fromPersistedOperation(
+        JSON.parse(JSON.stringify(toPersistedOperation(operation)))
+      );
+      const later = harness({
+        runGh: [head(MOVED[2]), present(BLOB_BEFORE), unchanged]
+      });
+      later.ports.mutationRecovery = {
+        isStopped: () => false,
+        operation: restored,
+        persist: async () => {}
+      };
+
+      await expect(
+        createWorkflowFileCommitter(
+          later.ports,
+          target
+        ).commitWorkflowFileSmart("p", CONTENT, "m")
+      ).resolves.toEqual(NOT_APPLIED);
+      expect(
+        mutation(restored, "github_workflow.put", "octo/app:<default>:p")
+      ).toMatchObject({ status: "not_applied" });
+      expect(writes(later)).toEqual([]);
+    });
+
+    it("keeps a timed-out write open while the file still has its earlier content", async () => {
+      const h = harness({
+        runGh: [head(), present(BLOB_BEFORE), unchanged],
+        runGhWorkflow: [{ code: 1, stdout: "", stderr: "", timedOut: true }]
+      });
+      const { saved } = journal(h);
+
+      // GitHub may still be handling the commit, so the earlier content right
+      // after the timeout does not show it won't land.
+      await expect(
+        createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+          "p",
+          CONTENT,
+          "m"
+        )
+      ).rejects.toThrow(
+        'GitHub has not confirmed whether the commit for "p" landed.'
+      );
+      expect(saved.get("octo/app:<default>:p")).toEqual([
+        "prepared",
+        "outcome_unknown"
+      ]);
+      expect(writes(h)).toHaveLength(1);
+    });
+
+    it("keeps a moved answer on the setup branch open", async () => {
+      const h = harness({
+        runGh: [head(), present(BLOB_BEFORE), present(BLOB_BEFORE), unchanged],
+        runGhWorkflow: [PROTECTED, moved(MOVED[0], BRANCH_HEAD)],
+        defaultBranch: "main",
+        headSha: BRANCH_HEAD,
+        createBranch: { ok: true, stderr: "" }
+      });
+      const { saved } = journal(h);
+
+      await expect(
+        createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+          "p",
+          CONTENT,
+          "m"
+        )
+      ).rejects.toThrow(
+        'GitHub has not confirmed whether the commit for "p" landed.'
+      );
+      expect(saved.get(`octo/app:${SETUP_BRANCH}:p`)?.at(-1)).toBe(
+        "outcome_unknown"
+      );
+      expect(writes(h)).toHaveLength(2);
+    });
+
+    it.each([
+      [
+        "Radius could not read what it replaced",
+        { previousBlobSha: null, previousBlobKnown: false },
+        "prepared"
+      ],
+      [
+        "the file did not exist before",
+        { previousBlobSha: null, previousBlobKnown: true },
+        "prepared"
+      ],
+      [
+        "the write was already confirmed",
+        { previousBlobSha: BLOB_BEFORE, previousBlobKnown: true },
+        "confirmed"
+      ]
+    ] as const)(
+      "still needs manual review when %s",
+      async (_case, provenance, status) => {
+        const operation = recoveringWorkflowPut({
+          branch: "<default>",
+          path: "p",
+          ...provenance,
+          contentSha256: CONTENT_DIGEST,
+          operationMarker: MARKER
+        });
+        if (status === "confirmed") {
+          const [entry] = operation.providerRecovery.mutations as Array<{
+            mutationId: string;
+          }>;
+          settleProviderMutation(
+            operation,
+            entry.mutationId,
+            "confirmed",
+            "The provider acknowledged the mutation."
+          );
+        }
+        const h = harness({
+          runGh: [head(), present(BLOB_BEFORE), unchanged]
+        });
+        h.ports.mutationRecovery = {
+          isStopped: () => false,
+          operation,
+          persist: async () => {}
+        };
+
+        await expect(
+          createWorkflowFileCommitter(h.ports, target).commitWorkflowFileSmart(
+            "p",
+            CONTENT,
+            "m"
+          )
+        ).rejects.toThrow("does not match the exact content");
+        expect(
+          mutation(operation, "github_workflow.put", "octo/app:<default>:p")
+        ).toMatchObject({ status: "manual_required" });
+        expect(writes(h)).toEqual([]);
+      }
+    );
+  });
+
   it("does not read a missing commit as a missing file after a lost answer", async () => {
     const h = harness({
       runGh: [

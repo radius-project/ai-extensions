@@ -397,8 +397,10 @@ reads="$(cat "${STATE}/default-shop__httproutes__routes-front.reads")"
 reset_case
 compile_template shop front admin
 RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route admin default-shop routes-admin)]"
-ROUTE_READ_SLEEP=2
-VERIFY_SECONDS_VALUE=1
+# The window is several seconds wide because SECONDS counts whole seconds: a
+# one-second window can end before the first read starts.
+ROUTE_READ_SLEEP=4
+VERIFY_SECONDS_VALUE=3
 export RAD_RESOURCES_JSON ROUTE_READ_SLEEP
 set_route_reads default-shop routes-front \
     "$(route_object default-shop routes-front 1 '[]')"
@@ -406,11 +408,13 @@ set_route_reads default-shop routes-admin \
     "$(route_object default-shop routes-admin 1 '[]')"
 run_verify
 assert_exit 0 "deadline"
+assert_result '. == []'
 assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-admin, HTTPRoute default-shop/routes-front"
-[[ "$(grep -c 'get httproutes.* routes-admin ' "${CALLS}")$(grep -c 'get httproutes.* routes-front ' "${CALLS}")" == "10" ]] ||
+[[ "$(grep -c 'get httproutes.* routes-admin ' "${CALLS}")" == "1" ]] ||
     fail "deadline: expected one route read before the deadline
 $(cat "${CALLS}")"
-grep -qF -- "routes-admin -n default-shop --request-timeout=1s" "${CALLS}" ||
+assert_no_call " routes-front -n default-shop "
+grep -qE -- "routes-admin -n default-shop --request-timeout=[1-3]s( |$)" "${CALLS}" ||
     fail "deadline: a read must not outlast the time left
 $(cat "${CALLS}")"
 
@@ -445,7 +449,7 @@ run_verify
 assert_exit 0 "declared route missing"
 assert_output "reported no verdict in time for: routes resource 'admin'"
 
-# Routes resources the template no longer declares are not this deploy's.
+# Routes resources this model file does not deploy are not this deploy's.
 reset_case
 RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route stale default-shop routes-stale)]"
 export RAD_RESOURCES_JSON
@@ -489,10 +493,11 @@ assert_exit 0 "condition without a generation"
 assert_output "reported no verdict in time for: HTTPRoute default-shop/routes-front"
 
 # A renamed routes resource leaves the old one in Radius, and its older route
-# holds the path. The hint names it as undeclared and says to delete it, read
-# in its own namespace even when the cluster-wide list is forbidden. The same
-# app's route in another environment is not undeclared, so it stays a "likely"
-# conflict.
+# holds the path. The hint says this model file doesn't deploy it, and says to
+# delete it only if it was renamed or removed, since another model file of the
+# same app may deploy it. The route is read in its own namespace even when the
+# cluster-wide list is forbidden. The same app's route in another environment
+# is not this app's, so it stays a "likely" conflict.
 reset_case
 RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route web-route default-shop routes-web)]"
 ALL_ROUTES_FAIL="true"
@@ -503,9 +508,37 @@ set_route_reads default-shop routes-web \
     "$(route_object default-shop routes-web 1 "[$(accepted_parent 1)]" / 2026-12-15T00:00:00Z '{"radapp.io/application":"shop","radapp.io/environment":"prod"}')"
 run_verify
 assert_exit 3 "renamed routes resource"
-assert_output "It conflicts with default-shop/routes-web (routes resource 'web-route'), which the model no longer declares, so Radius kept it. Delete it, for example by deploying with rad_commands 'resource delete Radius.Compute/routes web-route --yes', then deploy again."
+assert_output "It conflicts with default-shop/routes-web (routes resource 'web-route'), which ${APP_FILE} does not deploy. If you renamed or removed that resource, delete it, for example by deploying with rad_commands 'resource delete Radius.Compute/routes web-route --yes', then deploy again. If another model file deploys it, keep it, and give one of the routes a hostname or a different path."
+assert_result '.[0].message | contains("If another model file deploys it, keep it")'
 assert_no_output "Ask the owner"
 assert_no_output "likely conflicts"
+assert_no_output "behind a condition or loop"
+
+# A routes resource the model only references as existing is not deployed by
+# it either, so it gets the same careful advice. So does each of two old
+# routes on the same path.
+reset_case
+jq '.resources += [{type: "Radius.Compute/routes@2025-08-01-preview",
+      existing: true, properties: {name: "web-route"}}]' "${COMPILED}" \
+    >"${COMPILED}.next"
+mv "${COMPILED}.next" "${COMPILED}"
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route web-route default-shop routes-web),$(rad_route old-route default-shop routes-old)]"
+export RAD_RESOURCES_JSON
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[${rejected_parent}]" / 2026-12-16T00:00:00Z)"
+set_route_reads default-shop routes-web \
+    "$(route_object default-shop routes-web 1 "[$(accepted_parent 1)]" / 2026-12-15T00:00:00Z)"
+set_route_reads default-shop routes-old \
+    "$(route_object default-shop routes-old 1 "[$(accepted_parent 1)]" / 2026-12-14T00:00:00Z)"
+ALL_ROUTES_FAIL="true"
+export ALL_ROUTES_FAIL
+run_verify
+assert_exit 3 "existing and two old routes resources"
+assert_output "which ${APP_FILE} does not deploy. Delete each one you renamed or removed, for example by deploying with rad_commands 'resource delete Radius.Compute/routes"
+assert_output "--yes' or 'resource delete Radius.Compute/routes"
+assert_output "Keep any that another model file deploys, and give one of the routes a hostname or a different path."
+assert_output "(routes resource 'web-route')"
+assert_output "(routes resource 'old-route')"
 
 reset_case
 RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front)]"
@@ -518,7 +551,7 @@ set_route_reads default-shop routes-front \
 run_verify
 assert_exit 3 "same app in another environment"
 assert_output "It likely conflicts with default-shop/routes-dev (application 'shop', environment 'dev')"
-assert_no_output "no longer declares"
+assert_no_output "does not deploy"
 
 # With a route name from a parameter, no resource can be called undeclared.
 reset_case
@@ -532,7 +565,7 @@ set_route_reads default-shop routes-web \
     "$(route_object default-shop routes-web 1 "[$(accepted_parent 1)]" / 2026-12-15T00:00:00Z)"
 run_verify
 assert_exit 3 "undeclared hint needs every name"
-assert_no_output "no longer declares"
+assert_no_output "does not deploy"
 assert_no_call "routes-web"
 
 # A route behind a false condition, on the resource or on a module around it,
@@ -541,15 +574,18 @@ optional_template() {
     jq -nc '
       def route($name): {type: "Radius.Compute/routes@2025-08-01-preview",
         properties: {name: $name, properties: {kind: "HTTP"}}};
-      {resources: [
+      {resources: ([
         {type: "Radius.Core/applications@2025-08-01-preview",
          properties: {name: "shop", properties: {}}},
         route("front"),
         (route("extra") + {condition: "[parameters(\u0027extra\u0027)]"}),
         {type: "Microsoft.Resources/deployments",
          condition: "[parameters(\u0027admin\u0027)]",
-         properties: {template: {resources: [route("admin")]}}}
-      ]}' >"${COMPILED}"
+         properties: {template: {resources: [route("admin")]}}},
+        (route("looped") + {copy: {name: "looped", count: 1}}),
+        (route("off") + {condition: false}),
+        (route("FRONT") + {condition: "[parameters(\u0027extra\u0027)]"})
+      ] + ($ARGS.positional | map(route(.))))}' --args "$@" >"${COMPILED}"
 }
 reset_case
 optional_template
@@ -574,7 +610,49 @@ set_route_reads default-shop routes-admin \
 run_verify
 assert_exit 3 "conditional route that deployed"
 assert_output "did not accept HTTPRoute default-shop/routes-admin"
-assert_no_output "no longer declares"
+assert_output "Its routes resource is behind a condition or loop in ${APP_FILE}, and Radius keeps it after a deploy stops creating it. If this deploy no longer creates it and no other model file deploys it, delete it, for example by deploying with rad_commands 'resource delete Radius.Compute/routes admin --yes', then deploy again."
+assert_result '.[0].message | contains("behind a condition or loop")'
+assert_no_output "does not deploy"
+
+# A route in a loop, or behind a condition that is false as written, is
+# verified like any conditional route and gets the same advice. A required
+# route that shares a name with a conditional one, in another case, is
+# required.
+for name in looped off front; do
+    reset_case
+    optional_template
+    if [[ "${name}" != "front" ]]; then
+        RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route "${name}" default-shop "routes-${name}")]"
+        export RAD_RESOURCES_JSON
+        set_route_reads default-shop routes-front \
+            "$(route_object default-shop routes-front 1 "[$(accepted_parent 1)]")"
+    fi
+    set_route_reads default-shop "routes-${name}" \
+        "$(route_object default-shop "routes-${name}" 1 "[${rejected_parent}]")"
+    run_verify
+    assert_exit 3 "conditional route ${name}"
+    assert_output "did not accept HTTPRoute default-shop/routes-${name}"
+    if [[ "${name}" == "front" ]]; then
+        assert_no_output "behind a condition or loop"
+    else
+        assert_output "If this deploy no longer creates it and no other model file deploys it, delete it, for example by deploying with rad_commands 'resource delete Radius.Compute/routes ${name} --yes', then deploy again."
+    fi
+done
+
+# With a route name from a parameter, that route may be the same resource, so
+# the advice names no delete command.
+reset_case
+optional_template "[parameters('route')]"
+RAD_RESOURCES_JSON="[$(rad_route front default-shop routes-front),$(rad_route admin default-shop routes-admin)]"
+export RAD_RESOURCES_JSON
+set_route_reads default-shop routes-front \
+    "$(route_object default-shop routes-front 1 "[$(accepted_parent 1)]")"
+set_route_reads default-shop routes-admin \
+    "$(route_object default-shop routes-admin 1 "[${rejected_parent}]")"
+run_verify
+assert_exit 3 "conditional route beside a parameter name"
+assert_output "If this deploy no longer creates it and no other model file deploys it, delete it, then deploy again."
+assert_no_output "resource delete Radius.Compute/routes admin"
 
 # A rejection that is not a conflict gets the listener advice, and no search
 # for a conflicting route.
@@ -588,6 +666,7 @@ set_route_reads default-shop routes-front \
 run_verify
 assert_exit 3 "rejection that is not a conflict"
 assert_output "Check the route and the Gateway's listeners."
+assert_no_output "behind a condition or loop"
 assert_no_output "likely conflicts"
 assert_no_call " -A "
 

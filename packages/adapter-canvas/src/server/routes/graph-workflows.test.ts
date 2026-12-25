@@ -928,6 +928,156 @@ describe("graph planning workflows", () => {
         }
       );
 
+      describe.each(["loadGraph", "planGraph"] as const)(
+        "two Refreshes in %s before the prompt is sent",
+        (workflow) => {
+          const refresh = '{"repo":"octo/app","retryModeling":true}';
+          function stopped() {
+            const harness = start({
+              selections: { main: selectionOf({ content: null }) }
+            });
+            let cancelled = true;
+            harness.dependencies.isAuthoringCancelled = async () => cancelled;
+            const handoff = vi.spyOn(
+              harness.dependencies,
+              "triggerAppBicepHandoff"
+            );
+            return {
+              harness,
+              handoff,
+              // A stop that a source edit lifts.
+              editSource: () => {
+                cancelled = false;
+              }
+            };
+          }
+
+          it("send one turn, even after a later stop and edit", async () => {
+            const { harness, handoff, editSource } = stopped();
+
+            for (const _click of [1, 2])
+              expect(
+                (await harness.run(workflow, refresh)).payload
+              ).toMatchObject({ needsAppBicep: true });
+            // Only the first handoff sends; the second finds it under way.
+            handoff.mock.calls[0]?.[3].onAuthoringSent?.();
+            editSource();
+
+            expect(
+              (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+            ).toMatchObject({
+              modelMissing: appModelMissingMessage("octo/app", "main")
+            });
+            expect(handoff).toHaveBeenCalledTimes(2);
+          });
+
+          // The second Refresh is still being read while the first sends.
+          function pausedSecond(harness: ReturnType<typeof start>) {
+            const stillCancelled = harness.dependencies.isAuthoringCancelled;
+            let resume!: () => void;
+            harness.dependencies.isAuthoringCancelled = async (input) => {
+              await new Promise<void>((resolve) => {
+                resume = resolve;
+              });
+              harness.dependencies.isAuthoringCancelled = stillCancelled;
+              return stillCancelled(input);
+            };
+            const second = harness.run(workflow, refresh);
+            return {
+              second,
+              paused: () =>
+                vi.waitFor(() => expect(resume).toBeTypeOf("function")),
+              resume: () => resume()
+            };
+          }
+
+          it("send one turn when the second is still being read as the first sends", async () => {
+            const { harness, handoff, editSource } = stopped();
+            await harness.run(workflow, refresh);
+            const { second, paused, resume } = pausedSecond(harness);
+            await paused();
+            handoff.mock.calls[0]?.[3].onAuthoringSent?.();
+            // The turn the first one sent is under way.
+            harness.script.modelingInFlight = true;
+            resume();
+            expect((await second).payload).toMatchObject({
+              needsAppBicep: true
+            });
+            expect(handoff).toHaveBeenCalledOnce();
+
+            harness.script.modelingInFlight = false;
+            editSource();
+            expect(
+              (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+            ).toMatchObject({
+              modelMissing: appModelMissingMessage("octo/app", "main")
+            });
+            expect(handoff).toHaveBeenCalledOnce();
+          });
+
+          it("send no turn for the second once the first was stopped and its source edited", async () => {
+            const { harness, handoff, editSource } = stopped();
+            await harness.run(workflow, refresh);
+            const { second, paused, resume } = pausedSecond(harness);
+            await paused();
+            handoff.mock.calls[0]?.[3].onAuthoringSent?.();
+            editSource();
+            resume();
+
+            expect((await second).payload).toMatchObject({
+              modelMissing: appModelMissingMessage("octo/app", "main")
+            });
+            expect(handoff).toHaveBeenCalledOnce();
+          });
+
+          it("keep a newer request current when an older one's prompt goes out after the user switched away and back", async () => {
+            const harness = start({
+              selections: {
+                main: selectionOf({ content: null }),
+                other: selectionOf({ branch: "other", content: null })
+              }
+            });
+            const handoff = vi.spyOn(
+              harness.dependencies,
+              "triggerAppBicepHandoff"
+            );
+            const generate = '{"repo":"octo/app","generateModel":true}';
+            await harness.run(workflow, generate);
+            await harness.run(workflow, '{"repo":"octo/app","branch":"other"}');
+            await harness.run(workflow, generate);
+            const [older, newer] = handoff.mock.calls
+              .filter((call) => call[2] === "main")
+              .map((call) => call[3]);
+
+            older?.onAuthoringSent?.();
+
+            expect(older?.isCurrent?.()).toBe(false);
+            expect(newer?.isCurrent?.()).toBe(true);
+          });
+
+          it("still take Generate model after the prompt as a new request", async () => {
+            const { harness, handoff, editSource } = stopped();
+            await harness.run(workflow, refresh);
+            await harness.run(workflow, refresh);
+            handoff.mock.calls[0]?.[3].onAuthoringSent?.();
+            editSource();
+
+            expect(
+              (
+                await harness.run(
+                  workflow,
+                  '{"repo":"octo/app","generateModel":true}'
+                )
+              ).payload
+            ).toMatchObject({ needsAppBicep: true });
+            expect(
+              (await harness.run(workflow, '{"repo":"octo/app"}')).payload
+            ).toMatchObject({ needsAppBicep: true });
+            expect(handoff).toHaveBeenCalledTimes(4);
+          });
+        }
+      );
+
       it("takes a Refresh as consent after modeling was stopped", async () => {
         const harness = start({
           selections: { main: selectionOf({ content: null }) }

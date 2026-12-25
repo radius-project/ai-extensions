@@ -1072,11 +1072,14 @@ describe("graph concurrency through production HTTP routes", () => {
         expect(sdk.session.send).toHaveBeenCalledOnce();
 
         // The user stops the turn, which leaves its run registered, and then
-        // saves a source edit. The view keeps polling.
+        // saves a source edit. The stopped run can't publish anymore, so the
+        // view offers Generate model again at once instead of waiting.
         revision = "saved-source-2";
         now += AUTHORING_REVISION_POLL_MS;
         for (let poll = 0; poll < 3; poll++) {
-          await h.load({}, route);
+          expect(await (await h.load({}, route)).json()).toMatchObject({
+            modelMissing: expect.any(String)
+          });
           await settle();
         }
         expect(sdk.session.send).toHaveBeenCalledOnce();
@@ -1088,6 +1091,122 @@ describe("graph concurrency through production HTTP routes", () => {
         expect(sdk.session.send).toHaveBeenCalledTimes(2);
       } finally {
         setAppBicepHandoff(null);
+        await Promise.allSettled(handoffs);
+        await sdk?.extension.shutdown("test");
+        await h?.close();
+        rmSync(workspace, {
+          force: true,
+          recursive: true,
+          maxRetries: 5,
+          retryDelay: 100
+        });
+      }
+    }
+  );
+
+  it.each([
+    ["graph", "load-graph"],
+    ["planned", "plan-graph"]
+  ])(
+    "sends one turn for two Refreshes in the %s view before the prompt, also after a later stop and edit",
+    async (_view, route) => {
+      const workspace = mkdtempSync(path.join(tmpdir(), "radius-two-refresh-"));
+      let h: Awaited<ReturnType<typeof concurrentGraphRuntime>> | undefined;
+      let sdk: Awaited<ReturnType<typeof createRuntimeSdkHarness>> | undefined;
+      const handoffs: Promise<unknown>[] = [];
+      const gates: Array<() => void> = [];
+      try {
+        initCommittedGraphWorkspace(workspace);
+        writeFileSync(path.join(workspace, "Dockerfile"), "FROM scratch");
+        h = await concurrentGraphRuntime(workspace);
+        h.entry.state.canvasInstanceId = "graph-races";
+        let revision = "saved-source-1";
+        let now = Date.now();
+        sdk = await createRuntimeSdkHarness(
+          {
+            workspaceTreeByRepoBranch: { "octo/app@main": ["Dockerfile"] },
+            workspaceContext: {
+              workspacePath: workspace,
+              repo: "octo/app",
+              branch: "main"
+            }
+          },
+          (deps) => {
+            deps.clock.now = () => now;
+            deps.appModel.workspaceSourceRevision = async () => revision;
+            deps.radiusAppBicepSkill = () =>
+              JSON.stringify({
+                skill: "radius-app-bicep",
+                skillBase: workspace,
+                nodeCommand: process.execPath,
+                instruction: "Run the skill."
+              });
+          }
+        );
+        sdk.servers.set("graph-races", h.entry);
+        const { appBicepHandoff, authoringLifecycle } =
+          sdk.capturedHostCallbacks;
+        const complete = sdk.extension.tools.find(
+          (tool) => tool.name === "radius_complete_app_authoring"
+        );
+        if (!appBicepHandoff || !authoringLifecycle || !complete)
+          throw new Error("Missing registered authoring callbacks");
+        // Holds each later handoff until the test lets it go, like the
+        // seconds before the prompt in which the user selects Refresh again.
+        setAppBicepHandoff((...args: Parameters<typeof appBicepHandoff>) => {
+          const gate =
+            handoffs.length === 0 ?
+              Promise.resolve()
+            : new Promise<void>((resolve) => gates.push(resolve));
+          const pending = gate.then(() => appBicepHandoff(...args));
+          handoffs.push(pending);
+          return pending;
+        });
+        h.setAuthoringLifecycle(authoringLifecycle);
+        const settle = () => Promise.allSettled(handoffs);
+        const token = () =>
+          h?.entry.state.appModelAttemptTokens?.["octo/app::main"];
+        const stop = async () => {
+          await expect(
+            complete.handler({ requestToken: token(), outcome: "cancel" })
+          ).resolves.toEqual({ kind: "cancelled" });
+          expect(await (await h!.load({}, route)).json()).toMatchObject({
+            authoringStopped: expect.any(String)
+          });
+        };
+
+        await h.load({ generateModel: true }, route);
+        await settle();
+        expect(sdk.session.send).toHaveBeenCalledOnce();
+        await stop();
+
+        for (const _click of [1, 2])
+          expect(
+            await (await h.load({ retryModeling: true }, route)).json()
+          ).toMatchObject({ needsAppBicep: true });
+        expect(gates).toHaveLength(2);
+        gates[0]();
+        await handoffs[1];
+        expect(sdk.session.send).toHaveBeenCalledTimes(2);
+
+        // The user stops that turn in chat, which leaves its run registered,
+        // and saves a source edit. The view keeps polling.
+        revision = "saved-source-2";
+        now += AUTHORING_REVISION_POLL_MS;
+        for (let poll = 0; poll < 3; poll++) {
+          expect(await (await h.load({}, route)).json()).toMatchObject({
+            modelMissing: appModelMissingMessage("octo/app", "main")
+          });
+          await Promise.allSettled(handoffs.slice(3));
+        }
+        // The second Refresh's handoff, still on its way, was answered by the
+        // prompt the first one sent.
+        gates[1]();
+        await settle();
+        expect(sdk.session.send).toHaveBeenCalledTimes(2);
+      } finally {
+        setAppBicepHandoff(null);
+        for (const open of gates) open();
         await Promise.allSettled(handoffs);
         await sdk?.extension.shutdown("test");
         await h?.close();

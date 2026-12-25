@@ -63,6 +63,7 @@ import {
 } from "../../workspace.js";
 import {
   appModelAuthoringFailure,
+  appModelTargetKey,
   clearAppModelAuthoringFailure,
   reconcileAppModelAuthoringFailure,
   type AppModelAuthoringFailure
@@ -319,6 +320,16 @@ function graphProgressRecord(
   view: GraphProgressView
 ): GraphProgressRecord | undefined {
   return state.graphProgressRecords?.[view];
+}
+
+// Modeling prompts sent so far for the target. A request reads it when it
+// arrives, so a prompt sent while it was still being handled answers it.
+function modelPromptsSent(
+  state: CanvasState,
+  repo: string,
+  branch: string
+): number {
+  return state.appModelPromptsSent?.[appModelTargetKey(repo, branch)] ?? 0;
 }
 
 // Whether this view's last build for the same selection was a modeling
@@ -772,6 +783,9 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       generateModel?: boolean;
       // This view's previous build for the selection was a modeling attempt.
       retriesModeling?: boolean;
+      // The target's modeling prompts sent when the request arrived, read
+      // together with `retriesModeling`.
+      promptsSent?: number;
       environmentKey?: string;
     },
     handle: GraphProgressHandle
@@ -869,14 +883,21 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
     // the user asks for it: Generate model, or a Refresh of a modeling attempt
     // that failed, stopped, or timed out. A Refresh after any other failure,
     // such as a network error, does not. A run already under way, such as one
-    // the user asked for in chat, is waited for instead.
+    // the user asked for in chat, is waited for instead. A prompt sent for the
+    // target since a request arrived answered it, so it starts nothing more.
+    const promptsSent = modelPromptsSent(entry.state, repo, branch);
+    const answered =
+      retry.promptsSent !== undefined && retry.promptsSent !== promptsSent;
     const modelingRequested =
-      retry.generateModel === true ||
-      (retry.userRequested === true &&
-        (failureRetried ||
-          authoringCancelled ||
-          retry.retriesModeling === true)) ||
-      (record.graphProgressModelingRequested === true && !waitEnded);
+      !answered &&
+      (retry.generateModel === true ||
+        (retry.userRequested === true &&
+          (failureRetried ||
+            authoringCancelled ||
+            retry.retriesModeling === true)) ||
+        (record.graphProgressModelingRequested === true &&
+          record.graphProgressModelingPromptsSent === promptsSent &&
+          !waitEnded));
     if (!modelingRequested && !waitEnded) {
       if (!(await dependencies.modelingInFlight(entry.state, repo, [branch]))) {
         if (!isCurrent()) return json(409, STALE_PAYLOAD);
@@ -897,20 +918,35 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         branch
       });
     record.graphProgressModelingRequested = true;
+    record.graphProgressModelingPromptsSent = promptsSent;
     // Both single-branch routes hand off as the "graph" page. The runtime's
     // dedupe key no longer derives from the page, but the page still names the
     // view in the prompt, and the graph view is the one the user is told to
     // reopen from either route.
+    // A handoff still on its way when another prompt answers its request stops
+    // there. The run it sends itself stays current.
+    let sentHere = false;
     dependencies.triggerAppBicepHandoff(entry, repo, branch, {
       page: "graph",
       progressView,
-      isCurrent: selectionIsCurrent,
+      isCurrent: () =>
+        selectionIsCurrent() &&
+        (sentHere ||
+          modelPromptsSent(entry.state, repo, branch) === promptsSent),
       environmentKey: retry.environmentKey,
       onFailure: recordHandoffFailure(handle, selectionIsCurrent),
       userRequested: retry.userRequested || undefined,
       authorMissingModel: true,
       onAuthoringSent: () => {
+        sentHere = true;
         delete record.graphProgressModelingRequested;
+        // A prompt for a selection the user has since left answers no request
+        // made after it.
+        if (!selectionIsCurrent()) return;
+        const target = appModelTargetKey(repo, branch);
+        entry.state.appModelPromptsSent ??= {};
+        entry.state.appModelPromptsSent[target] =
+          (entry.state.appModelPromptsSent[target] ?? 0) + 1;
       }
     });
     return json(200, {
@@ -1023,6 +1059,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
       const explicitRetry =
         data.retryModeling === true || data.generateModel === true;
       const retriesModeling = priorModelingAttempt(state, "graph", progressKey);
+      const promptsSent = modelPromptsSent(state, repo, branch);
       const progressHandle = beginGraphProgress(
         state,
         "graph",
@@ -1149,7 +1186,8 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
           {
             userRequested: explicitRetry && !resolvedBranch,
             generateModel: data.generateModel === true && !resolvedBranch,
-            retriesModeling
+            retriesModeling,
+            promptsSent
           },
           progressHandle
         );
@@ -1440,6 +1478,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
         "planned",
         progressKey
       );
+      const promptsSent = modelPromptsSent(state, repo, branch);
       const progressHandle = beginGraphProgress(
         state,
         "planned",
@@ -1527,6 +1566,7 @@ export function createGraphPlanningWorkflows<TEntry extends GraphInstanceEntry>(
             userRequested: explicitRetry && !resolvedBranch,
             generateModel: data.generateModel === true && !resolvedBranch,
             retriesModeling,
+            promptsSent,
             environmentKey
           },
           progressHandle

@@ -278,15 +278,26 @@ export function createRadiusExtension(
         ?.stagingDir,
     selectionChanged: authoring.selectionChanged,
     isCancelled: handOffAppModel.isCancelled,
-    modelingInFlight: async (state, repo, branches) =>
-      missingModelHandoffs.current(
-        missingModelHandoffTarget(repo, branches)
-      ) !== null ||
-      modelingActivity.inFlight(repo, branches, {
-        repo: state.workspaceRepo || "",
-        branch: state.workspaceBranch || "",
-        path: state.workspacePath
-      })
+    modelingInFlight: async (state, repo, branches) => {
+      // A run whose source changed since it started can't publish, so it
+      // stops counting as soon as a poll sees the change.
+      const run = authoring.owner.currentRun(
+        repo,
+        branches,
+        state.workspacePath
+      );
+      if (run) await authoring.owner.retireIfSourceChanged(run.token);
+      return (
+        missingModelHandoffs.current(
+          missingModelHandoffTarget(repo, branches)
+        ) !== null ||
+        modelingActivity.inFlight(repo, branches, {
+          repo: state.workspaceRepo || "",
+          branch: state.workspaceBranch || "",
+          path: state.workspacePath
+        })
+      );
+    }
   });
   deps.hostCallbacks.setAppBicepHandoff(
     ({

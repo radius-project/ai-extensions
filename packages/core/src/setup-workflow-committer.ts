@@ -749,16 +749,18 @@ export function createWorkflowFileCommitter(
               "api",
               "/repos/" + target.targetRepo + "/contents/" + path + refQ
             ]);
+            const answered = lastOutcome as SignedCommitOutcome | null;
+            const notConfirmed = () =>
+              new Error(
+                `GitHub has not confirmed whether the commit for "${path}" landed. Radius will check again before writing it.`
+              );
             if (current.code !== 0 && current.code !== "0") {
               const detail = `${current.stderr}\n${current.stdout}`;
               // After GitHub said the branch moved during this commit, a
               // missing file can be a branch read that has not caught up with
               // it yet, so only a later pass may conclude it did not land.
-              const answered = lastOutcome as SignedCommitOutcome | null;
               if (answered?.state === "unknown" && answered.branchMoved) {
-                throw new Error(
-                  `GitHub has not confirmed whether the commit for "${path}" landed. Radius will check again before writing it.`
-                );
+                throw notConfirmed();
               }
               if (
                 /(?:HTTP\s+404|\bNot Found\b)/i.test(detail) &&
@@ -796,15 +798,34 @@ export function createWorkflowFileCommitter(
             const currentDigest =
               currentContent ? ports.contentDigest(currentContent) : "";
             const expectedDigest = ports.contentDigest(contentB64);
-            const durableIntent = mutationRecovery.find(
-              mutationKind,
-              mutationTarget
-            )?.intent;
+            const durable = mutationRecovery.find(mutationKind, mutationTarget);
+            const durableIntent = durable?.intent;
             if (
               typeof body.sha !== "string" ||
               !body.sha ||
               currentDigest !== expectedDigest
             ) {
+              // A file that still holds exactly the blob this write would
+              // replace shows the write did not land, but only on a later
+              // pass: right after a timeout or a moved answer GitHub may still
+              // be handling it. A write already confirmed keeps its record: a
+              // later restore of the file does not undo it.
+              if (
+                durable?.status !== "confirmed" &&
+                durableIntent?.path === path &&
+                durableIntent.branch === (branch || "<default>") &&
+                durableIntent.previousBlobKnown === true &&
+                typeof durableIntent.previousBlobSha === "string" &&
+                durableIntent.previousBlobSha !== "" &&
+                body.sha === durableIntent.previousBlobSha
+              ) {
+                if (answered?.state === "unknown") throw notConfirmed();
+                return {
+                  state: "not_applied" as const,
+                  evidence:
+                    "GitHub confirmed the workflow still holds the content it had before this write."
+                };
+              }
               return {
                 state: "manual_required" as const,
                 guidance:
