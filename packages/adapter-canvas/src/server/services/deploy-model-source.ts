@@ -22,9 +22,10 @@ export type DeployModelSource =
   | { status: "missing" }
   | { status: "unavailable"; error: string };
 
-// What a deploy without an explicit app file does with the selected model:
-// deploy it from `path`, or refuse because it needs later modeling stages, or
-// because the workflow would deploy an earlier model from GitHub.
+// What a deploy that names no model, or names `.radius/app.bicep`, does with
+// the model on the branch: deploy it from `path`, or refuse because it needs
+// later modeling stages, or because the workflow would deploy an earlier model
+// from GitHub. A deploy that names its model keeps it whatever `path` says.
 export type DeployModelCheck =
   | { kind: "deploy"; path: string }
   | {

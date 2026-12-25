@@ -38,8 +38,9 @@ function harness(
   graphBuild?: typeof buildGraphViaRad,
   awsEnabled = false
 ) {
-  // The branch has no stage record unless a test sets one.
+  // The branch has a model with no stage record unless a test sets one.
   const modelSources = new Map<string, string | null | Error>([
+    [".radius/app.bicep", "managed model"],
     [".radius/app.origin.json", null]
   ]);
   let trackedApplication = "another-app";
@@ -586,6 +587,9 @@ describe("shared deployment runtime through production Canvas HTTP", () => {
     const response = await post(entry, "/api/deploy", target);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ ok: true });
+    // Only the model check reads GitHub: the model, then its record.
+    expect(h.cli).toHaveBeenCalledTimes(2);
+    h.cli.mockClear();
     const selected = h.deployment.owner.lookup();
     if (selected.kind !== "found") throw new Error("Missing deployment");
     const invocation = selected.invocation;
@@ -1016,6 +1020,24 @@ describe("Deploy on a stage-recorded model through production Canvas HTTP", () =
       generation: admitted.invocation.generation
     });
     expect(admitted.invocation.generation).toBeGreaterThan(0);
+  });
+
+  it("refuses a Stage 1 model that the request names, as it refuses the Deploy button", async () => {
+    const files = { model: MODEL, origin: record({ stage: "model" }) };
+    const h = preparation({ local: files });
+    const entry = await h.panel();
+    const named = await post(entry, "/api/deploy", {
+      ...click,
+      appFile: ".radius/app.bicep"
+    });
+    expect(named.status).toBe(409);
+    const refusal: unknown = await named.json();
+    expect(refusal).toMatchObject({ severity: "info" });
+    const omitted = await post(entry, "/api/deploy", click);
+    expect(await omitted.json()).toEqual(refusal);
+    expect(h.prompts).toHaveLength(2);
+    expect(h.monitored).not.toHaveBeenCalled();
+    expect(h.deployment.owner.lookup()).toEqual({ kind: "missing" });
   });
 
   it("names radius-app-plan and radius-app-complete for AWS", async () => {
